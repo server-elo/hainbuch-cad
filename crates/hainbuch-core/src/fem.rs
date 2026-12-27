@@ -2649,7 +2649,148 @@ fn solve_pcg_linear(
     })
 }
 
-/// Cooperative-cancellation-aware version of [`solve_pcg_linear`].
+/// Maximum DOF count eligible for in-core Supernodal Sparse Cholesky (`LL^T`) before falling back
+/// to preconditioned Flat-CSR PCG (`IC(0)` / `SSOR`). Symbolic fill-in memory is additionally gated
+/// by `DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES` (256 MiB) and `ctx.memory_budget_bytes` before allocation.
+const MAX_SUPERNODAL_DIRECT_DOFS: usize = 60_000;
+
+#[inline]
+fn effective_direct_factor_budget_bytes(ctx: &crate::job::JobContext) -> usize {
+    let default_cap = crate::fem_direct::DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES;
+    match ctx.memory_budget_bytes {
+        Some(limit) => (limit / 2).min(default_cap),
+        None => default_cap,
+    }
+}
+
+/// Solves a symmetric positive-definite sparse system `K * u = rhs` given directly as upper-triangular
+/// [`crate::fem_direct::SparseSymCsc`]:
+/// 1. Primary path (`ndof <= MAX_SUPERNODAL_DIRECT_DOFS` and symbolic `factor_bytes <= budget`):
+///    Supervariable-AMD ordered Supernodal Sparse Cholesky (`LL^T`) + 106-bit compensated iterative
+///    refinement (`rel_res <= 1e-10`). Rejects singular / indefinite matrices fail-closed.
+/// 2. Budget-exceeded fallback (`ndof > MAX_SUPERNODAL_DIRECT_DOFS` or symbolic fill > budget):
+///    Contiguous `FlatSymCsr` + zero-fill `IC(0)`-PCG (adaptive shift + guaranteed-SPD SSOR fallback)
+///    with 106-bit compensated true-residual convergence verification.
+fn solve_sparse_spd_csc_with_telemetry(
+    k_csc: &crate::fem_direct::SparseSymCsc,
+    rhs: &[f64],
+    rel_tol: f64,
+    max_iters: usize,
+    ctx: &crate::job::JobContext,
+) -> Result<(Vec<f64>, LinearSolverStats), PcgError> {
+    ctx.check().map_err(PcgError::Cancelled)?;
+    let ndof = rhs.len();
+    if ndof == 0 || k_csc.n != ndof || rhs.iter().any(|v| !v.is_finite()) {
+        return Err(PcgError::NotConverged(0));
+    }
+    let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !rhs_norm.is_finite() || rhs_norm == 0.0 {
+        return Err(PcgError::NotConverged(0));
+    }
+
+    let t_lin = Instant::now();
+    let direct_budget = effective_direct_factor_budget_bytes(ctx);
+    let direct_tol = rel_tol.min(1e-10);
+
+    if ndof <= MAX_SUPERNODAL_DIRECT_DOFS && direct_budget > 0 {
+        ctx.consume_fuel(1).map_err(PcgError::Cancelled)?;
+        let mut cancel_err: Option<crate::job::JobError> = None;
+        let mut cancel_cb = || -> bool {
+            match ctx.consume_fuel(1) {
+                Ok(()) => false,
+                Err(je) => {
+                    cancel_err = Some(je);
+                    true
+                }
+            }
+        };
+        match crate::fem_direct::solve_sparse_cholesky_supernodal_spd(
+            k_csc,
+            rhs,
+            direct_budget,
+            direct_tol,
+            Some(&mut cancel_cb),
+        ) {
+            Ok(out) => {
+                let linear_solve_ms = t_lin.elapsed().as_secs_f64() * 1000.0;
+                return Ok((
+                    out.solution,
+                    LinearSolverStats {
+                        solver_name: format!("Supernodal-Cholesky-LLT ({})", out.ordering_label),
+                        threads: 1,
+                        iterations: 1,
+                        relative_residual: out.rel_residual,
+                        nnz_l: out.nnz_l,
+                        factor_memory_bytes: out.factor_bytes,
+                        assembly_ms: 0.0,
+                        linear_solve_ms,
+                        post_ms: 0.0,
+                    },
+                ));
+            }
+            Err(crate::fem_direct::SupernodalFactorError::Cancelled) => {
+                return Err(PcgError::Cancelled(
+                    cancel_err.unwrap_or(crate::job::JobError::Cancelled),
+                ));
+            }
+            Err(crate::fem_direct::SupernodalFactorError::NotSpd(_)) => {
+                return Err(PcgError::NotConverged(0));
+            }
+            Err(crate::fem_direct::SupernodalFactorError::BudgetExceeded { .. })
+            | Err(crate::fem_direct::SupernodalFactorError::InvalidInput(_)) => {
+                // Cleanly fall through to low-memory preconditioned Flat-CSR PCG
+            }
+        }
+    }
+
+    let flat_csr = crate::fem_direct::FlatSymCsr::from_upper_csc(k_csc)
+        .map_err(|_| PcgError::NotConverged(0))?;
+    let mut cancel_err: Option<crate::job::JobError> = None;
+    let mut cancel_cb = || -> bool {
+        match ctx.consume_fuel(1) {
+            Ok(()) => false,
+            Err(je) => {
+                cancel_err = Some(je);
+                true
+            }
+        }
+    };
+    match crate::fem_direct::solve_flat_pcg_with_preconditioner(
+        &flat_csr,
+        rhs,
+        rel_tol,
+        max_iters,
+        crate::fem_direct::PcgPreconditionerKind::IncompleteCholesky0,
+        Some(&mut cancel_cb),
+    ) {
+        Ok(out) => {
+            let linear_solve_ms = t_lin.elapsed().as_secs_f64() * 1000.0;
+            Ok((
+                out.solution,
+                LinearSolverStats {
+                    solver_name: out.preconditioner_label.to_string(),
+                    threads: 1,
+                    iterations: out.iterations,
+                    relative_residual: out.rel_residual,
+                    nnz_l: 0,
+                    factor_memory_bytes: out.memory_bytes,
+                    assembly_ms: 0.0,
+                    linear_solve_ms,
+                    post_ms: 0.0,
+                },
+            ))
+        }
+        Err(crate::fem_direct::FlatPcgError::Cancelled) => Err(PcgError::Cancelled(
+            cancel_err.unwrap_or(crate::job::JobError::Cancelled),
+        )),
+        Err(crate::fem_direct::FlatPcgError::NotConverged(it)) => Err(PcgError::NotConverged(it)),
+    }
+}
+
+/// Cooperative-cancellation-aware hybrid SPD linear solver:
+/// dispatches to AMD-ordered Supernodal Sparse Cholesky (`LL^T` + 106-bit compensated refinement)
+/// up to `MAX_SUPERNODAL_DIRECT_DOFS` / memory budget cap, and seamlessly falls back to
+/// `FlatCSR-IC0/SSOR-PCG` beyond the direct factorization budget.
 pub(crate) fn solve_pcg_linear_ctx(
     csr_cols: &[Vec<(usize, f64)>],
     inv_diag: &[f64],
@@ -2674,180 +2815,11 @@ pub(crate) fn solve_pcg_linear_ctx(
         return Err(PcgError::NotConverged(0));
     }
 
-    // Validate CSR structure & finiteness for ALL matrix sizes (not just <= 3600)
-    for row in csr_cols {
-        for &(c, v) in row {
-            if c >= ndof || !v.is_finite() {
-                return Err(PcgError::NotConverged(0));
-            }
-        }
-    }
-
-    // Direct Sparse LDL^T SPD fast-path (RCM fill-in reordering + iterative refinement) for
-    // small/medium meshes (<= 3600 DOFs): rejects any singular or indefinite pivot immediately!
-    if ndof <= 3600 {
-        ctx.consume_fuel(1).map_err(PcgError::Cancelled)?;
-        let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
-        for (r, row) in csr_cols.iter().enumerate() {
-            for &(c, v) in row {
-                if r <= c && v != 0.0 {
-                    triplets.push((r, c, v));
-                }
-            }
-        }
-        let k_csc = match crate::fem_direct::SparseSymCsc::try_from_triplets(ndof, &triplets) {
-            Ok(m) => m,
-            Err(_) => return Err(PcgError::NotConverged(0)),
-        };
-        match crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs) {
-            Ok((u_direct, rel_res, _nnz)) => {
-                if rel_res.is_finite()
-                    && rel_res <= rel_tol
-                    && u_direct.iter().all(|v| v.is_finite())
-                {
-                    return Ok((u_direct, 1));
-                }
-            }
-            Err(msg)
-                if msg.contains("nicht positiv definit")
-                    || msg.contains("Singulärer")
-                    || msg.contains("instabiler Pivot") =>
-            {
-                return Err(PcgError::NotConverged(0));
-            }
-            Err(_) => {}
-        }
-    }
-
-    let inv_rhs_norm = 1.0 / rhs_norm;
-    let mut u = vec![0.0_f64; ndof];
-    let mut r: Vec<f64> = rhs.iter().map(|&v| v * inv_rhs_norm).collect();
-    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
-    let mut p = z.clone();
-    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-    if !rz_old.is_finite() || rz_old <= 0.0 {
-        return Err(PcgError::NotConverged(0));
-    }
-    let rz0 = rz_old;
-    let mut pap_ref: Option<f64> = None;
-    let mut ap = vec![0.0_f64; ndof];
-
-    for it in 1..=max_iters {
-        if it & 15 == 0 {
-            ctx.consume_fuel(1).map_err(PcgError::Cancelled)?;
-        }
-        for i in 0..ndof {
-            let mut sum = 0.0;
-            for &(c, v) in &csr_cols[i] {
-                sum += v * p[c];
-            }
-            ap[i] = sum;
-        }
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !pap.is_finite() || pap <= 0.0 || !rz_old.is_finite() {
-            return Err(PcgError::NotConverged(it));
-        }
-        let ref_scale = *pap_ref.get_or_insert(pap.max(rz0));
-        if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
-            if u.iter().all(|v| v.is_finite()) {
-                // Verify TRUE residual `||b - K*u|| / ||b||` rather than drifted recursive `r`
-                let mut true_r_sq = 0.0_f64;
-                for i in 0..ndof {
-                    let mut ku_i = 0.0;
-                    for &(c, v) in &csr_cols[i] {
-                        ku_i += v * u[c];
-                    }
-                    let diff = rhs[i] * inv_rhs_norm - ku_i;
-                    true_r_sq += diff * diff;
-                }
-                let true_rel = true_r_sq.sqrt();
-                if true_rel.is_finite() && true_rel <= rel_tol * 5.0 {
-                    for v in &mut u {
-                        *v *= rhs_norm;
-                    }
-                    if u.iter().all(|v| v.is_finite()) {
-                        return Ok((u, it));
-                    }
-                }
-            }
-            return Err(PcgError::NotConverged(it));
-        }
-        let alpha = rz_old / pap;
-        if !alpha.is_finite() {
-            return Err(PcgError::NotConverged(it));
-        }
-        let mut r_norm2 = 0.0;
-        for i in 0..ndof {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_norm2 += r[i] * r[i];
-        }
-        if !r_norm2.is_finite() {
-            return Err(PcgError::NotConverged(it));
-        }
-        if r_norm2.sqrt() < rel_tol {
-            if !u.iter().all(|v| v.is_finite()) {
-                return Err(PcgError::NotConverged(it));
-            }
-            let mut true_r_sq = 0.0_f64;
-            for i in 0..ndof {
-                let mut ku_i = 0.0;
-                for &(c, v) in &csr_cols[i] {
-                    ku_i += v * u[c];
-                }
-                let diff = rhs[i] * inv_rhs_norm - ku_i;
-                true_r_sq += diff * diff;
-            }
-            let true_rel = true_r_sq.sqrt();
-            if true_rel.is_finite() && true_rel <= rel_tol * 5.0 {
-                for v in &mut u {
-                    *v *= rhs_norm;
-                }
-                if u.iter().all(|v| v.is_finite()) {
-                    return Ok((u, it));
-                }
-                return Err(PcgError::NotConverged(it));
-            }
-            for i in 0..ndof {
-                let mut ku_i = 0.0;
-                for &(c, v) in &csr_cols[i] {
-                    ku_i += v * u[c];
-                }
-                r[i] = rhs[i] * inv_rhs_norm - ku_i;
-            }
-            // True-residual restart: MUST reset search direction `p = z` (`beta = 0`) so we never
-            // divide true `rz_new` by tiny drifted `rz_old` (which would blow up `beta ~ 1e8`!).
-            let mut rz_restart = 0.0;
-            for i in 0..ndof {
-                z[i] = r[i] * inv_diag[i];
-                p[i] = z[i];
-                rz_restart += r[i] * z[i];
-            }
-            if !rz_restart.is_finite() || rz_restart < 0.0 {
-                return Err(PcgError::NotConverged(it));
-            }
-            rz_old = rz_restart;
-            continue;
-        }
-        let mut rz_new = 0.0;
-        for i in 0..ndof {
-            z[i] = r[i] * inv_diag[i];
-            rz_new += r[i] * z[i];
-        }
-        if !rz_new.is_finite() || rz_new < 0.0 {
-            return Err(PcgError::NotConverged(it));
-        }
-        let beta = rz_new / rz_old;
-        if !beta.is_finite() {
-            return Err(PcgError::NotConverged(it));
-        }
-        for i in 0..ndof {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz_old = rz_new;
-    }
-
-    Err(PcgError::NotConverged(max_iters))
+    // Validate CSR structure & finiteness for ALL matrix sizes
+    let k_csc = crate::fem_direct::SparseSymCsc::from_sorted_sym_csr(csr_cols)
+        .map_err(|_| PcgError::NotConverged(0))?;
+    let (u, stats) = solve_sparse_spd_csc_with_telemetry(&k_csc, rhs, rel_tol, max_iters, ctx)?;
+    Ok((u, stats.iterations))
 }
 
 /// Computes consistent area-weighted nodal load weights over ONLY exterior boundary triangles
@@ -5339,14 +5311,242 @@ pub struct DiscreteTet10Problem {
     source_mesh_geometry_sha256: String,
 }
 
-/// Solution returned by [`solve_discrete_tet10_problem`], exposing both the full [`FemResult`]
-/// and the raw 3D volume nodal displacements `[ux, uy, uz]` in mm for exact node-level probes.
+/// Linear-system solver telemetry captured during FEM solves (`K * u = rhs`).
+#[derive(Debug, Clone, Default)]
+pub struct LinearSolverStats {
+    pub solver_name: String,
+    pub threads: usize,
+    pub iterations: usize,
+    pub relative_residual: f64,
+    pub nnz_l: usize,
+    pub factor_memory_bytes: usize,
+    pub assembly_ms: f64,
+    pub linear_solve_ms: f64,
+    pub post_ms: f64,
+}
+
+/// Solution returned by [`solve_discrete_tet10_problem`], exposing both the full [`FemResult`],
+/// raw 3D volume nodal displacements `[ux, uy, uz]` in mm, and linear-solver telemetry.
 #[derive(Debug, Clone)]
 pub struct DiscreteTet10Solution {
     pub result: FemResult,
     pub nodal_displacements_mm: Vec<[f64; 3]>,
     pub volume_mesh_sha256: String,
     pub discrete_bc_sha256: String,
+    pub solver_stats: LinearSolverStats,
+}
+
+struct Tet10AssembledCsc {
+    k_csc: crate::fem_direct::SparseSymCsc,
+    rhs: Vec<f64>,
+    elem_gp: Vec<Option<Tet10GaussPoints>>,
+    valid_tets: usize,
+}
+
+/// Zero-HashMap direct nodal-pattern assembly of the upper-triangular global Tet10 stiffness
+/// matrix (`SparseSymCsc`) and constrained RHS vector.
+fn assemble_tet10_upper_csc(
+    problem: &DiscreteTet10Problem,
+    dmat: &[[f64; 6]; 6],
+) -> Result<Tet10AssembledCsc, String> {
+    let num_nodes = problem.node_coords.len();
+    let ndof = num_nodes * 3;
+    let mut node_upper_nbrs: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    let mut node_touched = vec![false; num_nodes];
+    for tet in &problem.tets {
+        for a in 0..10 {
+            let na = tet[a];
+            node_touched[na] = true;
+            for &nb in &tet[a..10] {
+                if na <= nb {
+                    node_upper_nbrs[nb].push(na);
+                } else {
+                    node_upper_nbrs[na].push(nb);
+                }
+            }
+        }
+    }
+    for nbrs in &mut node_upper_nbrs {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+
+    // Build exact upper-triangular DOF-level CSC structure (`row <= col`, sorted ascending)
+    let mut col_ptr = Vec::with_capacity(ndof + 1);
+    col_ptr.push(0);
+    let mut row_idx = Vec::with_capacity(
+        node_upper_nbrs
+            .iter()
+            .map(|v| v.len())
+            .sum::<usize>()
+            .saturating_mul(9),
+    );
+    let mut free_dof_active = vec![false; ndof];
+    for nc in 0..num_nodes {
+        for dc in 0..3 {
+            let col = 3 * nc + dc;
+            if problem.fixed_dof[col] || !node_touched[nc] {
+                row_idx.push(col);
+            } else {
+                free_dof_active[col] = true;
+                for &nr in &node_upper_nbrs[nc] {
+                    if nr < nc {
+                        for dr in 0..3 {
+                            let r = 3 * nr + dr;
+                            if !problem.fixed_dof[r] {
+                                row_idx.push(r);
+                            }
+                        }
+                    } else {
+                        for dr in 0..=dc {
+                            let r = 3 * nc + dr;
+                            if !problem.fixed_dof[r] {
+                                row_idx.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            col_ptr.push(row_idx.len());
+        }
+    }
+    let mut values = vec![0.0_f64; row_idx.len()];
+    for col in 0..ndof {
+        if !free_dof_active[col] {
+            values[col_ptr[col]] = 1.0;
+        }
+    }
+
+    // Assemble element stiffness matrices directly into CSC upper triangle (zero HashMap!)
+    let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(problem.tets.len());
+    let mut valid_tets = 0usize;
+    for tet in &problem.tets {
+        let mut pts = [[0.0_f64; 3]; 10];
+        for a in 0..10 {
+            pts[a] = problem.node_coords[tet[a]];
+        }
+        let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, dmat) else {
+            elem_gp.push(None);
+            continue;
+        };
+        valid_tets += 1;
+        elem_gp.push(Some(gp_data));
+
+        for (a, &na) in tet.iter().enumerate() {
+            for (b, &nb) in tet.iter().enumerate().skip(a) {
+                let (la, lb, nr, nc) = if na <= nb {
+                    (a, b, na, nb)
+                } else {
+                    (b, a, nb, na)
+                };
+                if nr == nc {
+                    // Same node: upper 3x3 diagonal block
+                    for dc in 0..3 {
+                        let col = 3 * nc + dc;
+                        if !free_dof_active[col] {
+                            continue;
+                        }
+                        let col_slice = &row_idx[col_ptr[col]..col_ptr[col + 1]];
+                        let base = col_ptr[col];
+                        for dr in 0..=dc {
+                            let r = 3 * nr + dr;
+                            if !free_dof_active[r] {
+                                continue;
+                            }
+                            let v = ke[3 * la + dr][3 * lb + dc];
+                            if let Ok(off) = col_slice.binary_search(&r) {
+                                values[base + off] += v;
+                            }
+                        }
+                    }
+                } else {
+                    // Distinct nodes nr < nc: 3x3 off-diagonal block
+                    let r0 = 3 * nr;
+                    let all_r_free =
+                        free_dof_active[r0] && free_dof_active[r0 + 1] && free_dof_active[r0 + 2];
+                    for dc in 0..3 {
+                        let col = 3 * nc + dc;
+                        if !free_dof_active[col] {
+                            continue;
+                        }
+                        let base = col_ptr[col];
+                        let col_slice = &row_idx[base..col_ptr[col + 1]];
+                        let ke_col = 3 * lb + dc;
+                        if all_r_free {
+                            if let Ok(off) = col_slice.binary_search(&r0) {
+                                values[base + off] += ke[3 * la][ke_col];
+                                values[base + off + 1] += ke[3 * la + 1][ke_col];
+                                values[base + off + 2] += ke[3 * la + 2][ke_col];
+                            }
+                        } else {
+                            for dr in 0..3 {
+                                let r = r0 + dr;
+                                if !free_dof_active[r] {
+                                    continue;
+                                }
+                                if let Ok(off) = col_slice.binary_search(&r) {
+                                    values[base + off] += ke[3 * la + dr][ke_col];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rhs = problem.rhs.clone();
+    for i in 0..ndof {
+        if !free_dof_active[i] {
+            rhs[i] = 0.0;
+        } else {
+            // Diagonal entry is always the final row index in upper-triangular column `i`
+            let diag = values[col_ptr[i + 1] - 1];
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(format!(
+                    "Ungültige Tet10-Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."
+                ));
+            }
+        }
+    }
+
+    let k_csc = crate::fem_direct::SparseSymCsc {
+        n: ndof,
+        col_ptr,
+        row_idx,
+        values,
+    };
+    Ok(Tet10AssembledCsc {
+        k_csc,
+        rhs,
+        elem_gp,
+        valid_tets,
+    })
+}
+
+/// Assembles the stiffness matrix (`SparseSymCsc` + `FlatSymCsr`) and constrained RHS of a
+/// [`DiscreteTet10Problem`] for direct solver benchmarking and numerical verification.
+/// Returns `(k_csc, k_flat_csr, rhs, assembly_ms)`.
+pub fn assemble_discrete_tet10_linear_system(
+    problem: &DiscreteTet10Problem,
+) -> Result<
+    (
+        crate::fem_direct::SparseSymCsc,
+        crate::fem_direct::FlatSymCsr,
+        Vec<f64>,
+        f64,
+    ),
+    String,
+> {
+    let t0 = Instant::now();
+    let dmat = elasticity_matrix(problem.youngs_modulus_mpa, problem.poissons_ratio);
+    let assembled = assemble_tet10_upper_csc(problem, &dmat)?;
+    if assembled.valid_tets < problem.tets.len() {
+        return Err("Degeneriertes oder invertiertes Tet10-Element bei Assemblierung".into());
+    }
+    let k_csr = crate::fem_direct::FlatSymCsr::from_upper_csc(&assembled.k_csc)?;
+    let assembly_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok((assembled.k_csc, k_csr, assembled.rhs, assembly_ms))
 }
 
 enum Tet10BuildOutcome {
@@ -5775,7 +5975,7 @@ fn solve_discrete_tet10_problem_internal(
     t0: Instant,
     ctx: &crate::job::JobContext,
     probe_eval: Option<VolumeProbeEval<'_>>,
-) -> (FemResult, Vec<[f64; 3]>) {
+) -> (FemResult, Vec<[f64; 3]>, LinearSolverStats) {
     let e_mpa = problem.youngs_modulus_mpa;
     let nu = problem.poissons_ratio;
     let sy_mpa = problem.yield_strength_mpa;
@@ -5786,44 +5986,31 @@ fn solve_discrete_tet10_problem_internal(
 
     let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
-    let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
-    let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(problem.tets.len());
-    let mut valid_tets = 0usize;
-
-    for tet in &problem.tets {
-        let mut pts = [[0.0_f64; 3]; 10];
-        for a in 0..10 {
-            pts[a] = problem.node_coords[tet[a]];
+    let Tet10AssembledCsc {
+        k_csc,
+        rhs,
+        elem_gp,
+        valid_tets,
+    } = match assemble_tet10_upper_csc(problem, &dmat) {
+        Ok(assembled) => assembled,
+        Err(msg) => {
+            return (
+                fail_fem(
+                    FemStatus::NotConverged,
+                    "Conformal Tet10 (Gmsh)",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    msg,
+                    warnings,
+                ),
+                Vec::new(),
+                LinearSolverStats::default(),
+            );
         }
-        if let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, &dmat) {
-            valid_tets += 1;
-            elem_gp.push(Some(gp_data));
-            let mut dofs = [0usize; 30];
-            for a in 0..10 {
-                dofs[3 * a] = 3 * tet[a];
-                dofs[3 * a + 1] = 3 * tet[a] + 1;
-                dofs[3 * a + 2] = 3 * tet[a] + 2;
-            }
-            for i in 0..30 {
-                let ri = dofs[i];
-                if problem.fixed_dof[ri] {
-                    continue;
-                }
-                for j in 0..30 {
-                    let cj = dofs[j];
-                    if problem.fixed_dof[cj] {
-                        continue;
-                    }
-                    let v = ke[i][j];
-                    if v.abs() > 1e-14 {
-                        *rows[ri].entry(cj).or_insert(0.0) += v;
-                    }
-                }
-            }
-        } else {
-            elem_gp.push(None);
-        }
-    }
+    };
 
     if valid_tets < problem.tets.len() {
         return (
@@ -5843,41 +6030,10 @@ fn solve_discrete_tet10_problem_internal(
                 warnings,
             ),
             Vec::new(),
+            LinearSolverStats::default(),
         );
     }
-
-    let mut rhs = problem.rhs.clone();
-    let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
-    let mut inv_diag = vec![1.0_f64; ndof];
-    for i in 0..ndof {
-        if problem.fixed_dof[i] || rows[i].is_empty() {
-            csr_cols.push(vec![(i, 1.0)]);
-            rhs[i] = 0.0;
-            inv_diag[i] = 1.0;
-        } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
-            if !diag.is_finite() || diag <= 0.0 {
-                return (
-                    fail_fem(
-                        FemStatus::NotConverged,
-                        "Conformal Tet10 (Gmsh)",
-                        e_mpa,
-                        nu,
-                        sy_mpa,
-                        mesh.positions.len(),
-                        t0,
-                        format!("Ungültige Tet10-Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."),
-                        warnings,
-                    ),
-                    Vec::new(),
-                );
-            }
-            inv_diag[i] = 1.0 / diag;
-            let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
-            entries.sort_unstable_by_key(|&(c, _)| c);
-            csr_cols.push(entries);
-        }
-    }
+    let assembly_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
 
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
@@ -5894,45 +6050,52 @@ fn solve_discrete_tet10_problem_internal(
                 warnings,
             ),
             Vec::new(),
+            LinearSolverStats::default(),
         );
     }
 
-    let max_iters = ndof.clamp(3000, 12000);
-    let (u, iters) = match solve_pcg_linear_ctx(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters, ctx) {
-        Ok(sol) => sol,
-        Err(PcgError::Cancelled(je)) => {
-            return (
-                fail_fem(
-                    FemStatus::Cancelled,
-                    "Conformal Tet10 (Gmsh)",
-                    e_mpa,
-                    nu,
-                    sy_mpa,
-                    mesh.positions.len(),
-                    t0,
-                    je.to_string(),
-                    warnings,
-                ),
-                Vec::new(),
-            );
-        }
-        Err(PcgError::NotConverged(iters)) => {
-            return (
-                fail_fem(
-                    FemStatus::NotConverged,
-                    "Conformal Tet10 (Gmsh)",
-                    e_mpa,
-                    nu,
-                    sy_mpa,
-                    mesh.positions.len(),
-                    t0,
-                    format!("Tet10 PCG-Solver nach {iters} Iterationen nicht konvergiert."),
-                    warnings,
-                ),
-                Vec::new(),
-            );
-        }
-    };
+    let max_iters = ndof.clamp(4000, 16000);
+    let (u, mut solver_stats) =
+        match solve_sparse_spd_csc_with_telemetry(&k_csc, &rhs, 1e-10, max_iters, ctx) {
+            Ok(sol) => sol,
+            Err(PcgError::Cancelled(je)) => {
+                return (
+                    fail_fem(
+                        FemStatus::Cancelled,
+                        "Conformal Tet10 (Gmsh)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        je.to_string(),
+                        warnings,
+                    ),
+                    Vec::new(),
+                    LinearSolverStats::default(),
+                );
+            }
+            Err(PcgError::NotConverged(iters)) => {
+                return (
+                    fail_fem(
+                        FemStatus::NotConverged,
+                        "Conformal Tet10 (Gmsh)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        format!("Tet10-Solver nach {iters} Iterationen nicht konvergiert."),
+                        warnings,
+                    ),
+                    Vec::new(),
+                    LinearSolverStats::default(),
+                );
+            }
+        };
+    let iters = solver_stats.iterations;
+    solver_stats.assembly_ms = assembly_ms;
+    let t_post = Instant::now();
     let strain_energy_mj: f64 = compute_signed_strain_energy_mj(&rhs, &u);
     if !strain_energy_mj.is_finite() || strain_energy_mj <= 0.0 {
         return (
@@ -5950,6 +6113,7 @@ fn solve_discrete_tet10_problem_internal(
                 warnings,
             ),
             Vec::new(),
+            solver_stats,
         );
     }
     ctx.set_progress(0.85);
@@ -6165,9 +6329,11 @@ fn solve_discrete_tet10_problem_internal(
                 warnings,
             ),
             Vec::new(),
+            solver_stats,
         );
     }
 
+    solver_stats.post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     let res = FemResult {
         status: FemStatus::Valid,
@@ -6202,7 +6368,7 @@ fn solve_discrete_tet10_problem_internal(
         quality: Some(quality),
         integrity: None,
     };
-    (res, nodal_displacements_mm)
+    (res, nodal_displacements_mm, solver_stats)
 }
 
 /// Builds a single-pass [`DiscreteTet10Problem`] by running Gmsh ONCE on `solid` and assembling
@@ -6258,7 +6424,7 @@ pub fn solve_discrete_tet10_problem(
         );
     }
     let t0 = Instant::now();
-    let (result, nodal_displacements_mm) =
+    let (result, nodal_displacements_mm, solver_stats) =
         solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx, None);
     if result.status != FemStatus::Valid {
         return Err(format!(
@@ -6272,6 +6438,7 @@ pub fn solve_discrete_tet10_problem(
         nodal_displacements_mm,
         volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
         discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
+        solver_stats,
     })
 }
 
@@ -6456,7 +6623,7 @@ fn run_conformal_tet10_gmsh(
         volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
         discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
     });
-    let (res, _nodal_disp) =
+    let (res, _nodal_disp, _stats) =
         solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx, probe_eval);
     Ok(res)
 }
@@ -10811,38 +10978,21 @@ pub fn run_modal_analysis_with_context(
     let q = (k + 6).min(2 * k + 4).min(n_free);
     let warnings = asm.warnings;
 
+    let direct_modal_budget = effective_direct_factor_budget_bytes(ctx);
     let cached_ldlt: Option<(
         crate::fem_direct::SparseSymCsc,
-        crate::fem_direct::SparseLdltFactor,
-    )> = if ndof <= 3600 {
-        let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
-        let mut ok_triplets = true;
-        for (r, row) in asm.csr_cols.iter().enumerate() {
-            for &(c, v) in row {
-                if !v.is_finite() || c >= ndof {
-                    ok_triplets = false;
-                    break;
-                }
-                if r <= c && v != 0.0 {
-                    triplets.push((r, c, v));
-                }
-            }
-            if !ok_triplets {
-                break;
-            }
-        }
-        if ok_triplets {
-            crate::fem_direct::SparseSymCsc::try_from_triplets(ndof, &triplets)
+        crate::fem_direct::SupernodalCholeskyFactor,
+    )> = if ndof <= MAX_SUPERNODAL_DIRECT_DOFS && direct_modal_budget > 0 {
+        crate::fem_direct::SparseSymCsc::from_sorted_sym_csr(&asm.csr_cols)
+            .ok()
+            .and_then(|k_csc| {
+                crate::fem_direct::SupernodalCholeskyFactor::factorize_with_budget(
+                    &k_csc,
+                    direct_modal_budget,
+                )
                 .ok()
-                .and_then(|k_csc| {
-                    crate::fem_direct::SparseLdltFactor::factorize(&k_csc)
-                        .ok()
-                        .filter(|f| f.is_spd())
-                        .map(|f| (k_csc, f))
-                })
-        } else {
-            None
-        }
+                .map(|f| (k_csc, f))
+            })
     } else {
         None
     };

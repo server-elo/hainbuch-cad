@@ -4378,11 +4378,109 @@ pub struct CalculixFrdSummary {
     pub max_gap_opening_um: f64,
 }
 
+fn is_calculix_candidate_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "ccx" || low.starts_with("ccx_") || low.starts_with("ccx-") || low.starts_with("ccx.")
+}
+
+fn calculix_candidate_priority(path: &Path) -> u8 {
+    // Prefer native executables ahead of `.cmd` / `.bat` shims (e.g. conda-forge / Scoop wrappers).
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("exe") => 0,
+        Some("cmd") => 1,
+        Some("bat") => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_calculix_executable_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("cmd")
+            || e.eq_ignore_ascii_case("bat")
+    })
+}
+
+fn select_best_calculix_candidate(mut matches: Vec<PathBuf>) -> Option<PathBuf> {
+    // Prefer native `.exe` ahead of `.cmd`/`.bat` shims, then highest version descending
+    // (e.g. ccx_2.23 > ccx_2.22 > ccx_2.21).
+    matches.sort_by(|a, b| {
+        calculix_candidate_priority(a)
+            .cmp(&calculix_candidate_priority(b))
+            .then_with(|| b.file_name().cmp(&a.file_name()))
+    });
+    matches.into_iter().next()
+}
+
+fn parse_require_ccx_flag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+/// Returns `true` when `HAINBUCH_REQUIRE_CCX` is set to `"1"` (or `"true"` / `"yes"`),
+/// requiring live CalculiX (`ccx`) independent-solver verification instead of optional skipping.
+pub fn calculix_required_by_env() -> bool {
+    std::env::var("HAINBUCH_REQUIRE_CCX")
+        .ok()
+        .is_some_and(|v| parse_require_ccx_flag(&v))
+}
+
+/// Formats the standardized skip notice emitted whenever an optional live-CalculiX test is skipped
+/// because `ccx` is not installed and `HAINBUCH_REQUIRE_CCX` is not enabled.
+pub fn format_calculix_optional_skip_notice(test_name: &str) -> String {
+    format!(
+        "[SKIPPED_OPTIONAL_CCX] {test_name}: CalculiX binary not installed; independent solver check NOT executed (set HAINBUCH_REQUIRE_CCX=1 to require)"
+    )
+}
+
+/// Deterministic, side-effect-free evaluation of the live-CalculiX test gate.
+///
+/// Accepts `(test_name, require_ccx, found)` explicitly so unit tests can verify fail-closed
+/// behavior without mutating process-wide environment variables across parallel test threads.
+pub fn evaluate_calculix_test_gate(
+    test_name: &str,
+    require_ccx: bool,
+    found: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    match found {
+        Some(path) => Ok(Some(path)),
+        None if require_ccx => Err(format!(
+            "{test_name}: HAINBUCH_REQUIRE_CCX=1 set, but CalculiX (ccx) binary was not found — independent solver validation CANNOT be skipped!"
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Resolves the live CalculiX (`ccx`) binary for independent-solver validation tests.
+///
+/// - When `ccx` is found: returns `Ok(Some(path))`.
+/// - When `HAINBUCH_REQUIRE_CCX=1` is set and `ccx` is missing: returns `Err(...)` (fail-closed).
+/// - When `HAINBUCH_REQUIRE_CCX` is unset/`0` and `ccx` is missing: emits an unmistakable
+///   `[SKIPPED_OPTIONAL_CCX]` notice to `stderr` and returns `Ok(None)`.
+pub fn resolve_calculix_for_test(test_name: &str) -> Result<Option<PathBuf>, String> {
+    let res = evaluate_calculix_test_gate(
+        test_name,
+        calculix_required_by_env(),
+        find_calculix_binary(),
+    );
+    if matches!(res, Ok(None)) {
+        eprintln!("{}", format_calculix_optional_skip_notice(test_name));
+    }
+    res
+}
+
 /// Locates an installed or bundled CalculiX (`ccx`) solver binary by checking:
-/// 1. `HAINBUCH_CCX_BIN` environment variable
+/// 1. `HAINBUCH_CCX_BIN` environment variable (fail-closed when set to a non-blank path)
 /// 2. Sibling directories next to `current_exe()` (e.g. `Hainbuch CAD.app/Contents/MacOS/ccx`,
 ///    Windows `<install_dir>\ccx.exe`, Linux `<prefix>/bin/ccx`)
-/// 3. `PATH` (`ccx`, `ccx_MT`, `ccx_2.23`, `ccx_2.22`, `ccx_2.21`, and any `ccx*` in descending version order)
+/// 3. `PATH` (`ccx`, `ccx_MT`, `ccx_2.23`, `ccx_2.22`, `ccx_2.21`, Windows `.exe`/`.cmd`/`.bat` shims,
+///    and any `ccx*` candidate in native-first / descending version order)
 /// 4. Standard Homebrew / Unix install directories (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`).
 pub fn find_calculix_binary() -> Option<PathBuf> {
     let is_exec_file = |p: &Path| -> bool {
@@ -4398,9 +4496,7 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
         }
         #[cfg(windows)]
         {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            is_windows_calculix_executable_path(p)
         }
         #[cfg(all(not(unix), not(windows)))]
         {
@@ -4409,20 +4505,24 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
     };
 
     if let Some(env_bin) = std::env::var_os("HAINBUCH_CCX_BIN") {
-        let p = PathBuf::from(env_bin);
-        if is_exec_file(&p) {
-            return Some(p);
+        let is_blank = env_bin.to_str().is_some_and(|s| s.trim().is_empty());
+        if !env_bin.is_empty() && !is_blank {
+            let p = PathBuf::from(env_bin);
+            return is_exec_file(&p).then_some(p);
         }
     }
 
     #[cfg(windows)]
-    const CANDIDATE_NAMES: [&str; 6] = [
+    const CANDIDATE_NAMES: [&str; 9] = [
         "ccx.exe",
         "ccx_MT.exe",
         "ccx_2.23.exe",
         "ccx_2.22.exe",
         "ccx_2.21.exe",
-        "ccx",
+        "ccx.cmd",
+        "ccx.bat",
+        "ccx_MT.cmd",
+        "ccx_MT.bat",
     ];
     #[cfg(not(windows))]
     const CANDIDATE_NAMES: [&str; 5] = ["ccx", "ccx_MT", "ccx_2.23", "ccx_2.22", "ccx_2.21"];
@@ -4435,19 +4535,17 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
             }
         }
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut matches: Vec<PathBuf> = rd
+            let matches: Vec<PathBuf> = rd
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
                 .filter(|p| {
                     is_exec_file(p)
                         && p.file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|s| s.starts_with("ccx"))
+                            .is_some_and(is_calculix_candidate_name)
                 })
                 .collect();
-            // Descending sort picks highest version first (e.g. ccx_2.23 > ccx_2.22 > ccx_2.21)
-            matches.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-            if let Some(found) = matches.into_iter().next() {
+            if let Some(found) = select_best_calculix_candidate(matches) {
                 return Some(found);
             }
         }
@@ -5581,7 +5679,10 @@ mod tests {
         );
 
         // 4. Live native CalculiX (`ccx`) execution on BOTH single-part and multi-body decks!
-        if let Some(ccx_bin) = find_calculix_binary() {
+        if let Some(ccx_bin) =
+            resolve_calculix_for_test("calculix_single_and_multibody_decks_pass_strict_validator")
+                .unwrap_or_else(|e| panic!("{e}"))
+        {
             eprintln!("Running live CalculiX solver at: {}", ccx_bin.display());
 
             let single_res =
@@ -6011,8 +6112,14 @@ mod tests {
             "3-body deck validation errors: {:?}",
             validate_calculix_inp(&txt_stack)
         );
-        // If live ccx is installed, verify the 3-body multi-contact deck solves cleanly!
-        if find_calculix_binary().is_some() {
+        // Verify the 3-body multi-contact deck solves cleanly with live ccx
+        // (mandatory when HAINBUCH_REQUIRE_CCX=1; unmistakable optional skip notice otherwise).
+        if resolve_calculix_for_test(
+            "calculix_multibody_strict_contact_rejects_separated_bodies_and_couples_3body_stack",
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .is_some()
+        {
             let solve = run_calculix_solver(&tmp_stack, 120).expect("run live ccx on 3-body stack");
             assert!(
                 solve.converged && solve.exit_code == 0,
@@ -6094,5 +6201,130 @@ mod tests {
             "Half-overlapping 40x40 blocks must measure ~800 mm^2 2D polygon overlap, got {:.1} mm^2",
             rep_part.contact_overlap_area_mm2
         );
+    }
+
+    #[test]
+    fn calculix_require_ccx_gate_fails_closed_when_required_and_marks_optional_skip() {
+        // 1. Fail-closed when HAINBUCH_REQUIRE_CCX=1 and binary is absent
+        let err = evaluate_calculix_test_gate("unit_live_ccx_gate", true, None)
+            .expect_err("require_ccx=true with missing ccx MUST fail closed");
+        assert!(
+            err.contains("HAINBUCH_REQUIRE_CCX=1 set, but CalculiX (ccx) binary was not found"),
+            "unexpected fail-closed message: {err}"
+        );
+        assert!(
+            err.contains("independent solver validation CANNOT be skipped"),
+            "fail-closed message must explain independent solver validation cannot skip: {err}"
+        );
+        assert!(
+            err.contains("unit_live_ccx_gate"),
+            "fail-closed message must identify test name: {err}"
+        );
+
+        // 2. Honest optional skip when HAINBUCH_REQUIRE_CCX is disabled and binary is absent
+        let opt = evaluate_calculix_test_gate("unit_live_ccx_gate", false, None)
+            .expect("require_ccx=false with missing ccx should return Ok(None)");
+        assert!(opt.is_none());
+        let notice = format_calculix_optional_skip_notice("unit_live_ccx_gate");
+        assert!(
+            notice.contains("[SKIPPED_OPTIONAL_CCX] unit_live_ccx_gate:"),
+            "optional skip notice must use standardized banner: {notice}"
+        );
+        assert!(
+            notice.contains("HAINBUCH_REQUIRE_CCX=1"),
+            "optional skip notice must document HAINBUCH_REQUIRE_CCX=1: {notice}"
+        );
+
+        // 3. Present binary always resolves to Ok(Some(path)) regardless of require flag
+        let sample_bin = PathBuf::from("/opt/homebrew/bin/ccx_2.23");
+        assert_eq!(
+            evaluate_calculix_test_gate("unit_live_ccx_gate", true, Some(sample_bin.clone())),
+            Ok(Some(sample_bin.clone()))
+        );
+        assert_eq!(
+            evaluate_calculix_test_gate("unit_live_ccx_gate", false, Some(sample_bin.clone())),
+            Ok(Some(sample_bin))
+        );
+
+        // 4. Env flag parsing truth table
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "Yes"] {
+            assert!(
+                parse_require_ccx_flag(truthy),
+                "expected '{truthy}' to require ccx"
+            );
+        }
+        for falsy in ["", " ", "0", "false", "no", "optional"] {
+            assert!(
+                !parse_require_ccx_flag(falsy),
+                "expected '{falsy}' not to require ccx"
+            );
+        }
+    }
+
+    #[test]
+    fn calculix_windows_binary_and_shim_discovery_prefers_exe_over_cmd_and_bat() {
+        // Windows executable check accepts native .exe plus conda-forge / wrapper .cmd and .bat shims
+        for valid in [
+            "ccx.exe",
+            "CCX_MT.EXE",
+            "ccx_2.21.exe",
+            "ccx.cmd",
+            "ccx.CMD",
+            "ccx.bat",
+            "ccx_MT.BAT",
+        ] {
+            assert!(
+                is_windows_calculix_executable_path(Path::new(valid)),
+                "expected Windows executable/shim path to be accepted: {valid}"
+            );
+        }
+        for invalid in ["ccx", "ccx.dll", "ccx.txt", "ccx.inp"] {
+            assert!(
+                !is_windows_calculix_executable_path(Path::new(invalid)),
+                "expected non-executable Windows path to be rejected: {invalid}"
+            );
+        }
+
+        // Candidate filename matching (case-insensitive, excludes unrelated converters)
+        for valid in [
+            "ccx",
+            "ccx.exe",
+            "ccx_MT.exe",
+            "ccx_2.23",
+            "ccx_2.23.exe",
+            "ccx-2.22.exe",
+            "CCX_2.21.EXE",
+            "ccx.cmd",
+            "ccx.bat",
+        ] {
+            assert!(
+                is_calculix_candidate_name(valid),
+                "expected candidate filename to match: {valid}"
+            );
+        }
+        for invalid in ["ccx2paraview", "gmsh.exe", "not_ccx.exe"] {
+            assert!(
+                !is_calculix_candidate_name(invalid),
+                "expected unrelated filename to be ignored: {invalid}"
+            );
+        }
+
+        // Priority ordering: native .exe beats .cmd/.bat shims, and higher versions win within class
+        let best_exe = select_best_calculix_candidate(vec![
+            PathBuf::from("C:/env/Scripts/ccx_2.23.bat"),
+            PathBuf::from("C:/env/Scripts/ccx_2.23.cmd"),
+            PathBuf::from("C:/env/Library/bin/ccx_2.21.exe"),
+            PathBuf::from("C:/env/Library/bin/ccx_2.22.exe"),
+        ]);
+        assert_eq!(
+            best_exe,
+            Some(PathBuf::from("C:/env/Library/bin/ccx_2.22.exe"))
+        );
+
+        let best_shim = select_best_calculix_candidate(vec![
+            PathBuf::from("C:/env/Scripts/ccx.bat"),
+            PathBuf::from("C:/env/Scripts/ccx.cmd"),
+        ]);
+        assert_eq!(best_shim, Some(PathBuf::from("C:/env/Scripts/ccx.cmd")));
     }
 }

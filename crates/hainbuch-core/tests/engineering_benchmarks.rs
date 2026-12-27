@@ -3435,7 +3435,7 @@ fn bench30_v14_independent_physics_cross_verification() {
         inspect_brep_metrology, inspect_brep_metrology_adaptive, Iso14253Zone, MetrologyStatus,
     };
     use hainbuch_core::tolerance_scan::{
-        find_calculix_binary, run_calculix_solver, validate_calculix_inp,
+        resolve_calculix_for_test, run_calculix_solver, validate_calculix_inp,
     };
     use std::fmt::Write as _;
 
@@ -3565,7 +3565,10 @@ fn bench30_v14_independent_physics_cross_verification() {
     );
 
     // Cross-verify against live external CalculiX (`ccx`) on the EXACT same C3D4 mesh, BCs, and loads!
-    if find_calculix_binary().is_some() {
+    if resolve_calculix_for_test("bench30_v14_independent_physics_cross_verification")
+        .unwrap_or_else(|e| panic!("{e}"))
+        .is_some()
+    {
         let mut inp = String::with_capacity(64 * 1024);
         let _ = writeln!(inp, "*HEADING");
         let _ = writeln!(

@@ -55,6 +55,22 @@ jobs:
             gmsh \
             calculix-ccx
 
+      - name: Verify Gmsh & CalculiX Solvers (Linux Release Gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          which gmsh
+          gmsh --version
+          CCX_PATH="$(which ccx)"
+          echo "Verified Linux CalculiX binary: $CCX_PATH"
+          CCX_VER="$("$CCX_PATH" -v 2>&1 || true)"
+          echo "$CCX_VER"
+          if ! grep -qi "Version" <<< "$CCX_VER"; then
+            echo "::error::Linux CalculiX binary '$CCX_PATH' did not report a version string"
+            exit 1
+          fi
+          echo "HAINBUCH_CCX_BIN=$CCX_PATH" >> "$GITHUB_ENV"
+
       - name: Setup Rust stable (clippy & rustfmt)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,7 +93,9 @@ jobs:
       - name: Independent Validation Lab, TNP Sequences, Geometry Corpus & Engineering Benchmarks Gate
         env:
           HAINBUCH_REQUIRE_GMSH: "1"
+          HAINBUCH_REQUIRE_CCX: "1"
         run: |
+          cargo test -p hainbuch-core --lib -- tolerance_scan::tests::calculix_
           cargo test -p hainbuch-core --test tnp_edit_sequences
           cargo test -p hainbuch-core --test independent_validation_lab
           cargo test -p hainbuch-core --test geometry_regression_corpus

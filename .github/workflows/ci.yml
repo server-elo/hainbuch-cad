@@ -117,7 +117,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             /tmp/test_cancel_safety_asan
 
-  # Phase 2: Cross-platform runtime test execution (100% workspace tests + mandatory Gmsh)
+  # Phase 2: Cross-platform runtime test execution (100% workspace tests + mandatory Gmsh + mandatory Linux/Windows CalculiX)
   # Runs in --release (opt-level=3, strict release benchmark thresholds) with parallel test-binary
   # codegen and symbols retained for CI backtraces, isolated from production LTO release builds.
   test:
@@ -153,6 +153,41 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install opencascade gmsh
 
+      - name: Report Optional macOS CalculiX Fallback Status
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          which gmsh
+          gmsh --version
+          CCX_FOUND=""
+          if command -v ccx >/dev/null 2>&1; then
+            CCX_FOUND="$(command -v ccx)"
+          else
+            shopt -s nullglob
+            for cand in /opt/homebrew/bin/ccx /opt/homebrew/bin/ccx_MT /opt/homebrew/bin/ccx_* /usr/local/bin/ccx /usr/local/bin/ccx_*; do
+              if [[ -f "$cand" && -x "$cand" ]]; then
+                CCX_FOUND="$cand"
+              fi
+            done
+          fi
+          if [[ -n "$CCX_FOUND" ]]; then
+            CCX_VER="$("$CCX_FOUND" -v 2>&1 | tr '\r\n' ' ' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g' || true)"
+            echo "Optional macOS CalculiX binary detected: $CCX_FOUND ($CCX_VER)"
+            {
+              echo "### macOS Solver Gate Status"
+              echo "- **Gmsh (mandatory, \`HAINBUCH_REQUIRE_GMSH=1\`):** \`$(which gmsh)\` (executed)"
+              echo "- **CalculiX (optional on hosted macOS, \`HAINBUCH_REQUIRE_CCX=0\`):** Executed via \`$CCX_FOUND\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::[OPTIONAL_MACOS_CCX_SKIPPED] Hosted macOS runner has no preinstalled CalculiX binary because Homebrew formula costerwi/calculix/calculix-ccx publishes no macOS bottle (bottle: false); live-CalculiX checks will emit [SKIPPED_OPTIONAL_CCX] with HAINBUCH_REQUIRE_CCX=0. Mandatory live-CalculiX validation (HAINBUCH_REQUIRE_CCX=1) is enforced on Linux (ubuntu-latest) and Windows (windows-latest)."
+            {
+              echo "### macOS Solver Gate Status"
+              echo "- **Gmsh (mandatory, \`HAINBUCH_REQUIRE_GMSH=1\`):** \`$(which gmsh)\` (executed)"
+              echo "- **CalculiX (optional on hosted macOS, \`HAINBUCH_REQUIRE_CCX=0\`):** **SKIPPED** — \`costerwi/calculix/calculix-ccx\` provides no macOS Homebrew bottle; do NOT conflate optional macOS fallback with the mandatory \`HAINBUCH_REQUIRE_CCX=1\` live-CalculiX gate enforced on Linux and Windows."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Install OpenCASCADE, Gmsh & CalculiX (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -166,6 +201,23 @@ jobs:
             libgtk-3-dev \
             gmsh \
             calculix-ccx
+
+      - name: Verify Gmsh & CalculiX Solvers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          which gmsh
+          gmsh --version
+          CCX_PATH="$(which ccx)"
+          echo "Verified Linux CalculiX binary: $CCX_PATH"
+          CCX_VER="$("$CCX_PATH" -v 2>&1 || true)"
+          echo "$CCX_VER"
+          if ! grep -qi "Version" <<< "$CCX_VER"; then
+            echo "::error::Linux CalculiX binary '$CCX_PATH' did not report a version string"
+            exit 1
+          fi
+          echo "HAINBUCH_CCX_BIN=$CCX_PATH" >> "$GITHUB_ENV"
 
       - name: Install OpenCASCADE, Gmsh & CalculiX (Windows)
         if: runner.os == 'Windows'
@@ -198,9 +250,85 @@ jobs:
             }
           }
 
-      - name: Run Full Workspace Tests (--release, Mandatory Gmsh Tet4/Tet10)
+      - name: Verify Gmsh & CalculiX Solvers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $gmshCmd = Get-Command gmsh -ErrorAction Stop
+          Write-Host "Verified Windows Gmsh binary: $($gmshCmd.Source)"
+          & $gmshCmd.Source --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "gmsh --version failed with exit code $LASTEXITCODE"
+          }
+
+          $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
+          $searchDirs = @(
+            (Join-Path $envRoot "Library\bin"),
+            (Join-Path $envRoot "Library\mingw-w64\bin"),
+            (Join-Path $envRoot "Library\usr\bin"),
+            (Join-Path $envRoot "bin"),
+            (Join-Path $envRoot "Scripts"),
+            $envRoot
+          )
+          $ccxPath = $null
+          foreach ($name in @("ccx.exe", "ccx_MT.exe", "ccx.cmd", "ccx.bat")) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($cmd -and (Test-Path $cmd.Source)) {
+              $ccxPath = $cmd.Source
+              break
+            }
+          }
+          if (-not $ccxPath) {
+            foreach ($dir in $searchDirs) {
+              if (Test-Path $dir) {
+                $cand = Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue |
+                  Where-Object {
+                    $_.Name -match '^ccx([._-].*)?\.(exe|cmd|bat)$'
+                  } |
+                  Sort-Object @{Expression = { if ($_.Extension -ieq '.exe') { 0 } else { 1 } }}, @{Expression = { $_.Name }; Descending = $true } |
+                  Select-Object -First 1
+                if ($cand) {
+                  $ccxPath = $cand.FullName
+                  break
+                }
+              }
+            }
+          }
+          if (-not $ccxPath) {
+            Write-Error "CalculiX binary (ccx.exe / ccx*.exe / .cmd / .bat) was NOT found in PATH or conda-forge occt-env; mandatory HAINBUCH_REQUIRE_CCX=1 gate cannot proceed."
+            exit 1
+          }
+          Write-Host "Verified Windows CalculiX binary: $ccxPath"
+          $ccxDir = Split-Path -Parent $ccxPath
+          if ($ccxDir -and (Test-Path $ccxDir)) {
+            echo $ccxDir >> $env:GITHUB_PATH
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ccxVer = (& $ccxPath -v 2>&1 | Out-String).Trim()
+          $ccxRc = $LASTEXITCODE
+          Write-Host $ccxVer
+          if ($ccxVer -notmatch 'Version') {
+            Write-Error "Windows CalculiX binary '$ccxPath' did not report a version string (exit=$ccxRc)"
+            exit 1
+          }
+          echo "HAINBUCH_CCX_BIN=$ccxPath" >> $env:GITHUB_ENV
+
+      - name: Run Full Workspace Tests (--release, Mandatory Gmsh + Mandatory Live CalculiX)
+        if: runner.os != 'macOS'
         env:
           HAINBUCH_REQUIRE_GMSH: "1"
+          HAINBUCH_REQUIRE_CCX: "1"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+        run: cargo test --release --workspace --no-fail-fast
+
+      - name: Run Full Workspace Tests (--release, Mandatory Gmsh, Honest Optional macOS CalculiX)
+        if: runner.os == 'macOS'
+        env:
+          HAINBUCH_REQUIRE_GMSH: "1"
+          HAINBUCH_REQUIRE_CCX: "0"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_STRIP: "none"

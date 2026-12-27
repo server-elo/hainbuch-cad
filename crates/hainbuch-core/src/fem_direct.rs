@@ -36,6 +36,73 @@ impl SparseSymCsc {
         Ok(Self::from_triplets(n, triplets))
     }
 
+    /// Builds a symmetric upper-triangular CSC matrix directly from symmetric CSR rows
+    /// (`csr_cols[r]` sorted by column), validating bounds and finiteness in two linear passes.
+    pub fn from_sorted_sym_csr(csr_cols: &[Vec<(usize, f64)>]) -> Result<Self, String> {
+        let n = csr_cols.len();
+        let mut col_counts = vec![0usize; n];
+        let mut needs_fallback = false;
+        for (r, row) in csr_cols.iter().enumerate() {
+            let mut prev_c: Option<usize> = None;
+            for &(c, v) in row {
+                if c >= n {
+                    return Err(format!(
+                        "Ungültiger CSR-Spaltenindex ({r}, {c}) außerhalb 0..{n}"
+                    ));
+                }
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Nicht-endlicher Matrixeintrag ({r}, {c}) = {v} in SparseSymCsc"
+                    ));
+                }
+                if let Some(pc) = prev_c {
+                    if c <= pc {
+                        needs_fallback = true;
+                    }
+                }
+                prev_c = Some(c);
+                if r <= c && (v != 0.0 || r == c) {
+                    col_counts[c] += 1;
+                }
+            }
+        }
+        if needs_fallback {
+            let mut triplets = Vec::with_capacity(n.saturating_mul(16));
+            for (r, row) in csr_cols.iter().enumerate() {
+                for &(c, v) in row {
+                    if r <= c && (v != 0.0 || r == c) {
+                        triplets.push((r, c, v));
+                    }
+                }
+            }
+            return Self::try_from_triplets(n, &triplets);
+        }
+        let mut col_ptr = vec![0usize; n + 1];
+        for j in 0..n {
+            col_ptr[j + 1] = col_ptr[j] + col_counts[j];
+        }
+        let nnz = col_ptr[n];
+        let mut row_idx = vec![0usize; nnz];
+        let mut values = vec![0.0_f64; nnz];
+        let mut next = col_ptr[..n].to_vec();
+        for (r, row) in csr_cols.iter().enumerate() {
+            for &(c, v) in row {
+                if r <= c && (v != 0.0 || r == c) {
+                    let pos = next[c];
+                    row_idx[pos] = r;
+                    values[pos] = v;
+                    next[c] = pos + 1;
+                }
+            }
+        }
+        Ok(Self {
+            n,
+            col_ptr,
+            row_idx,
+            values,
+        })
+    }
+
     /// Builds a symmetric upper-triangular CSC matrix from COO triplets `(row, col, val)`,
     /// automatically summing duplicate entries and mirroring lower-triangle inputs into `row <= col`.
     pub fn from_triplets(n: usize, triplets: &[(usize, usize, f64)]) -> Self {
@@ -127,6 +194,69 @@ impl SparseSymCsc {
         y
     }
 
+    /// Computes exact 106-bit compensated residual `r = rhs - A * u` using error-free
+    /// `TwoProd` (hardware FMA) and `TwoSum` transformations, returning `(r, rel_residual)`.
+    /// Eliminates catastrophic cancellation in `K * u` on high-condition-number FEM beams.
+    pub fn residual_compensated(&self, u: &[f64], rhs: &[f64]) -> (Vec<f64>, f64) {
+        let n = self.n;
+        let mut r = vec![0.0_f64; n];
+        if u.len() < n || rhs.len() < n || self.col_ptr.len() < n + 1 {
+            return (r, f64::INFINITY);
+        }
+        let max_len = self.row_idx.len().min(self.values.len());
+        let mut y_hi = vec![0.0_f64; n];
+        let mut y_lo = vec![0.0_f64; n];
+        for j in 0..n {
+            let start = self.col_ptr[j];
+            let end = self.col_ptr[j + 1];
+            if start > end || end > max_len {
+                continue;
+            }
+            let uj = u[j];
+            let mut acc_hi = y_hi[j];
+            let mut acc_lo = y_lo[j];
+            for idx in start..end {
+                let i = self.row_idx[idx];
+                if i >= n {
+                    continue;
+                }
+                let v = self.values[idx];
+                let (p1, e1) = two_prod_f64(v, uj);
+                if i == j {
+                    let (s, e2) = two_sum_f64(acc_hi, p1);
+                    acc_hi = s;
+                    acc_lo += e1 + e2;
+                } else {
+                    let (s_i, e_i) = two_sum_f64(y_hi[i], p1);
+                    y_hi[i] = s_i;
+                    y_lo[i] += e1 + e_i;
+
+                    let (p2, e2p) = two_prod_f64(v, u[i]);
+                    let (s_j, e_j) = two_sum_f64(acc_hi, p2);
+                    acc_hi = s_j;
+                    acc_lo += e2p + e_j;
+                }
+            }
+            y_hi[j] = acc_hi;
+            y_lo[j] = acc_lo;
+        }
+        let mut r_sq = 0.0_f64;
+        let mut b_sq = 0.0_f64;
+        for i in 0..n {
+            let (d_hi, d_lo) = two_sum_f64(rhs[i], -y_hi[i]);
+            let ri = d_hi + (d_lo - y_lo[i]);
+            r[i] = ri;
+            r_sq += ri * ri;
+            b_sq += rhs[i] * rhs[i];
+        }
+        let rel = if b_sq > 0.0 {
+            (r_sq / b_sq).sqrt()
+        } else {
+            r_sq.sqrt()
+        };
+        (r, rel)
+    }
+
     /// Computes Reverse Cuthill-McKee (RCM) bandwidth-reducing permutation `perm` (`old = perm[new]`).
     pub fn rcm_permutation(&self) -> Vec<usize> {
         let n = self.n;
@@ -177,6 +307,598 @@ impl SparseSymCsc {
         order
     }
 
+    /// Computes an Approximate Minimum Degree (AMD, Amestoy-Davis-Duff) fill-reducing permutation
+    /// `perm` (`old = perm[new]`) on the compressed supervariable graph (automatically collapsing
+    /// identical-adjacency 3-DOF FEM nodes and isolating zero-degree Dirichlet DOFs first).
+    pub fn amd_permutation(&self) -> Vec<usize> {
+        let n = self.n;
+        if n <= 2 || self.validate_structure().is_err() {
+            return (0..n).collect();
+        }
+
+        // 1. Build flat sorted undirected adjacency CSR (two linear passes; zero Vec<Vec> churn)
+        let mut deg_raw = vec![0usize; n];
+        let mut needs_sort = false;
+        for j in 0..n {
+            let mut prev_i: Option<usize> = None;
+            for &i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
+                if let Some(pi) = prev_i {
+                    if i <= pi {
+                        needs_sort = true;
+                    }
+                }
+                prev_i = Some(i);
+                if i < j {
+                    deg_raw[i] += 1;
+                    deg_raw[j] += 1;
+                }
+            }
+        }
+        let mut adj_ptr = vec![0usize; n + 1];
+        let mut isolated = Vec::new();
+        for i in 0..n {
+            if deg_raw[i] == 0 {
+                isolated.push(i);
+            }
+            adj_ptr[i + 1] = adj_ptr[i] + deg_raw[i];
+        }
+        if isolated.len() == n {
+            return isolated;
+        }
+        let mut adj_idx = vec![0usize; adj_ptr[n]];
+        let mut next_adj = adj_ptr[..n].to_vec();
+        for j in 0..n {
+            for &i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
+                if i < j {
+                    let pi = next_adj[i];
+                    adj_idx[pi] = j;
+                    next_adj[i] = pi + 1;
+                    let pj = next_adj[j];
+                    adj_idx[pj] = i;
+                    next_adj[j] = pj + 1;
+                }
+            }
+        }
+        if needs_sort {
+            // Fallback for manually built unsorted CSC inputs
+            let mut new_ptr = Vec::with_capacity(n + 1);
+            let mut new_idx = Vec::with_capacity(adj_idx.len());
+            new_ptr.push(0);
+            for i in 0..n {
+                let s = &mut adj_idx[adj_ptr[i]..adj_ptr[i + 1]];
+                s.sort_unstable();
+                let mut prev = usize::MAX;
+                for &v in s.iter() {
+                    if v != prev {
+                        new_idx.push(v);
+                        prev = v;
+                    }
+                }
+                new_ptr.push(new_idx.len());
+            }
+            adj_ptr = new_ptr;
+            adj_idx = new_idx;
+        }
+
+        // 2. Stage-0 structural supervariable compression (flat sort, zero HashMap/SipHash)
+        let closed_adj_equal = |u: usize, v: usize, ptr: &[usize], idx: &[usize]| -> bool {
+            let au = &idx[ptr[u]..ptr[u + 1]];
+            let av = &idx[ptr[v]..ptr[v + 1]];
+            if au.len() != av.len() {
+                return false;
+            }
+            let mut iu = 0usize;
+            let mut iv = 0usize;
+            let mut used_u = false;
+            let mut used_v = false;
+            let total = au.len() + 1;
+            for _ in 0..total {
+                let nu = if !used_u && (iu == au.len() || u < au[iu]) {
+                    used_u = true;
+                    u
+                } else if iu < au.len() {
+                    let x = au[iu];
+                    iu += 1;
+                    x
+                } else {
+                    return false;
+                };
+                let nv = if !used_v && (iv == av.len() || v < av[iv]) {
+                    used_v = true;
+                    v
+                } else if iv < av.len() {
+                    let x = av[iv];
+                    iv += 1;
+                    x
+                } else {
+                    return false;
+                };
+                if nu != nv {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let active_count = n.saturating_sub(isolated.len());
+        let mut keys: Vec<(usize, u64, usize)> = Vec::with_capacity(active_count);
+        for u in 0..n {
+            let nbrs = &adj_idx[adj_ptr[u]..adj_ptr[u + 1]];
+            if nbrs.is_empty() {
+                continue;
+            }
+            let mut h_sum = splitmix64(u as u64);
+            let mut h_xor = h_sum;
+            for &v in nbrs {
+                let hv = splitmix64(v as u64);
+                h_sum = h_sum.wrapping_add(hv);
+                h_xor ^= hv;
+            }
+            keys.push((nbrs.len(), h_sum ^ h_xor.rotate_left(17), u));
+        }
+        keys.sort_unstable();
+
+        let mut sv_of = vec![usize::MAX; n];
+        let mut sv_members: Vec<Vec<usize>> = Vec::with_capacity(active_count / 3 + 16);
+        let mut ki = 0usize;
+        while ki < keys.len() {
+            let mut kj = ki + 1;
+            while kj < keys.len() && keys[kj].0 == keys[ki].0 && keys[kj].1 == keys[ki].1 {
+                kj += 1;
+            }
+            let group_start_sv = sv_members.len();
+            for &(_, _, u) in &keys[ki..kj] {
+                let mut matched_sv: Option<usize> = None;
+                for (sv_idx, members) in sv_members.iter().enumerate().skip(group_start_sv) {
+                    if let Some(&rep) = members.first() {
+                        if closed_adj_equal(u, rep, &adj_ptr, &adj_idx) {
+                            matched_sv = Some(sv_idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(sv) = matched_sv {
+                    sv_of[u] = sv;
+                    sv_members[sv].push(u);
+                } else {
+                    let sv = sv_members.len();
+                    sv_of[u] = sv;
+                    sv_members.push(vec![u]);
+                }
+            }
+            ki = kj;
+        }
+
+        let n_sv = sv_members.len();
+        let total_active_dofs = active_count;
+        let mut nv: Vec<usize> = sv_members.iter().map(|m| m.len()).collect();
+        let mut v_list: Vec<Vec<usize>> = vec![Vec::new(); n_sv];
+        let mut mark_sv = vec![usize::MAX; n_sv];
+        for sv in 0..n_sv {
+            let Some(&rep) = sv_members[sv].first() else {
+                continue;
+            };
+            mark_sv[sv] = sv;
+            for &nbr in &adj_idx[adj_ptr[rep]..adj_ptr[rep + 1]] {
+                let nsv = sv_of[nbr];
+                if nsv < n_sv && mark_sv[nsv] != sv {
+                    mark_sv[nsv] = sv;
+                    v_list[sv].push(nsv);
+                }
+            }
+        }
+
+        // 3. Quotient-Graph AMD (Amestoy-Davis-Duff) with approximate external degree & merging
+        let mut e_list: Vec<Vec<usize>> = vec![Vec::new(); n_sv];
+        let mut elem_vars: Vec<Vec<usize>> = vec![Vec::new(); n_sv];
+        let mut elem_weight: Vec<usize> = vec![0; n_sv];
+        let mut absorbed = vec![false; n_sv];
+        let mut active = vec![true; n_sv];
+        let mut merged_into = vec![usize::MAX; n_sv];
+
+        let max_deg = total_active_dofs;
+        let mut deg = vec![0usize; n_sv];
+        let mut bucket_head = vec![usize::MAX; max_deg + 1];
+        let mut bucket_next = vec![usize::MAX; n_sv];
+        let mut bucket_prev = vec![usize::MAX; n_sv];
+        let mut in_bucket = vec![false; n_sv];
+        let mut min_deg = max_deg;
+
+        let bucket_insert = |v: usize,
+                             d_in: usize,
+                             deg_arr: &mut [usize],
+                             head: &mut [usize],
+                             next: &mut [usize],
+                             prev: &mut [usize],
+                             in_b: &mut [bool],
+                             min_d: &mut usize| {
+            let d = d_in.min(max_deg);
+            deg_arr[v] = d;
+            let old_h = head[d];
+            prev[v] = usize::MAX;
+            next[v] = old_h;
+            if old_h != usize::MAX {
+                prev[old_h] = v;
+            }
+            head[d] = v;
+            in_b[v] = true;
+            if d < *min_d {
+                *min_d = d;
+            }
+        };
+
+        let bucket_remove = |v: usize,
+                             deg_arr: &[usize],
+                             head: &mut [usize],
+                             next: &mut [usize],
+                             prev: &mut [usize],
+                             in_b: &mut [bool]| {
+            if !in_b[v] {
+                return;
+            }
+            in_b[v] = false;
+            let d = deg_arr[v];
+            let p = prev[v];
+            let nx = next[v];
+            if p != usize::MAX {
+                next[p] = nx;
+            } else {
+                head[d] = nx;
+            }
+            if nx != usize::MAX {
+                prev[nx] = p;
+            }
+            prev[v] = usize::MAX;
+            next[v] = usize::MAX;
+        };
+
+        for (v, nbrs) in v_list.iter().enumerate().take(n_sv) {
+            let d: usize = nbrs.iter().map(|&u| nv[u]).sum();
+            bucket_insert(
+                v,
+                d,
+                &mut deg,
+                &mut bucket_head,
+                &mut bucket_next,
+                &mut bucket_prev,
+                &mut in_bucket,
+                &mut min_deg,
+            );
+        }
+
+        let mut v_mark = vec![0usize; n_sv];
+        let mut e_mark = vec![0usize; n_sv];
+        let mut w_ext = vec![0usize; n_sv];
+        let mut step_tag = 0usize;
+        let mut touched_elems: Vec<usize> = Vec::with_capacity(64);
+        let mut sv_elim_order: Vec<usize> = Vec::with_capacity(n_sv);
+        let mut remaining_dofs = total_active_dofs;
+        let mut cand_merge: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(64);
+
+        while remaining_dofs > 0 {
+            while min_deg <= max_deg && bucket_head[min_deg] == usize::MAX {
+                min_deg += 1;
+            }
+            if min_deg > max_deg {
+                break;
+            }
+            let p = bucket_head[min_deg];
+            bucket_remove(
+                p,
+                &deg,
+                &mut bucket_head,
+                &mut bucket_next,
+                &mut bucket_prev,
+                &mut in_bucket,
+            );
+            if !active[p] {
+                continue;
+            }
+            active[p] = false;
+            remaining_dofs = remaining_dofs.saturating_sub(nv[p]);
+            sv_elim_order.push(p);
+
+            step_tag = step_tag.wrapping_add(1);
+            if step_tag == 0 {
+                v_mark.fill(0);
+                e_mark.fill(0);
+                step_tag = 1;
+            }
+            v_mark[p] = step_tag;
+
+            let mut lp: Vec<usize> = Vec::new();
+            let p_vlist = std::mem::take(&mut v_list[p]);
+            for u in p_vlist {
+                if active[u] && v_mark[u] != step_tag {
+                    v_mark[u] = step_tag;
+                    lp.push(u);
+                }
+            }
+            let p_elist = std::mem::take(&mut e_list[p]);
+            for e in p_elist {
+                if absorbed[e] {
+                    continue;
+                }
+                absorbed[e] = true;
+                for &u in &elem_vars[e] {
+                    if active[u] && v_mark[u] != step_tag {
+                        v_mark[u] = step_tag;
+                        lp.push(u);
+                    }
+                }
+                elem_vars[e].clear();
+            }
+
+            if lp.is_empty() {
+                continue;
+            }
+
+            let len_p: usize = lp.iter().map(|&u| nv[u]).sum();
+            elem_weight[p] = len_p;
+
+            // Compute Amestoy-Davis-Duff external element weights w[e] = |L_e \ L_p|
+            touched_elems.clear();
+            for &u in &lp {
+                for &e in &e_list[u] {
+                    if absorbed[e] {
+                        continue;
+                    }
+                    if e_mark[e] != step_tag {
+                        e_mark[e] = step_tag;
+                        w_ext[e] = elem_weight[e];
+                        touched_elems.push(e);
+                    }
+                    w_ext[e] = w_ext[e].saturating_sub(nv[u]);
+                }
+            }
+            for &e in &touched_elems {
+                if w_ext[e] == 0 {
+                    absorbed[e] = true;
+                    elem_vars[e].clear();
+                }
+            }
+
+            // Prune adjacency lists, update approximate external degrees, and prepare supervariable hashing
+            cand_merge.clear();
+            for &u in &lp {
+                bucket_remove(
+                    u,
+                    &deg,
+                    &mut bucket_head,
+                    &mut bucket_next,
+                    &mut bucket_prev,
+                    &mut in_bucket,
+                );
+                v_list[u].retain(|&v| active[v] && v_mark[v] != step_tag);
+                e_list[u].retain(|&e| !absorbed[e]);
+                let d_v: usize = v_list[u].iter().map(|&v| nv[v]).sum();
+                let d_e: usize = e_list[u].iter().map(|&e| w_ext[e]).sum();
+                let ext_p = len_p.saturating_sub(nv[u]);
+                let d_bound_1 = deg[u].saturating_add(ext_p);
+                let d_bound_2 = ext_p.saturating_add(d_v).saturating_add(d_e);
+                let d_bound_3 = remaining_dofs.saturating_sub(nv[u]);
+                deg[u] = d_bound_1.min(d_bound_2).min(d_bound_3);
+                e_list[u].push(p);
+
+                let mut h_sum = 0u64;
+                let mut h_xor = 0u64;
+                for &v in &v_list[u] {
+                    let hv = splitmix64((v as u64) * 2 + 1);
+                    h_sum = h_sum.wrapping_add(hv);
+                    h_xor ^= hv;
+                }
+                for &e in &e_list[u] {
+                    let he = splitmix64((e as u64) * 2 + 2);
+                    h_sum = h_sum.wrapping_add(he);
+                    h_xor ^= he;
+                }
+                cand_merge.push((
+                    h_sum ^ h_xor.rotate_left(23),
+                    v_list[u].len(),
+                    e_list[u].len(),
+                    u,
+                ));
+            }
+
+            // Dynamic supervariable detection among u in L_p
+            if cand_merge.len() > 1 {
+                cand_merge.sort_unstable_by_key(|&(h, vl, el, _)| (h, vl, el));
+                let mut i = 0usize;
+                while i < cand_merge.len() {
+                    let mut j = i + 1;
+                    while j < cand_merge.len()
+                        && cand_merge[j].0 == cand_merge[i].0
+                        && cand_merge[j].1 == cand_merge[i].1
+                        && cand_merge[j].2 == cand_merge[i].2
+                    {
+                        j += 1;
+                    }
+                    if j - i > 1 {
+                        for item in &cand_merge[i..j] {
+                            let u = item.3;
+                            v_list[u].sort_unstable();
+                            e_list[u].sort_unstable();
+                        }
+                        for a in i..j {
+                            let ua = cand_merge[a].3;
+                            if !active[ua] {
+                                continue;
+                            }
+                            for item_b in &cand_merge[(a + 1)..j] {
+                                let ub = item_b.3;
+                                if !active[ub] {
+                                    continue;
+                                }
+                                if v_list[ua] == v_list[ub] && e_list[ua] == e_list[ub] {
+                                    let add_nv = nv[ub];
+                                    nv[ua] += add_nv;
+                                    deg[ua] = deg[ua].saturating_sub(add_nv);
+                                    active[ub] = false;
+                                    merged_into[ub] = ua;
+                                    v_list[ub].clear();
+                                    e_list[ub].clear();
+                                }
+                            }
+                        }
+                    }
+                    i = j;
+                }
+            }
+
+            lp.retain(|&u| active[u]);
+            for &u in &lp {
+                let du = deg[u];
+                bucket_insert(
+                    u,
+                    du,
+                    &mut deg,
+                    &mut bucket_head,
+                    &mut bucket_next,
+                    &mut bucket_prev,
+                    &mut in_bucket,
+                    &mut min_deg,
+                );
+            }
+            elem_vars[p] = lp;
+        }
+
+        // 4. Expand supervariables + merged twins back to full DOF permutation
+        let mut merged_children: Vec<Vec<usize>> = vec![Vec::new(); n_sv];
+        for (sv, &parent_sv) in merged_into.iter().enumerate() {
+            if parent_sv < n_sv {
+                merged_children[parent_sv].push(sv);
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        order.extend_from_slice(&isolated);
+        let mut stack = Vec::new();
+        for &sv_root in &sv_elim_order {
+            stack.push(sv_root);
+            while let Some(cur) = stack.pop() {
+                order.extend_from_slice(&sv_members[cur]);
+                for &child in merged_children[cur].iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+
+        // Verify bijection; fail-safe to RCM if ever incomplete
+        if order.len() != n {
+            return self.rcm_permutation();
+        }
+        let mut seen = vec![false; n];
+        for &v in &order {
+            if v >= n || seen[v] {
+                return self.rcm_permutation();
+            }
+            seen[v] = true;
+        }
+        order
+    }
+
+    /// Computes symbolic elimination tree `parent`, strictly lower column nonzero counts `l_nz`,
+    /// total strictly lower nonzeros `nnz_l`, and estimated Cholesky flops `sum_j (1 + l_nz[j])^2`.
+    pub fn symbolic_etree_and_counts(&self) -> (Vec<usize>, Vec<usize>, usize, f64) {
+        let n = self.n;
+        let mut parent = vec![usize::MAX; n];
+        let mut l_nz = vec![0usize; n];
+        let mut flag = vec![usize::MAX; n];
+        for k in 0..n {
+            flag[k] = k;
+            for &row_i in &self.row_idx[self.col_ptr[k]..self.col_ptr[k + 1]] {
+                let mut i = row_i;
+                if i >= k {
+                    continue;
+                }
+                while flag[i] != k {
+                    if parent[i] == usize::MAX {
+                        parent[i] = k;
+                    }
+                    l_nz[i] += 1;
+                    flag[i] = k;
+                    i = parent[i];
+                }
+            }
+        }
+        let mut nnz_l = 0usize;
+        let mut flops = 0.0_f64;
+        for &cnt in &l_nz {
+            nnz_l = nnz_l.saturating_add(cnt);
+            let c = (cnt + 1) as f64;
+            flops += c * c;
+        }
+        (parent, l_nz, nnz_l, flops)
+    }
+
+    /// Computes Supervariable-AMD fill-reducing ordering followed by elimination-tree post-ordering
+    /// using pattern-only symbolic analysis (avoids permuting numerical values twice).
+    pub fn best_fill_reducing_permutation(&self) -> (Vec<usize>, &'static str) {
+        let n = self.n;
+        if n <= 2 || self.validate_structure().is_err() {
+            return ((0..n).collect(), "Identity");
+        }
+        let perm_amd = self.amd_permutation();
+        let parent_amd = self.symbolic_etree_permuted(&perm_amd);
+        let post = etree_postorder(&parent_amd);
+        let final_perm: Vec<usize> = post.into_iter().map(|old_pos| perm_amd[old_pos]).collect();
+        (final_perm, "AMD")
+    }
+
+    /// Computes elimination tree `parent` for `P * A * P^T` without allocating or sorting numerical values.
+    fn symbolic_etree_permuted(&self, perm: &[usize]) -> Vec<usize> {
+        let n = self.n;
+        let mut inv = vec![0usize; n];
+        for (new_i, &old_i) in perm.iter().enumerate() {
+            if old_i < n {
+                inv[old_i] = new_i;
+            }
+        }
+        let mut col_counts = vec![0usize; n];
+        for j in 0..n {
+            let nj = inv[j];
+            for &row_i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
+                let ni = inv[row_i];
+                if ni != nj {
+                    col_counts[ni.max(nj)] += 1;
+                }
+            }
+        }
+        let mut col_ptr = vec![0usize; n + 1];
+        for j in 0..n {
+            col_ptr[j + 1] = col_ptr[j] + col_counts[j];
+        }
+        let mut rows = vec![0usize; col_ptr[n]];
+        let mut next = col_ptr[..n].to_vec();
+        for j in 0..n {
+            let nj = inv[j];
+            for &row_i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
+                let ni = inv[row_i];
+                if ni != nj {
+                    let (r, c) = if ni < nj { (ni, nj) } else { (nj, ni) };
+                    let pos = next[c];
+                    rows[pos] = r;
+                    next[c] = pos + 1;
+                }
+            }
+        }
+        let mut parent = vec![usize::MAX; n];
+        let mut ancestor = vec![usize::MAX; n];
+        for k in 0..n {
+            for &row_i in &rows[col_ptr[k]..col_ptr[k + 1]] {
+                let mut i = row_i;
+                while i != usize::MAX && i < k {
+                    let nxt = ancestor[i];
+                    ancestor[i] = k;
+                    if nxt == usize::MAX {
+                        parent[i] = k;
+                    }
+                    i = nxt;
+                }
+            }
+        }
+        parent
+    }
+
     /// Returns permuted upper-triangular CSC matrix `P * A * P^T` where `old = perm[new]`.
     pub fn permute(&self, perm: &[usize]) -> Self {
         let n = self.n;
@@ -192,16 +914,122 @@ impl SparseSymCsc {
             seen[old_i] = true;
             inv[old_i] = new_i;
         }
-        let mut triplets = Vec::with_capacity(self.values.len());
+        // Two-pass flat CSC construction (no Vec<Vec> allocation)
+        let mut col_counts = vec![0usize; n];
         for j in 0..n {
             let nj = inv[j];
             for idx in self.col_ptr[j]..self.col_ptr[j + 1] {
                 let ni = inv[self.row_idx[idx]];
-                triplets.push((ni, nj, self.values[idx]));
+                let c = ni.max(nj);
+                col_counts[c] += 1;
             }
         }
-        Self::from_triplets(n, &triplets)
+        let mut col_ptr = vec![0usize; n + 1];
+        for j in 0..n {
+            col_ptr[j + 1] = col_ptr[j] + col_counts[j];
+        }
+        let nnz = col_ptr[n];
+        let mut pairs: Vec<(usize, f64)> = vec![(0, 0.0); nnz];
+        let mut next = col_ptr[..n].to_vec();
+        for j in 0..n {
+            let nj = inv[j];
+            for idx in self.col_ptr[j]..self.col_ptr[j + 1] {
+                let ni = inv[self.row_idx[idx]];
+                let (r, c) = if ni <= nj { (ni, nj) } else { (nj, ni) };
+                let pos = next[c];
+                pairs[pos] = (r, self.values[idx]);
+                next[c] = pos + 1;
+            }
+        }
+        let mut row_idx = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        let mut new_col_ptr = Vec::with_capacity(n + 1);
+        new_col_ptr.push(0);
+        for j in 0..n {
+            let slice = &mut pairs[col_ptr[j]..col_ptr[j + 1]];
+            slice.sort_unstable_by_key(|&(r, _)| r);
+            let mut k = 0usize;
+            while k < slice.len() {
+                let r = slice[k].0;
+                let mut sum = slice[k].1;
+                k += 1;
+                while k < slice.len() && slice[k].0 == r {
+                    sum += slice[k].1;
+                    k += 1;
+                }
+                if sum != 0.0 || r == j {
+                    row_idx.push(r);
+                    values.push(sum);
+                }
+            }
+            new_col_ptr.push(row_idx.len());
+        }
+        Self {
+            n,
+            col_ptr: new_col_ptr,
+            row_idx,
+            values,
+        }
     }
+}
+
+#[inline]
+fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+#[inline]
+fn two_prod_f64(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Non-recursive elimination-tree post-ordering (Davis's `cs_post`).
+fn etree_postorder(parent: &[usize]) -> Vec<usize> {
+    let n = parent.len();
+    let mut head = vec![usize::MAX; n];
+    let mut next = vec![usize::MAX; n];
+    for j in (0..n).rev() {
+        let p = parent[j];
+        if p < n {
+            next[j] = head[p];
+            head[p] = j;
+        }
+    }
+    let mut post = Vec::with_capacity(n);
+    let mut stack = Vec::with_capacity(n);
+    for (root, &p) in parent.iter().enumerate() {
+        if p != usize::MAX {
+            continue;
+        }
+        stack.push(root);
+        while let Some(&v) = stack.last() {
+            let child = head[v];
+            if child == usize::MAX {
+                stack.pop();
+                post.push(v);
+            } else {
+                head[v] = next[child];
+                stack.push(child);
+            }
+        }
+    }
+    if post.len() != n {
+        return (0..n).collect();
+    }
+    post
 }
 
 /// Factored Direct Sparse $LDL^T$ decomposition (`P * A * P^T = L * D * L^T`),
@@ -231,7 +1059,7 @@ impl SparseLdltFactor {
             return Err("Leere Steifigkeitsmatrix (0 DOFs) für Sparse LDL^T".into());
         }
         a.validate_structure()?;
-        let perm = a.rcm_permutation();
+        let (perm, _ordering) = a.best_fill_reducing_permutation();
         let mut inv_perm = vec![0usize; n];
         for (new_i, &old_i) in perm.iter().enumerate() {
             inv_perm[old_i] = new_i;
@@ -426,8 +1254,7 @@ pub fn solve_sparse_ldlt_spd(
         );
     }
     let mut u = factor.solve(rhs);
-    let ku0 = k.matvec(&u);
-    let r0: Vec<f64> = (0..k.n).map(|i| rhs[i] - ku0[i]).collect();
+    let (r0, _) = k.residual_compensated(&u, rhs);
     let du = factor.solve(&r0);
     for i in 0..k.n {
         u[i] += du[i];
@@ -435,19 +1262,7 @@ pub fn solve_sparse_ldlt_spd(
     if u.iter().any(|v| !v.is_finite()) {
         return Err("LDL^T-Lösung enthält nicht-endliche Werte (NaN/Inf)".into());
     }
-    let ku = k.matvec(&u);
-    let mut r_sq = 0.0;
-    let mut b_sq = 0.0;
-    for i in 0..k.n {
-        let d = ku[i] - rhs[i];
-        r_sq += d * d;
-        b_sq += rhs[i] * rhs[i];
-    }
-    let rel_res = if b_sq > 0.0 {
-        (r_sq / b_sq).sqrt()
-    } else {
-        r_sq.sqrt()
-    };
+    let (_, rel_res) = k.residual_compensated(&u, rhs);
     if !rel_res.is_finite() || rel_res > 1e-4 {
         return Err(format!(
             "Sparse LDL^T Residuenfehler zu groß (rel_res={rel_res:.3e} > 1e-4) - Matrix schlecht konditioniert oder unzureichend gelagert"
@@ -471,9 +1286,8 @@ pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64
     }
     let factor = SparseLdltFactor::factorize(k)?;
     let mut u = factor.solve(rhs);
-    // One step of iterative refinement brings ill-conditioned thin-walled systems to ~1e-14 accuracy!
-    let ku0 = k.matvec(&u);
-    let r0: Vec<f64> = (0..k.n).map(|i| rhs[i] - ku0[i]).collect();
+    // One step of 106-bit compensated iterative refinement brings ill-conditioned thin-walled systems to ~1e-14 accuracy!
+    let (r0, _) = k.residual_compensated(&u, rhs);
     let du = factor.solve(&r0);
     for i in 0..k.n {
         u[i] += du[i];
@@ -481,25 +1295,1718 @@ pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64
     if u.iter().any(|v| !v.is_finite()) {
         return Err("LDL^T-Lösung enthält nicht-endliche Werte (NaN/Inf)".into());
     }
-    let ku = k.matvec(&u);
-    let mut r_sq = 0.0;
-    let mut b_sq = 0.0;
-    for i in 0..k.n {
-        let d = ku[i] - rhs[i];
-        r_sq += d * d;
-        b_sq += rhs[i] * rhs[i];
-    }
-    let rel_res = if b_sq > 0.0 {
-        (r_sq / b_sq).sqrt()
-    } else {
-        r_sq.sqrt()
-    };
+    let (_, rel_res) = k.residual_compensated(&u, rhs);
     if !rel_res.is_finite() || rel_res > 1e-4 {
         return Err(format!(
             "Sparse LDL^T Residuenfehler zu groß (rel_res={rel_res:.3e} > 1e-4) - Matrix schlecht konditioniert"
         ));
     }
     Ok((u, rel_res, factor.nnz_l))
+}
+
+/// Default memory cap (256 MiB) for direct Supernodal Sparse Cholesky numerical factor storage
+/// before seamlessly falling back to preconditioned flat-CSR PCG on very large 3D meshes.
+pub const DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Failure mode returned by [`SupernodalCholeskyFactor`] and [`solve_sparse_cholesky_supernodal_spd`].
+#[derive(Debug, Clone)]
+pub enum SupernodalFactorError {
+    /// Symbolic analysis predicted numerical factor memory above the caller's budget BEFORE allocating `L`.
+    BudgetExceeded {
+        required_bytes: usize,
+        limit_bytes: usize,
+        nnz_l: usize,
+    },
+    /// Matrix is singular or not strictly symmetric positive definite (non-positive pivot encountered).
+    NotSpd(String),
+    /// Cancelled cooperatively via caller hook.
+    Cancelled,
+    /// Invalid dimensions, non-finite inputs, or residual outside accuracy tolerance.
+    InvalidInput(String),
+}
+
+/// Result of a direct Supernodal Sparse Cholesky (`P A P^T = L L^T`) solve with iterative refinement.
+#[derive(Debug, Clone)]
+pub struct SupernodalSolveOutput {
+    pub solution: Vec<f64>,
+    pub rel_residual: f64,
+    pub nnz_l: usize,
+    pub factor_bytes: usize,
+    pub ordering_label: &'static str,
+    pub num_supernodes: usize,
+    pub max_supernode_width: usize,
+    pub refinement_steps: usize,
+}
+
+/// Supernodal Left-Looking Sparse Cholesky (`P * A * P^T = L * L^T`) factor with Supervariable-AMD
+/// fill-reducing ordering, elimination-tree post-ordering, relaxed supernode amalgamation, and
+/// register-blocked `8×4` dense BLAS-3 panel updates in pure safe Rust.
+#[derive(Debug, Clone)]
+pub struct SupernodalCholeskyFactor {
+    pub n: usize,
+    pub ordering_label: &'static str,
+    pub perm: Vec<usize>,
+    pub inv_perm: Vec<usize>,
+    pub snode_col_start: Vec<usize>,
+    pub snode_col_end: Vec<usize>,
+    pub snode_row_ptr: Vec<usize>,
+    pub snode_rows: Vec<usize>,
+    pub snode_val_ptr: Vec<usize>,
+    pub l_values: Vec<f64>,
+    pub nnz_l: usize,
+    pub factor_bytes: usize,
+    pub max_supernode_width: usize,
+    pub min_pivot: f64,
+    pub max_pivot: f64,
+    pub max_diag: f64,
+}
+
+/// Precomputed symbolic structure of a [`SupernodalCholeskyFactor`] evaluated prior to numerical allocation.
+struct SupernodalSymbolicPlan {
+    n: usize,
+    ordering_label: &'static str,
+    perm: Vec<usize>,
+    inv_perm: Vec<usize>,
+    ap: SparseSymCsc,
+    snode_col_start: Vec<usize>,
+    snode_col_end: Vec<usize>,
+    col_to_snode: Vec<usize>,
+    snode_row_ptr: Vec<usize>,
+    snode_rows: Vec<usize>,
+    snode_val_ptr: Vec<usize>,
+    total_panel_f64s: usize,
+    nnz_l: usize,
+    estimated_factor_bytes: usize,
+    max_supernode_width: usize,
+    max_snode_height: usize,
+}
+
+impl SupernodalCholeskyFactor {
+    fn build_symbolic_plan(
+        a: &SparseSymCsc,
+        relax_max_zeros: usize,
+        max_snode_width: usize,
+    ) -> Result<SupernodalSymbolicPlan, SupernodalFactorError> {
+        let n = a.n;
+        if n == 0 {
+            return Err(SupernodalFactorError::InvalidInput(
+                "Leere Steifigkeitsmatrix (0 DOFs) für Supernodal Cholesky".into(),
+            ));
+        }
+        a.validate_structure()
+            .map_err(SupernodalFactorError::InvalidInput)?;
+
+        let (perm, ordering_label) = a.best_fill_reducing_permutation();
+        let mut inv_perm = vec![0usize; n];
+        for (new_i, &old_i) in perm.iter().enumerate() {
+            inv_perm[old_i] = new_i;
+        }
+        let ap = a.permute(&perm);
+        let (parent, l_nz, _nnz_strict_lower, _flops) = ap.symbolic_etree_and_counts();
+
+        // 1. Fundamental supernode partition on the post-ordered elimination tree
+        let mut child_count = vec![0usize; n];
+        for &p in &parent {
+            if p < n {
+                child_count[p] += 1;
+            }
+        }
+        let mut fund_start: Vec<usize> = Vec::with_capacity(n / 3 + 1);
+        let mut fund_end: Vec<usize> = Vec::with_capacity(n / 3 + 1);
+        let mut cur_s = 0usize;
+        for j in 1..n {
+            let can_merge_fund = parent[j - 1] == j
+                && child_count[j] == 1
+                && l_nz[j] + 1 == l_nz[j - 1]
+                && (j - cur_s) < max_snode_width;
+            if !can_merge_fund {
+                fund_start.push(cur_s);
+                fund_end.push(j);
+                cur_s = j;
+            }
+        }
+        fund_start.push(cur_s);
+        fund_end.push(n);
+
+        // 2. Relaxed supernode amalgamation (merges consecutive child->parent supernodes with tiny fill)
+        let mut snode_col_start: Vec<usize> = Vec::with_capacity(fund_start.len());
+        let mut snode_col_end: Vec<usize> = Vec::with_capacity(fund_end.len());
+        let mut idx = 0usize;
+        while idx < fund_start.len() {
+            let s_start = fund_start[idx];
+            let mut s_end = fund_end[idx];
+            idx += 1;
+            while idx < fund_start.len() {
+                let next_start = fund_start[idx];
+                let next_end = fund_end[idx];
+                let w_cur = s_end - s_start;
+                let w_next = next_end - next_start;
+                if parent[s_end - 1] != next_start || w_cur + w_next > max_snode_width {
+                    break;
+                }
+                let m_cur = l_nz[s_end - 1];
+                let m_next = l_nz[next_end - 1];
+                let extra_per_col = (w_next + m_next).saturating_sub(m_cur);
+                let extra_zeros = w_cur.saturating_mul(extra_per_col);
+                let merged_panel = (w_cur + w_next).saturating_mul(w_cur + w_next + m_next);
+                let allow_relax = extra_zeros <= relax_max_zeros
+                    || (relax_max_zeros > 0 && extra_zeros.saturating_mul(12) <= merged_panel);
+                if allow_relax {
+                    s_end = next_end;
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            snode_col_start.push(s_start);
+            snode_col_end.push(s_end);
+        }
+
+        let n_snodes = snode_col_start.len();
+        let mut col_to_snode = vec![0usize; n];
+        let mut max_supernode_width = 0usize;
+        for s in 0..n_snodes {
+            let w = snode_col_end[s] - snode_col_start[s];
+            max_supernode_width = max_supernode_width.max(w);
+            col_to_snode[snode_col_start[s]..snode_col_end[s]].fill(s);
+        }
+
+        // 3. Lower-triangular adjacency pattern of Ap + supernode tree children
+        let mut a_lower_counts = vec![0usize; n];
+        for k in 0..n {
+            for &i in &ap.row_idx[ap.col_ptr[k]..ap.col_ptr[k + 1]] {
+                if i < k {
+                    a_lower_counts[i] += 1;
+                }
+            }
+        }
+        let mut a_lower_ptr = vec![0usize; n + 1];
+        for i in 0..n {
+            a_lower_ptr[i + 1] = a_lower_ptr[i] + a_lower_counts[i];
+        }
+        let mut a_lower_rows = vec![0usize; a_lower_ptr[n]];
+        let mut next_lo = a_lower_ptr[..n].to_vec();
+        for k in 0..n {
+            for &i in &ap.row_idx[ap.col_ptr[k]..ap.col_ptr[k + 1]] {
+                if i < k {
+                    let pos = next_lo[i];
+                    a_lower_rows[pos] = k;
+                    next_lo[i] = pos + 1;
+                }
+            }
+        }
+
+        let mut snode_children: Vec<Vec<usize>> = vec![Vec::new(); n_snodes];
+        for s in 0..n_snodes {
+            let p_col = parent[snode_col_end[s] - 1];
+            if p_col < n {
+                let p_snode = col_to_snode[p_col];
+                if p_snode > s {
+                    snode_children[p_snode].push(s);
+                }
+            }
+        }
+
+        // 4. Bottom-up exact sorted row patterns per supernode
+        let mut snode_row_ptr = Vec::with_capacity(n_snodes + 1);
+        snode_row_ptr.push(0);
+        let est_total_rows: usize = (0..n_snodes)
+            .map(|s| (snode_col_end[s] - snode_col_start[s]) + l_nz[snode_col_end[s] - 1])
+            .sum();
+        let mut snode_rows = Vec::with_capacity(est_total_rows);
+        let mut snode_val_ptr = Vec::with_capacity(n_snodes + 1);
+        snode_val_ptr.push(0);
+        let mut mark = vec![usize::MAX; n];
+        let mut total_panel_f64s = 0usize;
+        let mut nnz_l = 0usize;
+        let mut max_snode_height = 0usize;
+        let mut offdiag_buf: Vec<usize> = Vec::new();
+
+        for s in 0..n_snodes {
+            let start = snode_col_start[s];
+            let end = snode_col_end[s];
+            let w = end - start;
+            offdiag_buf.clear();
+            for (c, m_slot) in mark.iter_mut().enumerate().take(end).skip(start) {
+                *m_slot = s;
+                snode_rows.push(c);
+            }
+            for c in start..end {
+                for &r in &a_lower_rows[a_lower_ptr[c]..a_lower_ptr[c + 1]] {
+                    if r >= end && mark[r] != s {
+                        mark[r] = s;
+                        offdiag_buf.push(r);
+                    }
+                }
+            }
+            for &ch in &snode_children[s] {
+                let ch_rows = &snode_rows[snode_row_ptr[ch]..snode_row_ptr[ch + 1]];
+                for &r in ch_rows {
+                    if r >= end && mark[r] != s {
+                        mark[r] = s;
+                        offdiag_buf.push(r);
+                    }
+                }
+            }
+            offdiag_buf.sort_unstable();
+            snode_rows.extend_from_slice(&offdiag_buf);
+            let h = w + offdiag_buf.len();
+            max_snode_height = max_snode_height.max(h);
+            snode_row_ptr.push(snode_rows.len());
+            let panel_elems = h.checked_mul(w).ok_or_else(|| {
+                SupernodalFactorError::InvalidInput("Supernode-Panel-Ueberlauf".into())
+            })?;
+            total_panel_f64s = total_panel_f64s.checked_add(panel_elems).ok_or_else(|| {
+                SupernodalFactorError::InvalidInput("Supernode-Speicherueberlauf".into())
+            })?;
+            snode_val_ptr.push(total_panel_f64s);
+            let lower_tri_entries = w * (w + 1) / 2 + w * offdiag_buf.len();
+            nnz_l = nnz_l.saturating_add(lower_tri_entries);
+        }
+
+        let estimated_factor_bytes = total_panel_f64s
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(
+                snode_rows
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                max_snode_height
+                    .saturating_mul(max_supernode_width)
+                    .saturating_mul(std::mem::size_of::<f64>()),
+            );
+
+        Ok(SupernodalSymbolicPlan {
+            n,
+            ordering_label,
+            perm,
+            inv_perm,
+            ap,
+            snode_col_start,
+            snode_col_end,
+            col_to_snode,
+            snode_row_ptr,
+            snode_rows,
+            snode_val_ptr,
+            total_panel_f64s,
+            nnz_l,
+            estimated_factor_bytes,
+            max_supernode_width,
+            max_snode_height,
+        })
+    }
+
+    /// Factorizes an SPD matrix using AMD/RCM + post-ordered Supernodal Left-Looking Cholesky (`LL^T`),
+    /// enforcing `max_factor_bytes` BEFORE allocating numerical factor storage.
+    pub fn factorize_with_budget(
+        a: &SparseSymCsc,
+        max_factor_bytes: usize,
+    ) -> Result<Self, SupernodalFactorError> {
+        Self::factorize_with_options(a, max_factor_bytes, 64, 128, None)
+    }
+
+    /// Factorizes an SPD matrix with explicit amalgamation parameters and optional cancellation hook.
+    pub fn factorize_with_options(
+        a: &SparseSymCsc,
+        max_factor_bytes: usize,
+        relax_max_zeros: usize,
+        max_snode_width: usize,
+        mut check_cancel: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Self, SupernodalFactorError> {
+        let plan = Self::build_symbolic_plan(a, relax_max_zeros, max_snode_width)?;
+        if plan.estimated_factor_bytes > max_factor_bytes {
+            return Err(SupernodalFactorError::BudgetExceeded {
+                required_bytes: plan.estimated_factor_bytes,
+                limit_bytes: max_factor_bytes,
+                nnz_l: plan.nnz_l,
+            });
+        }
+
+        let n = plan.n;
+        let ap = &plan.ap;
+        let n_snodes = plan.snode_col_start.len();
+
+        // Build lower-triangular numerical CSC of Ap (including diagonal) in two linear passes
+        let mut lo_counts = vec![0usize; n];
+        let mut max_diag = 0.0_f64;
+        for k in 0..n {
+            for p in ap.col_ptr[k]..ap.col_ptr[k + 1] {
+                let i = ap.row_idx[p];
+                if i <= k {
+                    lo_counts[i] += 1;
+                    if i == k {
+                        let av = ap.values[p].abs();
+                        if av.is_finite() {
+                            max_diag = max_diag.max(av);
+                        }
+                    }
+                }
+            }
+        }
+        let pivot_floor = (1e-13 * max_diag).max(1e-30);
+        let mut lo_ptr = vec![0usize; n + 1];
+        for i in 0..n {
+            lo_ptr[i + 1] = lo_ptr[i] + lo_counts[i];
+        }
+        let mut lo_rows = vec![0usize; lo_ptr[n]];
+        let mut lo_vals = vec![0.0_f64; lo_ptr[n]];
+        let mut next_lo = lo_ptr[..n].to_vec();
+        for k in 0..n {
+            for p in ap.col_ptr[k]..ap.col_ptr[k + 1] {
+                let i = ap.row_idx[p];
+                if i <= k {
+                    let pos = next_lo[i];
+                    lo_rows[pos] = k;
+                    lo_vals[pos] = ap.values[p];
+                    next_lo[i] = pos + 1;
+                }
+            }
+        }
+
+        // Allocate numerical panels and left-looking update workspace
+        let mut l_values = vec![0.0_f64; plan.total_panel_f64s];
+        let mut pending_head = vec![usize::MAX; n_snodes];
+        let mut pending_next = vec![usize::MAX; n_snodes];
+        let mut cur_pos = vec![0usize; n_snodes];
+        let mut row_to_local = vec![0usize; n];
+        let mut rel_idx = vec![0usize; plan.max_snode_height];
+        let mut upd_buf: Vec<f64> = Vec::new();
+
+        let mut min_pivot = f64::INFINITY;
+        let mut max_pivot = 0.0_f64;
+
+        for d in 0..n_snodes {
+            if (d & 15) == 0 {
+                if let Some(ref mut cb) = check_cancel {
+                    if cb() {
+                        return Err(SupernodalFactorError::Cancelled);
+                    }
+                }
+            }
+            let d_start = plan.snode_col_start[d];
+            let d_end = plan.snode_col_end[d];
+            let w_d = d_end - d_start;
+            let d_row_start = plan.snode_row_ptr[d];
+            let d_row_end = plan.snode_row_ptr[d + 1];
+            let rows_d = &plan.snode_rows[d_row_start..d_row_end];
+            let h_d = rows_d.len();
+            let d_val_start = plan.snode_val_ptr[d];
+            let d_val_end = plan.snode_val_ptr[d + 1];
+
+            for (loc, &r) in rows_d.iter().enumerate() {
+                row_to_local[r] = loc;
+            }
+
+            // 1. Scatter original lower-triangular entries of A into panel L_d
+            {
+                let l_d = &mut l_values[d_val_start..d_val_end];
+                for c in 0..w_d {
+                    let col = d_start + c;
+                    let col_off = c * h_d;
+                    for p in lo_ptr[col]..lo_ptr[col + 1] {
+                        let r = lo_rows[p];
+                        let loc = row_to_local[r];
+                        l_d[col_off + loc] = lo_vals[p];
+                    }
+                }
+            }
+
+            // 2. Apply all pending left-looking updates from descendant supernodes s < d
+            let (left_vals, right_vals) = l_values.split_at_mut(d_val_start);
+            let l_d = &mut right_vals[0..(d_val_end - d_val_start)];
+
+            let mut s = pending_head[d];
+            pending_head[d] = usize::MAX;
+            while s != usize::MAX {
+                let next_s = pending_next[s];
+                pending_next[s] = usize::MAX;
+
+                let s_start = plan.snode_col_start[s];
+                let s_end = plan.snode_col_end[s];
+                let w_s = s_end - s_start;
+                let s_row_start = plan.snode_row_ptr[s];
+                let s_row_end = plan.snode_row_ptr[s + 1];
+                let rows_s = &plan.snode_rows[s_row_start..s_row_end];
+                let h_s = rows_s.len();
+                let s_val_start = plan.snode_val_ptr[s];
+                let l_s = &left_vals[s_val_start..plan.snode_val_ptr[s + 1]];
+
+                let p0 = cur_pos[s];
+                let mut p1 = p0;
+                while p1 < h_s && rows_s[p1] < d_end {
+                    p1 += 1;
+                }
+                let k_cols = p1 - p0;
+                let m_rows = h_s - p0;
+                cur_pos[s] = p1;
+                if p1 < h_s {
+                    let next_target = plan.col_to_snode[rows_s[p1]];
+                    pending_next[s] = pending_head[next_target];
+                    pending_head[next_target] = s;
+                }
+
+                if k_cols > 0 && m_rows > 0 {
+                    for t in 0..m_rows {
+                        rel_idx[t] = row_to_local[rows_s[p0 + t]];
+                    }
+                    let is_contiguous = rel_idx[m_rows - 1] - rel_idx[0] == m_rows - 1;
+                    if is_contiguous {
+                        let base = rel_idx[0];
+                        sub_snode_panel_contiguous(
+                            l_s, h_s, w_s, p0, k_cols, m_rows, l_d, h_d, base,
+                        );
+                    } else {
+                        let need = m_rows * k_cols;
+                        if upd_buf.len() < need {
+                            upd_buf.resize(need, 0.0);
+                        }
+                        mul_snode_panel_lower_trapezoid(
+                            l_s,
+                            h_s,
+                            w_s,
+                            p0,
+                            k_cols,
+                            m_rows,
+                            &mut upd_buf[..need],
+                        );
+                        for j in 0..k_cols {
+                            let dst_col = rel_idx[j];
+                            let dst_off = dst_col * h_d;
+                            let src_col = &upd_buf[j * m_rows..(j + 1) * m_rows];
+                            for i in j..m_rows {
+                                l_d[dst_off + rel_idx[i]] -= src_col[i];
+                            }
+                        }
+                    }
+                }
+                s = next_s;
+            }
+
+            // 3. Dense panel Cholesky (POTRF on top w_d x w_d + TRSM on bottom (h_d - w_d) x w_d)
+            factorize_dense_panel_llt(
+                l_d,
+                h_d,
+                w_d,
+                d_start,
+                pivot_floor,
+                &mut min_pivot,
+                &mut max_pivot,
+            )?;
+
+            // 4. Register supernode d into pending list of its first off-diagonal target supernode
+            if w_d < h_d {
+                cur_pos[d] = w_d;
+                let target = plan.col_to_snode[rows_d[w_d]];
+                pending_next[d] = pending_head[target];
+                pending_head[target] = d;
+            }
+        }
+
+        let factor_bytes = l_values
+            .len()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(
+                plan.snode_rows
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            );
+
+        Ok(Self {
+            n,
+            ordering_label: plan.ordering_label,
+            perm: plan.perm,
+            inv_perm: plan.inv_perm,
+            snode_col_start: plan.snode_col_start,
+            snode_col_end: plan.snode_col_end,
+            snode_row_ptr: plan.snode_row_ptr,
+            snode_rows: plan.snode_rows,
+            snode_val_ptr: plan.snode_val_ptr,
+            l_values,
+            nnz_l: plan.nnz_l,
+            factor_bytes,
+            max_supernode_width: plan.max_supernode_width,
+            min_pivot,
+            max_pivot,
+            max_diag,
+        })
+    }
+
+    /// Solves `A * x = b` using the supernodal Cholesky factor `P * A * P^T = L * L^T`.
+    pub fn solve(&self, b: &[f64]) -> Vec<f64> {
+        let n = self.n;
+        let mut y = vec![0.0_f64; n];
+        if b.len() < n || self.perm.len() < n {
+            return y;
+        }
+        for new_i in 0..n {
+            let old_i = self.perm[new_i];
+            if old_i < b.len() {
+                y[new_i] = b[old_i];
+            }
+        }
+        let n_snodes = self.snode_col_start.len();
+        let max_off = (0..n_snodes)
+            .map(|s| {
+                let h = self.snode_row_ptr[s + 1] - self.snode_row_ptr[s];
+                let w = self.snode_col_end[s] - self.snode_col_start[s];
+                h.saturating_sub(w)
+            })
+            .max()
+            .unwrap_or(0);
+        let mut tmp = vec![0.0_f64; max_off];
+
+        // Forward solve: L * y = P * b
+        for s in 0..n_snodes {
+            let start = self.snode_col_start[s];
+            let end = self.snode_col_end[s];
+            let w = end - start;
+            let rows_s = &self.snode_rows[self.snode_row_ptr[s]..self.snode_row_ptr[s + 1]];
+            let h = rows_s.len();
+            let m = h - w;
+            let l_s = &self.l_values[self.snode_val_ptr[s]..self.snode_val_ptr[s + 1]];
+
+            for c in 0..w {
+                let col = &l_s[c * h..(c + 1) * h];
+                let yc = y[start + c] / col[c];
+                y[start + c] = yc;
+                for i in (c + 1)..w {
+                    y[start + i] -= col[i] * yc;
+                }
+            }
+            if m > 0 {
+                let t = &mut tmp[..m];
+                t.fill(0.0);
+                let mut c = 0usize;
+                while c + 4 <= w {
+                    let y0 = y[start + c];
+                    let y1 = y[start + c + 1];
+                    let y2 = y[start + c + 2];
+                    let y3 = y[start + c + 3];
+                    let c0 = &l_s[c * h + w..(c + 1) * h];
+                    let c1 = &l_s[(c + 1) * h + w..(c + 2) * h];
+                    let c2 = &l_s[(c + 2) * h + w..(c + 3) * h];
+                    let c3 = &l_s[(c + 3) * h + w..(c + 4) * h];
+                    for i in 0..m {
+                        t[i] += c0[i] * y0 + c1[i] * y1 + c2[i] * y2 + c3[i] * y3;
+                    }
+                    c += 4;
+                }
+                while c < w {
+                    let yc = y[start + c];
+                    let col = &l_s[c * h + w..(c + 1) * h];
+                    for i in 0..m {
+                        t[i] += col[i] * yc;
+                    }
+                    c += 1;
+                }
+                let off_rows = &rows_s[w..];
+                for i in 0..m {
+                    y[off_rows[i]] -= t[i];
+                }
+            }
+        }
+
+        // Backward solve: L^T * z = y
+        for s in (0..n_snodes).rev() {
+            let start = self.snode_col_start[s];
+            let end = self.snode_col_end[s];
+            let w = end - start;
+            let rows_s = &self.snode_rows[self.snode_row_ptr[s]..self.snode_row_ptr[s + 1]];
+            let h = rows_s.len();
+            let m = h - w;
+            let l_s = &self.l_values[self.snode_val_ptr[s]..self.snode_val_ptr[s + 1]];
+
+            if m > 0 {
+                let t = &mut tmp[..m];
+                let off_rows = &rows_s[w..];
+                for i in 0..m {
+                    t[i] = y[off_rows[i]];
+                }
+                let mut c = 0usize;
+                while c + 4 <= w {
+                    let c0 = &l_s[c * h + w..(c + 1) * h];
+                    let c1 = &l_s[(c + 1) * h + w..(c + 2) * h];
+                    let c2 = &l_s[(c + 2) * h + w..(c + 3) * h];
+                    let c3 = &l_s[(c + 3) * h + w..(c + 4) * h];
+                    let mut s0 = 0.0;
+                    let mut s1 = 0.0;
+                    let mut s2 = 0.0;
+                    let mut s3 = 0.0;
+                    for i in 0..m {
+                        let ti = t[i];
+                        s0 += c0[i] * ti;
+                        s1 += c1[i] * ti;
+                        s2 += c2[i] * ti;
+                        s3 += c3[i] * ti;
+                    }
+                    y[start + c] -= s0;
+                    y[start + c + 1] -= s1;
+                    y[start + c + 2] -= s2;
+                    y[start + c + 3] -= s3;
+                    c += 4;
+                }
+                while c < w {
+                    let col = &l_s[c * h + w..(c + 1) * h];
+                    let mut sum = 0.0;
+                    for i in 0..m {
+                        sum += col[i] * t[i];
+                    }
+                    y[start + c] -= sum;
+                    c += 1;
+                }
+            }
+            for c in (0..w).rev() {
+                let col = &l_s[c * h..(c + 1) * h];
+                let mut sum = y[start + c];
+                for i in (c + 1)..w {
+                    sum -= col[i] * y[start + i];
+                }
+                y[start + c] = sum / col[c];
+            }
+        }
+
+        let mut x = vec![0.0_f64; n];
+        for new_i in 0..n {
+            x[self.perm[new_i]] = y[new_i];
+        }
+        x
+    }
+}
+
+/// Register-blocked `8×4` pure-Rust micro-kernel subtracting the lower trapezoid of
+/// `U * V^T` directly from contiguous destination panel `l_d` (zero temporary buffer, zero scatter).
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn sub_snode_panel_contiguous(
+    l_s: &[f64],
+    h_s: usize,
+    w_s: usize,
+    p0: usize,
+    k_cols: usize,
+    m_rows: usize,
+    l_d: &mut [f64],
+    h_d: usize,
+    base: usize,
+) {
+    let mut j0 = 0usize;
+    while j0 + 4 <= k_cols {
+        // Upper 4x4 lower triangle: rows j0..j0+4
+        let mut tri = [[0.0_f64; 4]; 4];
+        for c in 0..w_s {
+            let u = &l_s[c * h_s + p0 + j0..c * h_s + p0 + j0 + 4];
+            let v0 = u[0];
+            let v1 = u[1];
+            let v2 = u[2];
+            let v3 = u[3];
+            tri[0][0] += u[0] * v0;
+            tri[0][1] += u[1] * v0;
+            tri[0][2] += u[2] * v0;
+            tri[0][3] += u[3] * v0;
+            tri[1][1] += u[1] * v1;
+            tri[1][2] += u[2] * v1;
+            tri[1][3] += u[3] * v1;
+            tri[2][2] += u[2] * v2;
+            tri[2][3] += u[3] * v2;
+            tri[3][3] += u[3] * v3;
+        }
+        for jj in 0..4 {
+            let dst_off = (base + j0 + jj) * h_d + base + j0;
+            for ii in jj..4 {
+                l_d[dst_off + ii] -= tri[jj][ii];
+            }
+        }
+
+        // Rectangular block below: 8 rows x 4 cols register-blocked FMA
+        let mut i0 = j0 + 4;
+        while i0 + 8 <= m_rows {
+            let mut acc0 = [0.0_f64; 8];
+            let mut acc1 = [0.0_f64; 8];
+            let mut acc2 = [0.0_f64; 8];
+            let mut acc3 = [0.0_f64; 8];
+            for c in 0..w_s {
+                let col_base = c * h_s + p0;
+                let v = &l_s[col_base + j0..col_base + j0 + 4];
+                let v0 = v[0];
+                let v1 = v[1];
+                let v2 = v[2];
+                let v3 = v[3];
+                let u = &l_s[col_base + i0..col_base + i0 + 8];
+                for r in 0..8 {
+                    let ur = u[r];
+                    acc0[r] += ur * v0;
+                    acc1[r] += ur * v1;
+                    acc2[r] += ur * v2;
+                    acc3[r] += ur * v3;
+                }
+            }
+            let d0 = (base + j0) * h_d + base + i0;
+            let d1 = (base + j0 + 1) * h_d + base + i0;
+            let d2 = (base + j0 + 2) * h_d + base + i0;
+            let d3 = (base + j0 + 3) * h_d + base + i0;
+            for r in 0..8 {
+                l_d[d0 + r] -= acc0[r];
+                l_d[d1 + r] -= acc1[r];
+                l_d[d2 + r] -= acc2[r];
+                l_d[d3 + r] -= acc3[r];
+            }
+            i0 += 8;
+        }
+        // Remaining rows (< 8) for these 4 columns
+        if i0 < m_rows {
+            let rem = m_rows - i0;
+            let mut acc = [[0.0_f64; 8]; 4];
+            for c in 0..w_s {
+                let col_base = c * h_s + p0;
+                let v = &l_s[col_base + j0..col_base + j0 + 4];
+                let u = &l_s[col_base + i0..col_base + m_rows];
+                for r in 0..rem {
+                    let ur = u[r];
+                    acc[0][r] += ur * v[0];
+                    acc[1][r] += ur * v[1];
+                    acc[2][r] += ur * v[2];
+                    acc[3][r] += ur * v[3];
+                }
+            }
+            for jj in 0..4 {
+                let dst_off = (base + j0 + jj) * h_d + base + i0;
+                for r in 0..rem {
+                    l_d[dst_off + r] -= acc[jj][r];
+                }
+            }
+        }
+        j0 += 4;
+    }
+
+    // Remainder columns (< 4)
+    for j in j0..k_cols {
+        let dst_col = &mut l_d[(base + j) * h_d + base..(base + j) * h_d + base + m_rows];
+        for c in 0..w_s {
+            let col_base = c * h_s + p0;
+            let vj = l_s[col_base + j];
+            if vj == 0.0 {
+                continue;
+            }
+            let u = &l_s[col_base..col_base + m_rows];
+            for i in j..m_rows {
+                dst_col[i] -= u[i] * vj;
+            }
+        }
+    }
+}
+
+/// Register-blocked `8×4` pure-Rust micro-kernel computing the lower trapezoid of `U * V^T`
+/// into contiguous column-major buffer `upd` (`m_rows × k_cols`).
+#[allow(clippy::needless_range_loop)]
+fn mul_snode_panel_lower_trapezoid(
+    l_s: &[f64],
+    h_s: usize,
+    w_s: usize,
+    p0: usize,
+    k_cols: usize,
+    m_rows: usize,
+    upd: &mut [f64],
+) {
+    let mut j0 = 0usize;
+    while j0 + 4 <= k_cols {
+        let mut tri = [[0.0_f64; 4]; 4];
+        for c in 0..w_s {
+            let u = &l_s[c * h_s + p0 + j0..c * h_s + p0 + j0 + 4];
+            let v0 = u[0];
+            let v1 = u[1];
+            let v2 = u[2];
+            let v3 = u[3];
+            tri[0][0] += u[0] * v0;
+            tri[0][1] += u[1] * v0;
+            tri[0][2] += u[2] * v0;
+            tri[0][3] += u[3] * v0;
+            tri[1][1] += u[1] * v1;
+            tri[1][2] += u[2] * v1;
+            tri[1][3] += u[3] * v1;
+            tri[2][2] += u[2] * v2;
+            tri[2][3] += u[3] * v2;
+            tri[3][3] += u[3] * v3;
+        }
+        for jj in 0..4 {
+            let off = (j0 + jj) * m_rows + j0;
+            upd[(off + jj)..(off + 4)].copy_from_slice(&tri[jj][jj..4]);
+        }
+
+        let mut i0 = j0 + 4;
+        while i0 + 8 <= m_rows {
+            let mut acc0 = [0.0_f64; 8];
+            let mut acc1 = [0.0_f64; 8];
+            let mut acc2 = [0.0_f64; 8];
+            let mut acc3 = [0.0_f64; 8];
+            for c in 0..w_s {
+                let col_base = c * h_s + p0;
+                let v = &l_s[col_base + j0..col_base + j0 + 4];
+                let v0 = v[0];
+                let v1 = v[1];
+                let v2 = v[2];
+                let v3 = v[3];
+                let u = &l_s[col_base + i0..col_base + i0 + 8];
+                for r in 0..8 {
+                    let ur = u[r];
+                    acc0[r] += ur * v0;
+                    acc1[r] += ur * v1;
+                    acc2[r] += ur * v2;
+                    acc3[r] += ur * v3;
+                }
+            }
+            let d0 = j0 * m_rows + i0;
+            let d1 = (j0 + 1) * m_rows + i0;
+            let d2 = (j0 + 2) * m_rows + i0;
+            let d3 = (j0 + 3) * m_rows + i0;
+            upd[d0..d0 + 8].copy_from_slice(&acc0);
+            upd[d1..d1 + 8].copy_from_slice(&acc1);
+            upd[d2..d2 + 8].copy_from_slice(&acc2);
+            upd[d3..d3 + 8].copy_from_slice(&acc3);
+            i0 += 8;
+        }
+        if i0 < m_rows {
+            let rem = m_rows - i0;
+            let mut acc = [[0.0_f64; 8]; 4];
+            for c in 0..w_s {
+                let col_base = c * h_s + p0;
+                let v = &l_s[col_base + j0..col_base + j0 + 4];
+                let u = &l_s[col_base + i0..col_base + m_rows];
+                for r in 0..rem {
+                    let ur = u[r];
+                    acc[0][r] += ur * v[0];
+                    acc[1][r] += ur * v[1];
+                    acc[2][r] += ur * v[2];
+                    acc[3][r] += ur * v[3];
+                }
+            }
+            for jj in 0..4 {
+                let off = (j0 + jj) * m_rows + i0;
+                upd[off..off + rem].copy_from_slice(&acc[jj][..rem]);
+            }
+        }
+        j0 += 4;
+    }
+
+    for j in j0..k_cols {
+        let dst = &mut upd[j * m_rows..(j + 1) * m_rows];
+        dst[j..m_rows].fill(0.0);
+        for c in 0..w_s {
+            let col_base = c * h_s + p0;
+            let vj = l_s[col_base + j];
+            if vj == 0.0 {
+                continue;
+            }
+            let u = &l_s[col_base..col_base + m_rows];
+            for i in j..m_rows {
+                dst[i] += u[i] * vj;
+            }
+        }
+    }
+}
+
+/// In-place dense panel Cholesky (`POTRF` on top `w×w` + `TRSM` on bottom `(h-w)×w`) with
+/// 4-column register-blocked trailing updates.
+#[allow(clippy::needless_range_loop)]
+fn factorize_dense_panel_llt(
+    l_d: &mut [f64],
+    h_d: usize,
+    w_d: usize,
+    d_start: usize,
+    pivot_floor: f64,
+    min_pivot: &mut f64,
+    max_pivot: &mut f64,
+) -> Result<(), SupernodalFactorError> {
+    for c in 0..w_d {
+        let diag = l_d[c * h_d + c];
+        if !diag.is_finite() || diag <= pivot_floor {
+            return Err(SupernodalFactorError::NotSpd(format!(
+                "Steifigkeitsmatrix K ist nicht positiv definit (Pivot d={diag:.3e} <= floor={pivot_floor:.3e} bei Zeile {})",
+                d_start + c
+            )));
+        }
+        let lcc = diag.sqrt();
+        let inv_lcc = 1.0 / lcc;
+        l_d[c * h_d + c] = lcc;
+        *min_pivot = (*min_pivot).min(diag);
+        *max_pivot = (*max_pivot).max(diag);
+
+        let split_at = (c + 1) * h_d;
+        let (done_part, rem_part) = l_d.split_at_mut(split_at);
+        let col_c = &mut done_part[c * h_d..(c + 1) * h_d];
+        for i in (c + 1)..h_d {
+            col_c[i] *= inv_lcc;
+        }
+        let col_c_ro: &[f64] = col_c;
+
+        let rem_cols = w_d - (c + 1);
+        let mut r = 0usize;
+        while r + 4 <= rem_cols {
+            let k0 = c + 1 + r;
+            let v0 = col_c_ro[k0];
+            let v1 = col_c_ro[k0 + 1];
+            let v2 = col_c_ro[k0 + 2];
+            let v3 = col_c_ro[k0 + 3];
+            let (c0_slice, rest1) = rem_part[r * h_d..].split_at_mut(h_d);
+            let (c1_slice, rest2) = rest1.split_at_mut(h_d);
+            let (c2_slice, rest3) = rest2.split_at_mut(h_d);
+            let c3_slice = &mut rest3[..h_d];
+            // Small upper-left triangle entries k0..k0+3
+            c0_slice[k0] -= col_c_ro[k0] * v0;
+            c0_slice[k0 + 1] -= col_c_ro[k0 + 1] * v0;
+            c0_slice[k0 + 2] -= col_c_ro[k0 + 2] * v0;
+            c1_slice[k0 + 1] -= col_c_ro[k0 + 1] * v1;
+            c1_slice[k0 + 2] -= col_c_ro[k0 + 2] * v1;
+            c2_slice[k0 + 2] -= col_c_ro[k0 + 2] * v2;
+            for i in (k0 + 3)..h_d {
+                let ci = col_c_ro[i];
+                c0_slice[i] -= ci * v0;
+                c1_slice[i] -= ci * v1;
+                c2_slice[i] -= ci * v2;
+                c3_slice[i] -= ci * v3;
+            }
+            r += 4;
+        }
+        while r < rem_cols {
+            let k = c + 1 + r;
+            let vk = col_c_ro[k];
+            if vk != 0.0 {
+                let dst = &mut rem_part[r * h_d..(r + 1) * h_d];
+                for i in k..h_d {
+                    dst[i] -= col_c_ro[i] * vk;
+                }
+            }
+            r += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Solves an SPD sparse linear system `K * u = rhs` directly via AMD/RCM-ordered Supernodal Sparse
+/// Cholesky (`LL^T`) with iterative refinement, respecting `max_factor_bytes` BEFORE numerical
+/// allocation and guaranteeing `||K*u - rhs||_2 / ||rhs||_2 <= rel_tol` (default `<= 1e-10`).
+pub fn solve_sparse_cholesky_supernodal_spd(
+    k: &SparseSymCsc,
+    rhs: &[f64],
+    max_factor_bytes: usize,
+    rel_tol: f64,
+    check_cancel: Option<&mut dyn FnMut() -> bool>,
+) -> Result<SupernodalSolveOutput, SupernodalFactorError> {
+    if rhs.len() != k.n {
+        return Err(SupernodalFactorError::InvalidInput(format!(
+            "Rechte Seite rhs (Länge {}) passt nicht zur Matrixdimension {}",
+            rhs.len(),
+            k.n
+        )));
+    }
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return Err(SupernodalFactorError::InvalidInput(
+            "Rechte Seite rhs enthält nicht-endliche Werte (NaN/Inf)".into(),
+        ));
+    }
+    let factor = SupernodalCholeskyFactor::factorize_with_options(
+        k,
+        max_factor_bytes,
+        64,
+        128,
+        check_cancel,
+    )?;
+    let mut u = factor.solve(rhs);
+
+    // Run 1-2 steps of 106-bit compensated iterative refinement for machine-precision accuracy
+    let (mut r, mut rel_res) = k.residual_compensated(&u, rhs);
+    let mut refinement_steps = 0usize;
+    for step in 0..2 {
+        if step > 0 && rel_res <= 1e-13 {
+            break;
+        }
+        let du = factor.solve(&r);
+        let mut u_next = u.clone();
+        for i in 0..k.n {
+            u_next[i] += du[i];
+        }
+        if !u_next.iter().all(|v| v.is_finite()) {
+            break;
+        }
+        let (r_next, rel_next) = k.residual_compensated(&u_next, rhs);
+        refinement_steps += 1;
+        if rel_next <= rel_res {
+            u = u_next;
+            r = r_next;
+            rel_res = rel_next;
+        } else {
+            break;
+        }
+    }
+
+    if u.iter().any(|v| !v.is_finite()) {
+        return Err(SupernodalFactorError::InvalidInput(
+            "Supernodal-Cholesky-Lösung enthält nicht-endliche Werte (NaN/Inf)".into(),
+        ));
+    }
+    let tol_gate = rel_tol.clamp(1e-10, 1e-4);
+    if !rel_res.is_finite() || rel_res > tol_gate {
+        return Err(SupernodalFactorError::InvalidInput(format!(
+            "Supernodal Cholesky Residuenfehler zu groß (rel_res={rel_res:.3e} > {tol_gate:.3e})"
+        )));
+    }
+    Ok(SupernodalSolveOutput {
+        solution: u,
+        rel_residual: rel_res,
+        nnz_l: factor.nnz_l,
+        factor_bytes: factor.factor_bytes,
+        ordering_label: factor.ordering_label,
+        num_supernodes: factor.snode_col_start.len(),
+        max_supernode_width: factor.max_supernode_width,
+        refinement_steps,
+    })
+}
+
+/// Contiguous flat symmetric CSR matrix layout (eliminating per-row heap pointer chasing during PCG).
+#[derive(Debug, Clone)]
+pub struct FlatSymCsr {
+    pub n: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub values: Vec<f64>,
+    pub diag_pos: Vec<usize>,
+    pub diag: Vec<f64>,
+    pub inv_diag: Vec<f64>,
+}
+
+impl FlatSymCsr {
+    /// Builds a flat contiguous symmetric CSR matrix from sorted per-row CSR slices.
+    pub fn from_csr_rows(csr_cols: &[Vec<(usize, f64)>]) -> Result<Self, String> {
+        let n = csr_cols.len();
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        row_ptr.push(0);
+        let mut total_nnz = 0usize;
+        for row in csr_cols {
+            total_nnz = total_nnz.saturating_add(row.len());
+            row_ptr.push(total_nnz);
+        }
+        let mut col_idx = Vec::with_capacity(total_nnz);
+        let mut values = Vec::with_capacity(total_nnz);
+        let mut diag_pos = vec![0usize; n];
+        let mut diag = vec![0.0_f64; n];
+        let mut inv_diag = vec![0.0_f64; n];
+
+        for (i, row) in csr_cols.iter().enumerate() {
+            let mut found_diag = false;
+            let mut prev_c: Option<usize> = None;
+            for &(c, v) in row {
+                if c >= n || !v.is_finite() {
+                    return Err(format!("Ungültiger CSR-Eintrag ({i}, {c}) = {v}"));
+                }
+                if let Some(pc) = prev_c {
+                    if c <= pc {
+                        return Err(format!("CSR-Zeile {i} nicht streng aufsteigend sortiert"));
+                    }
+                }
+                prev_c = Some(c);
+                let pos = col_idx.len();
+                col_idx.push(c);
+                values.push(v);
+                if c == i {
+                    if v <= 0.0 {
+                        return Err(format!("Nicht-positive Diagonale ({i}) = {v}"));
+                    }
+                    diag_pos[i] = pos;
+                    diag[i] = v;
+                    inv_diag[i] = 1.0 / v;
+                    found_diag = true;
+                }
+            }
+            if !found_diag {
+                return Err(format!("Fehlende Diagonale in CSR-Zeile {i}"));
+            }
+        }
+        Ok(Self {
+            n,
+            row_ptr,
+            col_idx,
+            values,
+            diag_pos,
+            diag,
+            inv_diag,
+        })
+    }
+
+    /// Builds a full symmetric flat CSR matrix directly from a validated upper-triangular
+    /// [`SparseSymCsc`] in two linear passes (zero sorting; automatically ascending by column).
+    pub fn from_upper_csc(k: &SparseSymCsc) -> Result<Self, String> {
+        k.validate_structure()?;
+        let n = k.n;
+        let mut row_counts = vec![0usize; n];
+        for j in 0..n {
+            for p in k.col_ptr[j]..k.col_ptr[j + 1] {
+                let i = k.row_idx[p];
+                let v = k.values[p];
+                if !v.is_finite() {
+                    return Err(format!("Nicht-endlicher Wert ({i}, {j}) = {v}"));
+                }
+                if i < j {
+                    row_counts[i] += 1;
+                    row_counts[j] += 1;
+                } else if i == j {
+                    row_counts[j] += 1;
+                }
+            }
+        }
+        let mut row_ptr = vec![0usize; n + 1];
+        for i in 0..n {
+            row_ptr[i + 1] = row_ptr[i] + row_counts[i];
+        }
+        let nnz = row_ptr[n];
+        let mut col_idx = vec![0usize; nnz];
+        let mut values = vec![0.0_f64; nnz];
+        let mut next = row_ptr[..n].to_vec();
+        let mut diag_pos = vec![usize::MAX; n];
+        let mut diag = vec![0.0_f64; n];
+        let mut inv_diag = vec![0.0_f64; n];
+
+        for j in 0..n {
+            for p in k.col_ptr[j]..k.col_ptr[j + 1] {
+                let i = k.row_idx[p];
+                let v = k.values[p];
+                if i < j {
+                    // Lower entry (j, i) — written in ascending order of i within column j!
+                    let pj = next[j];
+                    col_idx[pj] = i;
+                    values[pj] = v;
+                    next[j] = pj + 1;
+                    // Upper entry (i, j) — written in ascending order of j!
+                    let pi = next[i];
+                    col_idx[pi] = j;
+                    values[pi] = v;
+                    next[i] = pi + 1;
+                } else if i == j {
+                    if v <= 0.0 {
+                        return Err(format!("Nicht-positive Diagonale ({j}) = {v}"));
+                    }
+                    let pj = next[j];
+                    col_idx[pj] = j;
+                    values[pj] = v;
+                    diag_pos[j] = pj;
+                    diag[j] = v;
+                    inv_diag[j] = 1.0 / v;
+                    next[j] = pj + 1;
+                }
+            }
+        }
+        if diag_pos.contains(&usize::MAX) {
+            return Err("Fehlende Diagonale in SparseSymCsc bei FlatSymCsr-Konvertierung".into());
+        }
+        Ok(Self {
+            n,
+            row_ptr,
+            col_idx,
+            values,
+            diag_pos,
+            diag,
+            inv_diag,
+        })
+    }
+
+    /// Computes exact 106-bit compensated residual `r = rhs_scaled - A * u` and `||r||_2`
+    /// using error-free `TwoProd` + `TwoSum` so high-condition-number PCG checks never stall on
+    /// naive `f64` cancellation noise.
+    pub fn residual_compensated_scaled(
+        &self,
+        u: &[f64],
+        rhs: &[f64],
+        rhs_scale: f64,
+        r_out: &mut [f64],
+    ) -> f64 {
+        let mut r_sq = 0.0_f64;
+        for i in 0..self.n {
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let cols = &self.col_idx[start..end];
+            let vals = &self.values[start..end];
+            let mut sum_hi = 0.0_f64;
+            let mut sum_lo = 0.0_f64;
+            for p in 0..cols.len() {
+                let (prod, e1) = two_prod_f64(vals[p], u[cols[p]]);
+                let (s, e2) = two_sum_f64(sum_hi, prod);
+                sum_hi = s;
+                sum_lo += e1 + e2;
+            }
+            let (d_hi, d_lo) = two_sum_f64(rhs[i] * rhs_scale, -sum_hi);
+            let ri = d_hi + (d_lo - sum_lo);
+            r_out[i] = ri;
+            r_sq += ri * ri;
+        }
+        r_sq.sqrt()
+    }
+
+    /// Computes `y = A * x` in contiguous row-major CSR order.
+    #[inline]
+    pub fn matvec_into(&self, x: &[f64], y: &mut [f64]) {
+        for i in 0..self.n {
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let cols = &self.col_idx[start..end];
+            let vals = &self.values[start..end];
+            let mut sum = 0.0_f64;
+            for p in 0..cols.len() {
+                sum += vals[p] * x[cols[p]];
+            }
+            y[i] = sum;
+        }
+    }
+
+    /// Approximate memory footprint in bytes of this flat CSR structure.
+    pub fn memory_bytes(&self) -> usize {
+        self.row_ptr.len() * std::mem::size_of::<usize>()
+            + self.col_idx.len() * std::mem::size_of::<usize>()
+            + self.values.len() * std::mem::size_of::<f64>()
+            + self.diag_pos.len() * std::mem::size_of::<usize>()
+            + (self.diag.len() + self.inv_diag.len()) * std::mem::size_of::<f64>()
+    }
+}
+
+/// Preconditioner strategy for Flat-CSR Preconditioned Conjugate Gradient (`PCG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcgPreconditionerKind {
+    /// Diagonal scalar Jacobi scaling (`z_i = r_i / A_ii`).
+    Jacobi,
+    /// Exact `3×3` nodal block-diagonal Cholesky/inverse (falls back to scalar on non-3-aligned DOFs).
+    BlockJacobi3x3,
+    /// Zero-extra-memory Symmetric Successive Over-Relaxation (`omega = 1.25`), guaranteed SPD.
+    Ssor,
+    /// Zero-fill Incomplete Cholesky `IC(0)` with adaptive Manteuffel diagonal shift (SSOR fallback).
+    IncompleteCholesky0,
+}
+
+impl PcgPreconditionerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jacobi => "FlatCSR-Jacobi-PCG",
+            Self::BlockJacobi3x3 => "FlatCSR-Block3x3-PCG",
+            Self::Ssor => "FlatCSR-SSOR-PCG",
+            Self::IncompleteCholesky0 => "FlatCSR-IC0-PCG",
+        }
+    }
+}
+
+/// Output of a Flat-CSR Preconditioned CG solve.
+#[derive(Debug, Clone)]
+pub struct FlatPcgOutput {
+    pub solution: Vec<f64>,
+    pub iterations: usize,
+    pub rel_residual: f64,
+    pub preconditioner_label: &'static str,
+    pub memory_bytes: usize,
+}
+
+/// Error returned by [`solve_flat_pcg_with_preconditioner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatPcgError {
+    NotConverged(usize),
+    Cancelled,
+}
+
+enum BuiltPreconditioner {
+    Jacobi,
+    Block3x3 {
+        /// Exact symmetric 3x3 inverse per node `[a00, a01, a02, a11, a12, a22]`
+        inv_blocks: Vec<[f64; 6]>,
+        is_block_valid: Vec<bool>,
+    },
+    Ssor {
+        omega: f64,
+    },
+    Ic0 {
+        l_row_ptr: Vec<usize>,
+        l_col_idx: Vec<usize>,
+        l_vals: Vec<f64>,
+        inv_l_diag: Vec<f64>,
+    },
+}
+
+impl BuiltPreconditioner {
+    fn build(a: &FlatSymCsr, kind: PcgPreconditionerKind) -> (Self, &'static str, usize) {
+        match kind {
+            PcgPreconditionerKind::Jacobi => (Self::Jacobi, kind.label(), 0),
+            PcgPreconditionerKind::BlockJacobi3x3 => {
+                let n_blocks = a.n / 3;
+                let mut inv_blocks = vec![[0.0_f64; 6]; n_blocks];
+                let mut is_block_valid = vec![false; n_blocks];
+                for blk in 0..n_blocks {
+                    let b0 = 3 * blk;
+                    let mut m = [[0.0_f64; 3]; 3];
+                    for (li, m_row) in m.iter_mut().enumerate() {
+                        let row = b0 + li;
+                        let start = a.row_ptr[row];
+                        let end = a.row_ptr[row + 1];
+                        for p in start..end {
+                            let c = a.col_idx[p];
+                            if c >= b0 && c < b0 + 3 {
+                                m_row[c - b0] = a.values[p];
+                            }
+                        }
+                    }
+                    // Symmetrize & invert 3x3 SPD block
+                    let a00 = m[0][0];
+                    let a01 = 0.5 * (m[0][1] + m[1][0]);
+                    let a02 = 0.5 * (m[0][2] + m[2][0]);
+                    let a11 = m[1][1];
+                    let a12 = 0.5 * (m[1][2] + m[2][1]);
+                    let a22 = m[2][2];
+                    let c00 = a11 * a22 - a12 * a12;
+                    let c01 = -(a01 * a22 - a12 * a02);
+                    let c02 = a01 * a12 - a11 * a02;
+                    let c11 = a00 * a22 - a02 * a02;
+                    let c12 = -(a00 * a12 - a01 * a02);
+                    let c22 = a00 * a11 - a01 * a01;
+                    let det = a00 * c00 + a01 * c01 + a02 * c02;
+                    let scale = (a00 * a11 * a22).abs();
+                    if a00 > 0.0
+                        && c22 > 1e-12 * (a00 * a11)
+                        && det.is_finite()
+                        && det > 1e-12 * scale
+                    {
+                        let inv_det = 1.0 / det;
+                        inv_blocks[blk] = [
+                            c00 * inv_det,
+                            c01 * inv_det,
+                            c02 * inv_det,
+                            c11 * inv_det,
+                            c12 * inv_det,
+                            c22 * inv_det,
+                        ];
+                        is_block_valid[blk] = true;
+                    }
+                }
+                let bytes =
+                    inv_blocks.len() * std::mem::size_of::<[f64; 6]>() + is_block_valid.len();
+                (
+                    Self::Block3x3 {
+                        inv_blocks,
+                        is_block_valid,
+                    },
+                    kind.label(),
+                    bytes,
+                )
+            }
+            PcgPreconditionerKind::Ssor => (Self::Ssor { omega: 1.25 }, kind.label(), 0),
+            PcgPreconditionerKind::IncompleteCholesky0 => {
+                // Build lower-triangle CSR structure once (zero fill-in)
+                let n = a.n;
+                let mut l_row_ptr = Vec::with_capacity(n + 1);
+                l_row_ptr.push(0);
+                for i in 0..n {
+                    let count = (a.diag_pos[i] - a.row_ptr[i]) + 1;
+                    l_row_ptr.push(l_row_ptr[i] + count);
+                }
+                let nnz_lo = l_row_ptr[n];
+                let mut l_col_idx = Vec::with_capacity(nnz_lo);
+                let mut base_vals = Vec::with_capacity(nnz_lo);
+                for i in 0..n {
+                    let s = a.row_ptr[i];
+                    let e = a.diag_pos[i];
+                    l_col_idx.extend_from_slice(&a.col_idx[s..=e]);
+                    base_vals.extend_from_slice(&a.values[s..=e]);
+                }
+
+                let mut l_vals = vec![0.0_f64; nnz_lo];
+                let mut inv_l_diag = vec![0.0_f64; n];
+                let mut work = vec![0.0_f64; n];
+                let mut mark = vec![usize::MAX; n];
+
+                // Try unshifted IC(0), then adaptive Manteuffel diagonal shifts if needed
+                let shifts = [0.0_f64, 1e-4, 1e-3, 1e-2, 0.05, 0.2, 0.5];
+                for &shift in &shifts {
+                    l_vals.copy_from_slice(&base_vals);
+                    mark.fill(usize::MAX);
+                    let mut ok = true;
+                    for i in 0..n {
+                        let start = l_row_ptr[i];
+                        let diag_p = l_row_ptr[i + 1] - 1;
+                        let a_ii = base_vals[diag_p];
+                        let mut diag_acc = a_ii * (1.0 + shift);
+                        for p in start..diag_p {
+                            let c = l_col_idx[p];
+                            mark[c] = i;
+                            work[c] = l_vals[p];
+                        }
+                        for p in start..diag_p {
+                            let j = l_col_idx[p];
+                            let j_start = l_row_ptr[j];
+                            let j_diag = l_row_ptr[j + 1] - 1;
+                            let mut dot = 0.0_f64;
+                            for q in j_start..j_diag {
+                                let k = l_col_idx[q];
+                                if mark[k] == i {
+                                    dot += work[k] * l_vals[q];
+                                }
+                            }
+                            let lij = (l_vals[p] - dot) * inv_l_diag[j];
+                            l_vals[p] = lij;
+                            work[j] = lij;
+                            diag_acc -= lij * lij;
+                        }
+                        if !diag_acc.is_finite() || diag_acc <= 1e-13 * a_ii {
+                            ok = false;
+                            break;
+                        }
+                        let lii = diag_acc.sqrt();
+                        l_vals[diag_p] = lii;
+                        inv_l_diag[i] = 1.0 / lii;
+                    }
+                    if ok {
+                        let bytes = l_row_ptr.len() * std::mem::size_of::<usize>()
+                            + l_col_idx.len() * std::mem::size_of::<usize>()
+                            + (l_vals.len() + inv_l_diag.len()) * std::mem::size_of::<f64>();
+                        return (
+                            Self::Ic0 {
+                                l_row_ptr,
+                                l_col_idx,
+                                l_vals,
+                                inv_l_diag,
+                            },
+                            kind.label(),
+                            bytes,
+                        );
+                    }
+                }
+                // Guaranteed SPD fallback if even shifted IC(0) encountered non-positive pivot
+                (Self::Ssor { omega: 1.25 }, "FlatCSR-SSOR-PCG", 0)
+            }
+        }
+    }
+
+    fn apply(&self, a: &FlatSymCsr, r: &[f64], z: &mut [f64]) {
+        let n = a.n;
+        match self {
+            Self::Jacobi => {
+                for i in 0..n {
+                    z[i] = r[i] * a.inv_diag[i];
+                }
+            }
+            Self::Block3x3 {
+                inv_blocks,
+                is_block_valid,
+            } => {
+                let n_blocks = inv_blocks.len();
+                for blk in 0..n_blocks {
+                    let b0 = 3 * blk;
+                    if is_block_valid[blk] {
+                        let inv = inv_blocks[blk];
+                        let r0 = r[b0];
+                        let r1 = r[b0 + 1];
+                        let r2 = r[b0 + 2];
+                        z[b0] = inv[0] * r0 + inv[1] * r1 + inv[2] * r2;
+                        z[b0 + 1] = inv[1] * r0 + inv[3] * r1 + inv[4] * r2;
+                        z[b0 + 2] = inv[2] * r0 + inv[4] * r1 + inv[5] * r2;
+                    } else {
+                        z[b0] = r[b0] * a.inv_diag[b0];
+                        z[b0 + 1] = r[b0 + 1] * a.inv_diag[b0 + 1];
+                        z[b0 + 2] = r[b0 + 2] * a.inv_diag[b0 + 2];
+                    }
+                }
+                for i in (n_blocks * 3)..n {
+                    z[i] = r[i] * a.inv_diag[i];
+                }
+            }
+            Self::Ssor { omega } => {
+                let w = *omega;
+                // Forward sweep: (D + w L) z = r
+                for i in 0..n {
+                    let start = a.row_ptr[i];
+                    let diag_p = a.diag_pos[i];
+                    let mut sum = 0.0_f64;
+                    for p in start..diag_p {
+                        sum += a.values[p] * z[a.col_idx[p]];
+                    }
+                    z[i] = (r[i] - w * sum) * a.inv_diag[i];
+                }
+                // Middle diagonal scaling: z <- D z
+                for i in 0..n {
+                    z[i] *= a.diag[i];
+                }
+                // Backward sweep: (D + w L^T) z_out = z
+                for i in (0..n).rev() {
+                    let start = a.diag_pos[i] + 1;
+                    let end = a.row_ptr[i + 1];
+                    let mut sum = 0.0_f64;
+                    for p in start..end {
+                        sum += a.values[p] * z[a.col_idx[p]];
+                    }
+                    z[i] = (z[i] - w * sum) * a.inv_diag[i];
+                }
+            }
+            Self::Ic0 {
+                l_row_ptr,
+                l_col_idx,
+                l_vals,
+                inv_l_diag,
+            } => {
+                // Forward solve: L y = r
+                for i in 0..n {
+                    let start = l_row_ptr[i];
+                    let end = l_row_ptr[i + 1] - 1;
+                    let mut sum = r[i];
+                    for p in start..end {
+                        sum -= l_vals[p] * z[l_col_idx[p]];
+                    }
+                    z[i] = sum * inv_l_diag[i];
+                }
+                // Backward solve: L^T z = y (row-wise transpose scatter)
+                for i in (0..n).rev() {
+                    let zi = z[i] * inv_l_diag[i];
+                    z[i] = zi;
+                    let start = l_row_ptr[i];
+                    let end = l_row_ptr[i + 1] - 1;
+                    for p in start..end {
+                        z[l_col_idx[p]] -= l_vals[p] * zi;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scale-invariant Flat-CSR Preconditioned Conjugate Gradient solver with true-residual
+/// verification and cooperative cancellation.
+pub fn solve_flat_pcg_with_preconditioner(
+    a: &FlatSymCsr,
+    rhs: &[f64],
+    rel_tol: f64,
+    max_iters: usize,
+    precond_kind: PcgPreconditionerKind,
+    mut check_cancel: Option<&mut dyn FnMut() -> bool>,
+) -> Result<FlatPcgOutput, FlatPcgError> {
+    let ndof = a.n;
+    if ndof == 0 || rhs.len() != ndof || rhs.iter().any(|v| !v.is_finite()) {
+        return Err(FlatPcgError::NotConverged(0));
+    }
+    let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !rhs_norm.is_finite() || rhs_norm == 0.0 {
+        return Err(FlatPcgError::NotConverged(0));
+    }
+    if let Some(ref mut cb) = check_cancel {
+        if cb() {
+            return Err(FlatPcgError::Cancelled);
+        }
+    }
+
+    let (precond, precond_label, precond_bytes) = BuiltPreconditioner::build(a, precond_kind);
+    let total_mem_bytes = a.memory_bytes().saturating_add(precond_bytes);
+
+    let inv_rhs_norm = 1.0 / rhs_norm;
+    let mut u = vec![0.0_f64; ndof];
+    let mut r: Vec<f64> = rhs.iter().map(|&v| v * inv_rhs_norm).collect();
+    let mut z = vec![0.0_f64; ndof];
+    precond.apply(a, &r, &mut z);
+    let mut p = z.clone();
+    let mut rz_old: f64 = r.iter().zip(&z).map(|(ri, zi)| ri * zi).sum();
+    if !rz_old.is_finite() || rz_old <= 0.0 {
+        return Err(FlatPcgError::NotConverged(0));
+    }
+    let rz0 = rz_old;
+    let mut pap_ref: Option<f64> = None;
+    let mut ap = vec![0.0_f64; ndof];
+
+    for it in 1..=max_iters {
+        if (it & 15) == 0 {
+            if let Some(ref mut cb) = check_cancel {
+                if cb() {
+                    return Err(FlatPcgError::Cancelled);
+                }
+            }
+        }
+        a.matvec_into(&p, &mut ap);
+        let pap: f64 = p.iter().zip(&ap).map(|(pi, api)| pi * api).sum();
+        if !pap.is_finite() || pap <= 0.0 || !rz_old.is_finite() {
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        let ref_scale = *pap_ref.get_or_insert(pap.max(rz0));
+        if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
+            if u.iter().all(|v| v.is_finite()) {
+                let true_rel = a.residual_compensated_scaled(&u, rhs, inv_rhs_norm, &mut r);
+                if true_rel.is_finite() && true_rel <= rel_tol * 5.0 {
+                    for v in &mut u {
+                        *v *= rhs_norm;
+                    }
+                    if u.iter().all(|v| v.is_finite()) {
+                        return Ok(FlatPcgOutput {
+                            solution: u,
+                            iterations: it,
+                            rel_residual: true_rel,
+                            preconditioner_label: precond_label,
+                            memory_bytes: total_mem_bytes,
+                        });
+                    }
+                }
+            }
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        let alpha = rz_old / pap;
+        if !alpha.is_finite() {
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        let mut r_norm2 = 0.0_f64;
+        for i in 0..ndof {
+            u[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            r_norm2 += r[i] * r[i];
+        }
+        if !r_norm2.is_finite() {
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        if r_norm2.sqrt() <= rel_tol {
+            if !u.iter().all(|v| v.is_finite()) {
+                return Err(FlatPcgError::NotConverged(it));
+            }
+            let true_rel = a.residual_compensated_scaled(&u, rhs, inv_rhs_norm, &mut r);
+            if true_rel.is_finite() && true_rel <= rel_tol {
+                for v in &mut u {
+                    *v *= rhs_norm;
+                }
+                if u.iter().all(|v| v.is_finite()) {
+                    return Ok(FlatPcgOutput {
+                        solution: u,
+                        iterations: it,
+                        rel_residual: true_rel,
+                        preconditioner_label: precond_label,
+                        memory_bytes: total_mem_bytes,
+                    });
+                }
+                return Err(FlatPcgError::NotConverged(it));
+            }
+            // True-residual restart with beta = 0
+            precond.apply(a, &r, &mut z);
+            let mut rz_restart = 0.0_f64;
+            for i in 0..ndof {
+                p[i] = z[i];
+                rz_restart += r[i] * z[i];
+            }
+            if !rz_restart.is_finite() || rz_restart <= 0.0 {
+                return Err(FlatPcgError::NotConverged(it));
+            }
+            rz_old = rz_restart;
+            continue;
+        }
+
+        precond.apply(a, &r, &mut z);
+        let mut rz_new = 0.0_f64;
+        for i in 0..ndof {
+            rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() || rz_new <= 0.0 {
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        let beta = rz_new / rz_old;
+        if !beta.is_finite() {
+            return Err(FlatPcgError::NotConverged(it));
+        }
+        for i in 0..ndof {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz_old = rz_new;
+    }
+
+    Err(FlatPcgError::NotConverged(max_iters))
 }
 
 /// Shift-and-Invert Subspace / Lanczos Modal Eigenvalue Solver for `K * phi = omega^2 * M * phi`
@@ -2230,5 +4737,114 @@ mod tests {
             "Discontinuous GP stress vs recovered nodal average must report genuine ~15.8% ZZ error, got {}",
             q_grad.zz_stress_error_pct
         );
+    }
+
+    #[test]
+    fn supernodal_cholesky_and_flat_pcg_preconditioners_match_exact_ldlt_and_enforce_budget_and_spd(
+    ) {
+        let (_nodes, k, _m_diag, free_dofs, tip_nodes) =
+            assemble_hex8_cantilever(16, 2, 2, 200.0, 10.0, 10.0, 210_000.0, 0.29, 7.85e-9);
+        let ndof = free_dofs.len();
+        let mut rhs = vec![0.0_f64; ndof];
+        let f_per = -100.0 / (tip_nodes.len() as f64);
+        for &tn in &tip_nodes {
+            if let Some(pos) = free_dofs.iter().position(|&d| d == 3 * tn + 1) {
+                rhs[pos] += f_per;
+            }
+        }
+
+        let (u_ref, res_ref, _) = solve_sparse_ldlt_spd(&k, &rhs).expect("reference LDLT");
+        assert!(res_ref < 1e-10);
+
+        // 1. Supernodal Cholesky with AMD ordering matches exact LDLT to machine precision
+        let sup = solve_sparse_cholesky_supernodal_spd(
+            &k,
+            &rhs,
+            DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+            1e-10,
+            None,
+        )
+        .expect("supernodal Cholesky solve");
+        assert!(
+            sup.rel_residual <= 1e-10,
+            "Supernodal Cholesky residual must be <= 1e-10, got {:.3e}",
+            sup.rel_residual
+        );
+        let max_du_sup = sup
+            .solution
+            .iter()
+            .zip(&u_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_du_sup < 1e-11,
+            "Supernodal Cholesky must match LDLT to < 1e-11 mm, got {max_du_sup:.3e}"
+        );
+
+        // 2. Tight memory budget fails cleanly BEFORE allocating numerical factor L
+        let budget_err = solve_sparse_cholesky_supernodal_spd(&k, &rhs, 1024, 1e-10, None)
+            .expect_err("1 KiB budget must trigger BudgetExceeded");
+        assert!(
+            matches!(budget_err, SupernodalFactorError::BudgetExceeded { .. }),
+            "Expected BudgetExceeded, got {:?}",
+            budget_err
+        );
+
+        // 3. Non-SPD indefinite matrix is rejected fail-closed
+        let k_indef = SparseSymCsc::from_triplets(2, &[(0, 0, 2.0), (0, 1, 5.0), (1, 1, 2.0)]);
+        let spd_err = solve_sparse_cholesky_supernodal_spd(
+            &k_indef,
+            &[1.0, 1.0],
+            DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+            1e-10,
+            None,
+        )
+        .expect_err("indefinite matrix must fail closed");
+        assert!(
+            matches!(spd_err, SupernodalFactorError::NotSpd(_)),
+            "Expected NotSpd, got {:?}",
+            spd_err
+        );
+
+        // 4. Cooperative cancellation hook stops factorization cleanly
+        let mut cancel_now = || true;
+        let cancel_err = solve_sparse_cholesky_supernodal_spd(
+            &k,
+            &rhs,
+            DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+            1e-10,
+            Some(&mut cancel_now),
+        )
+        .expect_err("cancelled solve must return Cancelled");
+        assert!(matches!(cancel_err, SupernodalFactorError::Cancelled));
+
+        // 5. FlatSymCsr::from_upper_csc + all 4 PCG preconditioners match to <= 1e-10 residual
+        let flat = FlatSymCsr::from_upper_csc(&k).expect("flat CSR from upper CSC");
+        for kind in [
+            PcgPreconditionerKind::Jacobi,
+            PcgPreconditionerKind::BlockJacobi3x3,
+            PcgPreconditionerKind::Ssor,
+            PcgPreconditionerKind::IncompleteCholesky0,
+        ] {
+            let out = solve_flat_pcg_with_preconditioner(&flat, &rhs, 1e-10, 6000, kind, None)
+                .expect("flat PCG solve");
+            assert!(
+                out.rel_residual <= 1e-10,
+                "{} residual {:.3e} > 1e-10",
+                kind.label(),
+                out.rel_residual
+            );
+            let max_du = out
+                .solution
+                .iter()
+                .zip(&u_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_du < 1e-8,
+                "{} differed from LDLT by {max_du:.3e} mm",
+                kind.label()
+            );
+        }
     }
 }

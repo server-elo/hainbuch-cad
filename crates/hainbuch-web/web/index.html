@@ -1483,6 +1483,10 @@
           <svg viewBox="0 0 24 24"><polygon points="15,8 20,4 20,16 15,20" fill="rgba(200,16,46,0.22)"/><path d="M4 8h11v12H4zM4 8l5-4h11"/></svg>
           <span>Rechts</span>
         </button>
+        <button class="hud-btn" id="v-proj" title="Projektion: Perspektive / Orthografisch (O)">
+          <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14"/><path d="M5 5l4 4M19 5l-4 4M5 19l4-4M19 19l-4-4"/></svg>
+          <span id="v-proj-lbl">Persp</span>
+        </button>
         <span class="hud-sep"></span>
         <button class="hud-btn active" id="v-edges" title="Kanten (E)">
           <svg viewBox="0 0 24 24"><polygon points="12,3 20,8 12,13 4,8" fill="rgba(148,163,184,0.28)"/><path d="M4 8v8l8 5 8-5V8M12 13v8"/></svg>
@@ -1592,6 +1596,7 @@
         <div class="sc-row"><span>Ansicht Vorne</span><kbd>1</kbd></div>
         <div class="sc-row"><span>Ansicht Oben</span><kbd>2</kbd></div>
         <div class="sc-row"><span>Ansicht Rechts</span><kbd>3</kbd></div>
+        <div class="sc-row"><span>Projektion (Persp / Ortho)</span><kbd>O</kbd></div>
         <div class="sc-row"><span>Kanten ein/aus</span><kbd>E</kbd></div>
         <div class="sc-row"><span>Ebenen ein/aus</span><kbd>P</kbd></div>
         <div class="sc-row"><span>Drahtmodell</span><kbd>W</kbd></div>
@@ -1713,6 +1718,754 @@ function featureKindKey(kind) {
   return typeof kind === 'string' ? kind : Object.keys(kind || {})[0];
 }
 
+// === BEGIN HAINBUCH_WEB_FLOATING_ORIGIN_PICKING_CORE ===
+// Pure IEEE-754 f64 floating-origin mesh upload, BVH ray-surface intersection,
+// homogeneous near/far edge clipping, perspective-correct 1/w interpolation,
+// parallax-free solid-surface edge occlusion (Perspective + Orthographic),
+// and sub-micron world-space measurement.
+
+function foVec3Finite(v) {
+  return Array.isArray(v) && v.length >= 3 &&
+    Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+}
+
+function foVec3Sub(a, b) {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+
+function foVec3Cross(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function foVec3Normalize(v) {
+  const n = Math.hypot(v[0], v[1], v[2]);
+  if (!Number.isFinite(n) || n <= 1e-12) return null;
+  return [v[0] / n, v[1] / n, v[2] / n];
+}
+
+function meshHasFloatingOriginLocal(mesh) {
+  if (!mesh || !foVec3Finite(mesh.origin_offset_mm)) return false;
+  const posLen = Array.isArray(mesh.positions) ? mesh.positions.length : 0;
+  const locLen = Array.isArray(mesh.local_positions) ? mesh.local_positions.length : 0;
+  return locLen > 0 && locLen === posLen;
+}
+
+function meshHasFloatingOriginLocalEdges(mesh) {
+  if (!mesh || !foVec3Finite(mesh.origin_offset_mm)) return false;
+  const eLen = Array.isArray(mesh.edge_positions) ? mesh.edge_positions.length : 0;
+  const leLen = Array.isArray(mesh.local_edge_positions) ? mesh.local_edge_positions.length : 0;
+  return leLen > 0 && leLen === eLen;
+}
+
+function resolveMeshOriginAndPrecision(mesh) {
+  const hasLocalVerts = meshHasFloatingOriginLocal(mesh);
+  const hasLocalEdges = meshHasFloatingOriginLocalEdges(mesh);
+  const posLen = Array.isArray(mesh?.positions) ? mesh.positions.length : 0;
+  const edgeLen = Array.isArray(mesh?.edge_positions) ? mesh.edge_positions.length : 0;
+  const hasAny = posLen > 0 || edgeLen > 0;
+  const originFinite = foVec3Finite(mesh?.origin_offset_mm);
+  const originOffsetMm = (originFinite && (hasLocalVerts || hasLocalEdges))
+    ? [Number(mesh.origin_offset_mm[0]), Number(mesh.origin_offset_mm[1]), Number(mesh.origin_offset_mm[2])]
+    : [0, 0, 0];
+  const vertsOk = posLen === 0 || hasLocalVerts;
+  const edgesOk = edgeLen === 0 || hasLocalEdges;
+  const pickPrecision = (hasAny && vertsOk && edgesOk && originFinite)
+    ? 'FloatingOriginF64'
+    : 'LegacyGlobalF32';
+  return { originOffsetMm, hasLocalVerts, hasLocalEdges, pickPrecision };
+}
+
+function localToWorldF64(localPt, originOffsetMm) {
+  const o = foVec3Finite(originOffsetMm) ? originOffsetMm : [0, 0, 0];
+  return [o[0] + localPt[0], o[1] + localPt[1], o[2] + localPt[2]];
+}
+
+function worldToLocalF64(worldPt, originOffsetMm) {
+  const o = foVec3Finite(originOffsetMm) ? originOffsetMm : [0, 0, 0];
+  return [worldPt[0] - o[0], worldPt[1] - o[1], worldPt[2] - o[2]];
+}
+
+function buildFloatingOriginMeshBuffers(mesh, anchorOriginMm = null) {
+  const info = resolveMeshOriginAndPrecision(mesh);
+  const anchor = foVec3Finite(anchorOriginMm) ? anchorOriginMm : info.originOffsetMm;
+  const srcOrigin = info.originOffsetMm;
+  const vertShift = info.hasLocalVerts
+    ? [srcOrigin[0] - anchor[0], srcOrigin[1] - anchor[1], srcOrigin[2] - anchor[2]]
+    : [-anchor[0], -anchor[1], -anchor[2]];
+  const edgeShift = info.hasLocalEdges
+    ? [srcOrigin[0] - anchor[0], srcOrigin[1] - anchor[1], srcOrigin[2] - anchor[2]]
+    : [-anchor[0], -anchor[1], -anchor[2]];
+
+  const srcVerts = info.hasLocalVerts ? mesh.local_positions : (mesh?.positions || []);
+  const vCount = srcVerts.length;
+  const positionsF32 = new Float32Array(vCount * 3);
+  const positionsF64 = new Float64Array(vCount * 3);
+  for (let i = 0; i < vCount; i++) {
+    const p = srcVerts[i];
+    const lx = vertShift[0] + Number(p[0]);
+    const ly = vertShift[1] + Number(p[1]);
+    const lz = vertShift[2] + Number(p[2]);
+    positionsF64[3 * i] = lx;
+    positionsF64[3 * i + 1] = ly;
+    positionsF64[3 * i + 2] = lz;
+    positionsF32[3 * i] = lx;
+    positionsF32[3 * i + 1] = ly;
+    positionsF32[3 * i + 2] = lz;
+  }
+
+  const srcEdges = info.hasLocalEdges ? mesh.local_edge_positions : (mesh?.edge_positions || []);
+  const eCount = srcEdges.length;
+  const edgePositionsF32 = new Float32Array(eCount * 3);
+  const edgePositionsF64 = new Float64Array(eCount * 3);
+  for (let i = 0; i < eCount; i++) {
+    const p = srcEdges[i];
+    const lx = edgeShift[0] + Number(p[0]);
+    const ly = edgeShift[1] + Number(p[1]);
+    const lz = edgeShift[2] + Number(p[2]);
+    edgePositionsF64[3 * i] = lx;
+    edgePositionsF64[3 * i + 1] = ly;
+    edgePositionsF64[3 * i + 2] = lz;
+    edgePositionsF32[3 * i] = lx;
+    edgePositionsF32[3 * i + 1] = ly;
+    edgePositionsF32[3 * i + 2] = lz;
+  }
+
+  return {
+    anchorOriginMm: anchor,
+    sourceOriginMm: srcOrigin,
+    pickPrecision: info.pickPrecision,
+    hasLocalVerts: info.hasLocalVerts,
+    hasLocalEdges: info.hasLocalEdges,
+    positionsF32,
+    positionsF64,
+    edgePositionsF32,
+    edgePositionsF64,
+  };
+}
+
+function measureWorldPointsF64(pickA, pickB) {
+  const normPick = p => {
+    if (Array.isArray(p)) {
+      return { localMm: p, worldMm: p, originOffsetMm: [0, 0, 0], precision: 'FloatingOriginF64' };
+    }
+    const origin = foVec3Finite(p?.originOffsetMm) ? p.originOffsetMm : [0, 0, 0];
+    const localMm = foVec3Finite(p?.localMm) ? p.localMm : (foVec3Finite(p?.worldMm) ? worldToLocalF64(p.worldMm, origin) : [0, 0, 0]);
+    const worldMm = foVec3Finite(p?.worldMm) ? p.worldMm : localToWorldF64(localMm, origin);
+    return { localMm, worldMm, originOffsetMm: origin, precision: p?.precision || 'LegacyGlobalF32' };
+  };
+  const a = normPick(pickA);
+  const b = normPick(pickB);
+  const dx = (b.originOffsetMm[0] - a.originOffsetMm[0]) + (b.localMm[0] - a.localMm[0]);
+  const dy = (b.originOffsetMm[1] - a.originOffsetMm[1]) + (b.localMm[1] - a.localMm[1]);
+  const dz = (b.originOffsetMm[2] - a.originOffsetMm[2]) + (b.localMm[2] - a.localMm[2]);
+  const distanceMm = Math.hypot(dx, dy, dz);
+  const precision = (a.precision === 'FloatingOriginF64' && b.precision === 'FloatingOriginF64')
+    ? 'FloatingOriginF64'
+    : 'LegacyGlobalF32';
+  return {
+    distanceMm,
+    distanceUm: distanceMm * 1000.0,
+    dx,
+    dy,
+    dz,
+    absDx: Math.abs(dx),
+    absDy: Math.abs(dy),
+    absDz: Math.abs(dz),
+    pointAWorldMm: a.worldMm,
+    pointBWorldMm: b.worldMm,
+    precision,
+  };
+}
+
+function formatMeasurementHud(m, fmtFn) {
+  const fmt = fmtFn || ((num, digits = 1) => Number(num).toFixed(digits).replace('.', ','));
+  const hasMicro = m.distanceMm < 0.1 ||
+    (m.absDx > 1e-6 && m.absDx < 0.05) ||
+    (m.absDy > 1e-6 && m.absDy < 0.05) ||
+    (m.absDz > 1e-6 && m.absDz < 0.05);
+  const tag = m.precision === 'FloatingOriginF64' ? 'f64 Floating-Origin' : 'f32 Legacy';
+  const distTxt = m.distanceMm < 0.1
+    ? `${fmt(m.distanceMm, 4)} mm (${fmt(m.distanceUm, 2)} µm)`
+    : (hasMicro ? `${fmt(m.distanceMm, 4)} mm` : `${fmt(m.distanceMm, 3)} mm`);
+  const dDigits = hasMicro ? 4 : 2;
+  return `Abstand: ${distTxt}  |  ΔX ${fmt(m.absDx, dDigits)} · ΔY ${fmt(m.absDy, dDigits)} · ΔZ ${fmt(m.absDz, dDigits)} mm  [${tag}]`;
+}
+
+function extractCameraFrameF64(cam, viewportW, viewportH) {
+  if (!cam || !Number.isFinite(viewportW) || !Number.isFinite(viewportH) || viewportW <= 0 || viewportH <= 0) {
+    return null;
+  }
+  if (typeof cam.updateMatrixWorld === 'function') cam.updateMatrixWorld(true);
+
+  let right, up, zCam, eyeLocal;
+  if (cam.matrixWorld && cam.matrixWorld.elements && cam.matrixWorld.elements.length === 16) {
+    const e = cam.matrixWorld.elements;
+    right = foVec3Normalize([e[0], e[1], e[2]]);
+    up = foVec3Normalize([e[4], e[5], e[6]]);
+    zCam = foVec3Normalize([e[8], e[9], e[10]]);
+    eyeLocal = [e[12], e[13], e[14]];
+  } else {
+    const pos = Array.isArray(cam.position) ? cam.position : [cam.position?.x, cam.position?.y, cam.position?.z];
+    const tgt = Array.isArray(cam.target) ? cam.target : [cam.target?.x ?? 0, cam.target?.y ?? 0, cam.target?.z ?? 0];
+    const upRaw = Array.isArray(cam.up) ? cam.up : [cam.up?.x ?? 0, cam.up?.y ?? 1, cam.up?.z ?? 0];
+    if (!foVec3Finite(pos) || !foVec3Finite(tgt)) return null;
+    eyeLocal = [Number(pos[0]), Number(pos[1]), Number(pos[2])];
+    zCam = foVec3Normalize(foVec3Sub(eyeLocal, tgt));
+    if (!zCam) return null;
+    const upHint = foVec3Normalize(upRaw) || [0, 1, 0];
+    right = foVec3Normalize(foVec3Cross(upHint, zCam)) ||
+      foVec3Normalize(foVec3Cross([0, 0, -1], zCam)) ||
+      foVec3Normalize(foVec3Cross([1, 0, 0], zCam));
+    if (!right) return null;
+    up = foVec3Cross(zCam, right);
+  }
+  if (!right || !up || !zCam || !foVec3Finite(eyeLocal)) return null;
+
+  const isOrtho = Boolean(cam.isOrthographicCamera || cam.projection === 'orthographic');
+  const zoom = (Number.isFinite(cam.zoom) && cam.zoom > 0) ? Number(cam.zoom) : 1.0;
+  const near = Number(cam.near);
+  const far = Number(cam.far);
+  if (!Number.isFinite(near) || !Number.isFinite(far) || far <= near + 1e-9) return null;
+
+  if (isOrtho) {
+    const rawLeft = Number(cam.left);
+    const rawRight = Number(cam.right);
+    const rawTop = Number(cam.top);
+    const rawBottom = Number(cam.bottom);
+    if (![rawLeft, rawRight, rawTop, rawBottom].every(Number.isFinite)) return null;
+    const dx = (rawRight - rawLeft) / (2.0 * zoom);
+    const dy = (rawTop - rawBottom) / (2.0 * zoom);
+    const cxOff = 0.5 * (rawRight + rawLeft);
+    const cyOff = 0.5 * (rawTop + rawBottom);
+    const effLeft = cxOff - dx;
+    const effRight = cxOff + dx;
+    const effBottom = cyOff - dy;
+    const effTop = cyOff + dy;
+    if (Math.abs(effRight - effLeft) <= 1e-12 || Math.abs(effTop - effBottom) <= 1e-12) return null;
+    return { isOrtho: true, eyeLocal, right, up, zCam, near, far, effLeft, effRight, effBottom, effTop, fx: 0, fy: 0 };
+  }
+
+  if (near <= 0) return null;
+  const fovDeg = (Number.isFinite(cam.fov) && cam.fov > 0.1 && cam.fov < 179) ? Number(cam.fov) : 36.0;
+  const aspect = (Number.isFinite(cam.aspect) && cam.aspect > 0) ? Number(cam.aspect) : (viewportW / Math.max(viewportH, 1));
+  const tanHalf = Math.tan(0.5 * fovDeg * Math.PI / 180.0);
+  if (!Number.isFinite(tanHalf) || tanHalf <= 1e-9) return null;
+  const fy = zoom / tanHalf;
+  const fx = fy / aspect;
+  return { isOrtho: false, eyeLocal, right, up, zCam, near, far, fx, fy, effLeft: 0, effRight: 0, effBottom: 0, effTop: 0 };
+}
+
+function projectRelPointToClipF64(ptRel, camFrame) {
+  const dx = ptRel[0] - camFrame.eyeLocal[0];
+  const dy = ptRel[1] - camFrame.eyeLocal[1];
+  const dz = ptRel[2] - camFrame.eyeLocal[2];
+  const vx = dx * camFrame.right[0] + dy * camFrame.right[1] + dz * camFrame.right[2];
+  const vy = dx * camFrame.up[0] + dy * camFrame.up[1] + dz * camFrame.up[2];
+  const vz = dx * camFrame.zCam[0] + dy * camFrame.zCam[1] + dz * camFrame.zCam[2];
+  const depth = -vz;
+  if (camFrame.isOrtho) {
+    const cx = (2.0 * vx - (camFrame.effRight + camFrame.effLeft)) / (camFrame.effRight - camFrame.effLeft);
+    const cy = (2.0 * vy - (camFrame.effTop + camFrame.effBottom)) / (camFrame.effTop - camFrame.effBottom);
+    const cz = (depth - camFrame.near) / (camFrame.far - camFrame.near);
+    return [cx, cy, cz, 1.0];
+  }
+  const cx = vx * camFrame.fx;
+  const cy = vy * camFrame.fy;
+  const cz = (depth - camFrame.near) * (camFrame.far / (camFrame.far - camFrame.near));
+  return [cx, cy, cz, depth];
+}
+
+function screenRayRelF64(cursorX, cursorY, viewportW, viewportH, camFrame) {
+  const ndcX = (cursorX / viewportW) * 2.0 - 1.0;
+  const ndcY = 1.0 - (cursorY / viewportH) * 2.0;
+  if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return null;
+  if (camFrame.isOrtho) {
+    const vx = 0.5 * (camFrame.effLeft + camFrame.effRight) + 0.5 * (camFrame.effRight - camFrame.effLeft) * ndcX;
+    const vy = 0.5 * (camFrame.effBottom + camFrame.effTop) + 0.5 * (camFrame.effTop - camFrame.effBottom) * ndcY;
+    const origin = [
+      camFrame.eyeLocal[0] + camFrame.right[0] * vx + camFrame.up[0] * vy - camFrame.zCam[0] * camFrame.near,
+      camFrame.eyeLocal[1] + camFrame.right[1] * vx + camFrame.up[1] * vy - camFrame.zCam[1] * camFrame.near,
+      camFrame.eyeLocal[2] + camFrame.right[2] * vx + camFrame.up[2] * vy - camFrame.zCam[2] * camFrame.near,
+    ];
+    const dir = [-camFrame.zCam[0], -camFrame.zCam[1], -camFrame.zCam[2]];
+    return { origin, dir };
+  }
+  const sx = ndcX / camFrame.fx;
+  const sy = ndcY / camFrame.fy;
+  const du = [
+    -camFrame.zCam[0] + camFrame.right[0] * sx + camFrame.up[0] * sy,
+    -camFrame.zCam[1] + camFrame.right[1] * sx + camFrame.up[1] * sy,
+    -camFrame.zCam[2] + camFrame.right[2] * sx + camFrame.up[2] * sy,
+  ];
+  const dir = foVec3Normalize(du);
+  if (!dir) return null;
+  const origin = [
+    camFrame.eyeLocal[0] + du[0] * camFrame.near,
+    camFrame.eyeLocal[1] + du[1] * camFrame.near,
+    camFrame.eyeLocal[2] + du[2] * camFrame.near,
+  ];
+  return { origin, dir };
+}
+
+function visibilityRayToRelPointF64(ptRel, camFrame) {
+  if (camFrame.isOrtho) {
+    const relX = ptRel[0] - camFrame.eyeLocal[0];
+    const relY = ptRel[1] - camFrame.eyeLocal[1];
+    const relZ = ptRel[2] - camFrame.eyeLocal[2];
+    const depth = -(relX * camFrame.zCam[0] + relY * camFrame.zCam[1] + relZ * camFrame.zCam[2]);
+    const tTarget = depth - camFrame.near;
+    if (!Number.isFinite(tTarget) || tTarget <= 0.0) return null;
+    const origin = [
+      ptRel[0] + camFrame.zCam[0] * tTarget,
+      ptRel[1] + camFrame.zCam[1] * tTarget,
+      ptRel[2] + camFrame.zCam[2] * tTarget,
+    ];
+    return { origin, dir: [-camFrame.zCam[0], -camFrame.zCam[1], -camFrame.zCam[2]], tTarget };
+  }
+  const vx = ptRel[0] - camFrame.eyeLocal[0];
+  const vy = ptRel[1] - camFrame.eyeLocal[1];
+  const vz = ptRel[2] - camFrame.eyeLocal[2];
+  const dEye = Math.hypot(vx, vy, vz);
+  if (!Number.isFinite(dEye) || dEye <= 1e-12) return null;
+  const dir = [vx / dEye, vy / dEye, vz / dEye];
+  const forwardCos = -(dir[0] * camFrame.zCam[0] + dir[1] * camFrame.zCam[1] + dir[2] * camFrame.zCam[2]);
+  if (forwardCos <= 1e-9) return null;
+  const tNear = camFrame.near / forwardCos;
+  const tTarget = dEye - tNear;
+  if (!Number.isFinite(tTarget) || tTarget <= 0.0) return null;
+  const origin = [
+    camFrame.eyeLocal[0] + dir[0] * tNear,
+    camFrame.eyeLocal[1] + dir[1] * tNear,
+    camFrame.eyeLocal[2] + dir[2] * tNear,
+  ];
+  return { origin, dir, tTarget };
+}
+
+function rayTriangleF64(o, d, v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z) {
+  const e1x = v1x - v0x, e1y = v1y - v0y, e1z = v1z - v0z;
+  const e2x = v2x - v0x, e2y = v2y - v0y, e2z = v2z - v0z;
+  const hx = d[1] * e2z - d[2] * e2y;
+  const hy = d[2] * e2x - d[0] * e2z;
+  const hz = d[0] * e2y - d[1] * e2x;
+  const a = e1x * hx + e1y * hy + e1z * hz;
+  if (Math.abs(a) < 1e-15) return null;
+  const f = 1.0 / a;
+  const sx = o[0] - v0x, sy = o[1] - v0y, sz = o[2] - v0z;
+  const u = f * (sx * hx + sy * hy + sz * hz);
+  if (u < -1e-9 || u > 1.0 + 1e-9) return null;
+  const qx = sy * e1z - sz * e1y;
+  const qy = sz * e1x - sx * e1z;
+  const qz = sx * e1y - sy * e1x;
+  const v = f * (d[0] * qx + d[1] * qy + d[2] * qz);
+  if (v < -1e-9 || u + v > 1.0 + 1e-9) return null;
+  const t = f * (e2x * qx + e2y * qy + e2z * qz);
+  if (!Number.isFinite(t) || t <= 1e-6) return null;
+  return { t, u: Math.max(0, Math.min(1, u)), v: Math.max(0, Math.min(1, v)) };
+}
+
+function buildLocalMeshBvhF64(mesh, anchorOriginMm = null) {
+  const buffers = buildFloatingOriginMeshBuffers(mesh, anchorOriginMm);
+  const indices = mesh?.indices || [];
+  const vertFaceIds = mesh?.vert_face_ids || [];
+  const verts = buffers.positionsF64;
+  const vCount = verts.length / 3;
+  const rawTriCount = Math.floor(indices.length / 3);
+  if (rawTriCount === 0 || vCount === 0) {
+    return {
+      triCount: 0,
+      nodes: [],
+      triOrder: new Uint32Array(0),
+      verts,
+      indices,
+      vertFaceIds,
+      originOffsetMm: buffers.anchorOriginMm,
+      pickPrecision: buffers.pickPrecision,
+      hasLocalVerts: buffers.hasLocalVerts,
+    };
+  }
+
+  const validTris = [];
+  const triBounds = new Float64Array(rawTriCount * 6);
+  const triCentroids = new Float64Array(rawTriCount * 3);
+  for (let ti = 0; ti < rawTriCount; ti++) {
+    const i0 = indices[3 * ti], i1 = indices[3 * ti + 1], i2 = indices[3 * ti + 2];
+    if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+    const x0 = verts[3 * i0], y0 = verts[3 * i0 + 1], z0 = verts[3 * i0 + 2];
+    const x1 = verts[3 * i1], y1 = verts[3 * i1 + 1], z1 = verts[3 * i1 + 2];
+    const x2 = verts[3 * i2], y2 = verts[3 * i2 + 1], z2 = verts[3 * i2 + 2];
+    if (!Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1 + x2 + y2 + z2)) continue;
+    const k = validTris.length;
+    validTris.push(ti);
+    triBounds[6 * k] = Math.min(x0, x1, x2);
+    triBounds[6 * k + 1] = Math.min(y0, y1, y2);
+    triBounds[6 * k + 2] = Math.min(z0, z1, z2);
+    triBounds[6 * k + 3] = Math.max(x0, x1, x2);
+    triBounds[6 * k + 4] = Math.max(y0, y1, y2);
+    triBounds[6 * k + 5] = Math.max(z0, z1, z2);
+    triCentroids[3 * k] = (x0 + x1 + x2) / 3.0;
+    triCentroids[3 * k + 1] = (y0 + y1 + y2) / 3.0;
+    triCentroids[3 * k + 2] = (z0 + z1 + z2) / 3.0;
+  }
+
+  const n = validTris.length;
+  if (n === 0) {
+    return {
+      triCount: 0,
+      nodes: [],
+      triOrder: new Uint32Array(0),
+      verts,
+      indices,
+      vertFaceIds,
+      originOffsetMm: buffers.anchorOriginMm,
+      pickPrecision: buffers.pickPrecision,
+      hasLocalVerts: buffers.hasLocalVerts,
+    };
+  }
+
+  const perm = new Int32Array(n);
+  for (let i = 0; i < n; i++) perm[i] = i;
+
+  const nodes = [{ minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, first: 0, count: n }];
+  const stack = [[0, 0, n, 0]];
+  const LEAF_MAX = 8;
+  const MAX_DEPTH = 32;
+
+  while (stack.length > 0) {
+    const [nodeIdx, start, end, depth] = stack.pop();
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
+    let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
+    for (let i = start; i < end; i++) {
+      const pi = perm[i];
+      const b6 = 6 * pi, c3 = 3 * pi;
+      if (triBounds[b6] < minX) minX = triBounds[b6];
+      if (triBounds[b6 + 1] < minY) minY = triBounds[b6 + 1];
+      if (triBounds[b6 + 2] < minZ) minZ = triBounds[b6 + 2];
+      if (triBounds[b6 + 3] > maxX) maxX = triBounds[b6 + 3];
+      if (triBounds[b6 + 4] > maxY) maxY = triBounds[b6 + 4];
+      if (triBounds[b6 + 5] > maxZ) maxZ = triBounds[b6 + 5];
+      const cx = triCentroids[c3], cy = triCentroids[c3 + 1], cz = triCentroids[c3 + 2];
+      if (cx < cMinX) cMinX = cx; if (cx > cMaxX) cMaxX = cx;
+      if (cy < cMinY) cMinY = cy; if (cy > cMaxY) cMaxY = cy;
+      if (cz < cMinZ) cMinZ = cz; if (cz > cMaxZ) cMaxZ = cz;
+    }
+    const count = end - start;
+    const node = nodes[nodeIdx];
+    node.minX = minX; node.minY = minY; node.minZ = minZ;
+    node.maxX = maxX; node.maxY = maxY; node.maxZ = maxZ;
+    node.first = start;
+    node.count = count;
+    if (count <= LEAF_MAX || depth >= MAX_DEPTH) continue;
+
+    const ex = cMaxX - cMinX, ey = cMaxY - cMinY, ez = cMaxZ - cMinZ;
+    const axis = (ex >= ey && ex >= ez) ? 0 : (ey >= ez ? 1 : 2);
+    const span = axis === 0 ? ex : (axis === 1 ? ey : ez);
+    if (span <= 1e-12) continue;
+
+    const mid = 0.5 * (axis === 0 ? (cMinX + cMaxX) : (axis === 1 ? (cMinY + cMaxY) : (cMinZ + cMaxZ)));
+    let left = start, right = end;
+    while (left < right) {
+      const val = triCentroids[3 * perm[left] + axis];
+      if (val < mid) {
+        left++;
+      } else {
+        right--;
+        const tmp = perm[left]; perm[left] = perm[right]; perm[right] = tmp;
+      }
+    }
+    const split = (left === start || left === end) ? (start + (count >> 1)) : left;
+    const firstChild = nodes.length;
+    nodes.push({ minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, first: start, count: split - start });
+    nodes.push({ minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, first: split, count: end - split });
+    node.first = firstChild;
+    node.count = 0;
+    stack.push([firstChild + 1, split, end, depth + 1]);
+    stack.push([firstChild, start, split, depth + 1]);
+  }
+
+  const triOrder = new Uint32Array(n);
+  for (let i = 0; i < n; i++) triOrder[i] = validTris[perm[i]];
+
+  return {
+    triCount: n,
+    nodes,
+    triOrder,
+    verts,
+    indices,
+    vertFaceIds,
+    originOffsetMm: buffers.anchorOriginMm,
+    pickPrecision: buffers.pickPrecision,
+    hasLocalVerts: buffers.hasLocalVerts,
+  };
+}
+
+function intersectBvhNodeRayF64(node, o, d, tMax) {
+  let tmin = 0.0, tmax = tMax;
+  const mins = [node.minX, node.minY, node.minZ];
+  const maxs = [node.maxX, node.maxY, node.maxZ];
+  for (let k = 0; k < 3; k++) {
+    const dk = d[k];
+    if (Math.abs(dk) < 1e-18) {
+      if (o[k] < mins[k] - 1e-9 || o[k] > maxs[k] + 1e-9) return null;
+    } else {
+      const inv = 1.0 / dk;
+      let t0 = (mins[k] - o[k]) * inv;
+      let t1 = (maxs[k] - o[k]) * inv;
+      if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+      if (t0 > tmin) tmin = t0;
+      if (t1 < tmax) tmax = t1;
+      if (tmax < tmin) return null;
+    }
+  }
+  return tmin;
+}
+
+function raycastLocalBvhF64(bvh, origin, dir, tMax = Infinity) {
+  if (!bvh || !bvh.nodes || !bvh.nodes.length) return null;
+  if (intersectBvhNodeRayF64(bvh.nodes[0], origin, dir, tMax) === null) return null;
+
+  let bestT = tMax;
+  let bestFaceId = -1;
+  let bestTriIdx = Infinity;
+  let bestLocal = null;
+  const stack = [0];
+  const TIE_EPS = 1e-12;
+  const { verts, indices, vertFaceIds, triOrder, nodes } = bvh;
+
+  while (stack.length > 0) {
+    const node = nodes[stack.pop()];
+    if (node.count > 0) {
+      const end = node.first + node.count;
+      for (let i = node.first; i < end; i++) {
+        const ti = triOrder[i];
+        const i0 = indices[3 * ti], i1 = indices[3 * ti + 1], i2 = indices[3 * ti + 2];
+        const v0x = verts[3 * i0], v0y = verts[3 * i0 + 1], v0z = verts[3 * i0 + 2];
+        const v1x = verts[3 * i1], v1y = verts[3 * i1 + 1], v1z = verts[3 * i1 + 2];
+        const v2x = verts[3 * i2], v2y = verts[3 * i2 + 1], v2z = verts[3 * i2 + 2];
+        const hit = rayTriangleF64(origin, dir, v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z);
+        if (!hit) continue;
+        const fid = vertFaceIds[i0] ?? 0;
+        const strictlyCloser = hit.t < bestT - TIE_EPS;
+        const tieBetter = Math.abs(hit.t - bestT) <= TIE_EPS &&
+          (fid < bestFaceId || (fid === bestFaceId && ti < bestTriIdx));
+        if (strictlyCloser || tieBetter) {
+          const w = 1.0 - hit.u - hit.v;
+          bestT = hit.t;
+          bestFaceId = fid;
+          bestTriIdx = ti;
+          bestLocal = [
+            w * v0x + hit.u * v1x + hit.v * v2x,
+            w * v0y + hit.u * v1y + hit.v * v2y,
+            w * v0z + hit.u * v1z + hit.v * v2z,
+          ];
+        }
+      }
+    } else {
+      const c0 = node.first, c1 = c0 + 1;
+      const boundT = bestT + TIE_EPS;
+      const d0 = intersectBvhNodeRayF64(nodes[c0], origin, dir, boundT);
+      const d1 = intersectBvhNodeRayF64(nodes[c1], origin, dir, boundT);
+      if (d0 !== null && d1 !== null) {
+        if (d0 < d1) { stack.push(c1, c0); } else { stack.push(c0, c1); }
+      } else if (d0 !== null) {
+        stack.push(c0);
+      } else if (d1 !== null) {
+        stack.push(c1);
+      }
+    }
+  }
+
+  if (!bestLocal) return null;
+  return {
+    tMm: bestT,
+    faceId: bestFaceId,
+    triIdx: bestTriIdx,
+    hitLocalMm: bestLocal,
+    hitWorldMm: localToWorldF64(bestLocal, bvh.originOffsetMm),
+    originOffsetMm: bvh.originOffsetMm,
+    precision: bvh.hasLocalVerts ? 'FloatingOriginF64' : 'LegacyGlobalF32',
+  };
+}
+
+function evalEdgeSegmentClippedF64(paRel, pbRel, camFrame, cursorX, cursorY, viewportW, viewportH) {
+  const ca = projectRelPointToClipF64(paRel, camFrame);
+  const cb = projectRelPointToClipF64(pbRel, camFrame);
+
+  let s0 = 0.0, s1 = 1.0;
+  const halfSpaces = [
+    [ca[3] - 1e-9, cb[3] - 1e-9],
+    [ca[2], cb[2]],
+    [ca[3] - ca[2], cb[3] - cb[2]],
+  ];
+  for (let i = 0; i < 3; i++) {
+    const fa = halfSpaces[i][0], fb = halfSpaces[i][1];
+    const df = fb - fa;
+    const f0 = fa + df * s0;
+    const f1 = fa + df * s1;
+    if (f0 < 0.0 && f1 < 0.0) return null;
+    if (f0 < 0.0) {
+      const denom = f1 - f0;
+      if (Math.abs(denom) <= 1e-18) return null;
+      s0 += (s1 - s0) * (-f0 / denom);
+    } else if (f1 < 0.0) {
+      const denom = f0 - f1;
+      if (Math.abs(denom) <= 1e-18) return null;
+      s1 -= (s1 - s0) * (-f1 / denom);
+    }
+    if (s0 > s1) return null;
+  }
+
+  const c0x = ca[0] + (cb[0] - ca[0]) * s0;
+  const c0y = ca[1] + (cb[1] - ca[1]) * s0;
+  const c0z = ca[2] + (cb[2] - ca[2]) * s0;
+  const w0 = ca[3] + (cb[3] - ca[3]) * s0;
+  const c1x = ca[0] + (cb[0] - ca[0]) * s1;
+  const c1y = ca[1] + (cb[1] - ca[1]) * s1;
+  const c1z = ca[2] + (cb[2] - ca[2]) * s1;
+  const w1 = ca[3] + (cb[3] - ca[3]) * s1;
+  if (!Number.isFinite(w0) || !Number.isFinite(w1) || w0 <= 1e-9 || w1 <= 1e-9) return null;
+
+  const sax = ((c0x / w0) * 0.5 + 0.5) * viewportW;
+  const say = (0.5 - (c0y / w0) * 0.5) * viewportH;
+  const sbx = ((c1x / w1) * 0.5 + 0.5) * viewportW;
+  const sby = (0.5 - (c1y / w1) * 0.5) * viewportH;
+  const abx = sbx - sax, aby = sby - say;
+  const len2 = abx * abx + aby * aby;
+
+  let distPx, sClipped;
+  if (len2 < 1e-12) {
+    distPx = Math.hypot(cursorX - sax, cursorY - say);
+    sClipped = (c0z / w0 <= c1z / w1) ? 0.0 : 1.0;
+  } else {
+    const rawFrac = ((cursorX - sax) * abx + (cursorY - say) * aby) / len2;
+    const frac = Math.max(0.0, Math.min(1.0, rawFrac));
+    const px = sax + abx * frac;
+    const py = say + aby * frac;
+    distPx = Math.hypot(cursorX - px, cursorY - py);
+    // Perspective-correct homogeneous 1/w interpolation (identically linear in orthographic where w0 = w1 = 1)
+    const denom = (1.0 - frac) * w1 + frac * w0;
+    sClipped = Math.abs(denom) > 1e-18 ? Math.max(0.0, Math.min(1.0, (frac * w0) / denom)) : frac;
+  }
+
+  const sFull = Math.max(0.0, Math.min(1.0, s0 + sClipped * (s1 - s0)));
+  const ptRel = [
+    paRel[0] + (pbRel[0] - paRel[0]) * sFull,
+    paRel[1] + (pbRel[1] - paRel[1]) * sFull,
+    paRel[2] + (pbRel[2] - paRel[2]) * sFull,
+  ];
+  return { distPx, sFull, ptRel };
+}
+
+function isEdgePointOccludedF64(mesh, bvh, camFrame, ptRel, edgeId, edgeMetaMap, faceMetaMap) {
+  const vis = visibilityRayToRelPointF64(ptRel, camFrame);
+  if (!vis) return true;
+  const visHit = raycastLocalBvhF64(bvh, vis.origin, vis.dir, vis.tTarget + 1.0);
+  if (!visHit) return false;
+  const depthBehindMm = vis.tTarget - visHit.tMm;
+  if (depthBehindMm <= 5e-4) {
+    // On or in front of nearest solid face (within 0.5 um numerical tolerance)
+    return false;
+  }
+
+  const edgeMeta = edgeMetaMap ? edgeMetaMap.get(edgeId) : (mesh?.edges || []).find(e => e.id === edgeId);
+  if (edgeMeta && Array.isArray(edgeMeta.face_ids) && edgeMeta.face_ids.includes(visHit.faceId)) {
+    const faceMeta = faceMetaMap ? faceMetaMap.get(visHit.faceId) : (mesh?.faces || []).find(f => f.id === visHit.faceId);
+    const blockingIsPlanar = Boolean(faceMeta && faceMeta.is_planar && (!faceMeta.surface_type || faceMeta.surface_type === 'Plane'));
+    if (!blockingIsPlanar || (edgeMeta.curve_type && edgeMeta.curve_type !== 'Line')) {
+      const sagTolMm = (edgeMeta.is_circular && edgeMeta.radius_mm > 0)
+        ? Math.max(0.05, Math.min(0.35, edgeMeta.radius_mm * 0.02))
+        : 0.15;
+      return depthBehindMm > sagTolMm;
+    }
+  }
+  return true;
+}
+
+function pick3DEdgeCore(mesh, bvh, camFrame, cursorX, cursorY, viewportW, viewportH, maxPx = 11, occludeSolid = true, anchorOriginMm = null) {
+  if (!mesh || !camFrame) return null;
+  const info = resolveMeshOriginAndPrecision(mesh);
+  const anchor = foVec3Finite(anchorOriginMm) ? anchorOriginMm : (bvh?.originOffsetMm || info.originOffsetMm);
+  const srcEdges = info.hasLocalEdges ? mesh.local_edge_positions : (mesh.edge_positions || []);
+  const eids = mesh.edge_segment_ids || [];
+  if (!srcEdges.length) return null;
+
+  const ray = screenRayRelF64(cursorX, cursorY, viewportW, viewportH, camFrame);
+  if (!ray) return null;
+
+  const shift = info.hasLocalEdges
+    ? [info.originOffsetMm[0] - anchor[0], info.originOffsetMm[1] - anchor[1], info.originOffsetMm[2] - anchor[2]]
+    : [-anchor[0], -anchor[1], -anchor[2]];
+
+  const edgeMetaMap = new Map();
+  for (const em of (mesh.edges || [])) edgeMetaMap.set(em.id, em);
+  const faceMetaMap = new Map();
+  for (const fm of (mesh.faces || [])) faceMetaMap.set(fm.id, fm);
+
+  let best = null;
+  let bestDist = maxPx;
+  let bestT = Infinity;
+  let bestId = Infinity;
+  let occludedRejected = 0;
+
+  const segCount = Math.floor(srcEdges.length / 2);
+  for (let s = 0; s < segCount; s++) {
+    const eid = eids[2 * s];
+    if (eid == null) continue;
+    const rawA = srcEdges[2 * s], rawB = srcEdges[2 * s + 1];
+    if (!rawA || !rawB) continue;
+    const paRel = [shift[0] + Number(rawA[0]), shift[1] + Number(rawA[1]), shift[2] + Number(rawA[2])];
+    const pbRel = [shift[0] + Number(rawB[0]), shift[1] + Number(rawB[1]), shift[2] + Number(rawB[2])];
+    const ev = evalEdgeSegmentClippedF64(paRel, pbRel, camFrame, cursorX, cursorY, viewportW, viewportH);
+    if (!ev) continue;
+    if (ev.distPx > bestDist + 0.25) continue;
+
+    const tEdge = (ev.ptRel[0] - ray.origin[0]) * ray.dir[0] +
+      (ev.ptRel[1] - ray.origin[1]) * ray.dir[1] +
+      (ev.ptRel[2] - ray.origin[2]) * ray.dir[2];
+    if (!Number.isFinite(tEdge) || tEdge <= 0.0) continue;
+
+    const clearlyCloserPx = ev.distPx + 0.25 < bestDist;
+    const samePxNearerDepth = Math.abs(ev.distPx - bestDist) <= 0.25 &&
+      (tEdge < bestT - 1e-9 || (Math.abs(tEdge - bestT) <= 1e-9 && eid < bestId));
+    if (!clearlyCloserPx && !samePxNearerDepth) continue;
+
+    if (occludeSolid && bvh && bvh.triCount > 0 &&
+        isEdgePointOccludedF64(mesh, bvh, camFrame, ev.ptRel, eid, edgeMetaMap, faceMetaMap)) {
+      occludedRejected++;
+      continue;
+    }
+
+    bestDist = ev.distPx;
+    bestT = tEdge;
+    bestId = eid;
+    best = {
+      edgeId: eid,
+      hitLocalMm: ev.ptRel,
+      hitWorldMm: localToWorldF64(ev.ptRel, anchor),
+      originOffsetMm: anchor,
+      hitTMm: tEdge,
+      distPx: ev.distPx,
+      precision: info.hasLocalEdges ? 'FloatingOriginF64' : 'LegacyGlobalF32',
+      occludedRejected,
+    };
+  }
+  if (best) best.occludedRejected = occludedRejected;
+  return best;
+}
+
+function pick3DFaceCore(mesh, bvh, camFrame, cursorX, cursorY, viewportW, viewportH) {
+  if (!mesh || !bvh || !bvh.triCount || !camFrame) return null;
+  const ray = screenRayRelF64(cursorX, cursorY, viewportW, viewportH, camFrame);
+  if (!ray) return null;
+  return raycastLocalBvhF64(bvh, ray.origin, ray.dir, Infinity);
+}
+// === END HAINBUCH_WEB_FLOATING_ORIGIN_PICKING_CORE ===
+
 const vp = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -1730,13 +2483,75 @@ const pmrem = new THREE.PMREMGenerator(renderer);
 const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 scene.environment = envTex;
 
-const camera = new THREE.PerspectiveCamera(36, 1, 0.2, 5000);
-camera.position.set(145, 112, 150);
+const perspCamera = new THREE.PerspectiveCamera(36, 1, 0.1, 20000);
+perspCamera.position.set(145, 112, 150);
+const orthoCamera = new THREE.OrthographicCamera(-120, 120, 90, -90, -4000, 8000);
+orthoCamera.position.copy(perspCamera.position);
+let camera = perspCamera;
+let projectionMode = 'perspective';
+let orthoHalfHeight = 90;
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.075;
 controls.target.set(0, 20, 0);
+
+function updateCameraFrustum(distHint = null) {
+  const w = Math.max(vp.clientWidth || 1, 1);
+  const h = Math.max(vp.clientHeight || 1, 1);
+  const aspect = w / h;
+  const dist = Math.max(distHint ?? camera.position.distanceTo(controls.target) ?? 200, 0.5);
+  perspCamera.aspect = aspect;
+  perspCamera.near = Math.max(dist * 0.002, 0.05);
+  perspCamera.far = Math.max(dist * 40.0, 10000.0);
+  perspCamera.updateProjectionMatrix();
+
+  const hh = Math.max(orthoHalfHeight, 0.5);
+  const hw = hh * aspect;
+  const span = Math.max(dist * 12.0, 4000.0);
+  orthoCamera.left = -hw;
+  orthoCamera.right = hw;
+  orthoCamera.top = hh;
+  orthoCamera.bottom = -hh;
+  orthoCamera.near = -span * 0.5;
+  orthoCamera.far = span;
+  orthoCamera.updateProjectionMatrix();
+}
+
+function setProjectionMode(mode) {
+  const nextMode = (mode === 'orthographic') ? 'orthographic' : 'perspective';
+  if (nextMode === projectionMode) return;
+  const oldCam = camera;
+  const dist = Math.max(oldCam.position.distanceTo(controls.target), 0.5);
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(perspCamera.fov * 0.5));
+  if (nextMode === 'orthographic') {
+    orthoHalfHeight = Math.max(dist * tanHalf / Math.max(oldCam.zoom || 1, 1e-4), 0.5);
+    orthoCamera.position.copy(oldCam.position);
+    orthoCamera.up.copy(oldCam.up);
+    orthoCamera.zoom = 1;
+    orthoCamera.lookAt(controls.target);
+    camera = orthoCamera;
+  } else {
+    const effHh = Math.max(orthoHalfHeight / Math.max(orthoCamera.zoom || 1, 1e-4), 0.5);
+    const newDist = Math.max(effHh / Math.max(tanHalf, 1e-4), 0.5);
+    const dir = oldCam.position.clone().sub(controls.target);
+    if (dir.lengthSq() < 1e-8) dir.set(1, 0.78, 1);
+    dir.normalize();
+    perspCamera.position.copy(controls.target).addScaledVector(dir, newDist);
+    perspCamera.up.copy(oldCam.up);
+    perspCamera.zoom = 1;
+    perspCamera.lookAt(controls.target);
+    camera = perspCamera;
+  }
+  projectionMode = nextMode;
+  updateCameraFrustum();
+  controls.object = camera;
+  controls.update();
+  const btn = document.getElementById('v-proj');
+  const lbl = document.getElementById('v-proj-lbl');
+  if (btn) btn.classList.toggle('active', projectionMode === 'orthographic');
+  if (lbl) lbl.textContent = projectionMode === 'orthographic' ? 'Ortho' : 'Persp';
+}
 
 // Precision CAD 3-Point Studio Lighting
 scene.add(new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.65));
@@ -1775,10 +2590,22 @@ function frameOf(planeOrBase, angleDeg = 0) {
     n: f0.n.clone().multiplyScalar(c).addScaledVector(f0.v, -s),
   };
 }
+function worldPtToSceneVec3(pt) {
+  return new THREE.Vector3(
+    Number(pt[0]) - sceneOriginOffsetMm[0],
+    Number(pt[1]) - sceneOriginOffsetMm[1],
+    Number(pt[2]) - sceneOriginOffsetMm[2]
+  );
+}
 function planeOrigin(planeOrBase, offsetMaybe = 0) {
   const base = typeof planeOrBase === 'string' ? planeOrBase : (planeOrBase?.base || 'Top');
   const off = typeof planeOrBase === 'string' ? (offsetMaybe || 0) : (planeOrBase?.offset_mm || 0);
-  return (PLANE_FRAMES[base] || PLANE_FRAMES.Top).n.clone().multiplyScalar(off);
+  const n = (PLANE_FRAMES[base] || PLANE_FRAMES.Top).n;
+  return new THREE.Vector3(
+    n.x * off - sceneOriginOffsetMm[0],
+    n.y * off - sceneOriginOffsetMm[1],
+    n.z * off - sceneOriginOffsetMm[2]
+  );
 }
 function planeToWorld(planeOrBase, uOrOff, vOrU, maybeV) {
   if (typeof planeOrBase === 'string') {
@@ -1862,7 +2689,11 @@ function updateRefGeometry(items) {
         new THREE.Vector3(...f.v_axis),
         new THREE.Vector3(...f.normal)
       );
-      mat.setPosition(...f.origin);
+      mat.setPosition(
+        f.origin[0] - sceneOriginOffsetMm[0],
+        f.origin[1] - sceneOriginOffsetMm[1],
+        f.origin[2] - sceneOriginOffsetMm[2]
+      );
       const grp = new THREE.Group();
       grp.applyMatrix4(mat);
       const pg = new THREE.PlaneGeometry(140, 140);
@@ -1873,7 +2704,7 @@ function updateRefGeometry(items) {
       const a = item.Axis;
       const sel = a.id === selectedFeatureId;
       const color = sel ? 0xc8102e : 0x155ec2;
-      const orig = new THREE.Vector3(...a.origin);
+      const orig = worldPtToSceneVec3(a.origin);
       const dir = new THREE.Vector3(...a.direction).normalize();
       const g = new THREE.BufferGeometry().setFromPoints([
         orig.clone().addScaledVector(dir, -95),
@@ -1887,7 +2718,7 @@ function updateRefGeometry(items) {
       const sel = pt.id === selectedFeatureId;
       const color = sel ? 0xc8102e : 0x155ec2;
       const m = new THREE.Mesh(new THREE.SphereGeometry(2.6, 16, 12), new THREE.MeshBasicMaterial({ color }));
-      m.position.set(...pt.position);
+      m.position.copy(worldPtToSceneVec3(pt.position));
       refGroup.add(m);
     }
   }
@@ -1941,7 +2772,10 @@ let measureMode = false;
 let measurePts = [];
 
 let solidMesh = null;
+let solidMeshBvh = null;
 let edgeLines = null;
+let sceneOriginOffsetMm = [0, 0, 0];
+let scenePickPrecision = 'LegacyGlobalF32';
 let currentState = null;
 let selectedFeatureId = null;
 const selectedFeatureIds = new Set();
@@ -2107,8 +2941,7 @@ document.querySelectorAll('.nav-tab').forEach(t => {
 
 function resize() {
   const w = vp.clientWidth, h = vp.clientHeight;
-  camera.aspect = w / Math.max(h, 1);
-  camera.updateProjectionMatrix();
+  updateCameraFrustum();
   renderer.setSize(w, h, false);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   skCanvas.width = Math.max(1, Math.floor(w * dpr));
@@ -2451,7 +3284,7 @@ function snapCameraNormalTo(pOrBase, offsetMaybe = 0) {
   controls.target.copy(center);
   camera.up.copy(f.v);
   camera.position.copy(center).addScaledVector(f.n, dist);
-  camera.lookAt(center); camera.updateMatrixWorld(true); controls.update();
+  camera.lookAt(center); camera.updateMatrixWorld(true); updateCameraFrustum(dist); controls.update();
 }
 
 function enterSketchMode(planeRef) {
@@ -2906,30 +3739,55 @@ async function commitSketchAndFeature(mode) {
   setView(1, 0.78, 1); fitCamera();
 }
 
-function pick3DEdge(clientX, clientY, maxPx = 11) {
-  if (!currentState?.mesh?.edge_positions?.length) return null;
+function pick3DEdgeDetailed(clientX, clientY, maxPx = 11) {
+  const m = currentState?.mesh;
+  if (!m?.edge_positions?.length) return null;
   const rect = renderer.domElement.getBoundingClientRect();
+  const w = Math.max(rect.width || vp.clientWidth || 1, 1);
+  const h = Math.max(rect.height || vp.clientHeight || 1, 1);
   const cx = clientX - rect.left, cy = clientY - rect.top;
-  const epos = currentState.mesh.edge_positions, eids = currentState.mesh.edge_segment_ids || [];
-  let bestId = null, bestDist = maxPx;
-  const vA = new THREE.Vector3(), vB = new THREE.Vector3();
-  for (let s = 0; s < Math.floor(epos.length / 2); s++) {
-    vA.set(...epos[2 * s]); vB.set(...epos[2 * s + 1]);
-    const sa = worldToScreen(vA), sb = worldToScreen(vB);
-    if (sa.z > 1 || sb.z > 1) continue;
-    const dx = sb.x - sa.x, dy = sb.y - sa.y, len2 = dx * dx + dy * dy;
-    const t = len2 < 1e-4 ? 0 : Math.max(0, Math.min(1, ((cx - sa.x)*dx + (cy - sa.y)*dy) / len2));
-    const dist = Math.hypot(cx - (sa.x + t*dx), cy - (sa.y + t*dy));
-    if (dist < bestDist) { bestDist = dist; bestId = eids[2 * s]; }
-  }
-  return bestId;
+  const camFrame = extractCameraFrameF64(camera, w, h);
+  if (!camFrame) return null;
+  const occludeSolid = Boolean(solidMesh && solidMesh.visible && !wireframeOnly);
+  return pick3DEdgeCore(m, solidMeshBvh, camFrame, cx, cy, w, h, maxPx, occludeSolid, sceneOriginOffsetMm);
+}
+
+function pick3DEdge(clientX, clientY, maxPx = 11) {
+  const res = pick3DEdgeDetailed(clientX, clientY, maxPx);
+  return res ? res.edgeId : null;
+}
+
+function pick3DFaceDetailed(clientX, clientY) {
+  const m = currentState?.mesh;
+  if (!m?.positions?.length || !solidMesh || !solidMesh.visible || !solidMeshBvh) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const w = Math.max(rect.width || vp.clientWidth || 1, 1);
+  const h = Math.max(rect.height || vp.clientHeight || 1, 1);
+  const cx = clientX - rect.left, cy = clientY - rect.top;
+  const camFrame = extractCameraFrameF64(camera, w, h);
+  if (!camFrame) return null;
+  return pick3DFaceCore(m, solidMeshBvh, camFrame, cx, cy, w, h);
 }
 
 function buildEdgeOverlayLine(edgeIds, color) {
-  if (!currentState?.mesh?.edge_positions?.length || !edgeIds.length) return null;
-  const set = new Set(edgeIds), epos = currentState.mesh.edge_positions, eids = currentState.mesh.edge_segment_ids || [];
+  const m = currentState?.mesh;
+  if (!m?.edge_positions?.length || !edgeIds.length) return null;
+  const set = new Set(edgeIds), eids = m.edge_segment_ids || [];
+  const hasLocal = meshHasFloatingOriginLocalEdges(m);
+  const epos = hasLocal ? m.local_edge_positions : m.edge_positions;
+  const shift = hasLocal
+    ? [m.origin_offset_mm[0] - sceneOriginOffsetMm[0], m.origin_offset_mm[1] - sceneOriginOffsetMm[1], m.origin_offset_mm[2] - sceneOriginOffsetMm[2]]
+    : [-sceneOriginOffsetMm[0], -sceneOriginOffsetMm[1], -sceneOriginOffsetMm[2]];
   const pts = [];
-  for (let s = 0; s < Math.floor(epos.length / 2); s++) if (set.has(eids[2 * s])) pts.push(...epos[2 * s], ...epos[2 * s + 1]);
+  for (let s = 0; s < Math.floor(epos.length / 2); s++) {
+    if (set.has(eids[2 * s])) {
+      const a = epos[2 * s], b = epos[2 * s + 1];
+      pts.push(
+        shift[0] + a[0], shift[1] + a[1], shift[2] + a[2],
+        shift[0] + b[0], shift[1] + b[1], shift[2] + b[2]
+      );
+    }
+  }
   if (!pts.length) return null;
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
@@ -2941,11 +3799,21 @@ function buildFaceOverlayMesh(faceIds, color, opacity) {
   if (!m?.positions?.length || !m?.indices?.length || !faceIds.length) return null;
   const set = new Set(faceIds);
   const pts = [];
-  const idxs = m.indices, vfid = m.vert_face_ids, pos = m.positions;
+  const idxs = m.indices, vfid = m.vert_face_ids;
+  const hasLocal = meshHasFloatingOriginLocal(m);
+  const pos = hasLocal ? m.local_positions : m.positions;
+  const shift = hasLocal
+    ? [m.origin_offset_mm[0] - sceneOriginOffsetMm[0], m.origin_offset_mm[1] - sceneOriginOffsetMm[1], m.origin_offset_mm[2] - sceneOriginOffsetMm[2]]
+    : [-sceneOriginOffsetMm[0], -sceneOriginOffsetMm[1], -sceneOriginOffsetMm[2]];
   for (let t = 0; t + 2 < idxs.length; t += 3) {
     const i0 = idxs[t], i1 = idxs[t + 1], i2 = idxs[t + 2];
     if (set.has(vfid[i0])) {
-      pts.push(...pos[i0], ...pos[i1], ...pos[i2]);
+      const p0 = pos[i0], p1 = pos[i1], p2 = pos[i2];
+      pts.push(
+        shift[0] + p0[0], shift[1] + p0[1], shift[2] + p0[2],
+        shift[0] + p1[0], shift[1] + p1[1], shift[2] + p1[2],
+        shift[0] + p2[0], shift[1] + p2[1], shift[2] + p2[2]
+      );
     }
   }
   if (!pts.length) return null;
@@ -3011,7 +3879,7 @@ function manipSpecForFeature(f) {
   if (kKey === 'RefPlane') {
     const baseN = (PLANE_FRAMES[k.plane.base] || PLANE_FRAMES.Top).n.clone().normalize();
     return {
-      axisOrigin: new THREE.Vector3(0, 0, 0),
+      axisOrigin: worldPtToSceneVec3([0, 0, 0]),
       axisDir: baseN,
       startVal: k.plane.offset_mm || 0,
       label: 'Ebenen-Versatz',
@@ -3084,12 +3952,28 @@ function updateScene(state, fit = false) {
   currentState = state;
   if (solidMesh) { scene.remove(solidMesh); solidMesh.geometry.dispose(); solidMesh.material.dispose(); solidMesh = null; }
   if (edgeLines) { scene.remove(edgeLines); edgeLines.geometry.dispose(); edgeLines.material.dispose(); edgeLines = null; }
+  solidMeshBvh = null;
   basePositionsBackup = null;
   baseColorsBackup = null;
   currentFem = null;
   document.getElementById('fem-legend').classList.remove('visible');
 
   const m = state.mesh;
+  const prevOrigin = sceneOriginOffsetMm;
+  const foInfo = resolveMeshOriginAndPrecision(m);
+  sceneOriginOffsetMm = foInfo.originOffsetMm;
+  scenePickPrecision = foInfo.pickPrecision;
+  if (!fit) {
+    const dOx = prevOrigin[0] - sceneOriginOffsetMm[0];
+    const dOy = prevOrigin[1] - sceneOriginOffsetMm[1];
+    const dOz = prevOrigin[2] - sceneOriginOffsetMm[2];
+    if (Math.abs(dOx) + Math.abs(dOy) + Math.abs(dOz) > 1e-9) {
+      camera.position.x += dOx; camera.position.y += dOy; camera.position.z += dOz;
+      controls.target.x += dOx; controls.target.y += dOy; controls.target.z += dOz;
+      controls.update();
+    }
+  }
+  const foBuffers = buildFloatingOriginMeshBuffers(m, sceneOriginOffsetMm);
   const sec = state.section || { enabled: false, axis: 'Z', offset_mm: 0 };
   sectionConfig = { ...sec };
 
@@ -3103,7 +3987,7 @@ function updateScene(state, fit = false) {
   if (sec.enabled) {
     for (const f of m.faces) {
       if (!f.is_planar) continue;
-      const [nx, ny, nz] = f.normal, [cx, cy, cz] = f.centroid;
+      const [nx, ny, nz] = f.normal, [cx, cy, cz] = f.centroid_f64 || f.centroid;
       const onCut =
         (sec.axis === 'Z' && Math.abs(nz) > 0.98 && Math.abs(cz - sec.offset_mm) < 0.25) ||
         (sec.axis === 'X' && Math.abs(nx) > 0.98 && Math.abs(cx - sec.offset_mm) < 0.25) ||
@@ -3114,13 +3998,12 @@ function updateScene(state, fit = false) {
 
   if (m.positions.length && m.indices.length) {
     const geom = new THREE.BufferGeometry();
-    const pos = new Float32Array(m.positions.length * 3);
+    const pos = foBuffers.positionsF32;
     const norm = new Float32Array(m.normals.length * 3);
     const col = new Float32Array(m.positions.length * 3);
     const br = 0.72, bg = 0.76, bb = 0.80;
     const cr = 0.78, cg = 0.14, cb = 0.20;
     for (let i = 0; i < m.positions.length; i++) {
-      pos[3*i] = m.positions[i][0]; pos[3*i+1] = m.positions[i][1]; pos[3*i+2] = m.positions[i][2];
       norm[3*i] = m.normals[i][0]; norm[3*i+1] = m.normals[i][1]; norm[3*i+2] = m.normals[i][2];
       const isCap = capFaceIds.has(m.vert_face_ids[i]);
       col[3*i] = isCap ? cr : br; col[3*i+1] = isCap ? cg : bg; col[3*i+2] = isCap ? cb : bb;
@@ -3140,7 +4023,10 @@ function updateScene(state, fit = false) {
     });
     solidMesh = new THREE.Mesh(geom, mat);
     solidMesh.visible = !wireframeOnly && !assemblyMode;
+    solidMesh.userData.originOffsetMm = [...sceneOriginOffsetMm];
+    solidMesh.userData.pickPrecision = scenePickPrecision;
     scene.add(solidMesh);
+    solidMeshBvh = buildLocalMeshBvhF64(m, sceneOriginOffsetMm);
     basePositionsBackup = new Float32Array(pos);
     baseColorsBackup = new Float32Array(col);
     currentFem = null;
@@ -3149,11 +4035,7 @@ function updateScene(state, fit = false) {
 
   if (m.edge_positions.length) {
     const egeom = new THREE.BufferGeometry();
-    const epos = new Float32Array(m.edge_positions.length * 3);
-    for (let i = 0; i < m.edge_positions.length; i++) {
-      epos[3*i] = m.edge_positions[i][0]; epos[3*i+1] = m.edge_positions[i][1]; epos[3*i+2] = m.edge_positions[i][2];
-    }
-    egeom.setAttribute('position', new THREE.BufferAttribute(epos, 3));
+    egeom.setAttribute('position', new THREE.BufferAttribute(foBuffers.edgePositionsF32, 3));
     edgeLines = new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x1e242c, transparent: true, opacity: 0.85 }));
     edgeLines.visible = (showEdges || wireframeOnly) && !assemblyMode;
     scene.add(edgeLines);
@@ -3172,21 +4054,42 @@ function fitCamera() {
   if (!currentState) return;
   camera.up.set(0, 1, 0);
   const mp = currentState.mass_props;
-  const lo = new THREE.Vector3(...mp.bbox_min), hi = new THREE.Vector3(...mp.bbox_max);
+  const lo = worldPtToSceneVec3(mp.bbox_min), hi = worldPtToSceneVec3(mp.bbox_max);
   const diag = lo.distanceTo(hi);
-  if (diag < 1) { controls.target.set(0, 0, 0); camera.position.set(145, 112, 150); controls.update(); return; }
+  if (diag < 1e-3) {
+    controls.target.set(0, 0, 0);
+    camera.position.set(145, 112, 150);
+    orthoHalfHeight = 90;
+    camera.zoom = 1;
+    updateCameraFrustum(200);
+    controls.update();
+    grid.position.set(0, 0, 0);
+    return;
+  }
   const center = lo.clone().add(hi).multiplyScalar(0.5);
   controls.target.copy(center);
-  const dir = camera.position.clone().sub(controls.target).normalize();
-  if (dir.lengthSq() < 0.01) dir.set(1, 0.78, 1).normalize();
-  camera.position.copy(center).addScaledVector(dir, diag * 1.48);
+  const dir = camera.position.clone().sub(controls.target);
+  if (dir.lengthSq() < 1e-6) dir.set(1, 0.78, 1);
+  dir.normalize();
+  const dist = Math.max(diag * 1.48, 1.0);
+  camera.position.copy(center).addScaledVector(dir, dist);
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(perspCamera.fov * 0.5));
+  orthoHalfHeight = Math.max(dist * tanHalf, 0.5);
+  camera.zoom = 1;
+  updateCameraFrustum(dist);
   controls.update();
+  if (Math.hypot(...sceneOriginOffsetMm) > 1e-3) {
+    grid.position.set(center.x, lo.y, center.z);
+  } else {
+    grid.position.set(0, 0, 0);
+  }
 }
 
 function setView(x, y, z) {
   camera.up.set(0, 1, 0);
   const dist = camera.position.distanceTo(controls.target) || 200;
   camera.position.copy(controls.target).add(new THREE.Vector3(x, y, z).normalize().multiplyScalar(dist));
+  updateCameraFrustum(dist);
   controls.update();
 }
 
@@ -4682,11 +5585,8 @@ renderer.domElement.addEventListener('pointermove', e => {
   const hEdge = pick3DEdge(e.clientX, e.clientY, 8);
   let hFace = null;
   if (!hEdge && solidMesh && solidMesh.visible) {
-    const rect = renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
-    const hits = raycaster.intersectObject(solidMesh);
-    if (hits.length) hFace = currentState.mesh.vert_face_ids[hits[0].face.a];
+    const fHit = pick3DFaceDetailed(e.clientX, e.clientY);
+    if (fHit) hFace = fHit.faceId;
   }
   updateHoverHighlight(hEdge, hFace);
 });
@@ -4722,7 +5622,30 @@ renderer.domElement.addEventListener('pointerup', async e => {
   const multi = e.ctrlKey || e.metaKey || e.shiftKey;
   const activeFeat = activeFeatureNode(), activeKey = activeFeat ? featureKindKey(activeFeat.kind) : null;
 
-  const pickedEdge = pick3DEdge(e.clientX, e.clientY, (activeKey === 'Fillet' || activeKey === 'Chamfer') ? 14 : 7);
+  const pickedEdgeDetail = pick3DEdgeDetailed(e.clientX, e.clientY, measureMode ? 6 : ((activeKey === 'Fillet' || activeKey === 'Chamfer') ? 14 : 7));
+  const pickedEdge = pickedEdgeDetail ? pickedEdgeDetail.edgeId : null;
+  if (measureMode) {
+    const pickedFaceDetail = pick3DFaceDetailed(e.clientX, e.clientY);
+    const mHit = pickedEdgeDetail || pickedFaceDetail;
+    if (mHit) {
+      if (measurePts.length >= 2) measurePts = [];
+      measurePts.push({
+        localMm: mHit.hitLocalMm,
+        worldMm: mHit.hitWorldMm,
+        originOffsetMm: mHit.originOffsetMm,
+        precision: mHit.precision,
+      });
+      if (measurePts.length === 1) {
+        const w = mHit.hitWorldMm;
+        const pTag = mHit.precision === 'FloatingOriginF64' ? 'f64' : 'f32';
+        hud.textContent = `Punkt 1 (${fmtDe(w[0], 3)}, ${fmtDe(w[1], 3)}, ${fmtDe(w[2], 3)} mm · ${pTag}) — Punkt 2 wählen`;
+      } else {
+        const res = measureWorldPointsF64(measurePts[0], measurePts[1]);
+        hud.textContent = formatMeasurementHud(res, fmtDe);
+      }
+      return;
+    }
+  }
   if (pickedEdge && !measureMode) {
     if (!multi) { selectedEdgeIds.clear(); selectedFaceIds.clear(); }
     if (multi && selectedEdgeIds.has(pickedEdge)) selectedEdgeIds.delete(pickedEdge);
@@ -4768,22 +5691,10 @@ renderer.domElement.addEventListener('pointerup', async e => {
   raycaster.setFromCamera(ndc, camera);
 
   if (solidMesh && solidMesh.visible) {
-    const hits = raycaster.intersectObject(solidMesh);
-    if (hits.length) {
-      const hit = hits[0], fid = currentState.mesh.vert_face_ids[hit.face.a];
+    const fHit = pick3DFaceDetailed(e.clientX, e.clientY);
+    if (fHit) {
+      const fid = fHit.faceId;
       const fmeta = currentState.mesh.faces.find(f => f.id === fid);
-      if (measureMode) {
-        if (measurePts.length >= 2) measurePts = [];
-        measurePts.push(hit.point.clone());
-        if (measurePts.length === 1) {
-          hud.textContent = `Punkt 1 (${fmtDe(hit.point.x,1)}, ${fmtDe(hit.point.y,1)}, ${fmtDe(hit.point.z,1)}) — Punkt 2 wählen`;
-        } else {
-          const d = measurePts[0].distanceTo(measurePts[1]);
-          const dx = Math.abs(measurePts[1].x - measurePts[0].x), dy = Math.abs(measurePts[1].y - measurePts[0].y), dz = Math.abs(measurePts[1].z - measurePts[0].z);
-          hud.textContent = `Abstand: ${fmtDe(d,2)} mm  |  ΔX ${fmtDe(dx,1)} · ΔY ${fmtDe(dy,1)} · ΔZ ${fmtDe(dz,1)} mm`;
-        }
-        return;
-      }
       if (!multi) { selectedEdgeIds.clear(); selectedFaceIds.clear(); }
       if (multi && selectedFaceIds.has(fid)) selectedFaceIds.delete(fid);
       else selectedFaceIds.add(fid);
@@ -4819,7 +5730,7 @@ renderer.domElement.addEventListener('pointerup', async e => {
       }
       if (fmeta) {
         if (fmeta.is_planar) {
-          const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
+          const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid_f64 || fmeta.centroid;
           let base = 'Top', off = cy;
           if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) {
             if (ny < 0) { base = 'Bottom'; off = -cy; }
@@ -4875,20 +5786,17 @@ function openViewportContextMenu(clientX, clientY) {
     return;
   }
 
-  const rect = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
-  raycaster.setFromCamera(ndc, camera);
   if (solidMesh && solidMesh.visible) {
-    const hits = raycaster.intersectObject(solidMesh);
-    if (hits.length) {
-      const fid = currentState.mesh.vert_face_ids[hits[0].face.a];
+    const fHit = pick3DFaceDetailed(clientX, clientY);
+    if (fHit) {
+      const fid = fHit.faceId;
       const fmeta = currentState.mesh.faces.find(f => f.id === fid);
       if (!selectedFaceIds.has(fid)) {
         selectedFaceIds.clear(); selectedEdgeIds.clear(); selectedFaceIds.add(fid);
         updateHighlightedFaceMesh([...selectedFaceIds]); updateHighlightedEdgeMesh([]);
       }
       if (fmeta?.is_planar) {
-        const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
+        const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid_f64 || fmeta.centroid;
         let base = 'Top', off = cy, holeBase = 'Bottom', holeOff = -cy;
         if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) {
           if (ny >= 0) { base = 'Top'; off = cy; holeBase = 'Bottom'; holeOff = -cy; }
@@ -4903,7 +5811,7 @@ function openViewportContextMenu(clientX, clientY) {
         const roff = Math.round(off * 10) / 10;
         const rHoleOff = Math.round(holeOff * 10) / 10;
         const holePlane = { base: holeBase, offset_mm: rHoleOff, angle_deg: 0 };
-        const [rawHx, rawHy] = worldToPlaneUV(holePlane, new THREE.Vector3(cx, cy, cz));
+        const [rawHx, rawHy] = worldToPlaneUV(holePlane, worldPtToSceneVec3([cx, cy, cz]));
         const hx = Math.round(rawHx * 10) / 10, hy = Math.round(rawHy * 10) / 10;
         const lbl = `Fläche #${fid} (${fmtDe(roff, 1)} mm)`;
         showContextMenu(clientX, clientY, `Ebene Fläche #${fid}`, [
@@ -4918,7 +5826,7 @@ function openViewportContextMenu(clientX, clientY) {
         ]);
       } else if (fmeta?.is_cylindrical) {
         showContextMenu(clientX, clientY, `Zylinderfläche #${fid} · Ø${fmtDe(fmeta.radius_mm * 2, 1)} mm`, [
-          { label: 'Bezugsachse aus Zylinder', action: () => addFeature(`Achse Ø${fmtDe(fmeta.radius_mm * 2, 1)}`, { RefAxis: { origin: [...fmeta.centroid], direction: [...fmeta.normal] } }) },
+          { label: 'Bezugsachse aus Zylinder', action: () => addFeature(`Achse Ø${fmtDe(fmeta.radius_mm * 2, 1)}`, { RefAxis: { origin: [...(fmeta.centroid_f64 || fmeta.centroid)], direction: [...fmeta.normal] } }) },
           { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
         ]);
       } else {
@@ -5227,6 +6135,7 @@ document.getElementById('v-iso').onclick = () => setView(1, 0.78, 1);
 document.getElementById('v-front').onclick = () => setView(0, 0, 1);
 document.getElementById('v-top').onclick = () => setView(0, 1, 0.001);
 document.getElementById('v-right').onclick = () => setView(1, 0, 0);
+document.getElementById('v-proj').onclick = () => setProjectionMode(projectionMode === 'orthographic' ? 'perspective' : 'orthographic');
 document.getElementById('v-edges').onclick = (e) => { showEdges = !showEdges; e.currentTarget.classList.toggle('active', showEdges); if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
 document.getElementById('v-planes').onclick = (e) => { showPlanes = !showPlanes; e.currentTarget.classList.toggle('active', showPlanes); planesGroup.visible = showPlanes; };
 document.getElementById('v-wire').onclick = (e) => { wireframeOnly = !wireframeOnly; e.currentTarget.classList.toggle('active', wireframeOnly); if (solidMesh) solidMesh.visible = !wireframeOnly; if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
@@ -5327,6 +6236,7 @@ window.addEventListener('keydown', e => {
   else if (k === '2') setView(0, 1, 0.001);
   else if (k === '3') setView(1, 0, 0);
   else if (k === '7') setView(1, 0.78, 1);
+  else if (k === 'o') setProjectionMode(projectionMode === 'orthographic' ? 'perspective' : 'orthographic');
   else if (k === 'e') document.getElementById('v-edges').click();
   else if (k === 'p') document.getElementById('v-planes').click();
   else if (k === 'w') document.getElementById('v-wire').click();
@@ -5381,17 +6291,24 @@ async function loadAssembly(url, method = 'GET', body = null) {
 function renderAssembly3D(asm) {
   disposeObject3D(assemblyGroup);
   let bbox = new THREE.Box3();
+  let asmOrigin = [0, 0, 0];
+  for (const comp of (asm.components || [])) {
+    const info = resolveMeshOriginAndPrecision(comp.mesh);
+    if (info.hasLocalVerts && Math.hypot(...info.originOffsetMm) > 1e-3) {
+      asmOrigin = info.originOffsetMm;
+      break;
+    }
+  }
   for (const comp of (asm.components || [])) {
     const m = comp.mesh;
     if (!m?.positions?.length || !m?.indices?.length) continue;
+    const foBuf = buildFloatingOriginMeshBuffers(m, asmOrigin);
     const geom = new THREE.BufferGeometry();
-    const pos = new Float32Array(m.positions.length * 3);
     const norm = new Float32Array(m.normals.length * 3);
-    for (let i = 0; i < m.positions.length; i++) {
-      pos[3*i] = m.positions[i][0]; pos[3*i+1] = m.positions[i][1]; pos[3*i+2] = m.positions[i][2];
+    for (let i = 0; i < m.normals.length; i++) {
       norm[3*i] = m.normals[i][0]; norm[3*i+1] = m.normals[i][1]; norm[3*i+2] = m.normals[i][2];
     }
-    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geom.setAttribute('position', new THREE.BufferAttribute(foBuf.positionsF32, 3));
     geom.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
     geom.setIndex(m.indices);
     geom.computeBoundingBox();
@@ -5408,11 +6325,7 @@ function renderAssembly3D(asm) {
 
     if (m.edge_positions?.length) {
       const egeom = new THREE.BufferGeometry();
-      const epos = new Float32Array(m.edge_positions.length * 3);
-      for (let i = 0; i < m.edge_positions.length; i++) {
-        epos[3*i] = m.edge_positions[i][0]; epos[3*i+1] = m.edge_positions[i][1]; epos[3*i+2] = m.edge_positions[i][2];
-      }
-      egeom.setAttribute('position', new THREE.BufferAttribute(epos, 3));
+      egeom.setAttribute('position', new THREE.BufferAttribute(foBuf.edgePositionsF32, 3));
       assemblyGroup.add(new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x1e242c, transparent: true, opacity: 0.8 })));
     }
   }
@@ -5667,8 +6580,10 @@ function renderCam3D(cam) {
   const rapidPts = [];
   const cutBuckets = { 1: [], 2: [], 3: [], 4: [], 5: [] };
   for (const seg of (cam.segments || [])) {
-    if (seg.rapid) rapidPts.push(...seg.from_cad, ...seg.to_cad);
-    else (cutBuckets[seg.op_index] || cutBuckets[1]).push(...seg.from_cad, ...seg.to_cad);
+    const f = [seg.from_cad[0] - sceneOriginOffsetMm[0], seg.from_cad[1] - sceneOriginOffsetMm[1], seg.from_cad[2] - sceneOriginOffsetMm[2]];
+    const t = [seg.to_cad[0] - sceneOriginOffsetMm[0], seg.to_cad[1] - sceneOriginOffsetMm[1], seg.to_cad[2] - sceneOriginOffsetMm[2]];
+    if (seg.rapid) rapidPts.push(...f, ...t);
+    else (cutBuckets[seg.op_index] || cutBuckets[1]).push(...f, ...t);
   }
   if (rapidPts.length) {
     const g = new THREE.BufferGeometry();
@@ -5691,7 +6606,7 @@ function renderCam3D(cam) {
   const tip = new THREE.Mesh(new THREE.CylinderGeometry(3.0, 1.5, 4, 16), new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.8, roughness: 0.2 }));
   tip.position.y = 2;
   toolGrp.add(body, tip);
-  if (cam.segments?.length) toolGrp.position.set(...cam.segments[0].from_cad);
+  if (cam.segments?.length) toolGrp.position.copy(worldPtToSceneVec3(cam.segments[0].from_cad));
   camToolMesh = toolGrp;
   camGroup.add(toolGrp);
 }
@@ -5706,9 +6621,9 @@ function stepCamAnimation() {
   }
   const s = currentCam.segments[camPlaySeg];
   camToolMesh.position.set(
-    s.from_cad[0] + (s.to_cad[0] - s.from_cad[0]) * camPlayT,
-    s.from_cad[1] + (s.to_cad[1] - s.from_cad[1]) * camPlayT,
-    s.from_cad[2] + (s.to_cad[2] - s.from_cad[2]) * camPlayT
+    s.from_cad[0] + (s.to_cad[0] - s.from_cad[0]) * camPlayT - sceneOriginOffsetMm[0],
+    s.from_cad[1] + (s.to_cad[1] - s.from_cad[1]) * camPlayT - sceneOriginOffsetMm[1],
+    s.from_cad[2] + (s.to_cad[2] - s.from_cad[2]) * camPlayT - sceneOriginOffsetMm[2]
   );
 }
 
@@ -5829,6 +6744,7 @@ const WEB_COMMAND_CATALOG = [
   { id: 'theme.light', label: 'Design: Helles CAD-Theme (Light)', cat: 'Darstellung', syn: 'theme light hell', run: () => applyWebTheme('light') },
   { id: 'theme.dark', label: 'Design: Dunkles Studio-Theme (Dark)', cat: 'Darstellung', syn: 'theme dark dunkel nacht', run: () => applyWebTheme('dark') },
   { id: 'theme.hc', label: 'Design: Hoher Kontrast (High Contrast)', cat: 'Darstellung', syn: 'theme contrast kontrast hc', run: () => applyWebTheme('high-contrast') },
+  { id: 'view.projection', label: 'Projektion: Perspektive / Orthografisch umschalten', cat: 'Ansicht', sc: 'O', syn: 'ortho perspective projektion kamera', run: () => document.getElementById('v-proj')?.click() },
 ];
 
 let webPalOpen = false;

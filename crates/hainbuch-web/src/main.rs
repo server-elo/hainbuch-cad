@@ -24,7 +24,7 @@ use hainbuch_core::{
     FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache,
     RebuildOutput, RefGeometry, RefPlaneDef,
 };
-use hainbuch_kernel::{BrepSolid, RenderMesh};
+use hainbuch_kernel::{BrepSolid, RenderMesh, SurfaceKind};
 use hainbuch_sketch::{Sketch2D, SolveReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -573,6 +573,25 @@ fn ensure_drawing_built(
     Ok(drw)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum WebPickPrecision {
+    FloatingOriginF64,
+    #[default]
+    LegacyGlobalF32,
+}
+
+fn mesh_pick_precision(mesh: &RenderMesh) -> WebPickPrecision {
+    let has_any = !mesh.positions.is_empty() || !mesh.edge_positions.is_empty();
+    let verts_ok = mesh.positions.is_empty() || mesh.has_floating_origin_local();
+    let edges_ok = mesh.edge_positions.is_empty() || mesh.has_floating_origin_local_edges();
+    let origin_finite = mesh.origin_offset_mm.iter().all(|v| v.is_finite());
+    if has_any && verts_ok && edges_ok && origin_finite {
+        WebPickPrecision::FloatingOriginF64
+    } else {
+        WebPickPrecision::LegacyGlobalF32
+    }
+}
+
 #[derive(Serialize)]
 struct ApiMesh<'a> {
     positions: &'a [[f32; 3]],
@@ -583,6 +602,1307 @@ struct ApiMesh<'a> {
     edge_segment_ids: &'a [u32],
     faces: &'a [hainbuch_kernel::FaceInfo],
     edges: &'a [hainbuch_kernel::EdgeInfo],
+    origin_offset_mm: [f64; 3],
+    local_positions: &'a [[f32; 3]],
+    local_edge_positions: &'a [[f32; 3]],
+    pick_precision: WebPickPrecision,
+}
+
+impl<'a> ApiMesh<'a> {
+    fn from_render_mesh(mesh: &'a RenderMesh) -> Self {
+        let origin_offset_mm = if mesh.origin_offset_mm.iter().all(|v| v.is_finite()) {
+            mesh.origin_offset_mm
+        } else {
+            [0.0; 3]
+        };
+        Self {
+            positions: &mesh.positions,
+            normals: &mesh.normals,
+            vert_face_ids: &mesh.vert_face_ids,
+            indices: &mesh.indices,
+            edge_positions: &mesh.edge_positions,
+            edge_segment_ids: &mesh.edge_segment_ids,
+            faces: &mesh.faces,
+            edges: &mesh.edges,
+            origin_offset_mm,
+            local_positions: &mesh.local_positions,
+            local_edge_positions: &mesh.local_edge_positions,
+            pick_precision: mesh_pick_precision(mesh),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WebProjectionKind {
+    Perspective,
+    Orthographic,
+}
+
+fn default_up_vec() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_fov_deg() -> f64 {
+    36.0
+}
+
+fn default_near_mm() -> f64 {
+    0.1
+}
+
+fn default_far_mm() -> f64 {
+    20_000.0
+}
+
+fn default_zoom() -> f64 {
+    1.0
+}
+
+fn default_edge_max_px() -> f64 {
+    11.0
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WebPickCamera {
+    projection: WebProjectionKind,
+    #[serde(default)]
+    position_world_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    target_world_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    position_local_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    target_local_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    origin_shift_mm: Option<[f64; 3]>,
+    #[serde(default = "default_up_vec")]
+    up: [f64; 3],
+    #[serde(default = "default_fov_deg")]
+    fov_deg: f64,
+    #[serde(default = "default_near_mm")]
+    near: f64,
+    #[serde(default = "default_far_mm")]
+    far: f64,
+    #[serde(default = "default_zoom")]
+    zoom: f64,
+    #[serde(default)]
+    ortho_half_height_mm: Option<f64>,
+    #[serde(default)]
+    ortho_half_width_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WebPickRequest {
+    cursor_x: f64,
+    cursor_y: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+    #[serde(default = "default_edge_max_px")]
+    edge_max_px: f64,
+    #[serde(default = "default_true_flag")]
+    include_edges: bool,
+    #[serde(default = "default_true_flag")]
+    include_faces: bool,
+    #[serde(default = "default_true_flag")]
+    occlude_edges: bool,
+    camera: WebPickCamera,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebEntityHit {
+    id: u32,
+    hit_world_mm: [f64; 3],
+    hit_local_mm: [f64; 3],
+    hit_t_mm: f64,
+    screen_dist_px: f64,
+    precision: WebPickPrecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebPickResponse {
+    hit: bool,
+    primary_kind: String,
+    edge_id: Option<u32>,
+    face_id: Option<u32>,
+    hit_world_mm: Option<[f64; 3]>,
+    hit_local_mm: Option<[f64; 3]>,
+    hit_t_mm: Option<f64>,
+    origin_offset_mm: [f64; 3],
+    pick_precision: WebPickPrecision,
+    edge_hit: Option<WebEntityHit>,
+    face_hit: Option<WebEntityHit>,
+    occluded_edge_candidates_rejected: usize,
+    elapsed_us: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum WebMeasureRequest {
+    FromPicks {
+        pick_a: Box<WebPickRequest>,
+        pick_b: Box<WebPickRequest>,
+    },
+    FromPoints {
+        point_a_world_mm: [f64; 3],
+        point_b_world_mm: [f64; 3],
+        #[serde(default)]
+        origin_offset_mm: Option<[f64; 3]>,
+        #[serde(default)]
+        point_a_local_mm: Option<[f64; 3]>,
+        #[serde(default)]
+        point_b_local_mm: Option<[f64; 3]>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebMeasureResponse {
+    distance_mm: f64,
+    distance_um: f64,
+    delta_mm: [f64; 3],
+    abs_delta_mm: [f64; 3],
+    point_a_world_mm: [f64; 3],
+    point_b_world_mm: [f64; 3],
+    origin_offset_mm: [f64; 3],
+    pick_precision: WebPickPrecision,
+    pick_a: Option<WebPickResponse>,
+    pick_b: Option<WebPickResponse>,
+}
+
+#[inline]
+fn v3_finite(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn v3_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+#[inline]
+fn v3_normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = v3_norm(v);
+    if !n.is_finite() || n <= 1e-12 {
+        None
+    } else {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebAabbF64 {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl WebAabbF64 {
+    fn empty() -> Self {
+        Self {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+        }
+    }
+
+    #[inline]
+    fn expand_point(&mut self, p: [f64; 3]) {
+        for k in 0..3 {
+            if p[k] < self.min[k] {
+                self.min[k] = p[k];
+            }
+            if p[k] > self.max[k] {
+                self.max[k] = p[k];
+            }
+        }
+    }
+
+    #[inline]
+    fn intersect_ray(&self, o: [f64; 3], d: [f64; 3], t_max: f64) -> Option<f64> {
+        let mut tmin = 0.0_f64;
+        let mut tmax = t_max;
+        for k in 0..3 {
+            if d[k].abs() < 1e-18 {
+                if o[k] < self.min[k] - 1e-9 || o[k] > self.max[k] + 1e-9 {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d[k];
+                let mut t0 = (self.min[k] - o[k]) * inv;
+                let mut t1 = (self.max[k] - o[k]) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                if t0 > tmin {
+                    tmin = t0;
+                }
+                if t1 < tmax {
+                    tmax = t1;
+                }
+                if tmax < tmin {
+                    return None;
+                }
+            }
+        }
+        Some(tmin)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebBvhNode {
+    bounds: WebAabbF64,
+    first: u32,
+    count: u32,
+}
+
+struct WebMeshBvh {
+    nodes: Vec<WebBvhNode>,
+    tri_order: Vec<u32>,
+    origin_offset_mm: [f64; 3],
+    uses_local_positions: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebBvhHitF64 {
+    t_mm: f64,
+    face_id: u32,
+    hit_local_mm: [f64; 3],
+    hit_world_mm: [f64; 3],
+    uses_floating_origin_local: bool,
+}
+
+#[inline]
+fn ray_triangle_f64(
+    o: [f64; 3],
+    d: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+) -> Option<(f64, f64, f64)> {
+    let e1 = v3_sub(v1, v0);
+    let e2 = v3_sub(v2, v0);
+    let h = v3_cross(d, e2);
+    let a = v3_dot(e1, h);
+    if a.abs() < 1e-15 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = v3_sub(o, v0);
+    let u = f * v3_dot(s, h);
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+        return None;
+    }
+    let q = v3_cross(s, e1);
+    let v = f * v3_dot(d, q);
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return None;
+    }
+    let t = f * v3_dot(e2, q);
+    (t > 1e-6 && t.is_finite()).then_some((t, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+}
+
+impl WebMeshBvh {
+    fn build(mesh: &RenderMesh) -> Self {
+        let uses_local_positions =
+            mesh.has_floating_origin_local() && mesh.origin_offset_mm.iter().all(|v| v.is_finite());
+        let origin_offset_mm = if uses_local_positions {
+            mesh.origin_offset_mm
+        } else {
+            [0.0; 3]
+        };
+        let verts = if uses_local_positions {
+            &mesh.local_positions
+        } else {
+            &mesh.positions
+        };
+        let tri_count = mesh.indices.len() / 3;
+        if tri_count == 0 || verts.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                tri_order: Vec::new(),
+                origin_offset_mm,
+                uses_local_positions,
+            };
+        }
+
+        let mut tri_order: Vec<u32> = Vec::with_capacity(tri_count);
+        let mut tri_centroids: Vec<[f64; 3]> = Vec::with_capacity(tri_count);
+        let mut tri_bounds: Vec<WebAabbF64> = Vec::with_capacity(tri_count);
+
+        for ti in 0..tri_count {
+            let base = ti * 3;
+            let (Some(&i0), Some(&i1), Some(&i2)) = (
+                mesh.indices.get(base),
+                mesh.indices.get(base + 1),
+                mesh.indices.get(base + 2),
+            ) else {
+                continue;
+            };
+            let (Some(&a0), Some(&a1), Some(&a2)) = (
+                verts.get(i0 as usize),
+                verts.get(i1 as usize),
+                verts.get(i2 as usize),
+            ) else {
+                continue;
+            };
+            let p0 = [f64::from(a0[0]), f64::from(a0[1]), f64::from(a0[2])];
+            let p1 = [f64::from(a1[0]), f64::from(a1[1]), f64::from(a1[2])];
+            let p2 = [f64::from(a2[0]), f64::from(a2[1]), f64::from(a2[2])];
+            if !v3_finite(p0) || !v3_finite(p1) || !v3_finite(p2) {
+                continue;
+            }
+            let mut bb = WebAabbF64::empty();
+            bb.expand_point(p0);
+            bb.expand_point(p1);
+            bb.expand_point(p2);
+            let c = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            if let Ok(ti_u32) = u32::try_from(ti) {
+                tri_order.push(ti_u32);
+                tri_centroids.push(c);
+                tri_bounds.push(bb);
+            }
+        }
+
+        if tri_order.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                tri_order,
+                origin_offset_mm,
+                uses_local_positions,
+            };
+        }
+
+        let mut perm: Vec<usize> = (0..tri_order.len()).collect();
+        let mut nodes: Vec<WebBvhNode> = Vec::with_capacity(tri_order.len().min(65_536) * 2);
+        nodes.push(WebBvhNode {
+            bounds: WebAabbF64::empty(),
+            first: 0,
+            count: perm.len() as u32,
+        });
+
+        let mut build_stack: Vec<(usize, usize, usize, u32)> = vec![(0, 0, perm.len(), 0)];
+        const LEAF_MAX: usize = 8;
+        const MAX_DEPTH: u32 = 32;
+
+        while let Some((node_idx, start, end, depth)) = build_stack.pop() {
+            let mut bb = WebAabbF64::empty();
+            let mut cbb = WebAabbF64::empty();
+            for &pi in &perm[start..end] {
+                if let Some(tb) = tri_bounds.get(pi) {
+                    bb.expand_point(tb.min);
+                    bb.expand_point(tb.max);
+                }
+                if let Some(&tc) = tri_centroids.get(pi) {
+                    cbb.expand_point(tc);
+                }
+            }
+            let count = end.saturating_sub(start);
+            if let Some(node) = nodes.get_mut(node_idx) {
+                node.bounds = bb;
+                node.first = start as u32;
+                node.count = count as u32;
+            }
+            if count <= LEAF_MAX || depth >= MAX_DEPTH {
+                continue;
+            }
+            let ext = [
+                cbb.max[0] - cbb.min[0],
+                cbb.max[1] - cbb.min[1],
+                cbb.max[2] - cbb.min[2],
+            ];
+            let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+                0
+            } else if ext[1] >= ext[2] {
+                1
+            } else {
+                2
+            };
+            if ext[axis] <= 1e-12 {
+                continue;
+            }
+            let mid_val = 0.5 * (cbb.min[axis] + cbb.max[axis]);
+            let mut left = start;
+            let mut right = end;
+            while left < right {
+                let c_val = tri_centroids
+                    .get(perm[left])
+                    .map(|c| c[axis])
+                    .unwrap_or(mid_val);
+                if c_val < mid_val {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    perm.swap(left, right);
+                }
+            }
+            let split = if left == start || left == end {
+                start + count / 2
+            } else {
+                left
+            };
+            let first_child = nodes.len();
+            nodes.push(WebBvhNode {
+                bounds: WebAabbF64::empty(),
+                first: start as u32,
+                count: (split - start) as u32,
+            });
+            nodes.push(WebBvhNode {
+                bounds: WebAabbF64::empty(),
+                first: split as u32,
+                count: (end - split) as u32,
+            });
+            if let Some(node) = nodes.get_mut(node_idx) {
+                node.first = first_child as u32;
+                node.count = 0;
+            }
+            build_stack.push((first_child + 1, split, end, depth + 1));
+            build_stack.push((first_child, start, split, depth + 1));
+        }
+
+        let reordered: Vec<u32> = perm.into_iter().map(|pi| tri_order[pi]).collect();
+        Self {
+            nodes,
+            tri_order: reordered,
+            origin_offset_mm,
+            uses_local_positions,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    fn raycast_local_f64(
+        &self,
+        mesh: &RenderMesh,
+        origin_local: [f64; 3],
+        dir: [f64; 3],
+    ) -> Option<WebBvhHitF64> {
+        let root = self.nodes.first()?;
+        let verts = if self.uses_local_positions && mesh.has_floating_origin_local() {
+            &mesh.local_positions
+        } else if !self.uses_local_positions {
+            &mesh.positions
+        } else {
+            return None;
+        };
+
+        let mut best_t = f64::INFINITY;
+        let mut best_tie = (u32::MAX, u32::MAX);
+        let mut best_hit_local = [0.0_f64; 3];
+        let mut best_face: Option<u32> = None;
+
+        root.bounds.intersect_ray(origin_local, dir, best_t)?;
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
+        stack.push(0);
+
+        const TIE_EPS: f64 = 1e-12;
+        while let Some(node_idx) = stack.pop() {
+            let Some(node) = self.nodes.get(node_idx) else {
+                continue;
+            };
+            if node.count > 0 {
+                let start = node.first as usize;
+                let Some(end) = start.checked_add(node.count as usize) else {
+                    continue;
+                };
+                let Some(leaf_tris) = self.tri_order.get(start..end) else {
+                    continue;
+                };
+                for &ti in leaf_tris {
+                    let Some(base) = (ti as usize).checked_mul(3) else {
+                        continue;
+                    };
+                    let (Some(&i0), Some(&i1), Some(&i2)) = (
+                        mesh.indices.get(base),
+                        mesh.indices.get(base + 1),
+                        mesh.indices.get(base + 2),
+                    ) else {
+                        continue;
+                    };
+                    let (Some(&a0), Some(&a1), Some(&a2)) = (
+                        verts.get(i0 as usize),
+                        verts.get(i1 as usize),
+                        verts.get(i2 as usize),
+                    ) else {
+                        continue;
+                    };
+                    let p0 = [f64::from(a0[0]), f64::from(a0[1]), f64::from(a0[2])];
+                    let p1 = [f64::from(a1[0]), f64::from(a1[1]), f64::from(a1[2])];
+                    let p2 = [f64::from(a2[0]), f64::from(a2[1]), f64::from(a2[2])];
+                    if let Some((t, bu, bv)) = ray_triangle_f64(origin_local, dir, p0, p1, p2) {
+                        let fid = mesh.vert_face_ids.get(i0 as usize).copied().unwrap_or(0);
+                        let tie = (fid, ti);
+                        let strictly_closer = t < best_t - TIE_EPS;
+                        let tie_better = (t - best_t).abs() <= TIE_EPS && tie < best_tie;
+                        if strictly_closer || tie_better {
+                            let bw = 1.0 - bu - bv;
+                            best_t = t;
+                            best_tie = tie;
+                            best_hit_local = [
+                                bw * p0[0] + bu * p1[0] + bv * p2[0],
+                                bw * p0[1] + bu * p1[1] + bv * p2[1],
+                                bw * p0[2] + bu * p1[2] + bv * p2[2],
+                            ];
+                            best_face = Some(fid);
+                        }
+                    }
+                }
+            } else {
+                let c0 = node.first as usize;
+                let c1 = c0.saturating_add(1);
+                let bound_t = best_t + TIE_EPS;
+                let d0 = self
+                    .nodes
+                    .get(c0)
+                    .and_then(|n| n.bounds.intersect_ray(origin_local, dir, bound_t));
+                let d1 = self
+                    .nodes
+                    .get(c1)
+                    .and_then(|n| n.bounds.intersect_ray(origin_local, dir, bound_t));
+                match (d0, d1) {
+                    (Some(t0), Some(t1)) => {
+                        if t0 < t1 {
+                            stack.push(c1);
+                            stack.push(c0);
+                        } else {
+                            stack.push(c0);
+                            stack.push(c1);
+                        }
+                    }
+                    (Some(_), None) => stack.push(c0),
+                    (None, Some(_)) => stack.push(c1),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        let face_id = best_face?;
+        let hit_world_mm = v3_add(self.origin_offset_mm, best_hit_local);
+        Some(WebBvhHitF64 {
+            t_mm: best_t,
+            face_id,
+            hit_local_mm: best_hit_local,
+            hit_world_mm,
+            uses_floating_origin_local: self.uses_local_positions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebCameraFrameF64 {
+    projection: WebProjectionKind,
+    eye_local: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    z_cam: [f64; 3],
+    near: f64,
+    far: f64,
+    fx: f64,
+    fy: f64,
+    ortho_hw: f64,
+    ortho_hh: f64,
+}
+
+impl WebCameraFrameF64 {
+    fn from_pick_camera(
+        cam: &WebPickCamera,
+        viewport_w: f64,
+        viewport_h: f64,
+        mesh_origin_mm: [f64; 3],
+    ) -> Result<Self, &'static str> {
+        if !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w <= 0.0
+            || viewport_h <= 0.0
+        {
+            return Err("Ungültige Viewport-Abmessungen");
+        }
+        if !cam.near.is_finite()
+            || !cam.far.is_finite()
+            || cam.far <= cam.near + 1e-9
+            || !cam.zoom.is_finite()
+            || cam.zoom <= 0.0
+            || !v3_finite(cam.up)
+        {
+            return Err("Ungültige Kamera-Clipping- oder Zoom-Parameter");
+        }
+
+        let (eye_local, target_local) = match (cam.position_local_mm, cam.target_local_mm) {
+            (Some(pl), Some(tl)) => {
+                if !v3_finite(pl) || !v3_finite(tl) {
+                    return Err("Kamera-Lokalkoordinaten müssen endlich sein");
+                }
+                let shift = cam.origin_shift_mm.unwrap_or(mesh_origin_mm);
+                if !v3_finite(shift) {
+                    return Err("Kamera-Origin-Shift muss endlich sein");
+                }
+                let delta = v3_sub(shift, mesh_origin_mm);
+                (v3_add(pl, delta), v3_add(tl, delta))
+            }
+            _ => {
+                let (Some(pw), Some(tw)) = (cam.position_world_mm, cam.target_world_mm) else {
+                    return Err(
+                        "Kamera benötigt position_world_mm/target_world_mm oder position_local_mm/target_local_mm",
+                    );
+                };
+                if !v3_finite(pw) || !v3_finite(tw) {
+                    return Err("Kamera-Weltkoordinaten müssen endlich sein");
+                }
+                (v3_sub(pw, mesh_origin_mm), v3_sub(tw, mesh_origin_mm))
+            }
+        };
+
+        let z_raw = v3_sub(eye_local, target_local);
+        let dist = v3_norm(z_raw);
+        let Some(z_cam) = v3_normalize(z_raw) else {
+            return Err("Kamera-Position und Zielpunkt dürfen nicht identisch sein");
+        };
+        let up_hint = v3_normalize(cam.up).unwrap_or([0.0, 1.0, 0.0]);
+        let right = v3_normalize(v3_cross(up_hint, z_cam))
+            .or_else(|| v3_normalize(v3_cross([0.0, 0.0, -1.0], z_cam)))
+            .or_else(|| v3_normalize(v3_cross([1.0, 0.0, 0.0], z_cam)))
+            .ok_or("Konnte keine orthonormale Kamerabasis berechnen")?;
+        let up = v3_cross(z_cam, right);
+
+        let aspect = (viewport_w / viewport_h).clamp(0.01, 100.0);
+        if !cam.fov_deg.is_finite() || cam.fov_deg <= 0.1 || cam.fov_deg >= 179.0 {
+            return Err("Ungültiges Kamera-Sichtfeld (fov_deg)");
+        }
+        let tan_half = (0.5 * cam.fov_deg.to_radians()).tan();
+        if !tan_half.is_finite() || tan_half <= 1e-9 {
+            return Err("Ungültige tan(fov/2)-Projektion");
+        }
+
+        match cam.projection {
+            WebProjectionKind::Perspective => {
+                if cam.near <= 0.0 {
+                    return Err("Perspektivische Near-Plane muss > 0 sein");
+                }
+                let fy = cam.zoom / tan_half;
+                let fx = fy / aspect;
+                Ok(Self {
+                    projection: WebProjectionKind::Perspective,
+                    eye_local,
+                    right,
+                    up,
+                    z_cam,
+                    near: cam.near,
+                    far: cam.far,
+                    fx,
+                    fy,
+                    ortho_hw: 0.0,
+                    ortho_hh: 0.0,
+                })
+            }
+            WebProjectionKind::Orthographic => {
+                let raw_hh = cam
+                    .ortho_half_height_mm
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or_else(|| (dist * tan_half).max(1.0));
+                let raw_hw = cam
+                    .ortho_half_width_mm
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(raw_hh * aspect);
+                let ortho_hh = raw_hh / cam.zoom;
+                let ortho_hw = raw_hw / cam.zoom;
+                if !ortho_hh.is_finite()
+                    || !ortho_hw.is_finite()
+                    || ortho_hh <= 1e-9
+                    || ortho_hw <= 1e-9
+                {
+                    return Err("Ungültige orthografische Frustum-Größe");
+                }
+                Ok(Self {
+                    projection: WebProjectionKind::Orthographic,
+                    eye_local,
+                    right,
+                    up,
+                    z_cam,
+                    near: cam.near,
+                    far: cam.far,
+                    fx: 0.0,
+                    fy: 0.0,
+                    ortho_hw,
+                    ortho_hh,
+                })
+            }
+        }
+    }
+
+    fn screen_ray_local_f64(
+        &self,
+        cursor_x: f64,
+        cursor_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let ndc_x = (cursor_x / viewport_w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (cursor_y / viewport_h) * 2.0;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            return None;
+        }
+        match self.projection {
+            WebProjectionKind::Perspective => {
+                let sx = ndc_x / self.fx;
+                let sy = ndc_y / self.fy;
+                let du = [
+                    -self.z_cam[0] + self.right[0] * sx + self.up[0] * sy,
+                    -self.z_cam[1] + self.right[1] * sx + self.up[1] * sy,
+                    -self.z_cam[2] + self.right[2] * sx + self.up[2] * sy,
+                ];
+                let dir = v3_normalize(du)?;
+                let origin = [
+                    self.eye_local[0] + du[0] * self.near,
+                    self.eye_local[1] + du[1] * self.near,
+                    self.eye_local[2] + du[2] * self.near,
+                ];
+                Some((origin, dir))
+            }
+            WebProjectionKind::Orthographic => {
+                let vx = ndc_x * self.ortho_hw;
+                let vy = ndc_y * self.ortho_hh;
+                let origin = [
+                    self.eye_local[0] + self.right[0] * vx + self.up[0] * vy
+                        - self.z_cam[0] * self.near,
+                    self.eye_local[1] + self.right[1] * vx + self.up[1] * vy
+                        - self.z_cam[1] * self.near,
+                    self.eye_local[2] + self.right[2] * vx + self.up[2] * vy
+                        - self.z_cam[2] * self.near,
+                ];
+                let dir = [-self.z_cam[0], -self.z_cam[1], -self.z_cam[2]];
+                Some((origin, dir))
+            }
+        }
+    }
+
+    fn project_local_f64_to_clip(&self, pt_local: [f64; 3]) -> Option<[f64; 4]> {
+        if !v3_finite(pt_local) {
+            return None;
+        }
+        let d = v3_sub(pt_local, self.eye_local);
+        let vx = v3_dot(d, self.right);
+        let vy = v3_dot(d, self.up);
+        let vz = v3_dot(d, self.z_cam);
+        let depth = -vz;
+        match self.projection {
+            WebProjectionKind::Perspective => {
+                let cx = vx * self.fx;
+                let cy = vy * self.fy;
+                let cz = (depth - self.near) * (self.far / (self.far - self.near));
+                let cw = depth;
+                Some([cx, cy, cz, cw])
+            }
+            WebProjectionKind::Orthographic => {
+                let cx = vx / self.ortho_hw;
+                let cy = vy / self.ortho_hh;
+                let cz = (depth - self.near) / (self.far - self.near);
+                Some([cx, cy, cz, 1.0])
+            }
+        }
+    }
+
+    fn visibility_ray_to_local_point_f64(
+        &self,
+        pt_local: [f64; 3],
+    ) -> Option<([f64; 3], [f64; 3], f64)> {
+        if !v3_finite(pt_local) {
+            return None;
+        }
+        match self.projection {
+            WebProjectionKind::Perspective => {
+                let v = v3_sub(pt_local, self.eye_local);
+                let d_eye = v3_norm(v);
+                if !d_eye.is_finite() || d_eye <= 1e-12 {
+                    return None;
+                }
+                let dir = [v[0] / d_eye, v[1] / d_eye, v[2] / d_eye];
+                let forward_cos = -v3_dot(dir, self.z_cam);
+                if forward_cos <= 1e-9 {
+                    return None;
+                }
+                let t_near = self.near / forward_cos;
+                let t_target = d_eye - t_near;
+                if !t_target.is_finite() || t_target <= 0.0 {
+                    return None;
+                }
+                let origin = [
+                    self.eye_local[0] + dir[0] * t_near,
+                    self.eye_local[1] + dir[1] * t_near,
+                    self.eye_local[2] + dir[2] * t_near,
+                ];
+                Some((origin, dir, t_target))
+            }
+            WebProjectionKind::Orthographic => {
+                let rel_eye = v3_sub(pt_local, self.eye_local);
+                let depth = -v3_dot(rel_eye, self.z_cam);
+                let t_target = depth - self.near;
+                if !t_target.is_finite() || t_target <= 0.0 {
+                    return None;
+                }
+                let origin = [
+                    pt_local[0] + self.z_cam[0] * t_target,
+                    pt_local[1] + self.z_cam[1] * t_target,
+                    pt_local[2] + self.z_cam[2] * t_target,
+                ];
+                let dir = [-self.z_cam[0], -self.z_cam[1], -self.z_cam[2]];
+                Some((origin, dir, t_target))
+            }
+        }
+    }
+}
+
+fn eval_edge_segment_clipped_f64(
+    pa_local: [f64; 3],
+    pb_local: [f64; 3],
+    cam: &WebCameraFrameF64,
+    cursor_px: [f64; 2],
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Option<(f64, [f64; 3])> {
+    let ca = cam.project_local_f64_to_clip(pa_local)?;
+    let cb = cam.project_local_f64_to_clip(pb_local)?;
+
+    // Exact homogeneous clip-space clipping against w >= 1e-9, z >= 0 (near), and w - z >= 0 (far)
+    let mut s0 = 0.0_f64;
+    let mut s1 = 1.0_f64;
+    let half_spaces = [
+        (ca[3] - 1e-9, cb[3] - 1e-9),
+        (ca[2], cb[2]),
+        (ca[3] - ca[2], cb[3] - cb[2]),
+    ];
+    for (fa, fb) in half_spaces {
+        let df = fb - fa;
+        let f0 = fa + df * s0;
+        let f1 = fa + df * s1;
+        if f0 < 0.0 && f1 < 0.0 {
+            return None;
+        }
+        if f0 < 0.0 {
+            let denom = f1 - f0;
+            if denom.abs() <= 1e-18 {
+                return None;
+            }
+            s0 += (s1 - s0) * (-f0 / denom);
+        } else if f1 < 0.0 {
+            let denom = f0 - f1;
+            if denom.abs() <= 1e-18 {
+                return None;
+            }
+            s1 -= (s1 - s0) * (-f1 / denom);
+        }
+        if s0 > s1 {
+            return None;
+        }
+    }
+
+    let lerp4 = |t: f64| -> [f64; 4] {
+        [
+            ca[0] + (cb[0] - ca[0]) * t,
+            ca[1] + (cb[1] - ca[1]) * t,
+            ca[2] + (cb[2] - ca[2]) * t,
+            ca[3] + (cb[3] - ca[3]) * t,
+        ]
+    };
+    let c0 = lerp4(s0);
+    let c1 = lerp4(s1);
+    let w0 = c0[3];
+    let w1 = c1[3];
+    if !w0.is_finite() || !w1.is_finite() || w0 <= 1e-9 || w1 <= 1e-9 {
+        return None;
+    }
+
+    let sa = [
+        ((c0[0] / w0) * 0.5 + 0.5) * viewport_w,
+        (0.5 - (c0[1] / w0) * 0.5) * viewport_h,
+    ];
+    let sb = [
+        ((c1[0] / w1) * 0.5 + 0.5) * viewport_w,
+        (0.5 - (c1[1] / w1) * 0.5) * viewport_h,
+    ];
+    let ab = [sb[0] - sa[0], sb[1] - sa[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let (dist_px, s_clipped) = if len2 < 1e-12 {
+        let dx = cursor_px[0] - sa[0];
+        let dy = cursor_px[1] - sa[1];
+        let z0 = c0[2] / w0;
+        let z1 = c1[2] / w1;
+        (dx.hypot(dy), if z0 <= z1 { 0.0 } else { 1.0 })
+    } else {
+        let ap = [cursor_px[0] - sa[0], cursor_px[1] - sa[1]];
+        let frac = ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0);
+        let proj = [sa[0] + ab[0] * frac, sa[1] + ab[1] * frac];
+        let dist_px = (cursor_px[0] - proj[0]).hypot(cursor_px[1] - proj[1]);
+        // Perspective-correct homogeneous 1/w interpolation (reduces identically to `frac` in ortho)
+        let denom = (1.0 - frac) * w1 + frac * w0;
+        let s_persp = if denom.abs() > 1e-18 {
+            ((frac * w0) / denom).clamp(0.0, 1.0)
+        } else {
+            frac
+        };
+        (dist_px, s_persp)
+    };
+
+    let s_full = (s0 + s_clipped * (s1 - s0)).clamp(0.0, 1.0);
+    let pt_local = [
+        pa_local[0] + (pb_local[0] - pa_local[0]) * s_full,
+        pa_local[1] + (pb_local[1] - pa_local[1]) * s_full,
+        pa_local[2] + (pb_local[2] - pa_local[2]) * s_full,
+    ];
+    Some((dist_px, pt_local))
+}
+
+fn is_edge_point_occluded_f64(
+    mesh: &RenderMesh,
+    bvh: &WebMeshBvh,
+    cam: &WebCameraFrameF64,
+    pt_local: [f64; 3],
+    eid: u32,
+) -> bool {
+    let Some((vis_o, vis_dir, t_target)) = cam.visibility_ray_to_local_point_f64(pt_local) else {
+        return true;
+    };
+    let Some(vis_hit) = bvh.raycast_local_f64(mesh, vis_o, vis_dir) else {
+        return false;
+    };
+    let depth_behind_mm = t_target - vis_hit.t_mm;
+    if depth_behind_mm <= 5e-4 {
+        return false;
+    }
+
+    if let Some(edge_meta) = mesh.edges.iter().find(|e| e.id == eid) {
+        let is_own_face = edge_meta.face_ids.contains(&vis_hit.face_id);
+        if is_own_face {
+            let blocking_is_planar = mesh
+                .faces
+                .iter()
+                .find(|f| f.id == vis_hit.face_id)
+                .map(|f| f.is_planar && f.surface_type == SurfaceKind::Plane)
+                .unwrap_or(false);
+            if !blocking_is_planar || edge_meta.curve_type != CurveKind::Line {
+                let sag_tol_mm = if edge_meta.is_circular && edge_meta.radius_mm > 0.0 {
+                    (edge_meta.radius_mm * 0.02).clamp(0.05, 0.35)
+                } else {
+                    0.15
+                };
+                return depth_behind_mm > sag_tol_mm;
+            }
+        }
+    }
+
+    true
+}
+
+fn pick_mesh_floating_origin_f64(
+    mesh: &RenderMesh,
+    req: &WebPickRequest,
+) -> Result<WebPickResponse, &'static str> {
+    let t_start = Instant::now();
+    if !req.cursor_x.is_finite()
+        || !req.cursor_y.is_finite()
+        || !req.edge_max_px.is_finite()
+        || req.edge_max_px < 0.0
+    {
+        return Err("Ungültige Cursor- oder Suchradius-Parameter");
+    }
+
+    let uses_local_verts =
+        mesh.has_floating_origin_local() && mesh.origin_offset_mm.iter().all(|v| v.is_finite());
+    let uses_local_edges = mesh.has_floating_origin_local_edges()
+        && mesh.origin_offset_mm.iter().all(|v| v.is_finite());
+    let origin_offset_mm = if uses_local_verts || uses_local_edges {
+        mesh.origin_offset_mm
+    } else {
+        [0.0; 3]
+    };
+
+    let cam = WebCameraFrameF64::from_pick_camera(
+        &req.camera,
+        req.viewport_w,
+        req.viewport_h,
+        origin_offset_mm,
+    )?;
+    let (ray_o_local, ray_d) = cam
+        .screen_ray_local_f64(req.cursor_x, req.cursor_y, req.viewport_w, req.viewport_h)
+        .ok_or("Konnte keinen gültigen Pick-Strahl erzeugen")?;
+
+    let bvh = WebMeshBvh::build(mesh);
+
+    let face_hit = if req.include_faces && !bvh.is_empty() {
+        bvh.raycast_local_f64(mesh, ray_o_local, ray_d)
+            .map(|fh| WebEntityHit {
+                id: fh.face_id,
+                hit_world_mm: fh.hit_world_mm,
+                hit_local_mm: fh.hit_local_mm,
+                hit_t_mm: fh.t_mm,
+                screen_dist_px: 0.0,
+                precision: if fh.uses_floating_origin_local {
+                    WebPickPrecision::FloatingOriginF64
+                } else {
+                    WebPickPrecision::LegacyGlobalF32
+                },
+            })
+    } else {
+        None
+    };
+
+    let mut edge_hit: Option<WebEntityHit> = None;
+    let mut occluded_rejected: usize = 0;
+
+    if req.include_edges && !mesh.edge_positions.is_empty() {
+        let edge_precision = if uses_local_edges {
+            WebPickPrecision::FloatingOriginF64
+        } else {
+            WebPickPrecision::LegacyGlobalF32
+        };
+        let edge_verts = if uses_local_edges {
+            &mesh.local_edge_positions
+        } else {
+            &mesh.edge_positions
+        };
+        let edge_shift = if uses_local_edges {
+            [0.0; 3]
+        } else {
+            [
+                -origin_offset_mm[0],
+                -origin_offset_mm[1],
+                -origin_offset_mm[2],
+            ]
+        };
+
+        let cursor_px = [req.cursor_x, req.cursor_y];
+        let mut best_dist = req.edge_max_px;
+        let mut best_t = f64::INFINITY;
+        let mut best_id = u32::MAX;
+
+        let seg_count = edge_verts.len() / 2;
+        for s in 0..seg_count {
+            let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
+                continue;
+            };
+            let (Some(&raw_a), Some(&raw_b)) = (edge_verts.get(2 * s), edge_verts.get(2 * s + 1))
+            else {
+                continue;
+            };
+            let pa_local = [
+                f64::from(raw_a[0]) + edge_shift[0],
+                f64::from(raw_a[1]) + edge_shift[1],
+                f64::from(raw_a[2]) + edge_shift[2],
+            ];
+            let pb_local = [
+                f64::from(raw_b[0]) + edge_shift[0],
+                f64::from(raw_b[1]) + edge_shift[1],
+                f64::from(raw_b[2]) + edge_shift[2],
+            ];
+            let Some((dist_px, pt_local)) = eval_edge_segment_clipped_f64(
+                pa_local,
+                pb_local,
+                &cam,
+                cursor_px,
+                req.viewport_w,
+                req.viewport_h,
+            ) else {
+                continue;
+            };
+            if dist_px > best_dist + 0.25 {
+                continue;
+            }
+            let t_edge = v3_dot(v3_sub(pt_local, ray_o_local), ray_d);
+            if !t_edge.is_finite() || t_edge <= 0.0 {
+                continue;
+            }
+            let clearly_closer_px = dist_px + 0.25 < best_dist;
+            let same_px_nearer_depth = (dist_px - best_dist).abs() <= 0.25
+                && (t_edge < best_t - 1e-9 || ((t_edge - best_t).abs() <= 1e-9 && eid < best_id));
+            if !clearly_closer_px && !same_px_nearer_depth {
+                continue;
+            }
+            if req.occlude_edges
+                && !bvh.is_empty()
+                && is_edge_point_occluded_f64(mesh, &bvh, &cam, pt_local, eid)
+            {
+                occluded_rejected += 1;
+                continue;
+            }
+            best_dist = dist_px;
+            best_t = t_edge;
+            best_id = eid;
+            let hit_world_mm = v3_add(origin_offset_mm, pt_local);
+            edge_hit = Some(WebEntityHit {
+                id: eid,
+                hit_world_mm,
+                hit_local_mm: pt_local,
+                hit_t_mm: t_edge,
+                screen_dist_px: dist_px,
+                precision: edge_precision,
+            });
+        }
+    }
+
+    let elapsed_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
+    if let Some(ref eh) = edge_hit {
+        Ok(WebPickResponse {
+            hit: true,
+            primary_kind: "edge".to_string(),
+            edge_id: Some(eh.id),
+            face_id: face_hit.as_ref().map(|f| f.id),
+            hit_world_mm: Some(eh.hit_world_mm),
+            hit_local_mm: Some(eh.hit_local_mm),
+            hit_t_mm: Some(eh.hit_t_mm),
+            origin_offset_mm,
+            pick_precision: eh.precision,
+            edge_hit,
+            face_hit,
+            occluded_edge_candidates_rejected: occluded_rejected,
+            elapsed_us,
+        })
+    } else if let Some(ref fh) = face_hit {
+        Ok(WebPickResponse {
+            hit: true,
+            primary_kind: "face".to_string(),
+            edge_id: None,
+            face_id: Some(fh.id),
+            hit_world_mm: Some(fh.hit_world_mm),
+            hit_local_mm: Some(fh.hit_local_mm),
+            hit_t_mm: Some(fh.hit_t_mm),
+            origin_offset_mm,
+            pick_precision: fh.precision,
+            edge_hit: None,
+            face_hit,
+            occluded_edge_candidates_rejected: occluded_rejected,
+            elapsed_us,
+        })
+    } else {
+        Ok(WebPickResponse {
+            hit: false,
+            primary_kind: "none".to_string(),
+            edge_id: None,
+            face_id: None,
+            hit_world_mm: None,
+            hit_local_mm: None,
+            hit_t_mm: None,
+            origin_offset_mm,
+            pick_precision: mesh_pick_precision(mesh),
+            edge_hit: None,
+            face_hit: None,
+            occluded_edge_candidates_rejected: occluded_rejected,
+            elapsed_us,
+        })
+    }
+}
+
+fn measure_floating_origin_f64(
+    mesh: &RenderMesh,
+    req: &WebMeasureRequest,
+) -> Result<WebMeasureResponse, &'static str> {
+    match req {
+        WebMeasureRequest::FromPicks { pick_a, pick_b } => {
+            let res_a = pick_mesh_floating_origin_f64(mesh, pick_a)?;
+            let res_b = pick_mesh_floating_origin_f64(mesh, pick_b)?;
+            let (Some(wa), Some(la)) = (res_a.hit_world_mm, res_a.hit_local_mm) else {
+                return Err("Messpunkt A hat keine gültige Geometrie getroffen");
+            };
+            let (Some(wb), Some(lb)) = (res_b.hit_world_mm, res_b.hit_local_mm) else {
+                return Err("Messpunkt B hat keine gültige Geometrie getroffen");
+            };
+            // Subtract in floating-origin local space to prevent world-offset cancellation
+            let origin_diff = v3_sub(res_b.origin_offset_mm, res_a.origin_offset_mm);
+            let local_diff = v3_sub(lb, la);
+            let delta_mm = v3_add(origin_diff, local_diff);
+            let abs_delta_mm = [delta_mm[0].abs(), delta_mm[1].abs(), delta_mm[2].abs()];
+            let distance_mm = v3_norm(delta_mm);
+            let precision = if res_a.pick_precision == WebPickPrecision::FloatingOriginF64
+                && res_b.pick_precision == WebPickPrecision::FloatingOriginF64
+            {
+                WebPickPrecision::FloatingOriginF64
+            } else {
+                WebPickPrecision::LegacyGlobalF32
+            };
+            Ok(WebMeasureResponse {
+                distance_mm,
+                distance_um: distance_mm * 1000.0,
+                delta_mm,
+                abs_delta_mm,
+                point_a_world_mm: wa,
+                point_b_world_mm: wb,
+                origin_offset_mm: res_a.origin_offset_mm,
+                pick_precision: precision,
+                pick_a: Some(res_a),
+                pick_b: Some(res_b),
+            })
+        }
+        WebMeasureRequest::FromPoints {
+            point_a_world_mm,
+            point_b_world_mm,
+            origin_offset_mm,
+            point_a_local_mm,
+            point_b_local_mm,
+        } => {
+            if !v3_finite(*point_a_world_mm) || !v3_finite(*point_b_world_mm) {
+                return Err("Messpunkte müssen endliche Koordinaten besitzen");
+            }
+            let origin = origin_offset_mm.unwrap_or(mesh.origin_offset_mm);
+            if !v3_finite(origin) {
+                return Err("origin_offset_mm muss endlich sein");
+            }
+            let (delta_mm, precision) = match (point_a_local_mm, point_b_local_mm) {
+                (Some(la), Some(lb)) => {
+                    if !v3_finite(*la) || !v3_finite(*lb) {
+                        return Err("Lokale Messpunkte müssen endlich sein");
+                    }
+                    (v3_sub(*lb, *la), WebPickPrecision::FloatingOriginF64)
+                }
+                _ => (
+                    v3_sub(*point_b_world_mm, *point_a_world_mm),
+                    mesh_pick_precision(mesh),
+                ),
+            };
+            let abs_delta_mm = [delta_mm[0].abs(), delta_mm[1].abs(), delta_mm[2].abs()];
+            let distance_mm = v3_norm(delta_mm);
+            Ok(WebMeasureResponse {
+                distance_mm,
+                distance_um: distance_mm * 1000.0,
+                delta_mm,
+                abs_delta_mm,
+                point_a_world_mm: *point_a_world_mm,
+                point_b_world_mm: *point_b_world_mm,
+                origin_offset_mm: origin,
+                pick_precision: precision,
+                pick_a: None,
+                pick_b: None,
+            })
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -775,16 +2095,7 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         diagnostics: &st.last_build.diagnostics,
         sketch_reports: &st.last_build.sketch_reports,
         reference_geometry: &st.last_build.reference_geometry,
-        mesh: ApiMesh {
-            positions: &active_mesh.positions,
-            normals: &active_mesh.normals,
-            vert_face_ids: &active_mesh.vert_face_ids,
-            indices: &active_mesh.indices,
-            edge_positions: &active_mesh.edge_positions,
-            edge_segment_ids: &active_mesh.edge_segment_ids,
-            faces: &active_mesh.faces,
-            edges: &active_mesh.edges,
-        },
+        mesh: ApiMesh::from_render_mesh(active_mesh),
     };
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
 }
@@ -2144,16 +3455,7 @@ fn handle_client_with_timeout_and_token(
                     .section_mesh
                     .as_ref()
                     .unwrap_or(&guard.last_build.mesh);
-                let payload = ApiMesh {
-                    positions: &active_mesh.positions,
-                    normals: &active_mesh.normals,
-                    vert_face_ids: &active_mesh.vert_face_ids,
-                    indices: &active_mesh.indices,
-                    edge_positions: &active_mesh.edge_positions,
-                    edge_segment_ids: &active_mesh.edge_segment_ids,
-                    faces: &active_mesh.faces,
-                    edges: &active_mesh.edges,
-                };
+                let payload = ApiMesh::from_render_mesh(active_mesh);
                 serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
             };
             send_response(
@@ -3415,6 +4717,80 @@ fn handle_client_with_timeout_and_token(
                 cam.gcode.as_bytes(),
             );
         }
+        ("POST", "/api/pick") => match serde_json::from_slice::<WebPickRequest>(&body) {
+            Ok(req) => {
+                let mesh = {
+                    let guard = lock_state(&state);
+                    guard
+                        .section_mesh
+                        .as_ref()
+                        .unwrap_or(&guard.last_build.mesh)
+                        .clone()
+                };
+                match pick_mesh_floating_origin_f64(&mesh, &req) {
+                    Ok(resp) => {
+                        let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                        send_response(
+                            &mut stream,
+                            co,
+                            "200 OK",
+                            "application/json",
+                            cookie_extra,
+                            &json,
+                        );
+                    }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "invalid_pick", msg);
+                    }
+                }
+            }
+            Err(e) => {
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_pick",
+                    &e.to_string(),
+                );
+            }
+        },
+        ("POST", "/api/measure") => match serde_json::from_slice::<WebMeasureRequest>(&body) {
+            Ok(req) => {
+                let mesh = {
+                    let guard = lock_state(&state);
+                    guard
+                        .section_mesh
+                        .as_ref()
+                        .unwrap_or(&guard.last_build.mesh)
+                        .clone()
+                };
+                match measure_floating_origin_f64(&mesh, &req) {
+                    Ok(resp) => {
+                        let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                        send_response(
+                            &mut stream,
+                            co,
+                            "200 OK",
+                            "application/json",
+                            cookie_extra,
+                            &json,
+                        );
+                    }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "invalid_measure", msg);
+                    }
+                }
+            }
+            Err(e) => {
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_measure",
+                    &e.to_string(),
+                );
+            }
+        },
         ("OPTIONS", _) => {
             send_response(
                 &mut stream,
@@ -5539,5 +6915,1107 @@ mod tests {
             drw_seq_before,
             "400 POST /api/drawing/generate must NOT mutate drawing_seq"
         );
+    }
+
+    fn server_state_with_mesh(name: &str, mesh: RenderMesh) -> Arc<Mutex<ServerState>> {
+        let doc = PartDocument::empty(name);
+        let mut cache = RebuildCache::default();
+        let mut last_build = doc.rebuild_incremental(&mut cache, 0.18);
+        last_build.mesh = mesh;
+        Arc::new(Mutex::new(ServerState {
+            doc,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_build,
+            cache,
+            section: SectionConfig::default(),
+            section_mesh: None,
+            request_seq: 0,
+            doc_revision: 0,
+            section_seq: 0,
+            drawing_seq: 0,
+            cam_seq: 0,
+            asm_seq: 0,
+            asm_revision: 0,
+            assembly: AssemblyDocument::empty("TestAsm"),
+            last_assembly: None,
+            last_drawing: None,
+            last_cam: None,
+            import_temp_dirs: Vec::new(),
+        }))
+    }
+
+    fn build_1um_stepped_solid_mesh(origin: [f64; 3]) -> RenderMesh {
+        let [ox, oy, oz] = origin;
+        let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base box");
+        let step = BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+        let solid = base.fuse(&step).expect("fuse 1um step");
+        solid.tessellate(0.05, 0.25)
+    }
+
+    fn project_world_to_px_for_test(
+        cam: &WebCameraFrameF64,
+        mesh_origin: [f64; 3],
+        pt_world: [f64; 3],
+        w: f64,
+        h: f64,
+    ) -> (f64, f64) {
+        let pt_local = v3_sub(pt_world, mesh_origin);
+        let clip = cam
+            .project_local_f64_to_clip(pt_local)
+            .expect("project test point");
+        assert!(clip[3] > 1e-9, "projected test point must have w > 0");
+        let sx = ((clip[0] / clip[3]) * 0.5 + 0.5) * w;
+        let sy = (0.5 - (clip[1] / clip[3]) * 0.5) * h;
+        (sx, sy)
+    }
+
+    #[test]
+    fn http_api_state_and_mesh_expose_floating_origin_payload_and_legacy_serde_compat() {
+        #[derive(Deserialize)]
+        struct LegacyCompatMeshDto {
+            positions: Vec<[f32; 3]>,
+            #[serde(default)]
+            origin_offset_mm: [f64; 3],
+            #[serde(default)]
+            local_positions: Vec<[f32; 3]>,
+            #[serde(default)]
+            local_edge_positions: Vec<[f32; 3]>,
+            #[serde(default)]
+            pick_precision: WebPickPrecision,
+        }
+
+        // 1. Live HTTP /api/state and /api/mesh include exact floating-origin fields
+        for endpoint in ["/api/state", "/api/mesh"] {
+            let resp = http_get(endpoint);
+            assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+            let m = if endpoint == "/api/state" {
+                &v["mesh"]
+            } else {
+                &v
+            };
+            assert_eq!(m["pick_precision"], "FloatingOriginF64");
+            let origin = m["origin_offset_mm"]
+                .as_array()
+                .expect("origin_offset_mm array");
+            assert_eq!(origin.len(), 3);
+            assert!(origin
+                .iter()
+                .all(|x| x.as_f64().is_some_and(f64::is_finite)));
+            let pos = m["positions"].as_array().expect("positions");
+            let loc_pos = m["local_positions"].as_array().expect("local_positions");
+            assert_eq!(loc_pos.len(), pos.len());
+            let epos = m["edge_positions"].as_array().expect("edge_positions");
+            let loc_epos = m["local_edge_positions"]
+                .as_array()
+                .expect("local_edge_positions");
+            assert_eq!(loc_epos.len(), epos.len());
+        }
+
+        // 2. Backwards compatibility: legacy client/JSON without new fields deserializes cleanly
+        let legacy_json = br#"{"positions":[[1.0,2.0,3.0]]}"#;
+        let parsed: LegacyCompatMeshDto =
+            serde_json::from_slice(legacy_json).expect("legacy json deserializes");
+        assert_eq!(parsed.positions.len(), 1);
+        assert_eq!(parsed.origin_offset_mm, [0.0, 0.0, 0.0]);
+        assert!(parsed.local_positions.is_empty());
+        assert!(parsed.local_edge_positions.is_empty());
+        assert_eq!(parsed.pick_precision, WebPickPrecision::LegacyGlobalF32);
+
+        // 3. Mesh stripped of local buffers honestly reports LegacyGlobalF32
+        let mut legacy_mesh = build_1um_stepped_solid_mesh([0.0, 0.0, 0.0]);
+        legacy_mesh.local_positions.clear();
+        legacy_mesh.local_edge_positions.clear();
+        let st_legacy = server_state_with_mesh("LegacyOnly", legacy_mesh);
+        let resp = send_http(&st_legacy, "GET", "/api/mesh", |_| String::new(), b"");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("legacy mesh json");
+        assert_eq!(v["pick_precision"], "LegacyGlobalF32");
+    }
+
+    #[test]
+    fn http_floating_origin_1um_step_at_0m_250m_and_750m_pick_and_measure_precision() {
+        let w = 800.0_f64;
+        let h = 600.0_f64;
+
+        for (label, origin) in [
+            ("0m", [0.0_f64, 0.0, 0.0]),
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let mesh = build_1um_stepped_solid_mesh(origin);
+            assert!(mesh.has_floating_origin_local());
+            assert!(mesh.has_floating_origin_local_edges());
+
+            // Prove Baseline f32 quantization collapses 1 um step at 250m and 750m
+            let baseline_dz_mm = f64::from((oz + 10.001) as f32) - f64::from((oz + 10.000) as f32);
+            let baseline_err_um = (baseline_dz_mm - 0.001).abs() * 1000.0;
+            if ox.abs() >= 250_000.0 {
+                assert_eq!(
+                    baseline_dz_mm, 0.0,
+                    "{label}: raw f32 must collapse 1 um step to 0.0 mm"
+                );
+            }
+
+            let mesh_origin = mesh.origin_offset_mm;
+            let st = server_state_with_mesh(&format!("Step1um_{label}"), mesh);
+
+            // Verify GET /api/state exposes FloatingOriginF64
+            let state_resp = send_http(&st, "GET", "/api/state", |_| String::new(), b"");
+            assert_eq!(state_resp.status_line, "HTTP/1.1 200 OK");
+            let state_json: serde_json::Value =
+                serde_json::from_slice(&state_resp.body).expect("state json");
+            assert_eq!(state_json["mesh"]["pick_precision"], "FloatingOriginF64");
+
+            let pt_step = [ox + 2.5, oy + 5.0, oz + 10.001];
+            let pt_base = [ox + 7.5, oy + 5.0, oz + 10.000];
+
+            for (proj_label, projection, near, far, ortho_hh) in [
+                ("perspective", "perspective", 0.1_f64, 5000.0_f64, None),
+                (
+                    "orthographic",
+                    "orthographic",
+                    -500.0_f64,
+                    5000.0_f64,
+                    Some(12.0_f64),
+                ),
+            ] {
+                let cam_json = serde_json::json!({
+                    "projection": projection,
+                    "position_world_mm": [ox + 5.0, oy + 5.0, oz + 45.0],
+                    "target_world_mm": [ox + 5.0, oy + 5.0, oz + 10.0],
+                    "up": [0.0, 1.0, 0.0],
+                    "fov_deg": 36.0,
+                    "near": near,
+                    "far": far,
+                    "zoom": 1.0,
+                    "ortho_half_height_mm": ortho_hh,
+                });
+                let parsed_cam: WebPickCamera =
+                    serde_json::from_value(cam_json.clone()).expect("cam dto");
+                let cam_frame = WebCameraFrameF64::from_pick_camera(&parsed_cam, w, h, mesh_origin)
+                    .expect("cam frame");
+
+                let (sx_step, sy_step) =
+                    project_world_to_px_for_test(&cam_frame, mesh_origin, pt_step, w, h);
+                let (sx_base, sy_base) =
+                    project_world_to_px_for_test(&cam_frame, mesh_origin, pt_base, w, h);
+
+                let make_pick_body = |cx: f64, cy: f64| {
+                    serde_json::json!({
+                        "cursor_x": cx,
+                        "cursor_y": cy,
+                        "viewport_w": w,
+                        "viewport_h": h,
+                        "include_edges": false,
+                        "include_faces": true,
+                        "occlude_edges": true,
+                        "camera": cam_json,
+                    })
+                };
+
+                // 1. POST /api/pick for step & base faces
+                let r_step = send_http(
+                    &st,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&make_pick_body(sx_step, sy_step)).expect("json"),
+                );
+                assert_eq!(r_step.status_line, "HTTP/1.1 200 OK");
+                let p_step: WebPickResponse =
+                    serde_json::from_slice(&r_step.body).expect("pick step resp");
+
+                let r_base = send_http(
+                    &st,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&make_pick_body(sx_base, sy_base)).expect("json"),
+                );
+                assert_eq!(r_base.status_line, "HTTP/1.1 200 OK");
+                let p_base: WebPickResponse =
+                    serde_json::from_slice(&r_base.body).expect("pick base resp");
+
+                assert!(p_step.hit && p_base.hit);
+                assert_eq!(p_step.pick_precision, WebPickPrecision::FloatingOriginF64);
+                assert_eq!(p_base.pick_precision, WebPickPrecision::FloatingOriginF64);
+                assert_ne!(
+                    p_step.face_id, p_base.face_id,
+                    "{label}/{proj_label}: step and base faces must be distinct"
+                );
+
+                // 2. POST /api/measure (FromPicks)
+                let meas_body = serde_json::json!({
+                    "pick_a": make_pick_body(sx_step, sy_step),
+                    "pick_b": make_pick_body(sx_base, sy_base),
+                });
+                let r_meas = send_http(
+                    &st,
+                    "POST",
+                    "/api/measure",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&meas_body).expect("meas json"),
+                );
+                assert_eq!(r_meas.status_line, "HTTP/1.1 200 OK");
+                let meas: WebMeasureResponse =
+                    serde_json::from_slice(&r_meas.body).expect("meas resp");
+                assert_eq!(meas.pick_precision, WebPickPrecision::FloatingOriginF64);
+                let dz_err_um = (meas.abs_delta_mm[2] - 0.001).abs() * 1000.0;
+                assert!(
+                    dz_err_um < 0.1,
+                    "{label}/{proj_label}: Z step delta err {dz_err_um:.6} um must be < 0.1 um (got dz={:.8} mm)",
+                    meas.abs_delta_mm[2]
+                );
+
+                // 3. POST /api/measure (FromPoints pure Z 1 um step using local coordinates)
+                let la = p_step.hit_local_mm.expect("local a");
+                let lb = p_base.hit_local_mm.expect("local b");
+                let pure_z_body = serde_json::json!({
+                    "point_a_world_mm": [ox + 5.0, oy + 5.0, p_step.hit_world_mm.expect("wa")[2]],
+                    "point_b_world_mm": [ox + 5.0, oy + 5.0, p_base.hit_world_mm.expect("wb")[2]],
+                    "origin_offset_mm": mesh_origin,
+                    "point_a_local_mm": [0.0, 0.0, la[2]],
+                    "point_b_local_mm": [0.0, 0.0, lb[2]],
+                });
+                let r_pz = send_http(
+                    &st,
+                    "POST",
+                    "/api/measure",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&pure_z_body).expect("pure z json"),
+                );
+                assert_eq!(r_pz.status_line, "HTTP/1.1 200 OK");
+                let pz: WebMeasureResponse = serde_json::from_slice(&r_pz.body).expect("pz resp");
+                let pure_err_um = (pz.distance_um - 1.0).abs();
+                assert!(
+                    pure_err_um < 0.01,
+                    "{label}/{proj_label}: pure 1 um measure err {pure_err_um:.6} um (got {:.6} um)",
+                    pz.distance_um
+                );
+
+                eprintln!(
+                    "[HTTP-FO] {label}/{proj_label}: Vorher_f32_err={baseline_err_um:.3} um -> Nachher_f64_err={dz_err_um:.6} um (dist={:.4} um, pick={:.1} us)",
+                    pz.distance_um, p_step.elapsed_us
+                );
+            }
+        }
+
+        // Verify 400 Bad Request on invalid camera / viewport with zero state mutation
+        let st = shared_test_state();
+        let bad_pick = send_http(
+            &st,
+            "POST",
+            "/api/pick",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            br#"{"cursor_x":10,"cursor_y":10,"viewport_w":0,"viewport_h":600,"camera":{"projection":"perspective","position_world_mm":[0,0,10],"target_world_mm":[0,0,0]}}"#,
+        );
+        assert_eq!(bad_pick.status_line, "HTTP/1.1 400 Bad Request");
+    }
+
+    #[test]
+    fn http_edge_occlusion_perspective_and_orthographic_visible_vs_hidden_and_1um_step() {
+        let w = 800.0_f64;
+        let h = 600.0_f64;
+
+        // 1. Thin plate (0.2 mm) + rear rib (0.05 mm behind) at 0 m, 250 m, 750 m in Perspective & Orthographic
+        for (label, origin) in [
+            ("0m", [0.0_f64, 0.0, 0.0]),
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let thin = BrepSolid::make_box([10.0, 10.0, 0.2], [ox, oy, oz]).expect("thin plate");
+            let rib =
+                BrepSolid::make_box([2.0, 10.0, 0.05], [ox + 4.0, oy, oz - 0.05]).expect("rib");
+            let solid = thin.fuse(&rib).expect("fuse thin+rib");
+            let mesh = solid.tessellate(0.05, 0.25);
+
+            let front_edge = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 5.0)).abs() < 0.05
+                        && (m[1] - (oy + 10.0)).abs() < 0.05
+                        && (m[2] - (oz + 0.2)).abs() < 0.01
+                })
+                .expect("visible front top edge")
+                .clone();
+            let back_edge = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 4.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz - 0.05)).abs() < 0.01
+                })
+                .expect("occluded rear rib edge")
+                .clone();
+            let mesh_origin = mesh.origin_offset_mm;
+            let st = server_state_with_mesh(&format!("ThinOcc_{label}"), mesh);
+
+            for (proj, near, far, ortho_hh) in [
+                ("perspective", 0.1_f64, 5000.0_f64, None),
+                ("orthographic", -500.0_f64, 5000.0_f64, Some(12.0_f64)),
+            ] {
+                let cam_json = serde_json::json!({
+                    "projection": proj,
+                    "position_world_mm": [ox + 5.0, oy + 5.0, oz + 35.1],
+                    "target_world_mm": [ox + 5.0, oy + 5.0, oz + 0.1],
+                    "up": [0.0, 1.0, 0.0],
+                    "fov_deg": 36.0,
+                    "near": near,
+                    "far": far,
+                    "zoom": 1.0,
+                    "ortho_half_height_mm": ortho_hh,
+                });
+                let parsed_cam: WebPickCamera =
+                    serde_json::from_value(cam_json.clone()).expect("cam");
+                let frame = WebCameraFrameF64::from_pick_camera(&parsed_cam, w, h, mesh_origin)
+                    .expect("frame");
+
+                // Visible front edge -> MUST be picked
+                let (fx, fy) = project_world_to_px_for_test(
+                    &frame,
+                    mesh_origin,
+                    front_edge.midpoint_world_f64(),
+                    w,
+                    h,
+                );
+                let front_req = serde_json::json!({
+                    "cursor_x": fx, "cursor_y": fy, "viewport_w": w, "viewport_h": h,
+                    "edge_max_px": 11.0, "include_edges": true, "include_faces": true,
+                    "occlude_edges": true, "camera": cam_json,
+                });
+                let r_front = send_http(
+                    &st,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&front_req).expect("json"),
+                );
+                assert_eq!(r_front.status_line, "HTTP/1.1 200 OK");
+                let p_front: WebPickResponse = serde_json::from_slice(&r_front.body).expect("resp");
+                assert_eq!(
+                    p_front.edge_id,
+                    Some(front_edge.id),
+                    "{label}/{proj}: visible front edge must be picked"
+                );
+
+                // Occluded rear edge behind 0.2 mm solid -> MUST be rejected when occlude_edges=true
+                let (bx, by) = project_world_to_px_for_test(
+                    &frame,
+                    mesh_origin,
+                    back_edge.midpoint_world_f64(),
+                    w,
+                    h,
+                );
+                let back_req = serde_json::json!({
+                    "cursor_x": bx, "cursor_y": by, "viewport_w": w, "viewport_h": h,
+                    "edge_max_px": 11.0, "include_edges": true, "include_faces": true,
+                    "occlude_edges": true, "camera": cam_json,
+                });
+                let r_back = send_http(
+                    &st,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&back_req).expect("json"),
+                );
+                assert_eq!(r_back.status_line, "HTTP/1.1 200 OK");
+                let p_back: WebPickResponse = serde_json::from_slice(&r_back.body).expect("resp");
+                assert_eq!(
+                    p_back.edge_id, None,
+                    "{label}/{proj}: occluded rear edge #{} must NOT leak through opaque solid",
+                    back_edge.id
+                );
+                assert_eq!(p_back.primary_kind, "face");
+                assert!(
+                    p_back.occluded_edge_candidates_rejected >= 1,
+                    "{label}/{proj}: expected >= 1 rejected occluded edge candidate"
+                );
+
+                // Wireframe control (occlude_edges=false): rear edge becomes pickable
+                let wire_req = serde_json::json!({
+                    "cursor_x": bx, "cursor_y": by, "viewport_w": w, "viewport_h": h,
+                    "edge_max_px": 11.0, "include_edges": true, "include_faces": true,
+                    "occlude_edges": false, "camera": cam_json,
+                });
+                let r_wire = send_http(
+                    &st,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&wire_req).expect("json"),
+                );
+                let p_wire: WebPickResponse = serde_json::from_slice(&r_wire.body).expect("resp");
+                assert!(
+                    p_wire.edge_id.is_some(),
+                    "{label}/{proj}: wireframe mode (occlude_edges=false) must allow rear edge pick"
+                );
+            }
+
+            // 2. Real 1 um step viewed obliquely from -X: visible front step seam wins, occluded bottom seam rejected
+            let step_mesh = build_1um_stepped_solid_mesh(origin);
+            let seam_top = step_mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 5.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.001)).abs() < 1e-4
+                })
+                .expect("1um seam_top")
+                .clone();
+            let seam_bot = step_mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 5.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.000)).abs() < 1e-4
+                })
+                .expect("1um seam_bot")
+                .clone();
+            assert_ne!(seam_top.id, seam_bot.id);
+            let step_origin = step_mesh.origin_offset_mm;
+            let st_step = server_state_with_mesh(&format!("StepOcc_{label}"), step_mesh);
+
+            let yaw = -0.6_f64;
+            let dist = 35.0_f64;
+            let eye_w = [
+                ox + 5.0 + dist * yaw.sin(),
+                oy + 5.0,
+                oz + 10.0 + dist * yaw.cos(),
+            ];
+            let tgt_w = [ox + 5.0, oy + 5.0, oz + 10.0];
+            for (proj, near, far, ortho_hh) in [
+                ("perspective", 0.1_f64, 5000.0_f64, None),
+                ("orthographic", -500.0_f64, 5000.0_f64, Some(12.0_f64)),
+            ] {
+                let cam_json = serde_json::json!({
+                    "projection": proj,
+                    "position_world_mm": eye_w,
+                    "target_world_mm": tgt_w,
+                    "up": [0.0, 1.0, 0.0],
+                    "fov_deg": 36.0,
+                    "near": near,
+                    "far": far,
+                    "zoom": 1.0,
+                    "ortho_half_height_mm": ortho_hh,
+                });
+                let parsed_cam: WebPickCamera =
+                    serde_json::from_value(cam_json.clone()).expect("cam");
+                let frame = WebCameraFrameF64::from_pick_camera(&parsed_cam, w, h, step_origin)
+                    .expect("frame");
+                let (ux, uy) = project_world_to_px_for_test(
+                    &frame,
+                    step_origin,
+                    seam_bot.midpoint_world_f64(),
+                    w,
+                    h,
+                );
+                let req = serde_json::json!({
+                    "cursor_x": ux, "cursor_y": uy, "viewport_w": w, "viewport_h": h,
+                    "edge_max_px": 11.0, "include_edges": true, "include_faces": true,
+                    "occlude_edges": true, "camera": cam_json,
+                });
+                let r = send_http(
+                    &st_step,
+                    "POST",
+                    "/api/pick",
+                    |_| "Content-Type: application/json\r\n".to_string(),
+                    &serde_json::to_vec(&req).expect("json"),
+                );
+                let p: WebPickResponse = serde_json::from_slice(&r.body).expect("resp");
+                assert_ne!(
+                    p.edge_id,
+                    Some(seam_bot.id),
+                    "{label}/{proj}: occluded 1 um bottom seam must be rejected"
+                );
+                assert_eq!(
+                    p.edge_id,
+                    Some(seam_top.id),
+                    "{label}/{proj}: visible 1 um top step seam must NOT be falsely occluded"
+                );
+            }
+        }
+
+        // 3. Near-plane clipping, perspective 1/w vs ortho linear interpolation, and deterministic depth tie-breaking
+        let make_edge_only = |segs: Vec<([f64; 3], [f64; 3], u32)>| -> RenderMesh {
+            let mut ep = Vec::new();
+            let mut lep = Vec::new();
+            let mut eids = Vec::new();
+            for (a, b, id) in segs {
+                ep.push([a[0] as f32, a[1] as f32, a[2] as f32]);
+                ep.push([b[0] as f32, b[1] as f32, b[2] as f32]);
+                lep.push([a[0] as f32, a[1] as f32, a[2] as f32]);
+                lep.push([b[0] as f32, b[1] as f32, b[2] as f32]);
+                eids.push(id);
+                eids.push(id);
+            }
+            RenderMesh {
+                edge_positions: ep,
+                local_edge_positions: lep,
+                edge_segment_ids: eids,
+                origin_offset_mm: [0.0, 0.0, 0.0],
+                ..RenderMesh::default()
+            }
+        };
+
+        // Near-plane crossing edge: A=(-2, 2, +80) behind camera eye at Z=+40, B=(+6, 2, -10) in front
+        let clip_mesh = make_edge_only(vec![([-2.0, 2.0, 80.0], [6.0, 2.0, -10.0], 303)]);
+        let st_clip = server_state_with_mesh("NearClip", clip_mesh);
+        let cam_persp = serde_json::json!({
+            "projection": "perspective",
+            "position_world_mm": [0.0, 0.0, 40.0],
+            "target_world_mm": [0.0, 0.0, 0.0],
+            "up": [0.0, 1.0, 0.0],
+            "fov_deg": 36.0,
+            "near": 0.2,
+            "far": 5000.0,
+            "zoom": 1.0,
+        });
+        let pcam_dto: WebPickCamera = serde_json::from_value(cam_persp.clone()).expect("pcam");
+        let pframe = WebCameraFrameF64::from_pick_camera(&pcam_dto, w, h, [0.0; 3]).expect("pf");
+        let vis_pt = [4.0, 2.0, 12.5]; // s = 0.75
+        let (cx, cy) = project_world_to_px_for_test(&pframe, [0.0; 3], vis_pt, w, h);
+        let r_clip = send_http(
+            &st_clip,
+            "POST",
+            "/api/pick",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&serde_json::json!({
+                "cursor_x": cx, "cursor_y": cy, "viewport_w": w, "viewport_h": h,
+                "edge_max_px": 11.0, "include_edges": true, "include_faces": false,
+                "occlude_edges": false, "camera": cam_persp,
+            }))
+            .expect("json"),
+        );
+        let p_clip: WebPickResponse = serde_json::from_slice(&r_clip.body).expect("resp");
+        assert_eq!(p_clip.edge_id, Some(303));
+        let hit_clip = p_clip.hit_world_mm.expect("clip hit");
+        assert!(
+            v3_norm(v3_sub(hit_clip, vis_pt)) < 1e-4,
+            "near-clipped edge hit must match vis_pt {vis_pt:?}, got {hit_clip:?}"
+        );
+
+        // Foreshortened edge: (-6, 0, +20) [depth=20] -> (+6, 0, -20) [depth=60], screen midpoint = (400, 300)?
+        let fore_mesh = make_edge_only(vec![([-6.0, 0.0, 20.0], [6.0, 0.0, -20.0], 404)]);
+        let st_fore = server_state_with_mesh("Foreshortened", fore_mesh);
+        let (ax, ay) = project_world_to_px_for_test(&pframe, [0.0; 3], [-6.0, 0.0, 20.0], w, h);
+        let (bx, by) = project_world_to_px_for_test(&pframe, [0.0; 3], [6.0, 0.0, -20.0], w, h);
+        let r_fore = send_http(
+            &st_fore,
+            "POST",
+            "/api/pick",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&serde_json::json!({
+                "cursor_x": 0.5 * (ax + bx), "cursor_y": 0.5 * (ay + by),
+                "viewport_w": w, "viewport_h": h, "edge_max_px": 11.0,
+                "include_edges": true, "include_faces": false, "occlude_edges": false,
+                "camera": cam_persp,
+            }))
+            .expect("json"),
+        );
+        let p_fore: WebPickResponse = serde_json::from_slice(&r_fore.body).expect("resp");
+        assert_eq!(p_fore.edge_id, Some(404));
+        let fore_z = p_fore.hit_world_mm.expect("fore hit")[2];
+        assert!(
+            (fore_z - 10.0).abs() < 1e-4,
+            "perspective 1/w interpolation at screen midpoint must recover Z=10.0 mm (got {fore_z:.6} mm)"
+        );
+
+        // Deterministic nearest-depth tie-breaking: put FAR edge #900 FIRST and NEAR edge #901 SECOND
+        let tie_mesh = make_edge_only(vec![
+            ([-5.0, 0.0, -5.0], [5.0, 0.0, -5.0], 900),
+            ([-5.0, 0.0, 5.0], [5.0, 0.0, 5.0], 901),
+        ]);
+        let st_tie = server_state_with_mesh("DepthTie", tie_mesh);
+        for (proj, near, far, ortho_hh) in [
+            ("perspective", 0.2_f64, 5000.0_f64, None),
+            ("orthographic", -500.0_f64, 5000.0_f64, Some(20.0_f64)),
+        ] {
+            let r_tie = send_http(
+                &st_tie,
+                "POST",
+                "/api/pick",
+                |_| "Content-Type: application/json\r\n".to_string(),
+                &serde_json::to_vec(&serde_json::json!({
+                    "cursor_x": 400.0, "cursor_y": 300.0,
+                    "viewport_w": w, "viewport_h": h, "edge_max_px": 11.0,
+                    "include_edges": true, "include_faces": false, "occlude_edges": false,
+                    "camera": {
+                        "projection": proj,
+                        "position_world_mm": [0.0, 0.0, 40.0],
+                        "target_world_mm": [0.0, 0.0, 0.0],
+                        "up": [0.0, 1.0, 0.0],
+                        "fov_deg": 36.0, "near": near, "far": far, "zoom": 1.0,
+                        "ortho_half_height_mm": ortho_hh,
+                    },
+                }))
+                .expect("json"),
+            );
+            let p_tie: WebPickResponse = serde_json::from_slice(&r_tie.body).expect("resp");
+            assert_eq!(
+                p_tie.edge_id,
+                Some(901),
+                "{proj}: nearer front edge #901 must deterministically beat earlier far edge #900"
+            );
+        }
+    }
+
+    #[test]
+    fn node_runtime_verifies_index_html_syntax_floating_origin_precision_and_edge_occlusion() {
+        use std::process::Command;
+
+        let tmp = PrivateTempDir::new("web_node_runtime").expect("temp dir");
+
+        // 1. Extract the FULL <script type="module"> from INDEX_HTML and validate with `node --check`
+        let mod_start = INDEX_HTML
+            .find("<script type=\"module\">")
+            .expect("module script open tag")
+            + "<script type=\"module\">".len();
+        let mod_end = INDEX_HTML[mod_start..]
+            .find("</script>")
+            .expect("module script close tag")
+            + mod_start;
+        let full_module_js = &INDEX_HTML[mod_start..mod_end];
+        let full_module_path = tmp.path().join("index_module.mjs");
+        std::fs::write(&full_module_path, full_module_js).expect("write index_module.mjs");
+
+        let check_out = Command::new("node")
+            .arg("--check")
+            .arg(&full_module_path)
+            .output()
+            .expect("run node --check");
+        assert!(
+            check_out.status.success(),
+            "node --check failed on web/index.html module script:\n{}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+
+        // 2. Extract the EXACT production Floating-Origin & Occlusion Core from INDEX_HTML
+        let core_begin = "// === BEGIN HAINBUCH_WEB_FLOATING_ORIGIN_PICKING_CORE ===";
+        let core_end = "// === END HAINBUCH_WEB_FLOATING_ORIGIN_PICKING_CORE ===";
+        let c0 = INDEX_HTML.find(core_begin).expect("core begin marker");
+        let c1 = INDEX_HTML.find(core_end).expect("core end marker");
+        let core_js = &INDEX_HTML[c0..c1 + core_end.len()];
+
+        // 3. Generate REAL HTTP /api/state payloads for 0m, 250m, 750m 1um steps, 0.2mm thin plate, and cylinder
+        let fetch_state_json = |name: &str, mesh: RenderMesh| -> serde_json::Value {
+            let st = server_state_with_mesh(name, mesh);
+            let resp = send_http(&st, "GET", "/api/state", |_| String::new(), b"");
+            assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+            serde_json::from_slice(&resp.body).expect("valid state json")
+        };
+
+        let thin_origin = [250_000.0_f64, 250_000.0, -250_000.0];
+        let thin_solid = BrepSolid::make_box([10.0, 10.0, 0.2], thin_origin)
+            .expect("thin")
+            .fuse(
+                &BrepSolid::make_box(
+                    [2.0, 10.0, 0.05],
+                    [thin_origin[0] + 4.0, thin_origin[1], thin_origin[2] - 0.05],
+                )
+                .expect("rib"),
+            )
+            .expect("fuse thin");
+        let cyl_solid =
+            BrepSolid::make_cylinder(30.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+
+        let fixtures = serde_json::json!({
+            "steps": [
+                {
+                    "label": "0m",
+                    "origin": [0.0, 0.0, 0.0],
+                    "state": fetch_state_json("Step0m", build_1um_stepped_solid_mesh([0.0, 0.0, 0.0])),
+                },
+                {
+                    "label": "250m",
+                    "origin": [250_000.0, 250_000.0, -250_000.0],
+                    "state": fetch_state_json("Step250m", build_1um_stepped_solid_mesh([250_000.0, 250_000.0, -250_000.0])),
+                },
+                {
+                    "label": "750m",
+                    "origin": [500_000.0, 900_000.0, -750_000.0],
+                    "state": fetch_state_json("Step750m", build_1um_stepped_solid_mesh([500_000.0, 900_000.0, -750_000.0])),
+                },
+            ],
+            "thin_250m": {
+                "origin": thin_origin,
+                "state": fetch_state_json("Thin250m", thin_solid.tessellate(0.05, 0.25)),
+            },
+            "cylinder": {
+                "state": fetch_state_json("Cylinder", cyl_solid.tessellate(0.25, 0.25)),
+            }
+        });
+        let fixtures_path = tmp.path().join("fixtures.json");
+        std::fs::write(
+            &fixtures_path,
+            serde_json::to_vec(&fixtures).expect("fixtures json"),
+        )
+        .expect("write fixtures.json");
+
+        let three_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("web/vendor/three/three.module.js")
+            .canonicalize()
+            .expect("canonicalize vendored three.module.js");
+
+        let runner_js = format!(
+            r#"import fs from 'node:fs';
+import {{ pathToFileURL }} from 'node:url';
+import {{ performance }} from 'node:perf_hooks';
+
+const THREE = await import(pathToFileURL({three_path_json}).href);
+const fixtures = JSON.parse(fs.readFileSync({fixtures_path_json}, 'utf8'));
+
+{core_js}
+
+const W = 800, H = 600, ASPECT = W / H;
+
+function makeThreeCam(isOrtho, eyeLocal, targetLocal, orthoHh = 12) {{
+  const cam = isOrtho
+    ? new THREE.OrthographicCamera(-orthoHh * ASPECT, orthoHh * ASPECT, orthoHh, -orthoHh, -500, 5000)
+    : new THREE.PerspectiveCamera(36, ASPECT, 0.1, 5000);
+  cam.position.set(eyeLocal[0], eyeLocal[1], eyeLocal[2]);
+  cam.up.set(0, 1, 0);
+  cam.lookAt(targetLocal[0], targetLocal[1], targetLocal[2]);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+  return cam;
+}}
+
+function projectLocalPx(ptLocal, camFrame) {{
+  const c = projectRelPointToClipF64(ptLocal, camFrame);
+  return [((c[0] / c[3]) * 0.5 + 0.5) * W, (0.5 - (c[1] / c[3]) * 0.5) * H];
+}}
+
+const report = {{ floating_origin: [], occlusion: {{}}, edge_math: {{}}, timings_us: {{}} }};
+
+// A. Floating-origin precision at 0m, 250m, 750m (Vorher legacy f32 vs Nachher f64 Floating-Origin)
+for (const entry of fixtures.steps) {{
+  const [ox, oy, oz] = entry.origin;
+  const m = entry.state.mesh;
+  const info = resolveMeshOriginAndPrecision(m);
+  if (info.pickPrecision !== 'FloatingOriginF64') {{
+    throw new Error(`${{entry.label}}: expected FloatingOriginF64, got ${{info.pickPrecision}}`);
+  }}
+  const foBuf = buildFloatingOriginMeshBuffers(m, info.originOffsetMm);
+  const bvh = buildLocalMeshBvhF64(m, info.originOffsetMm);
+
+  // Verify GPU Float32Array uploaded to THREE.BufferGeometry preserves 1 um step in local coordinates
+  const gpuGeom = new THREE.BufferGeometry();
+  gpuGeom.setAttribute('position', new THREE.BufferAttribute(foBuf.positionsF32, 3));
+  gpuGeom.setIndex(m.indices);
+  const gpuMesh = new THREE.Mesh(gpuGeom, new THREE.MeshBasicMaterial({{ side: THREE.DoubleSide }}));
+  gpuMesh.updateMatrixWorld(true);
+
+  // Legacy global-f32 upload (Vorher)
+  const legGeom = new THREE.BufferGeometry();
+  const legPos = new Float32Array(m.positions.length * 3);
+  for (let i = 0; i < m.positions.length; i++) {{
+    legPos[3*i] = m.positions[i][0]; legPos[3*i+1] = m.positions[i][1]; legPos[3*i+2] = m.positions[i][2];
+  }}
+  legGeom.setAttribute('position', new THREE.BufferAttribute(legPos, 3));
+  legGeom.setIndex(m.indices);
+  const legMesh = new THREE.Mesh(legGeom, new THREE.MeshBasicMaterial({{ side: THREE.DoubleSide }}));
+  legMesh.updateMatrixWorld(true);
+
+  const ptStepW = [ox + 2.5, oy + 5.0, oz + 10.001];
+  const ptBaseW = [ox + 7.5, oy + 5.0, oz + 10.000];
+  const ptStepL = worldToLocalF64(ptStepW, info.originOffsetMm);
+  const ptBaseL = worldToLocalF64(ptBaseW, info.originOffsetMm);
+  const eyeL = worldToLocalF64([ox + 5.0, oy + 5.0, oz + 45.0], info.originOffsetMm);
+  const tgtL = worldToLocalF64([ox + 5.0, oy + 5.0, oz + 10.0], info.originOffsetMm);
+
+  for (const mode of ['perspective', 'orthographic']) {{
+    const isOrtho = mode === 'orthographic';
+    const camLocal = makeThreeCam(isOrtho, eyeL, tgtL, 12);
+    const frame = extractCameraFrameF64(camLocal, W, H);
+    const [sxS, syS] = projectLocalPx(ptStepL, frame);
+    const [sxB, syB] = projectLocalPx(ptBaseL, frame);
+
+    // Nachher: JS f64 floating-origin BVH pick + measure
+    const hS = pick3DFaceCore(m, bvh, frame, sxS, syS, W, H);
+    const hB = pick3DFaceCore(m, bvh, frame, sxB, syB, W, H);
+    if (!hS || !hB || hS.faceId === hB.faceId) {{
+      throw new Error(`${{entry.label}}/${{mode}}: failed to pick distinct 1um step faces`);
+    }}
+    const meas = measureWorldPointsF64(
+      {{ localMm: [0, 0, hS.hitLocalMm[2]], worldMm: [ox + 5, oy + 5, hS.hitWorldMm[2]], originOffsetMm: info.originOffsetMm, precision: hS.precision }},
+      {{ localMm: [0, 0, hB.hitLocalMm[2]], worldMm: [ox + 5, oy + 5, hB.hitWorldMm[2]], originOffsetMm: info.originOffsetMm, precision: hB.precision }}
+    );
+    const hudStr = formatMeasurementHud(meas);
+    if (!hudStr.includes('1,00 µm') || !hudStr.includes('f64 Floating-Origin')) {{
+      throw new Error(`${{entry.label}}/${{mode}}: unexpected measure HUD: ${{hudStr}}`);
+    }}
+
+    // Also verify Three.js GPU Raycaster on local Float32Array preserves 1 um step
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(new THREE.Vector2((sxS / W) * 2 - 1, 1 - (syS / H) * 2), camLocal);
+    const gpuS = rc.intersectObject(gpuMesh)[0];
+    rc.setFromCamera(new THREE.Vector2((sxB / W) * 2 - 1, 1 - (syB / H) * 2), camLocal);
+    const gpuB = rc.intersectObject(gpuMesh)[0];
+    if (!gpuS || !gpuB) throw new Error(`${{entry.label}}/${{mode}}: GPU local raycast missed`);
+    const gpuDzErrUm = Math.abs((gpuS.point.z - gpuB.point.z) - 0.001) * 1000.0;
+
+    // Vorher: Three.js global f32 Raycaster
+    const camWorld = makeThreeCam(isOrtho, [ox + 5.0, oy + 5.0, oz + 45.0], [ox + 5.0, oy + 5.0, oz + 10.0], 12);
+    const wNdcS = new THREE.Vector3(...ptStepW).project(camWorld);
+    const wNdcB = new THREE.Vector3(...ptBaseW).project(camWorld);
+    rc.setFromCamera(new THREE.Vector2(wNdcS.x, wNdcS.y), camWorld);
+    const legS = rc.intersectObject(legMesh)[0];
+    rc.setFromCamera(new THREE.Vector2(wNdcB.x, wNdcB.y), camWorld);
+    const legB = rc.intersectObject(legMesh)[0];
+    const legacyDz = (legS && legB) ? (legS.point.z - legB.point.z) : 0.0;
+    const legacyErrUm = Math.abs(legacyDz - 0.001) * 1000.0;
+    const nachherErrUm = Math.abs(meas.distanceUm - 1.0);
+
+    report.floating_origin.push({{
+      label: entry.label,
+      mode,
+      vorher_err_um: legacyErrUm,
+      nachher_err_um: nachherErrUm,
+      gpu_local_err_um: gpuDzErrUm,
+      measured_um: meas.distanceUm,
+    }});
+  }}
+}}
+
+// B. 3D Edge Occlusion (Perspective + Orthographic): thin plate 0.2mm + oblique 1um step + cylinder rim
+{{
+  const [ox, oy, oz] = fixtures.thin_250m.origin;
+  const m = fixtures.thin_250m.state.mesh;
+  const info = resolveMeshOriginAndPrecision(m);
+  const bvh = buildLocalMeshBvhF64(m, info.originOffsetMm);
+  const frontEdge = m.edges.find(e => {{
+    const p = e.midpoint_f64 || e.midpoint;
+    return Math.abs(p[0] - (ox + 5.0)) < 0.05 && Math.abs(p[1] - (oy + 10.0)) < 0.05 && Math.abs(p[2] - (oz + 0.2)) < 0.01;
+  }});
+  const backEdge = m.edges.find(e => {{
+    const p = e.midpoint_f64 || e.midpoint;
+    return Math.abs(p[0] - (ox + 4.0)) < 0.05 && Math.abs(p[1] - (oy + 5.0)) < 0.05 && Math.abs(p[2] - (oz - 0.05)) < 0.01;
+  }});
+  if (!frontEdge || !backEdge) throw new Error('thin_250m edges not found');
+
+  const eyeL = worldToLocalF64([ox + 5.0, oy + 5.0, oz + 35.1], info.originOffsetMm);
+  const tgtL = worldToLocalF64([ox + 5.0, oy + 5.0, oz + 0.1], info.originOffsetMm);
+  for (const mode of ['perspective', 'orthographic']) {{
+    const cam = makeThreeCam(mode === 'orthographic', eyeL, tgtL, 12);
+    const frame = extractCameraFrameF64(cam, W, H);
+    const [fx, fy] = projectLocalPx(worldToLocalF64(frontEdge.midpoint_f64, info.originOffsetMm), frame);
+    const [bx, by] = projectLocalPx(worldToLocalF64(backEdge.midpoint_f64, info.originOffsetMm), frame);
+
+    const pFront = pick3DEdgeCore(m, bvh, frame, fx, fy, W, H, 11, true, info.originOffsetMm);
+    const pBack = pick3DEdgeCore(m, bvh, frame, bx, by, W, H, 11, true, info.originOffsetMm);
+    const pBackNoOcc = pick3DEdgeCore(m, bvh, frame, bx, by, W, H, 11, false, info.originOffsetMm);
+
+    const N = 200;
+    const t0 = performance.now();
+    for (let i = 0; i < N; i++) pick3DEdgeCore(m, bvh, frame, bx, by, W, H, 11, true, info.originOffsetMm);
+    report.timings_us[`thin_${{mode}}`] = ((performance.now() - t0) * 1000.0) / N;
+
+    report.occlusion[`thin_${{mode}}`] = {{
+      front_picked: pFront?.edgeId === frontEdge.id,
+      rear_rejected: pBack === null,
+      vorher_would_leak_rear: pBackNoOcc !== null,
+    }};
+  }}
+
+  // Oblique 1 um step at 750m: visible top seam picked, occluded bottom seam rejected
+  const s750 = fixtures.steps[2];
+  const [sx, sy, sz] = s750.origin;
+  const sm = s750.state.mesh;
+  const sInfo = resolveMeshOriginAndPrecision(sm);
+  const sBvh = buildLocalMeshBvhF64(sm, sInfo.originOffsetMm);
+  const seamTop = sm.edges.find(e => {{
+    const p = e.midpoint_f64 || e.midpoint;
+    return Math.abs(p[0] - (sx + 5.0)) < 0.05 && Math.abs(p[1] - (sy + 5.0)) < 0.05 && Math.abs(p[2] - (sz + 10.001)) < 1e-4;
+  }});
+  const seamBot = sm.edges.find(e => {{
+    const p = e.midpoint_f64 || e.midpoint;
+    return Math.abs(p[0] - (sx + 5.0)) < 0.05 && Math.abs(p[1] - (sy + 5.0)) < 0.05 && Math.abs(p[2] - (sz + 10.000)) < 1e-4;
+  }});
+  const yaw = -0.6, dist = 35.0;
+  const obEyeL = worldToLocalF64([sx + 5.0 + dist * Math.sin(yaw), sy + 5.0, sz + 10.0 + dist * Math.cos(yaw)], sInfo.originOffsetMm);
+  const obTgtL = worldToLocalF64([sx + 5.0, sy + 5.0, sz + 10.0], sInfo.originOffsetMm);
+  for (const mode of ['perspective', 'orthographic']) {{
+    const cam = makeThreeCam(mode === 'orthographic', obEyeL, obTgtL, 12);
+    const frame = extractCameraFrameF64(cam, W, H);
+    const [ux, uy] = projectLocalPx(worldToLocalF64(seamBot.midpoint_f64, sInfo.originOffsetMm), frame);
+    const p = pick3DEdgeCore(sm, sBvh, frame, ux, uy, W, H, 11, true, sInfo.originOffsetMm);
+    report.occlusion[`step1um_750m_${{mode}}`] = {{
+      picked_visible_top_seam: p?.edgeId === seamTop.id,
+      rejected_occluded_bottom_seam: p?.edgeId !== seamBot.id,
+    }};
+  }}
+
+  // Cylinder curved rim preservation + occluded back rim rejection
+  const cm = fixtures.cylinder.state.mesh;
+  const cInfo = resolveMeshOriginAndPrecision(cm);
+  const cBvh = buildLocalMeshBvhF64(cm, cInfo.originOffsetMm);
+  const topRim = cm.edges.find(e => e.is_circular && Math.abs((e.midpoint_f64 || e.midpoint)[1] - 20.0) < 0.1);
+  const botRim = cm.edges.find(e => e.is_circular && Math.abs((e.midpoint_f64 || e.midpoint)[1]) < 0.1);
+  const pitch = 0.75, cDist = 140.0;
+  const cEyeL = worldToLocalF64([0, 10 + cDist * Math.sin(pitch), cDist * Math.cos(pitch)], cInfo.originOffsetMm);
+  const cTgtL = worldToLocalF64([0, 10, 0], cInfo.originOffsetMm);
+  const cCam = makeThreeCam(false, cEyeL, cTgtL, 60);
+  const cFrame = extractCameraFrameF64(cCam, W, H);
+  const [tx, ty] = projectLocalPx(worldToLocalF64([0, 20, 30], cInfo.originOffsetMm), cFrame);
+  const [bx2, by2] = projectLocalPx(worldToLocalF64([0, 0, -30], cInfo.originOffsetMm), cFrame);
+  const pTopRim = pick3DEdgeCore(cm, cBvh, cFrame, tx, ty - 4.0, W, H, 11, true, cInfo.originOffsetMm);
+  const pBotRim = pick3DEdgeCore(cm, cBvh, cFrame, bx2, by2, W, H, 11, true, cInfo.originOffsetMm);
+  report.occlusion.cylinder_rim = {{
+    visible_top_rim_picked: pTopRim?.edgeId === topRim.id,
+    occluded_back_rim_rejected: pBotRim?.edgeId !== botRim.id,
+  }};
+}}
+
+// C. Near-plane clipping, perspective 1/w vs ortho linear interpolation, and deterministic depth tie-breaking
+{{
+  const pCam = makeThreeCam(false, [0, 0, 40], [0, 0, 0], 20);
+  const oCam = makeThreeCam(true, [0, 0, 40], [0, 0, 0], 20);
+  const pFrame = extractCameraFrameF64(pCam, W, H);
+  const oFrame = extractCameraFrameF64(oCam, W, H);
+
+  // Near-plane crossing edge: A=(-2, 2, +80) behind eye, B=(+6, 2, -10) in front
+  const clipMesh = {{
+    origin_offset_mm: [0, 0, 0],
+    positions: [], local_positions: [], indices: [], vert_face_ids: [], faces: [], edges: [],
+    edge_positions: [[-2, 2, 80], [6, 2, -10]],
+    local_edge_positions: [[-2, 2, 80], [6, 2, -10]],
+    edge_segment_ids: [303, 303],
+  }};
+  const visPt = [4.0, 2.0, 12.5];
+  const [vx, vy] = projectLocalPx(visPt, pFrame);
+  const pClip = pick3DEdgeCore(clipMesh, null, pFrame, vx, vy, W, H, 11, false, [0, 0, 0]);
+  const clipErrUm = pClip ? Math.hypot(pClip.hitWorldMm[0] - visPt[0], pClip.hitWorldMm[1] - visPt[1], pClip.hitWorldMm[2] - visPt[2]) * 1000.0 : Infinity;
+
+  // Foreshortened edge: (-6, 0, +20) -> (+6, 0, -20)
+  const foreMesh = {{
+    origin_offset_mm: [0, 0, 0],
+    positions: [], local_positions: [], indices: [], vert_face_ids: [], faces: [], edges: [],
+    edge_positions: [[-6, 0, 20], [6, 0, -20]],
+    local_edge_positions: [[-6, 0, 20], [6, 0, -20]],
+    edge_segment_ids: [404, 404],
+  }};
+  const [pax, pay] = projectLocalPx([-6, 0, 20], pFrame);
+  const [pbx, pby] = projectLocalPx([6, 0, -20], pFrame);
+  const pFore = pick3DEdgeCore(foreMesh, null, pFrame, 0.5 * (pax + pbx), 0.5 * (pay + pby), W, H, 11, false, [0, 0, 0]);
+  const [oax, oay] = projectLocalPx([-6, 0, 20], oFrame);
+  const [obx, oby] = projectLocalPx([6, 0, -20], oFrame);
+  const oFore = pick3DEdgeCore(foreMesh, null, oFrame, 0.5 * (oax + obx), 0.5 * (oay + oby), W, H, 11, false, [0, 0, 0]);
+
+  // Deterministic nearest-depth tie-breaking (far edge #900 listed before near edge #901)
+  const tieMesh = {{
+    origin_offset_mm: [0, 0, 0],
+    positions: [], local_positions: [], indices: [], vert_face_ids: [], faces: [], edges: [],
+    edge_positions: [[-5, 0, -5], [5, 0, -5], [-5, 0, 5], [5, 0, 5]],
+    local_edge_positions: [[-5, 0, -5], [5, 0, -5], [-5, 0, 5], [5, 0, 5]],
+    edge_segment_ids: [900, 900, 901, 901],
+  }};
+  const pTie = pick3DEdgeCore(tieMesh, null, pFrame, 400, 300, W, H, 11, false, [0, 0, 0]);
+  const oTie = pick3DEdgeCore(tieMesh, null, oFrame, 400, 300, W, H, 11, false, [0, 0, 0]);
+
+  report.edge_math = {{
+    near_clip_picked: pClip?.edgeId === 303,
+    near_clip_err_um: clipErrUm,
+    persp_1_over_w_z_mm: pFore?.hitWorldMm[2],
+    persp_1_over_w_err_um: Math.abs((pFore?.hitWorldMm[2] ?? NaN) - 10.0) * 1000.0,
+    ortho_linear_z_mm: oFore?.hitWorldMm[2],
+    ortho_linear_err_um: Math.abs((oFore?.hitWorldMm[2] ?? NaN) - 0.0) * 1000.0,
+    tie_persp_front_won: pTie?.edgeId === 901,
+    tie_ortho_front_won: oTie?.edgeId === 901,
+  }};
+}}
+
+console.log(JSON.stringify(report));
+"#,
+            three_path_json = serde_json::to_string(&three_path.to_string_lossy()).expect("path"),
+            fixtures_path_json =
+                serde_json::to_string(&fixtures_path.to_string_lossy()).expect("path"),
+            core_js = core_js,
+        );
+        let runner_path = tmp.path().join("run_web_fo_occ_test.mjs");
+        std::fs::write(&runner_path, runner_js).expect("write runner.mjs");
+
+        let out = Command::new("node")
+            .arg(&runner_path)
+            .output()
+            .expect("execute real node runtime test");
+        assert!(
+            out.status.success(),
+            "Node runtime test failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse node test json report");
+        eprintln!(
+            "[NODE-RUNTIME] report: {}",
+            serde_json::to_string_pretty(&report).expect("pretty")
+        );
+
+        // Assert ALL Floating-Origin JS metrics across 0m, 250m, 750m in Perspective & Orthographic
+        let fo_rows = report["floating_origin"]
+            .as_array()
+            .expect("floating_origin rows");
+        assert_eq!(fo_rows.len(), 6);
+        for row in fo_rows {
+            let label = row["label"].as_str().unwrap_or("");
+            let mode = row["mode"].as_str().unwrap_or("");
+            let nachher_err = row["nachher_err_um"].as_f64().expect("nachher_err_um");
+            let gpu_err = row["gpu_local_err_um"].as_f64().expect("gpu_local_err_um");
+            let vorher_err = row["vorher_err_um"].as_f64().expect("vorher_err_um");
+            if label == "250m" || label == "750m" {
+                assert!(
+                    vorher_err >= 0.99,
+                    "JS {label}/{mode}: baseline legacy f32 must collapse 1 um step (got {vorher_err} um)"
+                );
+            }
+            assert!(
+                nachher_err < 0.01,
+                "JS {label}/{mode}: floating-origin f64 err must be < 0.01 um, got {nachher_err}"
+            );
+            assert!(
+                gpu_err < 0.05,
+                "JS {label}/{mode}: GPU local Float32Array step err must be < 0.05 um, got {gpu_err}"
+            );
+        }
+
+        // Assert ALL Occlusion metrics (Perspective + Orthographic + 1um step + cylinder rim)
+        let occ = &report["occlusion"];
+        for mode in ["perspective", "orthographic"] {
+            assert_eq!(occ[format!("thin_{mode}")]["front_picked"], true);
+            assert_eq!(occ[format!("thin_{mode}")]["rear_rejected"], true);
+            assert_eq!(occ[format!("thin_{mode}")]["vorher_would_leak_rear"], true);
+            assert_eq!(
+                occ[format!("step1um_750m_{mode}")]["picked_visible_top_seam"],
+                true
+            );
+            assert_eq!(
+                occ[format!("step1um_750m_{mode}")]["rejected_occluded_bottom_seam"],
+                true
+            );
+        }
+        assert_eq!(occ["cylinder_rim"]["visible_top_rim_picked"], true);
+        assert_eq!(occ["cylinder_rim"]["occluded_back_rim_rejected"], true);
+
+        // Assert ALL Edge Clipping, 1/w Interpolation, and Depth Tie-Breaking metrics
+        let em = &report["edge_math"];
+        assert_eq!(em["near_clip_picked"], true);
+        assert!(em["near_clip_err_um"].as_f64().expect("clip err") < 0.1);
+        assert!(em["persp_1_over_w_err_um"].as_f64().expect("persp err") < 0.1);
+        assert!(em["ortho_linear_err_um"].as_f64().expect("ortho err") < 0.1);
+        assert_eq!(em["tie_persp_front_won"], true);
+        assert_eq!(em["tie_ortho_front_won"], true);
     }
 }

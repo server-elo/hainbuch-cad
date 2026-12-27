@@ -3250,7 +3250,6 @@ fn validate_mesh_completeness_for_minting(mesh: &RenderMesh) -> bool {
         return false;
     }
     let mut face_areas = vec![-1.0_f64; n_faces + 1];
-    let mut total_area = 0.0_f64;
     for f in &mesh.faces {
         let fid = f.id as usize;
         if fid == 0
@@ -3262,7 +3261,6 @@ fn validate_mesh_completeness_for_minting(mesh: &RenderMesh) -> bool {
             return false;
         }
         face_areas[fid] = f.area_mm2;
-        total_area += f.area_mm2;
     }
     for &vf in &mesh.vert_face_ids {
         let fid = vf as usize;
@@ -3273,7 +3271,7 @@ fn validate_mesh_completeness_for_minting(mesh: &RenderMesh) -> bool {
     let mut face_tri_counts = vec![0usize; n_faces + 1];
     for tri in mesh.indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts || i0 == i1 || i1 == i2 || i2 == i0 {
             return false;
         }
         let f0 = mesh.vert_face_ids[i0] as usize;
@@ -3284,9 +3282,11 @@ fn validate_mesh_completeness_for_minting(mesh: &RenderMesh) -> bool {
         }
         face_tri_counts[f0] += 1;
     }
-    let area_eps = (1e-6 * total_area).clamp(1e-8, 1e-4);
+    // Only truly degenerate faces (area <= 1e-12 mm^2) may have zero triangles;
+    // genuine positive-area micro-faces (including <= 1e-4 mm^2) MUST be triangulated.
+    const DEGENERATE_FACE_AREA_MM2: f64 = 1e-12;
     for fid in 1..=n_faces {
-        if face_areas[fid] > area_eps && face_tri_counts[fid] == 0 {
+        if face_areas[fid] > DEGENERATE_FACE_AREA_MM2 && face_tri_counts[fid] == 0 {
             return false;
         }
     }
@@ -11507,5 +11507,99 @@ mod tests {
         assert!(!rep.used_authoritative_provenance);
         assert!(solid.verify_mesh_exhaustive(&mut_fid, &mp).is_err());
         assert!(solid.verify_mesh_exhaustive(&mut_idx, &mp).is_err());
+    }
+
+    #[test]
+    fn cold_external_verifier_closes_microface_and_single_sheet_coverage_loopholes() {
+        // 1. Positive-area micro-face (6.4e-5 mm^2 <= 1e-4 mm^2): intact passes, dropped triangles fail closed
+        let base = BrepSolid::make_box([20.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("base");
+        let pin = BrepSolid::make_box([0.008, 2.0, 0.008], [-0.004, 19.0, -0.004]).expect("pin");
+        let micro_solid = base.fuse(&pin).expect("fuse micro pin");
+        let micro_mp = micro_solid.mass_properties();
+        let micro_auth = micro_solid
+            .tessellate_authoritative(0.05, 0.25)
+            .expect("micro authoritative tessellation");
+        let micro_fid = micro_auth
+            .mesh()
+            .faces
+            .iter()
+            .find(|f| f.area_mm2 > 1e-6 && f.area_mm2 <= 1e-4)
+            .expect("genuine micro face <= 1e-4 mm^2")
+            .id;
+        assert!(micro_solid
+            .verify_mesh_exhaustive(micro_auth.mesh(), &micro_mp)
+            .is_ok());
+
+        let mut dropped_micro = micro_auth.mesh().clone();
+        let mut kept_indices = Vec::with_capacity(dropped_micro.indices.len());
+        for tri in dropped_micro.indices.as_chunks::<3>().0 {
+            if dropped_micro.vert_face_ids[tri[0] as usize] != micro_fid {
+                kept_indices.extend_from_slice(tri);
+            }
+        }
+        dropped_micro.indices = kept_indices;
+        assert!(
+            !validate_mesh_completeness_for_minting(&dropped_micro),
+            "Minting completeness guard must reject missing positive-area micro-face"
+        );
+        assert!(
+            micro_solid
+                .verify_mesh_exhaustive(&dropped_micro, &micro_mp)
+                .is_err(),
+            "Cold external verifier must reject missing positive-area micro-face"
+        );
+
+        // 2. Overlapping/duplicated triangles matching total area & centroid on a planar face must fail closed
+        let box_solid = BrepSolid::make_box([20.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("box");
+        let box_mp = box_solid.mass_properties();
+        let box_mesh = box_solid.tessellate(0.25, 0.25);
+        let top_face = box_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99)
+            .expect("top face");
+        let top_fid = top_face.id;
+        let top_n = top_face.normal;
+
+        let mut dup_mesh = box_mesh.clone();
+        dup_mesh.indices = box_mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| box_mesh.vert_face_ids[t[0] as usize] != top_fid)
+            .flatten()
+            .copied()
+            .collect();
+        let push_v = |m: &mut RenderMesh, p: [f64; 3]| -> u32 {
+            let idx = m.positions.len() as u32;
+            m.positions.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+            if !m.local_positions.is_empty() {
+                m.local_positions.push([
+                    (p[0] - m.origin_offset_mm[0]) as f32,
+                    (p[1] - m.origin_offset_mm[1]) as f32,
+                    (p[2] - m.origin_offset_mm[2]) as f32,
+                ]);
+            }
+            m.normals.push(top_n);
+            m.vert_face_ids.push(top_fid);
+            idx
+        };
+        // Shifted overlapping strips [-6,4]x[-10,10] and [-4,6]x[-10,10] -> exact area 400, centroid (0,20,0)
+        let l0 = push_v(&mut dup_mesh, [-6.0, 20.0, -10.0]);
+        let l1 = push_v(&mut dup_mesh, [-6.0, 20.0, 10.0]);
+        let l2 = push_v(&mut dup_mesh, [4.0, 20.0, 10.0]);
+        let l3 = push_v(&mut dup_mesh, [4.0, 20.0, -10.0]);
+        let r0 = push_v(&mut dup_mesh, [-4.0, 20.0, -10.0]);
+        let r1 = push_v(&mut dup_mesh, [-4.0, 20.0, 10.0]);
+        let r2 = push_v(&mut dup_mesh, [6.0, 20.0, 10.0]);
+        let r3 = push_v(&mut dup_mesh, [6.0, 20.0, -10.0]);
+        dup_mesh
+            .indices
+            .extend_from_slice(&[l0, l1, l2, l0, l2, l3, r0, r1, r2, r0, r2, r3]);
+        assert!(
+            box_solid.verify_mesh_exhaustive(&dup_mesh, &box_mp).is_err(),
+            "Cold external verifier must reject shifted disjoint-edge overlapping strips matching area+centroid"
+        );
     }
 }

@@ -1006,6 +1006,78 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+fn evaluate_ccx_requirement(
+    test_name: &str,
+    require_ccx: bool,
+    found: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match found {
+        Some(path) => Ok(Some(path)),
+        None if require_ccx => Err(format!(
+            "HAINBUCH_REQUIRE_CCX=1 set, but CalculiX (ccx) binary not found! ({test_name} cannot skip independent solver verification)"
+        )),
+        None => Ok(None),
+    }
+}
+
+fn resolve_ccx_for_lab_test(test_name: &str) -> Option<std::path::PathBuf> {
+    let require_ccx = std::env::var("HAINBUCH_REQUIRE_CCX").as_deref() == Ok("1");
+    let found = hainbuch_core::tolerance_scan::find_calculix_binary();
+    match evaluate_ccx_requirement(test_name, require_ccx, found) {
+        Ok(Some(path)) => Some(path),
+        Ok(None) => {
+            eprintln!(
+                "[SKIPPED_OPTIONAL_CCX] {test_name}: CalculiX (ccx) binary not found; live CalculiX comparison NOT executed (set HAINBUCH_REQUIRE_CCX=1 to require)."
+            );
+            None
+        }
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+fn current_process_rss_kib() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.trim().parse::<u64>().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[test]
+fn ccx_require_env_gate_fails_closed_when_required_and_marks_optional_skip() {
+    let err = evaluate_ccx_requirement("unit_gate_test", true, None)
+        .expect_err("HAINBUCH_REQUIRE_CCX=1 with missing binary MUST fail closed");
+    assert!(err.contains("HAINBUCH_REQUIRE_CCX=1"));
+    assert!(err.contains("not found"));
+
+    let skipped = evaluate_ccx_requirement("unit_gate_test", false, None)
+        .expect("optional mode without ccx returns Ok(None)");
+    assert!(skipped.is_none());
+
+    let present = evaluate_ccx_requirement(
+        "unit_gate_test",
+        true,
+        Some(std::path::PathBuf::from("/opt/homebrew/bin/ccx_2.23")),
+    )
+    .expect("present binary passes even when required");
+    assert_eq!(
+        present.as_deref(),
+        Some(std::path::Path::new("/opt/homebrew/bin/ccx_2.23"))
+    );
+}
+
 #[test]
 fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timings() {
     let doc = build_bench19_doc();
@@ -1053,7 +1125,10 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
     //    same single-pass mesh, connectivity, fixed DOFs, and RHS (`{:.11e}` `.inp` serialization).
     let target_clmax_levels = [22.0_f64, 9.0_f64, 6.0_f64];
     let repetitions = 5usize;
-    let ccx_available = hainbuch_core::tolerance_scan::find_calculix_binary().is_some();
+    let ccx_bin = resolve_ccx_for_lab_test(
+        "bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timings",
+    );
+    let ccx_available = ccx_bin.is_some();
 
     let tmp_dir =
         std::env::temp_dir().join(format!("hainbuch_bench19_same_mesh_{}", std::process::id()));
@@ -1119,22 +1194,35 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
         );
 
         // Repeat Hainbuch Tet10 solve `repetitions` times on the exact same pre-built DiscreteTet10Problem
+        let rss_before_kib = current_process_rss_kib().unwrap_or(0);
         let mut hb_solve_times = Vec::with_capacity(repetitions);
         let mut hb_sol_opt = None;
+        let mut rss_peak_kib = rss_before_kib;
         for _ in 0..repetitions {
             let sol = solve_discrete_tet10_problem(&problem, &out.mesh, &ctx)
                 .expect("solve discrete Tet10");
             assert_eq!(sol.volume_mesh_sha256, problem.volume_mesh_sha256);
             assert_eq!(sol.discrete_bc_sha256, problem.discrete_bc_sha256);
             hb_solve_times.push(sol.result.solve_ms);
+            if let Some(rss_now) = current_process_rss_kib() {
+                rss_peak_kib = rss_peak_kib.max(rss_now);
+            }
             hb_sol_opt = Some(sol);
         }
+        let rss_delta_mib = (rss_peak_kib.saturating_sub(rss_before_kib)) as f64 / 1024.0;
         hb_solve_times.sort_by(|a, b| a.total_cmp(b));
         let hb_med_ms = percentile_sorted(&hb_solve_times, 0.50);
         let hb_p95_ms = percentile_sorted(&hb_solve_times, 0.95);
         let hb_sol = hb_sol_opt.expect("hb solution");
         assert!(hb_sol.result.equilibrium_error_rel < 1e-4);
         assert!(hb_sol.result.moment_equilibrium_error_rel < 1e-4);
+        assert!(
+            hb_sol.solver_stats.relative_residual.is_finite()
+                && hb_sol.solver_stats.relative_residual <= 1e-10,
+            "Linear residual on Bench19 L{} exceeded 1e-10: {:.3e}",
+            lvl_idx + 1,
+            hb_sol.solver_stats.relative_residual
+        );
 
         let hb_max_u = hb_sol.result.max_displacement_mm;
         let hb_tip_mean_ux = tip_vol_nodes
@@ -1323,12 +1411,25 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
                 ccx_ovh_med,
             );
             eprintln!(
-                "   -> L{} details: tip_max_ux HB={:.6} vs CCX={:.6} (d_tip_mean={:+.5}%), max_nodal_diff={:.3e} mm, HB_RF=[{:.3},{:.3},{:.3}] N, CCX_RF=[{:.3},{:.3},{:.3}] N, err_vs_Timoshenko HB={:+.3}% / CCX={:+.3}%",
+                "   -> L{} details: solver={} (threads={}, iters={}, lin_res={:.2e}, nnzL={}, fac_mem={:.1} MiB, asm={:.2}ms/lin={:.2}ms/post={:.2}ms), MomentEq={:.2e}, RSS_delta={:+.2} MiB (peak={:.1} MiB), tip_max_ux HB={:.6} vs CCX={:.6} (d_tip_mean={:+.5}%), max_nodal_diff={:.3e} mm ({:.5}%), HB_RF=[{:.3},{:.3},{:.3}] N, CCX_RF=[{:.3},{:.3},{:.3}] N, err_vs_Timoshenko HB={:+.3}% / CCX={:+.3}%",
                 lvl_idx + 1,
+                hb_sol.solver_stats.solver_name,
+                hb_sol.solver_stats.threads,
+                hb_sol.result.cg_iterations,
+                hb_sol.solver_stats.relative_residual,
+                hb_sol.solver_stats.nnz_l,
+                hb_sol.solver_stats.factor_memory_bytes as f64 / (1024.0 * 1024.0),
+                hb_sol.solver_stats.assembly_ms,
+                hb_sol.solver_stats.linear_solve_ms,
+                hb_sol.solver_stats.post_ms,
+                hb_sol.result.moment_equilibrium_error_rel,
+                rss_delta_mib,
+                rss_peak_kib as f64 / 1024.0,
                 hb_tip_max_ux,
                 ccx_tip_max_ux,
                 dtip_pct,
                 max_nodal_diff_mm,
+                max_nodal_diff_mm / ccx_max_u.max(1e-12) * 100.0,
                 hb_sol.result.reaction_force_n[0],
                 hb_sol.result.reaction_force_n[1],
                 hb_sol.result.reaction_force_n[2],
@@ -1444,6 +1545,516 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
     assert!(pillars.numerical_equilibrium_verified);
     assert_eq!(pillars.discretization_gci_verified, Some(true));
     assert!(!pillars.externally_physically_validated);
+}
+
+#[test]
+fn hainbuch_spannflansch_dn110_same_mesh_tet10_gt_3600_dofs_vs_calculix() {
+    use std::time::Instant;
+
+    let mut doc = PartDocument::sample_hainbuch_flange();
+    // Standard FEA defeaturing: suppress the cosmetic R1.0 mm all-edge fillet so Gmsh produces a
+    // clean quadratic Tet10 volume mesh in the 5k-15k DOF range with zero inverted curved elements,
+    // while retaining the full stepped Ø110/Ø64 flange, asymmetric keyway slot, Ø34 central bore,
+    // and 6x M10 bolt circle.
+    if let Some(last) = doc.features.last_mut() {
+        if matches!(last.kind, FeatureKind::Fillet { .. }) {
+            last.suppressed = true;
+        }
+    }
+    let out = doc.rebuild(0.25);
+    assert!(out.solid.is_some() && !out.geometry_stale);
+    let solid = out
+        .solid
+        .as_ref()
+        .expect("Hainbuch_Spannflansch_DN110 solid");
+    let ctx = JobContext::new();
+
+    // Realistic combined radial + axial load on clamping hub nose (TopY) with spindle flange fixed (BottomY)
+    let applied_force_n = [4_000.0_f64, -6_000.0_f64, 2_000.0_f64];
+    let applied_norm =
+        (applied_force_n[0].powi(2) + applied_force_n[1].powi(2) + applied_force_n[2].powi(2))
+            .sqrt();
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 12,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: applied_force_n,
+        ..FemConfig::default()
+    };
+
+    // Single-pass Gmsh Tet10 mesh targeting realistic 3D flange > 3,600 DOFs (5k-15k DOFs)
+    let clmax_mm = 12.0_f64;
+    let problem = build_discrete_tet10_problem(
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        &cfg,
+        Some(&out.tnp_registry),
+        Some(clmax_mm),
+        &ctx,
+    )
+    .expect("single-pass DiscreteTet10Problem build for Hainbuch_Spannflansch_DN110");
+
+    let num_elems = problem.tets.len();
+    let num_nodes = problem.node_coords.len();
+    let num_dofs = num_nodes * 3;
+    assert!(
+        num_dofs > 3_600,
+        "Realistic Hainbuch_Spannflansch_DN110 benchmark MUST exceed 3,600 DOFs (got {num_dofs})"
+    );
+
+    let ccx_bin = resolve_ccx_for_lab_test(
+        "hainbuch_spannflansch_dn110_same_mesh_tet10_gt_3600_dofs_vs_calculix",
+    );
+    let repetitions = 3usize;
+
+    let rss_before_kib = current_process_rss_kib().unwrap_or(0);
+    let mut rss_peak_kib = rss_before_kib;
+    let mut hb_solve_times = Vec::with_capacity(repetitions);
+    let mut hb_sol_opt = None;
+    for _ in 0..repetitions {
+        let sol = solve_discrete_tet10_problem(&problem, &out.mesh, &ctx)
+            .expect("solve Hainbuch_Spannflansch_DN110 Tet10");
+        assert_eq!(sol.volume_mesh_sha256, problem.volume_mesh_sha256);
+        assert_eq!(sol.discrete_bc_sha256, problem.discrete_bc_sha256);
+        hb_solve_times.push(sol.result.solve_ms);
+        if let Some(rss_now) = current_process_rss_kib() {
+            rss_peak_kib = rss_peak_kib.max(rss_now);
+        }
+        hb_sol_opt = Some(sol);
+    }
+    let rss_delta_mib = (rss_peak_kib.saturating_sub(rss_before_kib)) as f64 / 1024.0;
+    hb_solve_times.sort_by(|a, b| a.total_cmp(b));
+    let hb_med_ms = percentile_sorted(&hb_solve_times, 0.50);
+    let hb_p95_ms = percentile_sorted(&hb_solve_times, 0.95);
+    let hb_sol = hb_sol_opt.expect("hb flange solution");
+
+    assert_eq!(hb_sol.result.status, FemStatus::Valid);
+    assert!(hb_sol.result.equilibrium_error_rel < 1e-4);
+    assert!(hb_sol.result.moment_equilibrium_error_rel < 1e-4);
+    assert!(
+        hb_sol.solver_stats.relative_residual.is_finite()
+            && hb_sol.solver_stats.relative_residual <= 1e-10,
+        "Flange linear residual exceeded 1e-10: {:.3e}",
+        hb_sol.solver_stats.relative_residual
+    );
+
+    // Also verify graceful memory-budget-capped fallback to FlatCSR-IC0-PCG on the exact same
+    // 24k-DOF realistic Hainbuch part when direct factor budget is tightened!
+    let capped_ctx = ctx.with_resource_limits(None, Some(8 * 1024 * 1024));
+    let hb_pcg_sol = solve_discrete_tet10_problem(&problem, &out.mesh, &capped_ctx)
+        .expect("budget-capped FlatCSR-IC0-PCG fallback solve on Hainbuch_Spannflansch_DN110");
+    assert!(
+        hb_pcg_sol.solver_stats.solver_name.contains("PCG"),
+        "Tight 8 MiB budget must route to Flat-CSR PCG fallback, got {}",
+        hb_pcg_sol.solver_stats.solver_name
+    );
+    assert!(
+        hb_pcg_sol.solver_stats.relative_residual <= 1e-10,
+        "PCG fallback residual exceeded 1e-10: {:.3e}",
+        hb_pcg_sol.solver_stats.relative_residual
+    );
+    let max_direct_vs_pcg_mm = hb_sol
+        .nodal_displacements_mm
+        .iter()
+        .zip(&hb_pcg_sol.nodal_displacements_mm)
+        .map(|(a, b)| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_direct_vs_pcg_mm < 1e-9,
+        "Direct vs PCG fallback displacement diff too large: {max_direct_vs_pcg_mm:.3e} mm"
+    );
+
+    let hb_energy_mj = 0.5
+        * (0..num_nodes)
+            .map(|nid| {
+                let u = hb_sol.nodal_displacements_mm[nid];
+                problem.rhs[3 * nid] * u[0]
+                    + problem.rhs[3 * nid + 1] * u[1]
+                    + problem.rhs[3 * nid + 2] * u[2]
+            })
+            .sum::<f64>()
+            .abs();
+
+    eprintln!(
+        "\n=== REALISTIC HAINBUCH PART > 3,600 DOFs: Hainbuch_Spannflansch_DN110 (clmax={clmax_mm:.1} mm, F={applied_force_n:?} N, reps={repetitions}) ==="
+    );
+    eprintln!(
+        "Mesh: {num_elems} Tet10 elems | {num_nodes} nodes | {num_dofs} DOFs | mesh_sha={} | bc_sha={} | Gmsh={:.2} ms",
+        &problem.volume_mesh_sha256[..12],
+        &problem.discrete_bc_sha256[..12],
+        problem.meshing_ms
+    );
+    eprintln!(
+        "Hainbuch Direct: solver={} (threads={}, iters={}, lin_res={:.2e}, nnzL={}, fac_mem={:.1} MiB, asm={:.2}ms/lin={:.2}ms/post={:.2}ms) | med={hb_med_ms:.2} ms | p95={hb_p95_ms:.2} ms | max||u||={:.6} mm | U={hb_energy_mj:.6} mJ | ForceEq={:.2e} | MomentEq={:.2e} | RSS_delta={:+.2} MiB (peak={:.1} MiB)",
+        hb_sol.solver_stats.solver_name,
+        hb_sol.solver_stats.threads,
+        hb_sol.result.cg_iterations,
+        hb_sol.solver_stats.relative_residual,
+        hb_sol.solver_stats.nnz_l,
+        hb_sol.solver_stats.factor_memory_bytes as f64 / (1024.0 * 1024.0),
+        hb_sol.solver_stats.assembly_ms,
+        hb_sol.solver_stats.linear_solve_ms,
+        hb_sol.solver_stats.post_ms,
+        hb_sol.result.max_displacement_mm,
+        hb_sol.result.equilibrium_error_rel,
+        hb_sol.result.moment_equilibrium_error_rel,
+        rss_delta_mib,
+        rss_peak_kib as f64 / 1024.0
+    );
+    eprintln!(
+        "Hainbuch Budget-Capped Fallback: solver={} (iters={}, lin_res={:.2e}, solve_ms={:.2} ms, lin_ms={:.2} ms, mem={:.1} MiB, max_diff_vs_direct={max_direct_vs_pcg_mm:.2e} mm)",
+        hb_pcg_sol.solver_stats.solver_name,
+        hb_pcg_sol.solver_stats.iterations,
+        hb_pcg_sol.solver_stats.relative_residual,
+        hb_pcg_sol.result.solve_ms,
+        hb_pcg_sol.solver_stats.linear_solve_ms,
+        hb_pcg_sol.solver_stats.factor_memory_bytes as f64 / (1024.0 * 1024.0),
+    );
+
+    if let Some(_ccx_path) = ccx_bin {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hainbuch_flange_same_mesh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create flange temp dir");
+
+        let t_export = Instant::now();
+        let inp_src =
+            export_discrete_tet10_to_calculix_inp(&problem).expect("export flange C3D10 .inp");
+        assert!(inp_src.contains(&problem.volume_mesh_sha256));
+        assert!(inp_src.contains(&problem.discrete_bc_sha256));
+        let inp_path = tmp_dir.join("spannflansch_dn110_same.inp");
+        std::fs::write(&inp_path, inp_src.as_bytes()).expect("write flange .inp");
+        let export_write_ms = t_export.elapsed().as_secs_f64() * 1000.0;
+
+        let mut ccx_wall_times = Vec::with_capacity(repetitions);
+        let mut ccx_int_times = Vec::with_capacity(repetitions);
+        let mut ccx_overhead_times = Vec::with_capacity(repetitions);
+        let mut ccx_disp_map_opt = None;
+        let mut ccx_rf_opt = None;
+
+        for _ in 0..repetitions {
+            let t_wall = Instant::now();
+            let ccx = hainbuch_core::tolerance_scan::run_calculix_solver(&inp_path, 120)
+                .expect("run live ccx on Hainbuch_Spannflansch_DN110");
+            let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                ccx.converged && ccx.exit_code == 0,
+                "ccx failed on Hainbuch_Spannflansch_DN110: exit={}, tail={}",
+                ccx.exit_code,
+                ccx.stdout_tail
+            );
+
+            let t_parse = Instant::now();
+            let frd_txt =
+                std::fs::read_to_string(inp_path.with_extension("frd")).expect("read flange .frd");
+            let dat_txt =
+                std::fs::read_to_string(inp_path.with_extension("dat")).expect("read flange .dat");
+            let disp_map =
+                hainbuch_core::tolerance_scan::parse_calculix_frd_nodal_displacements(&frd_txt);
+            let rf_opt =
+                hainbuch_core::tolerance_scan::parse_calculix_dat_total_reaction_force(&dat_txt);
+            let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+            let internal_ms =
+                hainbuch_core::tolerance_scan::parse_calculix_stdout_total_time_s(&ccx.stdout_tail)
+                    .map(|s| s * 1000.0)
+                    .unwrap_or(wall_ms);
+            let proc_io_overhead_ms = (wall_ms - internal_ms).max(0.0) + export_write_ms + parse_ms;
+
+            ccx_wall_times.push(wall_ms);
+            ccx_int_times.push(internal_ms);
+            ccx_overhead_times.push(proc_io_overhead_ms);
+            ccx_disp_map_opt = Some(disp_map);
+            ccx_rf_opt = rf_opt;
+        }
+        ccx_wall_times.sort_by(|a, b| a.total_cmp(b));
+        ccx_int_times.sort_by(|a, b| a.total_cmp(b));
+        ccx_overhead_times.sort_by(|a, b| a.total_cmp(b));
+
+        let ccx_wall_med = percentile_sorted(&ccx_wall_times, 0.50);
+        let ccx_wall_p95 = percentile_sorted(&ccx_wall_times, 0.95);
+        let ccx_int_med = percentile_sorted(&ccx_int_times, 0.50);
+        let ccx_ovh_med = percentile_sorted(&ccx_overhead_times, 0.50);
+
+        let ccx_disp_map = ccx_disp_map_opt.expect("ccx flange disp");
+        assert_eq!(ccx_disp_map.len(), num_nodes);
+
+        let mut ccx_max_u = 0.0_f64;
+        let mut max_nodal_diff_mm = 0.0_f64;
+        let mut ccx_energy_sum = 0.0_f64;
+        for nid in 0..num_nodes {
+            let u_ccx = ccx_disp_map
+                .get(&(nid + 1))
+                .copied()
+                .expect("missing flange node in ccx .frd");
+            let d = (u_ccx[0].powi(2) + u_ccx[1].powi(2) + u_ccx[2].powi(2)).sqrt();
+            if d > ccx_max_u {
+                ccx_max_u = d;
+            }
+            let u_hb = hb_sol.nodal_displacements_mm[nid];
+            let diff = ((u_hb[0] - u_ccx[0]).powi(2)
+                + (u_hb[1] - u_ccx[1]).powi(2)
+                + (u_hb[2] - u_ccx[2]).powi(2))
+            .sqrt();
+            if diff > max_nodal_diff_mm {
+                max_nodal_diff_mm = diff;
+            }
+            ccx_energy_sum += problem.rhs[3 * nid] * u_ccx[0]
+                + problem.rhs[3 * nid + 1] * u_ccx[1]
+                + problem.rhs[3 * nid + 2] * u_ccx[2];
+        }
+        let ccx_energy_mj = 0.5 * ccx_energy_sum.abs();
+        let rf_ccx = ccx_rf_opt.expect("ccx flange total RF");
+        let ccx_force_eq = ((rf_ccx[0] + applied_force_n[0]).powi(2)
+            + (rf_ccx[1] + applied_force_n[1]).powi(2)
+            + (rf_ccx[2] + applied_force_n[2]).powi(2))
+        .sqrt()
+            / applied_norm;
+
+        let du_pct = (hb_sol.result.max_displacement_mm - ccx_max_u) / ccx_max_u * 100.0;
+        let denergy_pct = (hb_energy_mj - ccx_energy_mj) / ccx_energy_mj * 100.0;
+        let max_nodal_diff_pct = max_nodal_diff_mm / ccx_max_u.max(1e-12) * 100.0;
+
+        eprintln!(
+            "CalculiX: wall med={ccx_wall_med:.2} ms (p95={ccx_wall_p95:.2} ms) | int med={ccx_int_med:.2} ms | proc+IO={ccx_ovh_med:.2} ms | max||u||={ccx_max_u:.6} mm | U={ccx_energy_mj:.6} mJ | ForceEq={ccx_force_eq:.2e}"
+        );
+        eprintln!(
+            "Delta HB vs CCX: d_u={du_pct:+.5}% | max_nodal_diff={max_nodal_diff_mm:.3e} mm ({max_nodal_diff_pct:.5}%) | d_U={denergy_pct:+.5}% | HB_RF={:?} | CCX_RF={:?}",
+            hb_sol.result.reaction_force_n, rf_ccx
+        );
+
+        assert!(
+            du_pct.abs() < 0.05 && denergy_pct.abs() < 0.05 && max_nodal_diff_pct < 0.05,
+            "Same-mesh Hainbuch_Spannflansch_DN110 vs CalculiX discrepancy exceeded 0.05%: d_u={du_pct:+.5}%, max_nodal={max_nodal_diff_pct:.5}%, d_U={denergy_pct:+.5}%"
+        );
+        assert!(
+            ccx_force_eq < 1e-4,
+            "CalculiX force equilibrium residual too high on flange: {ccx_force_eq:.3e}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[test]
+fn bench_candidate_solver_architectures_gt_3600_dofs() {
+    use hainbuch_core::fem::assemble_discrete_tet10_linear_system;
+    use hainbuch_core::fem_direct::{
+        solve_flat_pcg_with_preconditioner, solve_sparse_cholesky_supernodal_spd,
+        PcgPreconditionerKind, SupernodalCholeskyFactor, DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+    };
+    use std::time::Instant;
+
+    let ctx = JobContext::new();
+    let beam_doc = build_bench19_doc();
+    let beam_out = beam_doc.rebuild(0.25);
+    let beam_solid = beam_out.solid.as_ref().expect("beam solid");
+    let beam_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 12,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [1_000.0, 0.0, 0.0],
+        ..FemConfig::default()
+    };
+
+    let mut flange_doc = PartDocument::sample_hainbuch_flange();
+    if let Some(last) = flange_doc.features.last_mut() {
+        if matches!(last.kind, FeatureKind::Fillet { .. }) {
+            last.suppressed = true;
+        }
+    }
+    let flange_out = flange_doc.rebuild(0.25);
+    let flange_solid = flange_out.solid.as_ref().expect("flange solid");
+    let flange_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 12,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [4_000.0, -6_000.0, 2_000.0],
+        ..FemConfig::default()
+    };
+
+    let cases = [
+        (
+            "Bench19-L1 (22mm)",
+            beam_solid,
+            &beam_out,
+            &beam_cfg,
+            22.0_f64,
+        ),
+        (
+            "Bench19-L2 (9mm)",
+            beam_solid,
+            &beam_out,
+            &beam_cfg,
+            9.0_f64,
+        ),
+        (
+            "Bench19-L3 (6mm)",
+            beam_solid,
+            &beam_out,
+            &beam_cfg,
+            6.0_f64,
+        ),
+        (
+            "Flange-DN110 (16mm)",
+            flange_solid,
+            &flange_out,
+            &flange_cfg,
+            16.0_f64,
+        ),
+        (
+            "Flange-DN110 (12mm)",
+            flange_solid,
+            &flange_out,
+            &flange_cfg,
+            12.0_f64,
+        ),
+    ];
+
+    eprintln!(
+        "\n=== CANDIDATE SOLVER ARCHITECTURE BENCHMARK (rel_tol = 1e-10, 1 thread, --release) ==="
+    );
+    for (name, solid, out, cfg, clmax) in cases {
+        let prob = build_discrete_tet10_problem(
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            cfg,
+            Some(&out.tnp_registry),
+            Some(clmax),
+            &ctx,
+        )
+        .expect("build problem");
+        let ndof = prob.node_coords.len() * 3;
+        let (k_csc, k_csr, rhs, asm_ms) =
+            assemble_discrete_tet10_linear_system(&prob).expect("assemble system");
+
+        // Compare ordering fill-in: RCM vs AMD
+        let t_rcm = Instant::now();
+        let perm_rcm = k_csc.rcm_permutation();
+        let ap_rcm = k_csc.permute(&perm_rcm);
+        let (_, _, nnz_rcm, flops_rcm) = ap_rcm.symbolic_etree_and_counts();
+        let rcm_ms = t_rcm.elapsed().as_secs_f64() * 1000.0;
+
+        let t_amd = Instant::now();
+        let perm_amd = k_csc.amd_permutation();
+        let ap_amd = k_csc.permute(&perm_amd);
+        let (_, _, nnz_amd, flops_amd) = ap_amd.symbolic_etree_and_counts();
+        let amd_ms = t_amd.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "\n--- {name}: {} elems, {} nodes, {ndof} DOFs | DirectCscAsm={asm_ms:.2} ms | RCM(nnzL={nnz_rcm}, flops={:.1}M, {rcm_ms:.1}ms) vs AMD(nnzL={nnz_amd}, flops={:.1}M, {amd_ms:.1}ms) ---",
+            prob.tets.len(),
+            prob.node_coords.len(),
+            flops_rcm / 1e6,
+            flops_amd / 1e6
+        );
+
+        // Candidate A1: Supernodal Cholesky (relax=0 vs relax=64 vs relax=128)
+        for relax in [0usize, 64, 128] {
+            let t0 = Instant::now();
+            let fac = SupernodalCholeskyFactor::factorize_with_options(
+                &k_csc,
+                DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+                relax,
+                128,
+                None,
+            )
+            .expect("supernodal factor");
+            let fac_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let u = fac.solve(&rhs);
+            let ku = k_csc.matvec(&u);
+            let mut r_sq = 0.0;
+            let mut b_sq = 0.0;
+            for i in 0..ndof {
+                let d = rhs[i] - ku[i];
+                r_sq += d * d;
+                b_sq += rhs[i] * rhs[i];
+            }
+            let rel0 = (r_sq / b_sq).sqrt();
+            let solve_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "  [Supernodal-LLT relax={relax:>3}] ord={} snodes={} maxW={} nnzL={} mem={:.1} MiB | factor={fac_ms:.2} ms + solve={solve_ms:.2} ms = {:.2} ms | rel0={rel0:.2e}",
+                fac.ordering_label,
+                fac.snode_col_start.len(),
+                fac.max_supernode_width,
+                fac.nnz_l,
+                fac.factor_bytes as f64 / (1024.0 * 1024.0),
+                fac_ms + solve_ms,
+            );
+        }
+
+        // Full solve_sparse_cholesky_supernodal_spd (with refinement)
+        let t_full = Instant::now();
+        let dir_out = solve_sparse_cholesky_supernodal_spd(
+            &k_csc,
+            &rhs,
+            DEFAULT_SUPERNODAL_DIRECT_MAX_BYTES,
+            1e-10,
+            None,
+        )
+        .expect("full supernodal solve");
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "  [Supernodal-LLT+IR] total={full_ms:.2} ms | ref_steps={} | rel_res={:.2e} | mem={:.1} MiB",
+            dir_out.refinement_steps,
+            dir_out.rel_residual,
+            dir_out.factor_bytes as f64 / (1024.0 * 1024.0)
+        );
+        assert!(
+            dir_out.rel_residual <= 1e-10,
+            "{name} Supernodal-LLT+IR residual exceeded 1e-10: {:.3e}",
+            dir_out.rel_residual
+        );
+
+        // Candidate B: Flat-CSR PCG variants at rel_tol = 1e-10
+        let max_it = ndof.clamp(4000, 16000);
+        for kind in [
+            PcgPreconditionerKind::Jacobi,
+            PcgPreconditionerKind::BlockJacobi3x3,
+            PcgPreconditionerKind::Ssor,
+            PcgPreconditionerKind::IncompleteCholesky0,
+        ] {
+            let t_pcg = Instant::now();
+            let out_p = solve_flat_pcg_with_preconditioner(&k_csr, &rhs, 1e-10, max_it, kind, None)
+                .unwrap_or_else(|e| panic!("{name} {} failed: {:?}", kind.label(), e));
+            let ms = t_pcg.elapsed().as_secs_f64() * 1000.0;
+            let max_du = out_p
+                .solution
+                .iter()
+                .zip(&dir_out.solution)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            eprintln!(
+                "  [{:<21}] total={ms:>7.2} ms | iters={:>5} | rel_res={:.2e} | mem={:.1} MiB | max|du|={max_du:.2e} mm",
+                out_p.preconditioner_label,
+                out_p.iterations,
+                out_p.rel_residual,
+                out_p.memory_bytes as f64 / (1024.0 * 1024.0),
+            );
+            assert!(
+                out_p.rel_residual <= 1e-10,
+                "{name} {} residual exceeded 1e-10: {:.3e}",
+                out_p.preconditioner_label,
+                out_p.rel_residual
+            );
+            assert!(
+                max_du < 1e-9,
+                "{name} {} max|du| vs Supernodal-LLT exceeded 1e-9 mm: {max_du:.3e}",
+                out_p.preconditioner_label
+            );
+        }
+    }
 }
 
 // ============================================================================

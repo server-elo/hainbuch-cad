@@ -2443,8 +2443,13 @@ fn mcp_cad_tolerance_scan_runs_live_ccx_when_installed() {
     );
     assert!(!outside.join("pwned_run.inp").exists());
 
-    // 3. Live ccx solve when CalculiX binary is installed
-    if hainbuch_core::tolerance_scan::find_calculix_binary().is_some() {
+    // 3. Live ccx solve (mandatory when HAINBUCH_REQUIRE_CCX=1; unmistakable optional skip notice otherwise)
+    if hainbuch_core::tolerance_scan::resolve_calculix_for_test(
+        "mcp_cad_tolerance_scan_runs_live_ccx_when_installed",
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+    .is_some()
+    {
         let solve = sess.call_tool(
             "cad_tolerance_scan",
             &json!({

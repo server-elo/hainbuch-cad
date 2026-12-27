@@ -14223,9 +14223,24 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             bool cyl_band_valid = false;
             double cyl_vmin = 0.0, cyl_vmax = 0.0;
 
+            // Topological & parametric degeneracy / periodicity metadata
+            size_t edge_count = 0;
+            size_t non_degen_edge_count = 0;
+            bool has_uv_bounds = false;
+            double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+            double uv_bbox_area = 0.0;
+            bool u_periodic = false;
+            double u_period = 0.0;
+            bool v_periodic = false;
+            double v_period = 0.0;
+            bool is_degenerate_face = false;
+            double real_bbox_diag = 0.0;
+
             uint64_t tri_count = 0;
             double tri_area_sum = 0.0;
             double wc_x = 0.0, wc_y = 0.0, wc_z = 0.0;
+            double max_tri_edge_mm = 0.0;
+            std::vector<uint32_t> tri_indices;
         };
 
         std::vector<FaceVerifyData> faces(static_cast<size_t>(n_faces) + 1);
@@ -14280,7 +14295,7 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             total_brep_area += fd.brep_area;
 
             const double area_diff = std::abs(mf.area_mm2 - fd.brep_area);
-            const double area_allow = std::max(2e-3 * std::max(fd.brep_area, mf.area_mm2), 1e-4);
+            const double area_allow = std::max(2e-3 * std::max(fd.brep_area, mf.area_mm2), 1e-9);
             if (area_diff > area_allow) {
                 return fail(
                     ufid,
@@ -14312,9 +14327,44 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
                     fd.bmax_x = x1; fd.bmax_y = y1; fd.bmax_z = z1;
                     fd.has_bbox = true;
                     const double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-                    fd.bbox_diag = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1.0);
+                    fd.real_bbox_diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    fd.bbox_diag = std::max(fd.real_bbox_diag, 1.0);
                 }
             }
+
+            // Count topological boundary edges vs non-degenerate edges & capture 2D UV bounds
+            for (TopExp_Explorer eexp(fd.face, TopAbs_EDGE); eexp.More(); eexp.Next()) {
+                ++fd.edge_count;
+                const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+                if (!BRep_Tool::Degenerated(te)) {
+                    ++fd.non_degen_edge_count;
+                }
+            }
+            {
+                double u0 = 0.0, u1 = 0.0, v0 = 0.0, v1 = 0.0;
+                BRepTools::UVBounds(fd.face, u0, u1, v0, v1);
+                if (std::isfinite(u0) && std::isfinite(u1) &&
+                    std::isfinite(v0) && std::isfinite(v1)) {
+                    fd.umin = std::min(u0, u1);
+                    fd.umax = std::max(u0, u1);
+                    fd.vmin = std::min(v0, v1);
+                    fd.vmax = std::max(v0, v1);
+                    fd.has_uv_bounds = true;
+                    fd.uv_bbox_area = (fd.umax - fd.umin) * (fd.vmax - fd.vmin);
+                }
+            }
+
+            // Exempt ONLY truly degenerate OCCT faces from triangle coverage:
+            //   - area <= 1e-12 mm^2, OR
+            //   - all boundary edges are BRep_Tool::Degenerated (with edge_count > 0), OR
+            //   - collapsed 2D UV bounding area <= 1e-18.
+            // Genuine positive-area micro-faces (e.g. 0.008 x 0.008 mm = 6.4e-5 mm^2) are NEVER exempted!
+            constexpr double kDegenerateFaceAreaMm2 = 1e-12;
+            constexpr double kDegenerateUvArea = 1e-18;
+            fd.is_degenerate_face =
+                (fd.brep_area <= kDegenerateFaceAreaMm2) ||
+                (fd.edge_count > 0 && fd.non_degen_edge_count == 0) ||
+                (fd.has_uv_bounds && fd.uv_bbox_area <= kDegenerateUvArea);
 
             BRepAdaptor_Surface surf(fd.face, Standard_True);
             switch (surf.GetType()) {
@@ -14422,6 +14472,31 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
                 }
                 if (!fd.raw_surf.IsNull()) {
                     fd.sas = new ShapeAnalysis_Surface(fd.raw_surf);
+                }
+            }
+
+            if (fd.surface_type == 1 || fd.surface_type == 2 || fd.surface_type == 3) {
+                fd.u_periodic = true;
+                fd.u_period = 2.0 * M_PI;
+            } else if (fd.surface_type == 4) {
+                fd.u_periodic = true;
+                fd.u_period = 2.0 * M_PI;
+                fd.v_periodic = true;
+                fd.v_period = 2.0 * M_PI;
+            } else if (fd.surface_type >= 5) {
+                if (surf.IsUPeriodic()) {
+                    const double up = surf.UPeriod();
+                    if (std::isfinite(up) && up > 1e-9) {
+                        fd.u_periodic = true;
+                        fd.u_period = up;
+                    }
+                }
+                if (surf.IsVPeriodic()) {
+                    const double vp = surf.VPeriod();
+                    if (std::isfinite(vp) && vp > 1e-9) {
+                        fd.v_periodic = true;
+                        fd.v_period = vp;
+                    }
                 }
             }
         }
@@ -14766,9 +14841,15 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             bool require_trim,
             double& out_dist,
             gp_Vec& out_normal,
-            bool& have_normal) -> bool {
+            bool& have_normal,
+            double* out_u = nullptr,
+            double* out_v = nullptr,
+            bool* out_have_uv = nullptr) -> bool {
             have_normal = false;
             out_dist = std::numeric_limits<double>::infinity();
+            if (out_have_uv != nullptr) {
+                *out_have_uv = false;
+            }
 
             if (fd.has_bbox) {
                 const double pad = tol + fd.face_tol + 1e-5;
@@ -14883,6 +14964,12 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
                 }
             }
 
+            if (have_uv && out_have_uv != nullptr) {
+                *out_have_uv = true;
+                if (out_u != nullptr) *out_u = u;
+                if (out_v != nullptr) *out_v = v;
+            }
+
             if (!std::isfinite(d_surf) || d_surf > tol) {
                 // For Plane/Cylinder/Sphere, ElSLib distance is globally exact lower bound -> immediate fail!
                 // For Cone/Torus/BSpline/Other, double-check with exact trimmed BRepExtrema before rejecting.
@@ -14958,6 +15045,10 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
         };
 
         // 2. EXHAUSTIVE EVERY-VERTEX verification (ALL 0..n_verts, ZERO sampling!)
+        //    Also cache exact natural 2D (u, v) per vertex for single-sheet 2D coverage checks.
+        std::vector<double> vert_u(n_verts, 0.0);
+        std::vector<double> vert_v(n_verts, 0.0);
+        std::vector<uint8_t> vert_has_uv(n_verts, 0);
         for (size_t vi = 0; vi < n_verts; ++vi) {
             const uint32_t fid = vert_face_ids[vi];
             if (fid == 0 || fid > static_cast<uint32_t>(n_faces)) {
@@ -14976,13 +15067,30 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             double dist = 0.0;
             gp_Vec surf_n;
             bool have_n = false;
-            if (!check_point_on_face(fd, gp_Pnt(px, py, pz), fd.eff_vertex_tol, true, dist, surf_n, have_n)) {
+            double vu = 0.0, vv = 0.0;
+            bool v_has_uv = false;
+            if (!check_point_on_face(
+                    fd,
+                    gp_Pnt(px, py, pz),
+                    fd.eff_vertex_tol,
+                    true,
+                    dist,
+                    surf_n,
+                    have_n,
+                    &vu,
+                    &vv,
+                    &v_has_uv)) {
                 return fail(
                     fid,
                     "Pre-Solve-Konsistenzfehler: RenderMesh-Vertex #" + std::to_string(vi) +
                         " auf Face #" + std::to_string(fid) + " weicht um " +
                         std::to_string(dist) + " mm (> " + std::to_string(fd.eff_vertex_tol) +
                         " mm) oder ausserhalb der Trimmgrenze vom BrepSolid ab.");
+            }
+            if (v_has_uv && std::isfinite(vu) && std::isfinite(vv)) {
+                vert_u[vi] = vu;
+                vert_v[vi] = vv;
+                vert_has_uv[vi] = 1;
             }
             if (std::isfinite(dist) && dist > out.max_vertex_error_mm) {
                 out.max_vertex_error_mm = dist;
@@ -14991,12 +15099,20 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
         }
 
         // 3. EXHAUSTIVE EVERY-TRIANGLE connectivity, orientation, interior/trim, and area check (ALL 0..n_tris!)
+        std::vector<double> tri_areas(n_tris, 0.0);
+        std::vector<double> tri_altitudes(n_tris, 0.0);
         for (size_t ti = 0; ti < n_tris; ++ti) {
             const uint32_t i0 = indices[ti * 3];
             const uint32_t i1 = indices[ti * 3 + 1];
             const uint32_t i2 = indices[ti * 3 + 2];
             if (i0 >= n_verts || i1 >= n_verts || i2 >= n_verts) {
                 return fail(0, "Pre-Solve-Konsistenzfehler: Dreiecksindex ausserhalb der Vertex-Grenzen bei Dreieck #" + std::to_string(ti) + ".");
+            }
+            if (i0 == i1 || i1 == i2 || i2 == i0) {
+                return fail(
+                    vert_face_ids[i0],
+                    "Pre-Solve-Konsistenzfehler: Degeneriertes Dreieck #" + std::to_string(ti) +
+                        " mit doppeltem Vertex-Index.");
             }
             const uint32_t f0 = vert_face_ids[i0];
             const uint32_t f1 = vert_face_ids[i1];
@@ -15015,6 +15131,7 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             }
 
             FaceVerifyData& fd = faces[static_cast<size_t>(f0)];
+            fd.tri_indices.push_back(static_cast<uint32_t>(ti));
             const gp_Pnt p0(world_xyz[i0 * 3], world_xyz[i0 * 3 + 1], world_xyz[i0 * 3 + 2]);
             const gp_Pnt p1(world_xyz[i1 * 3], world_xyz[i1 * 3 + 1], world_xyz[i1 * 3 + 2]);
             const gp_Pnt p2(world_xyz[i2 * 3], world_xyz[i2 * 3 + 1], world_xyz[i2 * 3 + 2]);
@@ -15027,6 +15144,7 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
 
             fd.tri_count += 1;
             if (std::isfinite(tri_area) && tri_area > 0.0) {
+                tri_areas[ti] = tri_area;
                 fd.tri_area_sum += tri_area;
                 const double cx = (p0.X() + p1.X() + p2.X()) / 3.0;
                 const double cy = (p0.Y() + p1.Y() + p2.Y()) / 3.0;
@@ -15036,8 +15154,12 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
                 fd.wc_z += tri_area * cz;
 
                 const double max_edge = std::max({p0.Distance(p1), p1.Distance(p2), p2.Distance(p0)});
+                if (std::isfinite(max_edge) && max_edge > fd.max_tri_edge_mm) {
+                    fd.max_tri_edge_mm = max_edge;
+                }
                 if (tri_area > 1e-12 && max_edge > 1e-9) {
                     const double altitude = area2 / max_edge;
+                    tri_altitudes[ti] = altitude;
                     const gp_Vec tri_n = cr * (1.0 / area2);
                     const gp_Pnt c_pt(cx, cy, cz);
 
@@ -15101,60 +15223,732 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
             out.checked_triangles += 1;
         }
 
-        // 4. EXHAUSTIVE EVERY-FACE triangle coverage & area consistency check (ALL 1..=n_faces, ZERO skips!)
-        const double area_eps = std::clamp(1e-6 * total_brep_area, 1e-8, 1e-4);
+        // Helper for periodic angle/parameter unwrapping into [ref - period/2, ref + period/2]
+        auto unwrap_near = [](double val, double ref, double period) -> double {
+            const double d = val - ref;
+            return ref + (d - period * std::round(d / period));
+        };
+
+        struct PosKey3d {
+            int64_t x = 0;
+            int64_t y = 0;
+            int64_t z = 0;
+            bool operator<(const PosKey3d& o) const {
+                if (x != o.x) return x < o.x;
+                if (y != o.y) return y < o.y;
+                return z < o.z;
+            }
+            bool operator==(const PosKey3d& o) const {
+                return x == o.x && y == o.y && z == o.z;
+            }
+            bool operator!=(const PosKey3d& o) const {
+                return !(*this == o);
+            }
+        };
+
+        struct Tri2d {
+            double u0 = 0.0, v0 = 0.0;
+            double u1 = 0.0, v1 = 0.0;
+            double u2 = 0.0, v2 = 0.0;
+            double umin = 0.0, umax = 0.0;
+            double vmin = 0.0, vmax = 0.0;
+            double uc = 0.0, vc = 0.0;
+            double inv_area2 = 0.0;
+            double abs_area2 = 0.0;
+            uint32_t orig_ti = 0;
+        };
+
+        // 4. EXHAUSTIVE EVERY-FACE triangle coverage, single-sheet manifold topology,
+        //    2D non-overlap, and deterministic interior domain coverage check (ALL 1..=n_faces!).
+        //
+        //    Mathematical guarantees & documented boundaries for cold external meshes:
+        //    (a) Degenerate-face exemption ONLY applies to truly degenerate OCCT faces
+        //        (area <= 1e-12 mm^2, all edges BRep_Tool::Degenerated, or UV bbox area <= 1e-18).
+        //        Every genuine positive-area micro-face (> 1e-12 mm^2) MUST have valid triangles.
+        //    (b) Per-face edge topology enforces single-sheet 2-manifoldness in BOTH vertex-index
+        //        space AND 1e-7 mm quantized 3D position space (<= 1 per directed half-edge,
+        //        <= 2 per undirected edge).
+        //    (c) Every non-sliver triangle is probed at 4 non-collinear interior barycentric points
+        //        in natural 2D (u, v) space (with periodic seam unwrapping & polar/apex quad
+        //        splitting); strict_hits >= 2 rejects overlapping/folded sheets at ANY scale.
+        //    (d) A 13x13 prime stratified offset grid across each face's 2D UV domain tests strictly-interior
+        //        B-Rep sample points (inset from curved boundary edges by chordal sag margin):
+        //        inclusive_hits == 0 rejects uncovered regions; strict_hits >= 2 rejects overlaps.
+        //    Residual boundary: on a curved face with NO overlapping triangles, a tiny missing hole
+        //    smaller than both 1/13 (~7.7%) of UV span AND the curved area tolerance could fall between grid
+        //    samples; authoritative coupled provenance provides exact bit-level SHA-256 binding.
+        (void)total_brep_area;
+        constexpr double kDegenerateFaceAreaMm2Check = 1e-12;
+        constexpr double kStrictBaryEps = 1e-3;
+        constexpr double kOuterBaryEps = 1e-3;
+        constexpr int kDomainGridN = 13;
+
         for (int fi = 1; fi <= n_faces; ++fi) {
             const uint32_t ufid = static_cast<uint32_t>(fi);
-            const FaceVerifyData& fd = faces[static_cast<size_t>(fi)];
+            FaceVerifyData& fd = faces[static_cast<size_t>(fi)];
             out.checked_faces += 1;
 
-            if (fd.brep_area > area_eps) {
-                if (fd.tri_count == 0) {
+            if (fd.is_degenerate_face) {
+                continue;
+            }
+
+            if (fd.tri_count == 0 || fd.tri_area_sum <= kDegenerateFaceAreaMm2Check) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: Nicht-degenerierte B-Rep Face #" + std::to_string(ufid) +
+                        " (Flaeche " + std::to_string(fd.brep_area) +
+                        " mm^2) besitzt keine gueltigen Dreiecke im RenderMesh (tri_count=" +
+                        std::to_string(fd.tri_count) + ", tri_area=" +
+                        std::to_string(fd.tri_area_sum) + " mm^2).");
+            }
+
+            const double rel_err = std::abs(fd.tri_area_sum - fd.brep_area) / fd.brep_area;
+            if (std::isfinite(rel_err) && rel_err > out.max_face_area_rel_error) {
+                out.max_face_area_rel_error = rel_err;
+            }
+            if (fd.is_planar) {
+                const double abs_diff = std::abs(fd.tri_area_sum - fd.brep_area);
+                const double abs_slack =
+                    (fd.brep_area >= 1e-2) ? 1e-3 : std::max(0.05 * fd.brep_area, 1e-11);
+                if (rel_err > 0.025 && abs_diff > abs_slack) {
                     return fail(
                         ufid,
-                        "Pre-Solve-Konsistenzfehler: B-Rep Face #" + std::to_string(ufid) +
-                            " (Flaeche " + std::to_string(fd.brep_area) +
-                            " mm^2) besitzt keine Dreiecke im RenderMesh.");
+                        "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf planarer Face #" +
+                            std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
+                            " mm^2) weicht von B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2) ab.");
                 }
-                const double rel_err = std::abs(fd.tri_area_sum - fd.brep_area) / fd.brep_area;
-                if (std::isfinite(rel_err) && rel_err > out.max_face_area_rel_error) {
-                    out.max_face_area_rel_error = rel_err;
+            } else {
+                const double abs_slack = std::min(1e-3, 0.15 * fd.brep_area);
+                const double lo = 0.70 * fd.brep_area - abs_slack;
+                const double hi = 1.15 * fd.brep_area + abs_slack;
+                if (fd.tri_area_sum < lo || fd.tri_area_sum > hi) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf gekruemmter Face #" +
+                            std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
+                            " mm^2) ist inkonsistent mit B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2).");
                 }
-                if (fd.is_planar) {
-                    const double abs_diff = std::abs(fd.tri_area_sum - fd.brep_area);
-                    if (rel_err > 0.025 && abs_diff > 1e-3) {
-                        return fail(
-                            ufid,
-                            "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf planarer Face #" +
-                                std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
-                                " mm^2) weicht von B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2) ab.");
+            }
+
+            if (fd.tri_area_sum > kDegenerateFaceAreaMm2Check) {
+                const gp_Pnt mesh_fc(
+                    fd.wc_x / fd.tri_area_sum,
+                    fd.wc_y / fd.tri_area_sum,
+                    fd.wc_z / fd.tri_area_sum);
+                const double fc_dist = mesh_fc.Distance(fd.brep_com);
+                const double fc_tol = fd.is_planar
+                    ? std::max(fd.face_coord_tol, 0.03 * fd.bbox_diag)
+                    : std::max(fd.face_coord_tol, 0.15 * fd.bbox_diag);
+                if (!std::isfinite(fc_dist) || fc_dist > fc_tol) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Dreiecks-Flaechenschwerpunkt auf Face #" +
+                            std::to_string(ufid) + " weicht um " + std::to_string(fc_dist) +
+                            " mm (> " + std::to_string(fc_tol) + " mm) vom B-Rep-Schwerpunkt ab.");
+                }
+            }
+
+            // 4a. Single-sheet 2D manifold edge topology check (vertex-index AND 3D quantized positions)
+            const size_t n_ft = fd.tri_indices.size();
+            std::vector<uint64_t> dir_idx_edges;
+            std::vector<uint64_t> undir_idx_edges;
+            dir_idx_edges.reserve(n_ft * 3);
+            undir_idx_edges.reserve(n_ft * 3);
+
+            std::vector<std::pair<PosKey3d, PosKey3d>> dir_pos_edges;
+            std::vector<std::pair<PosKey3d, PosKey3d>> undir_pos_edges;
+            dir_pos_edges.reserve(n_ft * 3);
+            undir_pos_edges.reserve(n_ft * 3);
+
+            const double origin_x = fd.has_bbox ? fd.bmin_x : 0.0;
+            const double origin_y = fd.has_bbox ? fd.bmin_y : 0.0;
+            const double origin_z = fd.has_bbox ? fd.bmin_z : 0.0;
+            auto make_pos_key = [&](uint32_t vi, PosKey3d& out_k) -> bool {
+                const double dx = world_xyz[static_cast<size_t>(vi) * 3] - origin_x;
+                const double dy = world_xyz[static_cast<size_t>(vi) * 3 + 1] - origin_y;
+                const double dz = world_xyz[static_cast<size_t>(vi) * 3 + 2] - origin_z;
+                if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+                    std::abs(dx) > 1e10 || std::abs(dy) > 1e10 || std::abs(dz) > 1e10) {
+                    return false;
+                }
+                out_k.x = static_cast<int64_t>(std::llround(dx * 1e7));
+                out_k.y = static_cast<int64_t>(std::llround(dy * 1e7));
+                out_k.z = static_cast<int64_t>(std::llround(dz * 1e7));
+                return true;
+            };
+
+            for (const uint32_t ti : fd.tri_indices) {
+                const uint32_t i0 = indices[static_cast<size_t>(ti) * 3];
+                const uint32_t i1 = indices[static_cast<size_t>(ti) * 3 + 1];
+                const uint32_t i2 = indices[static_cast<size_t>(ti) * 3 + 2];
+                const uint32_t e_pairs[3][2] = {{i0, i1}, {i1, i2}, {i2, i0}};
+                for (int ek = 0; ek < 3; ++ek) {
+                    const uint32_t a = e_pairs[ek][0];
+                    const uint32_t b = e_pairs[ek][1];
+                    dir_idx_edges.push_back((static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b));
+                    const uint32_t lo_i = std::min(a, b);
+                    const uint32_t hi_i = std::max(a, b);
+                    undir_idx_edges.push_back((static_cast<uint64_t>(lo_i) << 32) | static_cast<uint64_t>(hi_i));
+                }
+                if (tri_areas[ti] > kDegenerateFaceAreaMm2Check) {
+                    PosKey3d k0, k1, k2;
+                    if (make_pos_key(i0, k0) && make_pos_key(i1, k1) && make_pos_key(i2, k2)) {
+                        const std::pair<PosKey3d, PosKey3d> pe[3] = {{k0, k1}, {k1, k2}, {k2, k0}};
+                        for (int ek = 0; ek < 3; ++ek) {
+                            if (pe[ek].first != pe[ek].second) {
+                                dir_pos_edges.push_back(pe[ek]);
+                                if (pe[ek].first < pe[ek].second) {
+                                    undir_pos_edges.push_back({pe[ek].first, pe[ek].second});
+                                } else {
+                                    undir_pos_edges.push_back({pe[ek].second, pe[ek].first});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::sort(dir_idx_edges.begin(), dir_idx_edges.end());
+            for (size_t k = 1; k < dir_idx_edges.size(); ++k) {
+                if (dir_idx_edges[k] == dir_idx_edges[k - 1]) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Doppelte gerichtete Halbkante (duplizierte Dreiecksschicht) auf Face #" +
+                            std::to_string(ufid) + ".");
+                }
+            }
+            std::sort(undir_idx_edges.begin(), undir_idx_edges.end());
+            for (size_t k = 2; k < undir_idx_edges.size(); ++k) {
+                if (undir_idx_edges[k] == undir_idx_edges[k - 2]) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Nicht-manifaltige Kante mit >= 3 Dreiecken auf Face #" +
+                            std::to_string(ufid) + ".");
+                }
+            }
+            std::sort(dir_pos_edges.begin(), dir_pos_edges.end());
+            for (size_t k = 1; k < dir_pos_edges.size(); ++k) {
+                if (dir_pos_edges[k] == dir_pos_edges[k - 1]) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Doppelte gerichtete 3D-Halbkante (ueberlappende Vertex-Duplikate) auf Face #" +
+                            std::to_string(ufid) + ".");
+                }
+            }
+            std::sort(undir_pos_edges.begin(), undir_pos_edges.end());
+            for (size_t k = 2; k < undir_pos_edges.size(); ++k) {
+                if (undir_pos_edges[k] == undir_pos_edges[k - 2]) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Nicht-manifaltige 3D-Kante mit >= 3 Dreiecken auf Face #" +
+                            std::to_string(ufid) + ".");
+                }
+            }
+
+            // 4b. Map all face triangles into natural 2D (u, v) coordinates (with seam unwrap & polar/apex splitting)
+            std::vector<Tri2d> tris_2d;
+            tris_2d.reserve(n_ft + 16);
+
+            auto push_tri2d = [&](double u0, double v0, double u1, double v1, double u2, double v2, uint32_t orig_ti) {
+                if (!std::isfinite(u0) || !std::isfinite(v0) ||
+                    !std::isfinite(u1) || !std::isfinite(v1) ||
+                    !std::isfinite(u2) || !std::isfinite(v2)) {
+                    return;
+                }
+                if (fd.u_periodic) {
+                    u1 = unwrap_near(u1, u0, fd.u_period);
+                    u2 = unwrap_near(u2, u0, fd.u_period);
+                }
+                if (fd.v_periodic) {
+                    v1 = unwrap_near(v1, v0, fd.v_period);
+                    v2 = unwrap_near(v2, v0, fd.v_period);
+                }
+                const double area2 = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
+                const double abs_area2 = std::abs(area2);
+                if (!std::isfinite(abs_area2) || abs_area2 <= 1e-22) {
+                    return;
+                }
+                Tri2d t{};
+                t.u0 = u0; t.v0 = v0;
+                t.u1 = u1; t.v1 = v1;
+                t.u2 = u2; t.v2 = v2;
+                t.umin = std::min({u0, u1, u2});
+                t.umax = std::max({u0, u1, u2});
+                t.vmin = std::min({v0, v1, v2});
+                t.vmax = std::max({v0, v1, v2});
+                t.uc = (u0 + u1 + u2) / 3.0;
+                t.vc = (v0 + v1 + v2) / 3.0;
+                t.inv_area2 = 1.0 / area2;
+                t.abs_area2 = abs_area2;
+                t.orig_ti = orig_ti;
+                tris_2d.push_back(t);
+            };
+
+            const gp_Vec cone_ax = (fd.surface_type == 2) ? gp_Vec(fd.cone.Axis().Direction()) : gp_Vec(0.0, 0.0, 1.0);
+            const gp_Pnt cone_loc = (fd.surface_type == 2) ? fd.cone.Location() : gp_Pnt(0.0, 0.0, 0.0);
+            const double cone_apex_tol = std::max(1e-5, std::min(1e-3, 1e-4 * fd.bbox_diag));
+
+            for (const uint32_t ti : fd.tri_indices) {
+                if (tri_areas[ti] <= kDegenerateFaceAreaMm2Check) {
+                    continue;
+                }
+                const uint32_t idx[3] = {
+                    indices[static_cast<size_t>(ti) * 3],
+                    indices[static_cast<size_t>(ti) * 3 + 1],
+                    indices[static_cast<size_t>(ti) * 3 + 2]
+                };
+                if (!vert_has_uv[idx[0]] || !vert_has_uv[idx[1]] || !vert_has_uv[idx[2]]) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: 2D-Parameterprojektion (u, v) fuer Dreieck #" +
+                            std::to_string(ti) + " auf Face #" + std::to_string(ufid) + " nicht bestimmbar.");
+                }
+                const double us[3] = {vert_u[idx[0]], vert_u[idx[1]], vert_u[idx[2]]};
+                const double vs[3] = {vert_v[idx[0]], vert_v[idx[1]], vert_v[idx[2]]};
+
+                if (fd.surface_type == 3 || fd.surface_type == 2) {
+                    bool is_sing[3] = {false, false, false};
+                    int sing_count = 0;
+                    int sing_idx = -1;
+                    for (int k = 0; k < 3; ++k) {
+                        if (fd.surface_type == 3) {
+                            is_sing[k] = (std::cos(vs[k]) < 1e-4);
+                        } else {
+                            const gp_Pnt pk(
+                                world_xyz[static_cast<size_t>(idx[k]) * 3],
+                                world_xyz[static_cast<size_t>(idx[k]) * 3 + 1],
+                                world_xyz[static_cast<size_t>(idx[k]) * 3 + 2]);
+                            const gp_Vec rel(cone_loc, pk);
+                            const gp_Vec perp = rel - cone_ax * rel.Dot(cone_ax);
+                            is_sing[k] = (perp.Magnitude() <= cone_apex_tol);
+                        }
+                        if (is_sing[k]) {
+                            ++sing_count;
+                            sing_idx = k;
+                        }
+                    }
+                    if (sing_count >= 2) {
+                        continue;
+                    }
+                    if (sing_count == 1) {
+                        const int a = (sing_idx + 1) % 3;
+                        const int b = (sing_idx + 2) % 3;
+                        const double ua = us[a];
+                        const double ub = unwrap_near(us[b], ua, 2.0 * M_PI);
+                        const double v_sing = vs[sing_idx];
+                        push_tri2d(ua, v_sing, ua, vs[a], ub, vs[b], ti);
+                        push_tri2d(ua, v_sing, ub, vs[b], ub, v_sing, ti);
+                        continue;
+                    }
+                }
+                push_tri2d(us[0], vs[0], us[1], vs[1], us[2], vs[2], ti);
+            }
+
+            if (tris_2d.empty()) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: Keine nicht-degenerierten 2D-Dreiecke auf Face #" +
+                        std::to_string(ufid) + ".");
+            }
+
+            // Build uniform 2D grid acceleration structure for faces with > 24 triangles
+            const bool use_grid = (tris_2d.size() > 24);
+            int grid_n = 1;
+            double gu_min = 0.0, gu_span = 1.0;
+            double gv_min = 0.0, gv_span = 1.0;
+            std::vector<std::vector<uint32_t>> grid_cells;
+
+            auto mod_pos = [](double val, double period) -> double {
+                double m = std::fmod(val, period);
+                if (m < 0.0) m += period;
+                return m;
+            };
+            auto wrap_cell = [](int c, int n) -> int {
+                int r = c % n;
+                return (r < 0) ? (r + n) : r;
+            };
+
+            if (use_grid) {
+                grid_n = std::clamp(
+                    static_cast<int>(std::sqrt(static_cast<double>(tris_2d.size()))),
+                    4,
+                    32);
+                if (fd.u_periodic) {
+                    gu_min = 0.0;
+                    gu_span = fd.u_period;
+                } else {
+                    double lo = fd.has_uv_bounds ? fd.umin : tris_2d[0].umin;
+                    double hi = fd.has_uv_bounds ? fd.umax : tris_2d[0].umax;
+                    for (const auto& t : tris_2d) {
+                        if (t.umin < lo) lo = t.umin;
+                        if (t.umax > hi) hi = t.umax;
+                    }
+                    gu_min = lo;
+                    gu_span = std::max(hi - lo, 1e-9);
+                }
+                if (fd.v_periodic) {
+                    gv_min = 0.0;
+                    gv_span = fd.v_period;
+                } else {
+                    double lo = fd.has_uv_bounds ? fd.vmin : tris_2d[0].vmin;
+                    double hi = fd.has_uv_bounds ? fd.vmax : tris_2d[0].vmax;
+                    for (const auto& t : tris_2d) {
+                        if (t.vmin < lo) lo = t.vmin;
+                        if (t.vmax > hi) hi = t.vmax;
+                    }
+                    gv_min = lo;
+                    gv_span = std::max(hi - lo, 1e-9);
+                }
+                grid_cells.resize(static_cast<size_t>(grid_n * grid_n));
+                for (uint32_t k = 0; k < static_cast<uint32_t>(tris_2d.size()); ++k) {
+                    const Tri2d& t = tris_2d[k];
+                    const double pad_u = (t.umax - t.umin) * kOuterBaryEps + 1e-9;
+                    const double pad_v = (t.vmax - t.vmin) * kOuterBaryEps + 1e-9;
+                    int cu0 = 0, cu1 = grid_n - 1;
+                    if (fd.u_periodic) {
+                        if ((t.umax - t.umin) + 2.0 * pad_u < fd.u_period) {
+                            cu0 = static_cast<int>(std::floor((t.umin - pad_u) / fd.u_period * grid_n));
+                            cu1 = static_cast<int>(std::floor((t.umax + pad_u) / fd.u_period * grid_n));
+                            if (cu1 - cu0 >= grid_n) {
+                                cu0 = 0;
+                                cu1 = grid_n - 1;
+                            }
+                        }
+                    } else {
+                        cu0 = std::clamp(
+                            static_cast<int>(std::floor((t.umin - pad_u - gu_min) / gu_span * grid_n)),
+                            0,
+                            grid_n - 1);
+                        cu1 = std::clamp(
+                            static_cast<int>(std::floor((t.umax + pad_u - gu_min) / gu_span * grid_n)),
+                            0,
+                            grid_n - 1);
+                    }
+                    int cv0 = 0, cv1 = grid_n - 1;
+                    if (fd.v_periodic) {
+                        if ((t.vmax - t.vmin) + 2.0 * pad_v < fd.v_period) {
+                            cv0 = static_cast<int>(std::floor((t.vmin - pad_v) / fd.v_period * grid_n));
+                            cv1 = static_cast<int>(std::floor((t.vmax + pad_v) / fd.v_period * grid_n));
+                            if (cv1 - cv0 >= grid_n) {
+                                cv0 = 0;
+                                cv1 = grid_n - 1;
+                            }
+                        }
+                    } else {
+                        cv0 = std::clamp(
+                            static_cast<int>(std::floor((t.vmin - pad_v - gv_min) / gv_span * grid_n)),
+                            0,
+                            grid_n - 1);
+                        cv1 = std::clamp(
+                            static_cast<int>(std::floor((t.vmax + pad_v - gv_min) / gv_span * grid_n)),
+                            0,
+                            grid_n - 1);
+                    }
+                    for (int iu = cu0; iu <= cu1; ++iu) {
+                        const int wu = fd.u_periodic ? wrap_cell(iu, grid_n) : iu;
+                        for (int iv = cv0; iv <= cv1; ++iv) {
+                            const int wv = fd.v_periodic ? wrap_cell(iv, grid_n) : iv;
+                            grid_cells[static_cast<size_t>(wu * grid_n + wv)].push_back(k);
+                        }
+                    }
+                }
+            }
+
+            auto query_point_2d = [&](double uq, double vq, int& out_strict_hits, int& out_inclusive_hits) {
+                out_strict_hits = 0;
+                out_inclusive_hits = 0;
+                uint32_t first_strict_ti = std::numeric_limits<uint32_t>::max();
+                uint32_t first_incl_ti = std::numeric_limits<uint32_t>::max();
+
+                auto test_tri = [&](const Tri2d& t) -> bool {
+                    const double uw = fd.u_periodic ? unwrap_near(uq, t.uc, fd.u_period) : uq;
+                    const double vw = fd.v_periodic ? unwrap_near(vq, t.vc, fd.v_period) : vq;
+                    const double u_pad = (t.umax - t.umin) * kOuterBaryEps + 1e-12;
+                    const double v_pad = (t.vmax - t.vmin) * kOuterBaryEps + 1e-12;
+                    if (uw < t.umin - u_pad || uw > t.umax + u_pad ||
+                        vw < t.vmin - v_pad || vw > t.vmax + v_pad) {
+                        return false;
+                    }
+                    const double w0 = ((t.u1 - uw) * (t.v2 - vw) - (t.u2 - uw) * (t.v1 - vw)) * t.inv_area2;
+                    const double w1 = ((t.u2 - uw) * (t.v0 - vw) - (t.u0 - uw) * (t.v2 - vw)) * t.inv_area2;
+                    const double w2 = 1.0 - w0 - w1;
+                    if (w0 >= -kOuterBaryEps && w1 >= -kOuterBaryEps && w2 >= -kOuterBaryEps) {
+                        if (out_inclusive_hits == 0) {
+                            first_incl_ti = t.orig_ti;
+                            out_inclusive_hits = 1;
+                        } else if (t.orig_ti != first_incl_ti) {
+                            out_inclusive_hits = 2;
+                        }
+                        if (w0 > kStrictBaryEps && w1 > kStrictBaryEps && w2 > kStrictBaryEps) {
+                            if (out_strict_hits == 0) {
+                                first_strict_ti = t.orig_ti;
+                                out_strict_hits = 1;
+                            } else if (t.orig_ti != first_strict_ti) {
+                                out_strict_hits = 2;
+                                return true; // early-out on confirmed overlap
+                            }
+                        }
+                    }
+                    return false;
+                };
+
+                if (!use_grid) {
+                    for (const auto& t : tris_2d) {
+                        if (test_tri(t)) return;
                     }
                 } else {
-                    const double lo = 0.70 * fd.brep_area - 1e-3;
-                    const double hi = 1.15 * fd.brep_area + 1e-3;
-                    if (fd.tri_area_sum < lo || fd.tri_area_sum > hi) {
-                        return fail(
-                            ufid,
-                            "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf gekruemmter Face #" +
-                                std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
-                                " mm^2) ist inkonsistent mit B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2).");
+                    const int cu = fd.u_periodic
+                        ? wrap_cell(static_cast<int>(std::floor(mod_pos(uq, fd.u_period) / fd.u_period * grid_n)), grid_n)
+                        : std::clamp(static_cast<int>(std::floor((uq - gu_min) / gu_span * grid_n)), 0, grid_n - 1);
+                    const int cv = fd.v_periodic
+                        ? wrap_cell(static_cast<int>(std::floor(mod_pos(vq, fd.v_period) / fd.v_period * grid_n)), grid_n)
+                        : std::clamp(static_cast<int>(std::floor((vq - gv_min) / gv_span * grid_n)), 0, grid_n - 1);
+                    const auto& cell = grid_cells[static_cast<size_t>(cu * grid_n + cv)];
+                    for (const uint32_t k : cell) {
+                        if (test_tri(tris_2d[k])) return;
                     }
                 }
-                if (fd.tri_area_sum > 1e-12) {
-                    const gp_Pnt mesh_fc(
-                        fd.wc_x / fd.tri_area_sum,
-                        fd.wc_y / fd.tri_area_sum,
-                        fd.wc_z / fd.tri_area_sum);
-                    const double fc_dist = mesh_fc.Distance(fd.brep_com);
-                    const double fc_tol = fd.is_planar
-                        ? std::max(fd.face_coord_tol, 0.03 * fd.bbox_diag)
-                        : std::max(fd.face_coord_tol, 0.15 * fd.bbox_diag);
-                    if (!std::isfinite(fc_dist) || fc_dist > fc_tol) {
+            };
+
+            // 4c. Per-triangle 4-point interior non-overlap probe (deterministically catches
+            //     localized/shifted/differently-triangulated overlaps at ANY scale!)
+            const double min_probe_alt =
+                (fd.real_bbox_diag > 0.0) ? std::min(1e-3, 0.05 * fd.real_bbox_diag) : 1e-3;
+            const double min_probe_uv_area = 1e-12 * std::max(fd.uv_bbox_area, 1e-12);
+            static constexpr double kBaryProbes[4][3] = {
+                {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0},
+                {0.55, 0.225, 0.225},
+                {0.225, 0.55, 0.225},
+                {0.225, 0.225, 0.55},
+            };
+            for (const auto& t : tris_2d) {
+                if (t.abs_area2 <= min_probe_uv_area || tri_altitudes[t.orig_ti] <= min_probe_alt) {
+                    continue;
+                }
+                for (int pk = 0; pk < 4; ++pk) {
+                    const double b0 = kBaryProbes[pk][0];
+                    const double b1 = kBaryProbes[pk][1];
+                    const double b2 = kBaryProbes[pk][2];
+                    const double pu = b0 * t.u0 + b1 * t.u1 + b2 * t.u2;
+                    const double pv = b0 * t.v0 + b1 * t.v1 + b2 * t.v2;
+                    int strict_hits = 0;
+                    int incl_hits = 0;
+                    query_point_2d(pu, pv, strict_hits, incl_hits);
+                    if (strict_hits >= 2) {
                         return fail(
                             ufid,
-                            "Pre-Solve-Konsistenzfehler: Dreiecks-Flaechenschwerpunkt auf Face #" +
-                                std::to_string(ufid) + " weicht um " + std::to_string(fc_dist) +
-                                " mm (> " + std::to_string(fc_tol) + " mm) vom B-Rep-Schwerpunkt ab.");
+                            "Pre-Solve-Konsistenzfehler: Ueberlappende Dreiecke in 2D-Parameterflaeche auf Face #" +
+                                std::to_string(ufid) + " bei Dreieck #" + std::to_string(t.orig_ti) +
+                                " erkannt (strict_hits=" + std::to_string(strict_hits) + ").");
+                    }
+                }
+            }
+
+            // 4d. Deterministic stratified interior B-Rep domain coverage check (9x9 offset grid)
+            //     Catches uncovered regions (missing halves, strips, quadrants, corners) AND overlaps!
+            if (fd.has_uv_bounds && (fd.umax - fd.umin) > 1e-12 && (fd.vmax - fd.vmin) > 1e-12) {
+                const double u_span = fd.umax - fd.umin;
+                const double v_span = fd.vmax - fd.vmin;
+                const bool use_planar_fast = (fd.surface_type == 0 && ensure_planar_fast(fd));
+                const bool use_cyl_fast = (!use_planar_fast && fd.surface_type == 1 && ensure_cyl_band(fd));
+
+                // Precompute exact circle chordal-sag margins for fast planar faces
+                std::vector<double> planar_circle_margins;
+                double planar_line_margin = 0.0;
+                if (use_planar_fast) {
+                    planar_line_margin = std::min(
+                        0.05 * std::min(u_span, v_span),
+                        std::max(3.0 * fd.eff_vertex_tol, 1e-6));
+                    if (!fd.planar_circles.empty()) {
+                        planar_circle_margins.assign(fd.planar_circles.size(), 0.0);
+                        std::vector<double> max_chord_on_circle(fd.planar_circles.size(), 0.0);
+                        for (const uint32_t ti : fd.tri_indices) {
+                            const uint32_t v_idx[3] = {
+                                indices[static_cast<size_t>(ti) * 3],
+                                indices[static_cast<size_t>(ti) * 3 + 1],
+                                indices[static_cast<size_t>(ti) * 3 + 2]
+                            };
+                            for (int ek = 0; ek < 3; ++ek) {
+                                const uint32_t ia = v_idx[ek];
+                                const uint32_t ib = v_idx[(ek + 1) % 3];
+                                const double ua = vert_u[ia], va = vert_v[ia];
+                                const double ub = vert_u[ib], vb = vert_v[ib];
+                                const double elen = std::hypot(ub - ua, vb - va);
+                                for (size_t ci = 0; ci < fd.planar_circles.size(); ++ci) {
+                                    const auto& c = fd.planar_circles[ci];
+                                    const double on_tol = std::max(4.0 * fd.eff_vertex_tol, 1e-2);
+                                    const double da = std::abs(std::hypot(ua - c.cu, va - c.cv) - c.r);
+                                    const double db = std::abs(std::hypot(ub - c.cu, vb - c.cv) - c.r);
+                                    if (da <= on_tol && db <= on_tol && elen > max_chord_on_circle[ci]) {
+                                        max_chord_on_circle[ci] = elen;
+                                    }
+                                }
+                            }
+                        }
+                        for (size_t ci = 0; ci < fd.planar_circles.size(); ++ci) {
+                            const double r = fd.planar_circles[ci].r;
+                            const double ch = max_chord_on_circle[ci];
+                            double sag = 0.0;
+                            if (ch > 0.0 && ch < 2.0 * r) {
+                                sag = r - std::sqrt(std::max(0.0, r * r - 0.25 * ch * ch));
+                            }
+                            planar_circle_margins[ci] = std::min(
+                                std::min(0.20 * r, 1.5),
+                                std::max(3.0 * fd.eff_vertex_tol, 1.5 * sag + 2.0 * fd.eff_vertex_tol));
+                        }
+                    }
+                }
+
+                // Precompute UV inset margins for general BRepTopAdaptor_FClass2d faces
+                double gen_du_margin = 0.0;
+                double gen_dv_margin = 0.0;
+                if (!use_planar_fast && !use_cyl_fast) {
+                    const double phys_sag = std::min(
+                        0.5,
+                        std::max(3.0 * fd.eff_vertex_tol, 0.06 * fd.max_tri_edge_mm));
+                    double du_scale = 1.0;
+                    double dv_scale = 1.0;
+                    if (fd.surface_type == 1) {
+                        du_scale = std::max(fd.cyl.Radius(), 1e-3);
+                        dv_scale = 1.0;
+                    } else if (fd.surface_type == 2) {
+                        const double v_mid = 0.5 * (fd.vmin + fd.vmax);
+                        const double r_mid = std::abs(
+                            fd.cone.RefRadius() + v_mid * std::sin(fd.cone.SemiAngle()));
+                        du_scale = std::max(r_mid, 1e-3);
+                        dv_scale = 1.0;
+                    } else if (fd.surface_type == 3) {
+                        const double r = std::max(fd.sph.Radius(), 1e-3);
+                        du_scale = r;
+                        dv_scale = r;
+                    } else if (fd.surface_type == 4) {
+                        du_scale = std::max(fd.tor.MajorRadius(), 1e-3);
+                        dv_scale = std::max(fd.tor.MinorRadius(), 1e-3);
+                    } else if (fd.surface_type >= 5 && !fd.raw_surf.IsNull()) {
+                        try {
+                            gp_Pnt qp;
+                            gp_Vec d1u, d1v;
+                            fd.raw_surf->D1(0.5 * (fd.umin + fd.umax), 0.5 * (fd.vmin + fd.vmax), qp, d1u, d1v);
+                            const double mu = d1u.Magnitude();
+                            const double mv = d1v.Magnitude();
+                            if (std::isfinite(mu) && mu > 1e-6) du_scale = mu;
+                            if (std::isfinite(mv) && mv > 1e-6) dv_scale = mv;
+                        } catch (const Standard_Failure&) {
+                        }
+                    }
+                    gen_du_margin = std::clamp(phys_sag / du_scale, 1e-6 * u_span, 0.12 * u_span);
+                    gen_dv_margin = std::clamp(phys_sag / dv_scale, 1e-6 * v_span, 0.12 * v_span);
+                }
+
+                auto is_strictly_interior_brep_uv = [&](double su, double sv, bool require_inset) -> bool {
+                    if (use_planar_fast) {
+                        if (classify_planar_fast(fd, su, sv, 0.0) == 0) {
+                            return false;
+                        }
+                        if (!require_inset) {
+                            return true;
+                        }
+                        for (size_t ci = 0; ci < fd.planar_circles.size(); ++ci) {
+                            const auto& c = fd.planar_circles[ci];
+                            const double d = std::hypot(su - c.cu, sv - c.cv);
+                            if (std::abs(d - c.r) <= planar_circle_margins[ci]) {
+                                return false;
+                            }
+                        }
+                        const double lm2 = planar_line_margin * planar_line_margin;
+                        for (const auto& loop : fd.planar_poly_loops) {
+                            for (const auto& s : loop) {
+                                const double dx = s.u1 - s.u0;
+                                const double dy = s.v1 - s.v0;
+                                const double l2 = dx * dx + dy * dy;
+                                double t = 0.0;
+                                if (l2 > 1e-24) {
+                                    t = std::clamp(((su - s.u0) * dx + (sv - s.v0) * dy) / l2, 0.0, 1.0);
+                                }
+                                const double qu = s.u0 + t * dx;
+                                const double qv = s.v0 + t * dy;
+                                const double d2 = (su - qu) * (su - qu) + (sv - qv) * (sv - qv);
+                                if (d2 <= lm2) {
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    if (use_cyl_fast) {
+                        const double vm = require_inset
+                            ? std::min(0.05 * (fd.cyl_vmax - fd.cyl_vmin), std::max(3.0 * fd.eff_vertex_tol, 1e-6))
+                            : 0.0;
+                        return (sv > fd.cyl_vmin + vm) && (sv < fd.cyl_vmax - vm);
+                    }
+                    BRepTopAdaptor_FClass2d* fcls = ensure_fclass(fd);
+                    if (fcls == nullptr) {
+                        return false;
+                    }
+                    auto classify_uv = [&](double u_test, double v_test) -> bool {
+                        try {
+                            if (fd.u_periodic && u_span >= fd.u_period - 1e-4) {
+                                u_test = fd.umin + mod_pos(u_test - fd.umin, fd.u_period);
+                            }
+                            if (fd.v_periodic && v_span >= fd.v_period - 1e-4) {
+                                v_test = fd.vmin + mod_pos(v_test - fd.vmin, fd.v_period);
+                            }
+                            const TopAbs_State st = fcls->Perform(gp_Pnt2d(u_test, v_test), Standard_True);
+                            return (st == TopAbs_IN);
+                        } catch (const Standard_Failure&) {
+                            return false;
+                        }
+                    };
+                    if (!classify_uv(su, sv)) {
+                        return false;
+                    }
+                    if (!require_inset) {
+                        return true;
+                    }
+                    // For spheres/cones, stay clear of singular pole/apex boundaries when testing uncovered hits
+                    if (fd.surface_type == 3 && std::cos(sv) < 0.05) {
+                        return false;
+                    }
+                    if (fd.surface_type == 2) {
+                        const double r_here = std::abs(
+                            fd.cone.RefRadius() + sv * std::sin(fd.cone.SemiAngle()));
+                        if (r_here <= 5.0 * cone_apex_tol) {
+                            return false;
+                        }
+                    }
+                    // Check 4 UV neighbor offsets to stay safely inside curved trim chords
+                    return classify_uv(su + gen_du_margin, sv) &&
+                           classify_uv(su - gen_du_margin, sv) &&
+                           classify_uv(su, sv + gen_dv_margin) &&
+                           classify_uv(su, sv - gen_dv_margin);
+                };
+
+                for (int iu = 0; iu < kDomainGridN; ++iu) {
+                    const double fu = (static_cast<double>(iu) + 0.371) / static_cast<double>(kDomainGridN);
+                    const double su = fd.umin + fu * u_span;
+                    for (int iv = 0; iv < kDomainGridN; ++iv) {
+                        const double fv = (static_cast<double>(iv) + 0.619) / static_cast<double>(kDomainGridN);
+                        const double sv = fd.vmin + fv * v_span;
+
+                        int strict_hits = 0;
+                        int incl_hits = 0;
+                        query_point_2d(su, sv, strict_hits, incl_hits);
+
+                        if (strict_hits >= 2) {
+                            if (is_strictly_interior_brep_uv(su, sv, false)) {
+                                return fail(
+                                    ufid,
+                                    "Pre-Solve-Konsistenzfehler: Ueberlappende Dreiecksabdeckung im 2D-Innenbereich von Face #" +
+                                        std::to_string(ufid) + " (strict_hits=" + std::to_string(strict_hits) + ").");
+                            }
+                        } else if (incl_hits == 0) {
+                            if (is_strictly_interior_brep_uv(su, sv, true)) {
+                                return fail(
+                                    ufid,
+                                    "Pre-Solve-Konsistenzfehler: Unbedeckter Innenbereich auf Face #" +
+                                        std::to_string(ufid) + " (0 Dreiecke bei gueltigem B-Rep-Innenpunkt).");
+                            }
+                        }
                     }
                 }
             }

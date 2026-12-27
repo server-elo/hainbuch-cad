@@ -1987,8 +1987,13 @@ mod tests {
         );
         assert!(ws.join("asm_multibody.inp").is_file());
 
-        // 4. Live --run-ccx solve when CalculiX binary is installed
-        if hainbuch_core::tolerance_scan::find_calculix_binary().is_some() {
+        // 4. Live --run-ccx solve (mandatory when HAINBUCH_REQUIRE_CCX=1; unmistakable optional skip notice otherwise)
+        if hainbuch_core::tolerance_scan::resolve_calculix_for_test(
+            "cli_tolerance_scan_runs_and_enforces_workspace_sandbox",
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .is_some()
+        {
             let ccx_res = run_tolerance_scan_command(
                 &svec(&[
                     "tolerance-scan",
