@@ -1263,6 +1263,26 @@ impl EngineeringEvidenceGraph {
                     limiting.push(format!("{aid}: fehlender Evidenzknoten"));
                 }
             }
+            if let Some(ref clamp_art) = self.artifacts.clamping {
+                let rep = &clamp_art.result;
+                if !rep.worst_case_passed
+                    || !rep.worst_case_grip_passed
+                    || !rep.worst_case_crush_passed
+                    || !rep.worst_case_force_limit_passed
+                    || rep.rss_pass_but_worst_case_fail
+                {
+                    verdicts.push(VerificationVerdict::Fail);
+                    let msg = format!(
+                        "{NODE_CLAMPING}: CLAMPING_WORST_CASE_FAILED (S_grip_wc={:.2}, S_grip_rss={:.2}, S_crush_wc={:.2})",
+                        rep.worst_case_grip_safety_factor,
+                        rep.gum_rss_grip_safety_factor,
+                        rep.worst_case_crush_safety_factor
+                    );
+                    if !limiting.iter().any(|l| l.starts_with(NODE_CLAMPING)) {
+                        limiting.push(msg);
+                    }
+                }
+            }
             if let Some(ref bc_err) = fem_bc_fingerprint_error {
                 verdicts.push(VerificationVerdict::SolverError);
                 limiting.push(format!(
@@ -1879,6 +1899,26 @@ impl EngineeringEvidenceGraph {
                 limiting.push(format!("{aid}: fehlender Evidenzknoten"));
             }
         }
+        if let Some(ref clamp_art) = self.artifacts.clamping {
+            let rep = &clamp_art.result;
+            if !rep.worst_case_passed
+                || !rep.worst_case_grip_passed
+                || !rep.worst_case_crush_passed
+                || !rep.worst_case_force_limit_passed
+                || rep.rss_pass_but_worst_case_fail
+            {
+                verdicts.push(VerificationVerdict::Fail);
+                let msg = format!(
+                    "{NODE_CLAMPING}: CLAMPING_WORST_CASE_FAILED (S_grip_wc={:.2}, S_grip_rss={:.2}, S_crush_wc={:.2})",
+                    rep.worst_case_grip_safety_factor,
+                    rep.gum_rss_grip_safety_factor,
+                    rep.worst_case_crush_safety_factor
+                );
+                if !limiting.iter().any(|l| l.starts_with(NODE_CLAMPING)) {
+                    limiting.push(msg);
+                }
+            }
+        }
         let overall_verdict = if verdicts.contains(&VerificationVerdict::SolverError) {
             VerificationVerdict::SolverError
         } else if verdicts.contains(&VerificationVerdict::Fail) {
@@ -2150,6 +2190,26 @@ impl EngineeringEvidenceGraph {
                 limiting.push(format!("{aid}: fehlender Evidenzknoten"));
             }
         }
+        if let Some(ref clamp_art) = self.artifacts.clamping {
+            let rep = &clamp_art.result;
+            if !rep.worst_case_passed
+                || !rep.worst_case_grip_passed
+                || !rep.worst_case_crush_passed
+                || !rep.worst_case_force_limit_passed
+                || rep.rss_pass_but_worst_case_fail
+            {
+                verdicts.push(VerificationVerdict::Fail);
+                let msg = format!(
+                    "{NODE_CLAMPING}: CLAMPING_WORST_CASE_FAILED (S_grip_wc={:.2}, S_grip_rss={:.2}, S_crush_wc={:.2})",
+                    rep.worst_case_grip_safety_factor,
+                    rep.gum_rss_grip_safety_factor,
+                    rep.worst_case_crush_safety_factor
+                );
+                if !limiting.iter().any(|l| l.starts_with(NODE_CLAMPING)) {
+                    limiting.push(msg);
+                }
+            }
+        }
         let overall = if verdicts.contains(&VerificationVerdict::SolverError) {
             VerificationVerdict::SolverError
         } else if verdicts.contains(&VerificationVerdict::Fail) {
@@ -2218,7 +2278,7 @@ impl EngineeringEvidenceGraph {
             || policy_report
                 .violations
                 .iter()
-                .any(|v| v.code == "PHYSICAL_TEST_FAILED")
+                .any(|v| v.code == "PHYSICAL_TEST_FAILED" || v.code == "CLAMPING_WORST_CASE_FAILED")
         {
             VerificationVerdict::Fail
         } else if !policy_report.compliant || !self.release_allowed {
@@ -2775,6 +2835,86 @@ impl EngineeringEvidenceGraph {
                                 });
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Defense-in-depth fail-closed audit on NODE_CLAMPING artifact:
+        // Enforce deterministic simultaneous worst-case safety directly against the stored
+        // `ClampingAnalysisReport` even if a caller manually crafts or tampers a clamping report
+        // with `verdict = Pass` / `passed = true` while `!worst_case_passed` (or strips worst-case data)!
+        match self.artifacts.clamping.as_ref() {
+            None => {
+                violations.push(PolicyViolation {
+                    node_id: NODE_CLAMPING.into(),
+                    code: "CLAMPING_WORST_CASE_UNVERIFIED".into(),
+                    message_de: "ClampingAnalysisReport-Artefakt fehlt — deterministische simultane Worst-Case-Spannsicherheit ist nicht verifiziert (fail-closed).".into(),
+                });
+            }
+            Some(clamp_art) => {
+                let rep = &clamp_art.result;
+                let wc_populated = !rep.worst_case_grip_corner.label.is_empty()
+                    && !rep.worst_case_crush_corner.label.is_empty()
+                    && rep.worst_case_grip_safety_factor.is_finite()
+                    && rep.worst_case_crush_safety_factor.is_finite()
+                    && rep.worst_case_min_radial_force_n.is_finite()
+                    && rep.worst_case_required_radial_force_n.is_finite()
+                    && rep.worst_case_static_radial_force_n.is_finite()
+                    && rep.worst_case_grip_safety_factor >= 0.0
+                    && rep.worst_case_crush_safety_factor >= 0.0
+                    && rep.worst_case_min_radial_force_n >= 0.0
+                    && rep.worst_case_static_radial_force_n >= 0.0;
+                if !wc_populated {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_CLAMPING.into(),
+                        code: "CLAMPING_WORST_CASE_UNVERIFIED".into(),
+                        message_de: "ClampingAnalysisReport enthaelt keine vollstaendigen, endlichen deterministischen Worst-Case-Eckfallgrenzen (fail-closed blockiert).".into(),
+                    });
+                } else {
+                    let mfr_force_exceeded = self
+                        .manufacturer_spec
+                        .as_ref()
+                        .and_then(|s| s.max_clamping_force_n)
+                        .is_some_and(|fmax| rep.worst_case_static_radial_force_n > fmax.0 + 1e-6);
+                    let metric_wc_failed = self
+                        .nodes
+                        .get(NODE_CLAMPING)
+                        .and_then(|n| n.key_metrics.get("worst_case_passed"))
+                        .is_some_and(|&v| v < 0.5);
+                    let wc_failed = !rep.worst_case_passed
+                        || !rep.worst_case_grip_passed
+                        || !rep.worst_case_crush_passed
+                        || !rep.worst_case_force_limit_passed
+                        || rep.rss_pass_but_worst_case_fail
+                        || rep.operating_envelope.manufacturer_limit_exceeded
+                        || mfr_force_exceeded
+                        || metric_wc_failed;
+                    if wc_failed {
+                        let tamper_note = if rep.verdict == ClampingVerdict::Pass || rep.passed {
+                            " [WIDERSPRUCH: report.verdict=Pass trotz !worst_case_passed]"
+                        } else {
+                            ""
+                        };
+                        let rss_note = if rep.rss_pass_but_worst_case_fail {
+                            " (statistisches GUM-RSS PASS ersetzt keinen deterministischen Worst-Case-Nachweis!)"
+                        } else {
+                            ""
+                        };
+                        violations.push(PolicyViolation {
+                            node_id: NODE_CLAMPING.into(),
+                            code: "CLAMPING_WORST_CASE_FAILED".into(),
+                            message_de: format!(
+                                "Deterministische simultane Worst-Case-Spannsicherheit nicht erfuellt{tamper_note}{rss_note}: S_grip_wc={:.2} (GUM-RSS {:.2}, passed={}), S_crush_wc={:.2} (passed={}), Kraftlimit_ok={}, F_r_wc_max={:.0} N.",
+                                rep.worst_case_grip_safety_factor,
+                                rep.gum_rss_grip_safety_factor,
+                                rep.worst_case_grip_passed,
+                                rep.worst_case_crush_safety_factor,
+                                rep.worst_case_crush_passed,
+                                rep.worst_case_force_limit_passed && !mfr_force_exceeded,
+                                rep.worst_case_static_radial_force_n
+                            ),
+                        });
                     }
                 }
             }
@@ -4003,6 +4143,248 @@ mod tests {
             }),
             "Injected inverted elements must emit FEM_MESH_QUALITY_FAILED: {:?}",
             dec_inv.policy_report.violations
+        );
+    }
+
+    #[test]
+    fn repro_baseline_evidence_rss_pass_worst_case_fail_blocks_release() {
+        let (doc, build) = build_test_sym_chuck_doc();
+        // 1. Grip-limited RSS-Pass / Simultaneous Worst-Case Fail scenario:
+        let sc_grip = EngineeringScenario {
+            operating_rpm: Rpm(6_000.0),
+            manufacturer_max_rpm: Some(Rpm(8_000.0)),
+            axial_draw_force: crate::engineering::ForceN(35_000.0),
+            cone_half_angle_deg: 15.0,
+            cutting_torque: crate::engineering::TorqueNm(112.0),
+            axial_cutting_force: crate::engineering::ForceN(1_500.0),
+            workpiece_od: crate::engineering::LengthMm(40.0),
+            workpiece_id: crate::engineering::LengthMm(0.0),
+            workpiece_material: MaterialKind::AlloySteel42CrMo4,
+            workpiece_friction_mu: 0.20,
+            friction_uncertainty_pct: 25.0,
+            ..EngineeringScenario::default()
+        };
+        let graph_grip = EngineeringEvidenceGraph::build(&doc, &build, &sc_grip);
+        let clamp_art = graph_grip
+            .artifacts
+            .clamping
+            .as_ref()
+            .expect("clamping artifact");
+        let rep = &clamp_art.result;
+        eprintln!(
+            "[REPRO EVID GRIP] SF_nom={:.4} | SF_gum_rss={:.4} | SF_wc={:.4} | node_verdict={:?} | release_allowed={}",
+            rep.operating_point.grip_safety_factor,
+            rep.gum_rss_grip_safety_factor,
+            rep.worst_case_grip_safety_factor,
+            graph_grip.nodes[NODE_CLAMPING].verdict,
+            graph_grip.release_allowed
+        );
+        assert!(rep.operating_point.grip_safety_factor >= 2.0);
+        assert!(rep.gum_rss_grip_safety_factor >= 2.0);
+        assert_eq!(rep.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(rep.worst_case_grip_safety_factor < 2.0);
+        assert!(!rep.worst_case_passed);
+        assert!(rep.rss_pass_but_worst_case_fail);
+        assert_eq!(
+            graph_grip.nodes[NODE_CLAMPING].verdict,
+            VerificationVerdict::Fail,
+            "Evidence clamping node MUST fail when simultaneous worst-case grip fails despite GUM-RSS pass"
+        );
+        assert_eq!(
+            graph_grip.nodes[NODE_CLAMPING].validation,
+            ValidationLevel::IndependentlyBenchmarked,
+            "Software clamping must never self-promote to PhysicallyValidated"
+        );
+        assert!(
+            !graph_grip.release_allowed,
+            "Evidence release_allowed MUST be false when deterministic simultaneous worst-case grip fails"
+        );
+        // Verify metrics surface BOTH statistical GUM-RSS and deterministic worst-case explicitly
+        let m_grip = &graph_grip.nodes[NODE_CLAMPING].key_metrics;
+        assert!(
+            (m_grip["gum_rss_grip_safety_factor"] - rep.gum_rss_grip_safety_factor).abs() < 1e-12
+        );
+        assert!(
+            (m_grip["worst_case_grip_safety_factor"] - rep.worst_case_grip_safety_factor).abs()
+                < 1e-12
+        );
+        assert_eq!(m_grip["gum_rss_grip_passed"], 1.0);
+        assert_eq!(m_grip["worst_case_grip_passed"], 0.0);
+        assert_eq!(m_grip["worst_case_passed"], 0.0);
+        assert_eq!(m_grip["rss_pass_but_worst_case_fail"], 1.0);
+        let dec_grip = graph_grip.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_grip.release_allowed);
+        assert_eq!(dec_grip.verdict, VerificationVerdict::Fail);
+        assert!(
+            dec_grip
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"),
+            "Expected CLAMPING_WORST_CASE_FAILED violation, got: {:?}",
+            dec_grip.policy_report.violations
+        );
+
+        // 2. Manufacturer max_clamping_force_n breached by low-friction worst-case upper force
+        //    while nominal static radial force stays below ceiling:
+        let base_sc = EngineeringScenario::default();
+        let base_graph = EngineeringEvidenceGraph::build(&doc, &build, &base_sc);
+        let base_rep = &base_graph
+            .artifacts
+            .clamping
+            .as_ref()
+            .expect("base clamp")
+            .result;
+        let midpoint_fmax = 0.5
+            * (base_rep.gum_rss_static_radial_force_upper_n
+                + base_rep.worst_case_static_radial_force_n);
+        let sc_force_limit = EngineeringScenario {
+            manufacturer_spec: Some(
+                ManufacturerSpecBinding {
+                    manufacturer: "HAINBUCH GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TOPlus-mini-65".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                    spec_sha256: String::new(),
+                    max_rpm: Rpm(8_000.0),
+                    max_axial_draw_force_n: crate::engineering::ForceN(55_000.0),
+                    max_clamping_force_n: Some(crate::engineering::ForceN(midpoint_fmax)),
+                    min_workpiece_od_mm: Some(crate::engineering::LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(crate::engineering::LengthMm(65.0)),
+                }
+                .with_computed_hash(),
+            ),
+            ..EngineeringScenario::default()
+        };
+        let graph_fl = EngineeringEvidenceGraph::build(&doc, &build, &sc_force_limit);
+        let fl_rep = &graph_fl
+            .artifacts
+            .clamping
+            .as_ref()
+            .expect("fl clamp")
+            .result;
+        eprintln!(
+            "[REPRO EVID FORCE-LIMIT] F_r0_nom={:.1} N | F_r0_rss={:.1} N | limit={:.1} N | F_r0_wc={:.1} N | node_verdict={:?} | release_allowed={}",
+            fl_rep.static_radial_force_n,
+            fl_rep.gum_rss_static_radial_force_upper_n,
+            midpoint_fmax,
+            fl_rep.worst_case_static_radial_force_n,
+            graph_fl.nodes[NODE_CLAMPING].verdict,
+            graph_fl.release_allowed
+        );
+        assert_eq!(fl_rep.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(!fl_rep.worst_case_force_limit_passed);
+        assert!(fl_rep.rss_pass_but_worst_case_fail);
+        assert_eq!(
+            graph_fl.nodes[NODE_CLAMPING].verdict,
+            VerificationVerdict::Fail,
+            "Evidence clamping node MUST fail when worst-case upper force exceeds ManufacturerSpecBinding.max_clamping_force_n"
+        );
+        assert!(!graph_fl.release_allowed);
+        let dec_fl = graph_fl.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_fl.release_allowed);
+        assert_eq!(dec_fl.verdict, VerificationVerdict::Fail);
+        assert!(
+            dec_fl
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"),
+            "Expected CLAMPING_WORST_CASE_FAILED on force-limit breach: {:?}",
+            dec_fl.policy_report.violations
+        );
+    }
+
+    #[test]
+    fn evidence_release_gate_blocks_tampered_or_unverified_clamping_and_passes_positive_control() {
+        let (doc, build) = build_test_sym_chuck_doc();
+        let sc_ok = EngineeringScenario::default();
+        let graph_ok = EngineeringEvidenceGraph::build(&doc, &build, &sc_ok);
+
+        // 1. Positive control: properly sized Hainbuch chuck passes BOTH GUM-RSS & Deterministic Worst-Case
+        assert_eq!(graph_ok.overall_verdict, VerificationVerdict::Pass);
+        assert!(graph_ok.release_allowed);
+        assert_eq!(
+            graph_ok.nodes[NODE_CLAMPING].validation,
+            ValidationLevel::IndependentlyBenchmarked
+        );
+        let m_ok = &graph_ok.nodes[NODE_CLAMPING].key_metrics;
+        assert!(m_ok["worst_case_grip_safety_factor"] >= 2.0);
+        assert!(m_ok["worst_case_grip_safety_factor"] < m_ok["gum_rss_grip_safety_factor"]);
+        assert!(m_ok["gum_rss_grip_safety_factor"] < m_ok["grip_safety_factor"]);
+        assert_eq!(m_ok["worst_case_passed"], 1.0);
+        assert_eq!(m_ok["rss_pass_but_worst_case_fail"], 0.0);
+        let dec_ok = graph_ok.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(
+            dec_ok.release_allowed,
+            "Positive control must pass concept_design: {:?}",
+            dec_ok.policy_report.violations
+        );
+
+        // 2. Tamper defense: manually crafted/tampered ClampingAnalysisReport with verdict = Pass
+        //    AND passed = true while worst_case_passed = false (even with re-sealed SHA-256!)
+        //    MUST be caught fail-closed with CLAMPING_WORST_CASE_FAILED and verdict == Fail!
+        let mut g_tamper = graph_ok.clone();
+        if let Some(ref mut art) = g_tamper.artifacts.clamping {
+            art.result.verdict = ClampingVerdict::Pass;
+            art.result.passed = true;
+            art.result.worst_case_passed = false;
+            art.result.worst_case_grip_passed = false;
+            art.result.rss_pass_but_worst_case_fail = true;
+            art.result.worst_case_grip_safety_factor = 1.82;
+        }
+        g_tamper.recompute_certificate();
+        assert!(g_tamper.verify_certificate_integrity());
+        let dec_tamper = g_tamper.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_tamper.release_allowed);
+        assert_eq!(
+            dec_tamper.verdict,
+            VerificationVerdict::Fail,
+            "Tampered report with verdict=Pass while !worst_case_passed MUST return Fail!"
+        );
+        assert!(
+            dec_tamper
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"),
+            "Expected CLAMPING_WORST_CASE_FAILED on tampered Pass report: {:?}",
+            dec_tamper.policy_report.violations
+        );
+
+        // 3. Unverified / stripped worst-case clamping report (e.g. legacy deserialization or missing artifact)
+        //    MUST fail closed with CLAMPING_WORST_CASE_UNVERIFIED!
+        let mut g_unverified = graph_ok.clone();
+        if let Some(ref mut art) = g_unverified.artifacts.clamping {
+            art.result.worst_case_grip_corner.label.clear();
+        }
+        g_unverified.recompute_certificate();
+        let dec_unv = g_unverified.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_unv.release_allowed);
+        assert!(
+            dec_unv
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_UNVERIFIED"),
+            "Expected CLAMPING_WORST_CASE_UNVERIFIED when worst-case corners are missing: {:?}",
+            dec_unv.policy_report.violations
+        );
+
+        let mut g_missing = graph_ok;
+        g_missing.artifacts.clamping = None;
+        g_missing.recompute_certificate();
+        let dec_missing = g_missing.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_missing.release_allowed);
+        assert!(
+            dec_missing
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_UNVERIFIED"),
+            "Expected CLAMPING_WORST_CASE_UNVERIFIED when clamping artifact is missing: {:?}",
+            dec_missing.policy_report.violations
         );
     }
 }

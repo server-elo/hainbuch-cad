@@ -833,469 +833,35 @@ fn verify_solid_matches_mass_props(
 }
 
 /// Verifies pre-solve that BOTH `mass_props` AND `mesh: &RenderMesh` geometrically and
-/// topologically correspond to the actual OCCT [`BrepSolid`] (closing the same-`MassProperties`
-/// foreign-mesh gap where two distinct solids share identical volume, surface area, CoM, bbox,
-/// and face/edge counts).
+/// topologically correspond to the actual OCCT [`BrepSolid`] with ZERO face cap and ZERO skip.
 ///
-/// Uses exact `f64` OCCT face frames (`planar_face_frame` / `cylindrical_face_tangent`),
-/// `mesh.world_position_f64()` (preserving sub-micron floating-origin fidelity at 0 m and 250 m),
-/// and a single batched `solid.project_points_to_faces` projection across per-face triangle
-/// centroids and curved-surface vertices (`< 2 ms` on industrial CAD solids).
+/// Primary path: verifies an unforgeable kernel-minted authoritative tessellation provenance
+/// binding `(canonical_brep_sha256, complete_mesh_geometry_sha256)` covering EVERY vertex in `f64`,
+/// EVERY normal, EVERY `vert_face_ids`, EVERY triangle index, and EVERY `FaceInfo`.
+///
+/// Fallback path (external, legacy, deserialized, or mutated meshes without a valid provenance
+/// binding): runs 100% exhaustive, ZERO-cap, ZERO-skip C++ OCCT B-Rep verification over ALL faces
+/// (`1..=num_faces`), ALL vertices, ALL triangles, ALL 3 `vert_face_ids` per triangle, and per-face
+/// triangle area coverage.
 fn verify_solid_matches_mesh_and_mass_props(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
 ) -> Result<MassProperties, String> {
     let actual = verify_solid_matches_mass_props(solid, mass_props)?;
-
-    let expected_faces = actual.num_faces as usize;
-    if expected_faces == 0 || mesh.faces.len() != expected_faces {
-        return Err(format!(
-            "Pre-Solve-Konsistenzfehler: RenderMesh hat {} Faces, BrepSolid hat jedoch {} Faces.",
-            mesh.faces.len(),
-            expected_faces
-        ));
-    }
-    if mesh.positions.len() < 4 || mesh.indices.len() < 12 || !mesh.indices.len().is_multiple_of(3)
-    {
-        return Err(format!(
-            "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh-Triangulation ({} Vertices, {} Indizes).",
-            mesh.positions.len(),
-            mesh.indices.len()
-        ));
-    }
-    if mesh.vert_face_ids.len() != mesh.positions.len()
-        || mesh.normals.len() != mesh.positions.len()
-    {
-        return Err(format!(
-            "Pre-Solve-Konsistenzfehler: Inkonsistente RenderMesh-Pufferlaengen (positions={}, normals={}, vert_face_ids={}).",
-            mesh.positions.len(),
-            mesh.normals.len(),
-            mesh.vert_face_ids.len()
-        ));
-    }
-
-    let diag_raw = ((actual.bbox_max[0] - actual.bbox_min[0]).powi(2)
-        + (actual.bbox_max[1] - actual.bbox_min[1]).powi(2)
-        + (actual.bbox_max[2] - actual.bbox_min[2]).powi(2))
-    .sqrt();
-    let diag = diag_raw.max(1.0);
-    let max_abs_coord = actual
-        .bbox_min
-        .iter()
-        .chain(actual.bbox_max.iter())
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
-    let coord_tol_f64 = (1e-3 * diag).clamp(1e-3, 0.5);
-    let vertex_tol = if mesh.has_floating_origin_local() {
-        coord_tol_f64
-    } else {
-        coord_tol_f64.max(1e-4 * max_abs_coord)
-    };
-
-    // 1. Validate face metadata table (unique 1..=num_faces IDs, finite fields, total surface area)
-    let mut face_by_id: Vec<Option<&hainbuch_kernel::FaceInfo>> = vec![None; expected_faces + 1];
-    let mut sum_face_area = 0.0_f64;
-    for f in &mesh.faces {
-        let fid = f.id as usize;
-        if fid == 0 || fid > expected_faces {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh Face-ID {} (erwartet 1..={expected_faces}).",
-                f.id
-            ));
-        }
-        if face_by_id[fid].is_some() {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Doppelte RenderMesh Face-ID {}.",
-                f.id
-            ));
-        }
-        if !f.area_mm2.is_finite() || f.area_mm2 < 0.0 {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Ungueltige Face-Flaeche bei Face #{}.",
-                f.id
-            ));
-        }
-        let c = f.centroid_world_f64();
-        if !c.iter().all(|v| v.is_finite()) || !f.normal.iter().all(|v| v.is_finite()) {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Nicht-endliche Face-Metadaten bei Face #{}.",
-                f.id
-            ));
-        }
-        sum_face_area += f.area_mm2;
-        face_by_id[fid] = Some(f);
-    }
-    let area_scale = actual
-        .surface_area_mm2
-        .abs()
-        .max(sum_face_area.abs())
-        .max(1e-6);
-    if (sum_face_area - actual.surface_area_mm2).abs() / area_scale > 1e-3 {
-        return Err(format!(
-            "Pre-Solve-Konsistenzfehler: Summe der RenderMesh-Face-Flaechen ({sum_face_area:.3} mm^2) weicht von BrepSolid ({:.3} mm^2) ab.",
-            actual.surface_area_mm2
-        ));
-    }
-
-    // 2. Verify all mesh vertex world positions in f64 (floating-origin aware) lie inside solid bbox
-    for vi in 0..mesh.positions.len() {
-        let Some(p) = mesh.world_position_f64(vi) else {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Vertex #{vi} konnte nicht in f64 rekonstruiert werden."
-            ));
-        };
-        if !p.iter().all(|v| v.is_finite()) {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Nicht-endliche Vertex-Koordinate bei Vertex #{vi}."
-            ));
-        }
-        for k in 0..3 {
-            if p[k] < actual.bbox_min[k] - vertex_tol || p[k] > actual.bbox_max[k] + vertex_tol {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: RenderMesh-Vertex #{vi} liegt ausserhalb der BrepSolid-BoundingBox (Achse {k})."
-                ));
-            }
-        }
-    }
-
-    let unit3 = |v: [f64; 3]| -> Option<[f64; 3]> {
-        let m = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if m.is_finite() && m > 1e-12 {
-            Some([v[0] / m, v[1] / m, v[2] / m])
-        } else {
-            None
-        }
-    };
-    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let dist3 = |a: [f64; 3], b: [f64; 3]| {
-        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-    };
-
-    // 3. Exact f64 per-face B-Rep surface-kind, centroid, normal, and cylinder-axis verification
-    for f in &mesh.faces {
-        let is_plane = f.is_planar || f.surface_type == hainbuch_kernel::SurfaceKind::Plane;
-        let is_cyl = f.is_cylindrical || f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder;
-        let face_coord_tol = if f.has_exact_centroid_f64() {
-            coord_tol_f64
-        } else {
-            coord_tol_f64.max(1e-4 * max_abs_coord)
-        };
-        if is_plane {
-            let Some(frame) = solid.planar_face_frame(f.id) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: RenderMesh Face #{} ist planar, aber BrepSolid Face #{} ist keine Ebene.",
-                    f.id, f.id
-                ));
-            };
-            let fc = f.centroid_world_f64();
-            let d_c = dist3(fc, frame.origin);
-            if !d_c.is_finite() || d_c > face_coord_tol {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Planarer Face-Schwerpunkt #{} weicht um {d_c:.4} mm vom BrepSolid ab.",
-                    f.id
-                ));
-            }
-            let Some(fnorm) = unit3([
-                f64::from(f.normal[0]),
-                f64::from(f.normal[1]),
-                f64::from(f.normal[2]),
-            ]) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Ungueltige Normale bei RenderMesh Face #{}.",
-                    f.id
-                ));
-            };
-            let Some(snorm) = unit3(frame.normal) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Ungueltige BrepSolid-Normale bei Face #{}.",
-                    f.id
-                ));
-            };
-            if dot3(fnorm, snorm) < 0.995 {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Planare Face-Normale #{} stimmt nicht mit BrepSolid ueberein (dot={:.4}).",
-                    f.id,
-                    dot3(fnorm, snorm)
-                ));
-            }
-        } else if is_cyl {
-            let Some(frame) = solid.cylindrical_face_tangent(f.id, 0.0) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: RenderMesh Face #{} ist zylindrisch, aber BrepSolid Face #{} ist kein Zylinder.",
-                    f.id, f.id
-                ));
-            };
-            let Some(f_ax) = unit3([
-                f64::from(f.normal[0]),
-                f64::from(f.normal[1]),
-                f64::from(f.normal[2]),
-            ]) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Ungueltige Zylinderachse bei RenderMesh Face #{}.",
-                    f.id
-                ));
-            };
-            let Some(s_ax) = unit3(frame.v_axis) else {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Ungueltige BrepSolid-Zylinderachse bei Face #{}.",
-                    f.id
-                ));
-            };
-            if dot3(f_ax, s_ax).abs() < 0.995 {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Zylinderachse von Face #{} stimmt nicht mit BrepSolid ueberein (|dot|={:.4}).",
-                    f.id,
-                    dot3(f_ax, s_ax).abs()
-                ));
-            }
-            let cyl_tol = if f.axis_origin_f64.is_some() {
-                coord_tol_f64
-            } else {
-                coord_tol_f64.max(1e-4 * max_abs_coord)
-            };
-            let f_axis_mid = f.axis_origin_world_f64();
-            let expected_tangent_origin = [
-                f_axis_mid[0] + frame.normal[0] * f.radius_mm,
-                f_axis_mid[1] + frame.normal[1] * f.radius_mm,
-                f_axis_mid[2] + frame.normal[2] * f.radius_mm,
-            ];
-            let d_cyl = dist3(frame.origin, expected_tangent_origin);
-            if !d_cyl.is_finite() || d_cyl > cyl_tol {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Zylinderposition/-radius von Face #{} weicht um {d_cyl:.4} mm vom BrepSolid ab.",
-                    f.id
-                ));
-            }
-        } else if solid.planar_face_frame(f.id).is_some()
-            || solid.cylindrical_face_tangent(f.id, 0.0).is_some()
-        {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Oberflaechentyp von RenderMesh Face #{} ({:?}) stimmt nicht mit BrepSolid ueberein.",
-                f.id, f.surface_type
-            ));
-        }
-    }
-
-    // 4. Verify actual triangulated mesh geometry (positions/local_positions/indices/vert_face_ids)
-    //    lies physically on `solid`'s B-Rep faces — defeating spoofed `mesh.faces` headers paired
-    //    with foreign triangles, rotated holes, or chiral mirrors.
-    #[derive(Clone, Copy)]
-    struct BestTriForFace {
-        area2: f64,
-        p0: [f64; 3],
-        p1: [f64; 3],
-        p2: [f64; 3],
-        tri_n: [f64; 3],
-        max_edge: f64,
-        ruling_mid: Option<[f64; 3]>,
-    }
-    let mut best_tri: Vec<Option<BestTriForFace>> = vec![None; expected_faces + 1];
-    let n_verts = mesh.positions.len();
-    for tri in mesh.indices.as_chunks::<3>().0 {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
-            return Err("Pre-Solve-Konsistenzfehler: RenderMesh Dreiecksindex ausserhalb der Vertex-Grenzen.".into());
-        }
-        let fid = mesh.vert_face_ids[i0] as usize;
-        if fid == 0 || fid > expected_faces {
-            return Err(format!(
-                "Pre-Solve-Konsistenzfehler: Ungueltige vert_face_id {fid} in RenderMesh."
-            ));
-        }
-        let (Some(p0), Some(p1), Some(p2)) = (
-            mesh.world_position_f64(i0),
-            mesh.world_position_f64(i1),
-            mesh.world_position_f64(i2),
-        ) else {
-            continue;
-        };
-        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        let cr = cross3_fem(e1, e2);
-        let area2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-        if !area2.is_finite() || area2 <= 1e-14 {
-            continue;
-        }
-        let replace = best_tri[fid].is_none_or(|cur| area2 > cur.area2);
-        if replace {
-            let tri_n = [cr[0] / area2, cr[1] / area2, cr[2] / area2];
-            let max_edge = dist3(p0, p1).max(dist3(p1, p2)).max(dist3(p2, p0));
-            // On ruled surfaces (cylinders/cones), an edge sharing identical vertex normals lies
-            // along a straight generator whose midpoint sits strictly inside the curved B-Rep face.
-            let n_arr = [
-                unit3([
-                    f64::from(mesh.normals[i0][0]),
-                    f64::from(mesh.normals[i0][1]),
-                    f64::from(mesh.normals[i0][2]),
-                ]),
-                unit3([
-                    f64::from(mesh.normals[i1][0]),
-                    f64::from(mesh.normals[i1][1]),
-                    f64::from(mesh.normals[i1][2]),
-                ]),
-                unit3([
-                    f64::from(mesh.normals[i2][0]),
-                    f64::from(mesh.normals[i2][1]),
-                    f64::from(mesh.normals[i2][2]),
-                ]),
-            ];
-            let p_arr = [p0, p1, p2];
-            let mut ruling_mid = None;
-            let mut best_ruling_len = 0.0_f64;
-            for (ea, eb) in [(0usize, 1usize), (1, 2), (2, 0)] {
-                if let (Some(na), Some(nb)) = (n_arr[ea], n_arr[eb]) {
-                    if dot3(na, nb) > 0.999 {
-                        let elen = dist3(p_arr[ea], p_arr[eb]);
-                        if elen > best_ruling_len {
-                            best_ruling_len = elen;
-                            ruling_mid = Some([
-                                0.5 * (p_arr[ea][0] + p_arr[eb][0]),
-                                0.5 * (p_arr[ea][1] + p_arr[eb][1]),
-                                0.5 * (p_arr[ea][2] + p_arr[eb][2]),
-                            ]);
-                        }
-                    }
-                }
-            }
-            best_tri[fid] = Some(BestTriForFace {
-                area2,
-                p0,
-                p1,
-                p2,
-                tri_n,
-                max_edge,
-                ruling_mid,
-            });
-        }
-    }
-
-    struct ProjCheck {
-        fid: u32,
-        expected_normal: Option<[f64; 3]>,
-        tol: f64,
-    }
-    let mut sample_pts: Vec<[f64; 3]> = Vec::new();
-    let mut sample_cands: Vec<Vec<u32>> = Vec::new();
-    let mut sample_checks: Vec<ProjCheck> = Vec::new();
-
-    // Prioritize largest faces if a massive part has > 96 faces, while checking all faces <= 96
-    let mut face_order: Vec<usize> = (1..=expected_faces).collect();
-    if face_order.len() > 96 {
-        face_order.sort_unstable_by(|&a, &b| {
-            let aa = face_by_id[a].map_or(0.0, |f| f.area_mm2);
-            let ab = face_by_id[b].map_or(0.0, |f| f.area_mm2);
-            ab.total_cmp(&aa)
-        });
-        face_order.truncate(96);
-    }
-
-    for fid in face_order {
-        let Some(f) = face_by_id[fid] else {
-            continue;
-        };
-        let Some(bt) = best_tri[fid] else {
-            continue;
-        };
-        let is_plane = f.is_planar || f.surface_type == hainbuch_kernel::SurfaceKind::Plane;
-        let tri_c = [
-            (bt.p0[0] + bt.p1[0] + bt.p2[0]) / 3.0,
-            (bt.p0[1] + bt.p1[1] + bt.p2[1]) / 3.0,
-            (bt.p0[2] + bt.p1[2] + bt.p2[2]) / 3.0,
-        ];
-        if is_plane {
-            // Fast triangle-to-face-plane consistency check before OCCT projection
-            if let Some(fnorm) = unit3([
-                f64::from(f.normal[0]),
-                f64::from(f.normal[1]),
-                f64::from(f.normal[2]),
-            ]) {
-                let fc = f.centroid_world_f64();
-                let plane_off = dot3(
-                    [tri_c[0] - fc[0], tri_c[1] - fc[1], tri_c[2] - fc[2]],
-                    fnorm,
-                )
-                .abs();
-                if plane_off > vertex_tol || dot3(bt.tri_n, fnorm) < 0.90 {
-                    return Err(format!(
-                        "Pre-Solve-Konsistenzfehler: RenderMesh-Dreieck auf planarer Face #{fid} stimmt nicht mit Face-Ebene/-Normale ueberein."
-                    ));
-                }
-            }
-            sample_pts.push(tri_c);
-            sample_cands.push(vec![fid as u32]);
-            sample_checks.push(ProjCheck {
-                fid: fid as u32,
-                expected_normal: Some(bt.tri_n),
-                tol: vertex_tol,
-            });
-        } else {
-            // Non-planar face: check vertex (exact on analytical surface) + interior ruling midpoint
-            // or sag-bounded triangle centroid (catches holes/pockets whose boundary rings share planar faces!)
-            sample_pts.push(bt.p0);
-            sample_cands.push(vec![fid as u32]);
-            sample_checks.push(ProjCheck {
-                fid: fid as u32,
-                expected_normal: None,
-                tol: vertex_tol,
-            });
-            if let Some(rmid) = bt.ruling_mid {
-                sample_pts.push(rmid);
-                sample_cands.push(vec![fid as u32]);
-                sample_checks.push(ProjCheck {
-                    fid: fid as u32,
-                    expected_normal: None,
-                    tol: vertex_tol,
-                });
-            } else {
-                sample_pts.push(tri_c);
-                sample_cands.push(vec![fid as u32]);
-                sample_checks.push(ProjCheck {
-                    fid: fid as u32,
-                    expected_normal: None,
-                    tol: vertex_tol.max(0.35 * bt.max_edge),
-                });
-            }
-        }
-    }
-
-    if !sample_pts.is_empty() {
-        let projs = solid.project_points_to_faces(&sample_pts, &sample_cands);
-        if projs.len() != sample_checks.len() {
-            return Err(
-                "Pre-Solve-Konsistenzfehler: B-Rep-Flaechenprojektion lieferte unvollstaendige Antwort."
-                    .into(),
-            );
-        }
-        for (proj, chk) in projs.iter().zip(&sample_checks) {
-            if !proj.valid || !proj.signed_distance_mm.is_finite() {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: Ungueltige B-Rep-Projektion fuer RenderMesh Face #{}.",
-                    chk.fid
-                ));
-            }
-            let dist = proj.signed_distance_mm.abs();
-            if dist > chk.tol {
-                return Err(format!(
-                    "Pre-Solve-Konsistenzfehler: RenderMesh-Geometrie auf Face #{} weicht um {dist:.4} mm (> {:.4} mm) vom BrepSolid ab.",
-                    chk.fid, chk.tol
-                ));
-            }
-            if let Some(exp_n) = chk.expected_normal {
-                if let Some(pn) = unit3(proj.normal) {
-                    if dot3(pn, exp_n) < 0.90 {
-                        return Err(format!(
-                            "Pre-Solve-Konsistenzfehler: RenderMesh-Dreiecksnormale auf Face #{} stimmt nicht mit BrepSolid-Normale ueberein (dot={:.4}).",
-                            chk.fid,
-                            dot3(pn, exp_n)
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
+    let _ = solid.verify_mesh_provenance(mesh, &actual)?;
     Ok(actual)
+}
+
+/// Runs 100% exhaustive, ZERO-cap, ZERO-skip verification of `(solid, mesh, mass_props)` directly
+/// against OCCT analytical B-Rep faces WITHOUT using the authoritative provenance fast-path.
+pub fn verify_solid_mesh_exhaustive(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+) -> Result<hainbuch_kernel::MeshBrepVerificationReport, String> {
+    let actual = verify_solid_matches_mass_props(solid, mass_props)?;
+    solid.verify_mesh_exhaustive(mesh, &actual)
 }
 
 /// Computes a deterministic Schema v3 SHA-256 fingerprint of the actual discretized 3D volume
@@ -1486,6 +1052,7 @@ pub struct FemSolveSnapshot {
     tnp_registry: crate::tnp::TnpRegistry,
     material: MaterialKind,
     binding: FemModelBindingContext,
+    tessellation_provenance: Option<Box<hainbuch_kernel::TessellationProvenance>>,
 }
 
 impl FemSolveSnapshot {
@@ -1530,6 +1097,9 @@ impl FemSolveSnapshot {
             &mass_props,
             &tnp_registry,
         )?;
+        let tessellation_provenance = solid
+            .lookup_authoritative_tessellation_provenance(&mesh)
+            .map(Box::new);
         let solid_copy = solid
             .deep_copy()
             .map_err(|e| format!("B-Rep-Snapshot Deep-Copy fehlgeschlagen: {e}"))?;
@@ -1540,6 +1110,9 @@ impl FemSolveSnapshot {
                     .into(),
             );
         }
+        if let Some(ref prov) = tessellation_provenance {
+            prov.verify_against(&solid_copy, &mesh)?;
+        }
         Ok(Self {
             solid: solid_copy,
             mesh,
@@ -1547,7 +1120,108 @@ impl FemSolveSnapshot {
             tnp_registry,
             material: doc.material,
             binding,
+            tessellation_provenance,
         })
+    }
+
+    /// Captures an immutable coupled snapshot strictly bound to an unforgeable
+    /// [`hainbuch_kernel::AuthoritativeTessellation`] minted directly from `solid`.
+    ///
+    /// Fails closed immediately if the authoritative provenance digests
+    /// `(canonical_brep_sha256, complete_mesh_geometry_sha256)` disagree with `(solid, authoritative)`.
+    pub fn capture_authoritative(
+        doc: &crate::document::PartDocument,
+        geometry_stale: bool,
+        blocked_feature_ids: &[crate::FeatureId],
+        solid: &BrepSolid,
+        authoritative: &hainbuch_kernel::AuthoritativeTessellation,
+        mass_props: MassProperties,
+        tnp_registry: crate::tnp::TnpRegistry,
+    ) -> Result<Self, String> {
+        Self::capture_with_provenance(
+            doc,
+            geometry_stale,
+            blocked_feature_ids,
+            solid,
+            Arc::new(authoritative.mesh().clone()),
+            authoritative.provenance(),
+            mass_props,
+            tnp_registry,
+        )
+    }
+
+    /// Captures an immutable coupled snapshot verifying an explicit unforgeable
+    /// [`hainbuch_kernel::TessellationProvenance`] against `(solid, mesh)` BEFORE deep-copy and solve.
+    ///
+    /// Any single mutated vertex, flipped `vert_face_ids`, swapped triangle index, or foreign solid
+    /// IMMEDIATELY fails closed with a provenance error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_with_provenance(
+        doc: &crate::document::PartDocument,
+        geometry_stale: bool,
+        blocked_feature_ids: &[crate::FeatureId],
+        solid: &BrepSolid,
+        mesh: Arc<RenderMesh>,
+        provenance: &hainbuch_kernel::TessellationProvenance,
+        mass_props: MassProperties,
+        tnp_registry: crate::tnp::TnpRegistry,
+    ) -> Result<Self, String> {
+        provenance.verify_against(solid, &mesh)?;
+        let binding = capture_fem_model_binding_from_parts(
+            doc,
+            geometry_stale,
+            blocked_feature_ids,
+            solid,
+            &mesh,
+            &mass_props,
+            &tnp_registry,
+        )?;
+        let solid_copy = solid
+            .deep_copy()
+            .map_err(|e| format!("B-Rep-Snapshot Deep-Copy fehlgeschlagen: {e}"))?;
+        let copy_hash = compute_brep_solid_fingerprint_v3(&solid_copy)?;
+        if copy_hash != binding.brep_solid_sha256 {
+            return Err(
+                "B-Rep-Snapshot Integritaetsfehler: Deep-Copy B-Rep-Fingerprint weicht vom Original ab."
+                    .into(),
+            );
+        }
+        provenance.verify_against(&solid_copy, &mesh)?;
+        Ok(Self {
+            solid: solid_copy,
+            mesh,
+            mass_props,
+            tnp_registry,
+            material: doc.material,
+            binding,
+            tessellation_provenance: Some(Box::new(provenance.clone())),
+        })
+    }
+
+    /// Tessellates `solid` authoritatively via [`BrepSolid::tessellate_authoritative`] and captures
+    /// an immutable coupled [`FemSolveSnapshot`] in one tamper-evident operation.
+    pub fn capture_from_solid_authoritative(
+        doc: &crate::document::PartDocument,
+        geometry_stale: bool,
+        blocked_feature_ids: &[crate::FeatureId],
+        solid: &BrepSolid,
+        linear_deflection: f64,
+        angular_deflection: f64,
+        tnp_registry: crate::tnp::TnpRegistry,
+    ) -> Result<Self, String> {
+        let auth = solid
+            .tessellate_authoritative(linear_deflection, angular_deflection)
+            .map_err(|e| format!("Autoritative B-Rep-Tessellierung fehlgeschlagen: {e}"))?;
+        let mass_props = solid.mass_properties();
+        Self::capture_authoritative(
+            doc,
+            geometry_stale,
+            blocked_feature_ids,
+            solid,
+            &auth,
+            mass_props,
+            tnp_registry,
+        )
     }
 
     pub fn binding(&self) -> &FemModelBindingContext {
@@ -1556,6 +1230,10 @@ impl FemSolveSnapshot {
 
     pub fn material(&self) -> MaterialKind {
         self.material
+    }
+
+    pub fn tessellation_provenance(&self) -> Option<&hainbuch_kernel::TessellationProvenance> {
+        self.tessellation_provenance.as_deref()
     }
 }
 
@@ -5658,6 +5336,7 @@ pub struct DiscreteTet10Problem {
     pub warnings: Vec<String>,
     pub volume_mesh_sha256: String,
     pub discrete_bc_sha256: String,
+    source_mesh_geometry_sha256: String,
 }
 
 /// Solution returned by [`solve_discrete_tet10_problem`], exposing both the full [`FemResult`]
@@ -6070,6 +5749,7 @@ fn build_discrete_tet10_problem_internal(
 
     let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("tet10", &node_coords, &tets)?;
     let discrete_bc_sha256 = compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs)?;
+    let source_mesh_geometry_sha256 = mesh.complete_geometry_sha256()?;
     Ok(Tet10BuildOutcome::Ready(Box::new(DiscreteTet10Problem {
         node_coords,
         tets,
@@ -6085,6 +5765,7 @@ fn build_discrete_tet10_problem_internal(
         warnings,
         volume_mesh_sha256,
         discrete_bc_sha256,
+        source_mesh_geometry_sha256,
     })))
 }
 
@@ -6569,6 +6250,13 @@ pub fn solve_discrete_tet10_problem(
     mesh: &RenderMesh,
     ctx: &crate::job::JobContext,
 ) -> Result<DiscreteTet10Solution, String> {
+    let live_mesh_sha256 = mesh.complete_geometry_sha256()?;
+    if live_mesh_sha256 != problem.source_mesh_geometry_sha256 {
+        return Err(
+            "Pre-Solve-Konsistenzfehler: Uebergebenes RenderMesh stimmt nicht mit dem beim Aufbau des DiscreteTet10Problem verifizierten Mesh ueberein."
+                .into(),
+        );
+    }
     let t0 = Instant::now();
     let (result, nodal_displacements_mm) =
         solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx, None);
@@ -6885,6 +6573,9 @@ pub fn run_fem_analysis_on_snapshot(
             "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
             config.material, snapshot.material
         ));
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
     }
     Ok(run_fem_analysis_internal_bound(
         &snapshot.solid,
@@ -8257,6 +7948,28 @@ pub fn run_mesh_convergence_with_context(
         ));
     }
 
+    if let Err(msg) = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props) {
+        warnings.push(msg.clone());
+        let failed_levels = normalized_resolutions
+            .iter()
+            .map(|&res| (res, FemStatus::InvalidBoundaryReference, msg.clone()))
+            .collect();
+        return MeshConvergenceReport {
+            levels: Vec::new(),
+            normalized_resolutions,
+            stress_delta_pct: f64::NAN,
+            displacement_delta_pct: f64::NAN,
+            stress_tolerance_pct: tol.max_stress_delta_pct,
+            displacement_tolerance_pct: tol.max_displacement_delta_pct,
+            stress_converged: false,
+            displacement_converged: false,
+            strictly_refined: false,
+            failed_levels,
+            warnings,
+            mesh_converged: false,
+        };
+    }
+
     let mut levels = Vec::with_capacity(normalized_resolutions.len());
     let mut failed_levels = Vec::new();
     let total = normalized_resolutions.len().max(1) as f32;
@@ -9319,6 +9032,21 @@ pub fn run_adaptive_mesh_convergence(
     let target_energy = adaptive_cfg.target_energy_rel_pct.clamp(0.1, 25.0);
     let target_stress = adaptive_cfg.target_stress_rel_pct.clamp(0.2, 30.0);
 
+    if let Err(msg) = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props) {
+        return AdaptiveConvergenceReport {
+            verdict: ConvergenceVerdict::Failed,
+            verification_level: FemVerificationLevel::Unverified,
+            discretization_estimate: None,
+            steps: Vec::new(),
+            final_result: None,
+            singularity_suspected: false,
+            summary_de: format!(
+                "Adaptive FEM-Netzkonvergenz blockiert (Pre-Solve-Provenienzpruefung fehlgeschlagen): {msg}"
+            ),
+            warnings: vec![msg],
+        };
+    }
+
     let bbox_diag = ((mass_props.bbox_max[0] - mass_props.bbox_min[0]).powi(2)
         + (mass_props.bbox_max[1] - mass_props.bbox_min[1]).powi(2)
         + (mass_props.bbox_max[2] - mass_props.bbox_min[2]).powi(2))
@@ -9423,8 +9151,26 @@ pub fn run_adaptive_mesh_convergence(
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = cur_res;
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
-        let presolve_proof =
-            capture_presolve_fem_proof(solid, mesh, mass_props, &cfg, registry, None).ok();
+        let presolve_proof = match capture_presolve_fem_proof(
+            solid, mesh, mass_props, &cfg, registry, None,
+        ) {
+            Ok(proof) => proof,
+            Err(msg) => {
+                warnings.push(msg.clone());
+                return AdaptiveConvergenceReport {
+                        verdict: ConvergenceVerdict::Failed,
+                        verification_level: FemVerificationLevel::Unverified,
+                        discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
+                        steps,
+                        final_result,
+                        singularity_suspected: false,
+                        summary_de: format!(
+                            "Adaptive FEM-Netzkonvergenz fehlgeschlagen bei Aufloesung {cur_res} (Pre-Solve-Bindung): {msg}"
+                        ),
+                        warnings,
+                    };
+            }
+        };
         let mut discrete_proof = None;
         let mut probe_vm: Vec<Option<f64>> = vec![None; validated_probes.len()];
         let probe_req = (!validated_probes.is_empty()).then(|| VolumeProbeEval {
@@ -9443,9 +9189,7 @@ pub fn run_adaptive_mesh_convergence(
             probe_req,
         );
         if res.status == FemStatus::Cancelled {
-            if let Some(proof) = presolve_proof {
-                res.seal_integrity_from_presolve(proof, discrete_proof);
-            }
+            res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
                 verification_level: FemVerificationLevel::Unverified,
@@ -9462,9 +9206,7 @@ pub fn run_adaptive_mesh_convergence(
             break;
         }
         if res.status != FemStatus::Valid || !res.converged {
-            if let Some(proof) = presolve_proof {
-                res.seal_integrity_from_presolve(proof, discrete_proof);
-            }
+            res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
             warnings.extend(res.errors.clone());
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Failed,
@@ -9483,9 +9225,7 @@ pub fn run_adaptive_mesh_convergence(
 
         // Preserve exact probe count (missing/out-of-volume probes remain `None`).
         probe_vm.resize(validated_probes.len(), None);
-        if let Some(proof) = presolve_proof {
-            res.seal_integrity_from_presolve(proof, discrete_proof);
-        }
+        res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
 
         let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {
             (
@@ -10953,6 +10693,15 @@ pub fn run_modal_analysis_with_context(
             je.to_string(),
         );
     }
+    if let Err(msg) = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props) {
+        return fail_modal(
+            FemStatus::InvalidBoundaryReference,
+            "Pre-Solve Provenance Check",
+            t0,
+            warnings,
+            msg,
+        );
+    }
     let resolved_cfg = match resolve_fem_boundaries(cfg, mesh, registry) {
         Ok(c) => c,
         Err(msg) => {
@@ -11674,6 +11423,7 @@ pub fn run_thermal_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let config = &resolved_cfg;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() {
@@ -11773,6 +11523,7 @@ pub fn run_buckling_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
@@ -11888,6 +11639,7 @@ pub fn run_thermomechanical_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let config = &resolved_cfg;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() || !ref_temp_c.is_finite() {
@@ -12029,6 +11781,7 @@ pub fn run_elastoplastic_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ElastoplasticResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
@@ -12125,6 +11878,8 @@ pub fn run_multibody_contact_analysis(
     contact_tolerance_mm: f64,
     bolt_pretension_n: f64,
 ) -> Result<crate::fem_physics::MultiBodyContactResult, String> {
+    verify_solid_matches_mesh_and_mass_props(solid_a, mesh_a, mass_props_a)?;
+    verify_solid_matches_mesh_and_mass_props(solid_b, mesh_b, mass_props_b)?;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Multi-body contact force_n components must all be finite".into());
     }
@@ -12216,6 +11971,7 @@ pub fn run_nlgeom_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::NlgeomResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
@@ -14481,5 +14237,787 @@ mod tests {
             "Out-of-volume Tet10 probe must return None, got {:?}",
             probe10_res[1]
         );
+    }
+
+    fn build_gt_96_face_flange() -> BrepSolid {
+        // 240x240x16 mm precision mounting plate with 10x11 = 110 through-holes -> 116 B-Rep faces (> 96 cap!)
+        let plate = BrepSolid::make_box([240.0, 16.0, 240.0], [-120.0, 0.0, -120.0]).unwrap();
+        let mut holes = Vec::with_capacity(110);
+        for ix in 0..10 {
+            for iz in 0..11 {
+                let cx = -99.0 + (ix as f64) * 22.0;
+                let cz = -100.0 + (iz as f64) * 20.0;
+                // Slightly smaller radius on the last 16 holes so their face areas strictly rank > 96
+                let r = if ix * 11 + iz >= 94 { 2.0 } else { 4.0 };
+                let h = BrepSolid::make_cylinder(r, 24.0, [cx, -4.0, cz], [0.0, 1.0, 0.0]).unwrap();
+                holes.push(h);
+            }
+        }
+        let refs: Vec<&BrepSolid> = holes.iter().collect();
+        plate.cut_many(&refs).unwrap()
+    }
+
+    fn mutate_vertex_world_f64(mesh: &mut RenderMesh, vi: usize, delta: [f64; 3]) {
+        if mesh.has_floating_origin_local() {
+            mesh.local_positions[vi][0] += delta[0] as f32;
+            mesh.local_positions[vi][1] += delta[1] as f32;
+            mesh.local_positions[vi][2] += delta[2] as f32;
+        }
+        mesh.positions[vi][0] += delta[0] as f32;
+        mesh.positions[vi][1] += delta[1] as f32;
+        mesh.positions[vi][2] += delta[2] as f32;
+    }
+
+    #[test]
+    fn repro_v19_8_1_gt_96_face_tampering_above_96_rejected() {
+        let solid = build_gt_96_face_flange();
+        let mesh = solid.tessellate(0.5, 0.35);
+        let mp = solid.mass_properties();
+        assert!(
+            mp.num_faces >= 110,
+            "Expected >= 110 faces on multi-hole flange, got {}",
+            mp.num_faces
+        );
+
+        let t0 = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(&solid, &mesh, &mp)
+            .expect("genuine >96-face flange must pass");
+        let ok_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[repro >96-face] faces={} verts={} tris={} genuine_check={ok_ms:.3} ms",
+            mp.num_faces,
+            mesh.positions.len(),
+            mesh.indices.len() / 3
+        );
+
+        // Sort faces descending by area_mm2 and pick a face strictly ranked > 96 (rank #105)
+        let mut by_area: Vec<(u32, f64)> = mesh.faces.iter().map(|f| (f.id, f.area_mm2)).collect();
+        by_area.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let (target_fid, target_area) = by_area[104];
+        eprintln!(
+            "[repro >96-face] tampering ONLY rank #105 face_id={target_fid} (area={target_area:.2} mm^2)"
+        );
+
+        // Attack A: Perturb all vertices belonging ONLY to face ranked #105 by +1.5 mm in X (still strictly inside plate bbox!)
+        let mut tampered_vert = mesh.clone();
+        let mut moved = 0usize;
+        for vi in 0..tampered_vert.positions.len() {
+            if tampered_vert.vert_face_ids[vi] == target_fid {
+                mutate_vertex_world_f64(&mut tampered_vert, vi, [1.5, 0.0, 0.0]);
+                moved += 1;
+            }
+        }
+        assert!(moved > 0, "Target face #{target_fid} must have vertices");
+        let res_a = verify_solid_matches_mesh_and_mass_props(&solid, &tampered_vert, &mp);
+        assert!(
+            res_a.is_err(),
+            "Tampering vertices ONLY on face ranked > 96 (fid={target_fid}, moved={moved}) MUST be rejected!"
+        );
+
+        let doc = crate::document::PartDocument::empty("Flange116");
+        let reg = crate::tnp::TnpRegistry::new();
+        assert!(
+            capture_fem_model_binding_from_parts(
+                &doc,
+                false,
+                &[],
+                &solid,
+                &tampered_vert,
+                &mp,
+                &reg
+            )
+            .is_err(),
+            "capture_fem_model_binding_from_parts MUST reject >96-face tampering"
+        );
+        assert!(
+            FemSolveSnapshot::capture_from_parts(
+                &doc,
+                false,
+                &[],
+                &solid,
+                Arc::new(tampered_vert),
+                mp,
+                reg,
+            )
+            .is_err(),
+            "FemSolveSnapshot::capture_from_parts MUST reject >96-face tampering"
+        );
+
+        // Attack B: Delete ALL triangles belonging ONLY to face ranked #105
+        let mut deleted_face_tris = mesh.clone();
+        let mut kept = Vec::with_capacity(deleted_face_tris.indices.len());
+        let mut dropped = 0usize;
+        for tri in deleted_face_tris.indices.as_chunks::<3>().0 {
+            let fid0 = deleted_face_tris.vert_face_ids[tri[0] as usize];
+            if fid0 == target_fid {
+                dropped += 1;
+            } else {
+                kept.extend_from_slice(tri);
+            }
+        }
+        assert!(dropped > 0);
+        deleted_face_tris.indices = kept;
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &deleted_face_tris, &mp).is_err(),
+            "Deleting all triangles on face ranked > 96 (fid={target_fid}, dropped={dropped}) MUST be rejected!"
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_non_largest_triangle_perturbation_rejected() {
+        // Plate with a center bore has a top planar face with many triangles AND a cylindrical bore with many triangles.
+        let plate = BrepSolid::make_box([60.0, 20.0, 60.0], [0.0, 0.0, 0.0]).unwrap();
+        let bore =
+            BrepSolid::make_cylinder(10.0, 28.0, [30.0, -4.0, 30.0], [0.0, 1.0, 0.0]).unwrap();
+        let solid = plate.cut(&bore).unwrap();
+        let mesh = solid.tessellate(0.25, 0.25);
+        let mp = solid.mass_properties();
+
+        verify_solid_matches_mesh_and_mass_props(&solid, &mesh, &mp)
+            .expect("genuine holed plate must pass");
+
+        // Find the top planar face (+Y) and its largest triangle, then perturb a vertex NOT in that largest triangle
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.95)
+            .expect("top planar face");
+        let top_fid = top_face.id;
+
+        let mut best_area2 = -1.0_f64;
+        let mut best_tri = [0usize; 3];
+        let mut face_verts = HashSet::new();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if mesh.vert_face_ids[i0] != top_fid {
+                continue;
+            }
+            face_verts.insert(i0);
+            face_verts.insert(i1);
+            face_verts.insert(i2);
+            let p0 = mesh.world_position_f64(i0).unwrap();
+            let p1 = mesh.world_position_f64(i1).unwrap();
+            let p2 = mesh.world_position_f64(i2).unwrap();
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cr = cross3_fem(e1, e2);
+            let a2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if a2 > best_area2 {
+                best_area2 = a2;
+                best_tri = [i0, i1, i2];
+            }
+        }
+        let non_largest_vi = face_verts
+            .into_iter()
+            .find(|vi| !best_tri.contains(vi))
+            .expect("top face must have a vertex outside its single largest triangle");
+
+        // Pull that single non-largest triangle vertex 2.0 mm downward into the plate (strictly inside bbox!)
+        let mut tampered = mesh.clone();
+        mutate_vertex_world_f64(&mut tampered, non_largest_vi, [0.0, -2.0, 0.0]);
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &tampered, &mp).is_err(),
+            "Perturbing a non-largest triangle vertex (vi={non_largest_vi}) on planar face #{top_fid} MUST be rejected!"
+        );
+
+        // Also test non-largest triangle vertex perturbation on the curved cylindrical bore face!
+        let bore_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical)
+            .expect("cylindrical bore face");
+        let bore_fid = bore_face.id;
+        let mut best_cyl_a2 = -1.0_f64;
+        let mut best_cyl_tri = [0usize; 3];
+        let mut cyl_verts = HashSet::new();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if mesh.vert_face_ids[i0] != bore_fid {
+                continue;
+            }
+            cyl_verts.insert(i0);
+            cyl_verts.insert(i1);
+            cyl_verts.insert(i2);
+            let p0 = mesh.world_position_f64(i0).unwrap();
+            let p1 = mesh.world_position_f64(i1).unwrap();
+            let p2 = mesh.world_position_f64(i2).unwrap();
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cr = cross3_fem(e1, e2);
+            let a2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if a2 > best_cyl_a2 {
+                best_cyl_a2 = a2;
+                best_cyl_tri = [i0, i1, i2];
+            }
+        }
+        let non_largest_cyl_vi = cyl_verts
+            .into_iter()
+            .find(|vi| !best_cyl_tri.contains(vi))
+            .expect("bore face must have a vertex outside its single largest triangle");
+        let mut tampered_cyl = mesh.clone();
+        mutate_vertex_world_f64(&mut tampered_cyl, non_largest_cyl_vi, [2.0, 0.0, 0.0]);
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &tampered_cyl, &mp).is_err(),
+            "Perturbing a non-largest triangle vertex (vi={non_largest_cyl_vi}) on cylindrical face #{bore_fid} MUST be rejected!"
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_missing_or_partial_face_triangles_rejected() {
+        let solid = BrepSolid::make_box([40.0, 30.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = solid.tessellate(0.5, 0.35);
+        let mp = solid.mass_properties();
+
+        verify_solid_matches_mesh_and_mass_props(&solid, &mesh, &mp)
+            .expect("genuine box must pass");
+
+        // Attack A: Delete ALL triangles on face #1 (leaving mesh.faces and positions intact)
+        let mut all_dropped = mesh.clone();
+        all_dropped.indices = all_dropped
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|tri| all_dropped.vert_face_ids[tri[0] as usize] != 1)
+            .flat_map(|tri| tri.iter().copied())
+            .collect();
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &all_dropped, &mp).is_err(),
+            "Deleting ALL triangles from face #1 MUST be rejected (no silent continue on missing triangles)!"
+        );
+
+        // Attack B: Delete HALF of the triangles on face #1 (1 of 2 triangles on a box face -> 50% area missing!)
+        let mut half_dropped = mesh.clone();
+        let mut dropped_one = false;
+        let mut kept = Vec::with_capacity(half_dropped.indices.len());
+        for tri in half_dropped.indices.as_chunks::<3>().0 {
+            if !dropped_one && half_dropped.vert_face_ids[tri[0] as usize] == 1 {
+                dropped_one = true;
+                continue;
+            }
+            kept.extend_from_slice(tri);
+        }
+        assert!(dropped_one);
+        half_dropped.indices = kept;
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &half_dropped, &mp).is_err(),
+            "Deleting HALF of the triangles on face #1 MUST be rejected via per-face triangle area coverage!"
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_corrupted_triangulation_connectivity_vert_face_ids_rejected() {
+        let solid = BrepSolid::make_box([40.0, 30.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = solid.tessellate(0.5, 0.35);
+        let mp = solid.mass_properties();
+
+        // Find a vertex that ONLY appears in triangle slot 1 or 2 (never slot 0), OR mutate indices so it's slot 1/2
+        let mut slot0_verts = HashSet::new();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            slot0_verts.insert(tri[0] as usize);
+        }
+        let target_tri_idx = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .position(|tri| {
+                !slot0_verts.contains(&(tri[1] as usize))
+                    || !slot0_verts.contains(&(tri[2] as usize))
+            })
+            .expect("box mesh must have a triangle with a vertex only in slot 1 or 2");
+        let tri = [
+            mesh.indices[target_tri_idx * 3] as usize,
+            mesh.indices[target_tri_idx * 3 + 1] as usize,
+            mesh.indices[target_tri_idx * 3 + 2] as usize,
+        ];
+        let corrupt_vi = if !slot0_verts.contains(&tri[1]) {
+            tri[1]
+        } else {
+            tri[2]
+        };
+        let orig_fid = mesh.vert_face_ids[corrupt_vi];
+        let other_fid = if orig_fid == 1 { 2 } else { 1 };
+
+        // Attack A: Mutate 2nd/3rd vertex's vert_face_ids to another valid face ID (cross-face corrupted triangle!)
+        let mut cross_face = mesh.clone();
+        cross_face.vert_face_ids[corrupt_vi] = other_fid;
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &cross_face, &mp).is_err(),
+            "Corrupting 2nd/3rd vertex vert_face_ids to another face ({orig_fid} -> {other_fid}) MUST be rejected!"
+        );
+
+        // Attack B: Mutate 2nd/3rd vertex's vert_face_ids to invalid out-of-range ID (0 and 999)
+        let mut zero_fid = mesh.clone();
+        zero_fid.vert_face_ids[corrupt_vi] = 0;
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &zero_fid, &mp).is_err(),
+            "Corrupting 2nd/3rd vertex vert_face_ids to 0 MUST be rejected!"
+        );
+
+        let mut oob_fid = mesh.clone();
+        oob_fid.vert_face_ids[corrupt_vi] = mp.num_faces + 42;
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &oob_fid, &mp).is_err(),
+            "Corrupting 2nd/3rd vertex vert_face_ids out of range MUST be rejected!"
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_swapped_small_faces_and_adaptive_convergence_bypass_rejected() {
+        // Part A: Swapped small faces on a plate with two symmetric equal-area holes
+        let plate = BrepSolid::make_box([80.0, 16.0, 40.0], [0.0, 0.0, 0.0]).unwrap();
+        let h1 = BrepSolid::make_cylinder(5.0, 24.0, [20.0, -4.0, 20.0], [0.0, 1.0, 0.0]).unwrap();
+        let h2 = BrepSolid::make_cylinder(5.0, 24.0, [60.0, -4.0, 20.0], [0.0, 1.0, 0.0]).unwrap();
+        let solid = plate.cut_many(&[&h1, &h2]).unwrap();
+        let mesh = solid.tessellate(0.35, 0.3);
+        let mp = solid.mass_properties();
+
+        let cyl_fids: Vec<u32> = mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_cylindrical)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(cyl_fids.len(), 2, "Expected 2 equal-area hole faces");
+        let (fa, fb) = (cyl_fids[0], cyl_fids[1]);
+
+        // Swap vert_face_ids between the two equal-area small hole faces (keeping mesh.faces intact!)
+        let mut swapped = mesh.clone();
+        for fid in &mut swapped.vert_face_ids {
+            if *fid == fa {
+                *fid = fb;
+            } else if *fid == fb {
+                *fid = fa;
+            }
+        }
+        assert!(
+            verify_solid_matches_mesh_and_mass_props(&solid, &swapped, &mp).is_err(),
+            "Swapping triangles between two equal-area small faces (#{fa} <-> #{fb}) MUST be rejected!"
+        );
+
+        // Part B: Mismatched (solid_X, mesh_Z) with identical MassProperties passed to
+        // `run_adaptive_mesh_convergence` MUST FAIL CLOSED (not silently ignore `.ok()` and converge!)
+        let cube = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let hx = BrepSolid::make_cylinder(4.0, 24.0, [-2.0, 10.0, 10.0], [1.0, 0.0, 0.0]).unwrap();
+        let hz = BrepSolid::make_cylinder(4.0, 24.0, [10.0, 10.0, -2.0], [0.0, 0.0, 1.0]).unwrap();
+        let solid_x = cube.cut(&hx).unwrap();
+        let solid_z = cube.cut(&hz).unwrap();
+        let mesh_z = solid_z.tessellate(0.25, 0.35);
+        let mp_x = solid_x.mass_properties();
+        let cfg = FemConfig {
+            mesher: FemMesherKind::VoxelHex8,
+            grid_resolution: 5,
+            force_n: [0.0, -500.0, 0.0],
+            ..FemConfig::default()
+        };
+        let acfg = AdaptiveConvergenceConfig {
+            start_resolution: 5,
+            max_resolution: 7,
+            resolution_step: 2,
+            require_3grid_richardson: false,
+            ..AdaptiveConvergenceConfig::default()
+        };
+        let rep = run_adaptive_mesh_convergence(
+            &solid_x,
+            &mesh_z,
+            &mp_x,
+            &cfg,
+            &acfg,
+            None,
+            &crate::job::JobContext::new(),
+        );
+        assert_eq!(
+            rep.verdict,
+            ConvergenceVerdict::Failed,
+            "run_adaptive_mesh_convergence MUST fail closed on mismatched (solid_X, mesh_Z), got {:?} ({})",
+            rep.verdict,
+            rep.summary_de
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_positive_controls_0m_250m_750m_curved_and_hainbuch_parts() {
+        // 1. Floating-origin precision at 0 m, 250 m, and 750 m (BOTH authoritative AND cold exhaustive!)
+        for &offset_mm in &[0.0_f64, 250_000.0_f64, 750_000.0_f64] {
+            let bx = BrepSolid::make_box([40.0, 20.0, 40.0], [offset_mm, 0.0, 0.0]).unwrap();
+            let cyl = BrepSolid::make_cylinder(
+                8.0,
+                28.0,
+                [offset_mm + 20.0, -4.0, 20.0],
+                [0.0, 1.0, 0.0],
+            )
+            .unwrap();
+            let solid = bx.cut(&cyl).unwrap();
+            let mesh = solid.tessellate(0.25, 0.30);
+            let mp = solid.mass_properties();
+
+            let t_auth = Instant::now();
+            let auth_rep = solid
+                .verify_mesh_provenance(&mesh, &mp)
+                .unwrap_or_else(|e| {
+                    panic!("Authoritative provenance at offset={offset_mm} mm must pass: {e}")
+                });
+            let auth_ms = t_auth.elapsed().as_secs_f64() * 1000.0;
+            assert!(auth_rep.used_authoritative_provenance);
+
+            let t_ex = Instant::now();
+            let ex_rep = verify_solid_mesh_exhaustive(&solid, &mesh, &mp).unwrap_or_else(|e| {
+                panic!("Exhaustive check at offset={offset_mm} mm must pass: {e}")
+            });
+            let ex_ms = t_ex.elapsed().as_secs_f64() * 1000.0;
+            assert!(!ex_rep.used_authoritative_provenance);
+            assert_eq!(ex_rep.checked_faces, mp.num_faces);
+            assert_eq!(ex_rep.checked_vertices, mesh.positions.len() as u64);
+            assert_eq!(ex_rep.checked_triangles, (mesh.indices.len() / 3) as u64);
+            eprintln!(
+                "[positive floating-origin] offset={offset_mm:.0} mm | faces={} tris={} | auth={auth_ms:.3} ms | exhaustive={ex_ms:.3} ms (max_v_err={:.3e} mm)",
+                mp.num_faces,
+                mesh.indices.len() / 3,
+                ex_rep.max_vertex_error_mm
+            );
+        }
+
+        // 2. Curved surfaces: cylinder + cone + fillet + torus (BOTH authoritative AND cold exhaustive!)
+        let curved_block = BrepSolid::make_box([40.0, 30.0, 40.0], [0.0, 0.0, 0.0]).unwrap();
+        let cb_mesh0 = curved_block.tessellate(0.5, 0.35);
+        let all_edges: Vec<u32> = cb_mesh0.edges.iter().map(|e| e.id).collect();
+        let filleted = curved_block.fillet(&all_edges[..4], 3.0).unwrap();
+        let filleted_mesh = filleted.tessellate(0.2, 0.25);
+        let filleted_mp = filleted.mass_properties();
+        let t_f_auth = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(&filleted, &filleted_mesh, &filleted_mp)
+            .expect("filleted curved solid (auth) must pass");
+        let f_auth_ms = t_f_auth.elapsed().as_secs_f64() * 1000.0;
+        let t_f_ex = Instant::now();
+        let f_ex = verify_solid_mesh_exhaustive(&filleted, &filleted_mesh, &filleted_mp)
+            .expect("filleted curved solid (exhaustive) must pass");
+        let f_ex_ms = t_f_ex.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(f_ex.checked_faces, filleted_mp.num_faces);
+        eprintln!(
+            "[positive filleted] faces={} tris={} | auth={f_auth_ms:.3} ms | exhaustive={f_ex_ms:.3} ms (max_v_err={:.3e} mm, max_area_err={:.4})",
+            filleted_mp.num_faces,
+            filleted_mesh.indices.len() / 3,
+            f_ex.max_vertex_error_mm,
+            f_ex.max_face_area_rel_error
+        );
+
+        // Conical + cylindrical + toroidal revolved mandrel (filleted cylinder edge creates Torus!)
+        let cone_profile = vec![
+            [10.0, 0.0],
+            [28.0, 0.0],
+            [28.0, 12.0],
+            [18.0, 36.0],
+            [10.0, 36.0],
+        ];
+        let cone_solid = BrepSolid::revolve_polygon(
+            hainbuch_kernel::PlaneFrame::front(),
+            &cone_profile,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            360.0,
+        )
+        .unwrap();
+        let cone_mesh0 = cone_solid.tessellate(0.2, 0.25);
+        let circ_edge_ids: Vec<u32> = cone_mesh0
+            .edges
+            .iter()
+            .filter(|e| e.is_circular && e.radius_mm > 20.0)
+            .take(1)
+            .map(|e| e.id)
+            .collect();
+        let cone_torus_solid = if !circ_edge_ids.is_empty() {
+            cone_solid.fillet(&circ_edge_ids, 2.0).unwrap_or(cone_solid)
+        } else {
+            cone_solid
+        };
+        let cone_mesh = cone_torus_solid.tessellate(0.2, 0.25);
+        let cone_mp = cone_torus_solid.mass_properties();
+        assert!(
+            cone_mesh
+                .faces
+                .iter()
+                .any(|f| f.surface_type == hainbuch_kernel::SurfaceKind::Cone),
+            "Expected Cone face"
+        );
+        assert!(
+            cone_mesh
+                .faces
+                .iter()
+                .any(|f| f.surface_type == hainbuch_kernel::SurfaceKind::Torus),
+            "Expected Torus fillet face"
+        );
+        let t_c_auth = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(&cone_torus_solid, &cone_mesh, &cone_mp)
+            .expect("conical+toroidal revolved solid (auth) must pass");
+        let c_auth_ms = t_c_auth.elapsed().as_secs_f64() * 1000.0;
+        let t_c_ex = Instant::now();
+        let c_ex = verify_solid_mesh_exhaustive(&cone_torus_solid, &cone_mesh, &cone_mp)
+            .expect("conical+toroidal revolved solid (exhaustive) must pass");
+        let c_ex_ms = t_c_ex.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(c_ex.checked_faces, cone_mp.num_faces);
+        eprintln!(
+            "[positive cone+cyl+torus] faces={} tris={} | auth={c_auth_ms:.3} ms | exhaustive={c_ex_ms:.3} ms (max_v_err={:.3e} mm, max_area_err={:.4})",
+            cone_mp.num_faces,
+            cone_mesh.indices.len() / 3,
+            c_ex.max_vertex_error_mm,
+            c_ex.max_face_area_rel_error
+        );
+
+        // 3. >96-face multi-hole flange (116 faces): measure BOTH authoritative AND cold exhaustive!
+        let flange116 = build_gt_96_face_flange();
+        let flange116_mesh = flange116.tessellate(0.5, 0.35);
+        let flange116_mp = flange116.mass_properties();
+        let t_116_auth = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(&flange116, &flange116_mesh, &flange116_mp)
+            .expect("116-face flange (auth) must pass");
+        let ms_116_auth = t_116_auth.elapsed().as_secs_f64() * 1000.0;
+        let t_116_ex = Instant::now();
+        let ex_116 = verify_solid_mesh_exhaustive(&flange116, &flange116_mesh, &flange116_mp)
+            .expect("116-face flange (exhaustive) must pass");
+        let ms_116_ex = t_116_ex.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(ex_116.checked_faces, flange116_mp.num_faces);
+        eprintln!(
+            "[positive >96-face flange] faces={} tris={} | auth={ms_116_auth:.3} ms | exhaustive={ms_116_ex:.3} ms (max_v_err={:.3e} mm, max_area_err={:.4})",
+            flange116_mp.num_faces,
+            flange116_mesh.indices.len() / 3,
+            ex_116.max_vertex_error_mm,
+            ex_116.max_face_area_rel_error
+        );
+
+        // 4. Realistic Hainbuch_Spannflansch_DN110 (BOTH authoritative AND cold exhaustive!)
+        let flange_doc = crate::document::PartDocument::sample_hainbuch_flange();
+        let flange_build = flange_doc.rebuild(0.25);
+        let flange_solid = flange_build.solid.as_ref().expect("Spannflansch solid");
+        let t_sf_auth = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(
+            flange_solid,
+            &flange_build.mesh,
+            &flange_build.mass_props,
+        )
+        .expect("Hainbuch_Spannflansch_DN110 (auth) must pass");
+        let sf_auth_ms = t_sf_auth.elapsed().as_secs_f64() * 1000.0;
+        let t_sf_ex = Instant::now();
+        let sf_ex = verify_solid_mesh_exhaustive(
+            flange_solid,
+            &flange_build.mesh,
+            &flange_build.mass_props,
+        )
+        .expect("Hainbuch_Spannflansch_DN110 (exhaustive) must pass");
+        let sf_ex_ms = t_sf_ex.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sf_ex.checked_faces, flange_build.mass_props.num_faces);
+        eprintln!(
+            "[positive Hainbuch_Spannflansch_DN110] faces={} tris={} | auth={sf_auth_ms:.3} ms | exhaustive={sf_ex_ms:.3} ms (max_v_err={:.3e} mm, max_area_err={:.4})",
+            flange_build.mass_props.num_faces,
+            flange_build.mesh.indices.len() / 3,
+            sf_ex.max_vertex_error_mm,
+            sf_ex.max_face_area_rel_error
+        );
+
+        // 5. Realistic examples/toplus_65_spannfutter_iso702.hcad (525 faces! BOTH auth AND cold exhaustive!)
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let toplus_path = workspace_root
+            .join("examples")
+            .join("toplus_65_spannfutter_iso702.hcad");
+        let toplus_doc = crate::document::PartDocument::load_from_file(&toplus_path)
+            .expect("load toplus_65_spannfutter_iso702.hcad");
+        let toplus_build = toplus_doc.rebuild(0.25);
+        let toplus_solid = toplus_build.solid.as_ref().expect("TOPlus 65 solid");
+        let t_tp_auth = Instant::now();
+        verify_solid_matches_mesh_and_mass_props(
+            toplus_solid,
+            &toplus_build.mesh,
+            &toplus_build.mass_props,
+        )
+        .expect("toplus_65_spannfutter_iso702 (auth) must pass");
+        let tp_auth_ms = t_tp_auth.elapsed().as_secs_f64() * 1000.0;
+        let t_tp_ex = Instant::now();
+        let tp_ex = verify_solid_mesh_exhaustive(
+            toplus_solid,
+            &toplus_build.mesh,
+            &toplus_build.mass_props,
+        )
+        .expect("toplus_65_spannfutter_iso702 (exhaustive) must pass");
+        let tp_ex_ms = t_tp_ex.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(tp_ex.checked_faces, toplus_build.mass_props.num_faces);
+        eprintln!(
+            "[positive toplus_65_spannfutter_iso702] faces={} tris={} | auth={tp_auth_ms:.3} ms | exhaustive={tp_ex_ms:.3} ms (max_v_err={:.3e} mm, max_area_err={:.4})",
+            toplus_build.mass_props.num_faces,
+            toplus_build.mesh.indices.len() / 3,
+            tp_ex.max_vertex_error_mm,
+            tp_ex.max_face_area_rel_error
+        );
+    }
+
+    #[test]
+    fn repro_v19_8_1_authoritative_provenance_tamper_and_all_api_entry_points_rejected() {
+        let doc = crate::document::PartDocument::sample_hainbuch_flange();
+        let build = doc.rebuild(0.25);
+        let solid = build.solid.as_ref().expect("flange solid");
+        let mp = build.mass_props;
+
+        // 1. Authoritative coupled tessellation -> FemSolveSnapshot::capture_authoritative succeeds
+        let auth = solid
+            .tessellate_authoritative(0.25, 0.25)
+            .expect("tessellate_authoritative");
+        let snap = FemSolveSnapshot::capture_authoritative(
+            &doc,
+            false,
+            &[],
+            solid,
+            &auth,
+            mp,
+            build.tnp_registry.clone(),
+        )
+        .expect("capture_authoritative on intact mesh must succeed");
+        assert!(snap.tessellation_provenance().is_some());
+
+        // Document-bound capture via RebuildOutput also preserves authoritative provenance!
+        let doc_snap = FemSolveSnapshot::capture(&doc, &build).expect("doc snapshot capture");
+        assert!(
+            doc_snap.tessellation_provenance().is_some(),
+            "FemSolveSnapshot::capture from doc.rebuild() must carry authoritative tessellation provenance"
+        );
+
+        // 2. Single vertex perturbation (even tiny 1e-4 mm!) invalidates provenance token & fails closed!
+        let mut mut_vert = auth.mesh().clone();
+        mutate_vertex_world_f64(&mut mut_vert, 0, [1e-4, 0.0, 0.0]);
+        assert!(
+            auth.provenance().verify_against(solid, &mut_vert).is_err(),
+            "1e-4 mm vertex shift MUST immediately invalidate TessellationProvenance"
+        );
+        assert!(
+            FemSolveSnapshot::capture_with_provenance(
+                &doc,
+                false,
+                &[],
+                solid,
+                Arc::new(mut_vert),
+                auth.provenance(),
+                mp,
+                build.tnp_registry.clone(),
+            )
+            .is_err(),
+            "FemSolveSnapshot::capture_with_provenance MUST reject 1-vertex mutated mesh"
+        );
+
+        // 3. Single vert_face_ids flip invalidates provenance token & fails closed!
+        let mut mut_fid = auth.mesh().clone();
+        mut_fid.vert_face_ids[0] = if mut_fid.vert_face_ids[0] == 1 { 2 } else { 1 };
+        assert!(
+            FemSolveSnapshot::capture_with_provenance(
+                &doc,
+                false,
+                &[],
+                solid,
+                Arc::new(mut_fid),
+                auth.provenance(),
+                mp,
+                build.tnp_registry.clone(),
+            )
+            .is_err(),
+            "FemSolveSnapshot::capture_with_provenance MUST reject 1-vert_face_ids flipped mesh"
+        );
+
+        // 4. Single triangle winding swap invalidates provenance token & fails closed!
+        let mut mut_tri = auth.mesh().clone();
+        mut_tri.indices.swap(1, 2);
+        assert!(
+            FemSolveSnapshot::capture_with_provenance(
+                &doc,
+                false,
+                &[],
+                solid,
+                Arc::new(mut_tri),
+                auth.provenance(),
+                mp,
+                build.tnp_registry.clone(),
+            )
+            .is_err(),
+            "FemSolveSnapshot::capture_with_provenance MUST reject swapped-triangle mesh"
+        );
+
+        // 5. Audit ALL public FEM analysis entry points reject equal-MassProperties foreign mesh!
+        let cube = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let hx = BrepSolid::make_cylinder(4.0, 24.0, [-2.0, 10.0, 10.0], [1.0, 0.0, 0.0]).unwrap();
+        let hz = BrepSolid::make_cylinder(4.0, 24.0, [10.0, 10.0, -2.0], [0.0, 0.0, 1.0]).unwrap();
+        let solid_x = cube.cut(&hx).unwrap();
+        let solid_z = cube.cut(&hz).unwrap();
+        let mesh_x = solid_x.tessellate(0.25, 0.35);
+        let mesh_z = solid_z.tessellate(0.25, 0.35);
+        let mp_x = solid_x.mass_properties();
+        let ctx = crate::job::JobContext::new();
+        let cfg = FemConfig {
+            mesher: FemMesherKind::VoxelHex8,
+            grid_resolution: 5,
+            force_n: [0.0, -500.0, 0.0],
+            ..FemConfig::default()
+        };
+
+        assert_eq!(
+            run_fem_analysis(&solid_x, &mesh_z, &mp_x, &cfg).status,
+            FemStatus::InvalidBoundaryReference
+        );
+        assert_eq!(
+            run_fem_analysis_with_tnp(&solid_x, &mesh_z, &mp_x, &cfg, None, &ctx).status,
+            FemStatus::InvalidBoundaryReference
+        );
+        let mc_rep = run_mesh_convergence(&solid_x, &mesh_z, &mp_x, &cfg, &[5, 6, 7]);
+        assert!(
+            !mc_rep.mesh_converged && mc_rep.levels.is_empty() && !mc_rep.failed_levels.is_empty()
+        );
+        assert_eq!(
+            run_modal_analysis(&solid_x, &mesh_z, &mp_x, &cfg, 2).status,
+            FemStatus::InvalidBoundaryReference
+        );
+        assert!(run_thermal_analysis(&solid_x, &mesh_z, &mp_x, &cfg, 100.0, 20.0, 42.0).is_err());
+        assert!(run_buckling_analysis(&solid_x, &mesh_z, &mp_x, &cfg, 2).is_err());
+        assert!(run_thermomechanical_analysis(
+            &solid_x, &mesh_z, &mp_x, &cfg, 100.0, 20.0, 20.0, 42.0, 1.2e-5
+        )
+        .is_err());
+        assert!(run_elastoplastic_analysis(&solid_x, &mesh_z, &mp_x, &cfg, 5000.0, 2).is_err());
+        assert!(
+            run_nlgeom_analysis_with_context(&solid_x, &mesh_z, &mp_x, &cfg, 2, None, &ctx)
+                .is_err()
+        );
+        assert!(run_multibody_contact_analysis(
+            &solid_x,
+            &mesh_z,
+            &mp_x,
+            MaterialKind::AlloySteel42CrMo4,
+            &solid_x,
+            &mesh_x,
+            &mp_x,
+            MaterialKind::AlloySteel42CrMo4,
+            &cfg,
+            crate::fem_physics::ContactMode::Bonded,
+            [0.0, 1.0, 0.0],
+            0.1,
+            0.0,
+        )
+        .is_err());
+        assert!(
+            build_discrete_tet10_problem(&solid_x, &mesh_z, &mp_x, &cfg, None, None, &ctx).is_err()
+        );
+        if find_gmsh_binary().is_some() {
+            let tet10_cfg = FemConfig {
+                mesher: FemMesherKind::ConformalTet10Gmsh,
+                grid_resolution: 5,
+                force_n: [0.0, -500.0, 0.0],
+                ..FemConfig::default()
+            };
+            let prob = build_discrete_tet10_problem(
+                &solid_x, &mesh_x, &mp_x, &tet10_cfg, None, None, &ctx,
+            )
+            .expect("genuine discrete Tet10 problem");
+            assert!(
+                solve_discrete_tet10_problem(&prob, &mesh_z, &ctx).is_err(),
+                "solve_discrete_tet10_problem MUST reject foreign mesh_z paired with solid_x problem"
+            );
+        }
     }
 }

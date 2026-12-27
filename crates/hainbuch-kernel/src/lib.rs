@@ -358,6 +358,37 @@ mod ffi {
         note: String,
     }
 
+    #[derive(Debug, Clone)]
+    struct MeshFaceCheckFfi {
+        id: u32,
+        surface_type: u8,
+        area_mm2: f64,
+        cx_f64: f64,
+        cy_f64: f64,
+        cz_f64: f64,
+        nx: f32,
+        ny: f32,
+        nz: f32,
+        radius_mm: f64,
+        axis_ox_f64: f64,
+        axis_oy_f64: f64,
+        axis_oz_f64: f64,
+        has_exact_centroid_f64: bool,
+        has_exact_axis_f64: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MeshBrepAuditFfi {
+        ok: bool,
+        checked_faces: u32,
+        checked_vertices: u64,
+        checked_triangles: u64,
+        max_vertex_error_mm: f64,
+        max_face_area_rel_error: f64,
+        failed_face_id: u32,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -979,6 +1010,17 @@ mod ffi {
             cand_face_ids: &[u32],
             cand_offsets: &[u32],
         ) -> Vec<BrepPointProjectionFfi>;
+        #[allow(clippy::too_many_arguments)]
+        fn verify_mesh_against_brep_exhaustive(
+            shape: &ShapeHandle,
+            world_xyz: &[f64],
+            vert_face_ids: &[u32],
+            indices: &[u32],
+            mesh_faces: &[MeshFaceCheckFfi],
+            vertex_tol_mm: f64,
+            coord_tol_f64_mm: f64,
+            legacy_coord_tol_mm: f64,
+        ) -> MeshBrepAuditFfi;
         fn estimate_shape_native_memory_bytes(shape: &ShapeHandle) -> u64;
         fn get_boolean_recovery_report(shape: &ShapeHandle) -> BooleanRecoveryFfi;
         fn audit_healing_face_match(
@@ -2182,6 +2224,158 @@ impl RenderMesh {
         }
     }
 
+    /// Computes a deterministic FIPS 180-4 SHA-256 digest over the COMPLETE render-mesh geometry
+    /// and topology: floating-origin anchor `origin_offset_mm`, EVERY vertex in `f64` world space
+    /// AND raw `positions` / `local_positions`, EVERY vertex normal, EVERY `vert_face_ids` entry,
+    /// EVERY triangle index triple in `indices`, and EVERY canonical `mesh.faces` entry.
+    ///
+    /// Fails closed (`Err`) if buffer lengths disagree or any coordinate/normal/face datum is non-finite.
+    pub fn complete_geometry_sha256_bytes(&self) -> Result<[u8; 32], String> {
+        let n_verts = self.positions.len();
+        if self.normals.len() != n_verts || self.vert_face_ids.len() != n_verts {
+            return Err(format!(
+                "Inkonsistente RenderMesh-Pufferlaengen fuer Provenienz-Hash (positions={}, normals={}, vert_face_ids={}).",
+                n_verts,
+                self.normals.len(),
+                self.vert_face_ids.len()
+            ));
+        }
+        if !self.local_positions.is_empty() && self.local_positions.len() != n_verts {
+            return Err(format!(
+                "Inkonsistente local_positions-Laenge ({} vs positions={n_verts}).",
+                self.local_positions.len()
+            ));
+        }
+        let mut hasher = KernelSha256::new();
+        hasher.update(b"hainbuch-kernel-complete-mesh-v1\0");
+        for (k, &o) in self.origin_offset_mm.iter().enumerate() {
+            hasher.update_f64_canonical(o, "origin_offset_mm", k)?;
+        }
+        let has_local = self.has_floating_origin_local();
+        hasher.update(&[u8::from(has_local)]);
+        hasher.update(&(n_verts as u64).to_le_bytes());
+
+        for vi in 0..n_verts {
+            let wp = self
+                .world_position_f64(vi)
+                .ok_or_else(|| format!("Fehlende Vertex-Koordinate bei Index {vi}."))?;
+            let p = self.positions[vi];
+            let n = self.normals[vi];
+            let mut vbuf = [0u8; 64];
+            let mut pos = 0usize;
+            for (k, v) in wp.into_iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Nicht-endlicher f64-Wert in Kernel-Provenienz-Hash (world_position_f64[{vi}.{k}])."
+                    ));
+                }
+                let norm = if v == 0.0 { 0.0_f64 } else { v };
+                vbuf[pos..pos + 8].copy_from_slice(&norm.to_bits().to_le_bytes());
+                pos += 8;
+            }
+            for (k, v) in p.into_iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Nicht-endlicher f32-Wert in Kernel-Provenienz-Hash (positions[{vi}.{k}])."
+                    ));
+                }
+                let norm = if v == 0.0 { 0.0_f32 } else { v };
+                vbuf[pos..pos + 4].copy_from_slice(&norm.to_bits().to_le_bytes());
+                pos += 4;
+            }
+            if has_local {
+                let lp = self.local_positions[vi];
+                for (k, v) in lp.into_iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "Nicht-endlicher f32-Wert in Kernel-Provenienz-Hash (local_positions[{vi}.{k}])."
+                        ));
+                    }
+                    let norm = if v == 0.0 { 0.0_f32 } else { v };
+                    vbuf[pos..pos + 4].copy_from_slice(&norm.to_bits().to_le_bytes());
+                    pos += 4;
+                }
+            }
+            for (k, v) in n.into_iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Nicht-endlicher f32-Wert in Kernel-Provenienz-Hash (normals[{vi}.{k}])."
+                    ));
+                }
+                let norm = if v == 0.0 { 0.0_f32 } else { v };
+                vbuf[pos..pos + 4].copy_from_slice(&norm.to_bits().to_le_bytes());
+                pos += 4;
+            }
+            vbuf[pos..pos + 4].copy_from_slice(&self.vert_face_ids[vi].to_le_bytes());
+            pos += 4;
+            hasher.update(&vbuf[..pos]);
+        }
+
+        hasher.update(&(self.indices.len() as u64).to_le_bytes());
+        for chunk in self.indices.chunks(16) {
+            let mut ibuf = [0u8; 64];
+            for (j, &idx) in chunk.iter().enumerate() {
+                ibuf[j * 4..j * 4 + 4].copy_from_slice(&idx.to_le_bytes());
+            }
+            hasher.update(&ibuf[..chunk.len() * 4]);
+        }
+
+        let mut face_order: Vec<usize> = (0..self.faces.len()).collect();
+        face_order.sort_unstable_by_key(|&i| self.faces[i].id);
+        hasher.update(&(face_order.len() as u64).to_le_bytes());
+        for fi in face_order {
+            let f = &self.faces[fi];
+            hasher.update(&f.id.to_le_bytes());
+            hasher.update(&[surface_kind_u8(f.surface_type)]);
+            hasher.update(&[
+                u8::from(f.is_planar),
+                u8::from(f.is_cylindrical),
+                u8::from(f.is_internal),
+                u8::from(f.has_closed_circular_edge),
+            ]);
+            hasher.update(&f.adjacency_hash.to_le_bytes());
+            hasher.update_f64_canonical(f.area_mm2, "face.area_mm2", f.id as usize)?;
+            hasher.update_f64_canonical(f.radius_mm, "face.radius_mm", f.id as usize)?;
+            hasher.update_f64_canonical(f.cyl_u_span_rad, "face.cyl_u_span_rad", f.id as usize)?;
+            hasher.update_f64_canonical(f.cyl_v_span_mm, "face.cyl_v_span_mm", f.id as usize)?;
+            for (k, &c) in f.centroid.iter().enumerate() {
+                hasher.update_f32_canonical(c, "face.centroid", k)?;
+            }
+            hasher.update(&[u8::from(f.centroid_f64.is_some())]);
+            let cw = f.centroid_world_f64();
+            for (k, c) in cw.into_iter().enumerate() {
+                hasher.update_f64_canonical(c, "face.centroid_world_f64", k)?;
+            }
+            for (k, &n) in f.normal.iter().enumerate() {
+                hasher.update_f32_canonical(n, "face.normal", k)?;
+            }
+            for (k, &a) in f.axis_origin.iter().enumerate() {
+                hasher.update_f32_canonical(a, "face.axis_origin", k)?;
+            }
+            hasher.update(&[u8::from(f.axis_origin_f64.is_some())]);
+            let ax = f.axis_origin_world_f64();
+            for (k, a) in ax.into_iter().enumerate() {
+                hasher.update_f64_canonical(a, "face.axis_origin_world_f64", k)?;
+            }
+            let bmin = f.bbox_min_world_f64();
+            let bmax = f.bbox_max_world_f64();
+            for (k, b) in bmin.into_iter().enumerate() {
+                hasher.update_f64_canonical(b, "face.bbox_min_world_f64", k)?;
+            }
+            for (k, b) in bmax.into_iter().enumerate() {
+                hasher.update_f64_canonical(b, "face.bbox_max_world_f64", k)?;
+            }
+        }
+
+        Ok(hasher.finalize())
+    }
+
+    /// Lowercase 64-char hex FIPS 180-4 SHA-256 digest of the complete mesh geometry and face table.
+    pub fn complete_geometry_sha256(&self) -> Result<String, String> {
+        self.complete_geometry_sha256_bytes()
+            .map(sha256_bytes_to_hex)
+    }
+
     /// Audits mesh topology (watertightness & manifoldness after boundary-artifact-free
     /// spatial-hash vertex welding), triangle shape quality (minimum angle, normalized
     /// circumradius/inradius aspect ratio, edge lengths, degenerates), and tetrahedral
@@ -2634,6 +2828,473 @@ pub struct MassProperties {
     pub num_solids: u32,
 }
 
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (zero external dependencies, zero heap buffer).
+struct KernelSha256 {
+    h: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl KernelSha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (&k_i, &w_i) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let blk = self.block;
+                Self::compress(&mut self.h, &blk);
+                self.block_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.h, chunk);
+        }
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
+        }
+    }
+
+    fn update_f64_canonical(&mut self, v: f64, label: &str, idx: usize) -> Result<(), String> {
+        if !v.is_finite() {
+            return Err(format!(
+                "Nicht-endlicher f64-Wert in Kernel-Provenienz-Hash ({label}[{idx}])."
+            ));
+        }
+        let norm = if v == 0.0 { 0.0_f64 } else { v };
+        self.update(&norm.to_bits().to_le_bytes());
+        Ok(())
+    }
+
+    fn update_f32_canonical(&mut self, v: f32, label: &str, idx: usize) -> Result<(), String> {
+        if !v.is_finite() {
+            return Err(format!(
+                "Nicht-endlicher f32-Wert in Kernel-Provenienz-Hash ({label}[{idx}])."
+            ));
+        }
+        let norm = if v == 0.0 { 0.0_f32 } else { v };
+        self.update(&norm.to_bits().to_le_bytes());
+        Ok(())
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            for b in self.block.iter_mut().skip(self.block_len) {
+                *b = 0;
+            }
+            let blk = self.block;
+            Self::compress(&mut self.h, &blk);
+            self.block_len = 0;
+        }
+        for b in self.block.iter_mut().take(56).skip(self.block_len) {
+            *b = 0;
+        }
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.block;
+        Self::compress(&mut self.h, &blk);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn sha256_bytes_to_hex(digest: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[inline]
+fn surface_kind_u8(kind: SurfaceKind) -> u8 {
+    match kind {
+        SurfaceKind::Plane => 0,
+        SurfaceKind::Cylinder => 1,
+        SurfaceKind::Cone => 2,
+        SurfaceKind::Sphere => 3,
+        SurfaceKind::Torus => 4,
+        SurfaceKind::BSpline => 5,
+        SurfaceKind::Other => 6,
+    }
+}
+
+fn effective_face_surface_kind_u8(f: &FaceInfo) -> Result<u8, String> {
+    if f.is_planar && f.is_cylindrical {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: Face #{} ist widerspruechlich zugleich planar und zylindrisch.",
+            f.id
+        ));
+    }
+    match f.surface_type {
+        SurfaceKind::Plane => {
+            if f.is_cylindrical {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::Plane aber is_cylindrical=true.",
+                    f.id
+                ));
+            }
+            Ok(0)
+        }
+        SurfaceKind::Cylinder => {
+            if f.is_planar {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::Cylinder aber is_planar=true.",
+                    f.id
+                ));
+            }
+            Ok(1)
+        }
+        SurfaceKind::Cone => {
+            if f.is_planar || f.is_cylindrical {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::Cone aber widerspruechliche Flags.",
+                    f.id
+                ));
+            }
+            Ok(2)
+        }
+        SurfaceKind::Sphere => {
+            if f.is_planar || f.is_cylindrical {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::Sphere aber widerspruechliche Flags.",
+                    f.id
+                ));
+            }
+            Ok(3)
+        }
+        SurfaceKind::Torus => {
+            if f.is_planar || f.is_cylindrical {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::Torus aber widerspruechliche Flags.",
+                    f.id
+                ));
+            }
+            Ok(4)
+        }
+        SurfaceKind::BSpline => {
+            if f.is_planar || f.is_cylindrical {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Face #{} hat SurfaceKind::BSpline aber widerspruechliche Flags.",
+                    f.id
+                ));
+            }
+            Ok(5)
+        }
+        SurfaceKind::Other => {
+            if f.is_planar {
+                Ok(0)
+            } else if f.is_cylindrical {
+                Ok(1)
+            } else {
+                Ok(6)
+            }
+        }
+    }
+}
+
+/// Unforgeable cryptographic provenance token minted EXCLUSIVELY by [`BrepSolid::tessellate`] /
+/// [`BrepSolid::tessellate_authoritative`] inside `hainbuch-kernel`.
+///
+/// All fields are module-private and `Deserialize` is intentionally NOT derived so callers outside
+/// `hainbuch-kernel` cannot construct, mutate, or forge a provenance binding.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TessellationProvenance {
+    canonical_brep_sha256: String,
+    complete_mesh_geometry_sha256: String,
+    linear_deflection: f64,
+    angular_deflection: f64,
+    face_count: u32,
+    triangle_count: usize,
+}
+
+impl TessellationProvenance {
+    pub fn canonical_brep_sha256(&self) -> &str {
+        &self.canonical_brep_sha256
+    }
+
+    pub fn complete_mesh_geometry_sha256(&self) -> &str {
+        &self.complete_mesh_geometry_sha256
+    }
+
+    pub fn linear_deflection(&self) -> f64 {
+        self.linear_deflection
+    }
+
+    pub fn angular_deflection(&self) -> f64 {
+        self.angular_deflection
+    }
+
+    pub fn face_count(&self) -> u32 {
+        self.face_count
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.triangle_count
+    }
+
+    /// Cryptographically re-verifies that `solid` and `mesh` match BOTH sealed digests bit-for-bit.
+    /// Any single mutated vertex, swapped triangle index, flipped `vert_face_ids`, mutated face
+    /// metadata, or foreign B-Rep solid immediately fails closed (`Err`).
+    pub fn verify_against(&self, solid: &BrepSolid, mesh: &RenderMesh) -> Result<(), String> {
+        let live_brep = solid
+            .canonical_brep_sha256()
+            .map_err(|e| format!("B-Rep-Provenienz-Hash fehlgeschlagen: {e}"))?;
+        if live_brep != self.canonical_brep_sha256 {
+            return Err(
+                "Autoritative Tessellierungs-Provenienz verletzt: canonical_brep_sha256 stimmt nicht mit BrepSolid ueberein."
+                    .into(),
+            );
+        }
+        let live_mesh = mesh.complete_geometry_sha256()?;
+        if live_mesh != self.complete_mesh_geometry_sha256 {
+            return Err(
+                "Autoritative Tessellierungs-Provenienz verletzt: complete_mesh_geometry_sha256 stimmt nicht mit RenderMesh ueberein (Manipulation erkannt)."
+                    .into(),
+            );
+        }
+        if mesh.faces.len() != self.face_count as usize
+            || mesh.indices.len() != self.triangle_count * 3
+        {
+            return Err(
+                "Autoritative Tessellierungs-Provenienz verletzt: Face- oder Dreiecksanzahl weicht ab."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Authoritative coupled tessellation pairing an immutable [`RenderMesh`] with its unforgeable
+/// [`TessellationProvenance`] minted directly by [`BrepSolid::tessellate_authoritative`].
+#[derive(Debug, Clone)]
+pub struct AuthoritativeTessellation {
+    mesh: RenderMesh,
+    provenance: TessellationProvenance,
+}
+
+impl AuthoritativeTessellation {
+    pub fn mesh(&self) -> &RenderMesh {
+        &self.mesh
+    }
+
+    pub fn provenance(&self) -> &TessellationProvenance {
+        &self.provenance
+    }
+
+    pub fn into_parts(self) -> (RenderMesh, TessellationProvenance) {
+        (self.mesh, self.provenance)
+    }
+
+    /// Re-verifies this coupled tessellation's sealed digests against `solid`.
+    pub fn verify_against(&self, solid: &BrepSolid) -> Result<(), String> {
+        self.provenance.verify_against(solid, &self.mesh)
+    }
+}
+
+/// Summary report returned by [`BrepSolid::verify_mesh_exhaustive`] and
+/// [`BrepSolid::verify_mesh_provenance`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshBrepVerificationReport {
+    pub checked_faces: u32,
+    pub checked_vertices: u64,
+    pub checked_triangles: u64,
+    pub max_vertex_error_mm: f64,
+    pub max_face_area_rel_error: f64,
+    pub used_authoritative_provenance: bool,
+}
+
+#[derive(Clone)]
+struct ProvenanceLedgerEntry {
+    solid_uid: u64,
+    brep_sha256: Option<[u8; 32]>,
+    mesh_sha256: [u8; 32],
+    linear_deflection: f64,
+    angular_deflection: f64,
+    face_count: u32,
+    triangle_count: usize,
+}
+
+struct ProvenanceLedger {
+    entries: std::collections::VecDeque<ProvenanceLedgerEntry>,
+}
+
+const MAX_PROVENANCE_LEDGER_ENTRIES: usize = 512;
+
+fn provenance_ledger() -> &'static std::sync::Mutex<ProvenanceLedger> {
+    static LEDGER: std::sync::OnceLock<std::sync::Mutex<ProvenanceLedger>> =
+        std::sync::OnceLock::new();
+    LEDGER.get_or_init(|| {
+        std::sync::Mutex::new(ProvenanceLedger {
+            entries: std::collections::VecDeque::with_capacity(MAX_PROVENANCE_LEDGER_ENTRIES),
+        })
+    })
+}
+
+fn record_authoritative_tessellation(entry: ProvenanceLedgerEntry) {
+    let mut guard = provenance_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for existing in &mut guard.entries {
+        if existing.solid_uid == entry.solid_uid && existing.mesh_sha256 == entry.mesh_sha256 {
+            if existing.brep_sha256.is_none() {
+                existing.brep_sha256 = entry.brep_sha256;
+            }
+            return;
+        }
+    }
+    if guard.entries.len() >= MAX_PROVENANCE_LEDGER_ENTRIES {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(entry);
+}
+
+fn validate_mesh_completeness_for_minting(mesh: &RenderMesh) -> bool {
+    let n_faces = mesh.faces.len();
+    let n_verts = mesh.positions.len();
+    if n_faces == 0
+        || n_verts < 4
+        || mesh.indices.len() < 12
+        || !mesh.indices.len().is_multiple_of(3)
+    {
+        return false;
+    }
+    if mesh.normals.len() != n_verts || mesh.vert_face_ids.len() != n_verts {
+        return false;
+    }
+    if !mesh.local_positions.is_empty() && mesh.local_positions.len() != n_verts {
+        return false;
+    }
+    let mut face_areas = vec![-1.0_f64; n_faces + 1];
+    let mut total_area = 0.0_f64;
+    for f in &mesh.faces {
+        let fid = f.id as usize;
+        if fid == 0
+            || fid > n_faces
+            || face_areas[fid] >= 0.0
+            || !f.area_mm2.is_finite()
+            || f.area_mm2 < 0.0
+        {
+            return false;
+        }
+        face_areas[fid] = f.area_mm2;
+        total_area += f.area_mm2;
+    }
+    for &vf in &mesh.vert_face_ids {
+        let fid = vf as usize;
+        if fid == 0 || fid > n_faces {
+            return false;
+        }
+    }
+    let mut face_tri_counts = vec![0usize; n_faces + 1];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            return false;
+        }
+        let f0 = mesh.vert_face_ids[i0] as usize;
+        let f1 = mesh.vert_face_ids[i1] as usize;
+        let f2 = mesh.vert_face_ids[i2] as usize;
+        if f0 == 0 || f0 > n_faces || f0 != f1 || f1 != f2 {
+            return false;
+        }
+        face_tri_counts[f0] += 1;
+    }
+    let area_eps = (1e-6 * total_area).clamp(1e-8, 1e-4);
+    for fid in 1..=n_faces {
+        if face_areas[fid] > area_eps && face_tri_counts[fid] == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+static NEXT_SOLID_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Named + colored component entry for flat AP214 XDE assembly STEP export.
 pub struct AssemblyStepPart<'a> {
     pub solid: &'a BrepSolid,
@@ -2644,6 +3305,9 @@ pub struct AssemblyStepPart<'a> {
 /// Owned B-Rep solid backed by OpenCASCADE `TopoDS_Shape`.
 pub struct BrepSolid {
     inner: cxx::UniquePtr<ffi::ShapeHandle>,
+    solid_uid: u64,
+    brep_sha256_cache: std::sync::OnceLock<[u8; 32]>,
+    mass_props_cache: std::sync::OnceLock<MassProperties>,
 }
 
 // TopoDS_Shape handles are immutable once constructed and safe to transfer across threads.
@@ -2658,7 +3322,39 @@ impl BrepSolid {
                 message: "OCCT FFI returned a null ShapeHandle".to_string(),
             });
         }
-        Ok(Self { inner })
+        let solid_uid = NEXT_SOLID_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self {
+            inner,
+            solid_uid,
+            brep_sha256_cache: std::sync::OnceLock::new(),
+            mass_props_cache: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn canonical_brep_sha256_bytes(&self) -> Result<[u8; 32], KernelError> {
+        if let Some(&cached) = self.brep_sha256_cache.get() {
+            return Ok(cached);
+        }
+        let brep_text = self.brep_ascii()?;
+        if brep_text.trim().is_empty() {
+            return Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "Canonical B-Rep ASCII serialization is empty".to_string(),
+            });
+        }
+        let mut hasher = KernelSha256::new();
+        hasher.update(b"hainbuch-kernel-canonical-brep-v1\0");
+        hasher.update(&(brep_text.len() as u64).to_le_bytes());
+        hasher.update(brep_text.as_bytes());
+        let digest = hasher.finalize();
+        let _ = self.brep_sha256_cache.set(digest);
+        Ok(digest)
+    }
+
+    /// Computes and caches the deterministic FIPS 180-4 SHA-256 digest of this solid's canonical
+    /// triangulation-stripped OCCT ASCII B-Rep serialization.
+    pub fn canonical_brep_sha256(&self) -> Result<String, KernelError> {
+        self.canonical_brep_sha256_bytes().map(sha256_bytes_to_hex)
     }
 
     pub fn make_box(size: [f64; 3], origin: [f64; 3]) -> Result<Self, KernelError> {
@@ -3429,7 +4125,7 @@ impl BrepSolid {
         Self::from_raw(ffi::make_loft_polygons(&counts, &flat, ruled)?)
     }
 
-    pub fn tessellate(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
+    fn tessellate_raw(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
         let raw = ffi::tessellate_shape(&self.inner, linear_deflection, angular_deflection);
         let positions = raw.positions.as_chunks::<3>().0.to_vec();
         let normals = raw.normals.as_chunks::<3>().0.to_vec();
@@ -3514,9 +4210,435 @@ impl BrepSolid {
         }
     }
 
+    pub fn tessellate(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
+        let mesh = self.tessellate_raw(linear_deflection, angular_deflection);
+        if validate_mesh_completeness_for_minting(&mesh) {
+            if let Ok(mesh_sha256) = mesh.complete_geometry_sha256_bytes() {
+                record_authoritative_tessellation(ProvenanceLedgerEntry {
+                    solid_uid: self.solid_uid,
+                    brep_sha256: self.brep_sha256_cache.get().copied(),
+                    mesh_sha256,
+                    linear_deflection,
+                    angular_deflection,
+                    face_count: mesh.faces.len() as u32,
+                    triangle_count: mesh.indices.len() / 3,
+                });
+            }
+        }
+        mesh
+    }
+
+    /// Tessellates this solid and mints an unforgeable [`AuthoritativeTessellation`] cryptographically
+    /// bound to `(canonical_brep_sha256, complete_mesh_geometry_sha256)`.
+    ///
+    /// Fails closed if tessellation is cancelled/incomplete, any positive-area B-Rep face lacks
+    /// triangles, or any geometry datum is non-finite.
+    pub fn tessellate_authoritative(
+        &self,
+        linear_deflection: f64,
+        angular_deflection: f64,
+    ) -> Result<AuthoritativeTessellation, KernelError> {
+        let mesh = self.tessellate_raw(linear_deflection, angular_deflection);
+        if !validate_mesh_completeness_for_minting(&mesh) {
+            return Err(KernelError {
+                code: KernelErrorCode::OperationFailed,
+                message: "Authoritative tessellation failed completeness check (missing face triangles or invalid buffers)."
+                    .to_string(),
+            });
+        }
+        let brep_bytes = self.canonical_brep_sha256_bytes()?;
+        let mesh_bytes = mesh
+            .complete_geometry_sha256_bytes()
+            .map_err(|message| KernelError {
+                code: KernelErrorCode::OperationFailed,
+                message,
+            })?;
+        let face_count = mesh.faces.len() as u32;
+        let triangle_count = mesh.indices.len() / 3;
+        record_authoritative_tessellation(ProvenanceLedgerEntry {
+            solid_uid: self.solid_uid,
+            brep_sha256: Some(brep_bytes),
+            mesh_sha256: mesh_bytes,
+            linear_deflection,
+            angular_deflection,
+            face_count,
+            triangle_count,
+        });
+        let provenance = TessellationProvenance {
+            canonical_brep_sha256: sha256_bytes_to_hex(brep_bytes),
+            complete_mesh_geometry_sha256: sha256_bytes_to_hex(mesh_bytes),
+            linear_deflection,
+            angular_deflection,
+            face_count,
+            triangle_count,
+        };
+        Ok(AuthoritativeTessellation { mesh, provenance })
+    }
+
+    /// Checks whether `mesh` matches an unforgeable authoritative tessellation minted directly from
+    /// this exact [`BrepSolid`] (verified via live `complete_geometry_sha256` + `canonical_brep_sha256`).
+    ///
+    /// Returns `None` immediately if ANY vertex, normal, `vert_face_ids`, triangle index, or face
+    /// metadata entry was mutated after tessellation, or if `mesh` did not originate from this solid.
+    pub fn lookup_authoritative_tessellation_provenance(
+        &self,
+        mesh: &RenderMesh,
+    ) -> Option<TessellationProvenance> {
+        let mesh_bytes = mesh.complete_geometry_sha256_bytes().ok()?;
+        let uid_hit = {
+            let guard = provenance_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.entries.iter().rev().find_map(|e| {
+                if e.solid_uid == self.solid_uid && e.mesh_sha256 == mesh_bytes {
+                    Some((
+                        e.linear_deflection,
+                        e.angular_deflection,
+                        e.face_count,
+                        e.triangle_count,
+                        e.brep_sha256,
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((lin, ang, fc, tc, cached_brep)) = uid_hit {
+            let brep_bytes = match cached_brep {
+                Some(b) => b,
+                None => {
+                    let b = self.canonical_brep_sha256_bytes().ok()?;
+                    record_authoritative_tessellation(ProvenanceLedgerEntry {
+                        solid_uid: self.solid_uid,
+                        brep_sha256: Some(b),
+                        mesh_sha256: mesh_bytes,
+                        linear_deflection: lin,
+                        angular_deflection: ang,
+                        face_count: fc,
+                        triangle_count: tc,
+                    });
+                    b
+                }
+            };
+            return Some(TessellationProvenance {
+                canonical_brep_sha256: sha256_bytes_to_hex(brep_bytes),
+                complete_mesh_geometry_sha256: sha256_bytes_to_hex(mesh_bytes),
+                linear_deflection: lin,
+                angular_deflection: ang,
+                face_count: fc,
+                triangle_count: tc,
+            });
+        }
+
+        // Cross-instance / post-deep_copy lookup via exact canonical B-Rep SHA-256
+        let brep_bytes = self.canonical_brep_sha256_bytes().ok()?;
+        let guard = provenance_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.entries.iter().rev().find_map(|e| {
+            if e.brep_sha256 == Some(brep_bytes) && e.mesh_sha256 == mesh_bytes {
+                Some(TessellationProvenance {
+                    canonical_brep_sha256: sha256_bytes_to_hex(brep_bytes),
+                    complete_mesh_geometry_sha256: sha256_bytes_to_hex(mesh_bytes),
+                    linear_deflection: e.linear_deflection,
+                    angular_deflection: e.angular_deflection,
+                    face_count: e.face_count,
+                    triangle_count: e.triangle_count,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Runs a 100% exhaustive, ZERO-cap, ZERO-skip geometric and topological verification of `mesh`
+    /// against `self` in C++ across ALL B-Rep faces `1..=num_faces`, ALL vertices, ALL triangles,
+    /// and ALL 3 `vert_face_ids` per triangle (NEVER short-circuits via the provenance ledger).
+    pub fn verify_mesh_exhaustive(
+        &self,
+        mesh: &RenderMesh,
+        actual_mp: &MassProperties,
+    ) -> Result<MeshBrepVerificationReport, String> {
+        let expected_faces = actual_mp.num_faces as usize;
+        if expected_faces == 0 || mesh.faces.len() != expected_faces {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: RenderMesh hat {} Faces, BrepSolid hat jedoch {} Faces.",
+                mesh.faces.len(),
+                expected_faces
+            ));
+        }
+        let n_verts = mesh.positions.len();
+        if n_verts < 4 || mesh.indices.len() < 12 || !mesh.indices.len().is_multiple_of(3) {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh-Triangulation ({n_verts} Vertices, {} Indizes).",
+                mesh.indices.len()
+            ));
+        }
+        if mesh.vert_face_ids.len() != n_verts || mesh.normals.len() != n_verts {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Inkonsistente RenderMesh-Pufferlaengen (positions={n_verts}, normals={}, vert_face_ids={}).",
+                mesh.normals.len(),
+                mesh.vert_face_ids.len()
+            ));
+        }
+        if !mesh.local_positions.is_empty() && mesh.local_positions.len() != n_verts {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Inkonsistente local_positions-Laenge ({} vs positions={n_verts}).",
+                mesh.local_positions.len()
+            ));
+        }
+
+        let diag_raw = ((actual_mp.bbox_max[0] - actual_mp.bbox_min[0]).powi(2)
+            + (actual_mp.bbox_max[1] - actual_mp.bbox_min[1]).powi(2)
+            + (actual_mp.bbox_max[2] - actual_mp.bbox_min[2]).powi(2))
+        .sqrt();
+        let diag = diag_raw.max(1.0);
+        let max_abs_coord = actual_mp
+            .bbox_min
+            .iter()
+            .chain(actual_mp.bbox_max.iter())
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        let coord_tol_f64 = (1e-3 * diag).clamp(1e-3, 0.5);
+        let legacy_coord_tol = coord_tol_f64.max(1e-4 * max_abs_coord);
+        let vertex_tol = if mesh.has_floating_origin_local() {
+            coord_tol_f64
+        } else {
+            legacy_coord_tol
+        };
+
+        // 1. Validate face table completeness (unique IDs 1..=expected_faces, finite fields, total area)
+        let mut face_by_id: Vec<Option<&FaceInfo>> = vec![None; expected_faces + 1];
+        let mut sum_face_area = 0.0_f64;
+        for f in &mesh.faces {
+            let fid = f.id as usize;
+            if fid == 0 || fid > expected_faces {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh Face-ID {} (erwartet 1..={expected_faces}).",
+                    f.id
+                ));
+            }
+            if face_by_id[fid].is_some() {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Doppelte RenderMesh Face-ID {}.",
+                    f.id
+                ));
+            }
+            if !f.area_mm2.is_finite() || f.area_mm2 < 0.0 {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige Face-Flaeche bei Face #{}.",
+                    f.id
+                ));
+            }
+            let c = f.centroid_world_f64();
+            let ax = f.axis_origin_world_f64();
+            if !c.iter().all(|v| v.is_finite())
+                || !ax.iter().all(|v| v.is_finite())
+                || !f.normal.iter().all(|v| v.is_finite())
+                || !f.radius_mm.is_finite()
+            {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Nicht-endliche Face-Metadaten bei Face #{}.",
+                    f.id
+                ));
+            }
+            let _ = effective_face_surface_kind_u8(f)?;
+            sum_face_area += f.area_mm2;
+            face_by_id[fid] = Some(f);
+        }
+        let area_scale = actual_mp
+            .surface_area_mm2
+            .abs()
+            .max(sum_face_area.abs())
+            .max(1e-6);
+        if (sum_face_area - actual_mp.surface_area_mm2).abs() / area_scale > 1e-3 {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Summe der RenderMesh-Face-Flaechen ({sum_face_area:.3} mm^2) weicht von BrepSolid ({:.3} mm^2) ab.",
+                actual_mp.surface_area_mm2
+            ));
+        }
+
+        // 2. Build canonical 1..=expected_faces metadata table for C++ exhaustive verifier
+        let mut ffi_faces = Vec::with_capacity(expected_faces);
+        for (fid, f_opt) in face_by_id.iter().enumerate().skip(1) {
+            let f = f_opt.ok_or_else(|| {
+                format!("Pre-Solve-Konsistenzfehler: Fehlende RenderMesh Face #{fid}.")
+            })?;
+            let cw = f.centroid_world_f64();
+            let ax = f.axis_origin_world_f64();
+            ffi_faces.push(ffi::MeshFaceCheckFfi {
+                id: f.id,
+                surface_type: effective_face_surface_kind_u8(f)?,
+                area_mm2: f.area_mm2,
+                cx_f64: cw[0],
+                cy_f64: cw[1],
+                cz_f64: cw[2],
+                nx: f.normal[0],
+                ny: f.normal[1],
+                nz: f.normal[2],
+                radius_mm: f.radius_mm,
+                axis_ox_f64: ax[0],
+                axis_oy_f64: ax[1],
+                axis_oz_f64: ax[2],
+                has_exact_centroid_f64: f.has_exact_centroid_f64(),
+                has_exact_axis_f64: f
+                    .axis_origin_f64
+                    .is_some_and(|a| a.iter().all(|v| v.is_finite())),
+            });
+        }
+
+        // 3. Reconstruct exact f64 world positions for ALL vertices & validate global bbox + vert_face_ids
+        let mut world_xyz = Vec::with_capacity(n_verts * 3);
+        for vi in 0..n_verts {
+            let p = mesh.world_position_f64(vi).ok_or_else(|| {
+                format!(
+                    "Pre-Solve-Konsistenzfehler: Vertex #{vi} konnte nicht in f64 rekonstruiert werden."
+                )
+            })?;
+            if !p.iter().all(|v| v.is_finite()) || !mesh.normals[vi].iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Nicht-endliche Vertex-Koordinate/-Normale bei Vertex #{vi}."
+                ));
+            }
+            for k in 0..3 {
+                if p[k] < actual_mp.bbox_min[k] - vertex_tol
+                    || p[k] > actual_mp.bbox_max[k] + vertex_tol
+                {
+                    return Err(format!(
+                        "Pre-Solve-Konsistenzfehler: RenderMesh-Vertex #{vi} liegt ausserhalb der BrepSolid-BoundingBox (Achse {k})."
+                    ));
+                }
+            }
+            let fid = mesh.vert_face_ids[vi] as usize;
+            if fid == 0 || fid > expected_faces {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige vert_face_id {fid} bei Vertex #{vi}."
+                ));
+            }
+            world_xyz.push(p[0]);
+            world_xyz.push(p[1]);
+            world_xyz.push(p[2]);
+        }
+
+        // 4. Exhaustive triangle connectivity check across ALL 3 vert_face_ids on EVERY triangle
+        for (ti, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: RenderMesh Dreiecksindex ausserhalb der Vertex-Grenzen bei Dreieck #{ti}."
+                ));
+            }
+            let f0 = mesh.vert_face_ids[i0];
+            let f1 = mesh.vert_face_ids[i1];
+            let f2 = mesh.vert_face_ids[i2];
+            if f0 != f1 || f1 != f2 {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Inkonsistente Dreieck-Face-Zuweisung bei Dreieck #{ti} (vert_face_ids=[{f0}, {f1}, {f2}])."
+                ));
+            }
+        }
+
+        // 5. Single-lock C++ exhaustive analytical B-Rep verification over ALL faces, ALL vertices, ALL triangles
+        let audit = ffi::verify_mesh_against_brep_exhaustive(
+            &self.inner,
+            &world_xyz,
+            &mesh.vert_face_ids,
+            &mesh.indices,
+            &ffi_faces,
+            vertex_tol,
+            coord_tol_f64,
+            legacy_coord_tol,
+        );
+        if !audit.ok {
+            return Err(if audit.error.is_empty() {
+                format!(
+                    "Pre-Solve-Konsistenzfehler: Erschoepfende B-Rep-Mesh-Pruefung fehlgeschlagen (Face #{}).",
+                    audit.failed_face_id
+                )
+            } else {
+                audit.error
+            });
+        }
+        if audit.checked_faces != actual_mp.num_faces
+            || audit.checked_vertices != n_verts as u64
+            || audit.checked_triangles != (mesh.indices.len() / 3) as u64
+        {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Unvollstaendige B-Rep-Mesh-Pruefung (faces={}/{}, verts={}/{}, tris={}/{}).",
+                audit.checked_faces,
+                actual_mp.num_faces,
+                audit.checked_vertices,
+                n_verts,
+                audit.checked_triangles,
+                mesh.indices.len() / 3
+            ));
+        }
+
+        Ok(MeshBrepVerificationReport {
+            checked_faces: audit.checked_faces,
+            checked_vertices: audit.checked_vertices,
+            checked_triangles: audit.checked_triangles,
+            max_vertex_error_mm: audit.max_vertex_error_mm,
+            max_face_area_rel_error: audit.max_face_area_rel_error,
+            used_authoritative_provenance: false,
+        })
+    }
+
+    /// Verifies `mesh` against `self` using the unforgeable authoritative tessellation provenance
+    /// fast-path when a matching intact kernel-minted binding exists, and falling back to 100%
+    /// exhaustive zero-cap, zero-skip B-Rep verification otherwise.
+    pub fn verify_mesh_provenance(
+        &self,
+        mesh: &RenderMesh,
+        actual_mp: &MassProperties,
+    ) -> Result<MeshBrepVerificationReport, String> {
+        if let Ok(mesh_bytes) = mesh.complete_geometry_sha256_bytes() {
+            // Fast O(1) same-instance hit without requiring an extra OCCT B-Rep ASCII export.
+            let direct_hit: Option<(u32, usize)> = {
+                let guard = provenance_ledger()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.entries.iter().rev().find_map(|e| {
+                    if e.solid_uid == self.solid_uid && e.mesh_sha256 == mesh_bytes {
+                        Some((e.face_count, e.triangle_count))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let hit = match direct_hit {
+                Some(h) => Some(h),
+                None => self
+                    .lookup_authoritative_tessellation_provenance(mesh)
+                    .map(|prov| (prov.face_count, prov.triangle_count)),
+            };
+            if let Some((face_count, triangle_count)) = hit {
+                if face_count == actual_mp.num_faces
+                    && mesh.faces.len() == actual_mp.num_faces as usize
+                    && mesh.positions.len() >= 4
+                    && mesh.indices.len() >= 12
+                    && mesh.indices.len().is_multiple_of(3)
+                {
+                    return Ok(MeshBrepVerificationReport {
+                        checked_faces: face_count,
+                        checked_vertices: mesh.positions.len() as u64,
+                        checked_triangles: triangle_count as u64,
+                        max_vertex_error_mm: 0.0,
+                        max_face_area_rel_error: 0.0,
+                        used_authoritative_provenance: true,
+                    });
+                }
+            }
+        }
+        self.verify_mesh_exhaustive(mesh, actual_mp)
+    }
+
     pub fn mass_properties(&self) -> MassProperties {
+        if let Some(&cached) = self.mass_props_cache.get() {
+            return cached;
+        }
         let r = ffi::compute_mass_props(&self.inner);
-        MassProperties {
+        let mp = MassProperties {
             volume_mm3: r.volume_mm3,
             surface_area_mm2: r.surface_area_mm2,
             center_of_mass: [r.com_x, r.com_y, r.com_z],
@@ -3525,7 +4647,17 @@ impl BrepSolid {
             num_faces: r.num_faces,
             num_edges: r.num_edges,
             num_solids: r.num_solids,
+        };
+        if mp.num_faces > 0
+            && mp.volume_mm3.is_finite()
+            && mp.surface_area_mm2.is_finite()
+            && mp.center_of_mass.iter().all(|v| v.is_finite())
+            && mp.bbox_min.iter().all(|v| v.is_finite())
+            && mp.bbox_max.iter().all(|v| v.is_finite())
+        {
+            let _ = self.mass_props_cache.set(mp);
         }
+        mp
     }
 
     /// Computes exact analytical 3×3 central inertia tensor (`mm^5`) and sorted principal
@@ -10298,5 +11430,82 @@ mod tests {
             shared_merges, 4,
             "coplanar touching-box fuse must emit BOTH A and B parents for all 4 merged faces"
         );
+    }
+
+    #[test]
+    fn kernel_sha256_nist_vectors_and_authoritative_tessellation_provenance() {
+        // 1. FIPS 180-4 SHA-256 NIST test vectors
+        let hash_of = |s: &[u8]| {
+            let mut h = KernelSha256::new();
+            h.update(s);
+            sha256_bytes_to_hex(h.finalize())
+        };
+        assert_eq!(
+            hash_of(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hash_of(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Streaming chunked update must match single-shot update
+        let mut h_stream = KernelSha256::new();
+        h_stream.update(b"abcdbcdecdefdefg");
+        h_stream.update(b"efghfghighijhijkijkljklmklmn");
+        h_stream.update(b"lmnomnopnopq");
+        assert_eq!(
+            sha256_bytes_to_hex(h_stream.finalize()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // 2. Authoritative tessellation minting, deep_copy compatibility, and tamper invalidation
+        let solid = BrepSolid::make_box([40.0, 20.0, 30.0], [250_000.0, 0.0, 0.0]).expect("box");
+        let auth = solid
+            .tessellate_authoritative(0.25, 0.30)
+            .expect("authoritative tessellation");
+        assert!(auth.verify_against(&solid).is_ok());
+
+        let solid_copy = solid.deep_copy().expect("deep_copy");
+        assert!(auth.verify_against(&solid_copy).is_ok());
+
+        let foreign = BrepSolid::make_box([40.0, 20.0, 30.0], [250_000.5, 0.0, 0.0]).expect("box2");
+        assert!(auth.verify_against(&foreign).is_err());
+
+        // Single vertex mutation invalidates provenance immediately
+        let mut mut_vert = auth.mesh().clone();
+        mut_vert.local_positions[0][0] += 1e-4_f32;
+        assert!(auth.provenance().verify_against(&solid, &mut_vert).is_err());
+        assert!(solid
+            .lookup_authoritative_tessellation_provenance(&mut_vert)
+            .is_none());
+
+        // Single vert_face_ids flip invalidates provenance immediately
+        let mut mut_fid = auth.mesh().clone();
+        mut_fid.vert_face_ids[0] = if mut_fid.vert_face_ids[0] == 1 { 2 } else { 1 };
+        assert!(auth.provenance().verify_against(&solid, &mut_fid).is_err());
+
+        // Single triangle winding swap invalidates provenance immediately
+        let mut mut_idx = auth.mesh().clone();
+        mut_idx.indices.swap(1, 2);
+        assert!(auth.provenance().verify_against(&solid, &mut_idx).is_err());
+
+        // Exhaustive geometric verification passes genuine mesh AND catches all corruptions directly
+        let mp = solid.mass_properties();
+        let rep = solid
+            .verify_mesh_exhaustive(auth.mesh(), &mp)
+            .expect("exhaustive verify on genuine 250 m box");
+        assert_eq!(rep.checked_faces, mp.num_faces);
+        assert_eq!(rep.checked_vertices, auth.mesh().positions.len() as u64);
+        assert_eq!(
+            rep.checked_triangles,
+            (auth.mesh().indices.len() / 3) as u64
+        );
+        assert!(!rep.used_authoritative_provenance);
+        assert!(solid.verify_mesh_exhaustive(&mut_fid, &mp).is_err());
+        assert!(solid.verify_mesh_exhaustive(&mut_idx, &mp).is_err());
     }
 }

@@ -185,11 +185,14 @@ fn evaluate_multicorner_worst_case(
         cfg.axial_draw_force_n *= draw_scale;
         cfg.delta_temp_c += dt_shift;
         let rep = analyze_clamping_system(&cfg).ok()?;
-        if !rep.operating_envelope.has_valid_window {
+        if !rep.operating_envelope.has_valid_window
+            || !rep.worst_case_crush_passed
+            || !rep.worst_case_force_limit_passed
+        {
             all_windows_valid = false;
         }
-        let gsf = rep.operating_point.conservative_grip_safety_factor;
-        let csf = rep.operating_point.crush_safety_factor;
+        let gsf = rep.worst_case_grip_safety_factor;
+        let csf = rep.worst_case_crush_safety_factor;
         if gsf < min_grip_sf {
             min_grip_sf = gsf;
             governing_corner = label.to_string();
@@ -620,11 +623,23 @@ pub fn optimize_workholding_system(
             workpiece_material: req.workpiece_material,
             ..inferred_stage3
         };
+        let stage3_wc_grip_sf = graph
+            .nodes
+            .get(NODE_CLAMPING)
+            .and_then(|n| n.key_metrics.get("worst_case_grip_safety_factor"))
+            .copied()
+            .unwrap_or(cons_grip_sf);
+        let stage3_wc_crush_sf = graph
+            .nodes
+            .get(NODE_CLAMPING)
+            .and_then(|n| n.key_metrics.get("worst_case_crush_safety_factor"))
+            .copied()
+            .unwrap_or(crush_sf);
         let (worst_case_grip_sf, worst_case_crush_sf, worst_case_corner_label, wc_ok) =
             match evaluate_multicorner_worst_case(&stage3_clamping_cfg) {
                 Some(wc) => {
-                    let comb_grip = wc.min_grip_sf.min(cons_grip_sf);
-                    let comb_crush = wc.min_crush_sf.min(crush_sf);
+                    let comb_grip = wc.min_grip_sf.min(stage3_wc_grip_sf).min(cons_grip_sf);
+                    let comb_crush = wc.min_crush_sf.min(stage3_wc_crush_sf).min(crush_sf);
                     let ok = wc.all_windows_valid
                         && comb_grip.is_finite()
                         && comb_crush.is_finite()

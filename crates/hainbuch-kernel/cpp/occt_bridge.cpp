@@ -54,6 +54,8 @@
 #include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <ElCLib.hxx>
+#include <ElSLib.hxx>
 #include <GCE2d_MakeSegment.hxx>
 #include <HLRAlgo_Projector.hxx>
 #include <HLRBRep_Algo.hxx>
@@ -154,6 +156,7 @@
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
+#include <gp_Sphere.hxx>
 #include <gp_Torus.hxx>
 #include <gp_Vec.hxx>
 
@@ -14105,6 +14108,1067 @@ void reset_occt_mutex_profile() {
 
 rust::String occt_version_string() {
     return rust::String(OCC_VERSION_COMPLETE);
+}
+
+MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
+    const ShapeHandle& shape,
+    rust::Slice<const double> world_xyz,
+    rust::Slice<const uint32_t> vert_face_ids,
+    rust::Slice<const uint32_t> indices,
+    rust::Slice<const MeshFaceCheckFfi> mesh_faces,
+    double vertex_tol_mm,
+    double coord_tol_f64_mm,
+    double legacy_coord_tol_mm) {
+    MeshBrepAuditFfi out{};
+    out.ok = false;
+    out.checked_faces = 0;
+    out.checked_vertices = 0;
+    out.checked_triangles = 0;
+    out.max_vertex_error_mm = 0.0;
+    out.max_face_area_rel_error = 0.0;
+    out.failed_face_id = 0;
+
+    auto fail = [&](uint32_t fid, const std::string& msg) -> MeshBrepAuditFfi {
+        out.ok = false;
+        out.failed_face_id = fid;
+        out.error = rust::String(msg);
+        return out;
+    };
+
+    try {
+        OcctScopedLock lock(g_occt_kernel_mutex, "VerifyMeshBrepExhaustive");
+        if (shape.shape.IsNull()) {
+            return fail(0, "Pre-Solve-Konsistenzfehler: Leerer BrepSolid bei erschoepfender Mesh-Pruefung.");
+        }
+        if (!std::isfinite(vertex_tol_mm) || vertex_tol_mm <= 0.0 ||
+            !std::isfinite(coord_tol_f64_mm) || coord_tol_f64_mm <= 0.0 ||
+            !std::isfinite(legacy_coord_tol_mm) || legacy_coord_tol_mm <= 0.0) {
+            return fail(0, "Pre-Solve-Konsistenzfehler: Ungueltige Toleranzparameter fuer Mesh-Pruefung.");
+        }
+
+        const size_t n_verts = vert_face_ids.size();
+        if (n_verts < 4 || world_xyz.size() != n_verts * 3 ||
+            indices.size() < 12 || (indices.size() % 3) != 0) {
+            return fail(0, "Pre-Solve-Konsistenzfehler: Ungueltige Vertex-/Index-Pufferlaengen bei Mesh-Pruefung.");
+        }
+        const size_t n_tris = indices.size() / 3;
+
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        const int n_faces = face_map.Extent();
+        if (n_faces <= 0 || mesh_faces.size() != static_cast<size_t>(n_faces)) {
+            return fail(
+                0,
+                "Pre-Solve-Konsistenzfehler: RenderMesh Face-Anzahl (" +
+                    std::to_string(mesh_faces.size()) + ") stimmt nicht mit BrepSolid (" +
+                    std::to_string(n_faces) + ") ueberein.");
+        }
+
+        struct FaceVerifyData {
+            TopoDS_Face face;
+            uint8_t surface_type = 6;
+            bool is_planar = false;
+            bool reversed = false;
+            double brep_area = 0.0;
+            gp_Pnt brep_com = gp_Pnt(0.0, 0.0, 0.0);
+            double face_tol = 1e-6;
+            double eff_vertex_tol = 1e-3;
+            double face_coord_tol = 1e-3;
+            double bmin_x = 0.0, bmin_y = 0.0, bmin_z = 0.0;
+            double bmax_x = 0.0, bmax_y = 0.0, bmax_z = 0.0;
+            bool has_bbox = false;
+            double bbox_diag = 1.0;
+
+            gp_Pln pln;
+            gp_Vec plane_normal = gp_Vec(0.0, 0.0, 1.0);
+            gp_Cylinder cyl;
+            gp_Cone cone;
+            gp_Sphere sph;
+            gp_Torus tor;
+
+            TopLoc_Location surf_loc;
+            bool has_surf_loc = false;
+            gp_Trsf surf_loc_inv;
+            Handle(Geom_Surface) raw_surf;
+            Handle(ShapeAnalysis_Surface) sas;
+
+            std::unique_ptr<BRepTopAdaptor_FClass2d> fclass;
+            bool fclass_attempted = false;
+
+            struct FastEdge {
+                uint8_t kind = 0; // 1 = Line, 2 = Circle
+                double first = 0.0;
+                double last = 0.0;
+                gp_Lin lin;
+                gp_Circ circ;
+            };
+            std::vector<FastEdge> fast_edges;
+            bool edges_extracted = false;
+            bool all_edges_fast = false;
+
+            // Exact closed-form planar Jordan-loop trim classifier (Lines + full Circles)
+            struct PlanarCircle2d {
+                double cu = 0.0, cv = 0.0, r = 0.0;
+            };
+            struct PlanarSeg2d {
+                double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+            };
+            bool planar_fast_checked = false;
+            bool planar_fast_valid = false;
+            std::vector<PlanarCircle2d> planar_circles;
+            std::vector<std::vector<PlanarSeg2d>> planar_poly_loops;
+
+            // Exact closed-form full-360° coaxial cylinder band trim classifier
+            bool cyl_band_checked = false;
+            bool cyl_band_valid = false;
+            double cyl_vmin = 0.0, cyl_vmax = 0.0;
+
+            uint64_t tri_count = 0;
+            double tri_area_sum = 0.0;
+            double wc_x = 0.0, wc_y = 0.0, wc_z = 0.0;
+        };
+
+        std::vector<FaceVerifyData> faces(static_cast<size_t>(n_faces) + 1);
+        double total_brep_area = 0.0;
+
+        auto unit_vec3 = [](double x, double y, double z, gp_Vec& out_v) -> bool {
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                return false;
+            }
+            const double m = std::sqrt(x * x + y * y + z * z);
+            if (!std::isfinite(m) || m <= 1e-12) {
+                return false;
+            }
+            out_v = gp_Vec(x / m, y / m, z / m);
+            return true;
+        };
+
+        // 1. Exhaustive per-face metadata & analytical surface check across ALL 1..=n_faces (ZERO cap!)
+        for (int fi = 1; fi <= n_faces; ++fi) {
+            const uint32_t ufid = static_cast<uint32_t>(fi);
+            const MeshFaceCheckFfi& mf = mesh_faces[static_cast<size_t>(fi - 1)];
+            if (mf.id != ufid) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: Erwartete kanonische Face-ID #" +
+                        std::to_string(ufid) + ", erhalten #" + std::to_string(mf.id) + ".");
+            }
+            if (!std::isfinite(mf.area_mm2) || mf.area_mm2 < 0.0 ||
+                !std::isfinite(mf.cx_f64) || !std::isfinite(mf.cy_f64) || !std::isfinite(mf.cz_f64) ||
+                !std::isfinite(mf.nx) || !std::isfinite(mf.ny) || !std::isfinite(mf.nz) ||
+                !std::isfinite(mf.radius_mm) ||
+                !std::isfinite(mf.axis_ox_f64) || !std::isfinite(mf.axis_oy_f64) || !std::isfinite(mf.axis_oz_f64)) {
+                return fail(ufid, "Pre-Solve-Konsistenzfehler: Nicht-endliche Face-Metadaten bei Face #" + std::to_string(ufid) + ".");
+            }
+
+            FaceVerifyData& fd = faces[static_cast<size_t>(fi)];
+            fd.face = TopoDS::Face(face_map(fi));
+            fd.reversed = (fd.face.Orientation() == TopAbs_REVERSED);
+            const double raw_ftol = BRep_Tool::Tolerance(fd.face);
+            fd.face_tol = (std::isfinite(raw_ftol) && raw_ftol >= 0.0) ? raw_ftol : 1e-6;
+            fd.eff_vertex_tol = std::max(vertex_tol_mm, std::min(2.0 * fd.face_tol, 0.5));
+            fd.face_coord_tol = mf.has_exact_centroid_f64 ? coord_tol_f64_mm : legacy_coord_tol_mm;
+
+            GProp_GProps sprops;
+            BRepGProp::SurfaceProperties(fd.face, sprops);
+            fd.brep_area = sprops.Mass();
+            fd.brep_com = sprops.CentreOfMass();
+            if (!std::isfinite(fd.brep_area) || fd.brep_area < 0.0 ||
+                !std::isfinite(fd.brep_com.X()) || !std::isfinite(fd.brep_com.Y()) || !std::isfinite(fd.brep_com.Z())) {
+                return fail(ufid, "Pre-Solve-Konsistenzfehler: Ungueltige OCCT-Flaecheneigenschaften bei Face #" + std::to_string(ufid) + ".");
+            }
+            total_brep_area += fd.brep_area;
+
+            const double area_diff = std::abs(mf.area_mm2 - fd.brep_area);
+            const double area_allow = std::max(2e-3 * std::max(fd.brep_area, mf.area_mm2), 1e-4);
+            if (area_diff > area_allow) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: RenderMesh Face-Flaeche #" + std::to_string(ufid) +
+                        " (" + std::to_string(mf.area_mm2) + " mm^2) weicht von BrepSolid (" +
+                        std::to_string(fd.brep_area) + " mm^2) ab.");
+            }
+
+            const gp_Pnt mf_com(mf.cx_f64, mf.cy_f64, mf.cz_f64);
+            const double com_dist = mf_com.Distance(fd.brep_com);
+            if (!std::isfinite(com_dist) || com_dist > std::max(fd.face_coord_tol, 2.0 * fd.face_tol)) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: Face-Schwerpunkt #" + std::to_string(ufid) +
+                        " weicht um " + std::to_string(com_dist) + " mm vom BrepSolid ab.");
+            }
+
+            Bnd_Box fbox;
+            BRepBndLib::AddOptimal(fd.face, fbox, Standard_False, Standard_False);
+            if (fbox.IsVoid()) {
+                BRepBndLib::Add(fd.face, fbox, Standard_False);
+            }
+            if (!fbox.IsVoid()) {
+                double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+                fbox.Get(x0, y0, z0, x1, y1, z1);
+                if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(z0) &&
+                    std::isfinite(x1) && std::isfinite(y1) && std::isfinite(z1)) {
+                    fd.bmin_x = x0; fd.bmin_y = y0; fd.bmin_z = z0;
+                    fd.bmax_x = x1; fd.bmax_y = y1; fd.bmax_z = z1;
+                    fd.has_bbox = true;
+                    const double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+                    fd.bbox_diag = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1.0);
+                }
+            }
+
+            BRepAdaptor_Surface surf(fd.face, Standard_True);
+            switch (surf.GetType()) {
+                case GeomAbs_Plane: fd.surface_type = 0; break;
+                case GeomAbs_Cylinder: fd.surface_type = 1; break;
+                case GeomAbs_Cone: fd.surface_type = 2; break;
+                case GeomAbs_Sphere: fd.surface_type = 3; break;
+                case GeomAbs_Torus: fd.surface_type = 4; break;
+                case GeomAbs_BSplineSurface:
+                case GeomAbs_BezierSurface: fd.surface_type = 5; break;
+                default: fd.surface_type = 6; break;
+            }
+            if (mf.surface_type != fd.surface_type) {
+                return fail(
+                    ufid,
+                    "Pre-Solve-Konsistenzfehler: Oberflaechentyp von RenderMesh Face #" +
+                        std::to_string(ufid) + " (" + std::to_string(mf.surface_type) +
+                        ") stimmt nicht mit BrepSolid (" + std::to_string(fd.surface_type) + ") ueberein.");
+            }
+
+            if (fd.surface_type == 0) {
+                fd.is_planar = true;
+                fd.pln = surf.Plane();
+                const gp_Dir out_dir = planar_face_outward_normal(fd.face, surf);
+                fd.plane_normal = gp_Vec(out_dir);
+                gp_Vec mf_n;
+                if (!unit_vec3(static_cast<double>(mf.nx), static_cast<double>(mf.ny), static_cast<double>(mf.nz), mf_n)) {
+                    return fail(ufid, "Pre-Solve-Konsistenzfehler: Ungueltige Normale bei planarer Face #" + std::to_string(ufid) + ".");
+                }
+                const double ndot = mf_n.Dot(fd.plane_normal);
+                if (!std::isfinite(ndot) || ndot < 0.995) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Planare Face-Normale #" + std::to_string(ufid) +
+                            " stimmt nicht mit BrepSolid ueberein (dot=" + std::to_string(ndot) + ").");
+                }
+            } else if (fd.surface_type == 1) {
+                fd.cyl = surf.Cylinder();
+                const double r_brep = fd.cyl.Radius();
+                const double r_allow = std::max(1e-3 * r_brep, 1e-3);
+                if (std::abs(mf.radius_mm - r_brep) > r_allow) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Zylinderradius von Face #" + std::to_string(ufid) +
+                            " (" + std::to_string(mf.radius_mm) + " mm) weicht von BrepSolid (" +
+                            std::to_string(r_brep) + " mm) ab.");
+                }
+                gp_Vec mf_ax;
+                if (!unit_vec3(static_cast<double>(mf.nx), static_cast<double>(mf.ny), static_cast<double>(mf.nz), mf_ax)) {
+                    return fail(ufid, "Pre-Solve-Konsistenzfehler: Ungueltige Zylinderachse bei Face #" + std::to_string(ufid) + ".");
+                }
+                const gp_Vec s_ax(fd.cyl.Axis().Direction());
+                if (std::abs(mf_ax.Dot(s_ax)) < 0.995) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Zylinderachse von Face #" + std::to_string(ufid) +
+                            " stimmt nicht mit BrepSolid ueberein.");
+                }
+                const gp_Pnt ax_loc = fd.cyl.Location();
+                const double axial_proj = gp_Vec(ax_loc, fd.brep_com).Dot(s_ax);
+                const gp_Pnt expected_ax_mid(
+                    ax_loc.X() + s_ax.X() * axial_proj,
+                    ax_loc.Y() + s_ax.Y() * axial_proj,
+                    ax_loc.Z() + s_ax.Z() * axial_proj);
+                const gp_Pnt mf_ax_mid(mf.axis_ox_f64, mf.axis_oy_f64, mf.axis_oz_f64);
+                const double ax_tol = mf.has_exact_axis_f64 ? coord_tol_f64_mm : legacy_coord_tol_mm;
+                const double d_ax = mf_ax_mid.Distance(expected_ax_mid);
+                if (!std::isfinite(d_ax) || d_ax > std::max(ax_tol, 2.0 * fd.face_tol)) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: Zylinderachsenposition von Face #" + std::to_string(ufid) +
+                            " weicht um " + std::to_string(d_ax) + " mm vom BrepSolid ab.");
+                }
+            } else if (fd.surface_type == 2) {
+                fd.cone = surf.Cone();
+                gp_Vec mf_ax;
+                if (unit_vec3(static_cast<double>(mf.nx), static_cast<double>(mf.ny), static_cast<double>(mf.nz), mf_ax)) {
+                    const gp_Vec s_ax(fd.cone.Axis().Direction());
+                    if (std::abs(mf_ax.Dot(s_ax)) < 0.995) {
+                        return fail(
+                            ufid,
+                            "Pre-Solve-Konsistenzfehler: Kegelachse von Face #" + std::to_string(ufid) +
+                                " stimmt nicht mit BrepSolid ueberein.");
+                    }
+                }
+            } else if (fd.surface_type == 3) {
+                fd.sph = surf.Sphere();
+            } else if (fd.surface_type == 4) {
+                fd.tor = surf.Torus();
+                gp_Vec mf_ax;
+                if (unit_vec3(static_cast<double>(mf.nx), static_cast<double>(mf.ny), static_cast<double>(mf.nz), mf_ax)) {
+                    const gp_Vec s_ax(fd.tor.Axis().Direction());
+                    if (std::abs(mf_ax.Dot(s_ax)) < 0.995) {
+                        return fail(
+                            ufid,
+                            "Pre-Solve-Konsistenzfehler: Torusachse von Face #" + std::to_string(ufid) +
+                                " stimmt nicht mit BrepSolid ueberein.");
+                    }
+                }
+            } else {
+                fd.raw_surf = BRep_Tool::Surface(fd.face, fd.surf_loc);
+                fd.has_surf_loc = !fd.surf_loc.IsIdentity();
+                if (fd.has_surf_loc) {
+                    fd.surf_loc_inv = fd.surf_loc.Transformation().Inverted();
+                }
+                if (!fd.raw_surf.IsNull()) {
+                    fd.sas = new ShapeAnalysis_Surface(fd.raw_surf);
+                }
+            }
+        }
+
+        auto ensure_planar_fast = [&](FaceVerifyData& fd) -> bool {
+            if (fd.planar_fast_checked) {
+                return fd.planar_fast_valid;
+            }
+            fd.planar_fast_checked = true;
+            if (fd.surface_type != 0) {
+                return false;
+            }
+            try {
+                bool ok = true;
+                size_t wire_count = 0;
+                for (TopExp_Explorer wexp(fd.face, TopAbs_WIRE); wexp.More() && ok; wexp.Next()) {
+                    ++wire_count;
+                    const TopoDS_Wire& wire = TopoDS::Wire(wexp.Current());
+                    std::vector<FaceVerifyData::PlanarSeg2d> segs;
+                    size_t circle_edges = 0;
+                    size_t line_edges = 0;
+                    for (TopExp_Explorer eexp(wire, TopAbs_EDGE); eexp.More() && ok; eexp.Next()) {
+                        const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+                        if (BRep_Tool::Degenerated(te)) {
+                            continue;
+                        }
+                        BRepAdaptor_Curve ac(te);
+                        const double pf = ac.FirstParameter();
+                        const double pl = ac.LastParameter();
+                        if (!std::isfinite(pf) || !std::isfinite(pl)) {
+                            ok = false;
+                            break;
+                        }
+                        const GeomAbs_CurveType ct = ac.GetType();
+                        if (ct == GeomAbs_Circle) {
+                            const double span = std::abs(pl - pf);
+                            if (span < 2.0 * M_PI - 1e-4) {
+                                ok = false;
+                                break;
+                            }
+                            const gp_Circ c = ac.Circle();
+                            double cu = 0.0, cv = 0.0;
+                            ElSLib::Parameters(fd.pln, c.Location(), cu, cv);
+                            if (!std::isfinite(cu) || !std::isfinite(cv) || !std::isfinite(c.Radius()) || c.Radius() <= 1e-9) {
+                                ok = false;
+                                break;
+                            }
+                            fd.planar_circles.push_back({cu, cv, c.Radius()});
+                            ++circle_edges;
+                        } else if (ct == GeomAbs_Line) {
+                            const gp_Pnt p0 = ac.Value(pf);
+                            const gp_Pnt p1 = ac.Value(pl);
+                            double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+                            ElSLib::Parameters(fd.pln, p0, u0, v0);
+                            ElSLib::Parameters(fd.pln, p1, u1, v1);
+                            if (!std::isfinite(u0) || !std::isfinite(v0) || !std::isfinite(u1) || !std::isfinite(v1)) {
+                                ok = false;
+                                break;
+                            }
+                            segs.push_back({u0, v0, u1, v1});
+                            ++line_edges;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    if (circle_edges > 0 && line_edges > 0) {
+                        ok = false;
+                        break;
+                    }
+                    if (line_edges > 0) {
+                        if (line_edges < 3) {
+                            ok = false;
+                            break;
+                        }
+                        fd.planar_poly_loops.push_back(std::move(segs));
+                    } else if (circle_edges != 1) {
+                        ok = false;
+                        break;
+                    }
+                }
+                fd.planar_fast_valid = ok && wire_count > 0;
+                if (!fd.planar_fast_valid) {
+                    fd.planar_circles.clear();
+                    fd.planar_poly_loops.clear();
+                }
+            } catch (const Standard_Failure&) {
+                fd.planar_fast_valid = false;
+                fd.planar_circles.clear();
+                fd.planar_poly_loops.clear();
+            }
+            return fd.planar_fast_valid;
+        };
+
+        // Returns: 1 = strictly ON/IN trimmed planar face, 0 = outside trimmed planar face
+        auto classify_planar_fast = [&](const FaceVerifyData& fd, double u, double v, double tol) -> int {
+            int parity = 0;
+            for (const auto& c : fd.planar_circles) {
+                const double du = u - c.cu;
+                const double dv = v - c.cv;
+                const double dist = std::sqrt(du * du + dv * dv);
+                if (std::abs(dist - c.r) <= tol) {
+                    return 1; // ON circle boundary within tolerance
+                }
+                if (dist < c.r) {
+                    parity ^= 1;
+                }
+            }
+            const double tol2 = tol * tol;
+            for (const auto& loop : fd.planar_poly_loops) {
+                int loop_cross = 0;
+                for (const auto& s : loop) {
+                    // Exact point-to-segment distance squared
+                    const double dx = s.u1 - s.u0;
+                    const double dy = s.v1 - s.v0;
+                    const double l2 = dx * dx + dy * dy;
+                    double t = 0.0;
+                    if (l2 > 1e-24) {
+                        t = std::clamp(((u - s.u0) * dx + (v - s.v0) * dy) / l2, 0.0, 1.0);
+                    }
+                    const double qu = s.u0 + t * dx;
+                    const double qv = s.v0 + t * dy;
+                    const double d2 = (u - qu) * (u - qu) + (v - qv) * (v - qv);
+                    if (d2 <= tol2) {
+                        return 1; // ON polygon edge within tolerance
+                    }
+                    // Standard half-open horizontal ray crossing (+u direction)
+                    if (((s.v0 > v) != (s.v1 > v)) &&
+                        (u < (s.u1 - s.u0) * (v - s.v0) / (s.v1 - s.v0) + s.u0)) {
+                        loop_cross ^= 1;
+                    }
+                }
+                parity ^= loop_cross;
+            }
+            return parity;
+        };
+
+        auto ensure_cyl_band = [&](FaceVerifyData& fd) -> bool {
+            if (fd.cyl_band_checked) {
+                return fd.cyl_band_valid;
+            }
+            fd.cyl_band_checked = true;
+            if (fd.surface_type != 1) {
+                return false;
+            }
+            try {
+                double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+                BRepTools::UVBounds(fd.face, umin, umax, vmin, vmax);
+                if (!std::isfinite(umin) || !std::isfinite(umax) || !std::isfinite(vmin) || !std::isfinite(vmax) ||
+                    (umax - umin) < 2.0 * M_PI - 1e-4 || vmax <= vmin + 1e-9) {
+                    return false;
+                }
+                const gp_Vec ax(fd.cyl.Axis().Direction());
+                const gp_Pnt loc = fd.cyl.Location();
+                const double r = fd.cyl.Radius();
+                int circ_at_min = 0;
+                int circ_at_max = 0;
+                bool ok = true;
+                for (TopExp_Explorer eexp(fd.face, TopAbs_EDGE); eexp.More() && ok; eexp.Next()) {
+                    const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+                    if (BRep_Tool::Degenerated(te)) {
+                        continue;
+                    }
+                    BRepAdaptor_Curve ac(te);
+                    const double pf = ac.FirstParameter();
+                    const double pl = ac.LastParameter();
+                    if (!std::isfinite(pf) || !std::isfinite(pl)) {
+                        ok = false;
+                        break;
+                    }
+                    const GeomAbs_CurveType ct = ac.GetType();
+                    if (ct == GeomAbs_Circle) {
+                        const gp_Circ c = ac.Circle();
+                        const double span = std::abs(pl - pf);
+                        if (span < 2.0 * M_PI - 1e-4 ||
+                            std::abs(c.Radius() - r) > std::max(1e-3 * r, 1e-3) ||
+                            std::abs(gp_Vec(c.Axis().Direction()).Dot(ax)) < 0.9999) {
+                            ok = false;
+                            break;
+                        }
+                        const gp_Vec rel(loc, c.Location());
+                        const double v_c = rel.Dot(ax);
+                        const gp_Vec perp = rel - ax * v_c;
+                        if (perp.Magnitude() > std::max(1e-3 * r, 1e-3)) {
+                            ok = false;
+                            break;
+                        }
+                        if (std::abs(v_c - vmin) <= 1e-3) {
+                            ++circ_at_min;
+                        } else if (std::abs(v_c - vmax) <= 1e-3) {
+                            ++circ_at_max;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if (ct == GeomAbs_Line) {
+                        const gp_Vec ldir(ac.Line().Direction());
+                        if (std::abs(ldir.Dot(ax)) < 0.9999) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && circ_at_min >= 1 && circ_at_max >= 1) {
+                    fd.cyl_vmin = vmin;
+                    fd.cyl_vmax = vmax;
+                    fd.cyl_band_valid = true;
+                }
+            } catch (const Standard_Failure&) {
+                fd.cyl_band_valid = false;
+            }
+            return fd.cyl_band_valid;
+        };
+
+        auto ensure_fclass = [&](FaceVerifyData& fd) -> BRepTopAdaptor_FClass2d* {
+            if (!fd.fclass_attempted) {
+                fd.fclass_attempted = true;
+                try {
+                    double uv_tol = Precision::PConfusion();
+                    if (fd.surface_type == 0) {
+                        uv_tol = std::clamp(fd.eff_vertex_tol * 0.5, Precision::PConfusion(), 1e-2);
+                    } else if (fd.surface_type == 1) {
+                        const double r = std::max(fd.cyl.Radius(), 1.0);
+                        uv_tol = std::clamp(
+                            std::min(fd.eff_vertex_tol * 0.5, (fd.eff_vertex_tol * 0.5) / r),
+                            Precision::PConfusion(),
+                            1e-3);
+                    }
+                    fd.fclass = std::make_unique<BRepTopAdaptor_FClass2d>(fd.face, uv_tol);
+                } catch (const Standard_Failure&) {
+                    fd.fclass.reset();
+                }
+            }
+            return fd.fclass.get();
+        };
+
+        auto ensure_fast_edges = [&](FaceVerifyData& fd) {
+            if (fd.edges_extracted) {
+                return;
+            }
+            fd.edges_extracted = true;
+            fd.all_edges_fast = true;
+            try {
+                for (TopExp_Explorer eexp(fd.face, TopAbs_EDGE); eexp.More(); eexp.Next()) {
+                    const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+                    if (BRep_Tool::Degenerated(te)) {
+                        continue;
+                    }
+                    BRepAdaptor_Curve ac(te);
+                    const double pf = ac.FirstParameter();
+                    const double pl = ac.LastParameter();
+                    if (!std::isfinite(pf) || !std::isfinite(pl)) {
+                        fd.all_edges_fast = false;
+                        continue;
+                    }
+                    const GeomAbs_CurveType ct = ac.GetType();
+                    if (ct == GeomAbs_Line) {
+                        FaceVerifyData::FastEdge fe{};
+                        fe.kind = 1;
+                        fe.first = std::min(pf, pl);
+                        fe.last = std::max(pf, pl);
+                        fe.lin = ac.Line();
+                        fd.fast_edges.push_back(fe);
+                    } else if (ct == GeomAbs_Circle) {
+                        FaceVerifyData::FastEdge fe{};
+                        fe.kind = 2;
+                        fe.first = std::min(pf, pl);
+                        fe.last = std::max(pf, pl);
+                        fe.circ = ac.Circle();
+                        fd.fast_edges.push_back(fe);
+                    } else {
+                        fd.all_edges_fast = false;
+                    }
+                }
+            } catch (const Standard_Failure&) {
+                fd.all_edges_fast = false;
+            }
+        };
+
+        auto fast_boundary_edge_dist = [&](FaceVerifyData& fd, const gp_Pnt& p, bool& exact_complete) -> double {
+            ensure_fast_edges(fd);
+            exact_complete = fd.all_edges_fast && !fd.fast_edges.empty();
+            double best = std::numeric_limits<double>::infinity();
+            for (const auto& fe : fd.fast_edges) {
+                if (fe.kind == 1) {
+                    double t = ElCLib::Parameter(fe.lin, p);
+                    if (std::isfinite(t)) {
+                        t = std::clamp(t, fe.first, fe.last);
+                        const double d = p.Distance(ElCLib::Value(t, fe.lin));
+                        if (std::isfinite(d) && d < best) best = d;
+                    }
+                } else if (fe.kind == 2) {
+                    double t = ElCLib::Parameter(fe.circ, p);
+                    if (std::isfinite(t)) {
+                        const double span = fe.last - fe.first;
+                        if (span >= 2.0 * M_PI - 1e-6) {
+                            const double d = p.Distance(ElCLib::Value(t, fe.circ));
+                            if (std::isfinite(d) && d < best) best = d;
+                        } else {
+                            // Map t into [first, first + 2*pi) and check clamped arc + both endpoints
+                            double k = std::floor((t - fe.first) / (2.0 * M_PI));
+                            double tw = t - k * (2.0 * M_PI);
+                            if (tw <= fe.last) {
+                                const double d = p.Distance(ElCLib::Value(tw, fe.circ));
+                                if (std::isfinite(d) && d < best) best = d;
+                            } else {
+                                const double d0 = p.Distance(ElCLib::Value(fe.first, fe.circ));
+                                const double d1 = p.Distance(ElCLib::Value(fe.last, fe.circ));
+                                const double de = std::min(d0, d1);
+                                if (std::isfinite(de) && de < best) best = de;
+                            }
+                        }
+                    }
+                }
+            }
+            return best;
+        };
+
+        auto exact_trimmed_face_dist = [](const TopoDS_Face& face, const gp_Pnt& p) -> double {
+            try {
+                const TopoDS_Vertex vtx = BRepBuilderAPI_MakeVertex(p);
+                BRepExtrema_DistShapeShape ext(vtx, face);
+                if (ext.IsDone() && ext.NbSolution() > 0) {
+                    const double d = ext.Value();
+                    if (std::isfinite(d) && d >= 0.0) {
+                        return d;
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+            return std::numeric_limits<double>::infinity();
+        };
+
+        auto check_point_on_face = [&](
+            FaceVerifyData& fd,
+            const gp_Pnt& p,
+            double tol,
+            bool require_trim,
+            double& out_dist,
+            gp_Vec& out_normal,
+            bool& have_normal) -> bool {
+            have_normal = false;
+            out_dist = std::numeric_limits<double>::infinity();
+
+            if (fd.has_bbox) {
+                const double pad = tol + fd.face_tol + 1e-5;
+                if (p.X() < fd.bmin_x - pad || p.X() > fd.bmax_x + pad ||
+                    p.Y() < fd.bmin_y - pad || p.Y() > fd.bmax_y + pad ||
+                    p.Z() < fd.bmin_z - pad || p.Z() > fd.bmax_z + pad) {
+                    return false;
+                }
+            }
+
+            double u = 0.0, v = 0.0;
+            bool have_uv = false;
+            double d_surf = std::numeric_limits<double>::infinity();
+
+            if (fd.surface_type == 0) {
+                const gp_Vec rel(fd.pln.Location(), p);
+                d_surf = std::abs(rel.Dot(fd.plane_normal));
+                ElSLib::Parameters(fd.pln, p, u, v);
+                have_uv = std::isfinite(u) && std::isfinite(v);
+                out_normal = fd.plane_normal;
+                have_normal = true;
+            } else if (fd.surface_type == 1) {
+                ElSLib::Parameters(fd.cyl, p, u, v);
+                if (std::isfinite(u) && std::isfinite(v)) {
+                    gp_Pnt q;
+                    gp_Vec du, dv;
+                    ElSLib::D1(u, v, fd.cyl, q, du, dv);
+                    d_surf = p.Distance(q);
+                    have_uv = true;
+                    gp_Vec n = du.Crossed(dv);
+                    if (fd.reversed) n.Reverse();
+                    const double mag = n.Magnitude();
+                    if (std::isfinite(mag) && mag > 1e-12) {
+                        out_normal = n * (1.0 / mag);
+                        have_normal = true;
+                    }
+                }
+            } else if (fd.surface_type == 2) {
+                ElSLib::Parameters(fd.cone, p, u, v);
+                if (std::isfinite(u) && std::isfinite(v)) {
+                    gp_Pnt q;
+                    gp_Vec du, dv;
+                    ElSLib::D1(u, v, fd.cone, q, du, dv);
+                    d_surf = p.Distance(q);
+                    have_uv = true;
+                    gp_Vec n = du.Crossed(dv);
+                    if (fd.reversed) n.Reverse();
+                    const double mag = n.Magnitude();
+                    if (std::isfinite(mag) && mag > 1e-12) {
+                        out_normal = n * (1.0 / mag);
+                        have_normal = true;
+                    }
+                }
+            } else if (fd.surface_type == 3) {
+                ElSLib::Parameters(fd.sph, p, u, v);
+                if (std::isfinite(u) && std::isfinite(v)) {
+                    gp_Pnt q;
+                    gp_Vec du, dv;
+                    ElSLib::D1(u, v, fd.sph, q, du, dv);
+                    d_surf = p.Distance(q);
+                    have_uv = true;
+                    gp_Vec n = du.Crossed(dv);
+                    if (fd.reversed) n.Reverse();
+                    const double mag = n.Magnitude();
+                    if (std::isfinite(mag) && mag > 1e-12) {
+                        out_normal = n * (1.0 / mag);
+                        have_normal = true;
+                    }
+                }
+            } else if (fd.surface_type == 4) {
+                ElSLib::Parameters(fd.tor, p, u, v);
+                if (std::isfinite(u) && std::isfinite(v)) {
+                    gp_Pnt q;
+                    gp_Vec du, dv;
+                    ElSLib::D1(u, v, fd.tor, q, du, dv);
+                    d_surf = p.Distance(q);
+                    have_uv = true;
+                    gp_Vec n = du.Crossed(dv);
+                    if (fd.reversed) n.Reverse();
+                    const double mag = n.Magnitude();
+                    if (std::isfinite(mag) && mag > 1e-12) {
+                        out_normal = n * (1.0 / mag);
+                        have_normal = true;
+                    }
+                }
+            } else if (!fd.sas.IsNull()) {
+                try {
+                    const gp_Pnt p_local = fd.has_surf_loc ? p.Transformed(fd.surf_loc_inv) : p;
+                    const gp_Pnt2d uv = fd.sas->ValueOfUV(p_local, std::max(tol * 0.05, 1e-7));
+                    if (std::isfinite(uv.X()) && std::isfinite(uv.Y())) {
+                        u = uv.X();
+                        v = uv.Y();
+                        gp_Pnt q_local;
+                        gp_Vec du_local, dv_local;
+                        fd.raw_surf->D1(u, v, q_local, du_local, dv_local);
+                        const gp_Pnt q = fd.has_surf_loc ? q_local.Transformed(fd.surf_loc.Transformation()) : q_local;
+                        d_surf = p.Distance(q);
+                        have_uv = true;
+                        gp_Vec n = du_local.Crossed(dv_local);
+                        if (fd.has_surf_loc) {
+                            n.Transform(fd.surf_loc.Transformation());
+                        }
+                        if (fd.reversed) n.Reverse();
+                        const double mag = n.Magnitude();
+                        if (std::isfinite(mag) && mag > 1e-12) {
+                            out_normal = n * (1.0 / mag);
+                            have_normal = true;
+                        }
+                    }
+                } catch (const Standard_Failure&) {
+                    have_uv = false;
+                }
+            }
+
+            if (!std::isfinite(d_surf) || d_surf > tol) {
+                // For Plane/Cylinder/Sphere, ElSLib distance is globally exact lower bound -> immediate fail!
+                // For Cone/Torus/BSpline/Other, double-check with exact trimmed BRepExtrema before rejecting.
+                if (fd.surface_type == 0 || fd.surface_type == 1 || fd.surface_type == 3) {
+                    out_dist = d_surf;
+                    return false;
+                }
+                const double d_exact = exact_trimmed_face_dist(fd.face, p);
+                out_dist = d_exact;
+                return std::isfinite(d_exact) && d_exact <= tol;
+            }
+
+            if (!require_trim) {
+                out_dist = d_surf;
+                return true;
+            }
+
+            // Verify (u, v) lies inside or on the trimmed boundary of face `fid`
+            if (have_uv) {
+                if (fd.surface_type == 0 && ensure_planar_fast(fd)) {
+                    if (classify_planar_fast(fd, u, v, tol) != 0) {
+                        out_dist = d_surf;
+                        return true;
+                    }
+                    // On fast-classifier rejection, double-check exact trimmed face distance before failing
+                    const double d_exact = exact_trimmed_face_dist(fd.face, p);
+                    out_dist = std::max(d_surf, d_exact);
+                    return std::isfinite(d_exact) && d_exact <= tol;
+                }
+                if (fd.surface_type == 1 && ensure_cyl_band(fd)) {
+                    if (v >= fd.cyl_vmin - tol && v <= fd.cyl_vmax + tol) {
+                        out_dist = d_surf;
+                        return true;
+                    }
+                    const double d_exact = exact_trimmed_face_dist(fd.face, p);
+                    out_dist = std::max(d_surf, d_exact);
+                    return std::isfinite(d_exact) && d_exact <= tol;
+                }
+            }
+
+            bool inside_trim = false;
+            if (have_uv) {
+                if (BRepTopAdaptor_FClass2d* fcls = ensure_fclass(fd)) {
+                    try {
+                        const TopAbs_State st = fcls->Perform(gp_Pnt2d(u, v), Standard_True);
+                        inside_trim = (st == TopAbs_IN || st == TopAbs_ON);
+                    } catch (const Standard_Failure&) {
+                        inside_trim = false;
+                    }
+                }
+            }
+            if (inside_trim) {
+                out_dist = d_surf;
+                return true;
+            }
+
+            // Boundary/seam quantization fallback: check exact closed-form Line/Circle boundary
+            // edges of THIS face first (nanoseconds!), falling back to exact BRepExtrema ONLY for
+            // non-elementary edges or when no elementary edge is within `tol` (NEVER checks other faces!).
+            bool edges_complete = false;
+            const double d_edge = fast_boundary_edge_dist(fd, p, edges_complete);
+            if (std::isfinite(d_edge) && d_edge <= tol && (edges_complete || d_edge <= 1e-3)) {
+                out_dist = std::max(d_surf, d_edge);
+                return true;
+            }
+            if (edges_complete && fd.surface_type <= 4) {
+                out_dist = std::max(d_surf, d_edge);
+                return false;
+            }
+            const double d_exact = exact_trimmed_face_dist(fd.face, p);
+            out_dist = std::max(d_surf, d_exact);
+            return std::isfinite(d_exact) && d_exact <= tol;
+        };
+
+        // 2. EXHAUSTIVE EVERY-VERTEX verification (ALL 0..n_verts, ZERO sampling!)
+        for (size_t vi = 0; vi < n_verts; ++vi) {
+            const uint32_t fid = vert_face_ids[vi];
+            if (fid == 0 || fid > static_cast<uint32_t>(n_faces)) {
+                return fail(
+                    fid,
+                    "Pre-Solve-Konsistenzfehler: Ungueltige vert_face_id " + std::to_string(fid) +
+                        " bei Vertex #" + std::to_string(vi) + ".");
+            }
+            const double px = world_xyz[vi * 3];
+            const double py = world_xyz[vi * 3 + 1];
+            const double pz = world_xyz[vi * 3 + 2];
+            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+                return fail(fid, "Pre-Solve-Konsistenzfehler: Nicht-endliche Vertex-Koordinate bei Vertex #" + std::to_string(vi) + ".");
+            }
+            FaceVerifyData& fd = faces[static_cast<size_t>(fid)];
+            double dist = 0.0;
+            gp_Vec surf_n;
+            bool have_n = false;
+            if (!check_point_on_face(fd, gp_Pnt(px, py, pz), fd.eff_vertex_tol, true, dist, surf_n, have_n)) {
+                return fail(
+                    fid,
+                    "Pre-Solve-Konsistenzfehler: RenderMesh-Vertex #" + std::to_string(vi) +
+                        " auf Face #" + std::to_string(fid) + " weicht um " +
+                        std::to_string(dist) + " mm (> " + std::to_string(fd.eff_vertex_tol) +
+                        " mm) oder ausserhalb der Trimmgrenze vom BrepSolid ab.");
+            }
+            if (std::isfinite(dist) && dist > out.max_vertex_error_mm) {
+                out.max_vertex_error_mm = dist;
+            }
+            out.checked_vertices += 1;
+        }
+
+        // 3. EXHAUSTIVE EVERY-TRIANGLE connectivity, orientation, interior/trim, and area check (ALL 0..n_tris!)
+        for (size_t ti = 0; ti < n_tris; ++ti) {
+            const uint32_t i0 = indices[ti * 3];
+            const uint32_t i1 = indices[ti * 3 + 1];
+            const uint32_t i2 = indices[ti * 3 + 2];
+            if (i0 >= n_verts || i1 >= n_verts || i2 >= n_verts) {
+                return fail(0, "Pre-Solve-Konsistenzfehler: Dreiecksindex ausserhalb der Vertex-Grenzen bei Dreieck #" + std::to_string(ti) + ".");
+            }
+            const uint32_t f0 = vert_face_ids[i0];
+            const uint32_t f1 = vert_face_ids[i1];
+            const uint32_t f2 = vert_face_ids[i2];
+            if (f0 == 0 || f0 > static_cast<uint32_t>(n_faces) ||
+                f1 == 0 || f1 > static_cast<uint32_t>(n_faces) ||
+                f2 == 0 || f2 > static_cast<uint32_t>(n_faces)) {
+                return fail(f0, "Pre-Solve-Konsistenzfehler: Ungueltige vert_face_id in Dreieck #" + std::to_string(ti) + ".");
+            }
+            if (f0 != f1 || f1 != f2) {
+                return fail(
+                    f0,
+                    "Pre-Solve-Konsistenzfehler: Korrupte Dreieck-Konnektivitaet bei Dreieck #" +
+                        std::to_string(ti) + " (vert_face_ids=[" + std::to_string(f0) + ", " +
+                        std::to_string(f1) + ", " + std::to_string(f2) + "] gehoeren nicht zur selben Face).");
+            }
+
+            FaceVerifyData& fd = faces[static_cast<size_t>(f0)];
+            const gp_Pnt p0(world_xyz[i0 * 3], world_xyz[i0 * 3 + 1], world_xyz[i0 * 3 + 2]);
+            const gp_Pnt p1(world_xyz[i1 * 3], world_xyz[i1 * 3 + 1], world_xyz[i1 * 3 + 2]);
+            const gp_Pnt p2(world_xyz[i2 * 3], world_xyz[i2 * 3 + 1], world_xyz[i2 * 3 + 2]);
+
+            const gp_Vec e1(p0, p1);
+            const gp_Vec e2(p0, p2);
+            const gp_Vec cr = e1.Crossed(e2);
+            const double area2 = cr.Magnitude();
+            const double tri_area = 0.5 * area2;
+
+            fd.tri_count += 1;
+            if (std::isfinite(tri_area) && tri_area > 0.0) {
+                fd.tri_area_sum += tri_area;
+                const double cx = (p0.X() + p1.X() + p2.X()) / 3.0;
+                const double cy = (p0.Y() + p1.Y() + p2.Y()) / 3.0;
+                const double cz = (p0.Z() + p1.Z() + p2.Z()) / 3.0;
+                fd.wc_x += tri_area * cx;
+                fd.wc_y += tri_area * cy;
+                fd.wc_z += tri_area * cz;
+
+                const double max_edge = std::max({p0.Distance(p1), p1.Distance(p2), p2.Distance(p0)});
+                if (tri_area > 1e-12 && max_edge > 1e-9) {
+                    const double altitude = area2 / max_edge;
+                    const gp_Vec tri_n = cr * (1.0 / area2);
+                    const gp_Pnt c_pt(cx, cy, cz);
+
+                    if (fd.is_planar) {
+                        if (altitude > 1e-3) {
+                            const double ndot = tri_n.Dot(fd.plane_normal);
+                            if (!std::isfinite(ndot) || ndot < 0.90) {
+                                return fail(
+                                    f0,
+                                    "Pre-Solve-Konsistenzfehler: Dreiecksnormale #" + std::to_string(ti) +
+                                        " auf planarer Face #" + std::to_string(f0) +
+                                        " weicht von BrepSolid-Normale ab (dot=" + std::to_string(ndot) + ").");
+                            }
+                        }
+                        // Verify planar triangle centroid lies inside trimmed face (catches hole-bridging triangles!)
+                        double cdist = 0.0;
+                        gp_Vec cn;
+                        bool chn = false;
+                        if (!check_point_on_face(fd, c_pt, fd.eff_vertex_tol, true, cdist, cn, chn)) {
+                            return fail(
+                                f0,
+                                "Pre-Solve-Konsistenzfehler: Dreiecksschwerpunkt #" + std::to_string(ti) +
+                                    " auf planarer Face #" + std::to_string(f0) +
+                                    " liegt ausserhalb der getrimmten B-Rep-Face (dist=" + std::to_string(cdist) + " mm).");
+                        }
+                    } else {
+                        // Curved surface: verify sag-bounded centroid lies on & within trimmed face `f0`
+                        // AND verify triangle winding does not invert the analytical outward surface normal.
+                        double sag_tol = std::max(fd.eff_vertex_tol, 0.35 * max_edge);
+                        if (fd.surface_type == 1 && fd.cyl.Radius() > 1e-6) {
+                            const double exact_sag = (max_edge * max_edge) / (8.0 * fd.cyl.Radius());
+                            sag_tol = std::max(fd.eff_vertex_tol, std::min(0.35 * max_edge, 2.0 * exact_sag + fd.eff_vertex_tol));
+                        } else if (fd.surface_type == 3 && fd.sph.Radius() > 1e-6) {
+                            const double exact_sag = (max_edge * max_edge) / (8.0 * fd.sph.Radius());
+                            sag_tol = std::max(fd.eff_vertex_tol, std::min(0.35 * max_edge, 2.0 * exact_sag + fd.eff_vertex_tol));
+                        }
+                        double cdist = 0.0;
+                        gp_Vec surf_n;
+                        bool have_n = false;
+                        if (!check_point_on_face(fd, c_pt, sag_tol, true, cdist, surf_n, have_n)) {
+                            return fail(
+                                f0,
+                                "Pre-Solve-Konsistenzfehler: Gekruemmtes Dreieck #" + std::to_string(ti) +
+                                    " auf Face #" + std::to_string(f0) +
+                                    " weicht vom BrepSolid ab oder liegt ausserhalb der Trimmgrenze (dist=" +
+                                    std::to_string(cdist) + " mm, tol=" + std::to_string(sag_tol) + " mm).");
+                        }
+                        if (have_n && altitude > 1e-2) {
+                            const double ndot = tri_n.Dot(surf_n);
+                            if (!std::isfinite(ndot) || ndot < 0.15) {
+                                return fail(
+                                    f0,
+                                    "Pre-Solve-Konsistenzfehler: Gekruemmtes Dreieck #" + std::to_string(ti) +
+                                        " auf Face #" + std::to_string(f0) +
+                                        " hat invertierte/ungueltige Orientierung (dot=" + std::to_string(ndot) + ").");
+                            }
+                        }
+                    }
+                }
+            }
+            out.checked_triangles += 1;
+        }
+
+        // 4. EXHAUSTIVE EVERY-FACE triangle coverage & area consistency check (ALL 1..=n_faces, ZERO skips!)
+        const double area_eps = std::clamp(1e-6 * total_brep_area, 1e-8, 1e-4);
+        for (int fi = 1; fi <= n_faces; ++fi) {
+            const uint32_t ufid = static_cast<uint32_t>(fi);
+            const FaceVerifyData& fd = faces[static_cast<size_t>(fi)];
+            out.checked_faces += 1;
+
+            if (fd.brep_area > area_eps) {
+                if (fd.tri_count == 0) {
+                    return fail(
+                        ufid,
+                        "Pre-Solve-Konsistenzfehler: B-Rep Face #" + std::to_string(ufid) +
+                            " (Flaeche " + std::to_string(fd.brep_area) +
+                            " mm^2) besitzt keine Dreiecke im RenderMesh.");
+                }
+                const double rel_err = std::abs(fd.tri_area_sum - fd.brep_area) / fd.brep_area;
+                if (std::isfinite(rel_err) && rel_err > out.max_face_area_rel_error) {
+                    out.max_face_area_rel_error = rel_err;
+                }
+                if (fd.is_planar) {
+                    const double abs_diff = std::abs(fd.tri_area_sum - fd.brep_area);
+                    if (rel_err > 0.025 && abs_diff > 1e-3) {
+                        return fail(
+                            ufid,
+                            "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf planarer Face #" +
+                                std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
+                                " mm^2) weicht von B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2) ab.");
+                    }
+                } else {
+                    const double lo = 0.70 * fd.brep_area - 1e-3;
+                    const double hi = 1.15 * fd.brep_area + 1e-3;
+                    if (fd.tri_area_sum < lo || fd.tri_area_sum > hi) {
+                        return fail(
+                            ufid,
+                            "Pre-Solve-Konsistenzfehler: Dreiecksflaeche auf gekruemmter Face #" +
+                                std::to_string(ufid) + " (" + std::to_string(fd.tri_area_sum) +
+                                " mm^2) ist inkonsistent mit B-Rep-Flaeche (" + std::to_string(fd.brep_area) + " mm^2).");
+                    }
+                }
+                if (fd.tri_area_sum > 1e-12) {
+                    const gp_Pnt mesh_fc(
+                        fd.wc_x / fd.tri_area_sum,
+                        fd.wc_y / fd.tri_area_sum,
+                        fd.wc_z / fd.tri_area_sum);
+                    const double fc_dist = mesh_fc.Distance(fd.brep_com);
+                    const double fc_tol = fd.is_planar
+                        ? std::max(fd.face_coord_tol, 0.03 * fd.bbox_diag)
+                        : std::max(fd.face_coord_tol, 0.15 * fd.bbox_diag);
+                    if (!std::isfinite(fc_dist) || fc_dist > fc_tol) {
+                        return fail(
+                            ufid,
+                            "Pre-Solve-Konsistenzfehler: Dreiecks-Flaechenschwerpunkt auf Face #" +
+                                std::to_string(ufid) + " weicht um " + std::to_string(fc_dist) +
+                                " mm (> " + std::to_string(fc_tol) + " mm) vom B-Rep-Schwerpunkt ab.");
+                    }
+                }
+            }
+        }
+
+        out.ok = true;
+        return out;
+    } catch (const Standard_Failure& ex) {
+        return fail(0, std::string("Pre-Solve-Konsistenzfehler (OCCT): ") + occt_err_msg(ex));
+    } catch (const std::exception& ex) {
+        return fail(0, std::string("Pre-Solve-Konsistenzfehler: ") + ex.what());
+    } catch (...) {
+        return fail(0, "Pre-Solve-Konsistenzfehler: Unbekannte C++-Ausnahme bei Mesh-BRep-Pruefung.");
+    }
 }
 
 } // namespace hainbuch

@@ -424,6 +424,10 @@ pub fn evaluate_coupled_engineering_envelope(
     ccfg.operating_rpm = scenario.operating_rpm.0;
     let eff_mfg_max_rpm = scenario.effective_manufacturer_max_rpm();
     ccfg.manufacturer_max_rpm = eff_mfg_max_rpm;
+    ccfg.max_clamping_force_n = scenario
+        .manufacturer_spec
+        .as_ref()
+        .and_then(|spec| spec.max_clamping_force_n.map(|f| f.0));
     ccfg.max_rpm = eff_mfg_max_rpm
         .map(|r| (r * 1.35).max(scenario.operating_rpm.0 * 1.25))
         .unwrap_or(scenario.operating_rpm.0 * 2.0)
@@ -465,17 +469,20 @@ pub fn evaluate_coupled_engineering_envelope(
     }
     if let (Some(ref spec), Some(ref rep)) = (&scenario.manufacturer_spec, &clamping_opt) {
         if let Some(fmax) = spec.max_clamping_force_n {
-            let static_peak_n = (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
+            let static_peak_nom_n =
+                (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
             let peak_radial_n = rep
-                .operating_point
-                .effective_radial_force_n
-                .max(static_peak_n);
+                .worst_case_static_radial_force_n
+                .max(rep.operating_point.effective_radial_force_n)
+                .max(static_peak_nom_n);
             if peak_radial_n > fmax.0 + 1e-6 {
                 limiting_factors.push(format!(
-                    "Herstellerspezifikation {} Rev. {}: Maximale Spannkraft {:.0} N (Statisch/Betrieb) ueberschreitet max_clamping_force_n {:.0} N.",
+                    "Herstellerspezifikation {} Rev. {}: Deterministische Worst-Case-Spannkraft {:.0} N (nominal {:.0} N, GUM-RSS {:.0} N) > max_clamping_force_n {:.0} N.",
                     spec.product_code,
                     spec.product_revision,
                     peak_radial_n,
+                    static_peak_nom_n,
+                    rep.gum_rss_static_radial_force_upper_n,
                     fmax.0
                 ));
                 if clamping_verdict != VerificationVerdict::SolverError {

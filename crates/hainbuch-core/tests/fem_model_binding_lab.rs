@@ -2547,3 +2547,1055 @@ fn cycle1_e2e_nonlinear_contact_bulk_pretension_air_gap_and_3d_vector_shear() {
         shear_n.total_transmitted_tangential_force_n
     );
 }
+
+#[test]
+fn cycle2b_e2e_fem_provenance_zero_cap_zero_skip_solve_attach_release_and_positive_controls() {
+    use hainbuch_core::eval::RebuildOutput;
+    use hainbuch_core::fem::{verify_solid_mesh_exhaustive, FemResult};
+    use hainbuch_kernel::{RenderMesh, SurfaceKind};
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let ctx = JobContext::new();
+
+    let mutate_vertex_world_f64 = |mesh: &mut RenderMesh, vi: usize, delta: [f64; 3]| {
+        if mesh.has_floating_origin_local() {
+            mesh.local_positions[vi][0] += delta[0] as f32;
+            mesh.local_positions[vi][1] += delta[1] as f32;
+            mesh.local_positions[vi][2] += delta[2] as f32;
+        }
+        mesh.positions[vi][0] += delta[0] as f32;
+        mesh.positions[vi][1] += delta[1] as f32;
+        mesh.positions[vi][2] += delta[2] as f32;
+    };
+
+    let cross3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+
+    // Helper verifying that a tampered mesh is rejected across ALL THREE lifecycle gates:
+    // (1) Before Solve (snapshot capture, document solve, and exploratory solve),
+    // (2) Before Attach (`attach_fem_evidence`), and
+    // (3) At Release (both post-attach refresh invalidation AND forged-valid FEM + re-sealed SHA-256).
+    let assert_rejected_solve_attach_release =
+        |label: &str,
+         doc: &PartDocument,
+         build: &mut RebuildOutput,
+         graph_base: &EngineeringEvidenceGraph,
+         mut tampered_mesh: RenderMesh,
+         valid_fem: &FemResult,
+         cfg: &FemConfig,
+         sc: &EngineeringScenario| {
+            let mut pol = ValidationPolicy::concept_design();
+            pol.require_verified_fem = true;
+
+            // Baseline genuine graph with valid FEM attached before tampering
+            let mut graph_attached = graph_base.clone();
+            graph_attached
+                .attach_fem_evidence(doc, build, valid_fem, cfg, 1.0)
+                .unwrap_or_else(|e| panic!("{label}: genuine pre-tamper attach must succeed: {e}"));
+            let mut graph_for_attach = graph_base.clone();
+
+            // Temporarily swap tampered mesh into `build` (clearing cached Arc) and restore after checks
+            let saved_arc = build.mesh_arc.take();
+            std::mem::swap(&mut build.mesh, &mut tampered_mesh);
+
+            // 1. Rejected BEFORE Solve (authoritative snapshot, document solve, and unbound solve)
+            let snap_res = FemSolveSnapshot::capture(doc, build);
+            let doc_solve_res = run_fem_analysis_for_document(doc, build, cfg, &ctx);
+            let solid = build.solid.as_ref().expect("solid");
+            let raw_solve = run_fem_analysis(solid, &build.mesh, &build.mass_props, cfg);
+
+            // 2. Rejected BEFORE Attach
+            let attach_res = graph_for_attach.attach_fem_evidence(doc, build, valid_fem, cfg, 1.0);
+
+            // 3a. Rejected at Release via post-attach refresh invalidation
+            let _ = graph_attached.refresh_incremental(doc, build, sc);
+            let dec_refresh = graph_attached.evaluate_release(&pol);
+
+            // 3b. Rejected at Release even if an attacker forces NODE_STRUCTURAL_FEM back to Valid
+            //     and re-seals the graph certificate on the tampered-mesh geometry!
+            let mut graph_forged = graph_attached.clone();
+            if let Some(fem_node) = graph_forged.nodes.get_mut(NODE_STRUCTURAL_FEM) {
+                fem_node.status = EvidenceStatus::Valid;
+            }
+            graph_forged.recompute_certificate();
+            let dec_forged = graph_forged.evaluate_release(&pol);
+
+            // Restore genuine build state before assertions
+            std::mem::swap(&mut build.mesh, &mut tampered_mesh);
+            build.mesh_arc = saved_arc;
+
+            assert!(
+                snap_res.is_err(),
+                "[{label}] FemSolveSnapshot::capture MUST reject tampered mesh before Solve!"
+            );
+            assert!(
+                doc_solve_res.is_err(),
+                "[{label}] run_fem_analysis_for_document MUST reject tampered mesh before Solve!"
+            );
+            assert_eq!(
+            raw_solve.status,
+            FemStatus::InvalidBoundaryReference,
+            "[{label}] run_fem_analysis MUST reject tampered mesh with InvalidBoundaryReference, got {:?}",
+            raw_solve.status
+        );
+            assert!(
+                attach_res.is_err(),
+                "[{label}] attach_fem_evidence MUST reject tampered mesh before Attach!"
+            );
+            assert!(
+                !graph_attached.release_allowed && !dec_refresh.release_allowed,
+                "[{label}] Post-tamper refresh MUST block Release!"
+            );
+            assert!(
+            dec_refresh.policy_report.violations.iter().any(|v| {
+                v.node_id == NODE_STRUCTURAL_FEM
+                    && (v.code == "FEM_GEOMETRY_BINDING_MISMATCH"
+                        || v.code == "FEM_MODEL_BINDING_MISMATCH"
+                        || v.code == "STALE_EVIDENCE")
+            }),
+            "[{label}] Post-tamper release must report FEM geometry/model mismatch or stale violation: {:?}",
+            dec_refresh.policy_report.violations
+        );
+            assert!(
+            !dec_forged.release_allowed,
+            "[{label}] Tampered-mesh graph with forged Valid FEM + re-sealed SHA-256 MUST fail closed at Release!"
+        );
+            assert!(
+                dec_forged.policy_report.violations.iter().any(|v| {
+                    v.node_id == NODE_STRUCTURAL_FEM
+                        && (v.code == "FEM_GEOMETRY_BINDING_MISMATCH"
+                            || v.code == "FEM_MODEL_BINDING_MISMATCH"
+                            || v.code == "FEM_BREP_SOLID_BINDING_MISMATCH")
+                }),
+                "[{label}] Forged release must report FEM binding mismatch: {:?}",
+                dec_forged.policy_report.violations
+            );
+        };
+
+    let sc_default = EngineeringScenario::default();
+    let base_voxel_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 5,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, -500.0, 0.0],
+        ..Default::default()
+    };
+
+    // === 1. >96-face part (116 faces): tampering ONLY rank-#105 face rejected before Solve, Attach & Release ===
+    // Build 120x60x120 mm precision manifold block with 10x11 = 110 through-holes -> exact 116 B-Rep faces!
+    let plate116 = BrepSolid::make_box([120.0, 60.0, 120.0], [-60.0, 0.0, -60.0]).expect("plate");
+    let mut holes116 = Vec::with_capacity(110);
+    for ix in 0..10 {
+        for iz in 0..11 {
+            let cx = -49.5 + (ix as f64) * 11.0;
+            let cz = -50.0 + (iz as f64) * 10.0;
+            let r = if ix * 11 + iz >= 94 { 1.5 } else { 2.5 };
+            holes116.push(
+                BrepSolid::make_cylinder(r, 72.0, [cx, -6.0, cz], [0.0, 1.0, 0.0]).expect("hole"),
+            );
+        }
+    }
+    let hole_refs: Vec<&BrepSolid> = holes116.iter().collect();
+    let flange116_solid_owned = plate116.cut_many(&hole_refs).expect("116-face flange");
+    let flange116_mesh_owned = flange116_solid_owned.tessellate(0.5, 0.35);
+    let flange116_mp = flange116_solid_owned.mass_properties();
+    assert_eq!(
+        flange116_mp.num_faces, 116,
+        "Expected exact 116-face precision flange (> 96 face cap)"
+    );
+    let mut flange116_doc = PartDocument::empty("Cycle2B_Flange_116Faces");
+    flange116_doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut flange116_build = flange116_doc.rebuild(0.5);
+    flange116_build.solid = Some(flange116_solid_owned);
+    flange116_build.mesh = flange116_mesh_owned;
+    flange116_build.mesh_arc = None;
+    flange116_build.mass_props = flange116_mp;
+    flange116_build.mass_grams =
+        flange116_mp.volume_mm3 * flange116_doc.material.density_g_cm3() * 1e-3;
+    flange116_build.geometry_stale = false;
+    flange116_build.blocked_feature_ids.clear();
+
+    let flange116_solid = flange116_build.solid.as_ref().expect("116-face solid");
+    let t_116_auth = Instant::now();
+    let r_116_auth = flange116_solid
+        .verify_mesh_provenance(&flange116_build.mesh, &flange116_build.mass_props)
+        .expect("116-face genuine authoritative check");
+    let ms_116_auth = t_116_auth.elapsed().as_secs_f64() * 1000.0;
+    assert!(r_116_auth.used_authoritative_provenance);
+    let t_116_ex = Instant::now();
+    let r_116_ex = verify_solid_mesh_exhaustive(
+        flange116_solid,
+        &flange116_build.mesh,
+        &flange116_build.mass_props,
+    )
+    .expect("116-face genuine exhaustive check");
+    let ms_116_ex = t_116_ex.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(r_116_ex.checked_faces, 116);
+    let flange116_cfg = FemConfig {
+        grid_resolution: 3,
+        ..base_voxel_cfg.clone()
+    };
+    let flange116_fem =
+        run_fem_analysis_for_document(&flange116_doc, &flange116_build, &flange116_cfg, &ctx)
+            .expect("genuine 116-face FEM solve");
+    assert_eq!(flange116_fem.status, FemStatus::Valid);
+
+    let mut by_area: Vec<(u32, f64)> = flange116_build
+        .mesh
+        .faces
+        .iter()
+        .map(|f| (f.id, f.area_mm2))
+        .collect();
+    by_area.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let (rank105_fid, _) = by_area[104];
+    let mut mesh_rank105_tampered = flange116_build.mesh.clone();
+    let mut moved_105 = 0usize;
+    for vi in 0..mesh_rank105_tampered.positions.len() {
+        if mesh_rank105_tampered.vert_face_ids[vi] == rank105_fid {
+            mutate_vertex_world_f64(&mut mesh_rank105_tampered, vi, [1.5, 0.0, 0.0]);
+            moved_105 += 1;
+        }
+    }
+    assert!(moved_105 > 0);
+    let flange116_graph_base =
+        EngineeringEvidenceGraph::build(&flange116_doc, &flange116_build, &sc_default);
+    assert_rejected_solve_attach_release(
+        "116-face rank-#105 tampered",
+        &flange116_doc,
+        &mut flange116_build,
+        &flange116_graph_base,
+        mesh_rank105_tampered,
+        &flange116_fem,
+        &flange116_cfg,
+        &sc_default,
+    );
+
+    // === 2–4. Holed plate: non-largest triangle perturbation, missing face triangles, corrupted vert_face_ids ===
+    let mut plate_doc = PartDocument::empty("Cycle2B_HoledPlate");
+    plate_doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk_p = Sketch2D::new();
+    sk_p.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+    let sk_p_id = plate_doc.push_feature(
+        "PlateSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_p,
+        },
+    );
+    plate_doc.push_feature(
+        "PlateBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_p_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_b = Sketch2D::new();
+    sk_b.add_circle(0.0, 0.0, 10.0, false);
+    let sk_b_id = plate_doc.push_feature(
+        "BoreSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_b,
+        },
+    );
+    plate_doc.push_feature(
+        "BoreCut",
+        FeatureKind::ExtrudeCut {
+            sketch_id: sk_b_id,
+            depth_mm: 24.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut plate_build = plate_doc.rebuild(0.25);
+    let plate_fem = run_fem_analysis_for_document(&plate_doc, &plate_build, &base_voxel_cfg, &ctx)
+        .expect("genuine holed plate FEM solve");
+    assert_eq!(plate_fem.status, FemStatus::Valid);
+    let plate_graph_base = EngineeringEvidenceGraph::build(&plate_doc, &plate_build, &sc_default);
+
+    // Attack 2: Non-largest triangle vertex perturbed on planar top face (+Y) AND cylindrical bore
+    let top_fid = plate_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95)
+        .expect("top planar face")
+        .id;
+    let mut best_a2 = -1.0_f64;
+    let mut best_tri = [0usize; 3];
+    let mut face_verts = HashSet::new();
+    for tri in plate_build.mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if plate_build.mesh.vert_face_ids[i0] != top_fid {
+            continue;
+        }
+        face_verts.extend([i0, i1, i2]);
+        let p0 = plate_build.mesh.world_position_f64(i0).unwrap();
+        let p1 = plate_build.mesh.world_position_f64(i1).unwrap();
+        let p2 = plate_build.mesh.world_position_f64(i2).unwrap();
+        let cr = cross3(
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+        );
+        let a2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if a2 > best_a2 {
+            best_a2 = a2;
+            best_tri = [i0, i1, i2];
+        }
+    }
+    let non_largest_vi = face_verts
+        .into_iter()
+        .find(|vi| !best_tri.contains(vi))
+        .expect("non-largest triangle vertex on top face");
+    let mut non_largest_tampered = plate_build.mesh.clone();
+    mutate_vertex_world_f64(&mut non_largest_tampered, non_largest_vi, [0.0, -2.0, 0.0]);
+    assert_rejected_solve_attach_release(
+        "non-largest triangle perturbed (planar)",
+        &plate_doc,
+        &mut plate_build,
+        &plate_graph_base,
+        non_largest_tampered,
+        &plate_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // Also non-largest triangle perturbed on the curved cylindrical bore face
+    let bore_fid = plate_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical)
+        .expect("cylindrical bore face")
+        .id;
+    let mut best_cyl_a2 = -1.0_f64;
+    let mut best_cyl_tri = [0usize; 3];
+    let mut cyl_verts = HashSet::new();
+    for tri in plate_build.mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if plate_build.mesh.vert_face_ids[i0] != bore_fid {
+            continue;
+        }
+        cyl_verts.extend([i0, i1, i2]);
+        let p0 = plate_build.mesh.world_position_f64(i0).unwrap();
+        let p1 = plate_build.mesh.world_position_f64(i1).unwrap();
+        let p2 = plate_build.mesh.world_position_f64(i2).unwrap();
+        let cr = cross3(
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+        );
+        let a2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if a2 > best_cyl_a2 {
+            best_cyl_a2 = a2;
+            best_cyl_tri = [i0, i1, i2];
+        }
+    }
+    let non_largest_cyl_vi = cyl_verts
+        .into_iter()
+        .find(|vi| !best_cyl_tri.contains(vi))
+        .expect("non-largest triangle vertex on cylindrical bore");
+    let mut non_largest_cyl_tampered = plate_build.mesh.clone();
+    mutate_vertex_world_f64(
+        &mut non_largest_cyl_tampered,
+        non_largest_cyl_vi,
+        [2.0, 0.0, 0.0],
+    );
+    assert_rejected_solve_attach_release(
+        "non-largest triangle perturbed (cylindrical bore)",
+        &plate_doc,
+        &mut plate_build,
+        &plate_graph_base,
+        non_largest_cyl_tampered,
+        &plate_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // Attack 3: Missing face triangles (all triangles on face #1 deleted)
+    let mut missing_tris = plate_build.mesh.clone();
+    missing_tris.indices = missing_tris
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|tri| missing_tris.vert_face_ids[tri[0] as usize] != 1)
+        .flat_map(|tri| tri.iter().copied())
+        .collect();
+    assert!(missing_tris.indices.len() < plate_build.mesh.indices.len());
+    assert_rejected_solve_attach_release(
+        "missing face #1 triangles",
+        &plate_doc,
+        &mut plate_build,
+        &plate_graph_base,
+        missing_tris,
+        &plate_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // Attack 4: Corrupted vert_face_ids on slot 1/2 vertex (cross-face AND invalid 0)
+    let mut slot0_verts = HashSet::new();
+    for tri in plate_build.mesh.indices.as_chunks::<3>().0 {
+        slot0_verts.insert(tri[0] as usize);
+    }
+    let corrupt_vi = plate_build
+        .mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .find_map(|tri| {
+            let (i1, i2) = (tri[1] as usize, tri[2] as usize);
+            if !slot0_verts.contains(&i1) {
+                Some(i1)
+            } else if !slot0_verts.contains(&i2) {
+                Some(i2)
+            } else {
+                None
+            }
+        })
+        .expect("slot 1/2 vertex");
+    let orig_fid = plate_build.mesh.vert_face_ids[corrupt_vi];
+    let mut corrupt_cross = plate_build.mesh.clone();
+    corrupt_cross.vert_face_ids[corrupt_vi] = if orig_fid == 1 { 2 } else { 1 };
+    assert_rejected_solve_attach_release(
+        "corrupted vert_face_ids (cross-face slot 1/2)",
+        &plate_doc,
+        &mut plate_build,
+        &plate_graph_base,
+        corrupt_cross,
+        &plate_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+    let mut corrupt_zero = plate_build.mesh.clone();
+    corrupt_zero.vert_face_ids[corrupt_vi] = 0;
+    assert_rejected_solve_attach_release(
+        "corrupted vert_face_ids (zero id)",
+        &plate_doc,
+        &mut plate_build,
+        &plate_graph_base,
+        corrupt_zero,
+        &plate_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // === 5. Swapped equal-area small faces rejected before Solve, Attach & Release ===
+    let mut twin_doc = PartDocument::empty("Cycle2B_TwinHoles");
+    twin_doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk_tp = Sketch2D::new();
+    sk_tp.add_rectangle(0.0, 0.0, 80.0, 40.0, false);
+    let sk_tp_id = twin_doc.push_feature(
+        "TwinPlateSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_tp,
+        },
+    );
+    twin_doc.push_feature(
+        "TwinPlateBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_tp_id,
+            depth_mm: 16.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    for (idx, cx) in [-20.0_f64, 20.0_f64].iter().enumerate() {
+        let mut sk_h = Sketch2D::new();
+        sk_h.add_circle(*cx, 0.0, 5.0, false);
+        let sk_h_id = twin_doc.push_feature(
+            format!("HoleSk{}", idx + 1),
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_h,
+            },
+        );
+        twin_doc.push_feature(
+            format!("HoleCut{}", idx + 1),
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_h_id,
+                depth_mm: 24.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+    }
+    let mut twin_build = twin_doc.rebuild(0.35);
+    let twin_fem = run_fem_analysis_for_document(&twin_doc, &twin_build, &base_voxel_cfg, &ctx)
+        .expect("genuine twin-hole FEM solve");
+    let twin_graph_base = EngineeringEvidenceGraph::build(&twin_doc, &twin_build, &sc_default);
+    let cyl_fids: Vec<u32> = twin_build
+        .mesh
+        .faces
+        .iter()
+        .filter(|f| f.is_cylindrical)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(cyl_fids.len(), 2);
+    let mut swapped_holes = twin_build.mesh.clone();
+    for fid in &mut swapped_holes.vert_face_ids {
+        if *fid == cyl_fids[0] {
+            *fid = cyl_fids[1];
+        } else if *fid == cyl_fids[1] {
+            *fid = cyl_fids[0];
+        }
+    }
+    assert_rejected_solve_attach_release(
+        "swapped equal-area small hole faces",
+        &twin_doc,
+        &mut twin_build,
+        &twin_graph_base,
+        swapped_holes,
+        &twin_fem,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // === 6. Equal-MassProperties foreign mesh (and spoofed faces header) rejected before Solve, Attach & Release ===
+    let build_cube_hole = |name: &str, plane: BasePlane| {
+        let mut d = PartDocument::empty(name);
+        d.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let s1 = d.push_feature(
+            "CubeSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        );
+        d.push_feature(
+            "CubeBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: true,
+                reverse: false,
+            },
+        );
+        let mut sk2 = Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 4.0, false);
+        let s2 = d.push_feature(
+            "HoleSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(plane, 0.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        d.push_feature(
+            "HoleCut",
+            FeatureKind::ExtrudeCut {
+                sketch_id: s2,
+                depth_mm: 24.0,
+                symmetric: true,
+                reverse: false,
+                through_all: true,
+            },
+        );
+        d
+    };
+    let doc_y = build_cube_hole("Cycle2B_EqualMpY", BasePlane::Top);
+    let doc_z = build_cube_hole("Cycle2B_EqualMpZ", BasePlane::Front);
+    let build_y = doc_y.rebuild(0.25);
+    let mut build_z = doc_z.rebuild(0.25);
+    assert!((build_y.mass_props.volume_mm3 - build_z.mass_props.volume_mm3).abs() < 1e-2);
+    assert!(
+        (build_y.mass_props.surface_area_mm2 - build_z.mass_props.surface_area_mm2).abs() < 1e-2
+    );
+    let fem_z = run_fem_analysis_for_document(&doc_z, &build_z, &base_voxel_cfg, &ctx)
+        .expect("genuine doc_z solve");
+    let z_graph_base = EngineeringEvidenceGraph::build(&doc_z, &build_z, &sc_default);
+    let mut spoofed_foreign = build_y.mesh.clone();
+    spoofed_foreign.faces = build_z.mesh.faces.clone();
+    assert_rejected_solve_attach_release(
+        "equal-MassProperties foreign mesh",
+        &doc_z,
+        &mut build_z,
+        &z_graph_base,
+        build_y.mesh.clone(),
+        &fem_z,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+    assert_rejected_solve_attach_release(
+        "equal-MassProperties foreign mesh + spoofed faces",
+        &doc_z,
+        &mut build_z,
+        &z_graph_base,
+        spoofed_foreign,
+        &fem_z,
+        &base_voxel_cfg,
+        &sc_default,
+    );
+
+    // === 7. Positive E2E Controls: 0 m, 250 m, 750 m floating-origin + curved surfaces + realistic Hainbuch parts ===
+    for &offset_mm in &[0.0_f64, 250_000.0_f64, 750_000.0_f64] {
+        let bx = BrepSolid::make_box([40.0, 20.0, 40.0], [offset_mm, 0.0, 0.0]).expect("box");
+        let cyl =
+            BrepSolid::make_cylinder(8.0, 28.0, [offset_mm + 20.0, -4.0, 20.0], [0.0, 1.0, 0.0])
+                .expect("cyl");
+        let solid = bx.cut(&cyl).expect("cut");
+        let mesh = solid.tessellate(0.25, 0.30);
+        let mp = solid.mass_properties();
+
+        let t_a = Instant::now();
+        let auth_rep = solid
+            .verify_mesh_provenance(&mesh, &mp)
+            .expect("floating-origin auth provenance");
+        let a_ms = t_a.elapsed().as_secs_f64() * 1000.0;
+        assert!(auth_rep.used_authoritative_provenance);
+
+        let t_e = Instant::now();
+        let ex_rep = verify_solid_mesh_exhaustive(&solid, &mesh, &mp)
+            .expect("floating-origin exhaustive verification");
+        let e_ms = t_e.elapsed().as_secs_f64() * 1000.0;
+        assert!(!ex_rep.used_authoritative_provenance);
+        assert_eq!(ex_rep.checked_faces, mp.num_faces);
+        assert_eq!(ex_rep.checked_vertices, mesh.positions.len() as u64);
+        assert_eq!(ex_rep.checked_triangles, (mesh.indices.len() / 3) as u64);
+
+        let mut dummy_doc = PartDocument::empty(format!("Pos_{offset_mm:.0}"));
+        dummy_doc.material = MaterialKind::AlloySteel42CrMo4;
+        let snap = FemSolveSnapshot::capture_from_parts(
+            &dummy_doc,
+            false,
+            &[],
+            &solid,
+            Arc::new(mesh),
+            mp,
+            TnpRegistry::new(),
+        )
+        .expect("floating-origin snapshot capture");
+        assert!(snap.tessellation_provenance().is_some());
+        let solved = run_fem_analysis_on_snapshot(&snap, &base_voxel_cfg, &ctx)
+            .expect("floating-origin snapshot solve");
+        assert_eq!(solved.status, FemStatus::Valid);
+        assert!(solved.verify_integrity_detailed().valid);
+        eprintln!(
+            "[Cycle2B E2E Pos FloatingOrigin] offset={offset_mm:.0} mm | faces={} tris={} | auth={a_ms:.3} ms | exhaustive={e_ms:.3} ms (max_v_err={:.3e} mm)",
+            mp.num_faces,
+            ex_rep.checked_triangles,
+            ex_rep.max_vertex_error_mm
+        );
+    }
+
+    // Curved surfaces: filleted block + revolved cone/cylinder/torus mandrel
+    let curved_box = BrepSolid::make_box([40.0, 30.0, 40.0], [0.0; 3]).expect("curved_box");
+    let edges4: Vec<u32> = curved_box
+        .tessellate(0.5, 0.35)
+        .edges
+        .iter()
+        .take(4)
+        .map(|e| e.id)
+        .collect();
+    let filleted = curved_box.fillet(&edges4, 3.0).expect("fillet");
+    let filleted_auth = filleted
+        .tessellate_authoritative(0.2, 0.25)
+        .expect("fillet auth");
+    let filleted_mp = filleted.mass_properties();
+    let f_ex = verify_solid_mesh_exhaustive(&filleted, filleted_auth.mesh(), &filleted_mp)
+        .expect("filleted exhaustive");
+    assert_eq!(f_ex.checked_faces, filleted_mp.num_faces);
+
+    let cone_profile = vec![
+        [10.0, 0.0],
+        [28.0, 0.0],
+        [28.0, 12.0],
+        [18.0, 36.0],
+        [10.0, 36.0],
+    ];
+    let cone_base = BrepSolid::revolve_polygon(
+        hainbuch_kernel::PlaneFrame::front(),
+        &cone_profile,
+        [0.0; 3],
+        [0.0, 1.0, 0.0],
+        360.0,
+    )
+    .expect("revolve cone");
+    let circ_edge: Vec<u32> = cone_base
+        .tessellate(0.2, 0.25)
+        .edges
+        .iter()
+        .filter(|e| e.is_circular && e.radius_mm > 20.0)
+        .take(1)
+        .map(|e| e.id)
+        .collect();
+    let cone_torus = cone_base
+        .fillet(&circ_edge, 2.0)
+        .expect("torus fillet on cone");
+    let cone_auth = cone_torus
+        .tessellate_authoritative(0.2, 0.25)
+        .expect("cone auth");
+    let cone_mp = cone_torus.mass_properties();
+    assert!(cone_auth
+        .mesh()
+        .faces
+        .iter()
+        .any(|f| f.surface_type == SurfaceKind::Cone));
+    assert!(cone_auth
+        .mesh()
+        .faces
+        .iter()
+        .any(|f| f.surface_type == SurfaceKind::Torus));
+    let t_ct_auth = Instant::now();
+    let ct_auth_rep = cone_torus
+        .verify_mesh_provenance(cone_auth.mesh(), &cone_mp)
+        .expect("cone+torus auth");
+    let ct_auth_ms = t_ct_auth.elapsed().as_secs_f64() * 1000.0;
+    assert!(ct_auth_rep.used_authoritative_provenance);
+    let t_ct_ex = Instant::now();
+    let ct_ex = verify_solid_mesh_exhaustive(&cone_torus, cone_auth.mesh(), &cone_mp)
+        .expect("cone+torus exhaustive");
+    let ct_ex_ms = t_ct_ex.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(ct_ex.checked_faces, cone_mp.num_faces);
+    eprintln!(
+        "[Cycle2B E2E Pos Curved] filleted={} faces | cone+cyl+torus={} faces, {} tris | auth={ct_auth_ms:.3} ms | exhaustive={ct_ex_ms:.3} ms",
+        filleted_mp.num_faces,
+        cone_mp.num_faces,
+        ct_ex.checked_triangles
+    );
+
+    // Realistic Hainbuch part 1: Hainbuch_Spannflansch_DN110 (full provenance + exhaustive + Solve + Attach)
+    let flange_doc = PartDocument::sample_hainbuch_flange();
+    let flange_build = flange_doc.rebuild(0.25);
+    let flange_solid = flange_build.solid.as_ref().expect("Spannflansch solid");
+    let t_sf_a = Instant::now();
+    let sf_a = flange_solid
+        .verify_mesh_provenance(&flange_build.mesh, &flange_build.mass_props)
+        .expect("Spannflansch auth");
+    let sf_a_ms = t_sf_a.elapsed().as_secs_f64() * 1000.0;
+    assert!(sf_a.used_authoritative_provenance);
+    let t_sf_e = Instant::now();
+    let sf_e =
+        verify_solid_mesh_exhaustive(flange_solid, &flange_build.mesh, &flange_build.mass_props)
+            .expect("Spannflansch exhaustive");
+    let sf_e_ms = t_sf_e.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(sf_e.checked_faces, flange_build.mass_props.num_faces);
+    let flange_cfg = FemConfig {
+        material: flange_doc.material,
+        ..base_voxel_cfg.clone()
+    };
+    let flange_fem = run_fem_analysis_for_document(&flange_doc, &flange_build, &flange_cfg, &ctx)
+        .expect("Spannflansch FEM solve");
+    assert_eq!(flange_fem.status, FemStatus::Valid);
+    let mut flange_graph = EngineeringEvidenceGraph::build(&flange_doc, &flange_build, &sc_default);
+    flange_graph
+        .attach_fem_evidence(&flange_doc, &flange_build, &flange_fem, &flange_cfg, 1.5)
+        .expect("Spannflansch FEM attach");
+    assert_eq!(
+        flange_graph.nodes[NODE_STRUCTURAL_FEM].status,
+        EvidenceStatus::Valid
+    );
+
+    // Realistic Hainbuch part 2: examples/toplus_65_spannfutter_iso702.hcad (525 faces!)
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let toplus_path = workspace_root
+        .join("examples")
+        .join("toplus_65_spannfutter_iso702.hcad");
+    let toplus_doc =
+        PartDocument::load_from_file(&toplus_path).expect("load toplus_65_spannfutter_iso702.hcad");
+    let toplus_build = toplus_doc.rebuild(0.25);
+    let toplus_solid = toplus_build.solid.as_ref().expect("TOPlus 65 solid");
+    assert!(
+        toplus_build.mass_props.num_faces >= 500,
+        "Expected >= 500 faces on toplus_65_spannfutter_iso702, got {}",
+        toplus_build.mass_props.num_faces
+    );
+    let t_tp_a = Instant::now();
+    let tp_a = toplus_solid
+        .verify_mesh_provenance(&toplus_build.mesh, &toplus_build.mass_props)
+        .expect("TOPlus 65 auth");
+    let tp_a_ms = t_tp_a.elapsed().as_secs_f64() * 1000.0;
+    assert!(tp_a.used_authoritative_provenance);
+    let t_tp_e = Instant::now();
+    let tp_e =
+        verify_solid_mesh_exhaustive(toplus_solid, &toplus_build.mesh, &toplus_build.mass_props)
+            .expect("TOPlus 65 exhaustive");
+    let tp_e_ms = t_tp_e.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(tp_e.checked_faces, toplus_build.mass_props.num_faces);
+    let tp_snap = FemSolveSnapshot::capture(&toplus_doc, &toplus_build)
+        .expect("TOPlus 65 authoritative snapshot capture");
+    assert!(tp_snap.tessellation_provenance().is_some());
+
+    eprintln!(
+        "[Cycle2B E2E Pos Hainbuch] 116-face ({} tris): auth={ms_116_auth:.3}ms ex={ms_116_ex:.3}ms | DN110 ({} faces, {} tris): auth={sf_a_ms:.3}ms ex={sf_e_ms:.3}ms | TOPlus65 ({} faces, {} tris): auth={tp_a_ms:.3}ms ex={tp_e_ms:.3}ms",
+        r_116_ex.checked_triangles,
+        sf_e.checked_faces,
+        sf_e.checked_triangles,
+        tp_e.checked_faces,
+        tp_e.checked_triangles
+    );
+}
+
+#[test]
+fn cycle2b_e2e_clamping_gum_rss_vs_deterministic_worst_case_report_and_release() {
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+    use hainbuch_core::engineering::{
+        evaluate_coupled_engineering_envelope, ForceN, LengthMm, ManufacturerSpecBinding, Rpm,
+        TorqueNm, VerificationVerdict,
+    };
+    use hainbuch_core::evidence::NODE_CLAMPING;
+
+    let sym_doc = build_sym_chuck_doc(MaterialKind::AlloySteel42CrMo4);
+    let sym_build = sym_doc.rebuild(0.2);
+
+    // === 1. Grip-Limited: Nominal Pass + GUM-RSS Pass + Deterministic Worst-Case Fail ===
+    let sc_grip = EngineeringScenario {
+        operating_rpm: Rpm(6_000.0),
+        manufacturer_max_rpm: Some(Rpm(8_000.0)),
+        axial_draw_force: ForceN(35_000.0),
+        cone_half_angle_deg: 15.0,
+        cutting_torque: TorqueNm(112.0),
+        axial_cutting_force: ForceN(1_500.0),
+        workpiece_od: LengthMm(40.0),
+        workpiece_id: LengthMm(0.0),
+        workpiece_material: MaterialKind::AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.20,
+        friction_uncertainty_pct: 25.0,
+        ..EngineeringScenario::default()
+    };
+    let graph_grip = EngineeringEvidenceGraph::build(&sym_doc, &sym_build, &sc_grip);
+    let rep_grip = &graph_grip
+        .artifacts
+        .clamping
+        .as_ref()
+        .expect("grip clamping artifact")
+        .result;
+    let env_grip = evaluate_coupled_engineering_envelope(&sym_doc, &sym_build, &sc_grip);
+
+    assert!(rep_grip.operating_point.grip_safety_factor >= 2.0);
+    assert!(rep_grip.gum_rss_grip_safety_factor >= 2.0);
+    assert_eq!(rep_grip.gum_rss_verdict, ClampingVerdict::Pass);
+    assert!(rep_grip.worst_case_grip_safety_factor < 2.0);
+    assert!(!rep_grip.worst_case_grip_passed);
+    assert!(!rep_grip.worst_case_passed);
+    assert_eq!(rep_grip.verdict, ClampingVerdict::Fail);
+    assert!(!rep_grip.passed);
+    assert!(rep_grip.rss_pass_but_worst_case_fail);
+    assert_eq!(
+        graph_grip.nodes[NODE_CLAMPING].verdict,
+        VerificationVerdict::Fail
+    );
+    assert_ne!(
+        graph_grip.nodes[NODE_CLAMPING].validation,
+        ValidationLevel::PhysicallyValidated,
+        "Software clamping must never claim PhysicallyValidated"
+    );
+    assert!(!graph_grip.release_allowed);
+    assert!(!env_grip.passed && env_grip.clamping_verdict == VerificationVerdict::Fail);
+    let dec_grip = graph_grip.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(!dec_grip.release_allowed);
+    assert_eq!(dec_grip.verdict, VerificationVerdict::Fail);
+    assert!(
+        dec_grip
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"),
+        "Expected CLAMPING_WORST_CASE_FAILED on grip RSS-pass/WC-fail: {:?}",
+        dec_grip.policy_report.violations
+    );
+
+    // === 2a. Crush-Limited Standalone Report: Thin Al6061 Tube Nominal Pass + GUM-RSS Pass + WC Fail ===
+    let crush_cfg = ClampingSystemConfig {
+        axial_draw_force_n: 18_500.0,
+        cone_half_angle_deg: 15.0,
+        cone_friction_mu: 0.14,
+        guide_friction_mu: 0.10,
+        collet_return_force_n: 0.0,
+        workpiece_od_mm: 50.0,
+        workpiece_id_mm: 46.0,
+        clamping_length_mm: 35.0,
+        workpiece_material: MaterialKind::Aluminum6061,
+        chuck_material: MaterialKind::AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.25,
+        cutting_torque_nm: 25.0,
+        axial_cutting_force_n: 200.0,
+        delta_temp_c: 0.0,
+        operating_rpm: 1_500.0,
+        max_rpm: 8_000.0,
+        min_safety_factor: 2.0,
+        friction_uncertainty_pct: 15.0,
+        drawbar_force_uncertainty_pct: Some(6.0),
+        temp_uncertainty_c: Some(15.0),
+        ..Default::default()
+    };
+    let rep_crush = analyze_clamping_system(&crush_cfg).expect("thin-wall crush analysis");
+    assert!(rep_crush.gum_rss_crush_safety_factor >= 1.25);
+    assert_eq!(rep_crush.gum_rss_verdict, ClampingVerdict::Pass);
+    assert!(rep_crush.worst_case_crush_safety_factor < 1.25);
+    assert!(!rep_crush.worst_case_crush_passed);
+    assert!(!rep_crush.worst_case_passed);
+    assert_eq!(rep_crush.verdict, ClampingVerdict::Fail);
+    assert!(!rep_crush.passed);
+    assert!(rep_crush.rss_pass_but_worst_case_fail);
+
+    // === 2b. Force-Limited E2E (Evidence Graph + Coupled Envelope Parity): ManufacturerSpecBinding.max_clamping_force_n ===
+    let sc_base = EngineeringScenario::default();
+    let base_graph = EngineeringEvidenceGraph::build(&sym_doc, &sym_build, &sc_base);
+    let base_rep = &base_graph
+        .artifacts
+        .clamping
+        .as_ref()
+        .expect("base clamping")
+        .result;
+    let fmax_gap = 0.5
+        * (base_rep.gum_rss_static_radial_force_upper_n
+            + base_rep.worst_case_static_radial_force_n);
+    assert!(
+        base_rep.gum_rss_static_radial_force_upper_n < fmax_gap
+            && fmax_gap < base_rep.worst_case_static_radial_force_n
+    );
+    let sc_force = EngineeringScenario {
+        manufacturer_spec: Some(
+            ManufacturerSpecBinding {
+                manufacturer: "HAINBUCH GmbH".into(),
+                product_family: "TOPlus".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev.2026".into(),
+                datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                spec_sha256: String::new(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(fmax_gap)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            }
+            .with_computed_hash(),
+        ),
+        ..EngineeringScenario::default()
+    };
+    let graph_force = EngineeringEvidenceGraph::build(&sym_doc, &sym_build, &sc_force);
+    let rep_force = &graph_force
+        .artifacts
+        .clamping
+        .as_ref()
+        .expect("force clamping")
+        .result;
+    let env_force = evaluate_coupled_engineering_envelope(&sym_doc, &sym_build, &sc_force);
+    let env_force_rep = env_force.clamping.as_ref().expect("env force clamping");
+
+    assert_eq!(rep_force.gum_rss_verdict, ClampingVerdict::Pass);
+    assert!(!rep_force.worst_case_force_limit_passed);
+    assert!(!rep_force.worst_case_passed);
+    assert_eq!(rep_force.verdict, ClampingVerdict::Fail);
+    assert!(rep_force.rss_pass_but_worst_case_fail);
+    assert_eq!(
+        graph_force.nodes[NODE_CLAMPING].verdict,
+        VerificationVerdict::Fail
+    );
+    assert_ne!(
+        graph_force.nodes[NODE_CLAMPING].validation,
+        ValidationLevel::PhysicallyValidated
+    );
+    assert!(!graph_force.release_allowed);
+    let dec_force = graph_force.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(!dec_force.release_allowed);
+    assert_eq!(dec_force.verdict, VerificationVerdict::Fail);
+    assert!(dec_force
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"));
+
+    // Verify coupled engineering envelope (engineering.rs) agrees 100% with EvidenceGraph on worst-case force limit!
+    assert!(
+        !env_force.passed && env_force.clamping_verdict == VerificationVerdict::Fail,
+        "evaluate_coupled_engineering_envelope MUST reject ManufacturerSpecBinding.max_clamping_force_n using worst_case_static_radial_force_n"
+    );
+    assert_eq!(env_force_rep.verdict, ClampingVerdict::Fail);
+    assert!(!env_force_rep.worst_case_force_limit_passed);
+    assert!(
+        (env_force_rep.worst_case_static_radial_force_n
+            - rep_force.worst_case_static_radial_force_n)
+            .abs()
+            < 1e-6
+    );
+
+    // === 2c. Defense-in-depth tamper test: forged ClampingVerdict::Pass while !worst_case_passed ===
+    let mut tampered_grip_graph = graph_grip.clone();
+    if let Some(ref mut art) = tampered_grip_graph.artifacts.clamping {
+        art.result.verdict = ClampingVerdict::Pass;
+        art.result.passed = true;
+    }
+    tampered_grip_graph.recompute_certificate();
+    assert!(tampered_grip_graph.verify_certificate_integrity());
+    let dec_tampered = tampered_grip_graph.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(!dec_tampered.release_allowed);
+    assert_eq!(dec_tampered.verdict, VerificationVerdict::Fail);
+    assert!(dec_tampered
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_CLAMPING && v.code == "CLAMPING_WORST_CASE_FAILED"));
+
+    // === 3. Positive Worst-Case-Passing Control: SF_wc < SF_gum_rss < SF_nom ===
+    let env_ok = evaluate_coupled_engineering_envelope(&sym_doc, &sym_build, &sc_base);
+    assert_eq!(base_rep.verdict, ClampingVerdict::Pass);
+    assert_eq!(base_rep.gum_rss_verdict, ClampingVerdict::Pass);
+    assert!(base_rep.worst_case_passed);
+    assert!(!base_rep.rss_pass_but_worst_case_fail);
+    assert!(
+        base_rep.worst_case_grip_safety_factor >= 2.0
+            && base_rep.worst_case_grip_safety_factor < base_rep.gum_rss_grip_safety_factor
+            && base_rep.gum_rss_grip_safety_factor < base_rep.operating_point.grip_safety_factor,
+        "Strict ordering 2.0 <= SF_wc < SF_gum_rss < SF_nom violated: wc={:.4}, rss={:.4}, nom={:.4}",
+        base_rep.worst_case_grip_safety_factor,
+        base_rep.gum_rss_grip_safety_factor,
+        base_rep.operating_point.grip_safety_factor
+    );
+    assert!(base_rep.worst_case_crush_safety_factor < base_rep.gum_rss_crush_safety_factor);
+    assert_eq!(
+        base_graph.nodes[NODE_CLAMPING].verdict,
+        VerificationVerdict::Pass
+    );
+    assert_ne!(
+        base_graph.nodes[NODE_CLAMPING].validation,
+        ValidationLevel::PhysicallyValidated
+    );
+    assert!(base_graph.release_allowed);
+    let dec_ok = base_graph.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(dec_ok.release_allowed);
+    assert!(env_ok.passed && env_ok.clamping_verdict == VerificationVerdict::Pass);
+
+    eprintln!(
+        "[Cycle2B E2E Clamping] Grip(FAIL): nom={:.4} rss={:.4} wc={:.4} | Crush(FAIL): rss={:.4} wc={:.4} (F_r0_wc={:.1}N) | ForceLim(FAIL): rss={:.1}N lim={:.1}N wc={:.1}N | PosCtrl(PASS): wc={:.4} < rss={:.4} < nom={:.4}",
+        rep_grip.operating_point.grip_safety_factor,
+        rep_grip.gum_rss_grip_safety_factor,
+        rep_grip.worst_case_grip_safety_factor,
+        rep_crush.gum_rss_crush_safety_factor,
+        rep_crush.worst_case_crush_safety_factor,
+        rep_crush.worst_case_static_radial_force_n,
+        rep_force.gum_rss_static_radial_force_upper_n,
+        fmax_gap,
+        rep_force.worst_case_static_radial_force_n,
+        base_rep.worst_case_grip_safety_factor,
+        base_rep.gum_rss_grip_safety_factor,
+        base_rep.operating_point.grip_safety_factor
+    );
+}

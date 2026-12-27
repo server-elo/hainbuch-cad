@@ -26,7 +26,7 @@ pub(super) fn rotordynamics_solver_identity() -> SolverIdentity {
 pub(super) fn clamping_solver_identity() -> SolverIdentity {
     SolverIdentity::current(
         "hainbuch-core::clamping::analyze_clamping_system",
-        "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + operating envelope",
+        "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + GUM-RSS vs. deterministic simultaneous worst-case corner bounds",
     )
 }
 
@@ -417,7 +417,15 @@ pub(super) fn compute_clamping_evidence(
         ModelAssumption {
             id: "ASM-CLAMP-FRIC".into(),
             description: format!(
-                "Konservative Reibwert-Unsicherheit +/-{:.1}% im unteren Grenzsicherheitsfaktor beruecksichtigt.",
+                "Statistisches GUM-RSS (+/-{:.1}% Reibwert-Unsicherheit) wird getrennt ausgewiesen und ist KEINE garantierte simultane Worst-Case-Schranke.",
+                scenario.friction_uncertainty_pct
+            ),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-CLAMP-WORSTCASE".into(),
+            description: format!(
+                "Deterministische simultane Worst-Case-Eckfallpruefung ueber alle 3 Reibkontakte (+/-{:.1}% Werkstueck/Kegel/Fuehrung), Drehzahl [0..n_op], Zugkraft- und Temperaturhuellkurve entscheidet fail-closed ueber die Freigabe.",
                 scenario.friction_uncertainty_pct
             ),
             conservative: true,
@@ -436,6 +444,10 @@ pub(super) fn compute_clamping_evidence(
     ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg;
     ccfg.operating_rpm = scenario.operating_rpm.0;
     ccfg.manufacturer_max_rpm = eff_mfg_rpm;
+    ccfg.max_clamping_force_n = scenario
+        .manufacturer_spec
+        .as_ref()
+        .and_then(|spec| spec.max_clamping_force_n.map(|f| f.0));
     ccfg.max_rpm = eff_mfg_rpm
         .map(|r| (r * 1.25).max(scenario.operating_rpm.0 * 1.5))
         .unwrap_or((scenario.operating_rpm.0 * 2.0).max(12_000.0));
@@ -458,24 +470,33 @@ pub(super) fn compute_clamping_evidence(
             let mut extra_spec_violations = spec_violations;
             if let Some(ref spec) = scenario.manufacturer_spec {
                 if let Some(fmax) = spec.max_clamping_force_n {
-                    let static_peak_n =
+                    let static_peak_nom_n =
                         (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
                     let peak_radial_n = rep
-                        .operating_point
-                        .effective_radial_force_n
-                        .max(static_peak_n);
+                        .worst_case_static_radial_force_n
+                        .max(rep.operating_point.effective_radial_force_n)
+                        .max(static_peak_nom_n);
                     if peak_radial_n > fmax.0 + 1e-6 {
                         extra_spec_violations.push(format!(
-                            "Herstellerspezifikation {} Rev. {}: Maximale Spannkraft {:.0} N (Statisch/Betrieb) > max_clamping_force_n {:.0} N.",
+                            "Herstellerspezifikation {} Rev. {}: Deterministische Worst-Case-Spannkraft {:.0} N (nominal {:.0} N, GUM-RSS {:.0} N) > max_clamping_force_n {:.0} N.",
                             spec.product_code,
                             spec.product_revision,
                             peak_radial_n,
+                            static_peak_nom_n,
+                            rep.gum_rss_static_radial_force_upper_n,
                             fmax.0
                         ));
                     }
                 }
             }
-            let verdict = if !extra_spec_violations.is_empty() {
+            let worst_case_verified = rep.worst_case_passed
+                && rep.worst_case_grip_passed
+                && rep.worst_case_crush_passed
+                && rep.worst_case_force_limit_passed
+                && !rep.rss_pass_but_worst_case_fail
+                && rep.worst_case_grip_safety_factor.is_finite()
+                && rep.worst_case_crush_safety_factor.is_finite();
+            let verdict = if !extra_spec_violations.is_empty() || !worst_case_verified {
                 VerificationVerdict::Fail
             } else {
                 match rep.verdict {
@@ -485,14 +506,23 @@ pub(super) fn compute_clamping_evidence(
                 }
             };
             let status = verdict_to_status(verdict);
-            let unc_force = (rep.operating_point.effective_radial_force_n
+            let static_nom_n = (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
+            let wc_drop_n = (rep.operating_point.effective_radial_force_n
+                - rep.worst_case_min_radial_force_n)
+                .abs();
+            let wc_surge_n = (rep.worst_case_static_radial_force_n - static_nom_n).abs();
+            let nom_frac_u = (rep.operating_point.effective_radial_force_n
                 * (scenario.friction_uncertainty_pct / 100.0))
                 .abs();
+            let unc_force = nom_frac_u.max(wc_drop_n).max(wc_surge_n);
             let uncertainty = UncertaintyBudget::from_model(
                 Some(unc_force),
                 "N",
                 2.0,
-                vec!["Wedge & workpiece friction variation".into()],
+                vec![
+                    "Statistical GUM-RSS friction/actuation/thermal sensitivity (informational)".into(),
+                    "Deterministic simultaneous worst-case corner envelope across mu_wp/mu_cone/mu_guide, rpm [0..n_op], drawbar force & delta_T (authoritative gate)".into(),
+                ],
             );
             let mut metrics = BTreeMap::from([
                 (
@@ -508,14 +538,92 @@ pub(super) fn compute_clamping_evidence(
                     rep.operating_point.conservative_grip_safety_factor,
                 ),
                 (
+                    "gum_rss_grip_safety_factor".into(),
+                    rep.gum_rss_grip_safety_factor,
+                ),
+                (
+                    "gum_rss_crush_safety_factor".into(),
+                    rep.gum_rss_crush_safety_factor,
+                ),
+                (
+                    "gum_rss_static_radial_force_upper_n".into(),
+                    rep.gum_rss_static_radial_force_upper_n,
+                ),
+                (
+                    "gum_rss_grip_passed".into(),
+                    if rep.gum_rss_grip_passed { 1.0 } else { 0.0 },
+                ),
+                (
+                    "gum_rss_crush_passed".into(),
+                    if rep.gum_rss_crush_passed { 1.0 } else { 0.0 },
+                ),
+                (
                     "crush_safety_factor".into(),
                     rep.operating_point.crush_safety_factor,
+                ),
+                (
+                    "worst_case_grip_safety_factor".into(),
+                    rep.worst_case_grip_safety_factor,
+                ),
+                (
+                    "worst_case_min_radial_force_n".into(),
+                    rep.worst_case_min_radial_force_n,
+                ),
+                (
+                    "worst_case_required_radial_force_n".into(),
+                    rep.worst_case_required_radial_force_n,
+                ),
+                (
+                    "worst_case_static_radial_force_n".into(),
+                    rep.worst_case_static_radial_force_n,
+                ),
+                (
+                    "worst_case_crush_safety_factor".into(),
+                    rep.worst_case_crush_safety_factor,
+                ),
+                (
+                    "worst_case_grip_passed".into(),
+                    if rep.worst_case_grip_passed { 1.0 } else { 0.0 },
+                ),
+                (
+                    "worst_case_crush_passed".into(),
+                    if rep.worst_case_crush_passed {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                (
+                    "worst_case_force_limit_passed".into(),
+                    if rep.worst_case_force_limit_passed {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                (
+                    "worst_case_passed".into(),
+                    if rep.worst_case_passed { 1.0 } else { 0.0 },
+                ),
+                (
+                    "rss_pass_but_worst_case_fail".into(),
+                    if rep.rss_pass_but_worst_case_fail {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ),
                 (
                     "estimated_grip_limit_rpm".into(),
                     rep.estimated_grip_limit_rpm,
                 ),
             ]);
+            if let Some(rss_rpm) = rep.gum_rss_max_safe_rpm {
+                metrics.insert("gum_rss_max_safe_rpm".into(), rss_rpm);
+            }
+            if let Some(wc_rpm) = rep.worst_case_max_safe_rpm {
+                metrics.insert("worst_case_max_safe_rpm".into(), wc_rpm);
+            }
             if let Some(max_env) = rep.operating_envelope.max_safe_envelope_rpm {
                 metrics.insert("max_safe_envelope_rpm".into(), max_env);
             }

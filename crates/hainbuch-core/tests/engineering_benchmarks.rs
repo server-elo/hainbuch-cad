@@ -7243,7 +7243,10 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
             .any(|d| d.0 == NODE_GEOMETRY));
     }
 
-    // Gate 4: WorkholdingRequirements propagates manufacturer_spec & accepts friction_uncertainty_pct up to 80%
+    // Gate 4: WorkholdingRequirements propagates manufacturer_spec, enforces deterministic simultaneous
+    //         worst-case clamping rejection at extreme 60% uncertainty (closing the old RSS-pass 2.013
+    //         vs. WC-fail 1.701 blind spot across all 144 grid candidates), returns worst-case-verified
+    //         finalists at physically feasible 50% uncertainty while pruning the grid, and rejects >= 80%.
     {
         let mut req = WorkholdingRequirements {
             friction_uncertainty_pct: 60.0,
@@ -7266,8 +7269,64 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
             ),
             ..Default::default()
         };
-        let rep = optimize_workholding_system(&req).expect("workholding with 60% unc & mfr spec");
-        assert!(!rep.finalists.is_empty());
+        // 4a. At 60% simultaneous friction uncertainty (100 Nm, 8,000 RPM, mu_w=0.22), even the
+        //     strongest 12 deg / 56 kN candidate has SF_wc = 1.701 < 2.0 (despite GUM-RSS 2.013 >= 2.0),
+        //     so deterministic worst-case screening MUST reject all 144 grid candidates fail-closed!
+        let rep_60 =
+            optimize_workholding_system(&req).expect("workholding with 60% unc & mfr spec");
+        assert_eq!(rep_60.stage1_generated, 144);
+        assert_eq!(
+            rep_60.stage2_passed_physics, 0,
+            "At 60% simultaneous uncertainty (100 Nm, 8000 RPM), all 144 grid candidates must fail deterministic worst-case screening"
+        );
+        assert!(
+            rep_60.finalists.is_empty(),
+            "No candidate may survive 60% simultaneous worst-case grip gate (old RSS blind spot)"
+        );
+
+        // 4b. At physically feasible 50% simultaneous friction uncertainty, deterministic worst-case
+        //     screening prunes the vast majority of the 144-candidate grid while returning worst-case-
+        //     verified finalists carrying the bound manufacturer_spec.
+        req.friction_uncertainty_pct = 50.0;
+        let rep = optimize_workholding_system(&req).expect("workholding with 50% unc & mfr spec");
+        eprintln!(
+            "[Bench40 Gate4] 60% unc -> stage2={}/{} finalists={} | 50% unc -> stage1_geom={}/{} stage2={} finalists={} verified={}",
+            rep_60.stage2_passed_physics,
+            rep_60.stage1_generated,
+            rep_60.finalists.len(),
+            rep.stage1_passed_geometry,
+            rep.stage1_generated,
+            rep.stage2_passed_physics,
+            rep.finalists.len(),
+            rep.stage3_verified_count
+        );
+        assert!(
+            rep.stage2_passed_physics > 0 && rep.stage2_passed_physics < rep.stage1_passed_geometry / 2,
+            "50% worst-case uncertainty must prune >50% of geometry survivors while retaining feasible designs (got {}/{})",
+            rep.stage2_passed_physics,
+            rep.stage1_passed_geometry
+        );
+        assert!(
+            !rep.finalists.is_empty(),
+            "Physically feasible 50% deterministic worst-case uncertainty must return finalists"
+        );
+        let top_clamp = &rep.finalists[0]
+            .evidence_graph
+            .artifacts
+            .clamping
+            .as_ref()
+            .expect("finalist clamping artifact")
+            .result;
+        assert!(
+            top_clamp.worst_case_passed,
+            "Finalist at 50% uncertainty must satisfy worst_case_passed == true (SF_wc={:.3}, SF_rss={:.3})",
+            top_clamp.worst_case_grip_safety_factor,
+            top_clamp.gum_rss_grip_safety_factor
+        );
+        assert!(
+            rep.finalists[0].release_allowed,
+            "Finalist at 50% uncertainty must be release_allowed"
+        );
         assert_eq!(
             rep.finalists[0]
                 .evidence_graph

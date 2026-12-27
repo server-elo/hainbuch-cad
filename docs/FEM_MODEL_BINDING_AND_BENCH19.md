@@ -1,7 +1,7 @@
-# FEM Model Binding (Schema v3), Cycle 1 Physics Gates & Engineering Benchmark 19 Comparison
+# FEM Model Binding (Schema v3), Cycle 1 & Cycle 2B Physics/Provenance Gates & Benchmark 19 Comparison
 
-> **Branch:** `fix/v19-7-fem-uncertainty-contact-clamping-gates` (isolated worktree)
-> **Scope:** Hardened pre-solve cryptographic FEM model binding (`FemIntegrityCertificate` Schema v3 with OCCT B-Rep solid, 3D volume-mesh, and discrete fixed-DOF/RHS load binding), coupled immutable `FemSolveSnapshot`, mandatory authoritative load-case/BC verification at BOTH attach and release, Cycle 1 physics & safety-gate hardening (honest FEM stress uncertainty & guard-banding, unified `NODE_STRUCTURAL_FEM` release enforcement, same-`MassProperties` solid-vs-mesh verification, exact 3D volume probes, genuine Tet10 ZZ error, 0-RPM clamping crush gate, bulk-equilibrium contact pretension & strict gap tolerance, worker OCCT cancellation & lock-free cache drops), explicit three-pillar verification separation, and a **true single-pass same-mesh** apples-to-apples Benchmark 19 solver comparison (Hainbuch Tet10 vs. CalculiX `ccx_2.23` `C3D10`) with ASME V&V 20 refinement ratios `r >= 1.3`, median/p95 repeat timings, and separated process/I/O overhead.
+> **Branch:** `fix/v19-8-1-fem-provenance-clamping-worstcase` (base `974ddeb`, isolated worktree)
+> **Scope:** Hardened pre-solve cryptographic FEM model binding (`FemIntegrityCertificate` Schema v3 with OCCT B-Rep solid, 3D volume-mesh, and discrete fixed-DOF/RHS load binding), coupled immutable `FemSolveSnapshot`, mandatory authoritative load-case/BC verification at BOTH attach and release, Cycle 1 physics & safety-gate hardening, **Cycle 2B unforgeable authoritative tessellation provenance (`TessellationProvenance`) + 100% exhaustive zero-cap/zero-skip B-Rep-to-mesh verification + explicit separation of Statistical GUM-RSS vs. Deterministic Simultaneous Worst-Case clamping gates**, explicit three-pillar verification separation, and a **true single-pass same-mesh** apples-to-apples Benchmark 19 solver comparison (Hainbuch Tet10 vs. CalculiX `ccx_2.23` `C3D10`) with ASME V&V 20 refinement ratios `r >= 1.3`, median/p95 repeat timings, and separated process/I/O overhead.
 
 ---
 
@@ -117,7 +117,51 @@ All Cycle 1 physics, uncertainty, and concurrency safety gates were verified end
 
 ---
 
-## 4. Historical Comparison Note: Baseline `bb95640` vs. `7e0b1f6` (*Separat generierte Netze gleicher nominaler Auflösung*)
+## 4. Cycle 2B Hardening Gates (`fix/v19-8-1-fem-provenance-clamping-worstcase`, Base `974ddeb`)
+
+All Cycle 2B provenance and clamping gates were verified end-to-end in `--release` (`fem_model_binding_lab`, `engineering_benchmarks`, `independent_validation_lab`, and workspace unit suites; zero unmeasured competitor claims):
+
+### 4.1 Unforgeable Authoritative FEM Provenance & Zero-Cap/Zero-Skip Exhaustive B-Rep-to-Mesh Verification
+- **Primary path (`TessellationProvenance` / `AuthoritativeTessellation`):** Minted strictly inside `BrepSolid::tessellate*` (`hainbuch-kernel`), binding cached `BrepSolid::canonical_brep_sha256()` to `RenderMesh::complete_geometry_sha256()` (every vertex in `f64` world + `positions`/`local_positions`, every normal, every `vert_face_ids`, every triangle triple in `indices`, and every `FaceInfo`). Any `1e-4 mm` vertex shift, single `vert_face_ids` flip, or single triangle winding swap immediately invalidates the provenance digest.
+- **Cold fallback path (`verify_mesh_against_brep_exhaustive` / `verify_solid_mesh_exhaustive`):** Replaced the Baseline `974ddeb` sampling heuristic (which capped at 96 faces, checked only the largest triangle per face, silently `continue`d on missing face triangles, inspected only `vert_face_ids[i0]`, and omitted `proj.face_id == fid`) with 100% exhaustive checking across ALL `1..=num_faces` faces, ALL vertices, ALL triangles, ALL 3 `vert_face_ids[i0..i2]`, and per-face area/coverage, enforced across ALL public FEM entry points (including `run_adaptive_mesh_convergence` and `DiscreteTet10Problem`).
+
+| Tampering / Attack Vector (E2E Solve, Attach & Release) | Baseline `974ddeb` | Candidate (`v19.8.1`) |
+|---|---|---|
+| `>96`-face manifold (`116` faces), rank-`#105` face vertices tampered | **Bypassed** (capped at 96 faces) | **Rejected** before Solve, Attach & Release |
+| Non-largest triangle vertex perturbed (planar top face & cylindrical bore) | **Bypassed** (only largest triangle sampled) | **Rejected** before Solve, Attach & Release |
+| Missing / 50%-deleted face `#1` triangles | **Bypassed** (silent `continue` on empty face) | **Rejected** before Solve, Attach & Release |
+| Corrupted `vert_face_ids` on triangle slot 1/2 (cross-face / `0` / OOB) | **Bypassed** (only `i0` inspected) | **Rejected** before Solve, Attach & Release |
+| Swapped equal-area small hole faces + `run_adaptive_mesh_convergence` foreign mesh | **Bypassed** (`.ok()` swallowed error; missing `face_id` match) | **Rejected** before Solve, Attach & Release |
+| Equal-`MassProperties` foreign mesh + spoofed `mesh.faces` header | Rejected on sampled faces only | **Rejected** before Solve, Attach & Release |
+
+**Measured Release Positive-Control Timings (`--release`, `--test-threads=1`, `fem_model_binding_lab` vs. Baseline `974ddeb` sampling):**
+
+| Geometry / Realistic Hainbuch Part | Faces / Triangles | Baseline `974ddeb` (Sampling, cap=96) | Candidate Authoritative Provenance | Candidate Cold Exhaustive (100% Faces/Verts/Tris) | Max Vertex Error |
+|---|---:|---:|---:|---:|---:|
+| Floating-origin box+bore (`0 m`) | 7 / 184 | `111.57 ms` | `0.082 ms` | `0.194 ms` | `2.355e-7 mm` |
+| Floating-origin box+bore (`250 m`) | 7 / 184 | `11.12 ms` | `0.081 ms` | `0.188 ms` | `2.354e-7 mm` |
+| Floating-origin box+bore (`750 m`) | 7 / 184 | `84.76 ms` | `0.085 ms` | `0.216 ms` | `2.355e-7 mm` |
+| Curved cone + cylinder + torus mandrel | 6 / 1,944 | — | `0.535 ms` | `18.073 ms` | `1.341e-6 mm` |
+| `>96`-face multi-hole flange/manifold | 116 / 16,292 | `210.81 ms` *(96/116 only)* | `6.371 ms` | `13.052 ms` | `3.436e-6 mm` |
+| `Hainbuch_Spannflansch_DN110` | 54 / 27,736 | `676.01 ms` | `6.949 ms` | `387.600 ms` | `9.829e-6 mm` |
+| `toplus_65_spannfutter_iso702` | 525 / 15,064 | `1,639.35 ms` *(96/525 only; 429 skipped!)* | `6.361 ms` | `1,856.710 ms` | `1.774e-5 mm` |
+
+### 4.2 Clamping Safety Gate: Explicit Statistical GUM-RSS vs. Deterministic Simultaneous Worst-Case
+- Separated informational **Statistical GUM-RSS** (`gum_rss_*`, `conservative_grip_safety_factor`) from authoritative **Deterministic Simultaneous Worst-Case** corner bounds (`worst_case_*`) across workpiece/cone/guide friction, drawbar actuation tolerance, thermal envelope (`0 K` standstill + `[dT - u_T, dT + u_T]` with Lamé differential expansion & optional `thermal_preload_sensitivity_n_per_c`), and spindle speed overshoot (`rpm_uncertainty_pct`).
+- Analytical worst-case corners match exhaustive $2^6 = 64$-corner sweeps to `<= 2.67e-16` relative error across 3 thermal/material regimes (`k_th > 0`, `k_th < 0`, negative preload sensitivity).
+- Authoritative `ClampingVerdict`, `evaluate_coupled_engineering_envelope` (`engineering.rs`), `NODE_CLAMPING`, `EngineeringEvidenceGraph::evaluate_release`, and `optimize_workholding_system` (`workholding.rs`) NEVER approve when `!worst_case_passed`, emitting `CLAMPING_WORST_CASE_FAILED` (and `CLAMPING_WORST_CASE_UNVERIFIED` on stripped/missing bounds) even against forged/re-sealed `verdict = Pass` artifacts, while keeping software clamping strictly at `ValidationLevel::IndependentlyBenchmarked` (never `PhysicallyValidated`).
+
+| Realistic Hainbuch Scenario | Nominal | Statistical GUM-RSS | Deterministic Worst-Case | Baseline `974ddeb` | Candidate (`v19.8.1`) |
+|---|---:|---:|---:|---|---|
+| **Grip-Limited (Evidence E2E, `35 kN, 112 Nm, ±25%, 6k rpm`)** | `SF = 2.7563` | `SF = 2.0338` *(Pass)* | `SF = 1.8877` *(Fail < 2.0)* | `Pass`, `release = true` | **`Fail`**, `rss_pass_but_worst_case_fail = true`, `release = false` (`CLAMPING_WORST_CASE_FAILED`) |
+| **Crush-Limited (Thin Al6061 Tube `50/46 mm, 18.5 kN, ±15% frict, ±6% draw, ±15 K`)** | `F_r0 = 41,797.6 N` | `S_crush = 1.3191` *(Pass)* | `S_crush = 1.2166` (`50,550.6 N`, *Fail < 1.25*) | `Pass` *(RSS only)* | **`Fail`**, `rss_pass_but_worst_case_fail = true`, `has_valid_window = false` |
+| **Force-Limit E2E (`max_clamping_force_n = 109,957.2 N`, Evidence + `engineering.rs`)** | `F_r0 = 104,649.7 N` | `F_r0_rss = 109,724.2 N` *(Pass)* | `F_r0_wc = 110,190.2 N` *(Fail > limit)* | `Pass`, `release = true` | **`Fail`** on BOTH `EvidenceGraph` & `engineering.rs`, `release = false` (`CLAMPING_WORST_CASE_FAILED`) |
+| **Workholding Grid (`bench40` Gate 4, `144` candidates, `100 Nm, 8k rpm`)** | — | `60%`: `2.013` *(Pass)* | `60%`: `1.701` (`0/144`); `50%`: `11/132` survive, `1` verified | `60%`: finalists non-empty *(RSS blind spot)* | **`60%`: `0/144` rejected**; **`50%`: `11/132` survive (`91.7%` pruned), `worst_case_passed = true`** |
+| **Positive Control (Symmetric Hainbuch Chuck E2E)** | `SF = 3.6784` | `SF = 3.0993` *(Pass)* | `SF = 2.9623` *(Pass >= 2.0)* | `Pass` | **`Pass`**, `SF_wc < SF_gum_rss < SF_nom`, `release = true`, `IndependentlyBenchmarked` |
+
+---
+
+## 5. Historical Comparison Note: Baseline `bb95640` vs. `7e0b1f6` (*Separat generierte Netze gleicher nominaler Auflösung*)
 
 > **Correction Notice:** In `7e0b1f6`, the historical `res = 8, 12, 16` table invoked Gmsh separately for CalculiX, producing **separat generierte Netze gleicher nominaler Auflösung** (L2: `314` vs. `309` Tet10 elements; L3: `414` vs. `401` Tet10 elements) with effective refinement ratios `r12 = 1.124`, `r23 = 1.097` (`< 1.3`). That historical run is preserved below solely to document the baseline `bb95640` boundary-slab oscillation bug fix; for true apples-to-apples solver comparison, use **Section 2 (Tables A & B)** above.
 
@@ -129,7 +173,7 @@ All Cycle 1 physics, uncertainty, and concurrency safety gates were verified end
 
 ---
 
-## 5. Open Risks & Explicit Limitations
+## 6. Open Risks & Explicit Limitations
 
 1. **Solver Scaling Above `3,600 DOFs`:** Hainbuch's built-in Tet10 solver uses Direct Sparse $LDL^T$ up to `3,600 DOFs` (L1: `13.97 ms` vs. CalculiX `23.82 ms` internal) and Jacobi-preconditioned CG above `3,600 DOFs`. Both paths match CalculiX `C3D10` to `<= 5.25e-7 mm` (`0.0000%`) on the same single-pass discrete problem (`{:.11e}` `.inp` export, numerically equivalent rather than IEEE-754 bit-identical; header SHA-256 comments record Hainbuch export provenance and are not independently recomputed by CalculiX), but Jacobi-PCG is slower than CalculiX's sparse direct `Spooles` solver at `5.5k–13.2k DOFs` (`912.2 ms` vs. `326.2 ms` internal at `13,218 DOFs`).
 2. **Nodal Export Precision (`f32`):** Internal FEM assembly, direct/PCG solve, reactions, discrete mesh/BC digests, and v3 B-Rep/geometry fingerprints run in `f64`, while `FemResult::vertex_von_mises_mpa` / `vertex_displacements` (for GPU heatmap rendering) remain `f32`.

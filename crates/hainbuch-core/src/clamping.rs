@@ -163,6 +163,24 @@ pub struct ClampingSystemConfig {
     /// and guide (`mu_guide`) friction coefficients (default `15%`).
     #[serde(default = "default_friction_uncertainty_pct")]
     pub friction_uncertainty_pct: f64,
+    /// Optional relative uncertainty (+/- %) on axial drawbar actuation force `axial_draw_force_n`
+    /// (e.g. hydraulic pressure droop/surge +/- 5%; `None` = 0%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawbar_force_uncertainty_pct: Option<f64>,
+    /// Optional symmetric temperature uncertainty (+/- K or degC) around `delta_temp_c`
+    /// defining the thermal operating envelope together with room-temperature clamping (`0 K`).
+    /// (`None` = 0 K extra uncertainty beyond `[min(0, delta_temp_c), max(0, delta_temp_c)]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_uncertainty_c: Option<f64>,
+    /// Optional additional chuck/drawbar radial thermal preload sensitivity in `N/K` (`N/degC`),
+    /// added linearly to the Lamé differential workpiece/chuck thermal expansion shift
+    /// (`None` = 0 N/K, pure Lamé differential expansion only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_preload_sensitivity_n_per_c: Option<f64>,
+    /// Optional relative upper spindle speed tolerance / overshoot (+/- %) on `operating_rpm`
+    /// evaluated in the deterministic worst-case centrifugal lower-grip corner (`None` = 0%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm_uncertainty_pct: Option<f64>,
 }
 
 impl Default for ClampingSystemConfig {
@@ -193,8 +211,33 @@ impl Default for ClampingSystemConfig {
             manufacturer_max_rpm: None,
             max_clamping_force_n: None,
             friction_uncertainty_pct: default_friction_uncertainty_pct(),
+            drawbar_force_uncertainty_pct: None,
+            temp_uncertainty_c: None,
+            thermal_preload_sensitivity_n_per_c: None,
+            rpm_uncertainty_pct: None,
         }
     }
+}
+
+/// Exact physical parameter corner realizing a deterministic simultaneous worst-case clamping bound.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClampingWorstCaseCorner {
+    /// Human-readable label summarizing the active worst-case perturbation signs.
+    pub label: String,
+    pub workpiece_friction_mu: f64,
+    pub cone_friction_mu: f64,
+    pub guide_friction_mu: f64,
+    pub axial_draw_force_n: f64,
+    pub delta_temp_c: f64,
+    pub rpm: f64,
+    pub wedge_amplification_ratio: f64,
+    pub thermal_radial_shift_n: f64,
+    pub centrifugal_loss_n: f64,
+    pub effective_radial_force_n: f64,
+}
+
+fn default_clamping_verdict_not_verified() -> ClampingVerdict {
+    ClampingVerdict::NotVerified
 }
 
 /// One RPM operating point on the nonlinear clamping force curve.
@@ -215,10 +258,22 @@ pub struct ClampingSpeedPoint {
     pub workpiece_max_hoop_stress_mpa: f64,
     pub workpiece_von_mises_mpa: f64,
     pub grip_safety_factor: f64,
-    /// Conservative lower-bound grip safety factor accounting for `-friction_uncertainty_pct`.
+    /// Statistical GUM-RSS lower-bound grip safety factor (quadrature combination of individual
+    /// sensitivities; NOT a guaranteed simultaneous worst-case corner bound!).
     #[serde(default)]
     pub conservative_grip_safety_factor: f64,
+    /// Deterministic simultaneous worst-case effective radial force at this speed corner in N.
+    #[serde(default)]
+    pub worst_case_effective_radial_force_n: f64,
+    /// Deterministic simultaneous worst-case grip safety factor at this speed corner
+    /// (`+u` cone & guide friction, `-u` workpiece friction, lower drawbar force, worst thermal loss).
+    #[serde(default)]
+    pub worst_case_grip_safety_factor: f64,
     pub crush_safety_factor: f64,
+    /// Deterministic simultaneous upper-force crush safety factor at this speed
+    /// (`-u` cone & guide friction, upper drawbar force, worst thermal gain).
+    #[serde(default)]
+    pub worst_case_crush_safety_factor: f64,
     pub safe: bool,
 }
 
@@ -248,7 +303,12 @@ pub struct ClampingOperatingEnvelope {
     pub disclaimer_de: String,
 }
 
-/// Complete nonlinear clamping force & speed-curve engineering report.
+/// Complete nonlinear clamping force & speed-curve engineering report, explicitly separating:
+/// - **Statistical GUM-RSS** uncertainty (`gum_rss_*` and `operating_point.conservative_grip_safety_factor`),
+///   which combines sensitivities in quadrature and is NOT a guaranteed simultaneous worst-case bound;
+/// - **Deterministic Simultaneous Worst-Case** corner bounds (`worst_case_*`), which evaluate all
+///   simultaneously unfavorable combinations of workpiece/cone/guide friction, rotational speed,
+///   drawbar actuation force, and thermal preload/expansion and strictly govern release approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClampingAnalysisReport {
     pub verdict: ClampingVerdict,
@@ -258,11 +318,11 @@ pub struct ClampingAnalysisReport {
     pub wedge_efficiency_pct: f64,
     pub is_self_locking: bool,
     pub static_radial_force_n: f64,
-    /// Upper-envelope 0-RPM static radial force under low cone/guide friction (`-friction_uncertainty_pct`) in N.
+    /// Upper-envelope 0-RPM static wedge radial force under low cone/guide friction (`-u_f`)
+    /// and upper drawbar actuation force (`+u_draw`) in N.
     #[serde(default)]
     pub static_radial_force_upper_n: f64,
-    /// Stationary 0-RPM crush/buckling safety factor evaluated at the governing static radial force
-    /// (low-friction upper envelope when `friction_uncertainty_pct > 0`, nominal otherwise).
+    /// Stationary 0-RPM crush/buckling safety factor evaluated at `worst_case_static_radial_force_n`.
     #[serde(default)]
     pub static_crush_safety_factor: f64,
     /// Workpiece radial outer-wall stiffness `k_wp = 1 / C_wp` from Lamé elasticity in `N/mm`.
@@ -276,16 +336,84 @@ pub struct ClampingAnalysisReport {
     pub operating_point: ClampingSpeedPoint,
     pub required_radial_force_n: f64,
     pub resultant_cutting_friction_demand_n: f64,
-    /// Analytical centrifugal grip-loss speed limit ONLY (does NOT include manufacturer rating or resonances!).
+    /// Analytical nominal centrifugal grip-loss speed limit ONLY (does NOT include uncertainty or manufacturer rating).
     #[serde(alias = "max_safe_rpm")]
     pub estimated_grip_limit_rpm: f64,
     /// Optional manufacturer chuck nameplate maximum speed limit in RPM.
     #[serde(default)]
     pub manufacturer_max_rpm: Option<f64>,
-    /// Joint operating window incorporating grip safety, workpiece Lamé yield, and nameplate rating.
+    /// Joint operating window incorporating deterministic simultaneous worst-case grip, stationary
+    /// worst-case workpiece Lamé yield/buckling, force limit, and nameplate rating.
     pub operating_envelope: ClampingOperatingEnvelope,
     pub zero_force_rpm: f64,
     pub clamping_force_loss_at_op_pct: f64,
+    // --- Statistical GUM-RSS Uncertainty Summary (informational; NOT a deterministic worst-case bound!) ---
+    /// Statistical GUM-RSS grip safety factor at `operating_rpm` (mirrors `operating_point.conservative_grip_safety_factor`).
+    #[serde(default)]
+    pub gum_rss_grip_safety_factor: f64,
+    /// Statistical GUM-RSS 0-RPM upper radial clamping force (sensitivities combined in quadrature) in N.
+    #[serde(default)]
+    pub gum_rss_static_radial_force_upper_n: f64,
+    /// Statistical GUM-RSS 0-RPM crush/buckling safety factor at `gum_rss_static_radial_force_upper_n`.
+    #[serde(default)]
+    pub gum_rss_crush_safety_factor: f64,
+    /// Statistical GUM-RSS analytical upper speed limit in RPM (`None` if infeasible at 0 RPM).
+    #[serde(default)]
+    pub gum_rss_max_safe_rpm: Option<f64>,
+    /// `true` iff the statistical GUM-RSS grip check passes (`gum_rss_grip_safety_factor >= min_safety_factor`).
+    #[serde(default)]
+    pub gum_rss_grip_passed: bool,
+    /// `true` iff the statistical GUM-RSS 0-RPM crush & force-limit check passes.
+    #[serde(default)]
+    pub gum_rss_crush_passed: bool,
+    /// Informational statistical GUM-RSS verdict ONLY (never overrides deterministic `worst_case_passed`).
+    #[serde(default = "default_clamping_verdict_not_verified")]
+    pub gum_rss_verdict: ClampingVerdict,
+    // --- Deterministic Simultaneous Worst-Case Corner Bounds (Authoritative Release Gate!) ---
+    /// Deterministic simultaneous worst-case grip safety factor (`+u` cone/guide, `-u` workpiece,
+    /// lower actuation force, worst thermal loss, upper operating speed).
+    #[serde(default)]
+    pub worst_case_grip_safety_factor: f64,
+    /// Minimum effective radial clamping force at the simultaneous lower-grip corner in N.
+    #[serde(default)]
+    pub worst_case_min_radial_force_n: f64,
+    /// Required radial clamping force at minimum workpiece friction `mu_wp * (1 - u_f)` in N.
+    #[serde(default)]
+    pub worst_case_required_radial_force_n: f64,
+    /// Exact analytical maximum nominal RPM guaranteeing `worst_case_grip_safety_factor >= min_safety_factor`
+    /// (`None` if the simultaneous lower-grip corner already fails at 0 RPM).
+    #[serde(default)]
+    pub worst_case_max_safe_rpm: Option<f64>,
+    /// `true` iff the simultaneous lower-grip corner meets `min_safety_factor` with positive radial force.
+    #[serde(default)]
+    pub worst_case_grip_passed: bool,
+    /// Exact parameter corner realizing the deterministic lower-grip worst case.
+    #[serde(default)]
+    pub worst_case_grip_corner: ClampingWorstCaseCorner,
+    /// Maximum 0-RPM static radial clamping force at the simultaneous upper-crush corner
+    /// (`-u` cone/guide, upper actuation force, worst thermal expansion gain) in N.
+    #[serde(default)]
+    pub worst_case_static_radial_force_n: f64,
+    /// Deterministic simultaneous worst-case 0-RPM crush/buckling safety factor.
+    #[serde(default)]
+    pub worst_case_crush_safety_factor: f64,
+    /// `true` iff `worst_case_static_radial_force_n <= max_clamping_force_n` (or no ceiling configured).
+    #[serde(default)]
+    pub worst_case_force_limit_passed: bool,
+    /// `true` iff `worst_case_static_radial_force_n` stays within Lamé yield & elastic ring buckling limits (`>= 1.25`).
+    #[serde(default)]
+    pub worst_case_crush_passed: bool,
+    /// Exact parameter corner realizing the deterministic upper-crush / force-limit worst case.
+    #[serde(default)]
+    pub worst_case_crush_corner: ClampingWorstCaseCorner,
+    /// Combined authoritative deterministic simultaneous worst-case gate (`true` only when lower-grip,
+    /// upper-crush, force-limit, positive static grip, and manufacturer speed limits ALL pass).
+    #[serde(default)]
+    pub worst_case_passed: bool,
+    /// Diagnostic flag: `true` when statistical GUM-RSS would have returned `Pass` even though
+    /// deterministic simultaneous worst-case safety FAILS (`verdict` MUST be `Fail`!).
+    #[serde(default)]
+    pub rss_pass_but_worst_case_fail: bool,
     pub speed_curve: Vec<ClampingSpeedPoint>,
     pub warnings: Vec<String>,
     pub summary_de: String,
@@ -423,6 +551,26 @@ pub fn analyze_clamping_system(
     {
         return Err("friction_uncertainty_pct muss im Bereich [0, 80)% liegen.".into());
     }
+    if let Some(u_draw) = cfg.drawbar_force_uncertainty_pct {
+        if !u_draw.is_finite() || !(0.0..=50.0).contains(&u_draw) {
+            return Err("drawbar_force_uncertainty_pct muss im Bereich [0, 50]% liegen.".into());
+        }
+    }
+    if let Some(u_temp) = cfg.temp_uncertainty_c {
+        if !u_temp.is_finite() || !(0.0..=200.0).contains(&u_temp) {
+            return Err("temp_uncertainty_c muss im Bereich [0, 200] K liegen.".into());
+        }
+    }
+    if let Some(k_th_pre) = cfg.thermal_preload_sensitivity_n_per_c {
+        if !k_th_pre.is_finite() {
+            return Err("thermal_preload_sensitivity_n_per_c muss endlich sein.".into());
+        }
+    }
+    if let Some(u_rpm) = cfg.rpm_uncertainty_pct {
+        if !u_rpm.is_finite() || !(0.0..=25.0).contains(&u_rpm) {
+            return Err("rpm_uncertainty_pct muss im Bereich [0, 25]% liegen.".into());
+        }
+    }
 
     let mut warnings = Vec::new();
 
@@ -489,12 +637,15 @@ pub fn analyze_clamping_system(
     let workpiece_radial_stiffness_n_mm = 1.0 / c_wp_mm_per_n.max(1e-12);
     let series_radial_stiffness_n_mm = 1.0 / (c_wp_mm_per_n + c_chuck_mm_per_n).max(1e-12);
 
-    // 3. Differential thermal expansion shift
+    // 3. Differential thermal expansion shift + optional linear preload sensitivity
     let alpha_wp = cfg.workpiece_material.thermal_expansion_per_k();
     let alpha_chuck = cfg.chuck_material.thermal_expansion_per_k();
     let delta_r_th_mm = (alpha_wp - alpha_chuck) * b * cfg.delta_temp_c;
     let thermal_radial_interference_um = delta_r_th_mm * 1_000.0;
-    let thermal_radial_shift_n = delta_r_th_mm / (c_wp_mm_per_n + c_chuck_mm_per_n);
+    let k_th_lame_n_per_c = ((alpha_wp - alpha_chuck) * b) / (c_wp_mm_per_n + c_chuck_mm_per_n);
+    let k_th_preload_n_per_c = cfg.thermal_preload_sensitivity_n_per_c.unwrap_or(0.0);
+    let k_th_total_n_per_c = k_th_lame_n_per_c + k_th_preload_n_per_c;
+    let thermal_radial_shift_n = k_th_total_n_per_c * cfg.delta_temp_c;
     if thermal_radial_shift_n < -0.10 * static_radial_force_n.max(1.0) {
         warnings.push(format!(
             "Thermischer Spannkraftverlust von {:.0} N bei dT={:+.1} K ({} in {}).",
@@ -505,7 +656,8 @@ pub fn analyze_clamping_system(
         ));
     }
 
-    // 4. Cutting demand & friction uncertainty propagated across workpiece, cone, and guide interfaces
+    // 4. Cutting demand, statistical GUM-RSS sensitivities, AND deterministic simultaneous
+    //    worst-case corner bounds across (mu_wp, mu_cone, mu_guide, F_ax, delta_T, rpm).
     let radius_m = b * 1.0e-3;
     let tangential_cutting_n = if radius_m > 1e-9 {
         cfg.cutting_torque_nm / radius_m
@@ -516,49 +668,109 @@ pub fn analyze_clamping_system(
         + cfg.axial_cutting_force_n * cfg.axial_cutting_force_n)
         .sqrt();
     let unc_frac = (cfg.friction_uncertainty_pct / 100.0).clamp(0.0, 0.8);
-    let mu_unc_factor = (1.0 - unc_frac).max(0.2);
+    let unc_draw = (cfg.drawbar_force_uncertainty_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 0.5);
+    let unc_temp_c = cfg.temp_uncertainty_c.unwrap_or(0.0).max(0.0);
+    let unc_rpm = (cfg.rpm_uncertainty_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 0.25);
+
+    let mu_unc_lo = (1.0 - unc_frac).max(0.2);
+    let mu_unc_hi = 1.0 + unc_frac;
+    let mu_wp_min = cfg.workpiece_friction_mu * mu_unc_lo;
+    let mu_cone_min = cfg.cone_friction_mu * mu_unc_lo;
+    let mu_cone_max = cfg.cone_friction_mu * mu_unc_hi;
+    let mu_guide_min = cfg.guide_friction_mu * mu_unc_lo;
+    let mu_guide_max = cfg.guide_friction_mu * mu_unc_hi;
+
+    let f_ax_min_n = cfg.axial_draw_force_n * (1.0 - unc_draw);
+    let f_ax_max_n = cfg.axial_draw_force_n * (1.0 + unc_draw);
+    let effective_axial_min_n = (f_ax_min_n - cfg.collet_return_force_n).max(0.0);
+    let effective_axial_max_n = (f_ax_max_n - cfg.collet_return_force_n).max(0.0);
+
+    // Thermal envelope always spans room-temperature standstill clamping (0 K) AND
+    // [delta_temp_c - unc_temp_c, delta_temp_c + unc_temp_c].
+    let temp_env_min_c = (cfg.delta_temp_c - unc_temp_c).min(0.0);
+    let temp_env_max_c = (cfg.delta_temp_c + unc_temp_c).max(0.0);
+    let th_shift_at_tmin_n = k_th_total_n_per_c * temp_env_min_c;
+    let th_shift_at_tmax_n = k_th_total_n_per_c * temp_env_max_c;
+    let (grip_worst_temp_c, thermal_shift_grip_worst_n) =
+        if th_shift_at_tmin_n <= th_shift_at_tmax_n {
+            (temp_env_min_c, th_shift_at_tmin_n)
+        } else {
+            (temp_env_max_c, th_shift_at_tmax_n)
+        };
+    let (crush_worst_temp_c, thermal_shift_crush_worst_n) =
+        if th_shift_at_tmax_n >= th_shift_at_tmin_n {
+            (temp_env_max_c, th_shift_at_tmax_n)
+        } else {
+            (temp_env_min_c, th_shift_at_tmin_n)
+        };
+
     let base_radial_n = (static_radial_force_n + thermal_radial_shift_n).max(0.0);
 
-    // Low-friction upper-force envelope (-unc_frac on both cone & guide friction -> peak clamping force)
-    let wedge_ratio_upper = compute_wedge_ratio(
-        cfg.cone_friction_mu * mu_unc_factor,
-        cfg.guide_friction_mu * mu_unc_factor,
-    );
-    let static_radial_force_upper_n = effective_axial_n * wedge_ratio_upper;
-    let base_radial_upper_n = (static_radial_force_upper_n + thermal_radial_shift_n).max(0.0);
+    // Simultaneous upper-force / crush corner (-u_f cone & guide, +u_draw actuation, worst thermal gain, 0 RPM)
+    let wedge_ratio_upper = compute_wedge_ratio(mu_cone_min, mu_guide_min);
+    let static_radial_force_upper_n = effective_axial_max_n * wedge_ratio_upper;
+    let worst_case_static_radial_force_n =
+        (static_radial_force_upper_n + thermal_shift_crush_worst_n).max(0.0);
 
-    // High-friction lower-grip sensitivities (+unc_frac on cone and guide friction; -unc_frac on workpiece)
-    let wedge_ratio_hi_cone = compute_wedge_ratio(
-        cfg.cone_friction_mu * (1.0 + unc_frac),
-        cfg.guide_friction_mu,
-    );
-    let wedge_ratio_hi_guide = compute_wedge_ratio(
-        cfg.cone_friction_mu,
-        cfg.guide_friction_mu * (1.0 + unc_frac),
-    );
-    let wedge_ratio_lower_both = compute_wedge_ratio(
-        cfg.cone_friction_mu * (1.0 + unc_frac),
-        cfg.guide_friction_mu * (1.0 + unc_frac),
-    );
+    // Simultaneous lower-grip corner (+u_f cone & guide, -u_f workpiece, -u_draw actuation, worst thermal loss)
+    let wedge_ratio_wc_low = compute_wedge_ratio(mu_cone_max, mu_guide_max);
+    let base_radial_wc_min_n =
+        (effective_axial_min_n * wedge_ratio_wc_low + thermal_shift_grip_worst_n).max(0.0);
+
+    // Individual 1-at-a-time sensitivities for Statistical GUM-RSS (lower-grip AND upper-crush)
+    let wedge_ratio_hi_cone = compute_wedge_ratio(mu_cone_max, cfg.guide_friction_mu);
+    let wedge_ratio_hi_guide = compute_wedge_ratio(cfg.cone_friction_mu, mu_guide_max);
+    let wedge_ratio_lo_cone = compute_wedge_ratio(mu_cone_min, cfg.guide_friction_mu);
+    let wedge_ratio_lo_guide = compute_wedge_ratio(cfg.cone_friction_mu, mu_guide_min);
+
     let base_radial_hi_cone_n =
         (effective_axial_n * wedge_ratio_hi_cone + thermal_radial_shift_n).max(0.0);
     let base_radial_hi_guide_n =
         (effective_axial_n * wedge_ratio_hi_guide + thermal_radial_shift_n).max(0.0);
-    let base_radial_lower_both_n =
-        (effective_axial_n * wedge_ratio_lower_both + thermal_radial_shift_n).max(0.0);
+    let base_radial_lo_draw_n =
+        (effective_axial_min_n * wedge_amplification_ratio + thermal_radial_shift_n).max(0.0);
+    let base_radial_lo_temp_n = (static_radial_force_n + thermal_shift_grip_worst_n).max(0.0);
+
     let delta_f_cone_n = (base_radial_n - base_radial_hi_cone_n).max(0.0);
     let delta_f_guide_n = (base_radial_n - base_radial_hi_guide_n).max(0.0);
-    let delta_f_wedge_rss_n = delta_f_cone_n.hypot(delta_f_guide_n);
+    let delta_f_draw_lo_n = (base_radial_n - base_radial_lo_draw_n).max(0.0);
+    let delta_f_temp_lo_n = (base_radial_n - base_radial_lo_temp_n).max(0.0);
+    let delta_f_static_lo_rss_n = (delta_f_cone_n * delta_f_cone_n
+        + delta_f_guide_n * delta_f_guide_n
+        + delta_f_draw_lo_n * delta_f_draw_lo_n
+        + delta_f_temp_lo_n * delta_f_temp_lo_n)
+        .sqrt();
+
+    let base_radial_lo_cone_n =
+        (effective_axial_n * wedge_ratio_lo_cone + thermal_radial_shift_n).max(0.0);
+    let base_radial_lo_guide_n =
+        (effective_axial_n * wedge_ratio_lo_guide + thermal_radial_shift_n).max(0.0);
+    let base_radial_hi_draw_n =
+        (effective_axial_max_n * wedge_amplification_ratio + thermal_radial_shift_n).max(0.0);
+    let base_radial_hi_temp_n = (static_radial_force_n + thermal_shift_crush_worst_n).max(0.0);
+
+    let delta_f_up_cone_n = (base_radial_lo_cone_n - base_radial_n).max(0.0);
+    let delta_f_up_guide_n = (base_radial_lo_guide_n - base_radial_n).max(0.0);
+    let delta_f_up_draw_n = (base_radial_hi_draw_n - base_radial_n).max(0.0);
+    let delta_f_up_temp_n = (base_radial_hi_temp_n - base_radial_n).max(0.0);
+    let delta_f_static_up_rss_n = (delta_f_up_cone_n * delta_f_up_cone_n
+        + delta_f_up_guide_n * delta_f_up_guide_n
+        + delta_f_up_draw_n * delta_f_up_draw_n
+        + delta_f_up_temp_n * delta_f_up_temp_n)
+        .sqrt();
+    let gum_rss_static_radial_force_upper_n = base_radial_n + delta_f_static_up_rss_n;
 
     let required_radial_force_n =
         cfg.min_safety_factor * resultant_cutting_friction_demand_n / cfg.workpiece_friction_mu;
-    // Exact inverse of GUM RSS conservative grip:
-    //   F_r - sqrt((unc_frac * F_r)^2 + delta_f_wedge_rss_n^2) >= required_radial_force_n
-    let required_radial_force_conservative_n = if unc_frac > 0.0 {
+    let worst_case_required_radial_force_n =
+        cfg.min_safety_factor * resultant_cutting_friction_demand_n / mu_wp_min;
+    // Closed-form inverse of Statistical GUM-RSS lower grip (at u_rpm == 0):
+    //   F_r - sqrt((unc_frac * F_r)^2 + delta_f_static_lo_rss_n^2) >= required_radial_force_n
+    let required_radial_force_gum_rss_n = if unc_frac > 0.0 || delta_f_static_lo_rss_n > 0.0 {
         let one_minus_d2 = (1.0 - unc_frac * unc_frac).max(1e-6);
         let r_nom = required_radial_force_n;
         let disc = (unc_frac * unc_frac * r_nom * r_nom
-            + one_minus_d2 * delta_f_wedge_rss_n * delta_f_wedge_rss_n)
+            + one_minus_d2 * delta_f_static_lo_rss_n * delta_f_static_lo_rss_n)
             .max(0.0);
         (r_nom + disc.sqrt()) / one_minus_d2
     } else {
@@ -605,24 +817,67 @@ pub fn analyze_clamping_system(
     // Stationary 0-RPM crush/buckling & manufacturer max_clamping_force_n fail-closed gates:
     // Clamping physically occurs at 0 rpm before spindle acceleration; centrifugal unloading
     // at operating speed can NEVER rescue a workpiece crushed/buckled at standstill!
-    let governing_static_radial_n = if cfg.friction_uncertainty_pct > 0.0 {
-        base_radial_upper_n
-    } else {
-        base_radial_n
-    };
     let static_crush_sf_nominal = crush_sf_for_radial_force(base_radial_n);
-    let static_crush_safety_factor = crush_sf_for_radial_force(governing_static_radial_n);
+    let gum_rss_crush_safety_factor =
+        crush_sf_for_radial_force(gum_rss_static_radial_force_upper_n);
+    let worst_case_crush_safety_factor =
+        crush_sf_for_radial_force(worst_case_static_radial_force_n);
+    let static_crush_safety_factor = worst_case_crush_safety_factor;
+
     let nominal_static_crush_failed = base_radial_n > max_allowable_radial_crush_n;
-    let upper_env_static_crush_failed =
-        cfg.friction_uncertainty_pct > 0.0 && base_radial_upper_n > max_allowable_radial_crush_n;
-    let static_crush_failed = nominal_static_crush_failed || upper_env_static_crush_failed;
-    let max_force_limit_exceeded = cfg
+    let gum_rss_crush_passed = gum_rss_static_radial_force_upper_n <= max_allowable_radial_crush_n
+        && cfg
+            .max_clamping_force_n
+            .is_none_or(|fmax| gum_rss_static_radial_force_upper_n <= fmax + 1e-6);
+    let worst_case_crush_passed = worst_case_static_radial_force_n <= max_allowable_radial_crush_n;
+    let worst_case_force_limit_passed = cfg
         .max_clamping_force_n
-        .is_some_and(|fmax| governing_static_radial_n > fmax + 1e-6);
+        .is_none_or(|fmax| worst_case_static_radial_force_n <= fmax + 1e-6);
+
+    let upper_env_static_crush_failed = !worst_case_crush_passed && !nominal_static_crush_failed;
+    let static_crush_failed = nominal_static_crush_failed || !worst_case_crush_passed;
+    let max_force_limit_exceeded = !worst_case_force_limit_passed;
 
     // Centrifugal coefficient K_cf such that F_cf(omega) = K_cf * omega^2
     let k_cf_n_s2 =
         (cfg.segment_count as f64) * cfg.segment_mass_kg * (cfg.segment_cg_radius_mm * 1.0e-3);
+    let rpm_overshoot_factor = 1.0 + unc_rpm;
+    let manufacturer_max_nominal_rpm = cfg
+        .manufacturer_max_rpm
+        .map(|lim| lim / rpm_overshoot_factor);
+
+    let eval_gum_rss_grip_sf = |rpm: f64| -> f64 {
+        let omega = 2.0 * PI * rpm / 60.0;
+        let centrifugal_loss_n = k_cf_n_s2 * omega * omega;
+        let effective_radial_force_n = (base_radial_n - centrifugal_loss_n).max(0.0);
+        let transmittable_axial_force_n = cfg.workpiece_friction_mu * effective_radial_force_n;
+        let omega_hi = omega * rpm_overshoot_factor;
+        let delta_f_rpm_n = (k_cf_n_s2 * (omega_hi * omega_hi - omega * omega)).max(0.0);
+
+        let df_t_wp = unc_frac * transmittable_axial_force_n;
+        let df_t_cone = cfg.workpiece_friction_mu * delta_f_cone_n.min(effective_radial_force_n);
+        let df_t_guide = cfg.workpiece_friction_mu * delta_f_guide_n.min(effective_radial_force_n);
+        let df_t_draw = cfg.workpiece_friction_mu * delta_f_draw_lo_n.min(effective_radial_force_n);
+        let df_t_temp = cfg.workpiece_friction_mu * delta_f_temp_lo_n.min(effective_radial_force_n);
+        let df_t_rpm = cfg.workpiece_friction_mu * delta_f_rpm_n.min(effective_radial_force_n);
+        let df_t_rss = (df_t_wp * df_t_wp
+            + df_t_cone * df_t_cone
+            + df_t_guide * df_t_guide
+            + df_t_draw * df_t_draw
+            + df_t_temp * df_t_temp
+            + df_t_rpm * df_t_rpm)
+            .sqrt();
+        let conservative_transmittable_n = (transmittable_axial_force_n - df_t_rss).max(0.0);
+        if resultant_cutting_friction_demand_n > 1e-9 {
+            conservative_transmittable_n / resultant_cutting_friction_demand_n
+        } else if effective_radial_force_n > delta_f_static_lo_rss_n.hypot(delta_f_rpm_n)
+            && effective_radial_force_n > 0.0
+        {
+            999.0
+        } else {
+            0.0
+        }
+    };
 
     let eval_point = |rpm: f64| -> ClampingSpeedPoint {
         let omega = 2.0 * PI * rpm / 60.0;
@@ -649,33 +904,35 @@ pub fn analyze_clamping_system(
         } else {
             0.0
         };
-        let df_t_wp = unc_frac * transmittable_axial_force_n;
-        let df_t_cone = cfg.workpiece_friction_mu * delta_f_cone_n.min(effective_radial_force_n);
-        let df_t_guide = cfg.workpiece_friction_mu * delta_f_guide_n.min(effective_radial_force_n);
-        let df_t_rss = (df_t_wp * df_t_wp + df_t_cone * df_t_cone + df_t_guide * df_t_guide).sqrt();
-        let conservative_transmittable_n = (transmittable_axial_force_n - df_t_rss).max(0.0);
-        let conservative_grip_safety_factor = if resultant_cutting_friction_demand_n > 1e-9 {
-            conservative_transmittable_n / resultant_cutting_friction_demand_n
-        } else if effective_radial_force_n > delta_f_wedge_rss_n && effective_radial_force_n > 0.0 {
+        let conservative_grip_safety_factor = eval_gum_rss_grip_sf(rpm);
+
+        // Deterministic simultaneous worst-case lower grip at rpm * (1 + u_rpm)
+        let omega_wc = omega * rpm_overshoot_factor;
+        let cf_loss_wc_n = k_cf_n_s2 * omega_wc * omega_wc;
+        let worst_case_effective_radial_force_n = (base_radial_wc_min_n - cf_loss_wc_n).max(0.0);
+        let worst_case_transmittable_n = mu_wp_min * worst_case_effective_radial_force_n;
+        let worst_case_grip_safety_factor = if resultant_cutting_friction_demand_n > 1e-9 {
+            worst_case_transmittable_n / resultant_cutting_friction_demand_n
+        } else if worst_case_effective_radial_force_n > 0.0 {
             999.0
         } else {
             0.0
         };
+
         let crush_safety_factor = crush_sf_for_radial_force(effective_radial_force_n);
-        let effective_radial_upper_n = (base_radial_upper_n - centrifugal_loss_n).max(0.0);
-        let eff_crush_sf = if cfg.friction_uncertainty_pct > 0.0 {
-            crush_sf_for_radial_force(effective_radial_upper_n)
-        } else {
-            crush_safety_factor
-        };
-        let within_mfg_limit = cfg.manufacturer_max_rpm.is_none_or(|lim| rpm <= lim);
-        let eff_grip_sf = if cfg.friction_uncertainty_pct > 0.0 {
-            conservative_grip_safety_factor
-        } else {
-            grip_safety_factor
-        };
-        let safe = eff_grip_sf >= cfg.min_safety_factor
-            && eff_crush_sf >= 1.25
+        let effective_radial_upper_n =
+            (worst_case_static_radial_force_n - centrifugal_loss_n).max(0.0);
+        let worst_case_crush_safety_factor = crush_sf_for_radial_force(effective_radial_upper_n);
+
+        let within_mfg_limit = cfg
+            .manufacturer_max_rpm
+            .is_none_or(|lim| rpm * rpm_overshoot_factor <= lim + 1e-9);
+        let safe = grip_safety_factor >= cfg.min_safety_factor
+            && conservative_grip_safety_factor >= cfg.min_safety_factor
+            && worst_case_grip_safety_factor >= cfg.min_safety_factor
+            && worst_case_effective_radial_force_n > 0.0
+            && crush_safety_factor >= 1.25
+            && worst_case_crush_safety_factor >= 1.25
             && within_mfg_limit
             && !static_crush_failed
             && !max_force_limit_exceeded;
@@ -695,14 +952,16 @@ pub fn analyze_clamping_system(
             workpiece_von_mises_mpa: von_mises_mpa,
             grip_safety_factor,
             conservative_grip_safety_factor,
+            worst_case_effective_radial_force_n,
+            worst_case_grip_safety_factor,
             crush_safety_factor,
+            worst_case_crush_safety_factor,
             safe,
         }
     };
 
-    // 5. Analytical centrifugal grip limit, stationary 0-RPM crush gate, and unified operating envelope.
-    //    Use `Option<f64>` (`None` when static 0 rpm clamping fails grip OR crush/buckling)
-    //    so statically infeasible setups NEVER produce a fake valid operating window!
+    // 5. Analytical centrifugal grip limits (Nominal, Statistical GUM-RSS, Deterministic Simultaneous Worst-Case),
+    //    stationary 0-RPM crush/force-limit gate, and unified operating envelope.
     let grip_limit_opt = if base_radial_n < required_radial_force_n || base_radial_n <= 0.0 {
         None
     } else if k_cf_n_s2 <= 1e-12 {
@@ -713,51 +972,84 @@ pub fn analyze_clamping_system(
             .sqrt();
         Some((omega_safe * 60.0 / (2.0 * PI)).max(0.0))
     };
-    let conservative_grip_limit_opt = if base_radial_n < required_radial_force_conservative_n
+
+    let gum_rss_max_safe_rpm = if base_radial_n < required_radial_force_gum_rss_n
         || base_radial_n <= 0.0
-        || base_radial_lower_both_n <= 0.0
+        || eval_gum_rss_grip_sf(0.0) < cfg.min_safety_factor
+    {
+        None
+    } else if k_cf_n_s2 <= 1e-12 {
+        Some(cfg.max_rpm)
+    } else if unc_rpm <= 0.0 {
+        let omega_c = ((base_radial_n - required_radial_force_gum_rss_n) / k_cf_n_s2)
+            .max(0.0)
+            .sqrt();
+        Some((omega_c * 60.0 / (2.0 * PI)).max(0.0))
+    } else {
+        // Exact monotone bisection when speed overshoot adds an omega-dependent RSS term
+        let hi_bound = grip_limit_opt.unwrap_or(cfg.max_rpm);
+        let mut lo = 0.0_f64;
+        let mut hi = hi_bound;
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if eval_gum_rss_grip_sf(mid) >= cfg.min_safety_factor {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    };
+
+    let worst_case_max_safe_rpm = if base_radial_wc_min_n < worst_case_required_radial_force_n
+        || base_radial_wc_min_n <= 0.0
     {
         None
     } else if k_cf_n_s2 <= 1e-12 {
         Some(cfg.max_rpm)
     } else {
-        let omega_c = ((base_radial_n - required_radial_force_conservative_n) / k_cf_n_s2)
+        let omega_wc = ((base_radial_wc_min_n - worst_case_required_radial_force_n) / k_cf_n_s2)
             .max(0.0)
             .sqrt();
-        Some((omega_c * 60.0 / (2.0 * PI)).max(0.0))
+        let rpm_at_corner = (omega_wc * 60.0 / (2.0 * PI)).max(0.0);
+        Some(rpm_at_corner / rpm_overshoot_factor)
     };
+
     let estimated_grip_limit_rpm = grip_limit_opt.unwrap_or(0.0);
-    let conservative_grip_limit_rpm = conservative_grip_limit_opt.unwrap_or(0.0);
 
     // Stationary 0-RPM crush/buckling fails closed: clamping occurs at 0 rpm before spin-up,
     // so centrifugal unloading at high speed can never create a valid operating window!
     let min_crush_safe_rpm = if static_crush_failed { None } else { Some(0.0) };
 
-    // Bound upper operating-envelope speed conservatively by friction uncertainty whenever
-    // `friction_uncertainty_pct > 0`, as well as manufacturer speed limits.
-    let (effective_grip_opt, grip_limiter_label) = if cfg.friction_uncertainty_pct > 0.0 {
-        (
-            conservative_grip_limit_opt,
-            "Konservative Fliehkraft-Griffsicherheit (S_grip inkl. Keil-/Fuehrungs-/Werkstueck-Reibunsicherheit)".to_string(),
-        )
-    } else {
-        (
-            grip_limit_opt,
-            "Fliehkraft-Griffsicherheit (S_grip)".to_string(),
-        )
+    // Bound upper operating-envelope speed authoritatively by deterministic simultaneous worst-case
+    // (never weaker than GUM-RSS or nominal) and manufacturer nameplate speed limits.
+    let (effective_grip_opt, grip_limiter_label) = match (worst_case_max_safe_rpm, gum_rss_max_safe_rpm) {
+        (Some(wc), Some(rss)) if wc <= rss + 1e-9 => (
+            Some(wc),
+            "Deterministischer simultaner Worst-Case-Griff (S_grip_wc ueber alle Reib-/Kraft-/Temperatur-Eckfaelle)".to_string(),
+        ),
+        (Some(_wc), Some(rss)) => (
+            Some(rss),
+            "Statistischer GUM-RSS-Griff (S_grip_rss)".to_string(),
+        ),
+        (None, _) => (
+            None,
+            "Deterministischer simultaner Worst-Case-Griff unzureichend (S_grip_wc < Ziel bereits bei 0 rpm)".to_string(),
+        ),
+        (Some(_), None) => (
+            None,
+            "Statische Spannkraft unzureichend (S_grip < Ziel bei 0 rpm)".to_string(),
+        ),
     };
     let (upper_bound_opt, limiting_factor) = match effective_grip_opt {
-        Some(grip_hi) => match cfg.manufacturer_max_rpm {
+        Some(grip_hi) => match manufacturer_max_nominal_rpm {
             Some(mfg) if mfg < grip_hi => (
                 Some(mfg),
                 "Hersteller-Grenzdrehzahl (Typenschild)".to_string(),
             ),
             _ => (Some(grip_hi), grip_limiter_label),
         },
-        None => (
-            None,
-            "Statische Spannkraft unzureichend (S_grip < Ziel bei 0 rpm)".to_string(),
-        ),
+        None => (None, grip_limiter_label),
     };
     let (min_safe_rpm, max_safe_envelope_rpm, has_valid_window, env_limiter) =
         if static_crush_failed {
@@ -769,9 +1061,8 @@ pub fn analyze_clamping_system(
                 )
             } else {
                 format!(
-                    "Stationaerer 0-RPM Quetsch-/Beulfehler im Niedrigreibungs-Huellfall (-{:.0}% Keil-/Fuehrungsreibung: S_crush_min(0 rpm)={static_crush_safety_factor:.2} < 1.25; F_r_max(0)={:.1} kN > F_crush_max={:.1} kN)",
-                    cfg.friction_uncertainty_pct,
-                    base_radial_upper_n / 1_000.0,
+                    "Stationaerer 0-RPM Deterministischer Worst-Case-Quetsch-/Beulfehler (S_crush_wc(0 rpm)={worst_case_crush_safety_factor:.2} < 1.25; F_r_wc_max(0)={:.1} kN > F_crush_max={:.1} kN; GUM-RSS S_crush_rss={gum_rss_crush_safety_factor:.2})",
+                    worst_case_static_radial_force_n / 1_000.0,
                     max_allowable_radial_crush_n / 1_000.0
                 )
             };
@@ -783,14 +1074,17 @@ pub fn analyze_clamping_system(
                 None,
                 false,
                 format!(
-                    "Maximalspannkraft ueberschritten (0-RPM Huellkraft {:.1} kN > max_clamping_force_n {:.1} kN)",
-                    governing_static_radial_n / 1_000.0,
-                    fmax / 1_000.0
+                    "Maximalspannkraft im deterministischen 0-RPM Worst-Case ueberschritten (F_r_wc_max(0)={:.1} kN > max_clamping_force_n {:.1} kN; GUM-RSS={:.1} kN)",
+                    worst_case_static_radial_force_n / 1_000.0,
+                    fmax / 1_000.0,
+                    gum_rss_static_radial_force_upper_n / 1_000.0
                 ),
             )
         } else {
             match (min_crush_safe_rpm, upper_bound_opt) {
-                (Some(lo), Some(hi)) if lo <= hi && base_radial_n > 0.0 => {
+                (Some(lo), Some(hi))
+                    if lo <= hi && base_radial_n > 0.0 && base_radial_wc_min_n > 0.0 =>
+                {
                     (Some(lo), Some(hi), true, limiting_factor)
                 }
                 (_, None) => (None, None, false, limiting_factor),
@@ -802,9 +1096,10 @@ pub fn analyze_clamping_system(
                 ),
             }
         };
+    let worst_case_eval_rpm = cfg.operating_rpm * rpm_overshoot_factor;
     let manufacturer_limit_exceeded = cfg
         .manufacturer_max_rpm
-        .is_some_and(|lim| cfg.operating_rpm > lim);
+        .is_some_and(|lim| worst_case_eval_rpm > lim + 1e-9);
 
     let zero_force_rpm = if base_radial_n <= 0.0 {
         0.0
@@ -822,11 +1117,86 @@ pub fn analyze_clamping_system(
         100.0
     };
 
+    let worst_case_min_radial_force_n = operating_point.worst_case_effective_radial_force_n;
+    let worst_case_grip_safety_factor = operating_point.worst_case_grip_safety_factor;
+    let worst_case_grip_passed = worst_case_grip_safety_factor >= cfg.min_safety_factor
+        && worst_case_min_radial_force_n > 0.0;
+
+    let gum_rss_grip_safety_factor = operating_point.conservative_grip_safety_factor;
+    let gum_rss_grip_passed = gum_rss_grip_safety_factor >= cfg.min_safety_factor
+        && operating_point.effective_radial_force_n > 0.0;
+    let gum_rss_verdict = if gum_rss_grip_passed
+        && gum_rss_crush_passed
+        && operating_point.grip_safety_factor >= cfg.min_safety_factor
+        && operating_point.crush_safety_factor >= 1.25
+        && !nominal_static_crush_failed
+        && !manufacturer_limit_exceeded
+        && base_radial_n > 0.0
+    {
+        ClampingVerdict::Pass
+    } else {
+        ClampingVerdict::Fail
+    };
+
+    let worst_case_passed = worst_case_grip_passed
+        && worst_case_crush_passed
+        && worst_case_force_limit_passed
+        && !manufacturer_limit_exceeded
+        && base_radial_wc_min_n > 0.0;
+    let rss_pass_but_worst_case_fail =
+        gum_rss_verdict == ClampingVerdict::Pass && !worst_case_passed;
+
+    let omega_wc_op = 2.0 * PI * worst_case_eval_rpm / 60.0;
+    let cf_loss_wc_op_n = k_cf_n_s2 * omega_wc_op * omega_wc_op;
+    let worst_case_grip_corner = ClampingWorstCaseCorner {
+        label: format!(
+            "Grip-Worst-Case: mu_wp={mu_wp_min:.4} (-{:.1}%), mu_cone={mu_cone_max:.4} (+{:.1}%), mu_guide={mu_guide_max:.4} (+{:.1}%), F_ax={:.0} N (-{:.1}%), dT={:+.1} K, n={:.0} rpm (+{:.1}%)",
+            unc_frac * 100.0,
+            unc_frac * 100.0,
+            unc_frac * 100.0,
+            f_ax_min_n,
+            unc_draw * 100.0,
+            grip_worst_temp_c,
+            worst_case_eval_rpm,
+            unc_rpm * 100.0
+        ),
+        workpiece_friction_mu: mu_wp_min,
+        cone_friction_mu: mu_cone_max,
+        guide_friction_mu: mu_guide_max,
+        axial_draw_force_n: f_ax_min_n,
+        delta_temp_c: grip_worst_temp_c,
+        rpm: worst_case_eval_rpm,
+        wedge_amplification_ratio: wedge_ratio_wc_low,
+        thermal_radial_shift_n: thermal_shift_grip_worst_n,
+        centrifugal_loss_n: cf_loss_wc_op_n,
+        effective_radial_force_n: worst_case_min_radial_force_n,
+    };
+    let worst_case_crush_corner = ClampingWorstCaseCorner {
+        label: format!(
+            "Crush/Force-Worst-Case (0 rpm): mu_cone={mu_cone_min:.4} (-{:.1}%), mu_guide={mu_guide_min:.4} (-{:.1}%), F_ax={:.0} N (+{:.1}%), dT={:+.1} K, n=0 rpm",
+            unc_frac * 100.0,
+            unc_frac * 100.0,
+            f_ax_max_n,
+            unc_draw * 100.0,
+            crush_worst_temp_c
+        ),
+        workpiece_friction_mu: cfg.workpiece_friction_mu,
+        cone_friction_mu: mu_cone_min,
+        guide_friction_mu: mu_guide_min,
+        axial_draw_force_n: f_ax_max_n,
+        delta_temp_c: crush_worst_temp_c,
+        rpm: 0.0,
+        wedge_amplification_ratio: wedge_ratio_upper,
+        thermal_radial_shift_n: thermal_shift_crush_worst_n,
+        centrifugal_loss_n: 0.0,
+        effective_radial_force_n: worst_case_static_radial_force_n,
+    };
+
     if manufacturer_limit_exceeded {
         if let Some(mfg) = cfg.manufacturer_max_rpm {
             warnings.push(format!(
-                "KEINE BETRIEBSFREIGABE: Betriebsdrehzahl {:.0} rpm ueberschreitet Hersteller-Grenzdrehzahl {:.0} rpm.",
-                cfg.operating_rpm, mfg
+                "KEINE BETRIEBSFREIGABE: Betriebsdrehzahl {:.0} rpm (Worst-Case {:.0} rpm) ueberschreitet Hersteller-Grenzdrehzahl {:.0} rpm.",
+                cfg.operating_rpm, worst_case_eval_rpm, mfg
             ));
         }
     }
@@ -840,42 +1210,58 @@ pub fn analyze_clamping_system(
         ));
     } else if upper_env_static_crush_failed {
         warnings.push(format!(
-            "KEINE BETRIEBSFREIGABE (Stillstand 0 rpm, Niedrigreibungs-Huellfall -{:.0}% Kegel-/Fuehrungsreibung): Maximale Spannkraft F_r_max(0 rpm)={:.1} kN ueberschreitet Werkstueck-Quetsch-/Beulgrenze {:.1} kN (S_crush_min(0 rpm)={:.2} < 1.25).",
-            cfg.friction_uncertainty_pct,
-            base_radial_upper_n / 1_000.0,
+            "KEINE BETRIEBSFREIGABE (Stillstand 0 rpm, deterministischer simultaner Worst-Case): Maximale Spannkraft F_r_wc_max(0 rpm)={:.1} kN ueberschreitet Werkstueck-Quetsch-/Beulgrenze {:.1} kN (S_crush_wc={:.2} < 1.25 vs. GUM-RSS S_crush_rss={:.2}).",
+            worst_case_static_radial_force_n / 1_000.0,
             max_allowable_radial_crush_n / 1_000.0,
-            static_crush_safety_factor
+            worst_case_crush_safety_factor,
+            gum_rss_crush_safety_factor
         ));
     }
     if max_force_limit_exceeded {
         if let Some(fmax) = cfg.max_clamping_force_n {
             warnings.push(format!(
-                "KEINE BETRIEBSFREIGABE (0 rpm): Spannkraft-Huellwert {:.1} kN (nominal {:.1} kN, Niedrigreibung -{:.0}%: {:.1} kN) ueberschreitet max_clamping_force_n {:.1} kN.",
-                governing_static_radial_n / 1_000.0,
+                "KEINE BETRIEBSFREIGABE (0 rpm): Deterministische Worst-Case-Spannkraft {:.1} kN (nominal {:.1} kN, GUM-RSS {:.1} kN) ueberschreitet max_clamping_force_n {:.1} kN.",
+                worst_case_static_radial_force_n / 1_000.0,
                 base_radial_n / 1_000.0,
-                cfg.friction_uncertainty_pct,
-                base_radial_upper_n / 1_000.0,
+                gum_rss_static_radial_force_upper_n / 1_000.0,
                 fmax / 1_000.0
             ));
         }
     }
     if operating_point.grip_safety_factor < cfg.min_safety_factor {
         warnings.push(format!(
-            "Spannsicherheit bei {:.0} rpm zu gering: S_grip={:.2} < S_min={:.2} (geschaetztes Fliehkraft-Grifflimit: {:.0} rpm).",
+            "Spannsicherheit bei {:.0} rpm zu gering: S_grip_nom={:.2} < S_min={:.2} (geschaetztes nominales Fliehkraft-Grifflimit: {:.0} rpm).",
             cfg.operating_rpm,
             operating_point.grip_safety_factor,
             cfg.min_safety_factor,
             estimated_grip_limit_rpm
         ));
-    } else if cfg.friction_uncertainty_pct > 0.0
-        && operating_point.conservative_grip_safety_factor < cfg.min_safety_factor
-    {
+    } else if !worst_case_grip_passed {
         warnings.push(format!(
-            "Reibwert-Unsicherheit (±{:.0}% Kegel/Fuehrung/Werkstueck): konservative Griffsicherheit S_grip_min={:.2} < S_min={:.2} (konservatives Grifflimit {:.0} rpm).",
-            cfg.friction_uncertainty_pct,
-            operating_point.conservative_grip_safety_factor,
+            "KEINE BETRIEBSFREIGABE (Deterministischer simultaner Worst-Case Grip): S_grip_wc={:.2} < S_min={:.2} (F_r_wc={:.1} kN < F_req_wc={:.1} kN, Worst-Case-Grifflimit {:.0} rpm) — statistisches GUM-RSS S_grip_rss={:.2} (Limit {:.0} rpm) ist KEINE garantierte simultane Schranke!",
+            worst_case_grip_safety_factor,
             cfg.min_safety_factor,
-            conservative_grip_limit_rpm
+            worst_case_min_radial_force_n / 1_000.0,
+            worst_case_required_radial_force_n / 1_000.0,
+            worst_case_max_safe_rpm.unwrap_or(0.0),
+            gum_rss_grip_safety_factor,
+            gum_rss_max_safe_rpm.unwrap_or(0.0)
+        ));
+    } else if !gum_rss_grip_passed {
+        warnings.push(format!(
+            "Statistische GUM-RSS Griffsicherheit bei {:.0} rpm unter Zielwert: S_grip_rss={:.2} < S_min={:.2} (GUM-RSS-Limit {:.0} rpm).",
+            cfg.operating_rpm,
+            gum_rss_grip_safety_factor,
+            cfg.min_safety_factor,
+            gum_rss_max_safe_rpm.unwrap_or(0.0)
+        ));
+    }
+    if rss_pass_but_worst_case_fail {
+        warnings.push(format!(
+            "WARNUNG GUM-RSS PASS vs. WORST-CASE FAIL: Statistisches GUM-RSS meldet PASS (S_grip_rss={gum_rss_grip_safety_factor:.2}, S_crush_rss={gum_rss_crush_safety_factor:.2}), aber der deterministische simultane Worst-Case versagt (S_grip_wc={worst_case_grip_safety_factor:.2}, S_crush_wc={worst_case_crush_safety_factor:.2}, Kraftlimit={}) -> Verdict zwingend FAIL. [{} | {}]",
+            if worst_case_force_limit_passed { "OK" } else { "UEBERSCHRITTEN" },
+            worst_case_grip_corner.label,
+            worst_case_crush_corner.label
         ));
     }
     if operating_point.crush_safety_factor < 1.25 {
@@ -910,7 +1296,9 @@ pub fn analyze_clamping_system(
         speed_curve.push(eval_point(frac * sweep_max));
     }
 
-    let passed = operating_point.safe
+    // Honest authoritative verdict: NEVER Pass when deterministic simultaneous worst-case fails!
+    let passed = worst_case_passed
+        && operating_point.safe
         && has_valid_window
         && !static_crush_failed
         && !max_force_limit_exceeded
@@ -928,26 +1316,37 @@ pub fn analyze_clamping_system(
         has_valid_window,
         manufacturer_limit_exceeded,
         limiting_factor: env_limiter,
-        disclaimer_de: "Analytische Vorberechnung ersetzt keine Hersteller-Drehzahlfreigabe oder reale Spannkraftmessung (DIN 6386 / ISO 16156).".into(),
+        disclaimer_de: "Analytische Vorberechnung (inkl. deterministischer simultaner Worst-Case-Eckfaelle vs. statistischem GUM-RSS) ersetzt keine Hersteller-Drehzahlfreigabe oder reale Spannkraftmessung (DIN 6386 / ISO 16156).".into(),
     };
 
     let env_txt = match (min_safe_rpm, max_safe_envelope_rpm) {
         (Some(lo), Some(hi)) => format!("[{lo:.0}..{hi:.0}] rpm"),
         _ => "kein gueltiges Fenster".to_string(),
     };
+    let rss_wc_note = if rss_pass_but_worst_case_fail {
+        " [GUM-RSS PASS != WORST-CASE FAIL -> BLOCKIERT]"
+    } else {
+        ""
+    };
     let summary_de = format!(
-        "{}: F_r(0)={:.1} kN (Huellwert {:.1} kN) -> F_r({:.0} rpm)={:.1} kN (-{:.1}% Fliehkraft), M_max={:.0} Nm, S_grip={:.2}, S_crush(0/op)={:.2}/{:.2}, Betriebsfenster={}, Grifflimit={:.0} rpm, Lame-Einfall={:.1} um.",
+        "{}{}: F_r(0)={:.1} kN (WC-Max {:.1} kN) -> F_r({:.0} rpm)={:.1} kN (WC-Min {:.1} kN, -{:.1}% Fliehkraft), M_max={:.0} Nm, S_grip(nom/rss/wc)={:.2}/{:.2}/{:.2}, S_crush(0_wc/rss/op)={:.2}/{:.2}/{:.2}, Betriebsfenster={}, WC-Grifflimit={:.0} rpm (nom {:.0} rpm), Lame-Einfall={:.1} um.",
         if passed { "PASS" } else { "FAIL" },
+        rss_wc_note,
         base_radial_n / 1000.0,
-        base_radial_upper_n / 1000.0,
+        worst_case_static_radial_force_n / 1000.0,
         cfg.operating_rpm,
         operating_point.effective_radial_force_n / 1000.0,
+        worst_case_min_radial_force_n / 1000.0,
         clamping_force_loss_at_op_pct,
         operating_point.transmittable_torque_nm,
         operating_point.grip_safety_factor,
-        static_crush_safety_factor,
+        gum_rss_grip_safety_factor,
+        worst_case_grip_safety_factor,
+        worst_case_crush_safety_factor,
+        gum_rss_crush_safety_factor,
         operating_point.crush_safety_factor,
         env_txt,
+        worst_case_max_safe_rpm.unwrap_or(0.0),
         estimated_grip_limit_rpm,
         operating_point.workpiece_outer_collapse_um,
     );
@@ -978,6 +1377,26 @@ pub fn analyze_clamping_system(
             999_999.0
         },
         clamping_force_loss_at_op_pct,
+        gum_rss_grip_safety_factor,
+        gum_rss_static_radial_force_upper_n,
+        gum_rss_crush_safety_factor,
+        gum_rss_max_safe_rpm,
+        gum_rss_grip_passed,
+        gum_rss_crush_passed,
+        gum_rss_verdict,
+        worst_case_grip_safety_factor,
+        worst_case_min_radial_force_n,
+        worst_case_required_radial_force_n,
+        worst_case_max_safe_rpm,
+        worst_case_grip_passed,
+        worst_case_grip_corner,
+        worst_case_static_radial_force_n,
+        worst_case_crush_safety_factor,
+        worst_case_force_limit_passed,
+        worst_case_crush_passed,
+        worst_case_crush_corner,
+        worst_case_passed,
+        rss_pass_but_worst_case_fail,
         speed_curve,
         warnings,
         summary_de,
@@ -1637,5 +2056,529 @@ mod tests {
         cfg_above.max_rpm = env_hi + 2_000.0;
         let rep_above = analyze_clamping_system(&cfg_above).expect("above envelope");
         assert_eq!(rep_above.verdict, ClampingVerdict::Fail);
+    }
+
+    #[test]
+    fn repro_baseline_rss_pass_but_simultaneous_worst_case_fail_grip() {
+        // Realistic Hainbuch TOPlus/Spanntop 3-segment collet chuck configuration where:
+        // - Nominal grip SF >= 2.0 (PASS)
+        // - Statistical GUM-RSS conservative_grip_safety_factor >= 2.0 (Baseline misleadingly returns Pass!)
+        // - Simultaneous deterministic worst-case corner (+u on cone & guide, -u on workpiece)
+        //   has SF_wc < 2.0 -> MUST NEVER return ClampingVerdict::Pass!
+        let cfg = ClampingSystemConfig {
+            axial_draw_force_n: 40_000.0,
+            collet_return_force_n: 1_200.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.12,
+            guide_friction_mu: 0.10,
+            segment_count: 3,
+            segment_mass_kg: 0.35,
+            segment_cg_radius_mm: 42.0,
+            workpiece_od_mm: 40.0,
+            workpiece_id_mm: 0.0,
+            clamping_length_mm: 35.0,
+            workpiece_material: MaterialKind::AlloySteel42CrMo4,
+            chuck_material: MaterialKind::AlloySteel42CrMo4,
+            workpiece_friction_mu: 0.18,
+            cutting_torque_nm: 96.0,
+            axial_cutting_force_n: 1_500.0,
+            delta_temp_c: 0.0,
+            operating_rpm: 6_000.0,
+            max_rpm: 12_000.0,
+            min_safety_factor: 2.0,
+            friction_uncertainty_pct: 20.0,
+            ..ClampingSystemConfig::default()
+        };
+        let rep = analyze_clamping_system(&cfg).expect("clamping analysis");
+
+        // Independent exact simultaneous worst-case corner calculation:
+        // mu_c_max = 0.144, mu_g_max = 0.120, mu_w_min = 0.144 at 6,000 rpm.
+        let alpha = 15.0_f64.to_radians();
+        let w_wc = (1.0 / (alpha + 0.144_f64.atan()).tan()) - 0.120;
+        let omega = 2.0 * PI * 6_000.0 / 60.0;
+        let f_cf = 3.0 * 0.35 * 0.042 * omega * omega;
+        let f_r_wc = (38_800.0 * w_wc - f_cf).max(0.0);
+        let demand = (96.0_f64 / 0.02).hypot(1_500.0);
+        let sf_wc_exact = (0.144 * f_r_wc) / demand;
+
+        eprintln!(
+            "[REPRO GRIP] SF_nom={:.4} | SF_gum_rss={:.4} | SF_wc={:.4} (exact={:.4}) | verdict={:?} | gum_rss_verdict={:?} | wc_passed={} | rss_pass_wc_fail={}",
+            rep.operating_point.grip_safety_factor,
+            rep.gum_rss_grip_safety_factor,
+            rep.worst_case_grip_safety_factor,
+            sf_wc_exact,
+            rep.verdict,
+            rep.gum_rss_verdict,
+            rep.worst_case_passed,
+            rep.rss_pass_but_worst_case_fail
+        );
+        assert!(rep.operating_point.grip_safety_factor >= 2.0);
+        assert!(rep.gum_rss_grip_safety_factor >= 2.0);
+        assert!(rep.gum_rss_grip_passed);
+        assert_eq!(rep.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(sf_wc_exact < 2.0);
+        assert!((rep.worst_case_grip_safety_factor - sf_wc_exact).abs() < 1e-12);
+        assert!(!rep.worst_case_grip_passed);
+        assert!(!rep.worst_case_passed);
+        assert!(rep.rss_pass_but_worst_case_fail);
+        assert_eq!(
+            rep.verdict,
+            ClampingVerdict::Fail,
+            "Simultaneous worst-case grip failure (SF_wc={sf_wc_exact:.4} < 2.0) MUST return Fail even though GUM-RSS ({:.4}) >= 2.0!",
+            rep.gum_rss_grip_safety_factor
+        );
+        assert!(!rep.passed);
+        assert!(
+            rep.worst_case_max_safe_rpm.expect("wc rpm") < cfg.operating_rpm
+                && cfg.operating_rpm < rep.gum_rss_max_safe_rpm.expect("rss rpm")
+                && rep.gum_rss_max_safe_rpm.expect("rss rpm") < rep.estimated_grip_limit_rpm
+        );
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("GUM-RSS") && w.contains("WORST-CASE")),
+            "Expected explicit diagnostic warning contrasting GUM-RSS vs Worst-Case: {:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn repro_rss_pass_but_simultaneous_worst_case_fail_crush_and_force_limit() {
+        // 1. Crush-limited RSS-Pass / Simultaneous Worst-Case Fail on thin-walled Al6061 tube:
+        //    Nominal S_crush >= 1.25 AND statistical GUM-RSS S_crush >= 1.25 (quadrature sum),
+        //    but simultaneous -15% cone/guide friction + +6% drawbar surge + +15 K thermal expansion
+        //    drives S_crush_wc < 1.25 -> MUST return ClampingVerdict::Fail!
+        let cfg_crush = ClampingSystemConfig {
+            axial_draw_force_n: 18_500.0,
+            collet_return_force_n: 0.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.14,
+            guide_friction_mu: 0.10,
+            workpiece_od_mm: 50.0,
+            workpiece_id_mm: 46.0, // 2 mm thin Al6061 tube
+            clamping_length_mm: 35.0,
+            workpiece_material: MaterialKind::Aluminum6061,
+            chuck_material: MaterialKind::AlloySteel42CrMo4,
+            workpiece_friction_mu: 0.25,
+            cutting_torque_nm: 25.0,
+            axial_cutting_force_n: 200.0,
+            delta_temp_c: 0.0,
+            operating_rpm: 1_500.0,
+            max_rpm: 8_000.0,
+            min_safety_factor: 2.0,
+            friction_uncertainty_pct: 15.0,
+            drawbar_force_uncertainty_pct: Some(6.0),
+            temp_uncertainty_c: Some(15.0),
+            ..ClampingSystemConfig::default()
+        };
+        let rep_crush = analyze_clamping_system(&cfg_crush).expect("crush rss vs wc analysis");
+        eprintln!(
+            "[REPRO CRUSH] F_r0_nom={:.1} N | F_r0_rss={:.1} N (S_crush_rss={:.4}) | F_r0_wc={:.1} N (S_crush_wc={:.4}) | gum_rss_verdict={:?} | verdict={:?}",
+            rep_crush.static_radial_force_n,
+            rep_crush.gum_rss_static_radial_force_upper_n,
+            rep_crush.gum_rss_crush_safety_factor,
+            rep_crush.worst_case_static_radial_force_n,
+            rep_crush.worst_case_crush_safety_factor,
+            rep_crush.gum_rss_verdict,
+            rep_crush.verdict
+        );
+        assert!(rep_crush.speed_curve[0].crush_safety_factor >= 1.25);
+        assert!(rep_crush.gum_rss_crush_safety_factor >= 1.25);
+        assert!(rep_crush.gum_rss_crush_passed);
+        assert_eq!(rep_crush.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(rep_crush.worst_case_grip_passed);
+        assert!(rep_crush.worst_case_crush_safety_factor < 1.25);
+        assert!(!rep_crush.worst_case_crush_passed);
+        assert!(!rep_crush.worst_case_passed);
+        assert!(rep_crush.rss_pass_but_worst_case_fail);
+        assert_eq!(rep_crush.verdict, ClampingVerdict::Fail);
+        assert!(!rep_crush.passed);
+        assert!(!rep_crush.operating_envelope.has_valid_window);
+
+        // 2. Manufacturer max_clamping_force_n RSS-Pass / Simultaneous Worst-Case Fail:
+        //    Ceiling placed strictly between GUM-RSS upper 0-RPM force and simultaneous worst-case 0-RPM force.
+        let mut cfg_force = ClampingSystemConfig {
+            axial_draw_force_n: 40_000.0,
+            collet_return_force_n: 1_200.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.12,
+            guide_friction_mu: 0.10,
+            workpiece_friction_mu: 0.25,
+            cutting_torque_nm: 60.0,
+            axial_cutting_force_n: 1_000.0,
+            operating_rpm: 3_000.0,
+            friction_uncertainty_pct: 20.0,
+            drawbar_force_uncertainty_pct: Some(5.0),
+            max_clamping_force_n: None,
+            ..ClampingSystemConfig::default()
+        };
+        let rep_base = analyze_clamping_system(&cfg_force).expect("base force limit");
+        assert_eq!(rep_base.verdict, ClampingVerdict::Pass);
+        assert!(
+            rep_base.worst_case_static_radial_force_n
+                > rep_base.gum_rss_static_radial_force_upper_n
+        );
+        let limit_between = 0.5
+            * (rep_base.gum_rss_static_radial_force_upper_n
+                + rep_base.worst_case_static_radial_force_n);
+        cfg_force.max_clamping_force_n = Some(limit_between);
+        let rep_fl = analyze_clamping_system(&cfg_force).expect("force limit rss vs wc");
+        eprintln!(
+            "[REPRO FORCE-LIMIT] F_r0_nom={:.1} N | F_r0_rss={:.1} N | limit={:.1} N | F_r0_wc={:.1} N | gum_rss_verdict={:?} | verdict={:?}",
+            rep_fl.static_radial_force_n,
+            rep_fl.gum_rss_static_radial_force_upper_n,
+            limit_between,
+            rep_fl.worst_case_static_radial_force_n,
+            rep_fl.gum_rss_verdict,
+            rep_fl.verdict
+        );
+        assert_eq!(rep_fl.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(rep_fl.gum_rss_crush_passed);
+        assert!(rep_fl.worst_case_grip_passed);
+        assert!(rep_fl.worst_case_crush_passed);
+        assert!(!rep_fl.worst_case_force_limit_passed);
+        assert!(!rep_fl.worst_case_passed);
+        assert!(rep_fl.rss_pass_but_worst_case_fail);
+        assert_eq!(rep_fl.verdict, ClampingVerdict::Fail);
+        assert!(!rep_fl.passed);
+    }
+
+    #[test]
+    fn analytical_worst_case_matches_exhaustive_2_to_k_corner_grid_within_1e_9() {
+        // Exhaustive 2^6 = 64 corner sweep across (mu_w, mu_c, mu_g, F_ax, delta_T, rpm)
+        // for 3 distinct thermal/elasticity regimes:
+        //   1. Al6061 hollow tube in Steel chuck (k_th > 0 + positive preload sensitivity)
+        //   2. Steel hollow tube in Al6061 chuck (k_th < 0: hot loses grip, cold raises crush)
+        //   3. Steel solid bar in Steel chuck with negative thermal preload sensitivity
+        let cases: [(&str, ClampingSystemConfig); 3] = [
+            (
+                "Al6061-tube-in-Steel (k_th > 0)",
+                ClampingSystemConfig {
+                    axial_draw_force_n: 28_000.0,
+                    collet_return_force_n: 1_200.0,
+                    cone_half_angle_deg: 15.0,
+                    cone_friction_mu: 0.12,
+                    guide_friction_mu: 0.09,
+                    segment_count: 3,
+                    segment_mass_kg: 0.32,
+                    segment_cg_radius_mm: 40.0,
+                    workpiece_od_mm: 50.0,
+                    workpiece_id_mm: 40.0,
+                    clamping_length_mm: 35.0,
+                    workpiece_material: MaterialKind::Aluminum6061,
+                    chuck_material: MaterialKind::AlloySteel42CrMo4,
+                    workpiece_friction_mu: 0.22,
+                    cutting_torque_nm: 65.0,
+                    axial_cutting_force_n: 1_200.0,
+                    delta_temp_c: 15.0,
+                    operating_rpm: 4_500.0,
+                    max_rpm: 12_000.0,
+                    friction_uncertainty_pct: 20.0,
+                    drawbar_force_uncertainty_pct: Some(7.5),
+                    temp_uncertainty_c: Some(20.0),
+                    thermal_preload_sensitivity_n_per_c: Some(85.0),
+                    rpm_uncertainty_pct: Some(5.0),
+                    ..ClampingSystemConfig::default()
+                },
+            ),
+            (
+                "Steel-tube-in-Al6061 (k_th < 0)",
+                ClampingSystemConfig {
+                    axial_draw_force_n: 36_000.0,
+                    collet_return_force_n: 1_000.0,
+                    cone_half_angle_deg: 14.0,
+                    cone_friction_mu: 0.11,
+                    guide_friction_mu: 0.08,
+                    segment_count: 6,
+                    segment_mass_kg: 0.18,
+                    segment_cg_radius_mm: 38.0,
+                    workpiece_od_mm: 44.0,
+                    workpiece_id_mm: 34.0,
+                    clamping_length_mm: 32.0,
+                    workpiece_material: MaterialKind::AlloySteel42CrMo4,
+                    chuck_material: MaterialKind::Aluminum6061,
+                    workpiece_friction_mu: 0.19,
+                    cutting_torque_nm: 90.0,
+                    axial_cutting_force_n: 1_500.0,
+                    delta_temp_c: 25.0,
+                    operating_rpm: 5_500.0,
+                    max_rpm: 12_000.0,
+                    friction_uncertainty_pct: 18.0,
+                    drawbar_force_uncertainty_pct: Some(5.0),
+                    temp_uncertainty_c: Some(10.0),
+                    thermal_preload_sensitivity_n_per_c: None,
+                    rpm_uncertainty_pct: Some(4.0),
+                    ..ClampingSystemConfig::default()
+                },
+            ),
+            (
+                "Steel-bar-in-Steel (negative preload sensitivity)",
+                ClampingSystemConfig {
+                    axial_draw_force_n: 42_000.0,
+                    collet_return_force_n: 1_500.0,
+                    cone_half_angle_deg: 16.0,
+                    cone_friction_mu: 0.13,
+                    guide_friction_mu: 0.10,
+                    segment_count: 3,
+                    segment_mass_kg: 0.40,
+                    segment_cg_radius_mm: 44.0,
+                    workpiece_od_mm: 38.0,
+                    workpiece_id_mm: 0.0,
+                    clamping_length_mm: 30.0,
+                    workpiece_material: MaterialKind::AlloySteel42CrMo4,
+                    chuck_material: MaterialKind::AlloySteel42CrMo4,
+                    workpiece_friction_mu: 0.17,
+                    cutting_torque_nm: 85.0,
+                    axial_cutting_force_n: 1_800.0,
+                    delta_temp_c: -10.0,
+                    operating_rpm: 5_000.0,
+                    max_rpm: 12_000.0,
+                    friction_uncertainty_pct: 22.0,
+                    drawbar_force_uncertainty_pct: Some(6.0),
+                    temp_uncertainty_c: Some(15.0),
+                    thermal_preload_sensitivity_n_per_c: Some(-120.0),
+                    rpm_uncertainty_pct: Some(3.0),
+                    ..ClampingSystemConfig::default()
+                },
+            ),
+        ];
+
+        for (name, cfg) in &cases {
+            let rep = analyze_clamping_system(cfg).expect("analytical worst-case report");
+            let u_f = cfg.friction_uncertainty_pct / 100.0;
+            let u_d = cfg.drawbar_force_uncertainty_pct.unwrap_or(0.0) / 100.0;
+            let u_t = cfg.temp_uncertainty_c.unwrap_or(0.0);
+            let u_r = cfg.rpm_uncertainty_pct.unwrap_or(0.0) / 100.0;
+
+            let mu_w_vals = [
+                cfg.workpiece_friction_mu * (1.0 - u_f),
+                cfg.workpiece_friction_mu * (1.0 + u_f),
+            ];
+            let mu_c_vals = [
+                cfg.cone_friction_mu * (1.0 - u_f),
+                cfg.cone_friction_mu * (1.0 + u_f),
+            ];
+            let mu_g_vals = [
+                cfg.guide_friction_mu * (1.0 - u_f),
+                cfg.guide_friction_mu * (1.0 + u_f),
+            ];
+            let f_ax_vals = [
+                cfg.axial_draw_force_n * (1.0 - u_d),
+                cfg.axial_draw_force_n * (1.0 + u_d),
+            ];
+            let dt_vals = [
+                (cfg.delta_temp_c - u_t).min(0.0),
+                (cfg.delta_temp_c + u_t).max(0.0),
+            ];
+            let rpm_vals = [0.0, cfg.operating_rpm * (1.0 + u_r)];
+
+            // Independent textbook physics evaluation on all 64 corners
+            let alpha = cfg.cone_half_angle_deg.to_radians();
+            let b = cfg.workpiece_od_mm * 0.5;
+            let a = cfg.workpiece_id_mm * 0.5;
+            let b2 = b * b;
+            let a2 = a * a;
+            let e_wp = cfg.workpiece_material.youngs_modulus_mpa();
+            let nu_wp = cfg.workpiece_material.poissons_ratio();
+            let yield_wp = cfg.workpiece_material.yield_strength_mpa();
+            let area = 2.0 * PI * b * cfg.clamping_length_mm;
+            let lame_outer = ((b2 + a2) / (b2 - a2) - nu_wp).max(1e-6);
+            let c_wp = lame_outer / (2.0 * PI * cfg.clamping_length_mm * e_wp);
+            let c_ch = 1.0 / cfg.chuck_radial_stiffness_n_mm;
+            let k_th = ((cfg.workpiece_material.thermal_expansion_per_k()
+                - cfg.chuck_material.thermal_expansion_per_k())
+                * b)
+                / (c_wp + c_ch)
+                + cfg.thermal_preload_sensitivity_n_per_c.unwrap_or(0.0);
+            let k_cf = (cfg.segment_count as f64)
+                * cfg.segment_mass_kg
+                * (cfg.segment_cg_radius_mm * 1.0e-3);
+            let demand = (cfg.cutting_torque_nm / (b * 1.0e-3)).hypot(cfg.axial_cutting_force_n);
+            let lame_stress = if a > 1e-6 { 2.0 * b2 / (b2 - a2) } else { 1.0 };
+            let p_cr_opt = if a > 1e-6 && (b - a) / (0.5 * (a + b)) < 0.25 {
+                Some((e_wp / (4.0 * (1.0 - nu_wp * nu_wp))) * ((b - a) / (0.5 * (a + b))).powi(3))
+            } else {
+                None
+            };
+
+            let mut bf_min_grip_sf = f64::INFINITY;
+            let mut bf_min_radial_n = f64::INFINITY;
+            let mut bf_max_radial_n = f64::NEG_INFINITY;
+            let mut bf_min_crush_sf = f64::INFINITY;
+            let mut corner_count = 0usize;
+
+            for &mu_w in &mu_w_vals {
+                for &mu_c in &mu_c_vals {
+                    for &mu_g in &mu_g_vals {
+                        let w = ((1.0 / (alpha + mu_c.atan()).tan()) - mu_g).max(0.0);
+                        for &f_ax in &f_ax_vals {
+                            let f_ax_eff = (f_ax - cfg.collet_return_force_n).max(0.0);
+                            for &dt in &dt_vals {
+                                let f_r0 = (f_ax_eff * w + k_th * dt).max(0.0);
+                                for &rpm in &rpm_vals {
+                                    corner_count += 1;
+                                    let omega = 2.0 * PI * rpm / 60.0;
+                                    let f_r = (f_r0 - k_cf * omega * omega).max(0.0);
+                                    let grip_sf = (mu_w * f_r) / demand;
+                                    let p = f_r / area;
+                                    let sf_y = if p * lame_stress > 1e-9 {
+                                        yield_wp / (p * lame_stress)
+                                    } else {
+                                        999.0
+                                    };
+                                    let sf_b = match p_cr_opt {
+                                        Some(p_cr) if p > 1e-9 => p_cr / p,
+                                        _ => 999.0,
+                                    };
+                                    let crush_sf = sf_y.min(sf_b);
+
+                                    bf_min_grip_sf = bf_min_grip_sf.min(grip_sf);
+                                    bf_min_radial_n = bf_min_radial_n.min(f_r);
+                                    bf_max_radial_n = bf_max_radial_n.max(f_r);
+                                    bf_min_crush_sf = bf_min_crush_sf.min(crush_sf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(corner_count, 64);
+
+            let rel_err = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-12) };
+            let e_grip = rel_err(rep.worst_case_grip_safety_factor, bf_min_grip_sf);
+            let e_rmin = rel_err(rep.worst_case_min_radial_force_n, bf_min_radial_n);
+            let e_rmax = rel_err(rep.worst_case_static_radial_force_n, bf_max_radial_n);
+            let e_crush = rel_err(rep.worst_case_crush_safety_factor, bf_min_crush_sf);
+            eprintln!(
+                "[2^6 SWEEP {name}] corners={corner_count} | err(grip={e_grip:.2e}, F_min={e_rmin:.2e}, F_max={e_rmax:.2e}, crush={e_crush:.2e}) | SF_wc={:.4} vs SF_rss={:.4} vs SF_nom={:.4}",
+                rep.worst_case_grip_safety_factor,
+                rep.gum_rss_grip_safety_factor,
+                rep.operating_point.grip_safety_factor
+            );
+            assert!(
+                e_grip < 1e-9,
+                "{name}: grip SF mismatch rel_err={e_grip:.3e}"
+            );
+            assert!(
+                e_rmin < 1e-9,
+                "{name}: min radial force mismatch rel_err={e_rmin:.3e}"
+            );
+            assert!(
+                e_rmax < 1e-9,
+                "{name}: max static radial force mismatch rel_err={e_rmax:.3e}"
+            );
+            assert!(
+                e_crush < 1e-9,
+                "{name}: crush SF mismatch rel_err={e_crush:.3e}"
+            );
+
+            // Verify analytical worst_case_max_safe_rpm reproduces exact min_safety_factor
+            if let Some(wc_rpm) = rep.worst_case_max_safe_rpm {
+                let mut at_limit = cfg.clone();
+                at_limit.operating_rpm = wc_rpm;
+                at_limit.max_rpm = wc_rpm.max(cfg.max_rpm) + 1_000.0;
+                let rep_lim = analyze_clamping_system(&at_limit).expect("eval at wc_max_rpm");
+                let e_rpm_sf =
+                    rel_err(rep_lim.worst_case_grip_safety_factor, cfg.min_safety_factor);
+                assert!(
+                    e_rpm_sf < 1e-9,
+                    "{name}: at worst_case_max_safe_rpm={wc_rpm:.3}, SF_wc={:.9} != S_min={:.9}",
+                    rep_lim.worst_case_grip_safety_factor,
+                    cfg.min_safety_factor
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn positive_control_properly_sized_hainbuch_passes_both_gum_rss_and_worst_case_and_serde_backcompat(
+    ) {
+        // Properly sized Hainbuch clamping system with full uncertainty tolerances:
+        let cfg = ClampingSystemConfig {
+            axial_draw_force_n: 48_000.0,
+            collet_return_force_n: 1_200.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.10,
+            guide_friction_mu: 0.08,
+            workpiece_od_mm: 40.0,
+            workpiece_id_mm: 20.0,
+            clamping_length_mm: 35.0,
+            workpiece_material: MaterialKind::AlloySteel42CrMo4,
+            chuck_material: MaterialKind::AlloySteel42CrMo4,
+            workpiece_friction_mu: 0.22,
+            cutting_torque_nm: 100.0,
+            axial_cutting_force_n: 1_500.0,
+            delta_temp_c: 15.0,
+            operating_rpm: 5_000.0,
+            max_rpm: 12_000.0,
+            min_safety_factor: 2.0,
+            manufacturer_max_rpm: Some(8_000.0),
+            max_clamping_force_n: Some(180_000.0),
+            friction_uncertainty_pct: 15.0,
+            drawbar_force_uncertainty_pct: Some(5.0),
+            temp_uncertainty_c: Some(15.0),
+            thermal_preload_sensitivity_n_per_c: Some(60.0),
+            rpm_uncertainty_pct: Some(2.0),
+            ..ClampingSystemConfig::default()
+        };
+        let rep = analyze_clamping_system(&cfg).expect("positive control");
+        eprintln!(
+            "[POSITIVE CONTROL] SF_wc={:.4} < SF_rss={:.4} < SF_nom={:.4} | S_crush_wc={:.4} < S_crush_rss={:.4} | RPM_wc={:.1} < RPM_rss={:.1} < RPM_nom={:.1} | verdict={:?}",
+            rep.worst_case_grip_safety_factor,
+            rep.gum_rss_grip_safety_factor,
+            rep.operating_point.grip_safety_factor,
+            rep.worst_case_crush_safety_factor,
+            rep.gum_rss_crush_safety_factor,
+            rep.worst_case_max_safe_rpm.unwrap_or(0.0),
+            rep.gum_rss_max_safe_rpm.unwrap_or(0.0),
+            rep.estimated_grip_limit_rpm,
+            rep.verdict
+        );
+        assert_eq!(rep.verdict, ClampingVerdict::Pass);
+        assert!(rep.passed);
+        assert_eq!(rep.gum_rss_verdict, ClampingVerdict::Pass);
+        assert!(rep.gum_rss_grip_passed);
+        assert!(rep.gum_rss_crush_passed);
+        assert!(rep.worst_case_passed);
+        assert!(rep.worst_case_grip_passed);
+        assert!(rep.worst_case_crush_passed);
+        assert!(rep.worst_case_force_limit_passed);
+        assert!(!rep.rss_pass_but_worst_case_fail);
+        assert!(rep.operating_envelope.has_valid_window);
+        // Transparent strict margin ordering: SF_worst_case < SF_gum_rss < SF_nominal
+        assert!(rep.worst_case_grip_safety_factor >= 2.0);
+        assert!(rep.worst_case_grip_safety_factor < rep.gum_rss_grip_safety_factor);
+        assert!(rep.gum_rss_grip_safety_factor < rep.operating_point.grip_safety_factor);
+        assert!(rep.worst_case_crush_safety_factor < rep.gum_rss_crush_safety_factor);
+        assert!(
+            rep.worst_case_max_safe_rpm.expect("wc rpm")
+                < rep.gum_rss_max_safe_rpm.expect("rss rpm")
+                && rep.gum_rss_max_safe_rpm.expect("rss rpm") < rep.estimated_grip_limit_rpm
+        );
+
+        // Serde backwards compatibility: legacy JSON without new optional tolerance fields
+        let legacy_json = r#"{"axial_draw_force_n":42000.0,"operating_rpm":5000.0}"#;
+        let parsed: ClampingSystemConfig =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(parsed.axial_draw_force_n, 42_000.0);
+        assert!(parsed.drawbar_force_uncertainty_pct.is_none());
+        assert!(parsed.temp_uncertainty_c.is_none());
+        assert!(parsed.thermal_preload_sensitivity_n_per_c.is_none());
+        assert!(parsed.rpm_uncertainty_pct.is_none());
+        assert!(analyze_clamping_system(&parsed).is_ok());
+
+        // Validation rejects invalid new tolerance inputs cleanly
+        let mut bad = cfg.clone();
+        bad.drawbar_force_uncertainty_pct = Some(60.0);
+        assert!(analyze_clamping_system(&bad).is_err());
+        bad.drawbar_force_uncertainty_pct = None;
+        bad.temp_uncertainty_c = Some(-5.0);
+        assert!(analyze_clamping_system(&bad).is_err());
+        bad.temp_uncertainty_c = None;
+        bad.thermal_preload_sensitivity_n_per_c = Some(f64::NAN);
+        assert!(analyze_clamping_system(&bad).is_err());
+        bad.thermal_preload_sensitivity_n_per_c = None;
+        bad.rpm_uncertainty_pct = Some(30.0);
+        assert!(analyze_clamping_system(&bad).is_err());
     }
 }

@@ -35,6 +35,8 @@ struct BipartiteAssignmentAuditFfi;
 struct OcctMutexProfileFfi;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
+struct MeshFaceCheckFfi;
+struct MeshBrepAuditFfi;
 
 struct FaceHistoryRecordCpp {
     uint32_t out_face_id = 0;
@@ -453,6 +455,15 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
     rust::Slice<const double> pts_xyz,
     rust::Slice<const uint32_t> cand_face_ids,
     rust::Slice<const uint32_t> cand_offsets);
+MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
+    const ShapeHandle& shape,
+    rust::Slice<const double> world_xyz,
+    rust::Slice<const uint32_t> vert_face_ids,
+    rust::Slice<const uint32_t> indices,
+    rust::Slice<const MeshFaceCheckFfi> mesh_faces,
+    double vertex_tol_mm,
+    double coord_tol_f64_mm,
+    double legacy_coord_tol_mm);
 uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape);
 BooleanRecoveryFfi get_boolean_recovery_report(const ShapeHandle& shape);
 HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const ShapeHandle& healed);
