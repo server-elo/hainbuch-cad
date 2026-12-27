@@ -3,23 +3,202 @@
 
 use crate::ui::i18n::{active_unit_system, t};
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::viewport::SelectionEngine;
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use hainbuch_core::evidence::{ContentHash, EngineeringEvidenceGraph, ReleaseDecision};
 use hainbuch_core::fem::{
-    find_gmsh_binary, AdaptiveConvergenceReport, BoundaryReference, BoundarySide,
-    ConvergenceVerdict, FemConfig, FemMesherKind, FemResult, FemStatus, MeshConvergenceReport,
-    ModalAnalysisResult,
+    compute_fem_bc_provenance_fingerprint_v2, find_gmsh_binary, AdaptiveConvergenceReport,
+    BoundaryReference, BoundarySide, ConvergenceVerdict, FemConfig, FemMesherKind,
+    FemModelBindingContext, FemResult, FemStatus, MeshConvergenceReport, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
     ThermoMechanicalResult,
 };
 use hainbuch_core::tnp::TnpRegistry;
-use hainbuch_core::PartDocument;
+use hainbuch_core::{MaterialKind, PartDocument};
 use hainbuch_kernel::RenderMesh;
+use serde::Serialize;
 use std::sync::Arc;
+
+/// Authoritative immutable composite identity tying a FEM solve or live workspace state to:
+/// - Document content & pre-solve model revision (`doc_content_sha256`, `model_revision_sha256`),
+/// - Exact OCCT B-Rep solid (`brep_solid_sha256`) and surface mesh/topology (`geometry_sha256`),
+/// - Material specification (`material`, `material_sha256`),
+/// - Every boundary condition, load vector, face binding, TNP ref, mesher, and resolution knob
+///   (`bc_and_mesh_config_sha256` plus split load/BC vs mesh-config digests for precise drift diagnosis).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FemWorkspaceIdentity {
+    pub doc_name: String,
+    pub doc_content_sha256: String,
+    pub model_revision_sha256: String,
+    pub brep_solid_sha256: String,
+    pub geometry_sha256: String,
+    pub material: MaterialKind,
+    pub material_sha256: String,
+    pub tnp_registry_sha256: String,
+    pub bc_and_mesh_config_sha256: String,
+    pub load_bc_only_sha256: String,
+    pub mesh_config_only_sha256: String,
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> Result<u64, String> {
+    if !v.is_finite() {
+        return Err(format!("Nicht-endlicher FEM-Parameterwert ({v})"));
+    }
+    let norm = if v == 0.0 { 0.0_f64 } else { v };
+    Ok(norm.to_bits())
+}
+
+fn compute_load_bc_only_sha256(cfg: &FemConfig) -> Result<String, String> {
+    let mut fixed_ids = cfg.fixed_face_ids.clone();
+    fixed_ids.sort_unstable();
+    fixed_ids.dedup();
+    let mut load_ids = cfg.load_face_ids.clone();
+    load_ids.sort_unstable();
+    load_ids.dedup();
+    let force_bits = [
+        canonical_f64_bits(cfg.force_n[0])?,
+        canonical_f64_bits(cfg.force_n[1])?,
+        canonical_f64_bits(cfg.force_n[2])?,
+    ];
+    #[derive(Serialize)]
+    struct LoadBcPayload<'a> {
+        schema: &'static str,
+        fixed_side: BoundarySide,
+        load_side: BoundarySide,
+        fixed_face_ids: &'a [u32],
+        load_face_ids: &'a [u32],
+        fixed_refs: &'a [BoundaryReference],
+        load_refs: &'a [BoundaryReference],
+        force_bits: [u64; 3],
+    }
+    let payload = LoadBcPayload {
+        schema: "hainbuch-fem-load-bc-v1",
+        fixed_side: cfg.fixed_side,
+        load_side: cfg.load_side,
+        fixed_face_ids: &fixed_ids,
+        load_face_ids: &load_ids,
+        fixed_refs: &cfg.fixed_refs,
+        load_refs: &cfg.load_refs,
+        force_bits,
+    };
+    Ok(ContentHash::from_json(&payload).0)
+}
+
+fn compute_mesh_config_only_sha256(cfg: &FemConfig) -> String {
+    #[derive(Serialize)]
+    struct MeshCfgPayload {
+        schema: &'static str,
+        mesher: FemMesherKind,
+        grid_resolution: usize,
+    }
+    let payload = MeshCfgPayload {
+        schema: "hainbuch-fem-mesh-cfg-v1",
+        mesher: cfg.mesher,
+        grid_resolution: cfg.grid_resolution,
+    };
+    ContentHash::from_json(&payload).0
+}
+
+impl FemWorkspaceIdentity {
+    pub fn compute(
+        doc: &PartDocument,
+        binding: &FemModelBindingContext,
+        fem_cfg: &FemConfig,
+        mesh: &RenderMesh,
+        tnp_registry: &TnpRegistry,
+    ) -> Result<Self, String> {
+        let mut effective_cfg = fem_cfg.clone();
+        effective_cfg.material = doc.material;
+        let doc_content_sha256 = ContentHash::from_json(doc).0;
+        let bc_and_mesh_config_sha256 =
+            compute_fem_bc_provenance_fingerprint_v2(&effective_cfg, mesh, Some(tnp_registry))?;
+        let load_bc_only_sha256 = compute_load_bc_only_sha256(&effective_cfg)?;
+        let mesh_config_only_sha256 = compute_mesh_config_only_sha256(&effective_cfg);
+        Ok(Self {
+            doc_name: doc.name.clone(),
+            doc_content_sha256,
+            model_revision_sha256: binding.model_hash().to_string(),
+            brep_solid_sha256: binding.brep_solid_sha256().to_string(),
+            geometry_sha256: binding.geometry_sha256().to_string(),
+            material: doc.material,
+            material_sha256: binding.material_sha256().to_string(),
+            tnp_registry_sha256: binding.tnp_registry_sha256().to_string(),
+            bc_and_mesh_config_sha256,
+            load_bc_only_sha256,
+            mesh_config_only_sha256,
+        })
+    }
+}
+
+/// Specific drift cause explaining why a cached FEM result is stale relative to the live workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FemDriftCause {
+    GeometryOrParameters,
+    Material,
+    LoadOrBoundaryCondition,
+    MeshConfiguration,
+    Cancelled,
+    DocumentOrBindingMissing,
+    CertificateIntegrityFailed,
+}
+
+impl FemDriftCause {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::GeometryOrParameters => "Geometrie / Parameter geaendert",
+            Self::Material => "Werkstoff geaendert",
+            Self::LoadOrBoundaryCondition => "Lastfall / Randbedingung geaendert",
+            Self::MeshConfiguration => "Netzkonfiguration (Vernetzer / Netzfeinheit) geaendert",
+            Self::Cancelled => "FEM-Auftrag abgebrochen",
+            Self::DocumentOrBindingMissing => "Dokumentbindung / 3D-Solid fehlt",
+            Self::CertificateIntegrityFailed => "Zertifikatsintegritaet fehlgeschlagen",
+        }
+    }
+}
+
+/// Authoritative live freshness state of the active FEM workspace result.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FemFreshnessStatus {
+    #[default]
+    None,
+    CurrentVerified {
+        model_revision_sha256: String,
+        brep_solid_sha256: String,
+        bc_and_mesh_config_sha256: String,
+    },
+    Stale {
+        causes: Vec<FemDriftCause>,
+        detail_de: String,
+    },
+}
+
+impl FemFreshnessStatus {
+    pub fn is_current_verified(&self) -> bool {
+        matches!(self, Self::CurrentVerified { .. })
+    }
+
+    #[cfg(test)]
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale { .. })
+    }
+
+    #[cfg(test)]
+    pub fn has_cause(&self, cause: FemDriftCause) -> bool {
+        match self {
+            Self::Stale { causes, .. } => causes.contains(&cause),
+            _ => false,
+        }
+    }
+}
+
+fn short_hash(h: &str) -> &str {
+    &h[..h.len().min(12)]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FemPhysicsMode {
@@ -75,6 +254,12 @@ pub struct FemWorkspaceState {
     pub physics_mode: FemPhysicsMode,
     pub fem_cfg: FemConfig,
     pub fem_out: Option<FemResult>,
+    pub solved_identity: Option<FemWorkspaceIdentity>,
+    pub solved_cfg: Option<FemConfig>,
+    pub freshness: FemFreshnessStatus,
+    pub last_job_cancelled: bool,
+    pub last_discarded_stale_job_notice: Option<String>,
+    pub modal_mesh_revision: Option<u64>,
     pub fem_conv: Option<MeshConvergenceReport>,
     pub adaptive_conv: Option<AdaptiveConvergenceReport>,
     pub modal_out: Option<ModalAnalysisResult>,
@@ -104,6 +289,12 @@ impl Default for FemWorkspaceState {
             physics_mode: FemPhysicsMode::Static,
             fem_cfg: FemConfig::default(),
             fem_out: None,
+            solved_identity: None,
+            solved_cfg: None,
+            freshness: FemFreshnessStatus::None,
+            last_job_cancelled: false,
+            last_discarded_stale_job_notice: None,
+            modal_mesh_revision: None,
             fem_conv: None,
             adaptive_conv: None,
             modal_out: None,
@@ -135,24 +326,241 @@ impl FemWorkspaceState {
             .gmsh_cached
             .get_or_insert_with(|| find_gmsh_binary().is_some())
     }
-    pub fn apply_result(&mut self, res: FemResult) {
-        if res.status == FemStatus::Valid && !res.vertex_von_mises_mpa.is_empty() {
+
+    /// Immediately hides and clears the 3D stress/modal overlay so stale stresses can NEVER render
+    /// onto edited geometry or mutated load/material/mesh configurations.
+    pub fn clear_stress_overlay(&mut self) {
+        let had_overlay =
+            self.show_3d_heatmap || self.show_modal_in_3d || self.cached_vertex_stress.is_some();
+        self.show_3d_heatmap = false;
+        self.show_modal_in_3d = false;
+        self.cached_vertex_stress = None;
+        self.cached_overlay_max = 1.0;
+        if had_overlay {
+            self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Defense-in-depth viewport check: only allows rendering the 3D stress heatmap when the
+    /// active static FEM result is cryptographically `CurrentVerified` (or a fresh modal overlay).
+    pub fn is_overlay_fresh_for_viewport(&self, current_mesh_revision: u64) -> bool {
+        if self.show_modal_in_3d {
+            self.modal_mesh_revision == Some(current_mesh_revision)
+                && self
+                    .modal_out
+                    .as_ref()
+                    .is_some_and(|m| m.status == FemStatus::Valid)
+        } else {
+            self.freshness.is_current_verified()
+                && self
+                    .fem_out
+                    .as_ref()
+                    .is_some_and(|r| r.status == FemStatus::Valid)
+        }
+    }
+
+    /// Installs a cryptographically verified, live-identity-matched static FEM result and enables
+    /// its 3D von Mises stress overlay.
+    pub fn apply_verified_result(
+        &mut self,
+        res: FemResult,
+        identity: FemWorkspaceIdentity,
+        cfg: FemConfig,
+    ) {
+        self.last_job_cancelled = false;
+        self.last_discarded_stale_job_notice = None;
+        let integ_ok = res.status == FemStatus::Valid && res.verify_integrity();
+        if integ_ok && !res.vertex_von_mises_mpa.is_empty() {
             self.cached_vertex_stress = Some(Arc::new(res.vertex_von_mises_mpa.clone()));
             self.cached_overlay_max = res.max_von_mises_mpa.max(1e-3) as f32;
             self.show_3d_heatmap = true;
             self.show_modal_in_3d = false;
             self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
         } else {
-            self.cached_vertex_stress = None;
-            self.cached_overlay_max = 1.0;
-            self.show_3d_heatmap = false;
-            self.show_modal_in_3d = false;
+            self.clear_stress_overlay();
         }
+        if integ_ok {
+            self.freshness = FemFreshnessStatus::CurrentVerified {
+                model_revision_sha256: identity.model_revision_sha256.clone(),
+                brep_solid_sha256: identity.brep_solid_sha256.clone(),
+                bc_and_mesh_config_sha256: identity.bc_and_mesh_config_sha256.clone(),
+            };
+        } else {
+            self.freshness = FemFreshnessStatus::Stale {
+                causes: vec![FemDriftCause::CertificateIntegrityFailed],
+                detail_de: "FEM-Ergebnis fehlgeschlagen oder Zertifikat unvollstaendig.".into(),
+            };
+        }
+        self.solved_identity = Some(identity);
+        self.solved_cfg = Some(cfg);
         self.fem_out = Some(res);
     }
 
+    /// Marks the FEM workspace stale immediately after an explicit job cancellation and disables
+    /// any active 3D stress heatmap overlay.
+    pub fn mark_cancelled(&mut self) {
+        self.last_job_cancelled = true;
+        self.clear_stress_overlay();
+        let detail = if self.fem_out.is_some() {
+            "FEM-Auftrag abgebrochen — vorheriges Ergebnis ist veraltet und nicht freigabefaehig."
+        } else {
+            "FEM-Auftrag abgebrochen — kein gueltiger aktueller Nachweis vorhanden."
+        };
+        self.freshness = FemFreshnessStatus::Stale {
+            causes: vec![FemDriftCause::Cancelled],
+            detail_de: detail.into(),
+        };
+    }
+
+    /// Re-evaluates `self.freshness` against the authoritative live `FemWorkspaceIdentity` &
+    /// `FemModelBindingContext` (NEVER just vertex count!). Immediately clears/hides the 3D
+    /// stress heatmap whenever ANY source drift (geometry/parameters, material, load/BC,
+    /// mesh config, cancellation, or certificate failure) is detected.
+    pub fn evaluate_freshness(
+        &mut self,
+        live_identity: Option<&FemWorkspaceIdentity>,
+        live_binding: Option<&FemModelBindingContext>,
+        live_mesh: &RenderMesh,
+        live_tnp: &TnpRegistry,
+        current_mesh_revision: u64,
+    ) -> &FemFreshnessStatus {
+        // Clear modal overlay if mesh revision drifted
+        if self.show_modal_in_3d && self.modal_mesh_revision != Some(current_mesh_revision) {
+            self.clear_stress_overlay();
+        }
+
+        let Some(ref res) = self.fem_out else {
+            if self.last_job_cancelled {
+                self.clear_stress_overlay();
+                self.freshness = FemFreshnessStatus::Stale {
+                    causes: vec![FemDriftCause::Cancelled],
+                    detail_de: "FEM-Auftrag abgebrochen — kein gueltiger aktueller Nachweis."
+                        .into(),
+                };
+            } else {
+                self.freshness = FemFreshnessStatus::None;
+            }
+            return &self.freshness;
+        };
+
+        let mut causes: Vec<FemDriftCause> = Vec::new();
+        fn push_cause(causes: &mut Vec<FemDriftCause>, c: FemDriftCause) {
+            if !causes.contains(&c) {
+                causes.push(c);
+            }
+        }
+
+        if self.last_job_cancelled {
+            push_cause(&mut causes, FemDriftCause::Cancelled);
+        }
+
+        let integ = res.verify_integrity_detailed();
+        if res.status != FemStatus::Valid || !integ.valid || !integ.document_bound {
+            push_cause(&mut causes, FemDriftCause::CertificateIntegrityFailed);
+        }
+
+        match (live_identity, live_binding) {
+            (Some(live_id), Some(live_bind)) => {
+                let mut effective_live_cfg = self.fem_cfg.clone();
+                effective_live_cfg.material = live_id.material;
+
+                if let Some(ref cert) = res.integrity {
+                    let mat_changed = cert.material_sha256 != live_id.material_sha256
+                        || self
+                            .solved_identity
+                            .as_ref()
+                            .is_some_and(|s| s.material_sha256 != live_id.material_sha256);
+                    if mat_changed {
+                        push_cause(&mut causes, FemDriftCause::Material);
+                    }
+
+                    let geom_changed = cert.brep_solid_sha256 != live_id.brep_solid_sha256
+                        || cert.input_geometry_sha256 != live_id.geometry_sha256
+                        || cert.tnp_registry_sha256 != live_id.tnp_registry_sha256
+                        || (!mat_changed
+                            && cert.model_revision_sha256.as_deref()
+                                != Some(live_id.model_revision_sha256.as_str()));
+                    if geom_changed {
+                        push_cause(&mut causes, FemDriftCause::GeometryOrParameters);
+                    }
+
+                    if let Some(ref solved_id) = self.solved_identity {
+                        if solved_id.load_bc_only_sha256 != live_id.load_bc_only_sha256 {
+                            push_cause(&mut causes, FemDriftCause::LoadOrBoundaryCondition);
+                        }
+                        if solved_id.mesh_config_only_sha256 != live_id.mesh_config_only_sha256 {
+                            push_cause(&mut causes, FemDriftCause::MeshConfiguration);
+                        }
+                        if solved_id.doc_content_sha256 != live_id.doc_content_sha256
+                            && !mat_changed
+                            && !geom_changed
+                        {
+                            push_cause(&mut causes, FemDriftCause::GeometryOrParameters);
+                        }
+                    }
+
+                    if cert.bc_provenance_sha256 != live_id.bc_and_mesh_config_sha256
+                        && !causes.contains(&FemDriftCause::LoadOrBoundaryCondition)
+                        && !causes.contains(&FemDriftCause::MeshConfiguration)
+                        && !causes.contains(&FemDriftCause::Material)
+                        && !causes.contains(&FemDriftCause::GeometryOrParameters)
+                    {
+                        push_cause(&mut causes, FemDriftCause::LoadOrBoundaryCondition);
+                    }
+                } else {
+                    push_cause(&mut causes, FemDriftCause::CertificateIntegrityFailed);
+                }
+
+                if res
+                    .verify_model_binding(live_bind, &effective_live_cfg, live_mesh, Some(live_tnp))
+                    .is_err()
+                    && causes.is_empty()
+                {
+                    push_cause(&mut causes, FemDriftCause::GeometryOrParameters);
+                }
+
+                if causes.is_empty() {
+                    self.freshness = FemFreshnessStatus::CurrentVerified {
+                        model_revision_sha256: live_id.model_revision_sha256.clone(),
+                        brep_solid_sha256: live_id.brep_solid_sha256.clone(),
+                        bc_and_mesh_config_sha256: live_id.bc_and_mesh_config_sha256.clone(),
+                    };
+                } else {
+                    if !self.show_modal_in_3d {
+                        self.clear_stress_overlay();
+                    }
+                    let labels: Vec<&str> = causes.iter().map(|c| c.label_de()).collect();
+                    self.freshness = FemFreshnessStatus::Stale {
+                        causes,
+                        detail_de: labels.join(" | "),
+                    };
+                }
+            }
+            _ => {
+                push_cause(&mut causes, FemDriftCause::DocumentOrBindingMissing);
+                self.clear_stress_overlay();
+                let labels: Vec<&str> = causes.iter().map(|c| c.label_de()).collect();
+                self.freshness = FemFreshnessStatus::Stale {
+                    causes,
+                    detail_de: labels.join(" | "),
+                };
+            }
+        }
+        &self.freshness
+    }
+
+    #[cfg(test)]
     pub fn apply_modal_result(&mut self, res: ModalAnalysisResult) {
+        self.apply_modal_result_for_revision(res, None);
+    }
+
+    pub fn apply_modal_result_for_revision(
+        &mut self,
+        res: ModalAnalysisResult,
+        mesh_revision: Option<u64>,
+    ) {
         self.selected_modal_mode = 0;
+        self.modal_mesh_revision = mesh_revision;
         if res.status == FemStatus::Valid {
             if let Some(m0) = res.modes.first() {
                 if !m0.vertex_amplitudes.is_empty() {
@@ -169,6 +577,12 @@ impl FemWorkspaceState {
 
     pub fn clear_results(&mut self) {
         self.fem_out = None;
+        self.solved_identity = None;
+        self.solved_cfg = None;
+        self.freshness = FemFreshnessStatus::None;
+        self.last_job_cancelled = false;
+        self.last_discarded_stale_job_notice = None;
+        self.modal_mesh_revision = None;
         self.fem_conv = None;
         self.adaptive_conv = None;
         self.modal_out = None;
@@ -230,8 +644,13 @@ pub fn ui_fem(
     ui: &mut egui::Ui,
     doc: &PartDocument,
     has_solid: bool,
+    mass_grams: f64,
     mesh: &RenderMesh,
+    mesh_revision: u64,
     tnp_registry: &TnpRegistry,
+    live_binding: Option<&FemModelBindingContext>,
+    evidence_graph: Option<&EngineeringEvidenceGraph>,
+    release_decision: Option<&ReleaseDecision>,
     selection: &SelectionEngine,
     worker_busy: bool,
     worker_label: Option<&str>,
@@ -401,7 +820,7 @@ pub fn ui_fem(
         ui.label("Netzfeinheit:");
         ui.add(egui::Slider::new(
             &mut state.fem_cfg.grid_resolution,
-            6..=16,
+            4..=18,
         ));
         ui.label("Lager:");
         egui::ComboBox::from_id_salt("fem_fix_v3")
@@ -539,6 +958,20 @@ pub fn ui_fem(
         FemPhysicsMode::Static => {}
     }
 
+    // Re-evaluate live FEM freshness immediately AFTER all load/BC/material/mesh controls on this
+    // frame so editing Fx/Fy/Fz, fixed/load faces, mesher, or grid_resolution flips to STALE and
+    // clears the 3D stress heatmap on the EXACT same frame with zero stale flash!
+    let live_identity = live_binding.and_then(|b| {
+        FemWorkspaceIdentity::compute(doc, b, &state.fem_cfg, mesh, tnp_registry).ok()
+    });
+    state.evaluate_freshness(
+        live_identity.as_ref(),
+        live_binding,
+        mesh,
+        tnp_registry,
+        mesh_revision,
+    );
+
     ui.horizontal_wrapped(|ui| {
         let primary_label = match state.physics_mode {
             FemPhysicsMode::Static => t("Statik-FEM starten", "Run Static FEM"),
@@ -610,7 +1043,9 @@ pub fn ui_fem(
         {
             action = FemAction::RunModal;
         }
-        if state.cached_vertex_stress.is_some() {
+        let overlay_allowed = state.cached_vertex_stress.is_some()
+            && state.is_overlay_fresh_for_viewport(mesh_revision);
+        if overlay_allowed {
             ui.separator();
             let overlay_lbl = if state.show_modal_in_3d {
                 "3D-Modal-Amplitude aktiv"
@@ -643,7 +1078,74 @@ pub fn ui_fem(
     });
     ui.separator();
 
+    if let Some(ref notice) = state.last_discarded_stale_job_notice {
+        ui.colored_label(CAD_AMBER, RichText::new(notice).small());
+    }
+
+    // Prominent Freshness & Stale-Safety Banner (never shows green when stale!)
+    match &state.freshness {
+        FemFreshnessStatus::Stale { detail_de, .. } => {
+            Frame::NONE
+                .fill(Color32::from_rgb(254, 240, 240))
+                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new("STALE / VERALTET — NICHT FREIGABEFAEHIG")
+                            .strong()
+                            .size(13.5),
+                    );
+                    ui.label(
+                        RichText::new(format!("Ursache: {detail_de}"))
+                            .small()
+                            .color(CAD_NAVY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "3D-Spannungs-Overlay automatisch ausgeblendet. Bitte FEM fuer den aktuellen Zustand neu berechnen.",
+                        )
+                        .small()
+                        .color(CAD_AMBER),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        FemFreshnessStatus::CurrentVerified {
+            model_revision_sha256,
+            brep_solid_sha256,
+            bc_and_mesh_config_sha256,
+        } => {
+            Frame::NONE
+                .fill(Color32::from_rgb(235, 249, 240))
+                .stroke(Stroke::new(1.2_f32, CAD_GREEN))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        CAD_GREEN,
+                        RichText::new("AKTUELL & VERIFIZIERT (Schema v3 Pre-Solve modellgebunden)")
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Modell: {} | B-Rep: {} | BC/Netz: {}",
+                            short_hash(model_revision_sha256),
+                            short_hash(brep_solid_sha256),
+                            short_hash(bc_and_mesh_config_sha256),
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        FemFreshnessStatus::None => {}
+    }
+
     if let Some(ref r) = state.fem_out {
+        let is_current = state.freshness.is_current_verified();
         if r.status != FemStatus::Valid {
             ui.colored_label(
                 HAINBUCH_RED,
@@ -656,11 +1158,26 @@ pub fn ui_fem(
             );
         } else {
             let unit = active_unit_system();
+            let displayed_cfg = state.solved_cfg.as_ref().unwrap_or(&state.fem_cfg);
+            let mass_kg = mass_grams / 1000.0;
             egui::Grid::new("fem_res_grid_v3")
                 .striped(true)
                 .show(ui, |ui| {
                     ui.strong("Vernetzer:");
                     ui.label(&r.mesher_used);
+                    ui.end_row();
+                    ui.strong("Deklarierter Lastfall & Masse:");
+                    ui.label(format!(
+                        "Masse {:.4} kg (B-Rep) | Lager {:?} | Lastseite {:?} | F=[{:.0}, {:.0}, {:.0}] N | {:?} (Aufl. {})",
+                        mass_kg,
+                        displayed_cfg.fixed_side,
+                        displayed_cfg.load_side,
+                        displayed_cfg.force_n[0],
+                        displayed_cfg.force_n[1],
+                        displayed_cfg.force_n[2],
+                        displayed_cfg.mesher,
+                        displayed_cfg.grid_resolution
+                    ));
                     ui.end_row();
                     ui.strong("Max. Von-Mises-Spannung:");
                     ui.label(format!(
@@ -677,7 +1194,9 @@ pub fn ui_fem(
                     ));
                     ui.end_row();
                     ui.strong("Min. Sicherheitsfaktor:");
-                    let col = if r.min_safety_factor >= 2.0 {
+                    let col = if !is_current {
+                        CAD_AMBER
+                    } else if r.min_safety_factor >= 2.0 {
                         CAD_GREEN
                     } else {
                         HAINBUCH_RED
@@ -697,9 +1216,45 @@ pub fn ui_fem(
                         r.fallback_vertex_count
                     ));
                     ui.end_row();
+                    if let Some(ref cert) = r.integrity {
+                        if let Some(ref t10) = cert.tet10_jacobian_cert {
+                            ui.strong("Tet10 Bernstein-Zertifikat:");
+                            let t10_col = if t10.all_certified_positive() {
+                                if is_current {
+                                    CAD_GREEN
+                                } else {
+                                    CAD_AMBER
+                                }
+                            } else {
+                                HAINBUCH_RED
+                            };
+                            ui.colored_label(
+                                t10_col,
+                                format!(
+                                    "{}/{} positiv | {} invertiert | {} unentschieden | min_bernstein_lb={:.4e} (affin={}, unterteilt={})",
+                                    t10.certified_positive_elements,
+                                    t10.total_elements,
+                                    t10.certified_inverted_elements,
+                                    t10.inconclusive_elements,
+                                    t10.min_bernstein_lb,
+                                    t10.fast_affine_elements,
+                                    t10.subdivided_elements
+                                ),
+                            );
+                            ui.end_row();
+                        }
+                    }
                     ui.strong("Numerik (6-DOF Gleichgewicht):");
                     let num_ver = r.verify_numerical_invariants();
-                    let eq_col = if num_ver.valid { CAD_GREEN } else { HAINBUCH_RED };
+                    let eq_col = if num_ver.valid {
+                        if is_current {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        }
+                    } else {
+                        HAINBUCH_RED
+                    };
                     ui.colored_label(
                         eq_col,
                         format!(
@@ -714,28 +1269,62 @@ pub fn ui_fem(
                     ui.end_row();
                     ui.strong("Integritaet / Bindung (Saeule 1):");
                     let integ = r.verify_integrity_detailed();
-                    let integ_col = if integ.valid && integ.document_bound {
-                        CAD_GREEN
-                    } else if integ.valid {
-                        CAD_AMBER
+                    if !is_current {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            format!(
+                                "VERALTET / STALE (Schema v{} gehoert zu frueherer Modell-/Lastfall-Revision — NICHT aktuell)",
+                                integ.schema_version
+                            ),
+                        );
                     } else {
-                        HAINBUCH_RED
-                    };
-                    ui.colored_label(
-                        integ_col,
-                        if integ.valid && integ.document_bound {
-                            format!("Schema v{} integer & Pre-Solve dokumentgebunden", integ.schema_version)
+                        let integ_col = if integ.valid && integ.document_bound {
+                            CAD_GREEN
                         } else if integ.valid {
-                            format!("Schema v{} integer (ohne Dokumentbindung / abweichender Werkstoff)", integ.schema_version)
+                            CAD_AMBER
                         } else {
-                            "FEHLGESCHLAGEN (ungueltiges oder veraltetes Zertifikat)".into()
-                        },
-                    );
+                            HAINBUCH_RED
+                        };
+                        ui.colored_label(
+                            integ_col,
+                            if integ.valid && integ.document_bound {
+                                format!(
+                                    "Schema v{} integer & Pre-Solve dokumentgebunden (aktuell)",
+                                    integ.schema_version
+                                )
+                            } else if integ.valid {
+                                format!(
+                                    "Schema v{} integer (ohne Dokumentbindung / abweichender Werkstoff)",
+                                    integ.schema_version
+                                )
+                            } else {
+                                "FEHLGESCHLAGEN (ungueltiges oder veraltetes Zertifikat)".into()
+                            },
+                        );
+                    }
                     ui.end_row();
-                    ui.strong("Physische Validierung (Saeule 3):");
+                    if let Some(ref cert) = r.integrity {
+                        ui.strong("Bindungs-Hashes (SHA-256):");
+                        ui.label(
+                            RichText::new(format!(
+                                "Modell {} | B-Rep {} | BC/Netz {} | Zertifikat {}",
+                                cert.model_revision_sha256
+                                    .as_deref()
+                                    .map(short_hash)
+                                    .unwrap_or("-"),
+                                short_hash(&cert.brep_solid_sha256),
+                                short_hash(&cert.bc_provenance_sha256),
+                                short_hash(&cert.certificate_sha256),
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        ui.end_row();
+                    }
+                    ui.strong("Validierungsstufe (Saeule 3):");
                     ui.colored_label(
-                        CAD_MUTED,
-                        "Nicht durchgefuehrt (Software-FEM ersetzt keinen kalibrierten Pruefstand)",
+                        CAD_AMBER,
+                        "ValidationLevel::NumericalSimulation — reine Software-FEM, NICHT physisch validiert (IndustrialRelease bleibt mit VALIDATION_LEVEL_TOO_LOW blockiert)",
                     );
                     ui.end_row();
                 });
@@ -743,6 +1332,48 @@ pub fn ui_fem(
         for w in &r.warnings {
             ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
         }
+    }
+
+    if let Some(eg) = evidence_graph {
+        ui.add_space(6.0);
+        let fem_node = eg.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM);
+        let fem_node_txt = match fem_node {
+            Some(n) => format!(
+                "NODE_STRUCTURAL_FEM: [{:?} / {:?} / {:?}]",
+                n.verdict, n.status, n.validation
+            ),
+            None => "NODE_STRUCTURAL_FEM: nicht angehaengt".into(),
+        };
+        let policy_txt = match release_decision {
+            Some(rd) => format!(
+                " | Policy '{}': {} ({} Verstoess(e))",
+                rd.policy_report.policy_name,
+                if rd.release_allowed {
+                    "KONFORM"
+                } else {
+                    "BLOCKIERT"
+                },
+                rd.policy_report.violations.len()
+            ),
+            None => String::new(),
+        };
+        let gate_col = if eg.release_allowed
+            && release_decision.is_none_or(|rd| rd.release_allowed)
+            && state.freshness.is_current_verified()
+        {
+            CAD_GREEN
+        } else {
+            HAINBUCH_RED
+        };
+        ui.colored_label(
+            gate_col,
+            RichText::new(format!(
+                "Evidence Graph ({}): {fem_node_txt}{policy_txt}",
+                short_hash(&eg.graph_certificate_sha256)
+            ))
+            .small()
+            .strong(),
+        );
     }
 
     if let Some(ref arep) = state.adaptive_conv {
@@ -1221,7 +1852,8 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let act = ui_fem(
-                    &mut state, ui, &doc, true, &mesh, &tnp, &sel, false, None, 0.0, &mut toast,
+                    &mut state, ui, &doc, true, 0.0, &mesh, 0, &tnp, None, None, None, &sel, false,
+                    None, 0.0, &mut toast,
                 );
                 assert_eq!(act, FemAction::None);
             });

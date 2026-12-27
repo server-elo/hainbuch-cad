@@ -15,7 +15,10 @@ use crate::ui::theme::{
 use crate::ui::CenterMode;
 use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
-use hainbuch_core::evidence::{EngineeringEvidenceGraph, ReleaseDecision, ValidationPolicy};
+use hainbuch_core::evidence::{
+    EngineeringEvidenceGraph, EvidenceStatus, ReleaseDecision, ValidationPolicy,
+    NODE_STRUCTURAL_FEM,
+};
 use hainbuch_core::metrology::BalancingAxis;
 use hainbuch_core::optimizer::{
     AutoBalanceConfig, OptimizationActionResult, PartEngineeringSnapshot,
@@ -822,7 +825,7 @@ pub fn ui_optimize_lab(
                     ui.label("Drehzahl [rpm]:");
                     ui.add(
                         egui::DragValue::new(&mut state.workholding_req.operating_rpm.0)
-                            .range(500.0..=30_000.0)
+                            .range(0.0..=30_000.0)
                             .speed(100.0),
                     );
                     ui.label("Hersteller-Max [rpm]:");
@@ -883,13 +886,46 @@ pub fn ui_optimize_lab(
                 if let Some(ref eg) = state.evidence_graph {
                     ui.add_space(4.0);
                     let cert_ok = eg.verify_certificate_integrity();
-                    let col = if eg.release_allowed && cert_ok {
+                    let fem_node = eg.nodes.get(NODE_STRUCTURAL_FEM);
+                    let any_stale = eg
+                        .nodes
+                        .values()
+                        .any(|n| n.status == EvidenceStatus::Stale);
+                    let fem_stale = fem_node.is_some_and(|n| n.status == EvidenceStatus::Stale);
+                    if any_stale || !cert_ok {
+                        Frame::NONE
+                            .fill(Color32::from_rgb(254, 240, 240))
+                            .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new("STALE / VERALTET — NICHT FREIGABEFAEHIG")
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                let cause = if !cert_ok {
+                                    "Graph-Zertifikat beschaedigt oder manipuliert."
+                                } else if fem_stale {
+                                    "NODE_STRUCTURAL_FEM ist veraltet (Modell, Werkstoff, Lastfall oder Netzkonfiguration geaendert) — Freigabe blockiert."
+                                } else {
+                                    "Mindestens ein Evidenzknoten ist veraltet — Freigabe blockiert."
+                                };
+                                ui.label(RichText::new(cause).small().color(CAD_NAVY));
+                            });
+                        ui.add_space(4.0);
+                    }
+                    let col = if eg.release_allowed && cert_ok && !any_stale {
                         CAD_GREEN
                     } else {
                         HAINBUCH_RED
                     };
                     let short_cert =
                         &eg.graph_certificate_sha256[..eg.graph_certificate_sha256.len().min(16)];
+                    let short_model = &eg.model_hash.0[..eg.model_hash.0.len().min(12)];
+                    let short_brep = &eg.fem_brep_solid_sha256
+                        [..eg.fem_brep_solid_sha256.len().min(12)];
                     ui.colored_label(
                         col,
                         RichText::new(format!(
@@ -902,6 +938,89 @@ pub fn ui_optimize_lab(
                         ))
                         .strong(),
                     );
+                    ui.label(
+                        RichText::new(format!(
+                            "Bindung: Modell {short_model} | B-Rep {short_brep} | B-Rep-Masse {:.4} kg",
+                            ctrl.mass_grams / 1000.0
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                    if let Some(tel) = eg.structural_fem_telemetry() {
+                        let fem_col = if fem_stale { CAD_AMBER } else { CAD_NAVY };
+                        ui.colored_label(
+                            fem_col,
+                            RichText::new(format!(
+                                "Struktur-FEM ({:?} / {:?} / {:?}): {} | u_max={:.5} mm | s_vM={:.2} MPa | {} DOFs | Masse {:.4} kg | Meshing {:.1} ms | Solve {:.1} ms | Gesamt {:.1} ms",
+                                tel.verdict,
+                                tel.status,
+                                tel.validation,
+                                tel.mesher_used,
+                                tel.max_displacement_mm,
+                                tel.max_von_mises_mpa,
+                                tel.num_dofs,
+                                tel.brep_mass_kg,
+                                tel.meshing_ms,
+                                tel.solve_ms,
+                                tel.elapsed_ms,
+                            ))
+                            .small(),
+                        );
+                        let short_bc = &tel.bc_provenance_sha256
+                            [..tel.bc_provenance_sha256.len().min(12)];
+                        let short_fcert = &tel.certificate_sha256
+                            [..tel.certificate_sha256.len().min(12)];
+                        ui.label(
+                            RichText::new(format!(
+                                "FEM-Hashes: BC/Netz {short_bc} | Zertifikat {short_fcert}"
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        if let Some(ref t10) = tel.tet10_jacobian_cert {
+                            let t10_col = if t10.all_certified_positive() && !fem_stale {
+                                CAD_GREEN
+                            } else if t10.all_certified_positive() {
+                                CAD_AMBER
+                            } else {
+                                HAINBUCH_RED
+                            };
+                            ui.colored_label(
+                                t10_col,
+                                RichText::new(format!(
+                                    "Tet10 Bernstein-Zertifikat: {}/{} positiv | {} invertiert | {} unentschieden | min_bernstein_lb={:.4e}",
+                                    t10.certified_positive_elements,
+                                    t10.total_elements,
+                                    t10.certified_inverted_elements,
+                                    t10.inconclusive_elements,
+                                    t10.min_bernstein_lb,
+                                ))
+                                .small(),
+                            );
+                        }
+                        let revs = eg.structural_fem_ledger_statuses();
+                        if !revs.is_empty() {
+                            let active_n = revs.iter().filter(|r| r.is_active).count();
+                            let stale_n = revs.len().saturating_sub(active_n);
+                            ui.label(
+                                RichText::new(format!(
+                                    "FEM-Revisions-Ledger: {} gespeichert ({} aktiv, {} archiviert/veraltet)",
+                                    revs.len(),
+                                    active_n,
+                                    stale_n
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        }
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(
+                                "Hinweis: ValidationLevel::NumericalSimulation (keine physische Pruefstand-Validierung; IndustrialRelease bleibt mit VALIDATION_LEVEL_TOO_LOW blockiert).",
+                            )
+                            .small(),
+                        );
+                    }
                     if let Some(ref note) = state.last_refresh_summary {
                         ui.label(RichText::new(note).small().color(CAD_MUTED));
                     }

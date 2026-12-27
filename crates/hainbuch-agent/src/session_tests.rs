@@ -3156,3 +3156,674 @@ fn mcp_step_ap242_export_fail_closed_vs_exploratory_and_lossless_d1_mmc_roundtri
         .iter()
         .any(|m| m == "MAXIMUM_MATERIAL_REQUIREMENT"));
 }
+
+#[test]
+fn mcp_design_to_evidence_workflow_dn110_stale_persist_and_undo_redo() {
+    // Verify ZERO new MCP tools were added (exact 36 tools preserved).
+    let defs = crate::mcp::tool_definitions();
+    let arr = defs.as_array().expect("tool_definitions array");
+    assert_eq!(arr.len(), 36, "MCP tool count must remain strictly 36");
+
+    let base = PrivateTempDir::new("mcp_design_to_evidence_dn110").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    // Start strictly on a disposable copy of built-in `sample_hainbuch_flange()` (R1.0, 10 features),
+    // explicitly NOT `examples/spannflansch_dn110.hcad` (R2.0, 11 features).
+    let mut sess = AgentSession::new_empty("TempInit").with_workspace_root(Some(ws.clone()));
+    let new_res = sess.call_tool(
+        "cad_new_part",
+        &json!({
+            "template": "sample_flange",
+            "name": "DN110_MCP_Demo_Copy"
+        }),
+    );
+    assert!(
+        !new_res.is_error,
+        "cad_new_part failed: {}",
+        new_res.payload
+    );
+    assert_eq!(sess.doc.features.len(), 10);
+    assert!(
+        (new_res.payload["mass_properties"]["bbox_size_mm"][1]
+            .as_f64()
+            .unwrap()
+            - 46.0)
+            .abs()
+            < 1e-3,
+        "Baseline DN110 R1.0 height must be 46.0 mm: {}",
+        new_res.payload["mass_properties"]
+    );
+
+    // Declared low-RPM static screening scenario so all 5 baseline nodes + NODE_STRUCTURAL_FEM
+    // can legitimately pass on unmodified asymmetric-keyway `sample_hainbuch_flange()` (Blueprint §3.3).
+    let low_rpm_scenario = json!({
+        "operating_rpm": 30.0,
+        "manufacturer_max_rpm": 8000.0,
+        "delta_temp_k": 15.0,
+        "axial_draw_force": 42000.0,
+        "cone_half_angle_deg": 6.8428,
+        "cutting_torque": 110.0,
+        "axial_cutting_force": 2000.0,
+        "workpiece_od": 40.0,
+        "workpiece_id": 0.0,
+        "workpiece_material": "AlloySteel42CrMo4",
+        "workpiece_friction_mu": 0.22,
+        "min_wall": 2.0,
+        "target_max_tir_um": 18.0,
+        "overhang": 55.0,
+        "bearing_stiffness_n_mm": 220000.0,
+        "spin_axis": "Y"
+    });
+
+    // Fixed declared Tet10 FEM load case (identical across Steps A & C).
+    let fem_args = json!({
+        "analysis_type": "static",
+        "mesher": "tet10",
+        "grid_resolution": 6,
+        "fixed_side": "bottom",
+        "load_side": "top",
+        "force_n": [4000.0, -6000.0, 2000.0]
+    });
+
+    // -------------------------------------------------------------------------
+    // Step A: Baseline Flansch_H = 18 mm -> live Tet10 FEM -> attach -> verify
+    // -------------------------------------------------------------------------
+    let fem18 = sess.call_tool("cad_run_fem", &fem_args);
+    assert!(
+        !fem18.is_error,
+        "Step A cad_run_fem(tet10, 18 mm) failed: {}",
+        fem18.payload
+    );
+    assert_eq!(fem18.payload["ok"], true, "{}", fem18.payload);
+    assert_eq!(fem18.payload["status"], "Valid");
+    assert_eq!(fem18.payload["validation_level"], "NumericalSimulation");
+    assert_eq!(fem18.payload["externally_physically_validated"], false);
+    assert_eq!(fem18.payload["integrity_schema_version"], 3);
+    assert_eq!(fem18.payload["integrity_verified"], true);
+    assert_eq!(fem18.payload["model_binding_verified"], true);
+    assert_eq!(fem18.payload["numerical_equilibrium_verified"], true);
+    assert_eq!(fem18.payload["evidence_attached"], true);
+    assert_eq!(
+        fem18.payload["tet10_jacobian_cert"]["all_certified_positive"], true,
+        "{}",
+        fem18.payload["tet10_jacobian_cert"]
+    );
+    assert_eq!(
+        fem18.payload["tet10_jacobian_cert"]["certified_inverted_elements"],
+        0
+    );
+    assert_eq!(
+        fem18.payload["tet10_jacobian_cert"]["inconclusive_elements"],
+        0
+    );
+    assert!(
+        fem18.payload["tet10_jacobian_cert"]["min_bernstein_lb"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let h18 = fem18.payload["model_revision_sha256"]
+        .as_str()
+        .expect("model_revision_sha256")
+        .to_string();
+    let brep18 = fem18.payload["brep_solid_sha256"]
+        .as_str()
+        .expect("brep_solid_sha256")
+        .to_string();
+    let vol_mesh18 = fem18.payload["volume_mesh_sha256"]
+        .as_str()
+        .expect("volume_mesh_sha256")
+        .to_string();
+    let cert18 = fem18.payload["certificate_sha256"]
+        .as_str()
+        .expect("certificate_sha256")
+        .to_string();
+    let bc18 = fem18.payload["bc_provenance_sha256"]
+        .as_str()
+        .expect("bc_provenance_sha256")
+        .to_string();
+    let mass18 = fem18.payload["mass_kg"].as_f64().expect("mass_kg");
+    let disp18 = fem18.payload["max_displacement_mm"]
+        .as_f64()
+        .expect("max_displacement_mm");
+    assert_eq!(h18.len(), 64);
+    assert_eq!(brep18.len(), 64);
+    assert_eq!(cert18.len(), 64);
+    assert_eq!(bc18.len(), 64);
+    assert!(mass18 > 0.5);
+    assert!(fem18.payload["meshing_ms"]
+        .as_f64()
+        .is_some_and(|v| v.is_finite() && v >= 0.0));
+    assert!(fem18.payload["solve_ms"]
+        .as_f64()
+        .is_some_and(|v| v.is_finite() && v >= 0.0));
+    eprintln!(
+        "[MCP Step A 18mm] H={} mass={:.4}kg dofs={} disp={:.6}mm vm={:.3}MPa mesh={:.1}ms solve={:.1}ms bernstein={}/{}/{} lb={:.3e}",
+        &h18[..12],
+        mass18,
+        fem18.payload["num_dofs"],
+        disp18,
+        fem18.payload["max_von_mises_mpa"].as_f64().unwrap_or(0.0),
+        fem18.payload["meshing_ms"].as_f64().unwrap_or(0.0),
+        fem18.payload["solve_ms"].as_f64().unwrap_or(0.0),
+        fem18.payload["tet10_jacobian_cert"]["certified_positive_elements"],
+        fem18.payload["tet10_jacobian_cert"]["certified_inverted_elements"],
+        fem18.payload["tet10_jacobian_cert"]["inconclusive_elements"],
+        fem18.payload["tet10_jacobian_cert"]["min_bernstein_lb"]
+            .as_f64()
+            .unwrap_or(0.0),
+    );
+
+    let ver_a = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_a.is_error, "Step A verify failed: {}", ver_a.payload);
+    assert_eq!(ver_a.payload["evidence_graph"]["model_hash"], h18);
+    assert_eq!(
+        ver_a.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Valid"
+    );
+    assert_eq!(
+        ver_a.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["verdict"],
+        "PASS"
+    );
+    assert_eq!(
+        ver_a.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["validation"],
+        "NumericalSimulation"
+    );
+    assert_eq!(
+        ver_a.payload["release_decision"]["release_allowed"], true,
+        "Step A concept_design release must be allowed: {}",
+        ver_a.payload["policy_evaluation"]
+    );
+    assert_eq!(
+        ver_a.payload["policy_evaluation"]["violations"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        ver_a.payload["structural_fem_telemetry"]["externally_physically_validated"],
+        false
+    );
+
+    // Negative control: industrial_release MUST remain blocked for software-only FEM
+    let ver_a_ind = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "industrial_release",
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_a_ind.is_error);
+    assert_eq!(
+        ver_a_ind.payload["release_decision"]["release_allowed"],
+        false
+    );
+    let ind_a_codes: Vec<&str> = ver_a_ind.payload["policy_evaluation"]["violations"]
+        .as_array()
+        .expect("violations array")
+        .iter()
+        .filter_map(|v| v["code"].as_str())
+        .collect();
+    assert!(
+        ind_a_codes.contains(&"VALIDATION_LEVEL_TOO_LOW"),
+        "industrial_release must block software-only FEM with VALIDATION_LEVEL_TOO_LOW, got {ind_a_codes:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Step B: Edit Flansch_H: 18 -> 20 mm -> IMMEDIATE Stale & release-blocked
+    // -------------------------------------------------------------------------
+    let edit_20 = sess.call_tool(
+        "cad_set_parameter",
+        &json!({
+            "name": "Flansch_H",
+            "expr": "20",
+            "unit": "mm"
+        }),
+    );
+    assert!(
+        !edit_20.is_error,
+        "Step B cad_set_parameter failed: {}",
+        edit_20.payload
+    );
+    assert_eq!(edit_20.payload["evaluated_parameters"]["Flansch_H"], 20.0);
+    assert!(
+        (edit_20.payload["mass_properties"]["bbox_size_mm"][1]
+            .as_f64()
+            .unwrap()
+            - 48.0)
+            .abs()
+            < 1e-3
+    );
+    let h20 = edit_20.payload["model_hash"]
+        .as_str()
+        .expect("model_hash after edit")
+        .to_string();
+    assert_ne!(h20, h18, "Flansch_H 18 -> 20 mm must change model_hash");
+    assert_eq!(edit_20.payload["structural_fem_status"], "Stale");
+    assert_eq!(edit_20.payload["evidence_release_allowed"], false);
+
+    let ver_b = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_b.is_error);
+    assert_eq!(ver_b.payload["evidence_graph"]["model_hash"], h20);
+    assert_eq!(
+        ver_b.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Stale"
+    );
+    assert_eq!(ver_b.payload["evidence_graph"]["release_allowed"], false);
+    assert_eq!(ver_b.payload["release_decision"]["release_allowed"], false);
+    assert_eq!(ver_b.payload["fem_sync_status"], "Stale");
+    let stale_codes: Vec<&str> = ver_b.payload["policy_evaluation"]["violations"]
+        .as_array()
+        .expect("stale violations")
+        .iter()
+        .filter_map(|v| v["code"].as_str())
+        .collect();
+    assert!(
+        stale_codes.contains(&"STALE_EVIDENCE"),
+        "Step B must report STALE_EVIDENCE, got {stale_codes:?}"
+    );
+    assert!(
+        stale_codes.contains(&"FEM_MODEL_BINDING_MISMATCH"),
+        "Step B must report FEM_MODEL_BINDING_MISMATCH, got {stale_codes:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Step C: Re-run Tet10 FEM on 20 mm (same config) -> Valid & current
+    // -------------------------------------------------------------------------
+    let fem20 = sess.call_tool("cad_run_fem", &fem_args);
+    assert!(
+        !fem20.is_error,
+        "Step C cad_run_fem(tet10, 20 mm) failed: {}",
+        fem20.payload
+    );
+    assert_eq!(fem20.payload["ok"], true, "{}", fem20.payload);
+    assert_eq!(fem20.payload["status"], "Valid");
+    assert_eq!(fem20.payload["validation_level"], "NumericalSimulation");
+    assert_eq!(fem20.payload["externally_physically_validated"], false);
+    assert_eq!(fem20.payload["model_revision_sha256"], h20);
+    assert_eq!(fem20.payload["evidence_attached"], true);
+    assert_eq!(
+        fem20.payload["tet10_jacobian_cert"]["all_certified_positive"],
+        true
+    );
+    let brep20 = fem20.payload["brep_solid_sha256"]
+        .as_str()
+        .expect("brep20")
+        .to_string();
+    let vol_mesh20 = fem20.payload["volume_mesh_sha256"]
+        .as_str()
+        .expect("vol_mesh20")
+        .to_string();
+    let mass20 = fem20.payload["mass_kg"].as_f64().expect("mass20");
+    let disp20 = fem20.payload["max_displacement_mm"]
+        .as_f64()
+        .expect("disp20");
+    assert_ne!(brep20, brep18);
+    assert!(
+        mass20 > mass18,
+        "20 mm flange mass ({mass20}) must exceed 18 mm ({mass18})"
+    );
+    eprintln!(
+        "[MCP Step C 20mm] H={} mass={:.4}kg dofs={} disp={:.6}mm vm={:.3}MPa mesh={:.1}ms solve={:.1}ms bernstein={}/{}/{} lb={:.3e}",
+        &h20[..12],
+        mass20,
+        fem20.payload["num_dofs"],
+        disp20,
+        fem20.payload["max_von_mises_mpa"].as_f64().unwrap_or(0.0),
+        fem20.payload["meshing_ms"].as_f64().unwrap_or(0.0),
+        fem20.payload["solve_ms"].as_f64().unwrap_or(0.0),
+        fem20.payload["tet10_jacobian_cert"]["certified_positive_elements"],
+        fem20.payload["tet10_jacobian_cert"]["certified_inverted_elements"],
+        fem20.payload["tet10_jacobian_cert"]["inconclusive_elements"],
+        fem20.payload["tet10_jacobian_cert"]["min_bernstein_lb"]
+            .as_f64()
+            .unwrap_or(0.0),
+    );
+
+    let ver_c = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_c.is_error);
+    assert_eq!(
+        ver_c.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Valid"
+    );
+    assert_eq!(ver_c.payload["release_decision"]["release_allowed"], true);
+    assert_eq!(
+        ver_c.payload["structural_fem_ledger"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "Ledger must retain both H18 and H20 revisions"
+    );
+
+    // -------------------------------------------------------------------------
+    // Step D1: Cold .hcad & .hcproj Save/Reopen + Disk-Tamper Negative Checks
+    // -------------------------------------------------------------------------
+    let doc_hash_before_save = hainbuch_core::evidence::ContentHash::from_json(&sess.doc);
+    let save_hcad = sess.call_tool("cad_save", &json!({ "path": "dn110_20mm.hcad" }));
+    assert!(
+        !save_hcad.is_error,
+        "save .hcad failed: {}",
+        save_hcad.payload
+    );
+    assert_eq!(save_hcad.payload["evidence_persisted"], true);
+
+    let save_hcproj = sess.call_tool("cad_save", &json!({ "path": "dn110_20mm.hcproj" }));
+    assert!(
+        !save_hcproj.is_error,
+        "save .hcproj failed: {}",
+        save_hcproj.payload
+    );
+    assert_eq!(save_hcproj.payload["evidence_persisted"], true);
+
+    // Reopen .hcad in a completely fresh session -> H20 Valid, H18 archived, ContentHash invariant
+    let mut cold_hcad = AgentSession::new_empty("ColdHcad").with_workspace_root(Some(ws.clone()));
+    let open_hcad = cold_hcad.call_tool("cad_open", &json!({ "path": "dn110_20mm.hcad" }));
+    assert!(
+        !open_hcad.is_error,
+        "open .hcad failed: {}",
+        open_hcad.payload
+    );
+    assert_eq!(
+        hainbuch_core::evidence::ContentHash::from_json(&cold_hcad.doc),
+        doc_hash_before_save,
+        "PartDocument ContentHash must be invariant with persisted evidence (zero self-invalidation)"
+    );
+    let ver_cold_hcad = cold_hcad.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_cold_hcad.is_error);
+    assert_eq!(
+        ver_cold_hcad.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Valid"
+    );
+    assert_eq!(
+        ver_cold_hcad.payload["release_decision"]["release_allowed"],
+        true
+    );
+    assert_eq!(
+        ver_cold_hcad.payload["structural_fem_ledger"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // Reopen .hcproj in a completely fresh session -> H20 Valid, H18 archived
+    let mut cold_hcproj =
+        AgentSession::new_empty("ColdHcproj").with_workspace_root(Some(ws.clone()));
+    let open_hcproj = cold_hcproj.call_tool("cad_open", &json!({ "path": "dn110_20mm.hcproj" }));
+    assert!(
+        !open_hcproj.is_error,
+        "open .hcproj failed: {}",
+        open_hcproj.payload
+    );
+    let ver_cold_hcproj = cold_hcproj.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_cold_hcproj.is_error);
+    assert_eq!(
+        ver_cold_hcproj.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Valid"
+    );
+    assert_eq!(
+        ver_cold_hcproj.payload["release_decision"]["release_allowed"],
+        true
+    );
+    assert_eq!(
+        ver_cold_hcproj.payload["structural_fem_ledger"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // Tamper negative 1: mutate ONLY Flansch_H "20" -> "21" in raw .hcad JSON on disk
+    // (leaving `hainbuch_evidence_envelope` byte-for-byte untouched) -> MUST open Stale/blocked!
+    let raw_hcad = std::fs::read_to_string(ws.join("dn110_20mm.hcad")).expect("read .hcad");
+    let flansch_pos = raw_hcad
+        .find("\"Flansch_H\"")
+        .expect("Flansch_H parameter in .hcad");
+    let expr_rel = raw_hcad[flansch_pos..]
+        .find("\"20\"")
+        .expect("Flansch_H expr \"20\" in .hcad");
+    let expr_abs = flansch_pos + expr_rel;
+    let mut tampered_param_raw = String::with_capacity(raw_hcad.len());
+    tampered_param_raw.push_str(&raw_hcad[..expr_abs]);
+    tampered_param_raw.push_str("\"21\"");
+    tampered_param_raw.push_str(&raw_hcad[expr_abs + 4..]);
+    std::fs::write(ws.join("tampered_param.hcad"), &tampered_param_raw)
+        .expect("write tampered_param.hcad");
+
+    let mut tamper_param_sess =
+        AgentSession::new_empty("TamperParam").with_workspace_root(Some(ws.clone()));
+    let open_tp =
+        tamper_param_sess.call_tool("cad_open", &json!({ "path": "tampered_param.hcad" }));
+    assert!(!open_tp.is_error, "{}", open_tp.payload);
+    assert_eq!(
+        open_tp.payload["evidence_summary"]["structural_fem_status"],
+        "Stale"
+    );
+    assert_eq!(
+        open_tp.payload["evidence_summary"]["release_allowed"],
+        false
+    );
+    let ver_tp = tamper_param_sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert_eq!(
+        ver_tp.payload["evidence_graph"]["nodes"]["analysis.structural_fem"]["status"],
+        "Stale"
+    );
+    assert_eq!(ver_tp.payload["release_decision"]["release_allowed"], false);
+
+    // Tamper negative 2: corrupt 1 char of evidence envelope in .hcad -> MUST fail closed on open!
+    let mut env_tamper_json: Value = serde_json::from_str(&raw_hcad).expect("parse .hcad");
+    let orig_sha = env_tamper_json["hainbuch_evidence_envelope"]["envelope_sha256"]
+        .as_str()
+        .expect("envelope_sha256")
+        .to_string();
+    let flipped = if let Some(rest) = orig_sha.strip_prefix('0') {
+        format!("1{rest}")
+    } else {
+        format!("0{}", &orig_sha[1..])
+    };
+    env_tamper_json["hainbuch_evidence_envelope"]["envelope_sha256"] = json!(flipped);
+    std::fs::write(
+        ws.join("tampered_env.hcad"),
+        serde_json::to_string_pretty(&env_tamper_json).expect("serialize tampered_env"),
+    )
+    .expect("write tampered_env.hcad");
+    let open_te = tamper_param_sess.call_tool("cad_open", &json!({ "path": "tampered_env.hcad" }));
+    assert!(
+        open_te.is_error,
+        "1-byte tampered evidence envelope in .hcad MUST fail closed: {}",
+        open_te.payload
+    );
+
+    // Tamper negative 3: corrupt 1 byte of persisted .hcproj archive on disk -> MUST fail closed!
+    let mut hcproj_bytes = std::fs::read(ws.join("dn110_20mm.hcproj")).expect("read .hcproj");
+    let mid = hcproj_bytes.len() / 2;
+    hcproj_bytes[mid] ^= 0x01;
+    std::fs::write(ws.join("tampered.hcproj"), &hcproj_bytes).expect("write tampered.hcproj");
+    let open_thc = tamper_param_sess.call_tool("cad_open", &json!({ "path": "tampered.hcproj" }));
+    assert!(
+        open_thc.is_error,
+        "1-byte tampered .hcproj archive MUST fail closed: {}",
+        open_thc.payload
+    );
+
+    // -------------------------------------------------------------------------
+    // Step D2: Undo (20 -> 18 mm) & Redo (18 -> 20 mm) Revision-Scoped Ledger
+    // -------------------------------------------------------------------------
+    let undo_res = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    assert!(!undo_res.is_error, "Undo failed: {}", undo_res.payload);
+    assert!(
+        (undo_res.payload["mass_properties"]["bbox_size_mm"][1]
+            .as_f64()
+            .unwrap()
+            - 46.0)
+            .abs()
+            < 1e-3
+    );
+    assert_eq!(undo_res.payload["evidence_summary"]["model_hash"], h18);
+    assert_eq!(
+        undo_res.payload["evidence_summary"]["structural_fem_status"],
+        "Valid"
+    );
+
+    let ver_undo = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_undo.is_error);
+    assert_eq!(
+        ver_undo.payload["release_decision"]["release_allowed"],
+        true
+    );
+    assert_eq!(
+        ver_undo.payload["structural_fem_telemetry"]["volume_mesh_sha256"],
+        vol_mesh18
+    );
+    assert!(
+        (ver_undo.payload["structural_fem_telemetry"]["max_displacement_mm"]
+            .as_f64()
+            .unwrap()
+            - disp18)
+            .abs()
+            < 1e-12
+    );
+    let undo_ledger = ver_undo.payload["structural_fem_ledger"]
+        .as_array()
+        .expect("undo ledger");
+    assert_eq!(undo_ledger.len(), 2);
+    assert!(undo_ledger.iter().any(|e| e["key"]["model_hash"] == h18
+        && e["is_active"] == true
+        && e["status"] == "Valid"));
+    assert!(undo_ledger.iter().any(|e| e["key"]["model_hash"] == h20
+        && e["is_active"] == false
+        && e["status"] == "Stale"));
+
+    let redo_res = sess.call_tool("cad_undo_redo", &json!({ "action": "redo" }));
+    assert!(!redo_res.is_error, "Redo failed: {}", redo_res.payload);
+    assert!(
+        (redo_res.payload["mass_properties"]["bbox_size_mm"][1]
+            .as_f64()
+            .unwrap()
+            - 48.0)
+            .abs()
+            < 1e-3
+    );
+    assert_eq!(redo_res.payload["evidence_summary"]["model_hash"], h20);
+    assert_eq!(
+        redo_res.payload["evidence_summary"]["structural_fem_status"],
+        "Valid"
+    );
+
+    let ver_redo = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "concept_design",
+            "require_verified_fem": true,
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert!(!ver_redo.is_error);
+    assert_eq!(
+        ver_redo.payload["release_decision"]["release_allowed"],
+        true
+    );
+    assert_eq!(
+        ver_redo.payload["structural_fem_telemetry"]["volume_mesh_sha256"],
+        vol_mesh20
+    );
+    assert!(
+        (ver_redo.payload["structural_fem_telemetry"]["max_displacement_mm"]
+            .as_f64()
+            .unwrap()
+            - disp20)
+            .abs()
+            < 1e-12
+    );
+    let redo_ledger = ver_redo.payload["structural_fem_ledger"]
+        .as_array()
+        .expect("redo ledger");
+    assert_eq!(redo_ledger.len(), 2);
+    assert!(redo_ledger.iter().any(|e| e["key"]["model_hash"] == h20
+        && e["is_active"] == true
+        && e["status"] == "Valid"));
+    assert!(redo_ledger.iter().any(|e| e["key"]["model_hash"] == h18
+        && e["is_active"] == false
+        && e["status"] == "Stale"));
+
+    // Final negative control: industrial_release MUST stay blocked (no physical validation claimed)
+    let ver_final_ind = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "build_evidence_graph": true,
+            "validation_policy": "industrial_release",
+            "coupled_scenario": low_rpm_scenario
+        }),
+    );
+    assert_eq!(
+        ver_final_ind.payload["release_decision"]["release_allowed"],
+        false
+    );
+    let final_ind_codes: Vec<&str> = ver_final_ind.payload["policy_evaluation"]["violations"]
+        .as_array()
+        .expect("final industrial violations")
+        .iter()
+        .filter_map(|v| v["code"].as_str())
+        .collect();
+    assert!(
+        final_ind_codes.contains(&"VALIDATION_LEVEL_TOO_LOW"),
+        "Final industrial_release must remain blocked with VALIDATION_LEVEL_TOO_LOW, got {final_ind_codes:?}"
+    );
+}

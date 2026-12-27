@@ -382,6 +382,13 @@ pub struct AgentSession {
     pub last_drawing: Option<DrawingDocument>,
     pub last_assembly: Option<AssemblyDocument>,
     pub last_assembly_build: Option<hainbuch_core::assembly::AssemblyBuildOutput>,
+    /// Persistent Engineering Evidence Graph (with bounded LRU structural FEM revision ledger)
+    /// bound to the active document/session across FEM solves, edits, Undo/Redo, and Save/Open.
+    pub evidence_graph: Option<hainbuch_core::evidence::EngineeringEvidenceGraph>,
+    /// Last declared structural FEM configuration attached or synced in this session.
+    pub last_fem_config: Option<FemConfig>,
+    /// Active engineering scenario used for session Evidence Graph synchronization.
+    pub evidence_scenario: hainbuch_core::engineering::EngineeringScenario,
     /// Optional workspace directory sandbox for all read/write/import/export tool paths.
     pub workspace_root: Option<PathBuf>,
     hcproj_temp_dir: Option<PrivateTempDir>,
@@ -408,6 +415,9 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            evidence_graph: None,
+            last_fem_config: None,
+            evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
             workspace_root: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
@@ -427,6 +437,9 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            evidence_graph: None,
+            last_fem_config: None,
+            evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
             workspace_root: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
@@ -741,12 +754,45 @@ impl AgentSession {
         Ok(())
     }
 
-    /// Clears all assembly/project state tied to a previous document.
+    /// Clears all assembly/project/evidence state tied to a previous document.
     pub fn clear_auxiliary_session_caches(&mut self) {
         self.last_assembly = None;
         self.last_assembly_build = None;
         self.last_drawing = None;
         self.hcproj_temp_dir = None;
+        self.evidence_graph = None;
+        self.last_fem_config = None;
+        self.evidence_scenario = hainbuch_core::engineering::EngineeringScenario::default();
+    }
+
+    /// Synchronizes any active session [`EngineeringEvidenceGraph`] against the live
+    /// `(self.doc, self.last_build)` using the bounded revision-keyed structural FEM ledger.
+    ///
+    /// - After edits (parameter, feature, material, configuration): immediately marks
+    ///   `NODE_STRUCTURAL_FEM` `Stale` and sets `release_allowed = false` fail-closed.
+    /// - After Undo/Redo or cold `.hcad`/`.hcproj` reopen: restores ONLY the exact matching
+    ///   re-verified ledger revision as active/`Valid` while leaving all other revisions `Stale`.
+    fn sync_session_evidence_if_present(
+        &mut self,
+    ) -> Option<hainbuch_core::evidence::FemEvidenceSyncOutcome> {
+        let eg = self.evidence_graph.as_mut()?;
+        let expected_cfg_arg = if self.evidence_scenario.structural_fem_load_case.is_some() {
+            None
+        } else {
+            self.last_fem_config.as_ref()
+        };
+        let policy = hainbuch_core::evidence::ValidationPolicy::concept_design();
+        let outcome = eg.sync_fem_evidence_for_live_model(
+            &self.doc,
+            &self.last_build,
+            expected_cfg_arg,
+            &self.evidence_scenario,
+            &policy,
+        );
+        if let Some(ref restored_cfg) = outcome.restored_fem_config {
+            self.last_fem_config = Some(restored_cfg.clone());
+        }
+        Some(outcome)
     }
 
     pub fn rebuild(&mut self) {
@@ -1003,7 +1049,7 @@ impl AgentSession {
             },
         });
 
-        json!({
+        let mut summary = json!({
             "ok": !self.last_build.has_errors(),
             "geometry_stale": self.last_build.geometry_stale,
             "blocked_feature_ids": self.last_build.blocked_feature_ids,
@@ -1030,7 +1076,28 @@ impl AgentSession {
             "diagnostics": Self::diagnostics_json(&self.last_build),
             "can_undo": self.history.can_undo(),
             "can_redo": self.history.can_redo(),
-        })
+        });
+        if let Some(ref eg) = self.evidence_graph {
+            let fem_node = eg.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert(
+                    "evidence_summary".into(),
+                    json!({
+                        "model_hash": eg.model_hash.as_str(),
+                        "overall_verdict": eg.overall_verdict,
+                        "release_allowed": eg.release_allowed,
+                        "graph_certificate_sha256": eg.graph_certificate_sha256,
+                        "structural_fem_status": fem_node.map(|n| n.status),
+                        "structural_fem_verdict": fem_node.map(|n| n.verdict),
+                        "structural_fem_validation": fem_node.map(|n| n.validation),
+                        "active_revision_key": eg.active_structural_fem_revision_key(),
+                        "ledger_revision_count": eg.artifacts.structural_fem_ledger.len(),
+                        "limiting_factors": eg.limiting_factors,
+                    }),
+                );
+            }
+        }
+        summary
     }
 
     /// Helper: executes a transactional mutation on `self.doc` supporting both `dry_run`
@@ -1193,6 +1260,7 @@ impl AgentSession {
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
+        self.sync_session_evidence_if_present();
 
         let mut resp = json!({
             "ok": !failed,
@@ -1335,7 +1403,9 @@ impl AgentSession {
             return ToolResult::ok(self.state_summary_json());
         }
 
-        let (loaded, loaded_drawing, loaded_assembly, next_hcproj_dir) = if ext == "hcproj" {
+        let (loaded, loaded_drawing, loaded_assembly, next_hcproj_dir, loaded_evidence) = if ext
+            == "hcproj"
+        {
             let extract_dir = match PrivateTempDir::new("hcproj") {
                 Ok(d) => d,
                 Err(e) => {
@@ -1359,19 +1429,53 @@ impl AgentSession {
                             return ToolResult::err(e, json!({ "path": path_str }));
                         }
                     }
-                    (pkg.part, pkg.drawing, pkg.assembly, Some(extract_dir))
+                    let restored_graph = match pkg.evidence_envelope {
+                        Some(env) => match env.into_verified_graph() {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                return ToolResult::err(
+                                        format!(
+                                            "Failed to verify persisted evidence envelope in .hcproj: {e}"
+                                        ),
+                                        json!({ "path": path_str }),
+                                    );
+                            }
+                        },
+                        None => None,
+                    };
+                    (
+                        pkg.part,
+                        pkg.drawing,
+                        pkg.assembly,
+                        Some(extract_dir),
+                        restored_graph,
+                    )
                 }
                 Err(e) => {
                     return ToolResult::err(format!("Failed to open .hcproj: {e}"), json!({}))
                 }
             }
         } else {
-            match PartDocument::load_from_file(&path) {
-                Ok(mut doc) => {
+            match PartDocument::load_from_file_with_evidence(&path) {
+                Ok((mut doc, opt_env)) => {
                     if let Err(e) = self.canonicalize_part_paths_in_place(&mut doc, None) {
                         return ToolResult::err(e, json!({ "path": path_str }));
                     }
-                    (doc, None, None, None)
+                    let restored_graph = match opt_env {
+                        Some(env) => match env.into_verified_graph() {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                return ToolResult::err(
+                                        format!(
+                                            "Failed to verify persisted evidence envelope in .hcad: {e}"
+                                        ),
+                                        json!({ "path": path_str }),
+                                    );
+                            }
+                        },
+                        None => None,
+                    };
+                    (doc, None, None, None, restored_graph)
                 }
                 Err(e) => return ToolResult::err(format!("Failed to open .hcad: {e}"), json!({})),
             }
@@ -1384,7 +1488,13 @@ impl AgentSession {
         self.last_assembly = loaded_assembly;
         self.last_assembly_build = None;
         self.hcproj_temp_dir = next_hcproj_dir;
+        self.evidence_graph = loaded_evidence;
+        self.last_fem_config = self
+            .evidence_graph
+            .as_ref()
+            .and_then(|g| g.expected_fem_config.clone());
         self.rebuild();
+        self.sync_session_evidence_if_present();
         ToolResult::ok(self.state_summary_json())
     }
 
@@ -1425,11 +1535,17 @@ impl AgentSession {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        let evidence_envelope = self
+            .evidence_graph
+            .as_ref()
+            .map(hainbuch_core::evidence::EngineeringEvidenceGraph::to_persisted_envelope);
+
         if ext == "hcproj" {
-            let pkg = ProjectPackage::from_part(
+            let pkg = ProjectPackage::from_part_with_evidence(
                 doc_to_save.clone(),
                 self.last_drawing.clone(),
                 asm_to_save.clone(),
+                evidence_envelope,
             );
             match pkg.save_hcproj(&path) {
                 Ok(manifest) => {
@@ -1441,12 +1557,13 @@ impl AgentSession {
                         "path": path.to_string_lossy(),
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "manifest_entries": manifest.sha256_inventory.len(),
+                        "evidence_persisted": self.evidence_graph.is_some(),
                     }))
                 }
                 Err(e) => ToolResult::err(format!("Failed to save .hcproj: {e}"), json!({})),
             }
         } else {
-            match doc_to_save.save_to_file(&path) {
+            match doc_to_save.save_to_file_with_evidence(&path, evidence_envelope.as_ref()) {
                 Ok(()) => {
                     self.doc = doc_to_save;
                     self.last_assembly = asm_to_save;
@@ -1455,6 +1572,7 @@ impl AgentSession {
                         "format": "hcad",
                         "path": path.to_string_lossy(),
                         "model_fingerprint_sha256": self.model_fingerprint(),
+                        "evidence_persisted": self.evidence_graph.is_some(),
                     }))
                 }
                 Err(e) => ToolResult::err(format!("Failed to save .hcad: {e}"), json!({})),
@@ -4039,6 +4157,7 @@ impl AgentSession {
                             self.history.push(prev_doc);
                         }
                         self.last_build = build_out;
+                        self.sync_session_evidence_if_present();
                     }
                     let repair_verified = receipt.repair_verification.as_ref().is_none_or(|st| {
                         matches!(
@@ -4171,6 +4290,14 @@ impl AgentSession {
             Ok((_, mut payload)) => {
                 if !dry_run {
                     payload["evaluated_parameters"] = json!(self.last_build.resolved_parameters);
+                    if let Some(ref eg) = self.evidence_graph {
+                        payload["model_hash"] = json!(eg.model_hash.as_str());
+                        payload["evidence_release_allowed"] = json!(eg.release_allowed);
+                        payload["structural_fem_status"] = json!(eg
+                            .nodes
+                            .get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM)
+                            .map(|n| n.status));
+                    }
                 }
                 ToolResult::ok(payload)
             }
@@ -4231,6 +4358,7 @@ impl AgentSession {
             }
         }
         self.rebuild();
+        self.sync_session_evidence_if_present();
         ToolResult::ok(self.state_summary_json())
     }
 
@@ -4317,7 +4445,7 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     // Tool 13: cad_run_fem
     // -------------------------------------------------------------------------
-    fn tool_run_fem(&self, args: &Value) -> ToolResult {
+    fn tool_run_fem(&mut self, args: &Value) -> ToolResult {
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for FEM analysis", json!({}));
         };
@@ -5002,6 +5130,15 @@ impl AgentSession {
             }
         }
 
+        let min_required_sf = args
+            .get("min_safety_factor")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.5);
+        let attach_evidence = args
+            .get("attach_evidence")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let bound_snapshot = if cfg.material == self.doc.material {
             hainbuch_core::fem::FemSolveSnapshot::capture(&self.doc, &self.last_build).ok()
         } else {
@@ -5033,14 +5170,80 @@ impl AgentSession {
             }),
             None,
         );
+        let mass_kg =
+            (self.last_build.mass_props.volume_mm3 * self.doc.material.density_g_cm3() * 1e-6)
+                .max(0.0);
+        let cert = res.integrity.as_ref();
+        let tet10_cert_json = cert.and_then(|c| c.tet10_jacobian_cert.as_ref()).map(|jc| {
+            json!({
+                "total_elements": jc.total_elements,
+                "certified_positive_elements": jc.certified_positive_elements,
+                "certified_inverted_elements": jc.certified_inverted_elements,
+                "inconclusive_elements": jc.inconclusive_elements,
+                "fast_affine_elements": jc.fast_affine_elements,
+                "subdivided_elements": jc.subdivided_elements,
+                "max_subdivisions": jc.max_subdivisions,
+                "min_bernstein_lb": jc.min_bernstein_lb,
+                "min_sample_det": jc.min_sample_det,
+                "all_certified_positive": jc.all_certified_positive(),
+            })
+        });
+
+        let mut evidence_attached = false;
+        let mut evidence_attach_error: Option<String> = None;
+        let mut attached_revision_key: Option<hainbuch_core::evidence::StructuralFemRevisionKey> =
+            None;
+        if attach_evidence
+            && bound_snapshot.is_some()
+            && res.converged
+            && matches!(res.status, hainbuch_core::fem::FemStatus::Valid)
+        {
+            let mut sync_scenario = self.evidence_scenario.clone();
+            sync_scenario.structural_fem_load_case = None;
+            let eg = self.evidence_graph.get_or_insert_with(|| {
+                hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                    &self.doc,
+                    &self.last_build,
+                    &sync_scenario,
+                )
+            });
+            let policy = hainbuch_core::evidence::ValidationPolicy::concept_design();
+            let _ = eg.sync_fem_evidence_for_live_model(
+                &self.doc,
+                &self.last_build,
+                Some(&cfg),
+                &sync_scenario,
+                &policy,
+            );
+            match eg.attach_fem_evidence_to_ledger(
+                &self.doc,
+                &self.last_build,
+                &res,
+                &cfg,
+                min_required_sf,
+            ) {
+                Ok(rev_key) => {
+                    self.last_fem_config = Some(cfg.clone());
+                    self.evidence_scenario.structural_fem_load_case = None;
+                    evidence_attached = true;
+                    attached_revision_key = Some(rev_key);
+                }
+                Err(err) => {
+                    evidence_attach_error = Some(err);
+                }
+            }
+        }
+
         ToolResult::ok(json!({
             "ok": res.converged && matches!(res.status, hainbuch_core::fem::FemStatus::Valid),
             "status": format!("{:?}", res.status),
+            "validation_level": "NumericalSimulation",
             "mesher_used": res.mesher_used,
             "fixed_face_ids": cfg.fixed_face_ids,
             "load_face_ids": cfg.load_face_ids,
             "fixed_ref_count": cfg.fixed_refs.len(),
             "load_ref_count": cfg.load_refs.len(),
+            "mass_kg": mass_kg,
             "num_elements": res.num_elements,
             "num_nodes": res.num_nodes,
             "num_dofs": res.num_dofs,
@@ -5057,11 +5260,24 @@ impl AgentSession {
             "equilibrium_error_rel": res.equilibrium_error_rel,
             "reaction_moment_n_mm": res.reaction_moment_n_mm,
             "moment_equilibrium_error_rel": res.moment_equilibrium_error_rel,
-            "integrity_schema_version": res.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+            "integrity_schema_version": cert.map(|c| c.schema_version).unwrap_or(0),
             "integrity_verified": pillars.integrity_verified,
             "model_binding_verified": pillars.model_binding_verified,
             "numerical_equilibrium_verified": pillars.numerical_equilibrium_verified,
             "externally_physically_validated": pillars.externally_physically_validated,
+            "model_revision_sha256": cert.and_then(|c| c.model_revision_sha256.clone()),
+            "brep_solid_sha256": cert.map(|c| c.brep_solid_sha256.clone()),
+            "input_geometry_sha256": cert.map(|c| c.input_geometry_sha256.clone()),
+            "material_sha256": cert.map(|c| c.material_sha256.clone()),
+            "tnp_registry_sha256": cert.map(|c| c.tnp_registry_sha256.clone()),
+            "bc_provenance_sha256": cert.map(|c| c.bc_provenance_sha256.clone()),
+            "volume_mesh_sha256": cert.and_then(|c| c.volume_mesh_sha256.clone()),
+            "discrete_bc_sha256": cert.and_then(|c| c.discrete_bc_sha256.clone()),
+            "certificate_sha256": cert.map(|c| c.certificate_sha256.clone()),
+            "tet10_jacobian_cert": tet10_cert_json,
+            "evidence_attached": evidence_attached,
+            "attached_revision_key": attached_revision_key,
+            "evidence_attach_error": evidence_attach_error,
             "errors": res.errors,
             "warnings": res.warnings,
             "elapsed_ms": res.elapsed_ms,
@@ -8885,6 +9101,7 @@ impl AgentSession {
                 self.history.push(prev);
                 self.cache = test_cache;
                 self.last_build = test_build;
+                self.sync_session_evidence_if_present();
                 ToolResult::ok(json!({
                     "ok": !self.last_build.has_errors(),
                     "action": "activate",
@@ -10091,7 +10308,7 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     // Tool 33: cad_verify_engineering
     // -------------------------------------------------------------------------
-    fn tool_verify_engineering(&self, args: &Value) -> ToolResult {
+    fn tool_verify_engineering(&mut self, args: &Value) -> ToolResult {
         let raw_spec_val = match args.get("spec") {
             Some(spec_val) => spec_val.clone(),
             None => args.clone(),
@@ -10140,9 +10357,10 @@ impl AgentSession {
             .get("validation_policy")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase());
+        let require_verified_fem = args.get("require_verified_fem").and_then(|v| v.as_bool());
         // Validate policy name unconditionally and auto-enable Evidence Graph whenever a policy is requested
         // so `validation_policy` can NEVER be silently ignored when `build_evidence_graph` is omitted!
-        let selected_policy = match validation_policy_name.as_deref() {
+        let mut selected_policy = match validation_policy_name.as_deref() {
             None => None,
             Some("concept_design") => {
                 Some(hainbuch_core::evidence::ValidationPolicy::concept_design())
@@ -10153,18 +10371,33 @@ impl AgentSession {
             Some("safety_critical_production") => {
                 Some(hainbuch_core::evidence::ValidationPolicy::safety_critical_production())
             }
+            Some("accredited_production_release") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::accredited_production_release())
+            }
+            Some("accredited_lab_signed_release") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::accredited_lab_signed_release())
+            }
             Some("digital_twin_release") => {
                 Some(hainbuch_core::evidence::ValidationPolicy::digital_twin_release())
             }
             Some(other) => {
                 return ToolResult::err(
                     format!(
-                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production | digital_twin_release)"
+                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production | accredited_production_release | accredited_lab_signed_release | digital_twin_release)"
                     ),
                     json!({}),
                 );
             }
         };
+        if let Some(req_fem) = require_verified_fem {
+            if let Some(ref mut pol) = selected_policy {
+                pol.require_verified_fem = req_fem;
+            } else if req_fem {
+                let mut pol = hainbuch_core::evidence::ValidationPolicy::concept_design();
+                pol.require_verified_fem = true;
+                selected_policy = Some(pol);
+            }
+        }
         let has_physical_validations = args
             .get("physical_validations")
             .and_then(|v| v.as_array())
@@ -10206,17 +10439,38 @@ impl AgentSession {
             || selected_policy.is_some()
             || has_physical_validations
             || hmac_secret_bytes.is_some();
+
+        let mut fem_sync_outcome: Option<hainbuch_core::evidence::FemEvidenceSyncOutcome> = None;
         let mut evidence_graph = if build_evidence_graph {
-            let sc = parsed_scenario.unwrap_or_default();
-            Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                &self.doc,
-                &self.last_build,
-                &sc,
-            ))
-        } else {
-            None
-        };
-        if let Some(ref mut eg) = evidence_graph {
+            let sc = parsed_scenario
+                .clone()
+                .unwrap_or_else(|| self.evidence_scenario.clone());
+            let eval_policy = selected_policy
+                .clone()
+                .unwrap_or_else(hainbuch_core::evidence::ValidationPolicy::concept_design);
+            let mut working_eg = match self.evidence_graph.clone() {
+                Some(mut existing) => {
+                    let expected_cfg_arg = if sc.structural_fem_load_case.is_some() {
+                        None
+                    } else {
+                        self.last_fem_config.as_ref()
+                    };
+                    let outcome = existing.sync_fem_evidence_for_live_model(
+                        &self.doc,
+                        &self.last_build,
+                        expected_cfg_arg,
+                        &sc,
+                        &eval_policy,
+                    );
+                    fem_sync_outcome = Some(outcome);
+                    existing
+                }
+                None => hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                    &self.doc,
+                    &self.last_build,
+                    &sc,
+                ),
+            };
             if let Some(arr) = args.get("physical_validations").and_then(|v| v.as_array()) {
                 for item in arr {
                     let Some(node_id) = item.get("node_id").and_then(|v| v.as_str()) else {
@@ -10242,7 +10496,7 @@ impl AgentSession {
                     };
                     let meas_u = item.get("measured_uncertainty").and_then(|v| v.as_f64());
                     let unit = item.get("unit").and_then(|v| v.as_str());
-                    if let Err(e) = eg.record_physical_validation(
+                    if let Err(e) = working_eg.record_physical_validation(
                         node_id,
                         report_ref,
                         meas_u,
@@ -10258,14 +10512,26 @@ impl AgentSession {
             }
             if let Some(ref secret) = hmac_secret_bytes {
                 let key_id = hmac_key_id.unwrap_or("hainbuch-mcp-hmac-v1");
-                if let Err(e) = eg.sign_certificate_hmac(key_id, secret) {
+                if let Err(e) = working_eg.sign_certificate_hmac(key_id, secret) {
                     return ToolResult::err(
                         format!("Failed to sign Evidence Graph certificate: {e}"),
                         json!({}),
                     );
                 }
             }
-        }
+            if let Some(ref outcome) = fem_sync_outcome {
+                if let Some(ref restored_cfg) = outcome.restored_fem_config {
+                    self.last_fem_config = Some(restored_cfg.clone());
+                }
+            }
+            if let Some(explicit_sc) = parsed_scenario {
+                self.evidence_scenario = explicit_sc;
+            }
+            self.evidence_graph = Some(working_eg.clone());
+            Some(working_eg)
+        } else {
+            None
+        };
         let release_decision = match (&evidence_graph, &selected_policy) {
             (Some(eg), Some(policy)) => {
                 Some(eg.evaluate_release_with_key(policy, hmac_secret_bytes.as_deref()))
@@ -10281,6 +10547,13 @@ impl AgentSession {
         ) && coupled_ok
             && evidence_ok
             && policy_ok;
+        let fem_telemetry = evidence_graph
+            .as_ref()
+            .and_then(|eg| eg.structural_fem_telemetry());
+        let fem_ledger_statuses = evidence_graph
+            .as_ref()
+            .map(|eg| eg.structural_fem_ledger_statuses())
+            .filter(|v| !v.is_empty());
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -10290,7 +10563,7 @@ impl AgentSession {
                     serde_json::to_value(&ce).unwrap_or_default(),
                 );
             }
-            if let Some(eg) = evidence_graph {
+            if let Some(eg) = evidence_graph.take() {
                 obj.insert(
                     "evidence_graph".into(),
                     serde_json::to_value(&eg).unwrap_or_default(),
@@ -10304,6 +10577,28 @@ impl AgentSession {
                 obj.insert(
                     "release_decision".into(),
                     serde_json::to_value(&rd).unwrap_or_default(),
+                );
+            }
+            if let Some(tel) = fem_telemetry {
+                obj.insert(
+                    "structural_fem_telemetry".into(),
+                    serde_json::to_value(&tel).unwrap_or_default(),
+                );
+            }
+            if let Some(ledger) = fem_ledger_statuses {
+                obj.insert(
+                    "structural_fem_ledger".into(),
+                    serde_json::to_value(&ledger).unwrap_or_default(),
+                );
+            }
+            if let Some(outcome) = fem_sync_outcome {
+                obj.insert(
+                    "fem_sync_status".into(),
+                    json!(format!("{:?}", outcome.status)),
+                );
+                obj.insert(
+                    "fem_stale_reasons".into(),
+                    serde_json::to_value(&outcome.stale_reasons).unwrap_or_default(),
                 );
             }
         }
@@ -11639,6 +11934,7 @@ impl AgentSession {
                         self.last_build = new_build;
                         self.last_drawing = None;
                         self.hcproj_temp_dir = None;
+                        self.sync_session_evidence_if_present();
                         committed = true;
                     }
                 }
@@ -12015,6 +12311,7 @@ impl AgentSession {
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
+        self.sync_session_evidence_if_present();
         // Keep cached drawing PMI synchronized whenever native 3D PMI GD&T tolerances are updated.
         if action == "apply_tolerances" {
             if let Some(ref mut drw) = self.last_drawing {

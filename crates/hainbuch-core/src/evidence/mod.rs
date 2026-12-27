@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Cryptographic SHA-256 content hash for deterministic provenance tracking.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ContentHash(pub String);
 
 impl ContentHash {
@@ -278,6 +278,1357 @@ pub struct IncrementalRefreshReport {
     pub graph_certificate_sha256: String,
 }
 
+/// Maximum number of structural FEM revisions retained in [`StructuralFemRevisionLedger`] (LRU eviction).
+pub const STRUCTURAL_FEM_LEDGER_CAPACITY: usize = 16;
+
+/// Current schema version for [`PersistedEvidenceEnvelope`].
+pub const PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+
+/// Out-of-band top-level JSON key used by [`PartDocument::save_to_file_with_evidence`] and
+/// [`PartDocument::load_from_file_with_evidence`] so `PartDocument`'s `ContentHash` never includes
+/// persisted evidence metadata (zero self-invalidation cycle).
+pub const HCAD_EVIDENCE_ENVELOPE_KEY: &str = "hainbuch_evidence_envelope";
+
+/// Dedicated ZIP archive member path inside `.hcproj` covered by `manifest.json`'s `sha256_inventory`.
+pub const HCPROJ_EVIDENCE_ENTRY_PATH: &str = "evidence.json";
+
+fn default_fem_ledger_capacity() -> usize {
+    STRUCTURAL_FEM_LEDGER_CAPACITY
+}
+
+/// Revision-scoped composite key identifying one structural FEM solve by exact model revision
+/// (`model_hash`) and exact resolved boundary/load/material/mesher provenance (`bc_provenance_sha256`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StructuralFemRevisionKey {
+    pub model_hash: ContentHash,
+    pub bc_provenance_sha256: String,
+}
+
+/// One verified structural FEM revision archived inside [`StructuralFemRevisionLedger`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuralFemLedgerEntry {
+    pub model_hash: ContentHash,
+    pub brep_solid_sha256: String,
+    pub geometry_sha256: String,
+    pub material_sha256: String,
+    pub tnp_registry_sha256: String,
+    pub bc_provenance_sha256: String,
+    pub config: crate::fem::FemConfig,
+    pub min_required_sf: f64,
+    pub brep_mass_kg: f64,
+    pub fem_result: crate::fem::FemResult,
+}
+
+impl StructuralFemLedgerEntry {
+    pub fn key(&self) -> StructuralFemRevisionKey {
+        StructuralFemRevisionKey {
+            model_hash: self.model_hash.clone(),
+            bc_provenance_sha256: self.bc_provenance_sha256.clone(),
+        }
+    }
+}
+
+/// Concise status summary for one archived structural FEM revision in [`StructuralFemRevisionLedger`],
+/// explicitly distinguishing the single currently active live revision from archived/stale revisions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructuralFemRevisionStatus {
+    pub key: StructuralFemRevisionKey,
+    pub brep_solid_sha256: String,
+    pub certificate_sha256: String,
+    pub volume_mesh_sha256: Option<String>,
+    pub is_active: bool,
+    pub status: EvidenceStatus,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub num_dofs: usize,
+    pub brep_mass_kg: f64,
+    pub meshing_ms: f64,
+    pub solve_ms: f64,
+    pub elapsed_ms: f64,
+}
+
+/// Bounded LRU revision-keyed ledger preserving verified structural FEM results across parameter
+/// edits, Undo/Redo, and cold `.hcad`/`.hcproj` persistence without overwriting prior revisions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructuralFemRevisionLedger {
+    #[serde(default = "default_fem_ledger_capacity")]
+    pub max_entries: usize,
+    #[serde(default)]
+    pub entries: Vec<StructuralFemLedgerEntry>,
+}
+
+impl Default for StructuralFemRevisionLedger {
+    fn default() -> Self {
+        Self::new(STRUCTURAL_FEM_LEDGER_CAPACITY)
+    }
+}
+
+impl StructuralFemRevisionLedger {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.clamp(1, STRUCTURAL_FEM_LEDGER_CAPACITY),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[StructuralFemLedgerEntry] {
+        &self.entries
+    }
+
+    pub fn contains_revision(&self, model_hash: &ContentHash, bc_provenance_sha256: &str) -> bool {
+        self.get(model_hash, bc_provenance_sha256).is_some()
+    }
+
+    pub fn get(
+        &self,
+        model_hash: &ContentHash,
+        bc_provenance_sha256: &str,
+    ) -> Option<&StructuralFemLedgerEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.model_hash == *model_hash && e.bc_provenance_sha256 == bc_provenance_sha256)
+    }
+
+    /// Inserts or updates a verified entry as most-recently-used, evicting the least-recently-used
+    /// entry if capacity (`max_entries`, capped at [`STRUCTURAL_FEM_LEDGER_CAPACITY`]) is exceeded.
+    pub fn upsert_verified(&mut self, entry: StructuralFemLedgerEntry) {
+        let cap = self.max_entries.clamp(1, STRUCTURAL_FEM_LEDGER_CAPACITY);
+        self.max_entries = cap;
+        self.entries.retain(|e| {
+            !(e.model_hash == entry.model_hash
+                && e.bc_provenance_sha256 == entry.bc_provenance_sha256)
+        });
+        self.entries.push(entry);
+        if self.entries.len() > cap {
+            let overflow = self.entries.len() - cap;
+            self.entries.drain(0..overflow);
+        }
+    }
+
+    /// Promotes an existing matching entry to most-recently-used (LRU touch).
+    pub fn touch(&mut self, model_hash: &ContentHash, bc_provenance_sha256: &str) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.model_hash == *model_hash && e.bc_provenance_sha256 == bc_provenance_sha256
+        }) {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns per-revision statuses where ONLY `active_key` (with `active_status`) is marked active;
+    /// every other archived revision is explicitly reported as `EvidenceStatus::Stale`.
+    pub fn revision_statuses(
+        &self,
+        active_key: Option<&StructuralFemRevisionKey>,
+        active_status: Option<EvidenceStatus>,
+    ) -> Vec<StructuralFemRevisionStatus> {
+        self.entries
+            .iter()
+            .map(|e| {
+                let key = e.key();
+                let is_active = active_key.is_some_and(|ak| *ak == key)
+                    && active_status.is_some_and(|st| st != EvidenceStatus::Stale);
+                let status = if is_active {
+                    active_status.unwrap_or(EvidenceStatus::Valid)
+                } else {
+                    EvidenceStatus::Stale
+                };
+                let (certificate_sha256, volume_mesh_sha256) = match e.fem_result.integrity.as_ref()
+                {
+                    Some(c) => (c.certificate_sha256.clone(), c.volume_mesh_sha256.clone()),
+                    None => (String::new(), None),
+                };
+                StructuralFemRevisionStatus {
+                    key,
+                    brep_solid_sha256: e.brep_solid_sha256.clone(),
+                    certificate_sha256,
+                    volume_mesh_sha256,
+                    is_active,
+                    status,
+                    max_displacement_mm: e.fem_result.max_displacement_mm,
+                    max_von_mises_mpa: e.fem_result.max_von_mises_mpa,
+                    num_dofs: e.fem_result.num_dofs,
+                    brep_mass_kg: e.brep_mass_kg,
+                    meshing_ms: e.fem_result.meshing_ms,
+                    solve_ms: e.fem_result.solve_ms,
+                    elapsed_ms: e.fem_result.elapsed_ms,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Structured cause explaining why structural FEM evidence is stale or blocked against the live model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FemStaleReason {
+    ModelGeometryChanged,
+    MaterialChanged,
+    LoadOrBoundaryChanged,
+    MeshConfigChanged,
+    BcProvenanceMismatch,
+    NoMatchingLedgerEntry,
+    IntegrityOrBindingFailed(String),
+    ModelBindingUnavailable(String),
+}
+
+impl FemStaleReason {
+    pub fn label_de(&self) -> String {
+        match self {
+            Self::ModelGeometryChanged => {
+                "Geometrie/Parameter geaendert (Modell-/B-Rep-Hash weicht ab)".into()
+            }
+            Self::MaterialChanged => "Werkstoff geaendert".into(),
+            Self::LoadOrBoundaryChanged => "Lastfall/Randbedingungen geaendert".into(),
+            Self::MeshConfigChanged => "Netzkonfiguration (Mesher/Aufloesung) geaendert".into(),
+            Self::BcProvenanceMismatch => "BC-Provenienz-Hash weicht ab".into(),
+            Self::NoMatchingLedgerEntry => {
+                "Kein verifizierter FEM-Eintrag fuer diese Revision/Konfiguration im Ledger".into()
+            }
+            Self::IntegrityOrBindingFailed(msg) => {
+                format!("Integritaets-/Modellbindungspruefung fehlgeschlagen: {msg}")
+            }
+            Self::ModelBindingUnavailable(msg) => {
+                format!("Live-Modellbindung nicht verfuegbar: {msg}")
+            }
+        }
+    }
+}
+
+/// High-level synchronization outcome produced by [`EngineeringEvidenceGraph::sync_fem_evidence_for_live_model`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FemSyncStatus {
+    /// Active FEM evidence already matched the live model & config and passed fresh verification.
+    CurrentVerified,
+    /// A matching archived revision from [`StructuralFemRevisionLedger`] passed fresh verification
+    /// against the live rebuilt solid and was restored as the sole active revision.
+    RestoredFromLedger,
+    /// No verified matching entry exists for the live model/config; `NODE_STRUCTURAL_FEM` is marked
+    /// `EvidenceStatus::Stale` and `release_allowed` is forced `false` fail-closed.
+    Stale,
+    /// No structural FEM evidence is attached or archived yet.
+    NoFemEvidence,
+}
+
+/// Detailed result of [`EngineeringEvidenceGraph::sync_fem_evidence_for_live_model`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FemEvidenceSyncOutcome {
+    pub status: FemSyncStatus,
+    pub live_model_hash: ContentHash,
+    pub live_brep_solid_sha256: String,
+    pub live_bc_provenance_sha256: String,
+    pub active_revision_key: Option<StructuralFemRevisionKey>,
+    pub active_fem_status: Option<EvidenceStatus>,
+    pub stale_reasons: Vec<FemStaleReason>,
+    pub release_decision: ReleaseDecision,
+    pub ledger_revisions: Vec<StructuralFemRevisionStatus>,
+    /// Populated when a verified matching FEM result is active/restored so callers (Desktop UI, MCP)
+    /// can synchronize active viewport/session FEM state without re-solving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_fem_result: Option<crate::fem::FemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_fem_config: Option<crate::fem::FemConfig>,
+}
+
+/// Unified G5 structural FEM telemetry summary combining numeric metrics, Tet10 Bernstein Jacobian
+/// certification, cryptographic binding hashes, and strict Pillar 3 non-physical-validation honesty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructuralFemTelemetrySummary {
+    pub status: EvidenceStatus,
+    pub verdict: VerificationVerdict,
+    pub validation: ValidationLevel,
+    pub externally_physically_validated: bool,
+    pub mesher_used: String,
+    pub num_elements: usize,
+    pub num_nodes: usize,
+    pub num_dofs: usize,
+    pub brep_mass_kg: f64,
+    pub brep_volume_mm3: f64,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+    pub guard_banded_safety_factor: f64,
+    pub equilibrium_error_rel: f64,
+    pub moment_equilibrium_error_rel: f64,
+    pub meshing_ms: f64,
+    pub solve_ms: f64,
+    pub elapsed_ms: f64,
+    pub model_revision_sha256: Option<String>,
+    pub brep_solid_sha256: String,
+    pub input_geometry_sha256: String,
+    pub material_sha256: String,
+    pub tnp_registry_sha256: String,
+    pub bc_provenance_sha256: String,
+    pub volume_mesh_sha256: Option<String>,
+    pub discrete_bc_sha256: Option<String>,
+    pub certificate_sha256: String,
+    pub tet10_jacobian_cert: Option<crate::fem::Tet10MeshCertificationSummary>,
+}
+
+/// Cryptographically sealed, out-of-band persistence envelope storing an [`EngineeringEvidenceGraph`]
+/// plus its bounded structural FEM revision ledger entries for `.hcad` (via
+/// [`HCAD_EVIDENCE_ENVELOPE_KEY`]) and `.hcproj` (via [`HCPROJ_EVIDENCE_ENTRY_PATH`]).
+///
+/// Any 1-byte modification anywhere in the serialized envelope fails closed in [`Self::verify_integrity`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedEvidenceEnvelope {
+    pub schema_version: u32,
+    pub active_graph: EngineeringEvidenceGraph,
+    #[serde(default)]
+    pub fem_ledger_entries: Vec<StructuralFemLedgerEntry>,
+    pub envelope_sha256: String,
+}
+
+impl PersistedEvidenceEnvelope {
+    /// Captures and cryptographically seals `graph` and its bounded structural FEM ledger entries.
+    pub fn from_graph(graph: &EngineeringEvidenceGraph) -> Self {
+        let mut active_graph = graph.clone();
+        if !active_graph.verify_certificate_integrity() {
+            active_graph.recompute_certificate();
+        }
+        let fem_ledger_entries = active_graph.artifacts.structural_fem_ledger.entries.clone();
+        let mut env = Self {
+            schema_version: PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+            active_graph,
+            fem_ledger_entries,
+            envelope_sha256: String::new(),
+        };
+        env.envelope_sha256 = env.compute_envelope_sha256();
+        env
+    }
+
+    /// Synchronizes `fem_ledger_entries` with `active_graph.artifacts.structural_fem_ledger`,
+    /// ensures `active_graph`'s certificate is valid, and recomputes `envelope_sha256`.
+    pub fn seal(&mut self) {
+        self.schema_version = PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION;
+        if self.fem_ledger_entries.len() > STRUCTURAL_FEM_LEDGER_CAPACITY {
+            let overflow = self.fem_ledger_entries.len() - STRUCTURAL_FEM_LEDGER_CAPACITY;
+            self.fem_ledger_entries.drain(0..overflow);
+        }
+        self.active_graph
+            .artifacts
+            .structural_fem_ledger
+            .max_entries = STRUCTURAL_FEM_LEDGER_CAPACITY;
+        self.active_graph.artifacts.structural_fem_ledger.entries = self.fem_ledger_entries.clone();
+        if !self.active_graph.verify_certificate_integrity() {
+            self.active_graph.recompute_certificate();
+        }
+        self.envelope_sha256 = self.compute_envelope_sha256();
+    }
+
+    /// Computes the deterministic canonical SHA-256 digest over `schema_version`, `active_graph`,
+    /// and `fem_ledger_entries`.
+    pub fn compute_envelope_sha256(&self) -> String {
+        #[derive(Serialize)]
+        struct EnvelopePayload<'a> {
+            domain: &'static str,
+            schema_version: u32,
+            active_graph: &'a EngineeringEvidenceGraph,
+            fem_ledger_entries: &'a [StructuralFemLedgerEntry],
+        }
+        let payload = EnvelopePayload {
+            domain: "hainbuch-persisted-evidence-envelope-v1",
+            schema_version: self.schema_version,
+            active_graph: &self.active_graph,
+            fem_ledger_entries: &self.fem_ledger_entries,
+        };
+        ContentHash::from_json(&payload).0
+    }
+
+    /// Strictly verifies envelope schema version, canonical SHA-256 seal, inner graph certificate
+    /// integrity, ledger capacity & consistency, and every archived FEM entry's Schema v3 integrity.
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        if self.schema_version != PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION {
+            return Err(format!(
+                "Nicht unterstuetzte PersistedEvidenceEnvelope schema_version {} (erwartet {}).",
+                self.schema_version, PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION
+            ));
+        }
+        if self.envelope_sha256.len() != 64
+            || !self.envelope_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Ungueltiges envelope_sha256 Format (erwartet 64 Hex-Zeichen).".into());
+        }
+        let expected = self.compute_envelope_sha256();
+        if self.envelope_sha256 != expected {
+            return Err(format!(
+                "PersistedEvidenceEnvelope SHA-256 Pruefsummenfehler (Manipulation erkannt: erwartet {}, gespeichert {}).",
+                &expected[..12],
+                &self.envelope_sha256[..self.envelope_sha256.len().min(12)]
+            ));
+        }
+        if !self.active_graph.verify_certificate_integrity() {
+            return Err(
+                "Eingebetteter EngineeringEvidenceGraph hat ein ungueltiges oder manipuliertes graph_certificate_sha256."
+                    .into(),
+            );
+        }
+        if self.fem_ledger_entries.len() > STRUCTURAL_FEM_LEDGER_CAPACITY
+            || self
+                .active_graph
+                .artifacts
+                .structural_fem_ledger
+                .entries
+                .len()
+                > STRUCTURAL_FEM_LEDGER_CAPACITY
+        {
+            return Err(format!(
+                "StructuralFemRevisionLedger ueberschreitet Kapazitaetslimit ({STRUCTURAL_FEM_LEDGER_CAPACITY})."
+            ));
+        }
+        let env_ledger_hash = ContentHash::from_json(&self.fem_ledger_entries);
+        let graph_ledger_hash =
+            ContentHash::from_json(&self.active_graph.artifacts.structural_fem_ledger.entries);
+        if env_ledger_hash != graph_ledger_hash {
+            return Err(
+                "Inkonsistenz zwischen PersistedEvidenceEnvelope.fem_ledger_entries und active_graph.artifacts.structural_fem_ledger."
+                    .into(),
+            );
+        }
+        for (idx, entry) in self.fem_ledger_entries.iter().enumerate() {
+            let integ = entry.fem_result.verify_integrity_detailed();
+            if !integ.valid {
+                return Err(format!(
+                    "Ledger-Eintrag #{idx} fehlgeschlagen bei FemIntegrityCertificate-Pruefung: {}",
+                    integ.errors.join(" | ")
+                ));
+            }
+            let Some(ref cert) = entry.fem_result.integrity else {
+                return Err(format!(
+                    "Ledger-Eintrag #{idx} besitzt kein FemIntegrityCertificate."
+                ));
+            };
+            if cert.schema_version < crate::fem::FEM_INTEGRITY_SCHEMA_VERSION {
+                return Err(format!(
+                    "Ledger-Eintrag #{idx} hat veraltetes Zertifikat Schema v{} (< v{}).",
+                    cert.schema_version,
+                    crate::fem::FEM_INTEGRITY_SCHEMA_VERSION
+                ));
+            }
+            if cert.model_revision_sha256.as_deref() != Some(entry.model_hash.as_str())
+                || cert.brep_solid_sha256 != entry.brep_solid_sha256
+                || cert.input_geometry_sha256 != entry.geometry_sha256
+                || cert.material_sha256 != entry.material_sha256
+                || cert.tnp_registry_sha256 != entry.tnp_registry_sha256
+                || cert.bc_provenance_sha256 != entry.bc_provenance_sha256
+            {
+                return Err(format!(
+                    "Ledger-Eintrag #{idx} Metadaten stimmen nicht mit FemIntegrityCertificate ueberein."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies cryptographic integrity fail-closed and unwraps the inner [`EngineeringEvidenceGraph`].
+    pub fn into_verified_graph(self) -> Result<EngineeringEvidenceGraph, String> {
+        self.verify_integrity()?;
+        Ok(self.active_graph)
+    }
+
+    /// Serializes this envelope to JSON after verifying cryptographic integrity fail-closed.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        self.verify_integrity()?;
+        serde_json::to_string(self)
+            .map_err(|e| format!("Evidenz-Umschlag Serialisierung fehlgeschlagen: {e}"))
+    }
+
+    /// Serializes this envelope to UTF-8 JSON bytes after verifying cryptographic integrity fail-closed.
+    pub fn to_json_vec(&self) -> Result<Vec<u8>, String> {
+        self.to_json_string().map(String::into_bytes)
+    }
+
+    /// Parses a [`PersistedEvidenceEnvelope`] from JSON with **0-ULP bit-exact `f64`/`f32` parsing**
+    /// (via Rust `std` exact float parsing, immune to `serde_json` default-feature 1-ULP drift) and
+    /// immediately verifies cryptographic integrity fail-closed.
+    pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let env: Self = exact_json::from_str(s)?;
+        env.verify_integrity()?;
+        Ok(env)
+    }
+
+    /// UTF-8 byte-slice variant of [`Self::from_json_str`].
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, String> {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| format!("Ungueltiges UTF-8 im Evidenz-Umschlag: {e}"))?;
+        Self::from_json_str(s)
+    }
+}
+
+/// Extracts and strips the optional out-of-band [`HCAD_EVIDENCE_ENVELOPE_KEY`] top-level member
+/// from a `.hcad` JSON string WITHOUT parsing numeric values through `serde_json::Value` (so
+/// every `f64`/`f32` inside the envelope keeps 0-ULP exact decimal text for [`PersistedEvidenceEnvelope::from_json_str`]).
+pub(crate) fn extract_hcad_evidence_envelope_json(
+    json: &str,
+) -> Result<(String, Option<String>), String> {
+    exact_json::extract_top_level_object_field(json, HCAD_EVIDENCE_ENVELOPE_KEY)
+}
+
+/// Pure-Rust, zero-`unsafe`, RFC 8259 JSON `serde::Deserializer` using Rust `std`'s exact
+/// Eisel-Lemire `str::parse::<f64>()` / `str::parse::<f32>()` so cryptographic SHA-256 seals over
+/// `f64`/`f32` engineering payloads round-trip with 0-ULP bit-exact fidelity regardless of
+/// `serde_json`'s Cargo feature flags.
+mod exact_json {
+    use serde::de::{
+        self, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    };
+    use std::fmt;
+
+    const MAX_JSON_DEPTH: usize = 128;
+
+    #[derive(Debug, Clone)]
+    pub(super) struct ExactJsonError(String);
+
+    impl fmt::Display for ExactJsonError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for ExactJsonError {}
+
+    impl de::Error for ExactJsonError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    pub(super) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, String> {
+        let mut de = ExactJsonDeserializer::new(input);
+        let value = T::deserialize(&mut de).map_err(|e| e.0)?;
+        de.skip_ws();
+        if de.pos != de.bytes.len() {
+            return Err(format!(
+                "Unerwartete nachfolgende Zeichen im JSON an Byte-Offset {}.",
+                de.pos
+            ));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn extract_top_level_object_field(
+        input: &str,
+        target_key: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let mut scanner = ExactJsonDeserializer::new(input);
+        scanner.skip_ws();
+        if scanner.peek() != Some(b'{') {
+            return Ok((input.to_string(), None));
+        }
+        scanner.pos += 1;
+        scanner.skip_ws();
+        if scanner.peek() == Some(b'}') {
+            return Ok((input.to_string(), None));
+        }
+
+        let mut kept_entries: Vec<&str> = Vec::new();
+        let mut extracted_val: Option<String> = None;
+
+        loop {
+            scanner.skip_ws();
+            let entry_start = scanner.pos;
+            let key = scanner.parse_string_owned().map_err(|e| e.0)?;
+            scanner.skip_ws();
+            scanner.expect_byte(b':').map_err(|e| e.0)?;
+            scanner.skip_ws();
+            let val_start = scanner.pos;
+            scanner.skip_value().map_err(|e| e.0)?;
+            let val_end = scanner.pos;
+
+            if key == target_key {
+                if extracted_val.is_some() {
+                    return Err(format!(
+                        "Doppelter Top-Level-Schluessel '{target_key}' im JSON abgelehnt."
+                    ));
+                }
+                extracted_val = Some(input[val_start..val_end].to_string());
+            } else {
+                kept_entries.push(&input[entry_start..val_end]);
+            }
+
+            scanner.skip_ws();
+            match scanner.peek() {
+                Some(b',') => {
+                    scanner.pos += 1;
+                }
+                Some(b'}') => {
+                    scanner.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "Ungueltige JSON-Objekt-Trennzeichen an Byte-Offset {}.",
+                        scanner.pos
+                    ));
+                }
+            }
+        }
+        scanner.skip_ws();
+        if scanner.pos != scanner.bytes.len() {
+            return Err(format!(
+                "Unerwartete nachfolgende Zeichen nach Top-Level-Objekt an Byte-Offset {}.",
+                scanner.pos
+            ));
+        }
+
+        if extracted_val.is_none() {
+            return Ok((input.to_string(), None));
+        }
+        let mut rebuilt = String::with_capacity(input.len());
+        rebuilt.push('{');
+        for (idx, ent) in kept_entries.iter().enumerate() {
+            if idx > 0 {
+                rebuilt.push(',');
+            }
+            rebuilt.push_str(ent);
+        }
+        rebuilt.push('}');
+        Ok((rebuilt, extracted_val))
+    }
+
+    struct ExactJsonDeserializer<'de> {
+        input: &'de str,
+        bytes: &'de [u8],
+        pos: usize,
+        depth: usize,
+    }
+
+    impl<'de> ExactJsonDeserializer<'de> {
+        fn new(input: &'de str) -> Self {
+            Self {
+                input,
+                bytes: input.as_bytes(),
+                pos: 0,
+                depth: 0,
+            }
+        }
+
+        fn err(&self, msg: impl Into<String>) -> ExactJsonError {
+            ExactJsonError(format!(
+                "JSON-Fehler bei Offset {}: {}",
+                self.pos,
+                msg.into()
+            ))
+        }
+
+        #[inline]
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn expect_byte(&mut self, expected: u8) -> Result<(), ExactJsonError> {
+            if self.peek() == Some(expected) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(self.err(format!("erwartet '{}'", expected as char)))
+            }
+        }
+
+        fn enter_depth(&mut self) -> Result<(), ExactJsonError> {
+            self.depth += 1;
+            if self.depth > MAX_JSON_DEPTH {
+                return Err(self.err(format!(
+                    "Maximale JSON-Verschachtelungstiefe ({MAX_JSON_DEPTH}) ueberschritten"
+                )));
+            }
+            Ok(())
+        }
+
+        fn leave_depth(&mut self) {
+            self.depth = self.depth.saturating_sub(1);
+        }
+
+        fn consume_literal(&mut self, lit: &[u8]) -> Result<(), ExactJsonError> {
+            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err(self.err("ungueltiges JSON-Literal"))
+            }
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, ExactJsonError> {
+            let slice = self
+                .bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or_else(|| self.err("abgeschnittene \\uXXXX Unicode-Escape-Sequenz"))?;
+            let s = std::str::from_utf8(slice)
+                .map_err(|_| self.err("ungueltige UTF-8-Bytes in \\uXXXX"))?;
+            let val = u16::from_str_radix(s, 16)
+                .map_err(|_| self.err("ungueltige Hex-Ziffern in \\uXXXX"))?;
+            self.pos += 4;
+            Ok(val)
+        }
+
+        /// Returns `Ok(Ok(borrowed))` if the string contains no escapes, or `Ok(Err(owned))` if decoded.
+        fn parse_string_cow(&mut self) -> Result<Result<&'de str, String>, ExactJsonError> {
+            self.skip_ws();
+            self.expect_byte(b'"')?;
+            let start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b'"' {
+                    let s = &self.input[start..self.pos];
+                    self.pos += 1;
+                    return Ok(Ok(s));
+                }
+                if b == b'\\' {
+                    break;
+                }
+                if b < 0x20 {
+                    return Err(self.err("unmaskiertes Steuerzeichen in JSON-String"));
+                }
+                self.pos += 1;
+            }
+            let mut out = String::from(&self.input[start..self.pos]);
+            loop {
+                let Some(b) = self.peek() else {
+                    return Err(self.err("nicht geschlossener JSON-String"));
+                };
+                match b {
+                    b'"' => {
+                        self.pos += 1;
+                        return Ok(Err(out));
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        let Some(esc) = self.peek() else {
+                            return Err(self.err("abgeschnittene Escape-Sequenz"));
+                        };
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code = self.parse_hex4()?;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                        return Err(
+                                            self.err("fehlender Low-Surrogate nach High-Surrogate")
+                                        );
+                                    }
+                                    self.pos += 2;
+                                    let low = self.parse_hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err(self.err("ungueltiger Low-Surrogate"));
+                                    }
+                                    let combined = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    let ch = char::from_u32(combined)
+                                        .ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))?;
+                                    out.push(ch);
+                                } else if (0xDC00..=0xDFFF).contains(&code) {
+                                    return Err(self.err("isolierter Low-Surrogate abgelehnt"));
+                                } else {
+                                    let ch = char::from_u32(code as u32)
+                                        .ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))?;
+                                    out.push(ch);
+                                }
+                            }
+                            _ => return Err(self.err("ungueltige JSON-Escape-Sequenz")),
+                        }
+                    }
+                    c if c < 0x20 => {
+                        return Err(self.err("unmaskiertes Steuerzeichen in JSON-String"));
+                    }
+                    _ => {
+                        let rest = &self.input[self.pos..];
+                        let Some(ch) = rest.chars().next() else {
+                            return Err(self.err("ungueltiges UTF-8 im JSON-String"));
+                        };
+                        out.push(ch);
+                        self.pos += ch.len_utf8();
+                    }
+                }
+            }
+        }
+
+        fn parse_string_owned(&mut self) -> Result<String, ExactJsonError> {
+            match self.parse_string_cow()? {
+                Ok(s) => Ok(s.to_string()),
+                Err(s) => Ok(s),
+            }
+        }
+
+        /// Scans a strict RFC 8259 JSON number token and returns `(slice, is_float)`.
+        fn scan_number_token(&mut self) -> Result<(&'de str, bool), ExactJsonError> {
+            self.skip_ws();
+            let start = self.pos;
+            let mut is_float = false;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => {
+                    self.pos += 1;
+                }
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(self.err("ungueltige JSON-Zahl")),
+            }
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err("fehlende Nachkommastellen in JSON-Zahl"));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err("fehlender Exponent in JSON-Zahl"));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            Ok((&self.input[start..self.pos], is_float))
+        }
+
+        fn skip_value(&mut self) -> Result<(), ExactJsonError> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'n') => self.consume_literal(b"null"),
+                Some(b't') => self.consume_literal(b"true"),
+                Some(b'f') => self.consume_literal(b"false"),
+                Some(b'"') => {
+                    let _ = self.parse_string_cow()?;
+                    Ok(())
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    let _ = self.scan_number_token()?;
+                    Ok(())
+                }
+                Some(b'[') => {
+                    self.enter_depth()?;
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        self.leave_depth();
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_value()?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                self.leave_depth();
+                                return Ok(());
+                            }
+                            _ => return Err(self.err("erwartet ',' oder ']' in JSON-Array")),
+                        }
+                    }
+                }
+                Some(b'{') => {
+                    self.enter_depth()?;
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        self.leave_depth();
+                        return Ok(());
+                    }
+                    loop {
+                        let _ = self.parse_string_cow()?;
+                        self.skip_ws();
+                        self.expect_byte(b':')?;
+                        self.skip_value()?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                self.leave_depth();
+                                return Ok(());
+                            }
+                            _ => return Err(self.err("erwartet ',' oder '}' in JSON-Objekt")),
+                        }
+                    }
+                }
+                _ => Err(self.err("unerwartetes Zeichen bei JSON-Wert")),
+            }
+        }
+    }
+
+    macro_rules! impl_int_deser {
+        ($method:ident, $ty:ty, $visit:ident) => {
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                let (tok, is_float) = self.scan_number_token()?;
+                if is_float {
+                    return Err(self.err(format!(
+                        "erwartet Ganzzahl {}, erhielt Float '{tok}'",
+                        stringify!($ty)
+                    )));
+                }
+                let val = tok.parse::<$ty>().map_err(|_| {
+                    self.err(format!("ungueltiger {}-Wert '{tok}'", stringify!($ty)))
+                })?;
+                visitor.$visit(val)
+            }
+        };
+    }
+
+    impl<'de> de::Deserializer<'de> for &mut ExactJsonDeserializer<'de> {
+        type Error = ExactJsonError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'n') => {
+                    self.consume_literal(b"null")?;
+                    visitor.visit_unit()
+                }
+                Some(b't') => {
+                    self.consume_literal(b"true")?;
+                    visitor.visit_bool(true)
+                }
+                Some(b'f') => {
+                    self.consume_literal(b"false")?;
+                    visitor.visit_bool(false)
+                }
+                Some(b'"') => self.deserialize_str(visitor),
+                Some(b'[') => self.deserialize_seq(visitor),
+                Some(b'{') => self.deserialize_map(visitor),
+                Some(b'-' | b'0'..=b'9') => {
+                    let (tok, is_float) = self.scan_number_token()?;
+                    if is_float {
+                        let v = tok
+                            .parse::<f64>()
+                            .map_err(|_| self.err(format!("ungueltiger f64-Wert '{tok}'")))?;
+                        if !v.is_finite() {
+                            return Err(self.err(format!("nicht-endlicher f64-Wert '{tok}'")));
+                        }
+                        visitor.visit_f64(v)
+                    } else if tok.starts_with('-') {
+                        if let Ok(v) = tok.parse::<i64>() {
+                            visitor.visit_i64(v)
+                        } else {
+                            let v = tok
+                                .parse::<f64>()
+                                .map_err(|_| self.err(format!("ungueltiger Zahlenwert '{tok}'")))?;
+                            visitor.visit_f64(v)
+                        }
+                    } else if let Ok(v) = tok.parse::<u64>() {
+                        visitor.visit_u64(v)
+                    } else {
+                        let v = tok
+                            .parse::<f64>()
+                            .map_err(|_| self.err(format!("ungueltiger Zahlenwert '{tok}'")))?;
+                        visitor.visit_f64(v)
+                    }
+                }
+                _ => Err(self.err("unerwartetes Token bei deserialize_any")),
+            }
+        }
+
+        fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b't') => {
+                    self.consume_literal(b"true")?;
+                    visitor.visit_bool(true)
+                }
+                Some(b'f') => {
+                    self.consume_literal(b"false")?;
+                    visitor.visit_bool(false)
+                }
+                _ => Err(self.err("erwartet Boolean")),
+            }
+        }
+
+        impl_int_deser!(deserialize_i8, i8, visit_i8);
+        impl_int_deser!(deserialize_i16, i16, visit_i16);
+        impl_int_deser!(deserialize_i32, i32, visit_i32);
+        impl_int_deser!(deserialize_i64, i64, visit_i64);
+        impl_int_deser!(deserialize_u8, u8, visit_u8);
+        impl_int_deser!(deserialize_u16, u16, visit_u16);
+        impl_int_deser!(deserialize_u32, u32, visit_u32);
+        impl_int_deser!(deserialize_u64, u64, visit_u64);
+
+        fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            let (tok, _) = self.scan_number_token()?;
+            let v = tok
+                .parse::<f32>()
+                .map_err(|_| self.err(format!("ungueltiger f32-Wert '{tok}'")))?;
+            if !v.is_finite() {
+                return Err(self.err(format!("nicht-endlicher f32-Wert '{tok}'")));
+            }
+            visitor.visit_f32(v)
+        }
+
+        fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            let (tok, _) = self.scan_number_token()?;
+            let v = tok
+                .parse::<f64>()
+                .map_err(|_| self.err(format!("ungueltiger f64-Wert '{tok}'")))?;
+            if !v.is_finite() {
+                return Err(self.err(format!("nicht-endlicher f64-Wert '{tok}'")));
+            }
+            visitor.visit_f64(v)
+        }
+
+        fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            let s = self.parse_string_owned()?;
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => visitor.visit_char(c),
+                _ => Err(self.err("erwartet genau ein Zeichen")),
+            }
+        }
+
+        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self.parse_string_cow()? {
+                Ok(s) => visitor.visit_borrowed_str(s),
+                Err(s) => visitor.visit_string(s),
+            }
+        }
+
+        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.deserialize_str(visitor)
+        }
+
+        fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.deserialize_seq(visitor)
+        }
+
+        fn deserialize_byte_buf<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_seq(visitor)
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            if self.peek() == Some(b'n') {
+                self.consume_literal(b"null")?;
+                visitor.visit_none()
+            } else {
+                visitor.visit_some(self)
+            }
+        }
+
+        fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            self.consume_literal(b"null")?;
+            visitor.visit_unit()
+        }
+
+        fn deserialize_unit_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_unit(visitor)
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            self.expect_byte(b'[')?;
+            self.enter_depth()?;
+            let res = visitor.visit_seq(ExactSeqAccess {
+                de: self,
+                first: true,
+            });
+            self.leave_depth();
+            let val = res?;
+            self.skip_ws();
+            self.expect_byte(b']')?;
+            Ok(val)
+        }
+
+        fn deserialize_tuple<V: Visitor<'de>>(
+            self,
+            _len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_seq(visitor)
+        }
+
+        fn deserialize_tuple_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_seq(visitor)
+        }
+
+        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            self.expect_byte(b'{')?;
+            self.enter_depth()?;
+            let res = visitor.visit_map(ExactMapAccess {
+                de: self,
+                first: true,
+            });
+            self.leave_depth();
+            let val = res?;
+            self.skip_ws();
+            self.expect_byte(b'}')?;
+            Ok(val)
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_map(visitor)
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'"') => visitor.visit_enum(UnitEnumAccess { de: self }),
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.enter_depth()?;
+                    let res = visitor.visit_enum(MapEnumAccess { de: self });
+                    self.leave_depth();
+                    let val = res?;
+                    self.skip_ws();
+                    self.expect_byte(b'}')?;
+                    Ok(val)
+                }
+                _ => Err(self.err("erwartet JSON-String oder -Objekt fuer Enum")),
+            }
+        }
+
+        fn deserialize_identifier<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.deserialize_str(visitor)
+        }
+
+        fn deserialize_ignored_any<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.skip_value()?;
+            visitor.visit_unit()
+        }
+    }
+
+    struct ExactSeqAccess<'a, 'de> {
+        de: &'a mut ExactJsonDeserializer<'de>,
+        first: bool,
+    }
+
+    impl<'de> SeqAccess<'de> for ExactSeqAccess<'_, 'de> {
+        type Error = ExactJsonError;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            self.de.skip_ws();
+            if self.de.peek() == Some(b']') {
+                return Ok(None);
+            }
+            if !self.first {
+                self.de.expect_byte(b',')?;
+                self.de.skip_ws();
+            }
+            self.first = false;
+            seed.deserialize(&mut *self.de).map(Some)
+        }
+    }
+
+    struct ExactMapAccess<'a, 'de> {
+        de: &'a mut ExactJsonDeserializer<'de>,
+        first: bool,
+    }
+
+    impl<'de> MapAccess<'de> for ExactMapAccess<'_, 'de> {
+        type Error = ExactJsonError;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            self.de.skip_ws();
+            if self.de.peek() == Some(b'}') {
+                return Ok(None);
+            }
+            if !self.first {
+                self.de.expect_byte(b',')?;
+                self.de.skip_ws();
+            }
+            self.first = false;
+            seed.deserialize(&mut *self.de).map(Some)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.de.skip_ws();
+            self.de.expect_byte(b':')?;
+            seed.deserialize(&mut *self.de)
+        }
+    }
+
+    struct UnitEnumAccess<'a, 'de> {
+        de: &'a mut ExactJsonDeserializer<'de>,
+    }
+
+    impl<'de> EnumAccess<'de> for UnitEnumAccess<'_, 'de> {
+        type Error = ExactJsonError;
+        type Variant = UnitVariantOnly;
+
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let val = seed.deserialize(&mut *self.de)?;
+            Ok((val, UnitVariantOnly))
+        }
+    }
+
+    struct UnitVariantOnly;
+
+    impl<'de> VariantAccess<'de> for UnitVariantOnly {
+        type Error = ExactJsonError;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            _seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            Err(ExactJsonError(
+                "erwartet Newtype-Variante als Objekt".into(),
+            ))
+        }
+
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            _len: usize,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(ExactJsonError("erwartet Tuple-Variante als Objekt".into()))
+        }
+
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            _fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(ExactJsonError("erwartet Struct-Variante als Objekt".into()))
+        }
+    }
+
+    struct MapEnumAccess<'a, 'de> {
+        de: &'a mut ExactJsonDeserializer<'de>,
+    }
+
+    impl<'de> EnumAccess<'de> for MapEnumAccess<'_, 'de> {
+        type Error = ExactJsonError;
+        type Variant = Self;
+
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let val = seed.deserialize(&mut *self.de)?;
+            self.de.skip_ws();
+            self.de.expect_byte(b':')?;
+            Ok((val, self))
+        }
+    }
+
+    impl<'de> VariantAccess<'de> for MapEnumAccess<'_, 'de> {
+        type Error = ExactJsonError;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            self.de.skip_ws();
+            self.de.consume_literal(b"null")
+        }
+
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            seed.deserialize(&mut *self.de)
+        }
+
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            _len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_seq(&mut *self.de, visitor)
+        }
+
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            _fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            de::Deserializer::deserialize_map(&mut *self.de, visitor)
+        }
+    }
+}
+
 /// Cached typed payloads held alongside the provenance DAG so incremental refreshes avoid
 /// redundant OCCT ray-casting, balancing, Campbell, clamping, or Monte-Carlo runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -294,6 +1645,10 @@ pub struct EvidenceArtifactStore {
     pub monte_carlo_3d: Option<EngineeringEvidence<MonteCarlo3DReport>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_fem: Option<EngineeringEvidence<crate::fem::FemResult>>,
+    /// Bounded LRU revision-keyed structural FEM ledger preserving verified solves across
+    /// Undo/Redo and cold `.hcad`/`.hcproj` persistence without destroying prior revisions.
+    #[serde(default, skip_serializing_if = "StructuralFemRevisionLedger::is_empty")]
+    pub structural_fem_ledger: StructuralFemRevisionLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_fem: Option<EngineeringEvidence<crate::fem_physics::ThermalAnalysisResult>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,6 +2162,173 @@ fn verdict_to_status(verdict: VerificationVerdict) -> EvidenceStatus {
         VerificationVerdict::Fail => EvidenceStatus::Failed,
         VerificationVerdict::NotVerified => EvidenceStatus::NotVerified,
         VerificationVerdict::SolverError => EvidenceStatus::SolverError,
+    }
+}
+
+fn canonical_force_bits(force_n: [f64; 3]) -> [u64; 3] {
+    force_n.map(|v| {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    })
+}
+
+fn sorted_unique_u32(ids: &[u32]) -> Vec<u32> {
+    let mut out = ids.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn fem_mesh_config_changed(a: &crate::fem::FemConfig, b: &crate::fem::FemConfig) -> bool {
+    a.mesher != b.mesher || a.grid_resolution != b.grid_resolution
+}
+
+fn fem_load_or_bc_changed(a: &crate::fem::FemConfig, b: &crate::fem::FemConfig) -> bool {
+    a.fixed_side != b.fixed_side
+        || a.load_side != b.load_side
+        || canonical_force_bits(a.force_n) != canonical_force_bits(b.force_n)
+        || sorted_unique_u32(&a.fixed_face_ids) != sorted_unique_u32(&b.fixed_face_ids)
+        || sorted_unique_u32(&a.load_face_ids) != sorted_unique_u32(&b.load_face_ids)
+        || ContentHash::from_json(&a.fixed_refs) != ContentHash::from_json(&b.fixed_refs)
+        || ContentHash::from_json(&a.load_refs) != ContentHash::from_json(&b.load_refs)
+}
+
+fn classify_fem_drift_reasons(
+    fem_res: &crate::fem::FemResult,
+    live_binding: &crate::fem::FemModelBindingContext,
+    live_bc_sha256: &str,
+    solved_cfg: Option<&crate::fem::FemConfig>,
+    expected_cfg: &crate::fem::FemConfig,
+    doc_material: crate::MaterialKind,
+) -> Vec<FemStaleReason> {
+    let mut reasons = Vec::new();
+    let integ = fem_res.verify_integrity_detailed();
+    if !integ.valid {
+        reasons.push(FemStaleReason::IntegrityOrBindingFailed(
+            integ.errors.join(" | "),
+        ));
+    }
+    let Some(ref cert) = fem_res.integrity else {
+        if reasons.is_empty() {
+            reasons.push(FemStaleReason::IntegrityOrBindingFailed(
+                "FemIntegrityCertificate fehlt.".into(),
+            ));
+        }
+        return reasons;
+    };
+    if cert.model_revision_sha256.as_deref() != Some(live_binding.model_hash())
+        || cert.brep_solid_sha256 != live_binding.brep_solid_sha256()
+        || cert.input_geometry_sha256 != live_binding.geometry_sha256()
+        || cert.tnp_registry_sha256 != live_binding.tnp_registry_sha256()
+    {
+        reasons.push(FemStaleReason::ModelGeometryChanged);
+    }
+    if cert.material_sha256 != live_binding.material_sha256()
+        || expected_cfg.material != doc_material
+        || solved_cfg.is_some_and(|sc| sc.material != expected_cfg.material)
+    {
+        reasons.push(FemStaleReason::MaterialChanged);
+    }
+    if let Some(sc) = solved_cfg {
+        if fem_load_or_bc_changed(sc, expected_cfg) {
+            reasons.push(FemStaleReason::LoadOrBoundaryChanged);
+        }
+        if fem_mesh_config_changed(sc, expected_cfg) {
+            reasons.push(FemStaleReason::MeshConfigChanged);
+        }
+    }
+    if cert.bc_provenance_sha256 != live_bc_sha256
+        && !reasons.iter().any(|r| {
+            matches!(
+                r,
+                FemStaleReason::MaterialChanged
+                    | FemStaleReason::LoadOrBoundaryChanged
+                    | FemStaleReason::MeshConfigChanged
+                    | FemStaleReason::ModelGeometryChanged
+            )
+        })
+    {
+        reasons.push(FemStaleReason::BcProvenanceMismatch);
+    }
+    if reasons.is_empty() {
+        reasons.push(FemStaleReason::NoMatchingLedgerEntry);
+    }
+    reasons
+}
+
+/// Evaluates whether a [`crate::fem::FemResult`] is strictly fresh, integrity-intact, numerically
+/// verified, and cryptographically bound to the live unpacked model parts and `expected_cfg`.
+///
+/// Returns `Ok(())` ONLY when ALL Schema v3 integrity, model-binding, BC-provenance, and numerical
+/// equilibrium checks pass against the live B-Rep solid; otherwise returns `Err(reasons)` detailing
+/// every exact drift cause (geometry, material, load/BC, mesh config, integrity, or unavailable solid).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_fem_result_freshness_from_parts(
+    doc: &PartDocument,
+    geometry_stale: bool,
+    blocked_feature_ids: &[crate::FeatureId],
+    solid: Option<&hainbuch_kernel::BrepSolid>,
+    mesh: &hainbuch_kernel::RenderMesh,
+    mass_props: &hainbuch_kernel::MassProperties,
+    tnp_registry: &crate::tnp::TnpRegistry,
+    fem_res: &crate::fem::FemResult,
+    solved_cfg: Option<&crate::fem::FemConfig>,
+    expected_cfg: &crate::fem::FemConfig,
+) -> Result<(), Vec<FemStaleReason>> {
+    let Some(solid_ref) = solid else {
+        return Err(vec![FemStaleReason::ModelBindingUnavailable(
+            "Kein aktiver 3D-B-Rep-Solid vorhanden.".into(),
+        )]);
+    };
+    let live_binding = match crate::fem::capture_fem_model_binding_from_parts(
+        doc,
+        geometry_stale,
+        blocked_feature_ids,
+        solid_ref,
+        mesh,
+        mass_props,
+        tnp_registry,
+    ) {
+        Ok(b) => b,
+        Err(err) => return Err(vec![FemStaleReason::ModelBindingUnavailable(err)]),
+    };
+    if expected_cfg.material != doc.material {
+        return Err(vec![FemStaleReason::MaterialChanged]);
+    }
+    let live_bc_sha256 = match crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+        expected_cfg,
+        mesh,
+        Some(tnp_registry),
+    ) {
+        Ok(h) => h,
+        Err(err) => return Err(vec![FemStaleReason::IntegrityOrBindingFailed(err)]),
+    };
+    let binding_ok = fem_res
+        .verify_model_binding(&live_binding, expected_cfg, mesh, Some(tnp_registry))
+        .is_ok();
+    let num_ok = fem_res.status != crate::fem::FemStatus::Valid
+        || fem_res.verify_numerical_invariants().valid;
+    if binding_ok && num_ok {
+        Ok(())
+    } else {
+        let mut reasons = classify_fem_drift_reasons(
+            fem_res,
+            &live_binding,
+            &live_bc_sha256,
+            solved_cfg,
+            expected_cfg,
+            doc.material,
+        );
+        if !num_ok {
+            let num = fem_res.verify_numerical_invariants();
+            reasons.push(FemStaleReason::IntegrityOrBindingFailed(
+                num.errors.join(" | "),
+            ));
+        }
+        Err(reasons)
     }
 }
 
@@ -1878,10 +3400,13 @@ impl EngineeringEvidenceGraph {
             expected_contact_fem_config_sha256: &'a str,
             expected_nlgeom_fem_config: &'a Option<crate::fem::NlgeomFemConfig>,
             expected_nlgeom_fem_config_sha256: &'a str,
+            structural_fem_ledger_sha256: &'a ContentHash,
             nodes: Vec<CanonicalNodePayload<'a>>,
         }
 
         let live_manifest = compute_live_artifact_manifest(&self.artifacts);
+        let structural_fem_ledger_sha256 =
+            ContentHash::from_json(&self.artifacts.structural_fem_ledger);
         let nodes = self
             .nodes
             .iter()
@@ -1937,6 +3462,7 @@ impl EngineeringEvidenceGraph {
             expected_contact_fem_config_sha256: &self.expected_contact_fem_config_sha256,
             expected_nlgeom_fem_config: &self.expected_nlgeom_fem_config,
             expected_nlgeom_fem_config_sha256: &self.expected_nlgeom_fem_config_sha256,
+            structural_fem_ledger_sha256: &structural_fem_ledger_sha256,
             nodes,
         };
         let mut out = String::with_capacity(2048);
@@ -2554,6 +4080,22 @@ impl EngineeringEvidenceGraph {
         expected_config: &crate::fem::FemConfig,
         min_required_sf: f64,
     ) -> Result<(), String> {
+        self.attach_fem_evidence_to_ledger(doc, build, fem_res, expected_config, min_required_sf)
+            .map(|_| ())
+    }
+
+    /// Attaches a verified Schema v3 pre-solve model-bound [`crate::fem::FemResult`] into
+    /// [`NODE_STRUCTURAL_FEM`] AND archives it into the bounded LRU [`StructuralFemRevisionLedger`]
+    /// keyed by `(model_hash, bc_provenance_sha256)` so solving a new revision (e.g. `20 mm`) never
+    /// destroys earlier verified revisions (e.g. `18 mm`).
+    pub fn attach_fem_evidence_to_ledger(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        fem_res: &crate::fem::FemResult,
+        expected_config: &crate::fem::FemConfig,
+        min_required_sf: f64,
+    ) -> Result<StructuralFemRevisionKey, String> {
         let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
         if self.model_hash.as_str() != live_binding.model_hash()
             || self.fem_brep_solid_sha256 != live_binding.brep_solid_sha256()
@@ -2599,12 +4141,16 @@ impl EngineeringEvidenceGraph {
             ));
         }
 
+        let brep_volume_mm3 = build.mass_props.volume_mm3;
+        let brep_mass_kg = (brep_volume_mm3 * doc.material.density_g_cm3() * 1e-6).max(0.0);
         let (mut rec, mut art) = build_structural_fem_evidence(
             fem_res,
             &live_binding,
             &expected_bc_sha256,
             &self.model_hash,
             min_required_sf,
+            brep_mass_kg,
+            brep_volume_mm3,
         )?;
         Self::annotate_fem_provenance_trust(
             &mut rec,
@@ -2630,12 +4176,438 @@ impl EngineeringEvidenceGraph {
                 );
             }
         }
+        let rev_key = StructuralFemRevisionKey {
+            model_hash: self.model_hash.clone(),
+            bc_provenance_sha256: expected_bc_sha256.clone(),
+        };
+        let ledger_entry = StructuralFemLedgerEntry {
+            model_hash: self.model_hash.clone(),
+            brep_solid_sha256: live_binding.brep_solid_sha256().to_string(),
+            geometry_sha256: live_binding.geometry_sha256().to_string(),
+            material_sha256: live_binding.material_sha256().to_string(),
+            tnp_registry_sha256: live_binding.tnp_registry_sha256().to_string(),
+            bc_provenance_sha256: expected_bc_sha256.clone(),
+            config: expected_config.clone(),
+            min_required_sf,
+            brep_mass_kg,
+            fem_result: fem_res.clone(),
+        };
+        self.artifacts
+            .structural_fem_ledger
+            .upsert_verified(ledger_entry);
         self.expected_fem_config = Some(expected_config.clone());
         self.expected_fem_bc_sha256 = expected_bc_sha256;
         self.nodes.insert(NODE_STRUCTURAL_FEM.to_string(), rec);
         self.artifacts.structural_fem = Some(art);
         self.recompute_aggregate_release_gate();
-        Ok(())
+        Ok(rev_key)
+    }
+
+    /// Synchronizes this Evidence Graph (and its bounded [`StructuralFemRevisionLedger`]) against
+    /// the live rebuilt `(doc, build)` and declared `expected_cfg` / `scenario` / `policy`:
+    ///
+    /// - Refreshes root hashes and core engineering nodes incrementally.
+    /// - Recomputes the exact live `(model_hash, brep_solid_sha256, material, bc_provenance_sha256)`.
+    /// - If the ledger contains an entry matching the exact live `(model_hash, bc_provenance_sha256)`
+    ///   AND that entry passes FRESH fail-closed `verify_integrity_detailed()`,
+    ///   `verify_model_binding(&live_binding, eff_cfg, &build.mesh, Some(&build.tnp_registry))`,
+    ///   and `verify_numerical_invariants()` against the live rebuilt solid -> restores ONLY that
+    ///   exact matching revision as active (while keeping all other archived revisions explicitly
+    ///   `Stale`!).
+    /// - Otherwise (parameter edit, load/BC/material/mesh-config edit without re-solve, missing or
+    ///   tampered ledger entry) -> immediately marks [`NODE_STRUCTURAL_FEM`] `EvidenceStatus::Stale`
+    ///   with explicit [`FemStaleReason`] diagnostics and forces `release_allowed = false` fail-closed.
+    pub fn sync_fem_evidence_for_live_model(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        expected_cfg: Option<&crate::fem::FemConfig>,
+        scenario: &EngineeringScenario,
+        policy: &ValidationPolicy,
+    ) -> FemEvidenceSyncOutcome {
+        let prev_expected_cfg = self.expected_fem_config.clone();
+        let prev_active_cert_sha = self
+            .artifacts
+            .structural_fem
+            .as_ref()
+            .and_then(|a| a.result.integrity.as_ref())
+            .map(|c| c.certificate_sha256.clone());
+        let prev_active_was_fresh = self
+            .nodes
+            .get(NODE_STRUCTURAL_FEM)
+            .is_some_and(|n| n.status != EvidenceStatus::Stale);
+
+        // When `scenario.structural_fem_load_case` is absent and caller supplied `expected_cfg`,
+        // bind that live config as the expected load case BEFORE `refresh_incremental` recomputes
+        // `expected_fem_bc_sha256` against `(build.mesh, build.tnp_registry)`.
+        let mut scenario_cfg_conflict = false;
+        if let Some(ref scfg) = scenario.structural_fem_load_case {
+            if let Some(caller_cfg) = expected_cfg {
+                let sc_bc = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                    scfg,
+                    &build.mesh,
+                    Some(&build.tnp_registry),
+                );
+                let ca_bc = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                    caller_cfg,
+                    &build.mesh,
+                    Some(&build.tnp_registry),
+                );
+                if sc_bc.is_err() || ca_bc.is_err() || sc_bc != ca_bc {
+                    scenario_cfg_conflict = true;
+                }
+            }
+        } else if let Some(cfg) = expected_cfg {
+            self.expected_fem_config = Some(cfg.clone());
+            self.expected_fem_bc_from_scenario = false;
+        }
+
+        let _ = self.refresh_incremental(doc, build, scenario);
+
+        let live_model_hash = self.model_hash.clone();
+        let live_brep_solid_sha256 = self.fem_brep_solid_sha256.clone();
+        let live_bc_sha256 = self.expected_fem_bc_sha256.clone();
+        let eff_cfg_opt = self.expected_fem_config.clone();
+
+        // Fail-closed helper marking NODE_STRUCTURAL_FEM Stale and evaluating release policy.
+        let finalize_stale = |graph: &mut Self,
+                              reasons: Vec<FemStaleReason>,
+                              has_any_fem: bool|
+         -> FemEvidenceSyncOutcome {
+            if has_any_fem {
+                if let Some(fem_node) = graph.nodes.get_mut(NODE_STRUCTURAL_FEM) {
+                    fem_node.status = EvidenceStatus::Stale;
+                }
+                graph.recompute_aggregate_release_gate();
+                let reason_text = reasons
+                    .iter()
+                    .map(FemStaleReason::label_de)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if !reason_text.is_empty() {
+                    let msg = format!("{NODE_STRUCTURAL_FEM}: STALE ({reason_text})");
+                    if !graph.limiting_factors.contains(&msg) {
+                        graph.limiting_factors.push(msg);
+                    }
+                    graph.release_allowed = false;
+                    if graph.overall_verdict == VerificationVerdict::Pass {
+                        graph.overall_verdict = VerificationVerdict::NotVerified;
+                    }
+                    if let Some(gate) = graph.nodes.get_mut(NODE_RELEASE_GATE) {
+                        gate.verdict = graph.overall_verdict;
+                        gate.solver_verdict = graph.overall_verdict;
+                        gate.status = verdict_to_status(graph.overall_verdict);
+                        gate.key_metrics.insert(
+                            "limiting_factor_count".into(),
+                            graph.limiting_factors.len() as f64,
+                        );
+                    }
+                    graph.recompute_certificate();
+                }
+            }
+            let release_decision = graph.evaluate_release(policy);
+            let active_fem_status = graph.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status);
+            let ledger_revisions = graph
+                .artifacts
+                .structural_fem_ledger
+                .revision_statuses(None, active_fem_status);
+            FemEvidenceSyncOutcome {
+                status: if has_any_fem {
+                    FemSyncStatus::Stale
+                } else {
+                    FemSyncStatus::NoFemEvidence
+                },
+                live_model_hash: live_model_hash.clone(),
+                live_brep_solid_sha256: live_brep_solid_sha256.clone(),
+                live_bc_provenance_sha256: live_bc_sha256.clone(),
+                active_revision_key: None,
+                active_fem_status,
+                stale_reasons: reasons,
+                release_decision,
+                ledger_revisions,
+                restored_fem_result: None,
+                restored_fem_config: None,
+            }
+        };
+
+        let has_any_fem = self.nodes.contains_key(NODE_STRUCTURAL_FEM)
+            || self.artifacts.structural_fem.is_some()
+            || !self.artifacts.structural_fem_ledger.is_empty();
+
+        if scenario_cfg_conflict {
+            return finalize_stale(
+                self,
+                vec![FemStaleReason::BcProvenanceMismatch],
+                has_any_fem,
+            );
+        }
+
+        let live_binding = match crate::fem::capture_fem_model_binding(doc, build) {
+            Ok(b) => b,
+            Err(err) => {
+                return finalize_stale(
+                    self,
+                    vec![FemStaleReason::ModelBindingUnavailable(err)],
+                    has_any_fem,
+                );
+            }
+        };
+
+        let Some(ref eff_cfg) = eff_cfg_opt else {
+            return finalize_stale(
+                self,
+                if has_any_fem {
+                    vec![FemStaleReason::NoMatchingLedgerEntry]
+                } else {
+                    Vec::new()
+                },
+                has_any_fem,
+            );
+        };
+
+        if eff_cfg.material != doc.material || live_bc_sha256.is_empty() {
+            return finalize_stale(self, vec![FemStaleReason::MaterialChanged], has_any_fem);
+        }
+
+        // Check bounded revision ledger for an exact `(live_model_hash, live_bc_sha256)` match.
+        let candidate_entry = self
+            .artifacts
+            .structural_fem_ledger
+            .get(&live_model_hash, &live_bc_sha256)
+            .cloned();
+
+        if let Some(entry) = candidate_entry {
+            let mut verify_errs: Vec<String> = Vec::new();
+            let integ = entry.fem_result.verify_integrity_detailed();
+            if !integ.valid {
+                verify_errs.extend(integ.errors);
+            }
+            if let Err(binding_errs) = entry.fem_result.verify_model_binding(
+                &live_binding,
+                eff_cfg,
+                &build.mesh,
+                Some(&build.tnp_registry),
+            ) {
+                verify_errs.extend(binding_errs);
+            }
+            if entry.fem_result.status == crate::fem::FemStatus::Valid {
+                let num = entry.fem_result.verify_numerical_invariants();
+                if !num.valid {
+                    verify_errs.extend(num.errors);
+                }
+            }
+            if entry.model_hash != live_model_hash
+                || entry.brep_solid_sha256 != live_binding.brep_solid_sha256()
+                || entry.bc_provenance_sha256 != live_bc_sha256
+            {
+                verify_errs.push(
+                    "Ledger-Eintrag Metadaten-Hash stimmt nicht mit Live-Modell ueberein.".into(),
+                );
+            }
+
+            if verify_errs.is_empty() {
+                let brep_volume_mm3 = build.mass_props.volume_mm3;
+                let brep_mass_kg = (brep_volume_mm3 * doc.material.density_g_cm3() * 1e-6).max(0.0);
+                match build_structural_fem_evidence(
+                    &entry.fem_result,
+                    &live_binding,
+                    &live_bc_sha256,
+                    &live_model_hash,
+                    entry.min_required_sf,
+                    brep_mass_kg,
+                    brep_volume_mm3,
+                ) {
+                    Ok((mut rec, mut art)) => {
+                        Self::annotate_fem_provenance_trust(
+                            &mut rec,
+                            &mut art,
+                            entry
+                                .fem_result
+                                .integrity
+                                .as_ref()
+                                .and_then(|c| c.provenance_trust),
+                        );
+                        self.preserve_physical_history_for_node(NODE_STRUCTURAL_FEM, &mut rec);
+                        let restored_cert_sha = entry
+                            .fem_result
+                            .integrity
+                            .as_ref()
+                            .map(|c| c.certificate_sha256.clone());
+                        let was_already_current = prev_active_was_fresh
+                            && prev_active_cert_sha.is_some()
+                            && prev_active_cert_sha == restored_cert_sha;
+                        let active_status = rec.status;
+                        self.artifacts
+                            .structural_fem_ledger
+                            .touch(&live_model_hash, &live_bc_sha256);
+                        self.expected_fem_config = Some(eff_cfg.clone());
+                        self.expected_fem_bc_sha256 = live_bc_sha256.clone();
+                        self.nodes.insert(NODE_STRUCTURAL_FEM.to_string(), rec);
+                        self.artifacts.structural_fem = Some(art);
+                        self.recompute_aggregate_release_gate();
+
+                        let active_key = StructuralFemRevisionKey {
+                            model_hash: live_model_hash.clone(),
+                            bc_provenance_sha256: live_bc_sha256.clone(),
+                        };
+                        let release_decision = self.evaluate_release(policy);
+                        let ledger_revisions = self
+                            .artifacts
+                            .structural_fem_ledger
+                            .revision_statuses(Some(&active_key), Some(active_status));
+                        return FemEvidenceSyncOutcome {
+                            status: if was_already_current {
+                                FemSyncStatus::CurrentVerified
+                            } else {
+                                FemSyncStatus::RestoredFromLedger
+                            },
+                            live_model_hash,
+                            live_brep_solid_sha256,
+                            live_bc_provenance_sha256: live_bc_sha256,
+                            active_revision_key: Some(active_key),
+                            active_fem_status: Some(active_status),
+                            stale_reasons: Vec::new(),
+                            release_decision,
+                            ledger_revisions,
+                            restored_fem_result: Some(entry.fem_result),
+                            restored_fem_config: Some(entry.config),
+                        };
+                    }
+                    Err(err) => {
+                        verify_errs.push(err);
+                    }
+                }
+            }
+
+            return finalize_stale(
+                self,
+                vec![FemStaleReason::IntegrityOrBindingFailed(
+                    verify_errs.join(" | "),
+                )],
+                true,
+            );
+        }
+
+        // No ledger entry matches live `(model_hash, bc_provenance_sha256)`.
+        // Classify exact drift reasons against the previously active FEM artifact (if any).
+        let mut stale_reasons = Vec::new();
+        if let Some(ref active_art) = self.artifacts.structural_fem {
+            let prev_cfg_ref = active_art
+                .result
+                .integrity
+                .as_ref()
+                .and_then(|c| {
+                    c.model_revision_sha256.as_ref().and_then(|mh| {
+                        self.artifacts
+                            .structural_fem_ledger
+                            .get(&ContentHash(mh.clone()), &c.bc_provenance_sha256)
+                            .map(|e| &e.config)
+                    })
+                })
+                .or(prev_expected_cfg.as_ref());
+            stale_reasons.extend(classify_fem_drift_reasons(
+                &active_art.result,
+                &live_binding,
+                &live_bc_sha256,
+                prev_cfg_ref,
+                eff_cfg,
+                doc.material,
+            ));
+        } else if has_any_fem {
+            stale_reasons.push(FemStaleReason::NoMatchingLedgerEntry);
+        }
+        finalize_stale(self, stale_reasons, has_any_fem)
+    }
+
+    /// Returns the currently active `(model_hash, bc_provenance_sha256)` revision key if
+    /// [`NODE_STRUCTURAL_FEM`] is present and NOT `EvidenceStatus::Stale`.
+    pub fn active_structural_fem_revision_key(&self) -> Option<StructuralFemRevisionKey> {
+        let node = self.nodes.get(NODE_STRUCTURAL_FEM)?;
+        if node.status == EvidenceStatus::Stale {
+            return None;
+        }
+        let cert = self
+            .artifacts
+            .structural_fem
+            .as_ref()?
+            .result
+            .integrity
+            .as_ref()?;
+        let model_rev = cert.model_revision_sha256.as_ref()?;
+        Some(StructuralFemRevisionKey {
+            model_hash: ContentHash(model_rev.clone()),
+            bc_provenance_sha256: cert.bc_provenance_sha256.clone(),
+        })
+    }
+
+    /// Returns explicit Active vs. Stale statuses for every revision archived in the bounded
+    /// structural FEM revision ledger.
+    pub fn structural_fem_ledger_statuses(&self) -> Vec<StructuralFemRevisionStatus> {
+        let active_key = self.active_structural_fem_revision_key();
+        let active_status = self.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status);
+        self.artifacts
+            .structural_fem_ledger
+            .revision_statuses(active_key.as_ref(), active_status)
+    }
+
+    /// Extracts the unified G5 telemetry & provenance summary for the active [`NODE_STRUCTURAL_FEM`].
+    pub fn structural_fem_telemetry(&self) -> Option<StructuralFemTelemetrySummary> {
+        let node = self.nodes.get(NODE_STRUCTURAL_FEM)?;
+        let art = self.artifacts.structural_fem.as_ref()?;
+        let cert = art.result.integrity.as_ref()?;
+        let guard_banded_sf = node
+            .key_metrics
+            .get("guard_banded_safety_factor")
+            .copied()
+            .unwrap_or(art.result.min_safety_factor);
+        let brep_mass_kg = node.key_metrics.get("brep_mass_kg").copied().unwrap_or(0.0);
+        let brep_volume_mm3 = node
+            .key_metrics
+            .get("brep_volume_mm3")
+            .copied()
+            .unwrap_or(0.0);
+        let externally_physically_validated = node.validation
+            == ValidationLevel::PhysicallyValidated
+            && node.physical_validation.as_ref().is_some_and(|pv| {
+                pv.passed_physical_test && pv.bound_input_hash == node.input_hash
+            });
+        Some(StructuralFemTelemetrySummary {
+            status: node.status,
+            verdict: node.verdict,
+            validation: node.validation,
+            externally_physically_validated,
+            mesher_used: art.result.mesher_used.clone(),
+            num_elements: art.result.num_elements,
+            num_nodes: art.result.num_nodes,
+            num_dofs: art.result.num_dofs,
+            brep_mass_kg,
+            brep_volume_mm3,
+            max_displacement_mm: art.result.max_displacement_mm,
+            max_von_mises_mpa: art.result.max_von_mises_mpa,
+            min_safety_factor: art.result.min_safety_factor,
+            guard_banded_safety_factor: guard_banded_sf,
+            equilibrium_error_rel: art.result.equilibrium_error_rel,
+            moment_equilibrium_error_rel: art.result.moment_equilibrium_error_rel,
+            meshing_ms: art.result.meshing_ms,
+            solve_ms: art.result.solve_ms,
+            elapsed_ms: art.result.elapsed_ms,
+            model_revision_sha256: cert.model_revision_sha256.clone(),
+            brep_solid_sha256: cert.brep_solid_sha256.clone(),
+            input_geometry_sha256: cert.input_geometry_sha256.clone(),
+            material_sha256: cert.material_sha256.clone(),
+            tnp_registry_sha256: cert.tnp_registry_sha256.clone(),
+            bc_provenance_sha256: cert.bc_provenance_sha256.clone(),
+            volume_mesh_sha256: cert.volume_mesh_sha256.clone(),
+            discrete_bc_sha256: cert.discrete_bc_sha256.clone(),
+            certificate_sha256: cert.certificate_sha256.clone(),
+            tet10_jacobian_cert: cert.tet10_jacobian_cert,
+        })
+    }
+
+    /// Creates a cryptographically sealed [`PersistedEvidenceEnvelope`] capturing this graph and its
+    /// bounded structural FEM revision ledger for `.hcad` / `.hcproj` persistence.
+    pub fn to_persisted_envelope(&self) -> PersistedEvidenceEnvelope {
+        PersistedEvidenceEnvelope::from_graph(self)
     }
 
     fn verify_graph_synced_with_binding(

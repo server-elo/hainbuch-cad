@@ -38,10 +38,11 @@ use crate::viewport::{
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
-use crate::workspaces::fem::FemAction;
+use crate::workspaces::fem::{FemAction, FemWorkspaceIdentity};
 use crate::workspaces::metrology::MetrologyAction;
 use crate::workspaces::openfoam_lab::OpenFoamLabAction;
 use crate::workspaces::optimize::OptimizeAction;
+use crate::workspaces::parameters::ParameterAction;
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::Vec3;
@@ -98,6 +99,10 @@ pub struct HainbuchCadApp {
 
     measure_picks: Vec<MeasurePick>,
     worker: BackgroundWorker,
+    fem_job_generation: u64,
+    in_flight_fem_job: Option<InFlightFemJob>,
+    cached_fem_binding: Option<CachedFemBinding>,
+    last_fem_sync_watermark: (u64, hainbuch_core::MaterialKind, bool),
     live_sync: LiveSyncBridge,
     last_published_mesh_rev: u64,
     last_published_asm_rev: u64,
@@ -125,6 +130,23 @@ pub struct HainbuchCadApp {
     project_open_notice: Option<ProjectOpenNotice>,
     status_toast: String,
     gpu_backend_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightFemJob {
+    generation: u64,
+    identity: FemWorkspaceIdentity,
+    cfg: hainbuch_core::fem::FemConfig,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFemBinding {
+    mesh_revision: u64,
+    doc_name: String,
+    material: hainbuch_core::MaterialKind,
+    geometry_stale: bool,
+    doc_content_sha256: String,
+    binding: hainbuch_core::fem::FemModelBindingContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +413,14 @@ impl HainbuchCadApp {
             right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
+            fem_job_generation: 0,
+            in_flight_fem_job: None,
+            cached_fem_binding: None,
+            last_fem_sync_watermark: (
+                last_published_mesh_rev,
+                hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+                false,
+            ),
             live_sync,
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -488,6 +518,14 @@ impl HainbuchCadApp {
             right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
+            fem_job_generation: 0,
+            in_flight_fem_job: None,
+            cached_fem_binding: None,
+            last_fem_sync_watermark: (
+                last_published_mesh_rev,
+                hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+                false,
+            ),
             live_sync: LiveSyncBridge::noop_for_test(),
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -574,12 +612,16 @@ impl HainbuchCadApp {
     }
 
     fn clear_analysis_overlays_keep_temp_dir(&mut self) {
+        self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
+        self.in_flight_fem_job = None;
+        self.cached_fem_binding = None;
         self.worker.cancel_current();
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
         self.workspaces.fem.fem_cfg.load_face_ids.clear();
         self.workspaces.fem.fem_cfg.fixed_refs.clear();
         self.workspaces.fem.fem_cfg.load_refs.clear();
+        self.workspaces.parameters.clear_session_state();
         self.workspaces.metrology.clear_results();
         self.workspaces.calculix_lab.reset_for_new_document();
         self.workspaces.openfoam_lab.reset_for_new_document();
@@ -646,6 +688,847 @@ impl HainbuchCadApp {
         }
     }
 
+    fn live_fem_binding(&mut self) -> Option<hainbuch_core::fem::FemModelBindingContext> {
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            self.cached_fem_binding = None;
+            return None;
+        }
+        let doc_hash = hainbuch_core::evidence::ContentHash::from_json(&self.ctrl.doc).0;
+        if let Some(ref cached) = self.cached_fem_binding {
+            if cached.mesh_revision == self.ctrl.mesh_revision
+                && cached.doc_name == self.ctrl.doc.name
+                && cached.material == self.ctrl.doc.material
+                && cached.geometry_stale == self.ctrl.geometry_stale
+                && cached.doc_content_sha256 == doc_hash
+            {
+                return Some(cached.binding.clone());
+            }
+        }
+        let binding = self.ctrl.capture_fem_binding();
+        self.cached_fem_binding = binding.as_ref().map(|b| CachedFemBinding {
+            mesh_revision: self.ctrl.mesh_revision,
+            doc_name: self.ctrl.doc.name.clone(),
+            material: self.ctrl.doc.material,
+            geometry_stale: self.ctrl.geometry_stale,
+            doc_content_sha256: doc_hash,
+            binding: b.clone(),
+        });
+        binding
+    }
+
+    fn live_fem_identity(
+        &mut self,
+    ) -> Option<(
+        hainbuch_core::fem::FemModelBindingContext,
+        FemWorkspaceIdentity,
+    )> {
+        self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+        let binding = self.live_fem_binding()?;
+        let identity = FemWorkspaceIdentity::compute(
+            &self.ctrl.doc,
+            &binding,
+            &self.workspaces.fem.fem_cfg,
+            &self.ctrl.mesh,
+            &self.ctrl.tnp_registry,
+        )
+        .ok()?;
+        Some((binding, identity))
+    }
+
+    fn build_evidence_scenario(&self) -> hainbuch_core::engineering::EngineeringScenario {
+        let opt = &self.workspaces.optimize;
+        let req = &opt.workholding_req;
+        let mfr_spec = if opt.use_manufacturer_spec {
+            Some(
+                hainbuch_core::engineering::ManufacturerSpecBinding {
+                    manufacturer: opt.mfr_vendor.clone(),
+                    product_family: "TOPlus".into(),
+                    product_code: opt.mfr_catalog_id.clone(),
+                    product_revision: "Rev. 2026".into(),
+                    datasheet_ref: format!("DS-{}", opt.mfr_catalog_id),
+                    spec_sha256: String::new(),
+                    max_rpm: req.manufacturer_max_rpm,
+                    max_axial_draw_force_n: hainbuch_core::engineering::ForceN(
+                        opt.mfr_max_force_kn * 400.0,
+                    ),
+                    max_clamping_force_n: Some(hainbuch_core::engineering::ForceN(
+                        opt.mfr_max_force_kn * 1000.0,
+                    )),
+                    min_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(120.0)),
+                }
+                .with_computed_hash(),
+            )
+        } else {
+            None
+        };
+        hainbuch_core::engineering::EngineeringScenario {
+            operating_rpm: req.operating_rpm,
+            manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+            manufacturer_spec: mfr_spec,
+            delta_temp_k: req.delta_temp_k,
+            cutting_torque: req.cutting_torque,
+            workpiece_od: req.workpiece_od,
+            workpiece_id: req.workpiece_id,
+            workpiece_material: req.workpiece_material,
+            workpiece_friction_mu: req.workpiece_friction_mu,
+            friction_uncertainty_pct: req.friction_uncertainty_pct,
+            min_wall: req.min_wall_thickness_mm,
+            target_max_tir_um: req.max_runout_um,
+            bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
+            ..Default::default()
+        }
+    }
+
+    fn build_live_rebuild_output(&mut self) -> hainbuch_core::eval::RebuildOutput {
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        self.ctrl
+            .doc
+            .rebuild_incremental(&mut self.ctrl.rebuild_cache, deflection)
+    }
+
+    fn attach_active_fem_to_evidence_graph(&mut self) {
+        let (Some(fem_res), Some(mut fem_cfg)) = (
+            self.workspaces.fem.fem_out.clone(),
+            self.workspaces
+                .fem
+                .solved_cfg
+                .clone()
+                .or_else(|| Some(self.workspaces.fem.fem_cfg.clone())),
+        ) else {
+            return;
+        };
+        if fem_res.status != hainbuch_core::fem::FemStatus::Valid
+            || !self.workspaces.fem.freshness.is_current_verified()
+        {
+            return;
+        }
+        fem_cfg.material = self.ctrl.doc.material;
+        let build = self.build_live_rebuild_output();
+        if build.solid.is_none() || build.geometry_stale {
+            return;
+        }
+        let scenario = self.build_evidence_scenario();
+        let policy = self.workspaces.optimize.selected_validation_policy();
+        let graph = match self.workspaces.optimize.evidence_graph.as_mut() {
+            Some(existing) if existing.part_name == self.ctrl.doc.name => {
+                // Synchronize root hashes & expected load case before attaching the new revision
+                // so prior revisions stay safely archived in `structural_fem_ledger`.
+                let _ = existing.sync_fem_evidence_for_live_model(
+                    &self.ctrl.doc,
+                    &build,
+                    Some(&fem_cfg),
+                    &scenario,
+                    &policy,
+                );
+                existing
+            }
+            _ => {
+                let fresh = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                    &self.ctrl.doc,
+                    &build,
+                    &scenario,
+                );
+                self.workspaces.optimize.evidence_graph = Some(fresh);
+                match self.workspaces.optimize.evidence_graph.as_mut() {
+                    Some(g) => g,
+                    None => return,
+                }
+            }
+        };
+        match graph.attach_fem_evidence_to_ledger(&self.ctrl.doc, &build, &fem_res, &fem_cfg, 1.5) {
+            Ok(rev_key) => {
+                let decision = graph.evaluate_release(&policy);
+                self.workspaces.optimize.release_decision = Some(decision);
+                let short_rev = &rev_key.model_hash.0[..rev_key.model_hash.0.len().min(12)];
+                self.workspaces.optimize.last_refresh_summary = Some(format!(
+                    "FEM-Nachweis fuer Revision {short_rev} im Evidence Graph verankert"
+                ));
+            }
+            Err(err) => {
+                let decision = graph.evaluate_release(&policy);
+                self.workspaces.optimize.release_decision = Some(decision);
+                self.workspaces.optimize.last_refresh_summary =
+                    Some(format!("FEM-Attach blockiert: {err}"));
+            }
+        }
+    }
+
+    /// Re-evaluates FEM freshness, cancels any superseded in-flight FEM job, hides stale 3D
+    /// stress overlays immediately, and synchronizes `evidence_graph` (including automatic
+    /// revision-keyed ledger restoration on Undo/Redo and fail-closed `Stale` marking on every
+    /// parameter/feature/material/load/BC/mesh-config/cancel mutation).
+    fn sync_fem_and_evidence_freshness(&mut self) {
+        self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+        self.last_fem_sync_watermark = (
+            self.ctrl.mesh_revision,
+            self.ctrl.doc.material,
+            self.ctrl.geometry_stale,
+        );
+        let live_pair = self.live_fem_identity();
+        let live_binding = live_pair.as_ref().map(|(b, _)| b.clone());
+        let live_identity = live_pair.as_ref().map(|(_, id)| id.clone());
+
+        // Supersede & cancel any in-flight static FEM job whose captured identity drifted!
+        if let Some(ref job) = self.in_flight_fem_job {
+            if live_identity.as_ref() != Some(&job.identity) {
+                self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
+                self.in_flight_fem_job = None;
+                self.worker.cancel_current();
+            }
+        }
+
+        self.workspaces.fem.evaluate_freshness(
+            live_identity.as_ref(),
+            live_binding.as_ref(),
+            &self.ctrl.mesh,
+            &self.ctrl.tnp_registry,
+            self.ctrl.mesh_revision,
+        );
+
+        let has_graph = self.workspaces.optimize.evidence_graph.is_some();
+        if !has_graph {
+            return;
+        }
+
+        let policy = self.workspaces.optimize.selected_validation_policy();
+        if self.workspaces.fem.last_job_cancelled {
+            if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
+                graph.invalidate_nodes(&[hainbuch_core::evidence::NODE_STRUCTURAL_FEM]);
+                let decision = graph.evaluate_release(&policy);
+                self.workspaces.optimize.release_decision = Some(decision);
+                self.workspaces.optimize.last_refresh_summary =
+                    Some("FEM-Auftrag abgebrochen -> NODE_STRUCTURAL_FEM Stale".into());
+            }
+            self.workspaces.fem.clear_stress_overlay();
+            return;
+        }
+
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
+                graph.invalidate_nodes(&[hainbuch_core::evidence::NODE_GEOMETRY]);
+                let decision = graph.evaluate_release(&policy);
+                self.workspaces.optimize.release_decision = Some(decision);
+                self.workspaces.optimize.last_refresh_summary =
+                    Some("Geometrie fehlt/veraltet -> Evidence Graph Stale".into());
+            }
+            self.workspaces.fem.clear_stress_overlay();
+            return;
+        }
+
+        let build = self.build_live_rebuild_output();
+        let scenario = self.build_evidence_scenario();
+        let mut expected_cfg = self.workspaces.fem.fem_cfg.clone();
+        expected_cfg.material = self.ctrl.doc.material;
+        let outcome = if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
+            if graph.part_name == self.ctrl.doc.name {
+                Some(graph.sync_fem_evidence_for_live_model(
+                    &self.ctrl.doc,
+                    &build,
+                    Some(&expected_cfg),
+                    &scenario,
+                    &policy,
+                ))
+            } else {
+                graph.invalidate_nodes(&[hainbuch_core::evidence::NODE_GEOMETRY]);
+                let decision = graph.evaluate_release(&policy);
+                self.workspaces.optimize.release_decision = Some(decision);
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(outcome) = outcome {
+            self.workspaces.optimize.release_decision = Some(outcome.release_decision.clone());
+            match outcome.status {
+                hainbuch_core::evidence::FemSyncStatus::RestoredFromLedger => {
+                    if let (Some(restored_fem), Some(restored_cfg), Some(live_id)) = (
+                        outcome.restored_fem_result,
+                        outcome.restored_fem_config,
+                        live_identity,
+                    ) {
+                        self.workspaces.fem.apply_verified_result(
+                            restored_fem,
+                            live_id,
+                            restored_cfg,
+                        );
+                    }
+                    let short_rev =
+                        &outcome.live_model_hash.0[..outcome.live_model_hash.0.len().min(12)];
+                    self.workspaces.optimize.last_refresh_summary = Some(format!(
+                        "Revision {short_rev} aus FEM-Revisions-Ledger verifiziert wiederhergestellt"
+                    ));
+                }
+                hainbuch_core::evidence::FemSyncStatus::CurrentVerified => {
+                    if let (Some(restored_fem), Some(restored_cfg), Some(live_id)) = (
+                        outcome.restored_fem_result,
+                        outcome.restored_fem_config,
+                        live_identity,
+                    ) {
+                        if !self.workspaces.fem.freshness.is_current_verified() {
+                            self.workspaces.fem.apply_verified_result(
+                                restored_fem,
+                                live_id,
+                                restored_cfg,
+                            );
+                        }
+                    }
+                }
+                hainbuch_core::evidence::FemSyncStatus::Stale => {
+                    self.workspaces.fem.clear_stress_overlay();
+                    let reasons: Vec<String> =
+                        outcome.stale_reasons.iter().map(|r| r.label_de()).collect();
+                    let reason_txt = if reasons.is_empty() {
+                        "Modell oder Lastfall geaendert".to_string()
+                    } else {
+                        reasons.join(" | ")
+                    };
+                    self.workspaces.optimize.last_refresh_summary =
+                        Some(format!("STALE / VERALTET: {reason_txt}"));
+                }
+                hainbuch_core::evidence::FemSyncStatus::NoFemEvidence => {}
+            }
+        }
+    }
+
+    /// Fail-closed delivery gate for completed static FEM jobs (3 gates: job generation,
+    /// live composite identity, and full Schema v3 cryptographic integrity & model/BC binding).
+    /// Returns `true` ONLY if accepted and installed as current.
+    fn deliver_fem_analysis_result(
+        &mut self,
+        job_generation: u64,
+        job_identity: Option<FemWorkspaceIdentity>,
+        job_cfg: hainbuch_core::fem::FemConfig,
+        res: hainbuch_core::fem::FemResult,
+    ) -> bool {
+        if job_generation != self.fem_job_generation {
+            let notice = format!(
+                "Veraltetes FEM-Ergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.fem_job_generation
+            );
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let Some((live_bind, live_id)) = self.live_fem_identity() else {
+            let notice =
+                "FEM-Ergebnis verworfen (kein gueltiger aktueller 3D-Solid / Modellbindung)."
+                    .to_string();
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        };
+        if job_identity.as_ref().is_some_and(|jid| *jid != live_id) {
+            let notice =
+                "Veraltetes FEM-Ergebnis verworfen (Modell, Werkstoff, Lastfall oder Netzkonfiguration zwischenzeitlich geaendert)."
+                    .to_string();
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let mut effective_cfg = job_cfg;
+        effective_cfg.material = self.ctrl.doc.material;
+        if !res.verify_integrity()
+            || res
+                .verify_model_binding(
+                    &live_bind,
+                    &effective_cfg,
+                    &self.ctrl.mesh,
+                    Some(&self.ctrl.tnp_registry),
+                )
+                .is_err()
+        {
+            let notice =
+                "FEM-Ergebnis verworfen (Integritaets- oder Modell-/Lastfall-Bindungs-Mismatch)."
+                    .to_string();
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
+        self.workspaces
+            .fem
+            .apply_verified_result(res, live_id, effective_cfg);
+        if ok {
+            self.attach_active_fem_to_evidence_graph();
+        }
+        self.status_toast = if ok {
+            "3D-FEM-Analyse abgeschlossen (Schema v3 modellgebunden, 3D-Heatmap & Evidence Graph aktiv)"
+                .into()
+        } else {
+            "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
+        };
+        ok
+    }
+
+    fn apply_parameter_action(&mut self, action: ParameterAction) -> bool {
+        if action == ParameterAction::None {
+            return false;
+        }
+        let err_param = match &action {
+            ParameterAction::CommitExpr { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        match crate::workspaces::parameters::validate_and_stage_parameter_action(
+            &self.ctrl.doc,
+            &self.ctrl.diagnostics,
+            self.ctrl.geometry_stale,
+            deflection,
+            &action,
+        ) {
+            Ok(None) => {
+                self.workspaces.parameters.clear_error();
+                false
+            }
+            Ok(Some(commit)) => {
+                let pre_snapshot = self.ctrl.doc.clone();
+                self.ctrl
+                    .push_undo_snapshot_labeled(pre_snapshot, commit.undo_label);
+                self.ctrl.doc = commit.staged_doc;
+                self.ctrl.rebuild();
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.sync_pmi_from_part_to_drawing();
+                self.workspaces.optimize.force_resync();
+                self.workspaces.parameters.clear_error();
+                if commit.clear_new_param_comment {
+                    self.workspaces.parameters.new_param_comment.clear();
+                }
+                self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                self.sync_fem_and_evidence_freshness();
+                self.status_toast = commit.toast_de;
+                true
+            }
+            Err(err_msg) => {
+                self.workspaces
+                    .parameters
+                    .record_validation_error(err_param, err_msg.clone());
+                self.status_toast = format!("Parameter-Fehler: {err_msg}");
+                false
+            }
+        }
+    }
+
+    fn active_evidence_envelope(
+        &self,
+    ) -> Option<hainbuch_core::evidence::PersistedEvidenceEnvelope> {
+        self.workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .map(|g| g.to_persisted_envelope())
+    }
+
+    fn save_hcad_to_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.ctrl.commit_transaction();
+        let envelope = self.active_evidence_envelope();
+        match self
+            .ctrl
+            .doc
+            .save_to_file_with_evidence(path, envelope.as_ref())
+        {
+            Ok(()) => {
+                self.ctrl.current_file = Some(path.to_path_buf());
+                self.ctrl.dirty = false;
+                autosave::clear_autosave();
+                self.status_toast = format!("Gespeichert: {}", path.display());
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("Speicherfehler: {e}");
+                self.status_toast = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
+    fn save_hcproj_to_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<hainbuch_core::project::ProjectManifest, String> {
+        self.ctrl.commit_transaction();
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let pkg = ProjectPackage::from_part_with_evidence(
+            self.ctrl.doc.clone(),
+            Some(self.workspaces.drawing.drawing_cfg.clone()),
+            Some(self.workspaces.assembly.assembly.clone()),
+            self.active_evidence_envelope(),
+        );
+        match pkg.save_hcproj(path) {
+            Ok(manifest) => {
+                self.ctrl.current_project_file = Some(path.to_path_buf());
+                self.ctrl.dirty = false;
+                autosave::clear_autosave();
+                self.status_toast = format!(
+                    "Projektpaket gespeichert ({} SHA-256 Eintraege): {}",
+                    manifest.sha256_inventory.len(),
+                    path.display()
+                );
+                Ok(manifest)
+            }
+            Err(e) => {
+                let msg = format!("Projektpaket-Fehler: {e}");
+                self.status_toast = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
+    fn restore_persisted_evidence_envelope(
+        &mut self,
+        envelope: hainbuch_core::evidence::PersistedEvidenceEnvelope,
+    ) {
+        match envelope.into_verified_graph() {
+            Ok(graph) => {
+                if let Some(ref saved_cfg) = graph.expected_fem_config {
+                    self.workspaces.fem.fem_cfg = saved_cfg.clone();
+                    self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+                }
+                self.workspaces.optimize.evidence_graph = Some(graph);
+                self.sync_fem_and_evidence_freshness();
+            }
+            Err(err) => {
+                self.workspaces.optimize.evidence_graph = None;
+                self.workspaces.optimize.release_decision = None;
+                self.workspaces.optimize.last_error = Some(format!(
+                    "Gespeicherter Evidence-Nachweis abgelehnt (Integritaetsfehler): {err}"
+                ));
+                self.status_toast = format!("Evidence-Integritaetsfehler beim Oeffnen: {err}");
+            }
+        }
+    }
+
+    fn show_parameters_panel(&mut self, ctx: &egui::Context) {
+        let mut param_act = ParameterAction::None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                param_act = crate::workspaces::parameters::ui_parameters(
+                    &mut self.workspaces.parameters,
+                    ui,
+                    &self.ctrl.doc,
+                    &self.ctrl.resolved_parameters,
+                    self.tree_state.selected_feature,
+                );
+            });
+        });
+        if param_act != ParameterAction::None {
+            self.apply_parameter_action(param_act);
+        }
+    }
+
+    fn show_fem_panel(&mut self, ctx: &egui::Context) {
+        let live_binding = self.live_fem_binding();
+        let bc_before = hainbuch_core::fem::compute_fem_bc_provenance_fingerprint_v2(
+            &self.workspaces.fem.fem_cfg,
+            &self.ctrl.mesh,
+            Some(&self.ctrl.tnp_registry),
+        )
+        .ok();
+        let mut fem_act = FemAction::None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                fem_act = crate::workspaces::fem::ui_fem(
+                    &mut self.workspaces.fem,
+                    ui,
+                    &self.ctrl.doc,
+                    self.ctrl.solid.is_some(),
+                    self.ctrl.mass_grams,
+                    &self.ctrl.mesh,
+                    self.ctrl.mesh_revision,
+                    &self.ctrl.tnp_registry,
+                    live_binding.as_ref(),
+                    self.workspaces.optimize.evidence_graph.as_ref(),
+                    self.workspaces.optimize.release_decision.as_ref(),
+                    &self.selection,
+                    self.worker.is_busy(),
+                    self.worker.active_label(),
+                    self.worker.progress_fraction(),
+                    &mut self.status_toast,
+                );
+            });
+        });
+        let bc_after = hainbuch_core::fem::compute_fem_bc_provenance_fingerprint_v2(
+            &self.workspaces.fem.fem_cfg,
+            &self.ctrl.mesh,
+            Some(&self.ctrl.tnp_registry),
+        )
+        .ok();
+        if bc_before != bc_after {
+            self.sync_fem_and_evidence_freshness();
+        }
+        match fem_act {
+            FemAction::None => {}
+            FemAction::RunAnalysis => {
+                if self.ctrl.solid.is_some() {
+                    self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+                    self.workspaces.fem.last_job_cancelled = false;
+                    let captured_id = self.live_fem_identity().map(|(_, id)| id);
+                    let bound_snapshot = self.ctrl.capture_fem_snapshot();
+                    let job_cfg = self.workspaces.fem.fem_cfg.clone();
+                    if let Some(ref solid) = self.ctrl.solid {
+                        match self.worker.submit_fem_analysis(
+                            self.ctrl.doc.name.clone(),
+                            self.ctrl.mesh_revision,
+                            solid,
+                            self.ctrl.mesh.clone(),
+                            self.ctrl.mass_props,
+                            job_cfg.clone(),
+                            Some(self.ctrl.tnp_registry.clone()),
+                            bound_snapshot,
+                        ) {
+                            Ok(()) => {
+                                self.fem_job_generation =
+                                    self.fem_job_generation.wrapping_add(1).max(1);
+                                self.in_flight_fem_job =
+                                    captured_id.map(|identity| InFlightFemJob {
+                                        generation: self.fem_job_generation,
+                                        identity,
+                                        cfg: job_cfg,
+                                    });
+                                self.status_toast =
+                                    "3D-FEM-Analyse im Hintergrund gestartet...".into();
+                            }
+                            Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
+                        }
+                    }
+                }
+            }
+            FemAction::RunConvergence => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    match self.worker.submit_fem_convergence(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        vec![6, 9, 12],
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "Netzkonvergenz (6/9/12) im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunAdaptiveConvergence => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    match self.worker.submit_fem_adaptive_convergence(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        hainbuch_core::fem::AdaptiveConvergenceConfig::default(),
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast = "Adaptive FEM-Netzkonvergenz gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunModal => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    match self.worker.submit_fem_modal(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        4,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "Modalanalyse (4 Eigenmoden) im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunThermal => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
+                    match self.worker.submit_fem_thermal(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        self.workspaces.fem.hot_temp_c,
+                        self.workspaces.fem.cold_temp_c,
+                        k,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast = "3D-Thermik-FEM im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("Thermik-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunThermoMechanical => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
+                    let alpha = self.ctrl.doc.material.thermal_expansion_per_k();
+                    match self.worker.submit_fem_thermomechanical(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        self.workspaces.fem.hot_temp_c,
+                        self.workspaces.fem.cold_temp_c,
+                        self.workspaces.fem.ref_temp_c,
+                        k,
+                        alpha,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "Thermo-Mechanik-FEM im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("Thermo-Mechanik-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunElastoplastic => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    let et_mpa = self.ctrl.doc.material.youngs_modulus_mpa()
+                        * self.workspaces.fem.tangent_modulus_ratio;
+                    match self.worker.submit_fem_elastoplastic(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        et_mpa,
+                        self.workspaces.fem.num_load_steps,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "J2-Elastoplastizitaet-FEM im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Elastoplastizitaet-Startfehler: {e}")
+                        }
+                    }
+                }
+            }
+            FemAction::RunNlgeom => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    match self.worker.submit_fem_nlgeom(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        self.workspaces.fem.num_load_steps,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "NLGEOM (Grosse Verformung) im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("NLGEOM-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::RunBuckling => {
+                if let Some(ref solid) = self.ctrl.solid {
+                    match self.worker.submit_fem_buckling(
+                        self.ctrl.doc.name.clone(),
+                        self.ctrl.mesh_revision,
+                        solid,
+                        self.ctrl.mesh.clone(),
+                        self.ctrl.mass_props,
+                        self.workspaces.fem.fem_cfg.clone(),
+                        self.workspaces.fem.buckling_modes,
+                        Some(self.ctrl.tnp_registry.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.status_toast =
+                                "Eigenwert-Beulanalyse im Hintergrund gestartet...".into();
+                        }
+                        Err(e) => self.status_toast = format!("Beulen-Startfehler: {e}"),
+                    }
+                }
+            }
+            FemAction::CancelWorker => {
+                self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
+                self.in_flight_fem_job = None;
+                self.worker.cancel_current();
+                self.workspaces.fem.mark_cancelled();
+                self.sync_fem_and_evidence_freshness();
+                self.status_toast =
+                    "Hintergrund-FEM-Auftrag abgebrochen (Ergebnis als veraltet markiert)".into();
+            }
+            FemAction::OpenHeatmapIn3D => {
+                if self
+                    .workspaces
+                    .fem
+                    .is_overlay_fresh_for_viewport(self.ctrl.mesh_revision)
+                {
+                    self.section.enabled = false;
+                    self.center_mode = CenterMode::Viewport3D;
+                    self.ribbon_tab = RibbonTab::Features;
+                    self.status_toast = if self.workspaces.fem.show_modal_in_3d {
+                        format!(
+                            "3D Modal-Amplitude (Mode {}) im Viewport aktiviert",
+                            self.workspaces.fem.selected_modal_mode + 1
+                        )
+                    } else {
+                        "3D FEM Von-Mises Heatmap im Viewport aktiviert".into()
+                    };
+                } else {
+                    self.workspaces.fem.clear_stress_overlay();
+                    self.status_toast =
+                        "Veraltete 3D-Heatmap blockiert — bitte FEM neu berechnen.".into();
+                }
+            }
+            FemAction::OpenCalculixLab => {
+                self.center_mode = CenterMode::CalculixLab;
+                self.ribbon_tab = RibbonTab::Engineering;
+                self.status_toast = "CalculiX & 360-Grad Toleranz-Lab geoeffnet".into();
+            }
+        }
+    }
+
+    fn show_optimize_panel(&mut self, ctx: &egui::Context) {
+        let prev_policy = self.workspaces.optimize.policy_choice;
+        let mut opt_act = OptimizeAction::None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                opt_act = crate::workspaces::optimize::ui_optimize_lab(
+                    &mut self.workspaces.optimize,
+                    ui,
+                    &self.ctrl,
+                    self.workspaces.calculix_lab.scan_report.as_ref(),
+                );
+            });
+        });
+        if self.workspaces.optimize.policy_choice != prev_policy {
+            let policy = self.workspaces.optimize.selected_validation_policy();
+            if let Some(ref graph) = self.workspaces.optimize.evidence_graph {
+                self.workspaces.optimize.release_decision = Some(graph.evaluate_release(&policy));
+            }
+        }
+        self.handle_optimize_action(ctx, opt_act);
+    }
+
     fn finish_optimize_mutation(
         &mut self,
         pre_snap: PartDocument,
@@ -660,6 +1543,7 @@ impl HainbuchCadApp {
             self.workspaces.optimize.force_resync();
             self.workspaces.optimize.current_snapshot = Some(res.after.clone());
             self.workspaces.optimize.snapshot_mesh_rev = self.ctrl.mesh_revision;
+            self.sync_fem_and_evidence_freshness();
             self.status_toast = format!("Optimierung uebernommen: {}", res.action_name);
         } else {
             self.ctrl.doc = pre_snap;
@@ -803,76 +1687,59 @@ impl HainbuchCadApp {
                 }
             }
             OptimizeAction::RefreshEvidenceGraph => {
-                let build = self.ctrl.doc.rebuild(0.2);
-                let opt = &mut self.workspaces.optimize;
-                let req = &opt.workholding_req;
-                let mfr_spec = if opt.use_manufacturer_spec {
-                    Some(
-                        hainbuch_core::engineering::ManufacturerSpecBinding {
-                            manufacturer: opt.mfr_vendor.clone(),
-                            product_family: "TOPlus".into(),
-                            product_code: opt.mfr_catalog_id.clone(),
-                            product_revision: "Rev. 2026".into(),
-                            datasheet_ref: format!("DS-{}", opt.mfr_catalog_id),
-                            spec_sha256: String::new(),
-                            max_rpm: req.manufacturer_max_rpm,
-                            max_axial_draw_force_n: hainbuch_core::engineering::ForceN(
-                                opt.mfr_max_force_kn * 400.0,
-                            ),
-                            max_clamping_force_n: Some(hainbuch_core::engineering::ForceN(
-                                opt.mfr_max_force_kn * 1000.0,
-                            )),
-                            min_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(4.0)),
-                            max_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(120.0)),
+                let build = self.build_live_rebuild_output();
+                let scenario = self.build_evidence_scenario();
+                let policy = self.workspaces.optimize.selected_validation_policy();
+                let mut expected_cfg = self.workspaces.fem.fem_cfg.clone();
+                expected_cfg.material = self.ctrl.doc.material;
+
+                let refresh_note =
+                    if let Some(ref mut existing) = self.workspaces.optimize.evidence_graph {
+                        if existing.part_name == self.ctrl.doc.name {
+                            let outcome = existing.sync_fem_evidence_for_live_model(
+                                &self.ctrl.doc,
+                                &build,
+                                Some(&expected_cfg),
+                                &scenario,
+                                &policy,
+                            );
+                            format!("Inkrementell synchronisiert ({:?})", outcome.status)
+                        } else {
+                            *existing = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                                &self.ctrl.doc,
+                                &build,
+                                &scenario,
+                            );
+                            "Vollstaendig neu aufgebaut".into()
                         }
-                        .with_computed_hash(),
-                    )
-                } else {
-                    None
-                };
-                let scenario = hainbuch_core::engineering::EngineeringScenario {
-                    operating_rpm: req.operating_rpm,
-                    manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
-                    manufacturer_spec: mfr_spec,
-                    delta_temp_k: req.delta_temp_k,
-                    cutting_torque: req.cutting_torque,
-                    workpiece_od: req.workpiece_od,
-                    workpiece_id: req.workpiece_id,
-                    workpiece_material: req.workpiece_material,
-                    workpiece_friction_mu: req.workpiece_friction_mu,
-                    friction_uncertainty_pct: req.friction_uncertainty_pct,
-                    min_wall: req.min_wall_thickness_mm,
-                    target_max_tir_um: req.max_runout_um,
-                    bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
-                    ..Default::default()
-                };
-                let refresh_note = if let Some(ref mut existing) = opt.evidence_graph {
-                    if existing.part_name == self.ctrl.doc.name {
-                        let rep = existing.refresh_incremental(&self.ctrl.doc, &build, &scenario);
-                        format!(
-                            "Inkrementell: {} wiederverwendet, {} neu berechnet",
-                            rep.reused_ids.len(),
-                            rep.recomputed_ids.len()
-                        )
                     } else {
-                        *existing = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                            &self.ctrl.doc,
-                            &build,
-                            &scenario,
-                        );
-                        "Vollstaendig neu aufgebaut".into()
+                        self.workspaces.optimize.evidence_graph =
+                            Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                                &self.ctrl.doc,
+                                &build,
+                                &scenario,
+                            ));
+                        "Erstaufbau abgeschlossen".into()
+                    };
+
+                // If a fresh current FEM solve already exists in the FEM workspace and is not yet
+                // attached to this revision, attach it cleanly into the Evidence Graph & ledger.
+                if self.workspaces.fem.freshness.is_current_verified() {
+                    let already_valid = self
+                        .workspaces
+                        .optimize
+                        .evidence_graph
+                        .as_ref()
+                        .and_then(|g| g.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM))
+                        .is_some_and(|n| {
+                            n.status == hainbuch_core::evidence::EvidenceStatus::Valid
+                        });
+                    if !already_valid {
+                        self.attach_active_fem_to_evidence_graph();
                     }
-                } else {
-                    opt.evidence_graph =
-                        Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                            &self.ctrl.doc,
-                            &build,
-                            &scenario,
-                        ));
-                    "Erstaufbau abgeschlossen".into()
-                };
-                let policy = opt.selected_validation_policy();
-                if let Some(ref graph) = opt.evidence_graph {
+                }
+
+                if let Some(ref graph) = self.workspaces.optimize.evidence_graph {
                     let decision = graph.evaluate_release(&policy);
                     self.status_toast = format!(
                         "Evidence Graph: {:?} | Policy '{}': {} ({refresh_note})",
@@ -884,10 +1751,10 @@ impl HainbuchCadApp {
                             "BLOCKIERT"
                         }
                     );
-                    opt.release_decision = Some(decision);
+                    self.workspaces.optimize.release_decision = Some(decision);
                 }
-                opt.last_refresh_summary = Some(refresh_note);
-                opt.last_error = None;
+                self.workspaces.optimize.last_refresh_summary = Some(refresh_note);
+                self.workspaces.optimize.last_error = None;
             }
             OptimizeAction::RunWorkholdingMultiFidelity => {
                 let req = self.workspaces.optimize.workholding_req.clone();
@@ -932,6 +1799,7 @@ impl HainbuchCadApp {
                     self.sync_pmi_from_part_to_drawing();
                     self.workspaces.optimize.force_resync();
                     self.refresh_optimize_snapshot();
+                    self.sync_fem_and_evidence_freshness();
                     self.status_toast = format!(
                         "Sieger-Spannfutter {} als 3D-Modell uebernommen",
                         params.candidate_id
@@ -2070,6 +2938,9 @@ impl HainbuchCadApp {
                         self.set_project_temp_dir(extract_dir);
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                        if let Some(env) = pkg.evidence_envelope {
+                            self.restore_persisted_evidence_envelope(env);
+                        }
                         let cleaned_temp_count = report.cleaned_temp_files.len();
                         let temp_clause = if cleaned_temp_count > 0 {
                             format!(", {cleaned_temp_count} verwaiste Temp-Datei(en) bereinigt")
@@ -2127,8 +2998,8 @@ impl HainbuchCadApp {
                     }
                 }
             }
-            StartupFileKind::Part => match PartDocument::load_from_file(path) {
-                Ok(loaded) => {
+            StartupFileKind::Part => match PartDocument::load_from_file_with_evidence(path) {
+                Ok((loaded, evidence_env)) => {
                     self.project_open_notice = None;
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
@@ -2144,6 +3015,9 @@ impl HainbuchCadApp {
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                     self.status_toast = format!("Geoeffnet: {}", path.display());
+                    if let Some(env) = evidence_env {
+                        self.restore_persisted_evidence_envelope(env);
+                    }
                 }
                 Err(e) => self.status_toast = format!("Oeffnen fehlgeschlagen: {e}"),
             },
@@ -2793,15 +3667,7 @@ impl HainbuchCadApp {
                         .save_file()
                 });
                 if let Some(p) = target {
-                    match self.ctrl.doc.save_to_file(&p) {
-                        Ok(()) => {
-                            self.ctrl.current_file = Some(p.clone());
-                            self.ctrl.dirty = false;
-                            autosave::clear_autosave();
-                            self.status_toast = format!("Gespeichert: {}", p.display());
-                        }
-                        Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
-                    }
+                    let _ = self.save_hcad_to_path(&p);
                 }
             }
             RibbonAction::SaveAsHcad => {
@@ -2811,14 +3677,8 @@ impl HainbuchCadApp {
                     .add_filter("Hainbuch CAD", &["hcad"])
                     .save_file()
                 {
-                    match self.ctrl.doc.save_to_file(&p) {
-                        Ok(()) => {
-                            self.ctrl.current_file = Some(p.clone());
-                            self.ctrl.dirty = false;
-                            autosave::clear_autosave();
-                            self.status_toast = format!("Gespeichert unter: {}", p.display());
-                        }
-                        Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
+                    if self.save_hcad_to_path(&p).is_ok() {
+                        self.status_toast = format!("Gespeichert unter: {}", p.display());
                     }
                 }
             }
@@ -2839,32 +3699,13 @@ impl HainbuchCadApp {
             }
             RibbonAction::SaveProjectPackage => {
                 self.ctrl.commit_transaction();
-                self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-                self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
                 let default_name = format!("{}.hcproj", self.ctrl.doc.name);
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(default_name)
                     .add_filter("Hainbuch Projektpaket", &["hcproj"])
                     .save_file()
                 {
-                    let pkg = ProjectPackage::from_part(
-                        self.ctrl.doc.clone(),
-                        Some(self.workspaces.drawing.drawing_cfg.clone()),
-                        Some(self.workspaces.assembly.assembly.clone()),
-                    );
-                    match pkg.save_hcproj(&p) {
-                        Ok(manifest) => {
-                            self.ctrl.current_project_file = Some(p.clone());
-                            self.ctrl.dirty = false;
-                            autosave::clear_autosave();
-                            self.status_toast = format!(
-                                "Projektpaket gespeichert ({} SHA-256 Eintraege): {}",
-                                manifest.sha256_inventory.len(),
-                                p.display()
-                            );
-                        }
-                        Err(e) => self.status_toast = format!("Projektpaket-Fehler: {e}"),
-                    }
+                    let _ = self.save_hcproj_to_path(&p);
                 }
             }
             RibbonAction::ImportStep => {
@@ -3104,6 +3945,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::SetMeshQuality(preset) => {
                 if self.ctrl.set_mesh_quality_preset(preset) {
+                    self.sync_fem_and_evidence_freshness();
                     let tris = self.ctrl.mesh.indices.len() / 3;
                     self.status_toast =
                         format!("Mesh-Qualitaet: {} ({tris} Dreiecke)", preset.label_de());
@@ -3113,6 +3955,7 @@ impl HainbuchCadApp {
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
                 self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
                 self.status_toast = format!("Werkstoff: {}", self.ctrl.doc.material.name());
             }
             RibbonAction::OpenViewPopup => {
@@ -3274,6 +4117,9 @@ impl HainbuchCadApp {
                     if self.ctrl.undo_step() {
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
+                        self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                        self.workspaces.optimize.force_resync();
+                        self.sync_fem_and_evidence_freshness();
                         self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
                     }
                 }
@@ -3287,6 +4133,9 @@ impl HainbuchCadApp {
                     if done > 0 {
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
+                        self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                        self.workspaces.optimize.force_resync();
+                        self.sync_fem_and_evidence_freshness();
                         self.status_toast = format!("{done} Schritt(e) rueckgaengig gemacht");
                     }
                 }
@@ -3299,6 +4148,9 @@ impl HainbuchCadApp {
                     if self.ctrl.redo_step() {
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
+                        self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                        self.workspaces.optimize.force_resync();
+                        self.sync_fem_and_evidence_freshness();
                         self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                     }
                 }
@@ -3307,6 +4159,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd(ctx);
                 self.ctrl.rebuild();
                 self.featureworks_report = None;
+                self.sync_fem_and_evidence_freshness();
                 self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
             }
         }
@@ -4586,6 +5439,10 @@ impl HainbuchCadApp {
                 let (fem_vertex_stress, fem_max_stress_mpa, fem_overlay_revision) =
                     if diff_batches.is_none()
                         && self.workspaces.fem.show_3d_heatmap
+                        && self
+                            .workspaces
+                            .fem
+                            .is_overlay_fresh_for_viewport(self.ctrl.mesh_revision)
                         && !self.section.enabled
                     {
                         if let Some(ref stress) = self.workspaces.fem.cached_vertex_stress {
@@ -7031,6 +7888,7 @@ impl HainbuchCadApp {
         if do_rebuild_shortcut {
             self.cancel_pending_cmd(ctx);
             self.ctrl.rebuild();
+            self.sync_fem_and_evidence_freshness();
         }
         if do_undo {
             if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
@@ -7040,6 +7898,9 @@ impl HainbuchCadApp {
                 if self.ctrl.undo_step() {
                     self.featureworks_report = None;
                     self.sync_pmi_from_part_to_drawing();
+                    self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                    self.workspaces.optimize.force_resync();
+                    self.sync_fem_and_evidence_freshness();
                     self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
                 }
             }
@@ -7052,6 +7913,9 @@ impl HainbuchCadApp {
                 if self.ctrl.redo_step() {
                     self.featureworks_report = None;
                     self.sync_pmi_from_part_to_drawing();
+                    self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+                    self.workspaces.optimize.force_resync();
+                    self.sync_fem_and_evidence_freshness();
                     self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                 }
             }
@@ -7173,35 +8037,23 @@ impl eframe::App for HainbuchCadApp {
                     mesh_revision,
                     result: res,
                 } => {
+                    let in_flight = self.in_flight_fem_job.take();
                     if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        let binding_mismatch =
-                            if let Some(live_binding) = self.ctrl.capture_fem_binding() {
-                                res.integrity.as_ref().is_some_and(|c| {
-                                    c.model_revision_sha256
-                                        .as_deref()
-                                        .is_some_and(|rev| rev != live_binding.model_hash())
-                                        || c.brep_solid_sha256 != live_binding.brep_solid_sha256()
-                                })
-                            } else {
-                                false
-                            };
-                        if !res.verify_integrity() || binding_mismatch {
-                            self.status_toast =
-                                "FEM-Ergebnis verworfen (Integritaets- oder Modellbindungs-Mismatch)"
-                                    .into();
-                        } else {
-                            let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
-                            self.workspaces.fem.apply_result(*res);
-                            self.status_toast = if ok {
-                                "3D-FEM-Analyse abgeschlossen (v3 modellgebunden, 3D-Heatmap verfuegbar)".into()
-                            } else {
-                                "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
-                            };
-                        }
+                        let (job_gen, job_id, job_cfg) = match in_flight {
+                            Some(job) => (job.generation, Some(job.identity), job.cfg),
+                            None => (
+                                self.fem_job_generation.wrapping_sub(1),
+                                None,
+                                self.workspaces.fem.fem_cfg.clone(),
+                            ),
+                        };
+                        let _ = self.deliver_fem_analysis_result(job_gen, job_id, job_cfg, *res);
                     } else {
-                        self.status_toast =
+                        let notice =
                             "Veraltetes FEM-Ergebnis verworfen (Bauteil zwischenzeitlich geaendert)"
-                                .into();
+                                .to_string();
+                        self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+                        self.status_toast = notice;
                     }
                 }
                 BackgroundResult::FemConvergence {
@@ -7222,7 +8074,14 @@ impl eframe::App for HainbuchCadApp {
                     if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
                         self.status_toast = arep.summary_de.clone();
                         if let Some(ref fres) = arep.final_result {
-                            self.workspaces.fem.apply_result(fres.clone());
+                            if let Some((_, live_id)) = self.live_fem_identity() {
+                                let cfg = self.workspaces.fem.fem_cfg.clone();
+                                self.workspaces.fem.apply_verified_result(
+                                    fres.clone(),
+                                    live_id,
+                                    cfg,
+                                );
+                            }
                         }
                         self.workspaces.fem.adaptive_conv = Some(*arep);
                     }
@@ -7239,7 +8098,9 @@ impl eframe::App for HainbuchCadApp {
                             .first()
                             .map(|m| format!("f1 = {:.2} Hz", m.frequency_hz))
                             .unwrap_or_default();
-                        self.workspaces.fem.apply_modal_result(mres);
+                        self.workspaces
+                            .fem
+                            .apply_modal_result_for_revision(mres, Some(mesh_revision));
                         self.status_toast = if ok {
                             format!("Modalanalyse abgeschlossen ({f1_msg} | 3D-Amplitude aktiv)")
                         } else {
@@ -7695,6 +8556,7 @@ impl eframe::App for HainbuchCadApp {
                         self.ctrl.refresh_provenance_hashes_after_visual_edit();
                         self.ctrl.dirty = true;
                         self.workspaces.optimize.force_resync();
+                        self.sync_fem_and_evidence_freshness();
                     }
                     self.status_toast = format!(
                         "Erscheinungsbild '{}' zugewiesen (Werkstoff: {})",
@@ -7738,8 +8600,13 @@ impl eframe::App for HainbuchCadApp {
             }
             TaskPaneAction::PdmSaveRevision { message, tag } => {
                 self.ctrl.commit_transaction();
-                if let Some(ref path) = self.ctrl.current_file {
-                    if let Err(e) = self.ctrl.doc.save_to_file(path) {
+                if let Some(path) = self.ctrl.current_file.clone() {
+                    let envelope = self.active_evidence_envelope();
+                    if let Err(e) = self
+                        .ctrl
+                        .doc
+                        .save_to_file_with_evidence(&path, envelope.as_ref())
+                    {
                         self.status_toast = format!("Speichern fehlgeschlagen: {e}");
                     } else {
                         self.ctrl.dirty = false;
@@ -7748,11 +8615,11 @@ impl eframe::App for HainbuchCadApp {
                         } else {
                             Some(tag.as_str())
                         };
-                        match commit_pdm_revision(path, &message, tag_opt) {
+                        match commit_pdm_revision(&path, &message, tag_opt) {
                             Ok(msg) => {
                                 self.status_toast = msg;
                                 self.task_pane.pdm_tag_name.clear();
-                                self.task_pane.pdm_status = inspect_pdm_for_file(path, 25);
+                                self.task_pane.pdm_status = inspect_pdm_for_file(&path, 25);
                             }
                             Err(e) => {
                                 self.task_pane.pdm_status.last_error = Some(e.clone());
@@ -7854,24 +8721,7 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             CenterMode::Parameters => {
-                // Capture pre-mutation snapshot BEFORE ui_parameters mutates ctrl.doc (fixes undo bug!)
-                let pre_edit_snapshot = self.ctrl.doc.clone();
-                let mut changed = false;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        changed = crate::workspaces::parameters::ui_parameters(
-                            &mut self.workspaces.parameters,
-                            ui,
-                            &mut self.ctrl.doc,
-                            &self.ctrl.resolved_parameters,
-                            self.tree_state.selected_feature,
-                        );
-                    });
-                });
-                if changed {
-                    self.ctrl.push_undo_snapshot(pre_edit_snapshot);
-                    self.ctrl.rebuild();
-                }
+                self.show_parameters_panel(ctx);
             }
             CenterMode::Assembly => {
                 let mut asm_act = AssemblyUiAction::None;
@@ -7972,256 +8822,7 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             CenterMode::Fem => {
-                let mut fem_act = FemAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        fem_act = crate::workspaces::fem::ui_fem(
-                            &mut self.workspaces.fem,
-                            ui,
-                            &self.ctrl.doc,
-                            self.ctrl.solid.is_some(),
-                            &self.ctrl.mesh,
-                            &self.ctrl.tnp_registry,
-                            &self.selection,
-                            self.worker.is_busy(),
-                            self.worker.active_label(),
-                            self.worker.progress_fraction(),
-                            &mut self.status_toast,
-                        );
-                    });
-                });
-                match fem_act {
-                    FemAction::None => {}
-                    FemAction::RunAnalysis => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            let bound_snapshot =
-                                if self.workspaces.fem.fem_cfg.material == self.ctrl.doc.material {
-                                    self.ctrl.capture_fem_snapshot()
-                                } else {
-                                    None
-                                };
-                            match self.worker.submit_fem_analysis(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                Some(self.ctrl.tnp_registry.clone()),
-                                bound_snapshot,
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "3D-FEM-Analyse im Hintergrund gestartet...".into();
-                                }
-                                Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunConvergence => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            match self.worker.submit_fem_convergence(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                vec![6, 9, 12],
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "Netzkonvergenz (6/9/12) im Hintergrund gestartet..."
-                                            .into();
-                                }
-                                Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunAdaptiveConvergence => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            match self.worker.submit_fem_adaptive_convergence(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                hainbuch_core::fem::AdaptiveConvergenceConfig::default(),
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "Adaptive FEM-Netzkonvergenz gestartet...".into();
-                                }
-                                Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunModal => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            match self.worker.submit_fem_modal(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                4,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "Modalanalyse (4 Eigenmoden) im Hintergrund gestartet..."
-                                            .into();
-                                }
-                                Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunThermal => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
-                            match self.worker.submit_fem_thermal(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                self.workspaces.fem.hot_temp_c,
-                                self.workspaces.fem.cold_temp_c,
-                                k,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "3D-Thermik-FEM im Hintergrund gestartet...".into();
-                                }
-                                Err(e) => self.status_toast = format!("Thermik-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunThermoMechanical => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
-                            let alpha = self.ctrl.doc.material.thermal_expansion_per_k();
-                            match self.worker.submit_fem_thermomechanical(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                self.workspaces.fem.hot_temp_c,
-                                self.workspaces.fem.cold_temp_c,
-                                self.workspaces.fem.ref_temp_c,
-                                k,
-                                alpha,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "Thermo-Mechanik-FEM im Hintergrund gestartet...".into();
-                                }
-                                Err(e) => {
-                                    self.status_toast = format!("Thermo-Mechanik-Startfehler: {e}")
-                                }
-                            }
-                        }
-                    }
-                    FemAction::RunElastoplastic => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            let et_mpa = self.ctrl.doc.material.youngs_modulus_mpa()
-                                * self.workspaces.fem.tangent_modulus_ratio;
-                            match self.worker.submit_fem_elastoplastic(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                et_mpa,
-                                self.workspaces.fem.num_load_steps,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "J2-Elastoplastizitaet-FEM im Hintergrund gestartet..."
-                                            .into();
-                                }
-                                Err(e) => {
-                                    self.status_toast =
-                                        format!("Elastoplastizitaet-Startfehler: {e}")
-                                }
-                            }
-                        }
-                    }
-                    FemAction::RunNlgeom => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            match self.worker.submit_fem_nlgeom(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                self.workspaces.fem.num_load_steps,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "NLGEOM (Grosse Verformung) im Hintergrund gestartet..."
-                                            .into();
-                                }
-                                Err(e) => self.status_toast = format!("NLGEOM-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::RunBuckling => {
-                        if let Some(ref solid) = self.ctrl.solid {
-                            match self.worker.submit_fem_buckling(
-                                self.ctrl.doc.name.clone(),
-                                self.ctrl.mesh_revision,
-                                solid,
-                                self.ctrl.mesh.clone(),
-                                self.ctrl.mass_props,
-                                self.workspaces.fem.fem_cfg.clone(),
-                                self.workspaces.fem.buckling_modes,
-                                Some(self.ctrl.tnp_registry.clone()),
-                            ) {
-                                Ok(()) => {
-                                    self.status_toast =
-                                        "Eigenwert-Beulanalyse im Hintergrund gestartet...".into();
-                                }
-                                Err(e) => self.status_toast = format!("Beulen-Startfehler: {e}"),
-                            }
-                        }
-                    }
-                    FemAction::CancelWorker => {
-                        self.worker.cancel_current();
-                        self.status_toast = "Hintergrund-FEM-Auftrag abgebrochen".into();
-                    }
-                    FemAction::OpenHeatmapIn3D => {
-                        self.section.enabled = false;
-                        self.center_mode = CenterMode::Viewport3D;
-                        self.ribbon_tab = RibbonTab::Features;
-                        self.status_toast = if self.workspaces.fem.show_modal_in_3d {
-                            format!(
-                                "3D Modal-Amplitude (Mode {}) im Viewport aktiviert",
-                                self.workspaces.fem.selected_modal_mode + 1
-                            )
-                        } else {
-                            "3D FEM Von-Mises Heatmap im Viewport aktiviert".into()
-                        };
-                    }
-                    FemAction::OpenCalculixLab => {
-                        self.center_mode = CenterMode::CalculixLab;
-                        self.ribbon_tab = RibbonTab::Engineering;
-                        self.status_toast = "CalculiX & 360-Grad Toleranz-Lab geoeffnet".into();
-                    }
-                }
+                self.show_fem_panel(ctx);
             }
             CenterMode::Metrology => {
                 let datum_a_hint = self
@@ -8371,18 +8972,7 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             CenterMode::Optimize => {
-                let mut opt_act = OptimizeAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        opt_act = crate::workspaces::optimize::ui_optimize_lab(
-                            &mut self.workspaces.optimize,
-                            ui,
-                            &self.ctrl,
-                            self.workspaces.calculix_lab.scan_report.as_ref(),
-                        );
-                    });
-                });
-                self.handle_optimize_action(ctx, opt_act);
+                self.show_optimize_panel(ctx);
             }
             CenterMode::Cam => {
                 let mut open_3d_cam = false;
@@ -8486,6 +9076,17 @@ impl eframe::App for HainbuchCadApp {
                     }
                 }
             }
+        }
+
+        // Guarantee FEM freshness & Evidence Graph sync after ANY document/material/feature edit
+        // from any panel, dialog, gizmo, sketch, or repair path on this frame.
+        let current_watermark = (
+            self.ctrl.mesh_revision,
+            self.ctrl.doc.material,
+            self.ctrl.geometry_stale,
+        );
+        if current_watermark != self.last_fem_sync_watermark {
+            self.sync_fem_and_evidence_freshness();
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
@@ -10408,6 +11009,1316 @@ mod tests {
             .geom_tolerances
             .iter()
             .any(|g| g.material_requirement == "M"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Shared test helper: collects every painted text string & screen rect from an `egui::FullOutput`.
+    fn collect_painted_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::epaint::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    acc.push((ts.galley.text().to_string(), rect));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    fn click_raw_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn find_param_edit_rect(out: &egui::FullOutput, param_name: &str) -> egui::Rect {
+        let texts = collect_painted_texts(out);
+        let label_rect = texts
+            .iter()
+            .find(|(t, _)| t == param_name)
+            .unwrap_or_else(|| panic!("parameter label '{param_name}' not found in UI"))
+            .1;
+        // The TextEdit sits in the second column right next to the parameter name on the same row.
+        let mut row_candidates: Vec<(f32, egui::Rect)> = texts
+            .iter()
+            .filter(|(t, r)| {
+                t != param_name
+                    && r.left() > label_rect.right() - 2.0
+                    && (r.center().y - label_rect.center().y).abs() < 12.0
+            })
+            .map(|(_, r)| (r.left(), *r))
+            .collect();
+        row_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        row_candidates
+            .first()
+            .unwrap_or_else(|| panic!("TextEdit for '{param_name}' not found on row"))
+            .1
+    }
+
+    fn find_param_delete_rect(out: &egui::FullOutput, param_name: &str) -> egui::Rect {
+        let texts = collect_painted_texts(out);
+        let label_rect = texts
+            .iter()
+            .find(|(t, _)| t == param_name)
+            .unwrap_or_else(|| panic!("parameter label '{param_name}' not found"))
+            .1;
+        texts
+            .iter()
+            .find(|(t, r)| t == "X" && (r.center().y - label_rect.center().y).abs() < 12.0)
+            .unwrap_or_else(|| panic!("delete button 'X' for '{param_name}' not found"))
+            .1
+    }
+
+    fn find_button_rect(out: &egui::FullOutput, label: &str) -> egui::Rect {
+        let texts = collect_painted_texts(out);
+        texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("button '{label}' not found in painted UI"))
+            .1
+    }
+
+    fn drive_multiframe_param_edit(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        param_name: &str,
+        chars: &[&str],
+        finish_mode: &str, // "enter" | "blur" | "escape"
+    ) -> (Vec<String>, egui::FullOutput) {
+        let out0 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        let edit_pos = find_param_edit_rect(&out0, param_name).center();
+
+        // Frame 1: click to focus
+        let _ = ctx.run(click_raw_input(edit_pos), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+
+        // Frames 2..: select-all on first char, then type one char per frame, checking doc stays untouched!
+        let mut live_doc_exprs_during_typing = Vec::new();
+        for (idx, ch) in chars.iter().enumerate() {
+            let mut raw = egui::RawInput::default();
+            if idx == 0 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+            }
+            raw.events.push(egui::Event::Text((*ch).to_string()));
+            let _ = ctx.run(raw, |ctx| {
+                app.show_parameters_panel(ctx);
+            });
+            let cur_expr = app
+                .ctrl
+                .doc
+                .parameters
+                .iter()
+                .find(|p| p.name == param_name)
+                .map(|p| p.expr.clone())
+                .unwrap_or_default();
+            live_doc_exprs_during_typing.push(cur_expr);
+        }
+
+        // Final frame: Enter, Blur (click outside), or Escape
+        let final_raw = match finish_mode {
+            "enter" => {
+                let mut raw = egui::RawInput::default();
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                raw
+            }
+            "escape" => {
+                let mut raw = egui::RawInput::default();
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                raw
+            }
+            "blur" => click_raw_input(egui::pos2(600.0, 500.0)),
+            other => panic!("unsupported finish_mode: {other}"),
+        };
+        let out_final = ctx.run(final_raw, |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        // Run one extra paint pass so any post-action inline error banner / synced draft renders cleanly
+        let out_settled = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        let _ = out_final;
+        (live_doc_exprs_during_typing, out_settled)
+    }
+
+    #[test]
+    fn p1_multiframe_egui_parameters_transactional_edit_undo_redo_noop_escape_and_validation() {
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.center_mode = CenterMode::Parameters;
+        app.tree_state.selected_feature = Some(2); // Austragen1 (ExtrudeBoss)
+
+        let bbox_y =
+            |a: &HainbuchCadApp| a.ctrl.mass_props.bbox_max[1] - a.ctrl.mass_props.bbox_min[1];
+        let param_expr = |a: &HainbuchCadApp, name: &str| {
+            a.ctrl
+                .doc
+                .parameters
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.expr.clone())
+        };
+
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("18"));
+        assert!((bbox_y(&app) - 46.0).abs() < 1e-3);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+
+        // 1. Multi-frame typing 18 -> 20 + Enter: ZERO live doc mutation while typing, ONE atomic Undo!
+        let (during_typing, _out) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert_eq!(
+            during_typing,
+            vec!["18".to_string(), "18".to_string()],
+            "doc.parameters must NEVER mutate live per keystroke"
+        );
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("20"));
+        assert!((bbox_y(&app) - 48.0).abs() < 1e-3);
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+        assert_eq!(app.tree_state.selected_feature, Some(2));
+
+        // 2. Undo restores 18 mm & bbox_y = 46.0 mm; Redo restores 20 mm & bbox_y = 48.0 mm!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("18"));
+        assert!((bbox_y(&app) - 46.0).abs() < 1e-3);
+        assert_eq!(
+            app.workspaces
+                .parameters
+                .expr_drafts
+                .get("Flansch_H")
+                .map(String::as_str),
+            Some("18")
+        );
+
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("20"));
+        assert!((bbox_y(&app) - 48.0).abs() < 1e-3);
+        assert_eq!(
+            app.workspaces
+                .parameters
+                .expr_drafts
+                .get("Flansch_H")
+                .map(String::as_str),
+            Some("20")
+        );
+
+        // 3. Multi-frame typing 20 -> 19 via Blur (click outside): ONE atomic Undo!
+        let (during_blur, _) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["1", "9"], "blur");
+        assert_eq!(during_blur, vec!["20".to_string(), "20".to_string()]);
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("19"));
+        assert!((bbox_y(&app) - 47.0).abs() < 1e-3);
+        assert_eq!(app.ctrl.undo_labels.len(), 2);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("20"));
+        assert!((bbox_y(&app) - 48.0).abs() < 1e-3);
+
+        // 4. No-op focus/blur: ZERO undo entry, ZERO rebuild!
+        let undo_before_noop = app.ctrl.undo_labels.len();
+        let rev_before_noop = app.ctrl.mesh_revision;
+        let out_noop0 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let edit_pos = find_param_edit_rect(&out_noop0, "Flansch_H").center();
+        let _ = ctx.run(click_raw_input(edit_pos), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let _ = ctx.run(click_raw_input(egui::pos2(600.0, 500.0)), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before_noop,
+            "No-op focus/blur must push ZERO undo entries"
+        );
+        assert_eq!(
+            app.ctrl.mesh_revision, rev_before_noop,
+            "No-op focus/blur must trigger ZERO rebuilds"
+        );
+
+        // 5. Escape while editing cancels draft immediately -> ZERO doc mutation, ZERO undo, ZERO rebuild!
+        let undo_before_esc = app.ctrl.undo_labels.len();
+        let rev_before_esc = app.ctrl.mesh_revision;
+        let (during_esc, _) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["9", "9"], "escape");
+        assert_eq!(during_esc, vec!["20".to_string(), "20".to_string()]);
+        assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("20"));
+        assert_eq!(
+            app.workspaces
+                .parameters
+                .expr_drafts
+                .get("Flansch_H")
+                .map(String::as_str),
+            Some("20"),
+            "Escape must revert draft back to committed doc value"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_esc);
+        assert_eq!(app.ctrl.mesh_revision, rev_before_esc);
+
+        // 6. Invalid expressions (cycle, division by zero, unknown symbol, syntax error):
+        //    rejected atomically with inline red error + toast; doc, undo, mesh, selected_feature untouched!
+        for bad_expr in ["Flansch_H + 1", "1 / 0", "Unbekannt_Var + 5", "20 + *"] {
+            let undo_before = app.ctrl.undo_labels.len();
+            let rev_before = app.ctrl.mesh_revision;
+            let (_, out_err) =
+                drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &[bad_expr], "enter");
+            let painted: Vec<String> = collect_painted_texts(&out_err)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(
+                app.workspaces.parameters.last_error.is_some(),
+                "bad expr '{bad_expr}' must set inline last_error"
+            );
+            assert!(
+                painted.iter().any(|t| t.contains("Validierungsfehler")),
+                "bad expr '{bad_expr}' must display inline validation error banner"
+            );
+            assert!(
+                app.status_toast.contains("Parameter-Fehler"),
+                "bad expr '{bad_expr}' must surface status toast, got: {}",
+                app.status_toast
+            );
+            assert_eq!(param_expr(&app, "Flansch_H").as_deref(), Some("20"));
+            assert_eq!(app.ctrl.undo_labels.len(), undo_before);
+            assert_eq!(app.ctrl.mesh_revision, rev_before);
+            assert_eq!(app.tree_state.selected_feature, Some(2));
+        }
+        // Clicking "Entwurf verwerfen" clears error and restores draft to "20"
+        let out_err_panel = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        let revert_pos = find_button_rect(&out_err_panel, "Entwurf verwerfen").center();
+        let _ = ctx.run(click_raw_input(revert_pos), |ctx| {
+            app.show_parameters_panel(ctx);
+        });
+        assert!(app.workspaces.parameters.last_error.is_none());
+        assert_eq!(
+            app.workspaces
+                .parameters
+                .expr_drafts
+                .get("Flansch_H")
+                .map(String::as_str),
+            Some("20")
+        );
+
+        // 7. Add Parameter (+ Parameter): reject duplicate cleanly, accept valid, Undo/Redo cleanly!
+        let undo_before_dup = app.ctrl.undo_labels.len();
+        app.workspaces.parameters.new_param_name = "Flansch_H".into();
+        app.workspaces.parameters.new_param_expr = "25".into();
+        let out_p = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let add_pos = find_button_rect(&out_p, "+ Parameter").center();
+        let _ = ctx.run(click_raw_input(add_pos), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_some());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_dup);
+
+        app.workspaces.parameters.new_param_name = "Hilfs_Mass".into();
+        app.workspaces.parameters.new_param_expr = "Flansch_D * 0.25".into();
+        let out_p2 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let add_pos2 = find_button_rect(&out_p2, "+ Parameter").center();
+        let _ = ctx.run(click_raw_input(add_pos2), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_none());
+        assert!((app.ctrl.resolved_parameters["Hilfs_Mass"] - 27.5).abs() < 1e-6);
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_dup + 1);
+
+        // Referenced parameter 'Flansch_H' cannot be deleted while bound to features
+        let undo_before_del_ref = app.ctrl.undo_labels.len();
+        let out_p3 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let del_flansch = find_param_delete_rect(&out_p3, "Flansch_H").center();
+        let _ = ctx.run(click_raw_input(del_flansch), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_some());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_del_ref);
+        assert!(param_expr(&app, "Flansch_H").is_some());
+
+        // Unused parameter 'Hilfs_Mass' deletes atomically & Undo/Redo restores/deletes it!
+        let out_p4 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let del_hilfs = find_param_delete_rect(&out_p4, "Hilfs_Mass").center();
+        let _ = ctx.run(click_raw_input(del_hilfs), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(param_expr(&app, "Hilfs_Mass").is_none());
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            param_expr(&app, "Hilfs_Mass").as_deref(),
+            Some("Flansch_D * 0.25")
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!(param_expr(&app, "Hilfs_Mass").is_none());
+
+        // 8. Broken equation binding rejected atomically (invalid field 'thickness_mm' on ExtrudeBoss #2
+        //    and unknown-symbol equation); valid binding succeeds and reverses on Undo!
+        let binds_before = app.ctrl.doc.parameter_bindings.len();
+        let undo_before_bind = app.ctrl.undo_labels.len();
+        app.tree_state.selected_feature = Some(2);
+        app.workspaces.parameters.bind_field = "thickness_mm".into();
+        app.workspaces.parameters.bind_expr = "Flansch_H".into();
+        let out_b1 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let bind_pos = find_button_rect(&out_b1, "Binden").center();
+        let _ = ctx.run(click_raw_input(bind_pos), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_some());
+        assert_eq!(app.ctrl.doc.parameter_bindings.len(), binds_before);
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_bind);
+
+        app.workspaces.parameters.bind_field = "depth_mm".into();
+        app.workspaces.parameters.bind_expr = "Fehlende_Var * 2".into();
+        let out_b2 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let bind_pos2 = find_button_rect(&out_b2, "Binden").center();
+        let _ = ctx.run(click_raw_input(bind_pos2), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_some());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_bind);
+
+        app.workspaces.parameters.bind_field = "depth_mm".into();
+        app.workspaces.parameters.bind_expr = "Flansch_H + 0".into();
+        let out_b3 = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        let bind_pos3 = find_button_rect(&out_b3, "Binden").center();
+        let _ = ctx.run(click_raw_input(bind_pos3), |ctx| {
+            app.show_parameters_panel(ctx)
+        });
+        assert!(app.workspaces.parameters.last_error.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_bind + 1);
+        assert!(app
+            .ctrl
+            .doc
+            .parameter_bindings
+            .iter()
+            .any(|b| b.feature_id == 2 && b.field == "depth_mm" && b.expr == "Flansch_H + 0"));
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(app
+            .ctrl
+            .doc
+            .parameter_bindings
+            .iter()
+            .any(|b| b.feature_id == 2 && b.field == "depth_mm" && b.expr == "Flansch_H"));
+    }
+
+    #[test]
+    fn p2_fem_stale_safety_all_drift_causes_overlay_clear_and_job_generation_race_guard() {
+        use crate::workspaces::fem::FemDriftCause;
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::evidence::{EvidenceStatus, NODE_STRUCTURAL_FEM};
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.workspaces.optimize.workholding_req.operating_rpm =
+            hainbuch_core::engineering::Rpm(100.0);
+
+        let base_cfg = hainbuch_core::fem::FemConfig {
+            grid_resolution: 6,
+            fixed_side: hainbuch_core::fem::BoundarySide::BottomY,
+            load_side: hainbuch_core::fem::BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: app.ctrl.doc.material,
+            mesher: hainbuch_core::fem::FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = base_cfg.clone();
+
+        // Solve 18 mm bound FEM (Job A, generation 1) and deliver cleanly
+        app.fem_job_generation = 1;
+        let (_, id_18) = app.live_fem_identity().expect("live id 18");
+        let snap_18 = app.ctrl.capture_fem_snapshot().expect("snap 18");
+        let fem_18 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_18,
+            &base_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("fem 18");
+        assert!(app.deliver_fem_analysis_result(
+            1,
+            Some(id_18.clone()),
+            base_cfg.clone(),
+            fem_18.clone()
+        ));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert!(app
+            .workspaces
+            .fem
+            .is_overlay_fresh_for_viewport(app.ctrl.mesh_revision));
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+
+        // 1. Load-only edit WITHOUT remesh -> IMMEDIATELY Stale (LoadOrBoundaryCondition), overlay cleared!
+        app.workspaces.fem.fem_cfg.force_n[0] = 6500.0;
+        let out_load = ctx.run(egui::RawInput::default(), |ctx| app.show_fem_panel(ctx));
+        let texts_load: Vec<String> = collect_painted_texts(&out_load)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::LoadOrBoundaryCondition));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(app.workspaces.fem.cached_vertex_stress.is_none());
+        assert!(!app
+            .workspaces
+            .fem
+            .is_overlay_fresh_for_viewport(app.ctrl.mesh_revision));
+        assert!(texts_load.iter().any(|t| t.contains("STALE / VERALTET")));
+        assert!(!texts_load
+            .iter()
+            .any(|t| t.contains("AKTUELL & VERIFIZIERT")));
+        // Sync evidence graph for mutated load -> NODE_STRUCTURAL_FEM Stale & release_allowed false!
+        app.sync_fem_and_evidence_freshness();
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale)
+        );
+        assert!(
+            !app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+
+        // Late Result A with current gen but mismatched live load config MUST be rejected!
+        assert!(
+            !app.deliver_fem_analysis_result(
+                app.fem_job_generation,
+                Some(id_18.clone()),
+                base_cfg.clone(),
+                fem_18.clone()
+            ),
+            "late FEM result with stale load/BC identity must be discarded"
+        );
+        assert!(app.workspaces.fem.freshness.is_stale());
+
+        // Restore load & verify mesh-config-only edit WITHOUT remesh -> IMMEDIATELY Stale (MeshConfiguration)!
+        app.workspaces.fem.fem_cfg = base_cfg.clone();
+        app.sync_fem_and_evidence_freshness();
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        app.workspaces.fem.fem_cfg.grid_resolution = 8;
+        app.sync_fem_and_evidence_freshness();
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::MeshConfiguration));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale)
+        );
+
+        // Restore mesh config & verify material-only edit WITHOUT remesh -> IMMEDIATELY Stale (Material)!
+        app.workspaces.fem.fem_cfg = base_cfg.clone();
+        app.sync_fem_and_evidence_freshness();
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        app.ctrl.doc.material = hainbuch_core::MaterialKind::TitaniumTi6Al4V;
+        app.handle_ribbon_action(&ctx, RibbonAction::MaterialChanged);
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::Material));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(
+            !app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+
+        // Restore material & verify cancellation -> IMMEDIATELY Stale (Cancelled), bumps job_generation!
+        app.ctrl.doc.material = hainbuch_core::MaterialKind::AlloySteel42CrMo4;
+        app.handle_ribbon_action(&ctx, RibbonAction::MaterialChanged);
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        let gen_before_cancel = app.fem_job_generation;
+        app.fem_job_generation = app.fem_job_generation.wrapping_add(1).max(1);
+        app.workspaces.fem.mark_cancelled();
+        app.sync_fem_and_evidence_freshness();
+        assert!(app.fem_job_generation > gen_before_cancel);
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::Cancelled));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(
+            !app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+
+        // 2. Explicit Late-Arrival Race Guard (Job A on 18 mm arrives AFTER edit 18 -> 20 & Job B on 20 mm!)
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".into(),
+            new_expr: "20".into(),
+        }));
+        app.workspaces.fem.last_job_cancelled = false;
+        app.fem_job_generation = 2;
+        let (_, id_20) = app.live_fem_identity().expect("live id 20");
+        assert_ne!(id_20.model_revision_sha256, id_18.model_revision_sha256);
+        let snap_20 = app.ctrl.capture_fem_snapshot().expect("snap 20");
+        let fem_20 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_20,
+            &base_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("fem 20");
+        let cert_20 = fem_20
+            .integrity
+            .as_ref()
+            .expect("cert 20")
+            .certificate_sha256
+            .clone();
+        assert!(app.deliver_fem_analysis_result(2, Some(id_20.clone()), base_cfg.clone(), fem_20));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+
+        // Deliver late Result A (gen = 1, id_18, fem_18) AFTER state B (gen = 2, 20 mm) is installed!
+        assert!(
+            !app.deliver_fem_analysis_result(1, Some(id_18), base_cfg, fem_18),
+            "late Result A (gen 1) MUST NEVER overwrite Job B (gen 2) state"
+        );
+        assert_eq!(
+            app.workspaces
+                .fem
+                .fem_out
+                .as_ref()
+                .and_then(|r| r.integrity.as_ref())
+                .map(|c| c.certificate_sha256.as_str()),
+            Some(cert_20.as_str()),
+            "active FEM result must remain Job B (20 mm) untouched"
+        );
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app
+            .workspaces
+            .fem
+            .last_discarded_stale_job_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("verworfen")));
+    }
+
+    #[test]
+    fn p3_full_manual_desktop_design_to_evidence_dn110_18mm_to_20mm_tet10_roundtrip() {
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::evidence::{
+            ContentHash, EvidenceStatus, ValidationLevel, ValidationPolicy, NODE_STRUCTURAL_FEM,
+        };
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+
+        // 1. Load built-in template copy `sample_hainbuch_flange()` via exact Desktop Ribbon path
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        assert_eq!(app.ctrl.doc.name, "Hainbuch_Spannflansch_DN110");
+        assert_eq!(app.ctrl.doc.features.len(), 10);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+        assert!((app.ctrl.resolved_parameters["Verrundung_R"] - 1.0).abs() < 1e-9);
+        let bbox_y_18 = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        assert!((bbox_y_18 - 46.0).abs() < 1e-3, "18 mm bbox_y={bbox_y_18}");
+        // Verify equivalent geometric face roles on 18 mm (BottomY Y=0 mounting cap, TopY Y=46 hub cap)
+        let has_bottom_18 = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .any(|f| f.is_planar && f.normal[1] < -0.95 && f.centroid[1].abs() < 0.5);
+        let has_top_18 = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .any(|f| f.is_planar && f.normal[1] > 0.95 && (f.centroid[1] - 46.0).abs() < 0.5);
+        assert!(
+            has_bottom_18 && has_top_18,
+            "18 mm BottomY/TopY caps must exist"
+        );
+
+        // Declared low-speed screening scenario (identical to core lab: 30 rpm, standard wall/TIR/solid workpiece)
+        // & ConceptDesign policy so unmodified single-keyway flange can prove release_allowed: true -> false -> true,
+        // while IndustrialRelease remains strictly blocked with VALIDATION_LEVEL_TOO_LOW as negative control!
+        let set_screening_scenario = |a: &mut HainbuchCadApp| {
+            a.workspaces.optimize.workholding_req.operating_rpm =
+                hainbuch_core::engineering::Rpm(30.0);
+            a.workspaces.optimize.workholding_req.max_runout_um = 18.0;
+            a.workspaces.optimize.workholding_req.min_wall_thickness_mm =
+                hainbuch_core::engineering::LengthMm(2.0);
+            a.workspaces.optimize.workholding_req.workpiece_id =
+                hainbuch_core::engineering::LengthMm(0.0);
+            a.workspaces.optimize.workholding_req.delta_temp_k =
+                hainbuch_core::engineering::TemperatureDeltaK(15.0);
+            a.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        };
+        set_screening_scenario(&mut app);
+
+        // 2. Configure & run live conformal Tet10 FEM on 18 mm (HAINBUCH_REQUIRE_GMSH=1)
+        let declared_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::ConformalTet10Gmsh,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = declared_cfg.clone();
+        app.fem_job_generation = 1;
+        let (_, id_18) = app.live_fem_identity().expect("live id 18");
+        let snap_18 = app.ctrl.capture_fem_snapshot().expect("snap 18");
+        let fem_18 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_18,
+            &declared_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("live Tet10 FEM 18 mm");
+        assert_eq!(fem_18.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(
+            1,
+            Some(id_18.clone()),
+            declared_cfg.clone(),
+            fem_18.clone()
+        ));
+
+        let cert_18 = fem_18.integrity.as_ref().expect("v3 cert 18");
+        let t10_18 = cert_18
+            .tet10_jacobian_cert
+            .as_ref()
+            .expect("Tet10 Bernstein cert 18");
+        assert!(t10_18.all_certified_positive());
+        assert_eq!(t10_18.certified_inverted_elements, 0);
+        assert_eq!(t10_18.inconclusive_elements, 0);
+        assert!(t10_18.min_bernstein_lb > 0.0);
+
+        let eg_18 = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("evidence graph 18");
+        let h18 = eg_18.model_hash.clone();
+        let node_18 = eg_18
+            .nodes
+            .get(NODE_STRUCTURAL_FEM)
+            .expect("NODE_STRUCTURAL_FEM 18");
+        assert_eq!(node_18.status, EvidenceStatus::Valid);
+        assert_eq!(node_18.validation, ValidationLevel::NumericalSimulation);
+        let dec_18 = app
+            .workspaces
+            .optimize
+            .release_decision
+            .as_ref()
+            .expect("concept decision 18");
+        assert!(
+            dec_18.release_allowed,
+            "18 mm concept_design release must be allowed; verdict={:?} violations={:?} limiting={:?}",
+            eg_18.overall_verdict,
+            dec_18.policy_report.violations,
+            eg_18.limiting_factors
+        );
+        // Negative control: IndustrialRelease MUST stay blocked with VALIDATION_LEVEL_TOO_LOW!
+        let ind_18 = eg_18.evaluate_release(&ValidationPolicy::industrial_release());
+        assert!(!ind_18.release_allowed);
+        assert!(ind_18
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "VALIDATION_LEVEL_TOO_LOW"));
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert!(app
+            .workspaces
+            .fem
+            .is_overlay_fresh_for_viewport(app.ctrl.mesh_revision));
+
+        // Verify ui_fem and ui_optimize_lab render Bernstein cert, hashes, NumericalSimulation notice
+        let out_fem_18 = ctx.run(egui::RawInput::default(), |ctx| app.show_fem_panel(ctx));
+        let fem_texts_18: Vec<String> = collect_painted_texts(&out_fem_18)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(fem_texts_18
+            .iter()
+            .any(|t| t.contains("AKTUELL & VERIFIZIERT")));
+        assert!(fem_texts_18
+            .iter()
+            .any(|t| t.contains("Tet10 Bernstein-Zertifikat")));
+        assert!(fem_texts_18
+            .iter()
+            .any(|t| t.contains("ValidationLevel::NumericalSimulation")));
+        assert!(!fem_texts_18.iter().any(|t| t.contains("STALE / VERALTET")));
+
+        let vol_18 = app.ctrl.mass_props.volume_mm3;
+        let mass_kg_18 = app.ctrl.mass_grams / 1000.0;
+        eprintln!(
+            "[CYCLE11_DESKTOP_18MM] model_hash={} brep={} bc={} vol_mesh={} cert={} vol_mm3={:.3} mass_kg={:.5} bbox_y={:.3} elems={} nodes={} dofs={} bernstein={}/{}/{} min_lb={:.4e} max_disp_mm={:.6} max_vm_mpa={:.3} min_sf={:.3} force_eq={:.3e} moment_eq={:.3e} meshing_ms={:.1} solve_ms={:.1} elapsed_ms={:.1}",
+            &h18.0[..12],
+            &cert_18.brep_solid_sha256[..12],
+            &cert_18.bc_provenance_sha256[..12],
+            &cert_18.volume_mesh_sha256.as_deref().unwrap_or("-")[..12],
+            &cert_18.certificate_sha256[..12],
+            vol_18,
+            mass_kg_18,
+            bbox_y_18,
+            fem_18.num_elements,
+            fem_18.num_nodes,
+            fem_18.num_dofs,
+            t10_18.certified_positive_elements,
+            t10_18.certified_inverted_elements,
+            t10_18.inconclusive_elements,
+            t10_18.min_bernstein_lb,
+            fem_18.max_displacement_mm,
+            fem_18.max_von_mises_mpa,
+            fem_18.min_safety_factor,
+            fem_18.equilibrium_error_rel,
+            fem_18.moment_equilibrium_error_rel,
+            fem_18.meshing_ms,
+            fem_18.solve_ms,
+            fem_18.elapsed_ms,
+        );
+
+        // 3. Open CenterMode::Parameters & drive REAL multi-frame egui typing Flansch_H: 18 -> 20 + Enter!
+        app.center_mode = CenterMode::Parameters;
+        let (during_typing, _) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert_eq!(during_typing, vec!["18".to_string(), "18".to_string()]);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        let bbox_y_20 = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        assert!((bbox_y_20 - 48.0).abs() < 1e-3, "20 mm bbox_y={bbox_y_20}");
+        // Verify equivalent geometric face roles on 20 mm (BottomY Y=0 mounting cap, TopY Y=48 hub cap)
+        let has_bottom_20 = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .any(|f| f.is_planar && f.normal[1] < -0.95 && f.centroid[1].abs() < 0.5);
+        let has_top_20 = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .any(|f| f.is_planar && f.normal[1] > 0.95 && (f.centroid[1] - 48.0).abs() < 0.5);
+        assert!(
+            has_bottom_20 && has_top_20,
+            "20 mm BottomY/TopY caps must exist"
+        );
+
+        // IMMEDIATELY STALE in BOTH ui_fem and ui_optimize_lab, 3D stress overlay disabled, release_allowed == false!
+        assert!(app.workspaces.fem.freshness.is_stale());
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(app.workspaces.fem.cached_vertex_stress.is_none());
+        assert!(!app
+            .workspaces
+            .fem
+            .is_overlay_fresh_for_viewport(app.ctrl.mesh_revision));
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale)
+        );
+        assert!(
+            !app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+        assert!(
+            !app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+
+        let out_fem_stale = ctx.run(egui::RawInput::default(), |ctx| app.show_fem_panel(ctx));
+        let fem_stale_texts: Vec<String> = collect_painted_texts(&out_fem_stale)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(fem_stale_texts
+            .iter()
+            .any(|t| t.contains("STALE / VERALTET")));
+        assert!(!fem_stale_texts
+            .iter()
+            .any(|t| t.contains("AKTUELL & VERIFIZIERT")));
+        assert!(!fem_stale_texts
+            .iter()
+            .any(|t| t.contains("Pre-Solve dokumentgebunden (aktuell)")));
+
+        let out_opt_stale = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+        let opt_stale_texts: Vec<String> = collect_painted_texts(&out_opt_stale)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(opt_stale_texts
+            .iter()
+            .any(|t| t.contains("STALE / VERALTET")));
+
+        // 4. Fresh live Tet10 FEM on 20 mm under IDENTICAL declared load-case/material/mesh config
+        app.fem_job_generation = 2;
+        let (_, id_20) = app.live_fem_identity().expect("live id 20");
+        let snap_20 = app.ctrl.capture_fem_snapshot().expect("snap 20");
+        let fem_20 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_20,
+            &declared_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("live Tet10 FEM 20 mm");
+        assert_eq!(fem_20.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(
+            2,
+            Some(id_20.clone()),
+            declared_cfg.clone(),
+            fem_20.clone()
+        ));
+
+        let cert_20 = fem_20.integrity.as_ref().expect("v3 cert 20");
+        let t10_20 = cert_20
+            .tet10_jacobian_cert
+            .as_ref()
+            .expect("Tet10 Bernstein cert 20");
+        assert!(t10_20.all_certified_positive());
+        assert_eq!(t10_20.certified_inverted_elements, 0);
+        assert_eq!(t10_20.inconclusive_elements, 0);
+
+        let eg_20 = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("evidence graph 20");
+        let h20 = eg_20.model_hash.clone();
+        assert_ne!(h20, h18, "20 mm model hash must differ from 18 mm");
+        assert_ne!(cert_20.brep_solid_sha256, cert_18.brep_solid_sha256);
+        assert_eq!(
+            eg_20.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert!(
+            app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .expect("concept decision 20")
+                .release_allowed
+        );
+        let ind_20 = eg_20.evaluate_release(&ValidationPolicy::industrial_release());
+        assert!(!ind_20.release_allowed);
+        assert!(ind_20
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "VALIDATION_LEVEL_TOO_LOW"));
+        assert!(app.workspaces.fem.show_3d_heatmap);
+
+        let vol_20 = app.ctrl.mass_props.volume_mm3;
+        let mass_kg_20 = app.ctrl.mass_grams / 1000.0;
+        assert!(mass_kg_20 > mass_kg_18);
+        eprintln!(
+            "[CYCLE11_DESKTOP_20MM] model_hash={} brep={} bc={} vol_mesh={} cert={} vol_mm3={:.3} mass_kg={:.5} bbox_y={:.3} elems={} nodes={} dofs={} bernstein={}/{}/{} min_lb={:.4e} max_disp_mm={:.6} max_vm_mpa={:.3} min_sf={:.3} force_eq={:.3e} moment_eq={:.3e} meshing_ms={:.1} solve_ms={:.1} elapsed_ms={:.1}",
+            &h20.0[..12],
+            &cert_20.brep_solid_sha256[..12],
+            &cert_20.bc_provenance_sha256[..12],
+            &cert_20.volume_mesh_sha256.as_deref().unwrap_or("-")[..12],
+            &cert_20.certificate_sha256[..12],
+            vol_20,
+            mass_kg_20,
+            bbox_y_20,
+            fem_20.num_elements,
+            fem_20.num_nodes,
+            fem_20.num_dofs,
+            t10_20.certified_positive_elements,
+            t10_20.certified_inverted_elements,
+            t10_20.inconclusive_elements,
+            t10_20.min_bernstein_lb,
+            fem_20.max_displacement_mm,
+            fem_20.max_von_mises_mpa,
+            fem_20.min_safety_factor,
+            fem_20.equilibrium_error_rel,
+            fem_20.moment_equilibrium_error_rel,
+            fem_20.meshing_ms,
+            fem_20.solve_ms,
+            fem_20.elapsed_ms,
+        );
+
+        // 5a. Cold Save & Reopen .hcad (20 mm) + Zero Self-Invalidation + Tamper Negatives!
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle11_desktop_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hcad_path = tmp.join("dn110_20mm.hcad");
+        let hcproj_path = tmp.join("dn110_20mm.hcproj");
+
+        let doc_hash_before_save = ContentHash::from_json(&app.ctrl.doc);
+        app.save_hcad_to_path(&hcad_path).expect("save hcad");
+        app.save_hcproj_to_path(&hcproj_path).expect("save hcproj");
+
+        // Reopen .hcad in a fresh app instance (switch away / cold reopen!)
+        let mut app_hcad = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        set_screening_scenario(&mut app_hcad);
+        app_hcad.open_part_or_project_path(&hcad_path);
+        assert_eq!(
+            ContentHash::from_json(&app_hcad.ctrl.doc),
+            doc_hash_before_save,
+            "reopened .hcad ContentHash must match pre-save (doc={}, toast={})",
+            app_hcad.ctrl.doc.name,
+            app_hcad.status_toast
+        );
+        assert!(app_hcad.workspaces.fem.freshness.is_current_verified());
+        let eg_hcad = app_hcad
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("restored hcad evidence graph");
+        assert_eq!(eg_hcad.model_hash, h20);
+        assert!(eg_hcad.verify_certificate_integrity());
+        assert_eq!(
+            eg_hcad.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert!(
+            app_hcad
+                .workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+
+        // Tamper .hcad geometry on disk ("Flansch_H": "20" -> "21") WITHOUT perturbing envelope floats
+        // -> envelope stays intact, and reopened model MUST fail closed to Stale!
+        let tampered_geom_path = tmp.join("dn110_tampered_geom.hcad");
+        let raw_hcad = std::fs::read_to_string(&hcad_path).expect("read hcad");
+        let env_pos = raw_hcad
+            .find("\"hainbuch_evidence_envelope\"")
+            .expect("envelope key in saved .hcad");
+        let (doc_part, env_part) = raw_hcad.split_at(env_pos);
+        let tampered_doc_part = doc_part.replacen("\"expr\": \"20\"", "\"expr\": \"21\"", 1);
+        assert_ne!(
+            tampered_doc_part, doc_part,
+            "Flansch_H expr must be mutated in saved .hcad prefix"
+        );
+        std::fs::write(
+            &tampered_geom_path,
+            format!("{tampered_doc_part}{env_part}"),
+        )
+        .expect("write tampered geom hcad");
+        let mut app_tamper = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        set_screening_scenario(&mut app_tamper);
+        app_tamper.open_part_or_project_path(&tampered_geom_path);
+        assert_eq!(
+            app_tamper
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale),
+            "tampered .hcad geometry on disk MUST flip NODE_STRUCTURAL_FEM to Stale (toast={})",
+            app_tamper.status_toast
+        );
+        assert!(
+            !app_tamper
+                .workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+        assert!(!app_tamper.workspaces.fem.show_3d_heatmap);
+
+        // Tamper 1 byte of envelope SHA inside .hcad -> MUST reject fail-closed on open!
+        let tampered_env_path = tmp.join("dn110_tampered_env.hcad");
+        let env_sha_key = "\"envelope_sha256\"";
+        let sha_pos = raw_hcad
+            .rfind(env_sha_key)
+            .expect("envelope_sha256 in saved .hcad");
+        let mut tampered_env_bytes = raw_hcad.as_bytes().to_vec();
+        let flip_idx = (sha_pos + env_sha_key.len() + 6).min(tampered_env_bytes.len() - 1);
+        tampered_env_bytes[flip_idx] = if tampered_env_bytes[flip_idx] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        std::fs::write(&tampered_env_path, &tampered_env_bytes).expect("write tampered env hcad");
+        let mut app_tamper_env =
+            HainbuchCadApp::new_headless_for_test(PartDocument::empty("Untouched"));
+        app_tamper_env.open_part_or_project_path(&tampered_env_path);
+        assert_eq!(app_tamper_env.ctrl.doc.name, "Untouched");
+        assert!(app_tamper_env
+            .status_toast
+            .contains("Oeffnen fehlgeschlagen"));
+
+        // 5b. Cold Reopen .hcproj -> restores H20 Valid AND archived H18 ledger entry (Stale)!
+        let mut app_hcproj = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        set_screening_scenario(&mut app_hcproj);
+        app_hcproj.open_part_or_project_path(&hcproj_path);
+        assert!(app_hcproj.workspaces.fem.freshness.is_current_verified());
+        let eg_proj = app_hcproj
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("restored hcproj evidence graph");
+        assert_eq!(eg_proj.model_hash, h20);
+        assert!(eg_proj.verify_certificate_integrity());
+        assert_eq!(
+            eg_proj.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert!(
+            app_hcproj
+                .workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+        let proj_revs = eg_proj.structural_fem_ledger_statuses();
+        assert_eq!(
+            proj_revs.len(),
+            2,
+            "hcproj ledger must preserve both H18 & H20"
+        );
+        assert!(proj_revs
+            .iter()
+            .any(|r| r.key.model_hash == h20 && r.is_active && r.status == EvidenceStatus::Valid));
+        assert!(proj_revs
+            .iter()
+            .any(|r| r.key.model_hash == h18 && !r.is_active && r.status == EvidenceStatus::Stale));
+
+        // Tamper 1 byte inside .hcproj ZIP `evidence.json` -> MUST fail closed with IntegrityOrOpenError!
+        let tampered_hcproj_path = tmp.join("dn110_tampered_ev.hcproj");
+        let part_bytes = serde_json::to_vec_pretty(&app.ctrl.doc).expect("part bytes");
+        let env_orig = app.active_evidence_envelope().expect("active envelope");
+        let mut ev_bytes = env_orig.to_json_vec().expect("envelope json bytes");
+        let ev_orig_sha = hainbuch_core::drawing::sha256_hex(&ev_bytes);
+        let ev_needle = b"Hainbuch_Spannflansch_DN110";
+        let ev_pos = ev_bytes
+            .windows(ev_needle.len())
+            .position(|w| w == ev_needle)
+            .expect("part name in evidence.json");
+        ev_bytes[ev_pos] = b'X';
+        let mut tamper_inv = std::collections::BTreeMap::new();
+        tamper_inv.insert(
+            "parts/Hainbuch_Spannflansch_DN110.hcad".to_string(),
+            hainbuch_core::drawing::sha256_hex(&part_bytes),
+        );
+        tamper_inv.insert(
+            hainbuch_core::evidence::HCPROJ_EVIDENCE_ENTRY_PATH.to_string(),
+            ev_orig_sha,
+        );
+        let tamper_manifest = hainbuch_core::project::ProjectManifest {
+            schema_version: hainbuch_core::project::PROJECT_PACKAGE_VERSION,
+            project_name: app.ctrl.doc.name.clone(),
+            created_utc_epoch_s: 1_700_000_000,
+            active_part_entry: "parts/Hainbuch_Spannflansch_DN110.hcad".into(),
+            drawing_entry: None,
+            assembly_entry: None,
+            sha256_inventory: tamper_inv,
+        };
+        let tamper_manifest_json =
+            serde_json::to_vec_pretty(&tamper_manifest).expect("manifest json");
+        let tampered_zip = build_minimal_store_zip_for_test(&[
+            ("manifest.json", &tamper_manifest_json),
+            ("parts/Hainbuch_Spannflansch_DN110.hcad", &part_bytes),
+            (
+                hainbuch_core::evidence::HCPROJ_EVIDENCE_ENTRY_PATH,
+                &ev_bytes,
+            ),
+        ]);
+        std::fs::write(&tampered_hcproj_path, &tampered_zip).expect("write tampered hcproj");
+        let mut app_tamper_proj =
+            HainbuchCadApp::new_headless_for_test(PartDocument::empty("UntouchedProj"));
+        app_tamper_proj.open_part_or_project_path(&tampered_hcproj_path);
+        assert_eq!(app_tamper_proj.ctrl.doc.name, "UntouchedProj");
+        assert_eq!(
+            app_tamper_proj.project_open_notice.as_ref().map(|n| n.kind),
+            Some(ProjectOpenNoticeKind::IntegrityOrOpenError),
+            "1-byte tamper in .hcproj evidence.json must fail closed with IntegrityOrOpenError (toast={})",
+            app_tamper_proj.status_toast
+        );
+
+        // 5c. Undo (20 -> 18 mm) restores ONLY H18 as current/Valid (H20 marked Stale);
+        //     Redo (18 -> 20 mm) restores ONLY H20 as current/Valid (H18 marked Stale)!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 46.0).abs()
+                < 1e-3
+        );
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert_eq!(
+            app.workspaces
+                .fem
+                .fem_out
+                .as_ref()
+                .and_then(|r| r.integrity.as_ref())
+                .and_then(|c| c.volume_mesh_sha256.as_deref()),
+            cert_18.volume_mesh_sha256.as_deref(),
+            "Undo to 18 mm must restore exact H18 FEM artifact"
+        );
+        let eg_undo = app.workspaces.optimize.evidence_graph.as_ref().unwrap();
+        assert_eq!(eg_undo.model_hash, h18);
+        assert_eq!(
+            eg_undo.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert!(
+            app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+        let revs_undo = eg_undo.structural_fem_ledger_statuses();
+        assert!(revs_undo
+            .iter()
+            .any(|r| r.key.model_hash == h18 && r.is_active && r.status == EvidenceStatus::Valid));
+        assert!(revs_undo
+            .iter()
+            .any(|r| r.key.model_hash == h20 && !r.is_active && r.status == EvidenceStatus::Stale));
+
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 48.0).abs()
+                < 1e-3
+        );
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert_eq!(
+            app.workspaces
+                .fem
+                .fem_out
+                .as_ref()
+                .and_then(|r| r.integrity.as_ref())
+                .and_then(|c| c.volume_mesh_sha256.as_deref()),
+            cert_20.volume_mesh_sha256.as_deref(),
+            "Redo to 20 mm must restore exact H20 FEM artifact"
+        );
+        let eg_redo = app.workspaces.optimize.evidence_graph.as_ref().unwrap();
+        assert_eq!(eg_redo.model_hash, h20);
+        assert_eq!(
+            eg_redo.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert!(
+            app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .unwrap()
+                .release_allowed
+        );
+        let revs_redo = eg_redo.structural_fem_ledger_statuses();
+        assert!(revs_redo
+            .iter()
+            .any(|r| r.key.model_hash == h20 && r.is_active && r.status == EvidenceStatus::Valid));
+        assert!(revs_redo
+            .iter()
+            .any(|r| r.key.model_hash == h18 && !r.is_active && r.status == EvidenceStatus::Stale));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

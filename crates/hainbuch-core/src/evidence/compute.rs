@@ -1111,6 +1111,8 @@ pub(super) fn build_structural_fem_evidence(
     expected_bc_sha256: &str,
     model_hash: &ContentHash,
     min_required_sf: f64,
+    brep_mass_kg: f64,
+    brep_volume_mm3: f64,
 ) -> Result<
     (
         EvidenceNodeRecord,
@@ -1227,6 +1229,17 @@ pub(super) fn build_structural_fem_evidence(
             description: "Kryptografische Integritaet & Modellbindung (Saeule 1) sowie internes numerisches Gleichgewicht/GCI (Saeule 2) ersetzen KEINE externe physische Pruefstand-Validierung oder Akkreditierung (Saeule 3).".into(),
             conservative: true,
         },
+        ModelAssumption {
+            id: "ASM-FEM-PROVENANCE-HASHES".into(),
+            description: format!(
+                "model_revision_sha256={}; brep_solid_sha256={}; bc_provenance_sha256={}; certificate_sha256={}",
+                cert.model_revision_sha256.as_deref().unwrap_or(""),
+                cert.brep_solid_sha256,
+                cert.bc_provenance_sha256,
+                cert.certificate_sha256
+            ),
+            conservative: true,
+        },
     ];
     if assessment.mesher_fidelity.is_voxel_or_unverified_fallback() {
         assumptions.push(ModelAssumption {
@@ -1279,15 +1292,44 @@ pub(super) fn build_structural_fem_evidence(
             },
         ),
         ("num_elements".into(), fem_res.num_elements as f64),
+        ("num_nodes".into(), fem_res.num_nodes as f64),
         ("num_dofs".into(), fem_res.num_dofs as f64),
+        ("brep_mass_kg".into(), brep_mass_kg),
+        ("brep_volume_mm3".into(), brep_volume_mm3),
         ("meshing_ms".into(), fem_res.meshing_ms),
         ("solve_ms".into(), fem_res.solve_ms),
+        ("elapsed_ms".into(), fem_res.elapsed_ms),
     ]);
     if let Some(ref q) = fem_res.quality {
         metrics.insert("zz_stress_error_pct".into(), q.zz_stress_error_pct);
         metrics.insert("min_scaled_jacobian".into(), q.min_scaled_jacobian);
         metrics.insert("inverted_elements".into(), q.inverted_elements as f64);
         metrics.insert("degenerate_elements".into(), q.degenerate_elements as f64);
+    }
+    if let Some(tc) = cert.tet10_jacobian_cert {
+        metrics.insert("tet10_total_elements".into(), tc.total_elements as f64);
+        metrics.insert(
+            "tet10_certified_positive".into(),
+            tc.certified_positive_elements as f64,
+        );
+        metrics.insert(
+            "tet10_certified_inverted".into(),
+            tc.certified_inverted_elements as f64,
+        );
+        metrics.insert("tet10_inconclusive".into(), tc.inconclusive_elements as f64);
+        metrics.insert("tet10_min_bernstein_lb".into(), tc.min_bernstein_lb);
+        metrics.insert("tet10_min_sample_det".into(), tc.min_sample_det);
+        metrics.insert("tet10_fast_affine".into(), tc.fast_affine_elements as f64);
+        metrics.insert("tet10_subdivided".into(), tc.subdivided_elements as f64);
+        metrics.insert("tet10_max_subdivisions".into(), tc.max_subdivisions as f64);
+        metrics.insert(
+            "tet10_all_certified_positive".into(),
+            if tc.all_certified_positive() {
+                1.0
+            } else {
+                0.0
+            },
+        );
     }
     let summary_de = format!(
         "{:?}: FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (max_vm={:.2} +/- {:.2} MPa [{:.1}%], SF_nom={:.2}, SF_guard={:.2} vs. >= {:.2}, u_max={:.4} mm, eq={:.2}%/{:.2}%)",

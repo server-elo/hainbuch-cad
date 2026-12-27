@@ -1871,9 +1871,51 @@ impl PartDocument {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
+        self.save_to_file_with_evidence(path, None)
+    }
+
+    /// Serializes this `PartDocument` as a `.hcad` JSON object, optionally embedding a sealed
+    /// [`crate::evidence::PersistedEvidenceEnvelope`] under the out-of-band top-level key
+    /// [`crate::evidence::HCAD_EVIDENCE_ENVELOPE_KEY`] ONLY at the file serialization layer.
+    ///
+    /// Because `PartDocument` itself holds zero persisted evidence fields, `ContentHash::from_json(&doc)`
+    /// and `RebuildCache` keys remain 100% bit-identical with or without persisted evidence
+    /// (zero self-invalidation cycle!). Fails closed if `envelope` fails cryptographic verification.
+    pub fn to_json_string_with_evidence(
+        &self,
+        envelope: Option<&crate::evidence::PersistedEvidenceEnvelope>,
+    ) -> Result<String, CoreError> {
         let mut out = self.clone();
         out.schema_version = CURRENT_SCHEMA_VERSION;
-        let json = serde_json::to_string_pretty(&out)?;
+        let doc_json = serde_json::to_string_pretty(&out)?;
+        let Some(env) = envelope else {
+            return Ok(doc_json);
+        };
+        let env_json = env.to_json_string().map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiger oder unversiegelter Evidenz-Umschlag beim Speichern abgelehnt: {e}"
+            ))
+        })?;
+        let trimmed = doc_json.trim_end();
+        let prefix = trimmed.strip_suffix('}').ok_or_else(|| {
+            CoreError::InvalidDocument(
+                "PartDocument-Serialisierung lieferte kein JSON-Objekt.".into(),
+            )
+        })?;
+        Ok(format!(
+            "{prefix},\n  \"{}\": {env_json}\n}}\n",
+            crate::evidence::HCAD_EVIDENCE_ENVELOPE_KEY
+        ))
+    }
+
+    /// Atomically saves this `PartDocument` to `path`, optionally embedding a sealed out-of-band
+    /// [`crate::evidence::PersistedEvidenceEnvelope`] without altering `PartDocument`'s `ContentHash`.
+    pub fn save_to_file_with_evidence(
+        &self,
+        path: &Path,
+        envelope: Option<&crate::evidence::PersistedEvidenceEnvelope>,
+    ) -> Result<(), CoreError> {
+        let json = self.to_json_string_with_evidence(envelope)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -1894,6 +1936,51 @@ impl PartDocument {
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
         let json = std::fs::read_to_string(path)?;
         Self::from_json_str(&json)
+    }
+
+    /// Loads a `.hcad` file together with its optional out-of-band
+    /// [`crate::evidence::PersistedEvidenceEnvelope`]. Rejects corrupt or tampered envelopes
+    /// strictly fail-closed (`Err(CoreError::InvalidDocument)`).
+    pub fn load_from_file_with_evidence(
+        path: &Path,
+    ) -> Result<(Self, Option<crate::evidence::PersistedEvidenceEnvelope>), CoreError> {
+        let json = std::fs::read_to_string(path)?;
+        Self::from_json_str_with_evidence(&json)
+    }
+
+    /// Parses a `.hcad` JSON string together with its optional out-of-band
+    /// [`crate::evidence::PersistedEvidenceEnvelope`], using 0-ULP bit-exact float parsing for the
+    /// evidence envelope and rejecting tampered/corrupt envelopes fail-closed.
+    pub fn from_json_str_with_evidence(
+        s: &str,
+    ) -> Result<(Self, Option<crate::evidence::PersistedEvidenceEnvelope>), CoreError> {
+        let (doc_json, raw_env) =
+            crate::evidence::extract_hcad_evidence_envelope_json(s).map_err(|e| {
+                CoreError::InvalidDocument(format!(
+                    "Korrupter Evidenz-Umschlag ('{}') in .hcad-Datei: {e}",
+                    crate::evidence::HCAD_EVIDENCE_ENVELOPE_KEY
+                ))
+            })?;
+        let doc = Self::from_json_str(&doc_json)?;
+        let envelope = match raw_env {
+            None => None,
+            Some(env_raw) => {
+                if env_raw.trim() == "null" {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Ungueltiger Evidenz-Umschlag ('{}' ist null) in .hcad-Datei.",
+                        crate::evidence::HCAD_EVIDENCE_ENVELOPE_KEY
+                    )));
+                }
+                let env = crate::evidence::PersistedEvidenceEnvelope::from_json_str(&env_raw)
+                    .map_err(|e| {
+                        CoreError::InvalidDocument(format!(
+                            "Manipulierter oder ungueltiger Evidenz-Umschlag in .hcad-Datei (fail-closed): {e}"
+                        ))
+                    })?;
+                Some(env)
+            }
+        };
+        Ok((doc, envelope))
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {

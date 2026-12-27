@@ -74,6 +74,9 @@ pub struct ProjectPackage {
     pub drawing: Option<DrawingDocument>,
     pub assembly: Option<AssemblyDocument>,
     pub revisions: Vec<DrawingRevisionEntry>,
+    /// Optional cryptographically sealed Engineering Evidence Graph & bounded structural FEM
+    /// revision ledger archived as `"evidence.json"` (covered by `manifest.json`'s `sha256_inventory`).
+    pub evidence_envelope: Option<crate::evidence::PersistedEvidenceEnvelope>,
     /// Workspace directory where embedded external imports were extracted (if opened from `.hcproj`).
     pub extracted_dir: Option<PathBuf>,
 }
@@ -84,6 +87,7 @@ struct ValidatedProjectArchive {
     drawing: Option<DrawingDocument>,
     assembly: Option<AssemblyDocument>,
     revisions: Vec<DrawingRevisionEntry>,
+    evidence_envelope: Option<crate::evidence::PersistedEvidenceEnvelope>,
     imports_to_extract: Vec<(String, Vec<u8>)>,
 }
 
@@ -92,6 +96,15 @@ impl ProjectPackage {
         part: PartDocument,
         drawing: Option<DrawingDocument>,
         assembly: Option<AssemblyDocument>,
+    ) -> Self {
+        Self::from_part_with_evidence(part, drawing, assembly, None)
+    }
+
+    pub fn from_part_with_evidence(
+        part: PartDocument,
+        drawing: Option<DrawingDocument>,
+        assembly: Option<AssemblyDocument>,
+        evidence_envelope: Option<crate::evidence::PersistedEvidenceEnvelope>,
     ) -> Self {
         let revisions = drawing
             .as_ref()
@@ -103,8 +116,17 @@ impl ProjectPackage {
             drawing,
             assembly,
             revisions,
+            evidence_envelope,
             extracted_dir: None,
         }
+    }
+
+    pub fn with_evidence_envelope(
+        mut self,
+        evidence_envelope: Option<crate::evidence::PersistedEvidenceEnvelope>,
+    ) -> Self {
+        self.evidence_envelope = evidence_envelope;
+        self
     }
 
     /// Returns the deterministic sibling backup path used during crash-safe replacement of `path`.
@@ -203,6 +225,17 @@ impl ProjectPackage {
         inventory.insert(rev_entry.clone(), sha256_hex(&rev_bytes));
         entries.push((rev_entry, rev_bytes));
 
+        if let Some(ref env) = self.evidence_envelope {
+            let ev_bytes = env.to_json_vec().map_err(|e| {
+                CoreError::InvalidDocument(format!(
+                    "Ungueltiger oder unversiegelter Evidenz-Umschlag fuer .hcproj abgelehnt: {e}"
+                ))
+            })?;
+            let ev_entry = crate::evidence::HCPROJ_EVIDENCE_ENTRY_PATH.to_string();
+            inventory.insert(ev_entry.clone(), sha256_hex(&ev_bytes));
+            entries.push((ev_entry, ev_bytes));
+        }
+
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -267,6 +300,7 @@ impl ProjectPackage {
             drawing: validated.drawing,
             assembly: validated.assembly,
             revisions: validated.revisions,
+            evidence_envelope: validated.evidence_envelope,
             extracted_dir: Some(extract_dir.to_path_buf()),
         })
     }
@@ -292,6 +326,7 @@ impl ProjectPackage {
             drawing: validated.drawing,
             assembly: validated.assembly,
             revisions: validated.revisions,
+            evidence_envelope: validated.evidence_envelope,
             extracted_dir: Some(extract_dir.to_path_buf()),
         })
     }
@@ -340,6 +375,7 @@ impl ProjectPackage {
                                 drawing: validated.drawing,
                                 assembly: validated.assembly,
                                 revisions: validated.revisions,
+                                evidence_envelope: validated.evidence_envelope,
                                 extracted_dir: Some(extract_dir.to_path_buf()),
                             };
                             return Ok((
@@ -395,6 +431,7 @@ impl ProjectPackage {
             drawing: validated.drawing,
             assembly: validated.assembly,
             revisions: validated.revisions,
+            evidence_envelope: validated.evidence_envelope,
             extracted_dir: Some(extract_dir.to_path_buf()),
         };
         Ok((
@@ -2459,12 +2496,28 @@ fn validate_hcproj_bytes_in_memory(
         Vec::new()
     };
 
+    // Validate and parse optional sealed engineering evidence envelope strictly in memory
+    // (already SHA-256-verified via `manifest.sha256_inventory` above; parsed with 0-ULP exact floats).
+    let evidence_envelope = if let Some(b) = files.get(crate::evidence::HCPROJ_EVIDENCE_ENTRY_PATH)
+    {
+        let env = crate::evidence::PersistedEvidenceEnvelope::from_json_slice(b).map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Evidenz-Umschlag '{}' fehlgeschlagen bei Integritaetspruefung (fail-closed): {e}",
+                crate::evidence::HCPROJ_EVIDENCE_ENTRY_PATH
+            ))
+        })?;
+        Some(env)
+    } else {
+        None
+    };
+
     Ok(ValidatedProjectArchive {
         project_name: manifest.project_name,
         part,
         drawing,
         assembly,
         revisions,
+        evidence_envelope,
         imports_to_extract,
     })
 }
