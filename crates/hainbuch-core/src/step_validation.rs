@@ -31,6 +31,27 @@ pub enum StepValidationQuantity {
     CentroidMm([f64; 3]),
     /// Surface model centre (`surface centre point`) in mm.
     SheetCentroidMm([f64; 3]),
+    /// Bounding box corner (`bounding box corner point`) in mm.
+    BoundingBoxCornerMm([f64; 3]),
+}
+
+/// Geometry scope under which CAx-IF Geometric Validation Properties were evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StepGvpGeometryScope {
+    /// Clean solid-only B-Rep (`open_shell_count == 0`, no supplemental surfaces).
+    #[default]
+    SolidOnly,
+    /// Clean primary solid(s) separated from supplemental construction/PMI open shells
+    /// (e.g. NIST FTC-07 AP242 `'Fill.1'` helper patches).
+    SolidOnlySeparatedFromSupplemental,
+    /// Primary solid(s) accompanied by ambiguous/unsupported non-solid shells or faces;
+    /// GVP is explicitly flagged fail-closed rather than silently reported clean.
+    SolidWithAmbiguousMixedGeometry,
+    /// Zero solids; open shell/surface-only STEP file evaluated against sheet properties.
+    ShellOnly,
+    /// Primary B-Rep compound still contains open shells alongside solids; solid GVP MUST NOT
+    /// be reported clean over polluted open shells.
+    PollutedWithOpenShells,
 }
 
 /// One parsed CAx-IF validation entry extracted from a STEP file.
@@ -61,8 +82,21 @@ pub struct StepValidationReport {
     pub volume_rel_error: Option<f64>,
     pub surface_area_rel_error: Option<f64>,
     pub centroid_error_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_max_error_mm: Option<f64>,
+    #[serde(default)]
+    pub geometry_scope: StepGvpGeometryScope,
     pub warnings: Vec<String>,
     pub summary_de: String,
+}
+
+/// Combined STEP geometry classification and CAx-IF GVP evaluation report recorded per imported STEP feature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepImportEvaluationReport {
+    pub path: String,
+    pub classification: hainbuch_kernel::StepImportClassification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvp: Option<StepValidationReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -1034,7 +1068,11 @@ pub fn parse_step_validation_properties_detailed(
                         name.as_str(),
                         "surface centre point" | "surface center point"
                     );
-                    if is_solid_cog || is_sheet_cog {
+                    let is_bbox_corner = matches!(
+                        name.as_str(),
+                        "bounding box corner point" | "bounding box corner"
+                    );
+                    if is_solid_cog || is_sheet_cog || is_bbox_corner {
                         let coords_raw = iargs.get(1).map(String::as_str).unwrap_or("");
                         let inner = coords_raw
                             .trim()
@@ -1064,8 +1102,10 @@ pub fn parse_step_validation_properties_detailed(
                                         None
                                     } else if is_solid_cog {
                                         Some(StepValidationQuantity::CentroidMm(scaled))
-                                    } else {
+                                    } else if is_sheet_cog {
                                         Some(StepValidationQuantity::SheetCentroidMm(scaled))
+                                    } else {
+                                        Some(StepValidationQuantity::BoundingBoxCornerMm(scaled))
                                     }
                                 }
                                 Err(e) => {
@@ -1107,6 +1147,50 @@ pub fn verify_step_validation_properties(
     char_len_mm: f64,
     rel_tol: f64,
 ) -> StepValidationReport {
+    verify_step_validation_properties_classified(
+        step_text,
+        measured_vol_mm3,
+        measured_area_mm2,
+        measured_cog_mm,
+        None,
+        char_len_mm,
+        rel_tol,
+        None,
+    )
+}
+
+/// Verifies STEP-declared CAx-IF geometric validation properties with full awareness of STEP
+/// geometry classification (clean solid, solid separated from supplemental surfaces, ambiguous
+/// mixed geometry, shell-only, or polluted compound containing open shells) and optional exact
+/// bounding-box corner verification.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_step_validation_properties_classified(
+    step_text: &str,
+    measured_vol_mm3: f64,
+    measured_area_mm2: f64,
+    measured_cog_mm: [f64; 3],
+    measured_bbox_mm: Option<([f64; 3], [f64; 3])>,
+    char_len_mm: f64,
+    rel_tol: f64,
+    classification: Option<&hainbuch_kernel::StepImportClassification>,
+) -> StepValidationReport {
+    use hainbuch_kernel::StepMixedGeometryClassification as MixCls;
+
+    let geometry_scope = match classification {
+        Some(c) if c.solid_count > 0 && c.primary_open_shell_count > 0 => {
+            StepGvpGeometryScope::PollutedWithOpenShells
+        }
+        Some(c) => match c.mixed_geometry_classification {
+            MixCls::CleanSingleSolid | MixCls::CleanMultiSolid => StepGvpGeometryScope::SolidOnly,
+            MixCls::SolidWithSupplementalSurfaces => {
+                StepGvpGeometryScope::SolidOnlySeparatedFromSupplemental
+            }
+            MixCls::AmbiguousMixedGeometry => StepGvpGeometryScope::SolidWithAmbiguousMixedGeometry,
+            MixCls::ShellOnly => StepGvpGeometryScope::ShellOnly,
+        },
+        None => StepGvpGeometryScope::SolidOnly,
+    };
+
     let (stated, unit_errors) = parse_step_validation_properties_detailed(step_text);
     if stated.is_empty() && unit_errors.is_empty() {
         return StepValidationReport {
@@ -1116,6 +1200,8 @@ pub fn verify_step_validation_properties(
             volume_rel_error: None,
             surface_area_rel_error: None,
             centroid_error_mm: None,
+            bbox_max_error_mm: None,
+            geometry_scope,
             warnings: Vec::new(),
             summary_de: "STEP-Datei enthaelt keine CAx-IF Geometric Validation Properties".into(),
         };
@@ -1137,12 +1223,34 @@ pub fn verify_step_validation_properties(
     let mut vol_err_opt: Option<f64> = None;
     let mut area_err_opt: Option<f64> = None;
     let mut cog_err_opt: Option<f64> = None;
+    let mut bbox_err_opt: Option<f64> = None;
+
+    if geometry_scope == StepGvpGeometryScope::PollutedWithOpenShells {
+        let open_n = classification.map_or(0, |c| c.primary_open_shell_count);
+        warnings.push(format!(
+            "CAx-IF Solid-GVP kann nicht als sauber verifiziert gelten: primaere B-Rep enthaelt noch {open_n} offene Shell(s)"
+        ));
+    } else if geometry_scope == StepGvpGeometryScope::SolidWithAmbiguousMixedGeometry {
+        let reason_txt = classification
+            .map(|c| c.ambiguity_reasons.join("; "))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "CAx-IF GVP nur auf extrahiertem Volumenkoerper geprueft, aber unklare Mischgeometrie erkannt: {reason_txt}"
+        ));
+    }
+
+    let mut bbox_corners_by_prop: BTreeMap<u64, Vec<[f64; 3]>> = BTreeMap::new();
 
     for prop in &stated {
         match prop.quantity {
             StepValidationQuantity::VolumeMm3(stated_v) => {
                 checked_count += 1;
-                if !stated_v.is_finite()
+                if geometry_scope == StepGvpGeometryScope::ShellOnly {
+                    vol_err_opt = Some(f64::INFINITY);
+                    warnings.push(format!(
+                        "CAx-IF Solid-Volumen ({stated_v:.3} mm³) angegeben, aber importierte Geometrie ist ShellOnly (0 Volumenkoerper)"
+                    ));
+                } else if !stated_v.is_finite()
                     || stated_v <= 0.0
                     || !measured_vol_mm3.is_finite()
                     || measured_vol_mm3 <= 0.0
@@ -1231,8 +1339,92 @@ pub fn verify_step_validation_properties(
                     ));
                 }
             }
-            StepValidationQuantity::SheetAreaMm2(_)
-            | StepValidationQuantity::SheetCentroidMm(_) => {}
+            StepValidationQuantity::SheetAreaMm2(stated_a) => {
+                if geometry_scope == StepGvpGeometryScope::ShellOnly {
+                    checked_count += 1;
+                    if !stated_a.is_finite()
+                        || stated_a <= 0.0
+                        || !measured_area_mm2.is_finite()
+                        || measured_area_mm2 <= 0.0
+                    {
+                        area_err_opt = Some(f64::INFINITY);
+                        warnings.push(format!(
+                            "CAx-IF Flaechenmodell-Oberflaeche ungueltig (STEP-Soll {stated_a:.3} mm², OCCT-Ist {measured_area_mm2:.3} mm²)"
+                        ));
+                    } else {
+                        let denom = stated_a.max(measured_area_mm2).max(f64::MIN_POSITIVE);
+                        let rel = (measured_area_mm2 - stated_a).abs() / denom;
+                        area_err_opt = Some(area_err_opt.map_or(rel, |prev| prev.max(rel)));
+                        if !rel.is_finite() || rel > tol {
+                            warnings.push(format!(
+                                "CAx-IF Flaechenmodell-Oberflaechen-Abweichung {:.3}% (STEP-Soll {:.3} mm², OCCT-Ist {:.3} mm² > Limit {:.3}%)",
+                                rel * 100.0,
+                                stated_a,
+                                measured_area_mm2,
+                                tol * 100.0
+                            ));
+                        }
+                    }
+                }
+            }
+            StepValidationQuantity::SheetCentroidMm(stated_c) => {
+                if geometry_scope == StepGvpGeometryScope::ShellOnly {
+                    checked_count += 1;
+                    let dx = measured_cog_mm[0] - stated_c[0];
+                    let dy = measured_cog_mm[1] - stated_c[1];
+                    let dz = measured_cog_mm[2] - stated_c[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    cog_err_opt = Some(cog_err_opt.map_or(dist, |prev| prev.max(dist)));
+                    let limit_mm = tol * char_l;
+                    if !dist.is_finite() || dist > limit_mm {
+                        warnings.push(format!(
+                            "CAx-IF Flaechenmodell-Schwerpunkt-Abweichung {:.4} mm (> Limit {:.4} mm)",
+                            dist, limit_mm
+                        ));
+                    }
+                }
+            }
+            StepValidationQuantity::BoundingBoxCornerMm(pt) => {
+                bbox_corners_by_prop
+                    .entry(prop.property_entity_id)
+                    .or_default()
+                    .push(pt);
+            }
+        }
+    }
+
+    if let Some((m_min, m_max)) = measured_bbox_mm {
+        let limit_mm = (tol * char_l).max(0.05);
+        for corners in bbox_corners_by_prop.values() {
+            if corners.len() >= 2 {
+                let mut s_min = [f64::INFINITY; 3];
+                let mut s_max = [f64::NEG_INFINITY; 3];
+                for c in corners {
+                    for k in 0..3 {
+                        s_min[k] = s_min[k].min(c[k]);
+                        s_max[k] = s_max[k].max(c[k]);
+                    }
+                }
+                checked_count += 1;
+                let mut max_err = 0.0_f64;
+                for k in 0..3 {
+                    max_err = max_err
+                        .max((m_min[k] - s_min[k]).abs())
+                        .max((m_max[k] - s_max[k]).abs());
+                }
+                bbox_err_opt = Some(bbox_err_opt.map_or(max_err, |prev| prev.max(max_err)));
+                if !max_err.is_finite() || max_err > limit_mm {
+                    warnings.push(format!(
+                        "CAx-IF Bounding-Box-Abweichung {:.4} mm (STEP-Soll [{:.3},{:.3},{:.3}]..[{:.3},{:.3},{:.3}] vs OCCT-Ist [{:.3},{:.3},{:.3}]..[{:.3},{:.3},{:.3}] > Limit {:.4} mm)",
+                        max_err,
+                        s_min[0], s_min[1], s_min[2],
+                        s_max[0], s_max[1], s_max[2],
+                        m_min[0], m_min[1], m_min[2],
+                        m_max[0], m_max[1], m_max[2],
+                        limit_mm
+                    ));
+                }
+            }
         }
     }
 
@@ -1244,15 +1436,25 @@ pub fn verify_step_validation_properties(
         StepValidationStatus::Verified
     };
 
+    let scope_note = match geometry_scope {
+        StepGvpGeometryScope::SolidOnly => "Solid",
+        StepGvpGeometryScope::SolidOnlySeparatedFromSupplemental => {
+            "Solid-only, Hilfsflaechen getrennt"
+        }
+        StepGvpGeometryScope::SolidWithAmbiguousMixedGeometry => "Unklare Mischgeometrie",
+        StepGvpGeometryScope::ShellOnly => "Flaechenmodell/ShellOnly",
+        StepGvpGeometryScope::PollutedWithOpenShells => "Kontaminiert durch offene Shells",
+    };
+
     let summary_de = match status {
         StepValidationStatus::Verified => format!(
-            "CAx-IF STEP Validation PASS ({checked_count} Eigenschaften verifiziert; dV={:.4}%, dA={:.4}%, dCoG={:.4} mm)",
+            "CAx-IF STEP Validation PASS ({checked_count} Eigenschaften [{scope_note}] verifiziert; dV={:.4}%, dA={:.4}%, dCoG={:.4} mm)",
             vol_err_opt.unwrap_or(0.0) * 100.0,
             area_err_opt.unwrap_or(0.0) * 100.0,
             cog_err_opt.unwrap_or(0.0)
         ),
         StepValidationStatus::Discrepancy => format!(
-            "CAx-IF STEP Validation ABWEICHUNG ({} Befunde von {checked_count} Eigenschaften): {}",
+            "CAx-IF STEP Validation ABWEICHUNG ({} Befunde von {checked_count} Eigenschaften [{scope_note}]): {}",
             warnings.len(),
             warnings.first().map(String::as_str).unwrap_or("")
         ),
@@ -1268,6 +1470,8 @@ pub fn verify_step_validation_properties(
         volume_rel_error: vol_err_opt,
         surface_area_rel_error: area_err_opt,
         centroid_error_mm: cog_err_opt,
+        bbox_max_error_mm: bbox_err_opt,
+        geometry_scope,
         warnings,
         summary_de,
     }
@@ -1438,6 +1642,16 @@ pub struct StepTargetFaceInfo {
     pub cylinder_diameter_mm: Option<f64>,
     pub plane_origin_mm: Option<[f64; 3]>,
     pub plane_normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_sense: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex_bbox_min_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex_bbox_max_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex_centroid_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_or_torus_radius_mm: Option<f64>,
 }
 
 /// Semantic ISO 10303-242 Datum feature record (`DATUM` + `DATUM_FEATURE` + target faces).
@@ -1478,6 +1692,20 @@ pub struct StepPmiDimensionRecord {
     pub target_face_entity_ids: Vec<u64>,
     pub secondary_face_entity_ids: Vec<u64>,
     pub target_faces: Vec<StepTargetFaceInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_faces: Vec<StepTargetFaceInfo>,
+    #[serde(default)]
+    pub is_angular: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_tol_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_tol_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_limit_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_limit_rad: Option<f64>,
 }
 
 /// ISO 10303-242 Geometric Tolerance characteristic type.
@@ -1517,6 +1745,12 @@ pub struct StepPmiGeomToleranceRecord {
     pub applies_to_product_shape: bool,
     pub target_face_entity_ids: Vec<u64>,
     pub target_faces: Vec<StepTargetFaceInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_zone_length_mm: Option<f64>,
+    #[serde(default)]
+    pub is_composite_member: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datum_modifiers: Vec<String>,
 }
 
 /// Complete ISO 10303-242 semantic PMI report extracted directly from Part-21 STEP text.
@@ -1599,6 +1833,21 @@ pub struct XcafPmiGeomTolerance {
     pub face_ids: Vec<u32>,
 }
 
+/// Exact OCCT B-Rep face geometry (in mm) emitted by `STEPCAFControl_Reader` for every
+/// XCAF PMI-referenced face so hydration resolves faces strictly by 3D geometric correspondence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XcafPmiFaceGeometry {
+    pub face_id: u32,
+    pub surface_kind: String,
+    pub area_mm2: f64,
+    pub centroid_mm: [f64; 3],
+    pub normal: [f64; 3],
+    pub radius_mm: f64,
+    pub axis_origin_mm: [f64; 3],
+    pub bbox_min_mm: [f64; 3],
+    pub bbox_max_mm: [f64; 3],
+}
+
 /// Independent OpenCASCADE `STEPCAFControl_Reader` + `XCAFDoc_DimTolTool` semantic PMI readback report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepXcafPmiReport {
@@ -1608,6 +1857,8 @@ pub struct StepXcafPmiReport {
     pub datums: Vec<XcafPmiDatum>,
     pub dimensions: Vec<XcafPmiDimension>,
     pub geom_tolerances: Vec<XcafPmiGeomTolerance>,
+    #[serde(default)]
+    pub face_geometries: Vec<XcafPmiFaceGeometry>,
 }
 
 /// Independently inspects semantic AP242 PMI inside a STEP file using OpenCASCADE
@@ -1735,6 +1986,307 @@ fn parse_p21_vec3(token: &str) -> Option<[f64; 3]> {
     Some([x, y, z])
 }
 
+fn resolve_plane_angle_scale_rad_checked(
+    entities: &BTreeMap<u64, P21Entity>,
+    unit_id: u64,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+        return Err(format!(
+            "STEP-Winkeleinheiten-Rekursionstiefe ueberschritten bei #{unit_id}"
+        ));
+    }
+    if !visited.insert(unit_id) {
+        return Err(format!(
+            "Zyklische STEP-Winkeleinheitenreferenz bei #{unit_id}"
+        ));
+    }
+    let res = (|| {
+        let Some(ent) = entities.get(&unit_id) else {
+            return Err(format!("Fehlende STEP-Winkeleinheit #{unit_id}"));
+        };
+        let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if up.contains("SI_UNIT") {
+            let Some((mult, uname)) = parse_si_unit_args(&up) else {
+                return Err(format!("Ungueltige STEP-Winkel-SI_UNIT in #{unit_id}"));
+            };
+            if uname == ".RADIAN." {
+                return Ok(mult);
+            }
+            return Err(format!(
+                "STEP-SI_UNIT #{unit_id} ist keine Winkeleinheit ({uname})"
+            ));
+        }
+        if up.contains("CONVERSION_BASED_UNIT") {
+            let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
+                ent.args_raw.as_str()
+            } else {
+                extract_clause_paren_inner(&ent.args_raw, "CONVERSION_BASED_UNIT")
+                    .unwrap_or(ent.args_raw.as_str())
+            };
+            let args = split_p21_args(raw);
+            if let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) {
+                let Some(mwu) = entities.get(&mwu_id) else {
+                    return Err(format!(
+                        "Fehlende PLANE_ANGLE_MEASURE_WITH_UNIT #{mwu_id} fuer #{unit_id}"
+                    ));
+                };
+                if let Some((f, bu_id)) = extract_signed_measure_with_unit_args(mwu) {
+                    if f.is_finite() && f > 0.0 {
+                        let base = resolve_plane_angle_scale_rad_checked(entities, bu_id, visited)?;
+                        let s = f * base;
+                        if s.is_finite() && s > 0.0 {
+                            return Ok(s);
+                        }
+                    }
+                }
+            }
+            return Err(format!(
+                "STEP-Winkel-CONVERSION_BASED_UNIT #{unit_id} ohne aufloesbare MEASURE_WITH_UNIT"
+            ));
+        }
+        Err(format!(
+            "Unbekannte STEP-Winkeleinheit #{unit_id} ({})",
+            ent.kind
+        ))
+    })();
+    visited.remove(&unit_id);
+    res
+}
+
+fn is_plane_angle_unit_entity(entities: &BTreeMap<u64, P21Entity>, unit_id: u64) -> bool {
+    let Some(ent) = entities.get(&unit_id) else {
+        return false;
+    };
+    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+    up.contains("PLANE_ANGLE_UNIT") || up.contains(".RADIAN.") || up.contains("'DEGREE'")
+}
+
+fn unitize_vec3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len.is_finite() && len > 1e-12 {
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    } else {
+        None
+    }
+}
+
+type AxisPlacementTriple = (Option<[f64; 3]>, Option<[f64; 3]>, Option<[f64; 3]>);
+type VertexBoundsTriple = (Option<[f64; 3]>, Option<[f64; 3]>, Option<[f64; 3]>);
+
+fn extract_axis2_placement(
+    entities: &BTreeMap<u64, P21Entity>,
+    axis_id: u64,
+    length_scale_mm: f64,
+) -> Option<AxisPlacementTriple> {
+    let ax = entities.get(&axis_id)?;
+    if ax.kind != "AXIS2_PLACEMENT_3D" {
+        return None;
+    }
+    let aargs = split_p21_args(&ax.args_raw);
+    let orig = aargs
+        .get(1)
+        .and_then(|a| parse_p21_ref(a))
+        .and_then(|pid| entities.get(&pid))
+        .filter(|p| p.kind == "CARTESIAN_POINT")
+        .and_then(|p| {
+            let pa = split_p21_args(&p.args_raw);
+            pa.get(1).and_then(|c| parse_p21_vec3(c))
+        })
+        .map(|p| {
+            [
+                p[0] * length_scale_mm,
+                p[1] * length_scale_mm,
+                p[2] * length_scale_mm,
+            ]
+        });
+    let z_dir = aargs
+        .get(2)
+        .and_then(|a| parse_p21_ref(a))
+        .and_then(|did| entities.get(&did))
+        .filter(|d| d.kind == "DIRECTION")
+        .and_then(|d| {
+            let da = split_p21_args(&d.args_raw);
+            da.get(1).and_then(|c| parse_p21_vec3(c))
+        })
+        .and_then(unitize_vec3);
+    let x_dir = aargs
+        .get(3)
+        .and_then(|a| parse_p21_ref(a))
+        .and_then(|did| entities.get(&did))
+        .filter(|d| d.kind == "DIRECTION")
+        .and_then(|d| {
+            let da = split_p21_args(&d.args_raw);
+            da.get(1).and_then(|c| parse_p21_vec3(c))
+        })
+        .and_then(unitize_vec3);
+    Some((orig, z_dir, x_dir))
+}
+
+fn extract_face_boundary_points_mm(
+    entities: &BTreeMap<u64, P21Entity>,
+    bounds_raw: &str,
+    length_scale_mm: f64,
+) -> VertexBoundsTriple {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0usize;
+
+    let mut push_pt = |pt: [f64; 3]| {
+        if pt.iter().all(|v| v.is_finite()) {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(pt[k]);
+                bmax[k] = bmax[k].max(pt[k]);
+                sum[k] += pt[k];
+            }
+            count += 1;
+        }
+    };
+
+    let vertex_point_mm = |vp_id: u64| -> Option<[f64; 3]> {
+        let vp = entities.get(&vp_id)?;
+        if vp.kind != "VERTEX_POINT" {
+            return None;
+        }
+        let vargs = split_p21_args(&vp.args_raw);
+        let cp_id = vargs.get(1).and_then(|a| parse_p21_ref(a))?;
+        let cp = entities.get(&cp_id)?;
+        if cp.kind != "CARTESIAN_POINT" {
+            return None;
+        }
+        let cargs = split_p21_args(&cp.args_raw);
+        let p = cargs.get(1).and_then(|a| parse_p21_vec3(a))?;
+        Some([
+            p[0] * length_scale_mm,
+            p[1] * length_scale_mm,
+            p[2] * length_scale_mm,
+        ])
+    };
+
+    let mut seen_edges: BTreeSet<u64> = BTreeSet::new();
+    for bound_id in parse_p21_ref_list(bounds_raw) {
+        let Some(bound) = entities.get(&bound_id) else {
+            continue;
+        };
+        if bound.kind != "FACE_OUTER_BOUND" && bound.kind != "FACE_BOUND" {
+            continue;
+        }
+        let bargs = split_p21_args(&bound.args_raw);
+        let Some(loop_id) = bargs.get(1).and_then(|a| parse_p21_ref(a)) else {
+            continue;
+        };
+        let Some(loop_ent) = entities.get(&loop_id) else {
+            continue;
+        };
+        if loop_ent.kind != "EDGE_LOOP" {
+            continue;
+        }
+        let largs = split_p21_args(&loop_ent.args_raw);
+        let Some(oe_list) = largs.get(1) else {
+            continue;
+        };
+        for oe_id in parse_p21_ref_list(oe_list) {
+            let Some(oe) = entities.get(&oe_id) else {
+                continue;
+            };
+            let ec_id = if oe.kind == "ORIENTED_EDGE" {
+                split_p21_args(&oe.args_raw)
+                    .get(3)
+                    .and_then(|a| parse_p21_ref(a))
+            } else if oe.kind == "EDGE_CURVE" {
+                Some(oe_id)
+            } else {
+                None
+            };
+            let Some(ec_id) = ec_id else {
+                continue;
+            };
+            if !seen_edges.insert(ec_id) {
+                continue;
+            }
+            let Some(ec) = entities.get(&ec_id) else {
+                continue;
+            };
+            if ec.kind != "EDGE_CURVE" {
+                continue;
+            }
+            let eargs = split_p21_args(&ec.args_raw);
+            let v1_id = eargs.get(1).and_then(|a| parse_p21_ref(a));
+            let v2_id = eargs.get(2).and_then(|a| parse_p21_ref(a));
+            if let Some(p1) = v1_id.and_then(&vertex_point_mm) {
+                push_pt(p1);
+            }
+            if let Some(p2) = v2_id.and_then(&vertex_point_mm) {
+                if v2_id != v1_id {
+                    push_pt(p2);
+                }
+            }
+            // For closed full circles (v1 == v2), sample 4 cardinal points in the circle plane
+            // so bounding box & centroid reflect the full circle rather than just the single seam vertex.
+            if v1_id.is_some() && v1_id == v2_id {
+                if let Some(curve_id) = eargs.get(3).and_then(|a| parse_p21_ref(a)) {
+                    if let Some(curve) = entities.get(&curve_id) {
+                        if curve.kind == "CIRCLE" {
+                            let cargs = split_p21_args(&curve.args_raw);
+                            if let (Some(ax_id), Some(r_nat)) = (
+                                cargs.get(1).and_then(|a| parse_p21_ref(a)),
+                                cargs.get(2).and_then(|a| parse_p21_f64(a)),
+                            ) {
+                                let r_mm = r_nat * length_scale_mm;
+                                if r_mm.is_finite() && r_mm > 0.0 {
+                                    if let Some((Some(c), Some(z), x_opt)) =
+                                        extract_axis2_placement(entities, ax_id, length_scale_mm)
+                                    {
+                                        let u = x_opt.unwrap_or_else(|| {
+                                            let seed = if z[0].abs() < 0.9 {
+                                                [1.0, 0.0, 0.0]
+                                            } else {
+                                                [0.0, 1.0, 0.0]
+                                            };
+                                            unitize_vec3([
+                                                z[1] * seed[2] - z[2] * seed[1],
+                                                z[2] * seed[0] - z[0] * seed[2],
+                                                z[0] * seed[1] - z[1] * seed[0],
+                                            ])
+                                            .unwrap_or([1.0, 0.0, 0.0])
+                                        });
+                                        let v = unitize_vec3([
+                                            z[1] * u[2] - z[2] * u[1],
+                                            z[2] * u[0] - z[0] * u[2],
+                                            z[0] * u[1] - z[1] * u[0],
+                                        ])
+                                        .unwrap_or([0.0, 1.0, 0.0]);
+                                        for (su, sv) in
+                                            [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+                                        {
+                                            push_pt([
+                                                c[0] + r_mm * (su * u[0] + sv * v[0]),
+                                                c[1] + r_mm * (su * u[1] + sv * v[1]),
+                                                c[2] + r_mm * (su * u[2] + sv * v[2]),
+                                            ]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if count == 0 || !bmin[0].is_finite() || !bmax[0].is_finite() {
+        return (None, None, None);
+    }
+    let inv = 1.0 / (count as f64);
+    (
+        Some(bmin),
+        Some(bmax),
+        Some([sum[0] * inv, sum[1] * inv, sum[2] * inv]),
+    )
+}
+
 fn inspect_advanced_face_info(
     entities: &BTreeMap<u64, P21Entity>,
     face_id: u64,
@@ -1749,48 +2301,28 @@ fn inspect_advanced_face_info(
         .first()
         .and_then(|a| parse_p21_string(a))
         .unwrap_or_default();
+    let bounds_raw = fargs.get(1).map(String::as_str).unwrap_or("");
     let surf_id = fargs.get(2).and_then(|a| parse_p21_ref(a));
+    let same_sense = fargs
+        .get(3)
+        .and_then(|a| match a.trim().to_ascii_uppercase().as_str() {
+            ".T." => Some(true),
+            ".F." => Some(false),
+            _ => None,
+        });
     let mut surface_kind = StepPmiFaceSurfaceKind::Other;
     let mut cylinder_diameter_mm = None;
     let mut plane_origin_mm = None;
     let mut plane_normal = None;
+    let mut cone_or_torus_radius_mm = None;
 
     if let Some(sid) = surf_id {
         if let Some(surf) = entities.get(&sid) {
             let sargs = split_p21_args(&surf.args_raw);
             let axis_id = sargs.get(1).and_then(|a| parse_p21_ref(a));
             let axis_origin_normal = axis_id.and_then(|aid| {
-                let ax = entities.get(&aid)?;
-                if ax.kind != "AXIS2_PLACEMENT_3D" {
-                    return None;
-                }
-                let aargs = split_p21_args(&ax.args_raw);
-                let orig = aargs
-                    .get(1)
-                    .and_then(|a| parse_p21_ref(a))
-                    .and_then(|pid| entities.get(&pid))
-                    .filter(|p| p.kind == "CARTESIAN_POINT")
-                    .and_then(|p| {
-                        let pa = split_p21_args(&p.args_raw);
-                        pa.get(1).and_then(|c| parse_p21_vec3(c))
-                    })
-                    .map(|p| {
-                        [
-                            p[0] * length_scale_mm,
-                            p[1] * length_scale_mm,
-                            p[2] * length_scale_mm,
-                        ]
-                    });
-                let norm = aargs
-                    .get(2)
-                    .and_then(|a| parse_p21_ref(a))
-                    .and_then(|did| entities.get(&did))
-                    .filter(|d| d.kind == "DIRECTION")
-                    .and_then(|d| {
-                        let da = split_p21_args(&d.args_raw);
-                        da.get(1).and_then(|c| parse_p21_vec3(c))
-                    });
-                Some((orig, norm))
+                let (orig, z_dir, _) = extract_axis2_placement(entities, aid, length_scale_mm)?;
+                Some((orig, z_dir))
             });
 
             match surf.kind.as_str() {
@@ -1814,9 +2346,45 @@ fn inspect_advanced_face_info(
                         plane_normal = norm;
                     }
                 }
-                "CONICAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Cone,
-                "SPHERICAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Sphere,
-                "TOROIDAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Torus,
+                "CONICAL_SURFACE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::Cone;
+                    if let Some((orig, norm)) = axis_origin_normal {
+                        plane_origin_mm = orig;
+                        plane_normal = norm;
+                    }
+                    if let Some(r_native) = sargs.get(2).and_then(|a| parse_p21_f64(a)) {
+                        let r_mm = r_native * length_scale_mm;
+                        if r_mm.is_finite() && r_mm > 0.0 {
+                            cone_or_torus_radius_mm = Some(r_mm);
+                        }
+                    }
+                }
+                "SPHERICAL_SURFACE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::Sphere;
+                    if let Some((orig, norm)) = axis_origin_normal {
+                        plane_origin_mm = orig;
+                        plane_normal = norm;
+                    }
+                    if let Some(r_native) = sargs.get(2).and_then(|a| parse_p21_f64(a)) {
+                        let r_mm = r_native * length_scale_mm;
+                        if r_mm.is_finite() && r_mm > 0.0 {
+                            cone_or_torus_radius_mm = Some(r_mm);
+                        }
+                    }
+                }
+                "TOROIDAL_SURFACE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::Torus;
+                    if let Some((orig, norm)) = axis_origin_normal {
+                        plane_origin_mm = orig;
+                        plane_normal = norm;
+                    }
+                    if let Some(r_minor_nat) = sargs.get(3).and_then(|a| parse_p21_f64(a)) {
+                        let r_mm = r_minor_nat * length_scale_mm;
+                        if r_mm.is_finite() && r_mm > 0.0 {
+                            cone_or_torus_radius_mm = Some(r_mm);
+                        }
+                    }
+                }
                 "B_SPLINE_SURFACE_WITH_KNOTS"
                 | "B_SPLINE_SURFACE"
                 | "RATIONAL_B_SPLINE_SURFACE" => {
@@ -1835,6 +2403,9 @@ fn inspect_advanced_face_info(
         }
     }
 
+    let (vertex_bbox_min_mm, vertex_bbox_max_mm, vertex_centroid_mm) =
+        extract_face_boundary_points_mm(entities, bounds_raw, length_scale_mm);
+
     Some(StepTargetFaceInfo {
         entity_id: face_id,
         name,
@@ -1842,6 +2413,11 @@ fn inspect_advanced_face_info(
         cylinder_diameter_mm,
         plane_origin_mm,
         plane_normal,
+        same_sense,
+        vertex_bbox_min_mm,
+        vertex_bbox_max_mm,
+        vertex_centroid_mm,
+        cone_or_torus_radius_mm,
     })
 }
 
@@ -1894,11 +2470,12 @@ fn classify_geom_tol_kind(ent: &P21Entity) -> Option<StepPmiGeomTolKind> {
     None
 }
 
-fn collect_datum_letters_from_ref(
+fn collect_datum_letters_and_modifiers_from_ref(
     entities: &BTreeMap<u64, P21Entity>,
     ref_id: u64,
     visited: &mut BTreeSet<u64>,
-    out: &mut Vec<String>,
+    out_letters: &mut Vec<String>,
+    out_modifiers: &mut Vec<String>,
 ) {
     if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH || !visited.insert(ref_id) {
         return;
@@ -1910,7 +2487,7 @@ fn collect_datum_letters_from_ref(
                 if let Some(letter) = args.get(4).and_then(|a| parse_p21_string(a)) {
                     let clean = letter.trim().to_string();
                     if !clean.is_empty() {
-                        out.push(clean);
+                        out_letters.push(clean);
                     }
                 }
             }
@@ -1918,7 +2495,13 @@ fn collect_datum_letters_from_ref(
                 let args = split_p21_args(&ent.args_raw);
                 if let Some(constituents_raw) = args.get(4) {
                     for cid in parse_p21_ref_list(constituents_raw) {
-                        collect_datum_letters_from_ref(entities, cid, visited, out);
+                        collect_datum_letters_and_modifiers_from_ref(
+                            entities,
+                            cid,
+                            visited,
+                            out_letters,
+                            out_modifiers,
+                        );
                     }
                 }
             }
@@ -1926,10 +2509,42 @@ fn collect_datum_letters_from_ref(
                 let args = split_p21_args(&ent.args_raw);
                 if let Some(base_raw) = args.get(4) {
                     if let Some(bid) = parse_p21_ref(base_raw) {
-                        collect_datum_letters_from_ref(entities, bid, visited, out);
+                        collect_datum_letters_and_modifiers_from_ref(
+                            entities,
+                            bid,
+                            visited,
+                            out_letters,
+                            out_modifiers,
+                        );
                     } else {
                         for bid in parse_p21_ref_list(base_raw) {
-                            collect_datum_letters_from_ref(entities, bid, visited, out);
+                            collect_datum_letters_and_modifiers_from_ref(
+                                entities,
+                                bid,
+                                visited,
+                                out_letters,
+                                out_modifiers,
+                            );
+                        }
+                    }
+                }
+                if let Some(mod_raw) = args.get(5) {
+                    let t = mod_raw.trim();
+                    if !t.is_empty() && t != "$" && t != "()" {
+                        let inner = t
+                            .strip_prefix('(')
+                            .and_then(|r| r.strip_suffix(')'))
+                            .unwrap_or(t);
+                        for tok in split_p21_args(inner) {
+                            let clean = tok
+                                .trim()
+                                .trim_start_matches("SIMPLE_DATUM_REFERENCE_MODIFIER(")
+                                .trim_end_matches(')')
+                                .trim_matches('.')
+                                .to_string();
+                            if !clean.is_empty() && clean != "$" {
+                                out_modifiers.push(format!("DATUM_MODIFIER:{clean}"));
+                            }
                         }
                     }
                 }
@@ -1937,7 +2552,13 @@ fn collect_datum_letters_from_ref(
             "DATUM_REFERENCE" => {
                 let args = split_p21_args(&ent.args_raw);
                 if let Some(did) = args.get(1).and_then(|a| parse_p21_ref(a)) {
-                    collect_datum_letters_from_ref(entities, did, visited, out);
+                    collect_datum_letters_and_modifiers_from_ref(
+                        entities,
+                        did,
+                        visited,
+                        out_letters,
+                        out_modifiers,
+                    );
                 }
             }
             "__COMPLEX__" => {
@@ -1946,7 +2567,7 @@ fn collect_datum_letters_from_ref(
                     if let Some(letter) = args.last().and_then(|a| parse_p21_string(a)) {
                         let clean = letter.trim().to_string();
                         if !clean.is_empty() {
-                            out.push(clean);
+                            out_letters.push(clean);
                         }
                     }
                 }
@@ -1957,7 +2578,13 @@ fn collect_datum_letters_from_ref(
                         })
                 {
                     for bid in parse_p21_ref_list(inner) {
-                        collect_datum_letters_from_ref(entities, bid, visited, out);
+                        collect_datum_letters_and_modifiers_from_ref(
+                            entities,
+                            bid,
+                            visited,
+                            out_letters,
+                            out_modifiers,
+                        );
                     }
                 }
             }
@@ -2029,7 +2656,8 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
     let mut plus_minus_by_dim: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut diametral_gt_ids: BTreeSet<u64> = BTreeSet::new();
     let mut tol_zone_to_gts: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    let mut projected_gt_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut projected_gt_lengths_mm: BTreeMap<u64, Option<f64>> = BTreeMap::new();
+    let mut composite_gt_ids: BTreeSet<u64> = BTreeSet::new();
 
     for ent in entities.values() {
         match ent.kind.as_str() {
@@ -2127,11 +2755,37 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
     for ent in entities.values() {
         if ent.kind == "PROJECTED_ZONE_DEFINITION" {
             let args = split_p21_args(&ent.args_raw);
+            let proj_len_mm = args
+                .get(3)
+                .and_then(|a| parse_p21_ref(a))
+                .and_then(|mid| entities.get(&mid))
+                .and_then(extract_signed_measure_with_unit_args)
+                .and_then(|(v, uid)| {
+                    resolve_length_scale_mm_checked(&entities, uid, &mut BTreeSet::new())
+                        .ok()
+                        .map(|s| v * s)
+                        .filter(|x| x.is_finite())
+                });
             if let Some(tz_id) = args.first().and_then(|a| parse_p21_ref(a)) {
                 if let Some(gts) = tol_zone_to_gts.get(&tz_id) {
                     for &gid in gts {
-                        projected_gt_ids.insert(gid);
+                        projected_gt_lengths_mm.insert(gid, proj_len_mm);
                     }
+                }
+            }
+        } else if ent.kind == "GEOMETRIC_TOLERANCE_RELATIONSHIP" {
+            let args = split_p21_args(&ent.args_raw);
+            let rel_name = args
+                .first()
+                .and_then(|a| parse_p21_string(a))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if rel_name.contains("composite") {
+                if let Some(g1) = args.get(2).and_then(|a| parse_p21_ref(a)) {
+                    composite_gt_ids.insert(g1);
+                }
+                if let Some(g2) = args.get(3).and_then(|a| parse_p21_ref(a)) {
+                    composite_gt_ids.insert(g2);
                 }
             }
         }
@@ -2200,10 +2854,10 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
         });
     }
 
-    // 2. Extract Semantic Dimensions (DIMENSIONAL_SIZE + DIMENSIONAL_LOCATION)
+    // 2. Extract Semantic Dimensions (DIMENSIONAL_SIZE + DIMENSIONAL_LOCATION + ANGULAR_*)
     let mut dimensions = Vec::new();
     for ent in entities.values() {
-        let (kind, name, primary_sa, secondary_sa) = match ent.kind.as_str() {
+        let (kind, name, primary_sa, secondary_sa, mut is_angular) = match ent.kind.as_str() {
             "DIMENSIONAL_SIZE" => {
                 let args = split_p21_args(&ent.args_raw);
                 let sa = args.first().and_then(|a| parse_p21_ref(a));
@@ -2211,7 +2865,16 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     .get(1)
                     .and_then(|a| parse_p21_string(a))
                     .unwrap_or_default();
-                (StepPmiDimensionKind::Size, nm, sa, None)
+                (StepPmiDimensionKind::Size, nm, sa, None, false)
+            }
+            "ANGULAR_SIZE" => {
+                let args = split_p21_args(&ent.args_raw);
+                let sa = args.first().and_then(|a| parse_p21_ref(a));
+                let nm = args
+                    .get(1)
+                    .and_then(|a| parse_p21_string(a))
+                    .unwrap_or_default();
+                (StepPmiDimensionKind::Size, nm, sa, None, true)
             }
             "DIMENSIONAL_LOCATION" => {
                 let args = split_p21_args(&ent.args_raw);
@@ -2221,17 +2884,30 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     .unwrap_or_default();
                 let sa1 = args.get(2).and_then(|a| parse_p21_ref(a));
                 let sa2 = args.get(3).and_then(|a| parse_p21_ref(a));
-                (StepPmiDimensionKind::Location, nm, sa1, sa2)
+                (StepPmiDimensionKind::Location, nm, sa1, sa2, false)
+            }
+            "ANGULAR_LOCATION" => {
+                let args = split_p21_args(&ent.args_raw);
+                let nm = args
+                    .first()
+                    .and_then(|a| parse_p21_string(a))
+                    .unwrap_or_default();
+                let sa1 = args.get(2).and_then(|a| parse_p21_ref(a));
+                let sa2 = args.get(3).and_then(|a| parse_p21_ref(a));
+                (StepPmiDimensionKind::Location, nm, sa1, sa2, true)
             }
             _ => continue,
         };
 
         let mut nominal_native = None;
         let mut nominal_mm = None;
+        let mut nominal_rad = None;
         let mut lower_limit_native = None;
         let mut lower_limit_mm = None;
+        let mut lower_limit_rad = None;
         let mut upper_limit_native = None;
         let mut upper_limit_mm = None;
+        let mut upper_limit_rad = None;
         let mut unit_name = file_unit_name.clone();
 
         if let Some(rep_ids) = dim_char_reps.get(&ent.id) {
@@ -2253,17 +2929,43 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                         continue;
                     };
                     let uname = resolve_unit_display_name(&entities, uid);
-                    let scale_res =
-                        resolve_length_scale_mm_checked(&entities, uid, &mut BTreeSet::new());
-                    let val_mm = match scale_res {
-                        Ok(s) if (val_native * s).is_finite() => Some(val_native * s),
-                        Ok(_) => None,
-                        Err(e) => {
-                            warnings.push(format!(
-                                "Dimension #{} Item #{item_id} Einheit nicht aufloesbar: {e}",
-                                ent.id
-                            ));
-                            None
+                    let item_is_angle = is_angular
+                        || is_plane_angle_unit_entity(&entities, uid)
+                        || item
+                            .args_raw
+                            .to_ascii_uppercase()
+                            .contains("PLANE_ANGLE_MEASURE");
+                    if item_is_angle {
+                        is_angular = true;
+                    }
+                    let (val_mm, val_rad) = if item_is_angle {
+                        match resolve_plane_angle_scale_rad_checked(
+                            &entities,
+                            uid,
+                            &mut BTreeSet::new(),
+                        ) {
+                            Ok(s) if (val_native * s).is_finite() => (None, Some(val_native * s)),
+                            Ok(_) => (None, None),
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "Winkel-Dimension #{} Item #{item_id} Einheit nicht aufloesbar: {e}",
+                                    ent.id
+                                ));
+                                (None, None)
+                            }
+                        }
+                    } else {
+                        match resolve_length_scale_mm_checked(&entities, uid, &mut BTreeSet::new())
+                        {
+                            Ok(s) if (val_native * s).is_finite() => (Some(val_native * s), None),
+                            Ok(_) => (None, None),
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "Dimension #{} Item #{item_id} Einheit nicht aufloesbar: {e}",
+                                    ent.id
+                                ));
+                                (None, None)
+                            }
                         }
                     };
                     unit_name = uname;
@@ -2286,12 +2988,15 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     if item_label.contains("lower") {
                         lower_limit_native = Some(val_native);
                         lower_limit_mm = val_mm;
+                        lower_limit_rad = val_rad;
                     } else if item_label.contains("upper") {
                         upper_limit_native = Some(val_native);
                         upper_limit_mm = val_mm;
+                        upper_limit_rad = val_rad;
                     } else {
                         nominal_native = Some(val_native);
                         nominal_mm = val_mm;
+                        nominal_rad = val_rad;
                     }
                 }
             }
@@ -2299,8 +3004,10 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
 
         let mut lower_tol_native = None;
         let mut lower_tol_mm = None;
+        let mut lower_tol_rad = None;
         let mut upper_tol_native = None;
         let mut upper_tol_mm = None;
+        let mut upper_tol_rad = None;
 
         if let Some(tv_ids) = plus_minus_by_dim.get(&ent.id) {
             for &tv_id in tv_ids {
@@ -2315,7 +3022,15 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     if let Some(lo_ent) = entities.get(&lo_id) {
                         if let Some((v, uid)) = extract_signed_measure_with_unit_args(lo_ent) {
                             lower_tol_native = Some(v);
-                            if let Ok(s) = resolve_length_scale_mm_checked(
+                            if is_angular || is_plane_angle_unit_entity(&entities, uid) {
+                                if let Ok(s) = resolve_plane_angle_scale_rad_checked(
+                                    &entities,
+                                    uid,
+                                    &mut BTreeSet::new(),
+                                ) {
+                                    lower_tol_rad = Some(v * s);
+                                }
+                            } else if let Ok(s) = resolve_length_scale_mm_checked(
                                 &entities,
                                 uid,
                                 &mut BTreeSet::new(),
@@ -2329,7 +3044,15 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     if let Some(hi_ent) = entities.get(&hi_id) {
                         if let Some((v, uid)) = extract_signed_measure_with_unit_args(hi_ent) {
                             upper_tol_native = Some(v);
-                            if let Ok(s) = resolve_length_scale_mm_checked(
+                            if is_angular || is_plane_angle_unit_entity(&entities, uid) {
+                                if let Ok(s) = resolve_plane_angle_scale_rad_checked(
+                                    &entities,
+                                    uid,
+                                    &mut BTreeSet::new(),
+                                ) {
+                                    upper_tol_rad = Some(v * s);
+                                }
+                            } else if let Ok(s) = resolve_length_scale_mm_checked(
                                 &entities,
                                 uid,
                                 &mut BTreeSet::new(),
@@ -2345,6 +3068,7 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
         let target_face_entity_ids = primary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
         let secondary_face_entity_ids = secondary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
         let target_faces = build_face_infos(&target_face_entity_ids);
+        let secondary_faces = build_face_infos(&secondary_face_entity_ids);
 
         dimensions.push(StepPmiDimensionRecord {
             entity_id: ent.id,
@@ -2364,6 +3088,13 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             target_face_entity_ids,
             secondary_face_entity_ids,
             target_faces,
+            secondary_faces,
+            is_angular,
+            nominal_rad,
+            lower_tol_rad,
+            upper_tol_rad,
+            lower_limit_rad,
+            upper_limit_rad,
         });
     }
 
@@ -2418,6 +3149,19 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             {
                 mods.push("DEFINED_AREA_UNIT".into());
             }
+            if extract_clause_paren_inner(&ent.args_raw, "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+                .is_some()
+            {
+                mods.push("UNEQUAL_BILATERAL".into());
+            }
+            if extract_clause_paren_inner(
+                &ent.args_raw,
+                "GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE",
+            )
+            .is_some()
+            {
+                mods.push("MAX_TOLERANCE".into());
+            }
             (nm, mid, tid, drefs, mods)
         } else {
             let gargs = split_p21_args(&ent.args_raw);
@@ -2434,8 +3178,15 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             (nm, mid, tid, drefs, Vec::new())
         };
 
-        if projected_gt_ids.contains(&ent.id) {
+        let projected_zone_length_mm = if let Some(&plen) = projected_gt_lengths_mm.get(&ent.id) {
             modifiers.push("PROJECTED_ZONE".into());
+            plen
+        } else {
+            None
+        };
+        let is_composite_member = composite_gt_ids.contains(&ent.id);
+        if is_composite_member {
+            modifiers.push("COMPOSITE_FCF".into());
         }
 
         let Some(mag_eid) = mag_id else {
@@ -2479,12 +3230,14 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
         };
 
         let mut datum_letters = Vec::new();
+        let mut datum_modifiers = Vec::new();
         for did in datum_ref_ids {
-            collect_datum_letters_from_ref(
+            collect_datum_letters_and_modifiers_from_ref(
                 &entities,
                 did,
                 &mut BTreeSet::new(),
                 &mut datum_letters,
+                &mut datum_modifiers,
             );
         }
 
@@ -2507,6 +3260,9 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             applies_to_product_shape,
             target_face_entity_ids,
             target_faces,
+            projected_zone_length_mm,
+            is_composite_member,
+            datum_modifiers,
         });
     }
 
@@ -2771,6 +3527,1093 @@ pub fn audit_step_part21_graph(step_text: &str) -> StepPart21GraphAudit {
         pmi_aspects_without_faces,
         issues,
     }
+}
+
+// ============================================================================
+// Desktop ISO 10303-242 Semantic PMI Hydration Engine (Strict SI + Geometric Face Binding)
+// ============================================================================
+
+/// Persistent TNP + geometric face binding for a single resolved STEP `ADVANCED_FACE` target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydratedStepFaceBinding {
+    pub step_face_entity_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_signature: Option<crate::FaceSignature>,
+    pub match_source: String,
+}
+
+/// Hydrated ISO 10303-242 dimensional tolerance persisted on [`crate::PartDocument`] in strict
+/// SI units (`mm` for linear dimensions, `rad` for angular dimensions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydratedStepDimension {
+    pub step_entity_id: u64,
+    pub kind: StepPmiDimensionKind,
+    pub name: String,
+    #[serde(default)]
+    pub is_angular: bool,
+    pub source_unit_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_si: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_tol_si: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_tol_si: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_limit_si: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_limit_si: Option<f64>,
+    pub formatted_si: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_signature: Option<crate::FaceSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_faces: Vec<HydratedStepFaceBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_faces: Vec<HydratedStepFaceBinding>,
+}
+
+/// Explicit fail-closed category for unsupported, complex, or unresolved STEP AP242 PMI items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepPmiUnsupportedKind {
+    ProjectedToleranceZone,
+    MaterialConditionModifier,
+    UnequalBilateralProfile,
+    CompositeFeatureControlFrame,
+    DefinedAreaUnit,
+    OtherComplexModifier,
+    ProductWideWithoutExplicitFaces,
+    UnsupportedToleranceType,
+    UnresolvedTargetFace,
+    UnresolvableUnit,
+}
+
+/// Transparent fail-closed record of an unsupported/complex PMI construct or unresolved target
+/// persisted on [`crate::PartDocument`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiUnsupportedRecord {
+    pub entity_kind: String,
+    pub step_entity_id: u64,
+    pub label: String,
+    pub kind: StepPmiUnsupportedKind,
+    pub modifier_code: String,
+    pub hydrated_base_callout: bool,
+    pub detail: String,
+}
+
+/// Summary report from hydrating ISO 10303-242 semantic PMI into a [`crate::PartDocument`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiHydrationReport {
+    pub source_path: String,
+    pub schema_names: Vec<String>,
+    pub is_ap242: bool,
+    pub source_unit_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_length_scale_mm: Option<f64>,
+    pub total_step_datums: usize,
+    pub hydrated_datums: usize,
+    pub total_step_gdt: usize,
+    pub hydrated_gdt: usize,
+    pub total_step_dimensions: usize,
+    pub hydrated_dimensions: usize,
+    pub unresolved_target_count: usize,
+    pub unsupported_or_complex_count: usize,
+    /// Fail-closed release-readiness gate: `true` ONLY when every datum, dimension, and tolerance
+    /// resolved cleanly to live solid faces in SI units with zero unsupported/complex modifiers.
+    pub is_release_grade_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Complete output of [`hydrate_step_semantic_pmi_from_parts`].
+#[derive(Debug, Clone)]
+pub struct StepPmiHydrationOutput {
+    pub datums: Vec<crate::drawing::DatumTag>,
+    pub gdt: Vec<crate::drawing::GdtCallout>,
+    pub dimensions: Vec<HydratedStepDimension>,
+    pub unsupported_or_complex: Vec<StepPmiUnsupportedRecord>,
+    pub report: StepPmiHydrationReport,
+}
+
+fn face_centroid_f64(f: &hainbuch_kernel::FaceInfo) -> [f64; 3] {
+    f.centroid_f64.unwrap_or([
+        f64::from(f.centroid[0]),
+        f64::from(f.centroid[1]),
+        f64::from(f.centroid[2]),
+    ])
+}
+
+fn face_axis_origin_f64(f: &hainbuch_kernel::FaceInfo) -> [f64; 3] {
+    f.axis_origin_f64.unwrap_or([
+        f64::from(f.axis_origin[0]),
+        f64::from(f.axis_origin[1]),
+        f64::from(f.axis_origin[2]),
+    ])
+}
+
+fn face_bbox_f64(f: &hainbuch_kernel::FaceInfo) -> ([f64; 3], [f64; 3]) {
+    let bmin = f.bbox_min_f64.unwrap_or([
+        f64::from(f.bbox_min[0]),
+        f64::from(f.bbox_min[1]),
+        f64::from(f.bbox_min[2]),
+    ]);
+    let bmax = f.bbox_max_f64.unwrap_or([
+        f64::from(f.bbox_max[0]),
+        f64::from(f.bbox_max[1]),
+        f64::from(f.bbox_max[2]),
+    ]);
+    (bmin, bmax)
+}
+
+fn vec3_dist_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn vec3_dot_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn point_to_line_dist_f64(pt: [f64; 3], line_origin: [f64; 3], line_dir_unit: [f64; 3]) -> f64 {
+    let d = [
+        pt[0] - line_origin[0],
+        pt[1] - line_origin[1],
+        pt[2] - line_origin[2],
+    ];
+    let proj = vec3_dot_f64(d, line_dir_unit);
+    let perp = [
+        d[0] - proj * line_dir_unit[0],
+        d[1] - proj * line_dir_unit[1],
+        d[2] - proj * line_dir_unit[2],
+    ];
+    (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt()
+}
+
+fn bbox_gap_f64(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> f64 {
+    let mut sq = 0.0_f64;
+    for k in 0..3 {
+        let g = if a_max[k] < b_min[k] {
+            b_min[k] - a_max[k]
+        } else if b_max[k] < a_min[k] {
+            a_min[k] - b_max[k]
+        } else {
+            0.0
+        };
+        sq += g * g;
+    }
+    sq.sqrt()
+}
+
+fn bbox_corner_diff_f64(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> f64 {
+    let mut err = 0.0_f64;
+    for k in 0..3 {
+        err = err
+            .max((a_min[k] - b_min[k]).abs())
+            .max((a_max[k] - b_max[k]).abs());
+    }
+    err
+}
+
+fn surface_kind_matches_step(
+    live: hainbuch_kernel::SurfaceKind,
+    step: StepPmiFaceSurfaceKind,
+) -> bool {
+    use hainbuch_kernel::SurfaceKind as SK;
+    match step {
+        StepPmiFaceSurfaceKind::Plane => live == SK::Plane,
+        StepPmiFaceSurfaceKind::Cylinder => live == SK::Cylinder,
+        StepPmiFaceSurfaceKind::Cone => live == SK::Cone,
+        StepPmiFaceSurfaceKind::Sphere => live == SK::Sphere,
+        StepPmiFaceSurfaceKind::Torus => live == SK::Torus,
+        StepPmiFaceSurfaceKind::BSpline => matches!(live, SK::BSpline | SK::Other),
+        StepPmiFaceSurfaceKind::Other => true,
+    }
+}
+
+fn surface_kind_matches_xcaf_str(live: hainbuch_kernel::SurfaceKind, xcaf_kind: &str) -> bool {
+    use hainbuch_kernel::SurfaceKind as SK;
+    match xcaf_kind {
+        "plane" => live == SK::Plane,
+        "cylinder" => live == SK::Cylinder,
+        "cone" => live == SK::Cone,
+        "sphere" => live == SK::Sphere,
+        "torus" => live == SK::Torus,
+        "bspline" => matches!(live, SK::BSpline | SK::Other),
+        _ => true,
+    }
+}
+
+/// Maps XCAF `STEPCAFControl_Reader` face IDs to live imported solid `FaceInfo::id` strictly by
+/// 6-DOF 3D geometric correspondence (surface type, area, centroid, normal, bbox, radius) — NEVER
+/// blindly trusting raw face indices across readers.
+fn map_xcaf_faces_to_live_solid(
+    xcaf: &StepXcafPmiReport,
+    mesh: &hainbuch_kernel::RenderMesh,
+    char_len_mm: f64,
+) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    let pos_tol = (char_len_mm * 1e-3).clamp(0.05, 0.5);
+    for xg in &xcaf.face_geometries {
+        let mut best: Option<(u32, f64)> = None;
+        for f in &mesh.faces {
+            if !surface_kind_matches_xcaf_str(f.surface_type, &xg.surface_kind) {
+                continue;
+            }
+            let area_denom = f.area_mm2.abs().max(xg.area_mm2.abs()).max(1e-6);
+            let area_rel = (f.area_mm2 - xg.area_mm2).abs() / area_denom;
+            if area_rel > 0.03 {
+                continue;
+            }
+            let cen = face_centroid_f64(f);
+            let cen_dist = vec3_dist_f64(cen, xg.centroid_mm);
+            if !cen_dist.is_finite() || cen_dist > pos_tol {
+                continue;
+            }
+            let (fbmin, fbmax) = face_bbox_f64(f);
+            let bdiff = bbox_corner_diff_f64(fbmin, fbmax, xg.bbox_min_mm, xg.bbox_max_mm);
+            if !bdiff.is_finite() || bdiff > pos_tol * 2.0 {
+                continue;
+            }
+            if let (Some(fnorm), Some(xnorm)) = (
+                unitize_vec3([
+                    f64::from(f.normal[0]),
+                    f64::from(f.normal[1]),
+                    f64::from(f.normal[2]),
+                ]),
+                unitize_vec3(xg.normal),
+            ) {
+                if vec3_dot_f64(fnorm, xnorm).abs() < 0.995 {
+                    continue;
+                }
+            }
+            if xg.surface_kind == "cylinder" && xg.radius_mm > 0.0 {
+                let r_tol = (xg.radius_mm * 0.005).max(0.02);
+                if (f.radius_mm - xg.radius_mm).abs() > r_tol {
+                    continue;
+                }
+            }
+            let score = cen_dist + 0.5 * bdiff + 5.0 * area_rel;
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((f.id, score));
+            }
+        }
+        if let Some((live_id, _)) = best {
+            out.insert(xg.face_id, live_id);
+        }
+    }
+    out
+}
+
+/// Resolves a single STEP Part-21 `StepTargetFaceInfo` to a live solid face strictly via 3D
+/// geometric correspondence (surface type, cylinder axis/diameter, plane normal/offset, and
+/// boundary vertex bbox/centroid), optionally cross-checked against geometrically mapped XCAF
+/// candidate faces. Fails closed (`None`) if no live face matches within tight geometric tolerances.
+fn resolve_step_face_to_live_solid(
+    step_face: &StepTargetFaceInfo,
+    mesh: &hainbuch_kernel::RenderMesh,
+    char_len_mm: f64,
+    xcaf_hint_live_ids: Option<&BTreeSet<u32>>,
+    already_claimed: &BTreeSet<u32>,
+) -> Option<(u32, String)> {
+    let linear_tol = (char_len_mm * 1e-3).clamp(0.05, 0.5);
+    let bbox_tol = (char_len_mm * 5e-3).clamp(0.5, 3.0);
+
+    let mut candidates: Vec<(u32, f64, bool)> = Vec::new();
+    for f in &mesh.faces {
+        if !surface_kind_matches_step(f.surface_type, step_face.surface_kind) {
+            continue;
+        }
+        let cen = face_centroid_f64(f);
+        let (fbmin, fbmax) = face_bbox_f64(f);
+        let fnorm = unitize_vec3([
+            f64::from(f.normal[0]),
+            f64::from(f.normal[1]),
+            f64::from(f.normal[2]),
+        ]);
+        let mut score = 0.0_f64;
+
+        match step_face.surface_kind {
+            StepPmiFaceSurfaceKind::Cylinder => {
+                if let Some(d_mm) = step_face.cylinder_diameter_mm {
+                    let d_tol = (d_mm * 0.005).max(0.05);
+                    let d_err = (2.0 * f.radius_mm - d_mm).abs();
+                    if !d_err.is_finite() || d_err > d_tol {
+                        continue;
+                    }
+                    score += d_err * 10.0;
+                }
+                if let Some(s_axis) = step_face.plane_normal.and_then(unitize_vec3) {
+                    let Some(fn_u) = fnorm else {
+                        continue;
+                    };
+                    let align = vec3_dot_f64(fn_u, s_axis).abs();
+                    if align < 0.995 {
+                        continue;
+                    }
+                    score += (1.0 - align) * 100.0;
+                    if let Some(s_orig) = step_face.plane_origin_mm {
+                        let f_orig = face_axis_origin_f64(f);
+                        let ax_dist = point_to_line_dist_f64(f_orig, s_orig, s_axis);
+                        if !ax_dist.is_finite() || ax_dist > linear_tol {
+                            continue;
+                        }
+                        score += ax_dist * 5.0;
+                    }
+                }
+                if let (Some(vbmin), Some(vbmax)) =
+                    (step_face.vertex_bbox_min_mm, step_face.vertex_bbox_max_mm)
+                {
+                    let r_pad = step_face
+                        .cylinder_diameter_mm
+                        .map_or(0.5, |d| (0.55 * d).max(0.5));
+                    let gap = bbox_gap_f64(fbmin, fbmax, vbmin, vbmax);
+                    if !gap.is_finite() || gap > bbox_tol + r_pad {
+                        continue;
+                    }
+                    score += gap;
+                    if let Some(vcen) = step_face.vertex_centroid_mm {
+                        score += 0.25 * vec3_dist_f64(cen, vcen);
+                    }
+                }
+            }
+            StepPmiFaceSurfaceKind::Plane => {
+                if let Some(s_norm) = step_face.plane_normal.and_then(unitize_vec3) {
+                    let Some(fn_u) = fnorm else {
+                        continue;
+                    };
+                    let align = vec3_dot_f64(fn_u, s_norm).abs();
+                    if align < 0.995 {
+                        continue;
+                    }
+                    score += (1.0 - align) * 100.0;
+                    if let Some(s_orig) = step_face.plane_origin_mm {
+                        let plane_dist = vec3_dot_f64(
+                            [cen[0] - s_orig[0], cen[1] - s_orig[1], cen[2] - s_orig[2]],
+                            s_norm,
+                        )
+                        .abs();
+                        if !plane_dist.is_finite() || plane_dist > linear_tol {
+                            continue;
+                        }
+                        score += plane_dist * 10.0;
+                    }
+                }
+                if let (Some(vbmin), Some(vbmax)) =
+                    (step_face.vertex_bbox_min_mm, step_face.vertex_bbox_max_mm)
+                {
+                    let bdiff = bbox_corner_diff_f64(fbmin, fbmax, vbmin, vbmax);
+                    let gap = bbox_gap_f64(fbmin, fbmax, vbmin, vbmax);
+                    if !gap.is_finite() || gap > bbox_tol {
+                        continue;
+                    }
+                    if bdiff > bbox_tol * 4.0 {
+                        // Allow minor arc/fillet overhang where circle chords differ from exact bbox,
+                        // while still rejecting far-away disjoint coplanar faces.
+                        let sc = [
+                            0.5 * (vbmin[0] + vbmax[0]),
+                            0.5 * (vbmin[1] + vbmax[1]),
+                            0.5 * (vbmin[2] + vbmax[2]),
+                        ];
+                        let fc = [
+                            0.5 * (fbmin[0] + fbmax[0]),
+                            0.5 * (fbmin[1] + fbmax[1]),
+                            0.5 * (fbmin[2] + fbmax[2]),
+                        ];
+                        let s_diag = vec3_dist_f64(vbmin, vbmax).max(1.0);
+                        if vec3_dist_f64(sc, fc) > (0.5 * s_diag).max(bbox_tol) {
+                            continue;
+                        }
+                    }
+                    score += 0.5 * bdiff;
+                    if let Some(vcen) = step_face.vertex_centroid_mm {
+                        score += 0.25 * vec3_dist_f64(cen, vcen);
+                    }
+                }
+            }
+            StepPmiFaceSurfaceKind::Cone
+            | StepPmiFaceSurfaceKind::Sphere
+            | StepPmiFaceSurfaceKind::Torus
+            | StepPmiFaceSurfaceKind::BSpline
+            | StepPmiFaceSurfaceKind::Other => {
+                if let Some(r_mm) = step_face.cone_or_torus_radius_mm {
+                    if f.radius_mm.is_finite() && f.radius_mm > 1e-6 {
+                        let r_tol = (r_mm * 0.05).max(0.1);
+                        if (f.radius_mm - r_mm).abs() > r_tol {
+                            continue;
+                        }
+                    }
+                }
+                if let (Some(vbmin), Some(vbmax)) =
+                    (step_face.vertex_bbox_min_mm, step_face.vertex_bbox_max_mm)
+                {
+                    let gap = bbox_gap_f64(fbmin, fbmax, vbmin, vbmax);
+                    let r_pad = step_face.cone_or_torus_radius_mm.unwrap_or(0.5).max(0.5);
+                    if !gap.is_finite() || gap > bbox_tol + r_pad {
+                        continue;
+                    }
+                    score += gap + 0.5 * bbox_corner_diff_f64(fbmin, fbmax, vbmin, vbmax);
+                    if let Some(vcen) = step_face.vertex_centroid_mm {
+                        score += 0.25 * vec3_dist_f64(cen, vcen);
+                    }
+                } else {
+                    // Fail closed when neither analytic surface parameters nor boundary vertices exist.
+                    continue;
+                }
+            }
+        }
+
+        let in_xcaf = xcaf_hint_live_ids.is_some_and(|set| set.contains(&f.id));
+        candidates.push((f.id, score, in_xcaf));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer candidates cross-validated by OCCT XCAF face geometry, then unclaimed faces,
+    // then tightest geometric score, tie-broken deterministically by lowest face_id.
+    candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| {
+                already_claimed
+                    .contains(&a.0)
+                    .cmp(&already_claimed.contains(&b.0))
+            })
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let (best_id, _best_score, in_xcaf) = candidates[0];
+    let src = if in_xcaf {
+        "Part21+XcafGeomMatch".to_string()
+    } else {
+        "Part21GeomMatch".to_string()
+    };
+    Some((best_id, src))
+}
+
+fn step_geom_tol_kind_to_gdt_symbol(kind: StepPmiGeomTolKind) -> Option<crate::drawing::GdtSymbol> {
+    use crate::drawing::GdtSymbol as GS;
+    match kind {
+        StepPmiGeomTolKind::Flatness => Some(GS::Flatness),
+        StepPmiGeomTolKind::Straightness => Some(GS::Straightness),
+        StepPmiGeomTolKind::Circularity => Some(GS::Circularity),
+        StepPmiGeomTolKind::Cylindricity => Some(GS::Cylindricity),
+        StepPmiGeomTolKind::ProfileOfLine => Some(GS::ProfileLine),
+        StepPmiGeomTolKind::ProfileOfSurface => Some(GS::ProfileSurface),
+        StepPmiGeomTolKind::Parallelism => Some(GS::Parallelism),
+        StepPmiGeomTolKind::Perpendicularity => Some(GS::Perpendicularity),
+        StepPmiGeomTolKind::Angularity => Some(GS::Angularity),
+        StepPmiGeomTolKind::Position => Some(GS::Position),
+        StepPmiGeomTolKind::Concentricity => Some(GS::Concentricity),
+        StepPmiGeomTolKind::CircularRunout => Some(GS::Runout),
+        StepPmiGeomTolKind::Coaxiality
+        | StepPmiGeomTolKind::Symmetry
+        | StepPmiGeomTolKind::TotalRunout
+        | StepPmiGeomTolKind::Unknown => None,
+    }
+}
+
+fn gdt_symbol_compatible_with_live_face(
+    sym: crate::drawing::GdtSymbol,
+    face: &hainbuch_kernel::FaceInfo,
+) -> bool {
+    use crate::drawing::GdtSymbol as GS;
+    match sym {
+        GS::Flatness => face.is_planar,
+        GS::Circularity | GS::Cylindricity | GS::Concentricity | GS::Runout => !face.is_planar,
+        GS::Straightness
+        | GS::Parallelism
+        | GS::Perpendicularity
+        | GS::Angularity
+        | GS::Position
+        | GS::ProfileLine
+        | GS::ProfileSurface => true,
+    }
+}
+
+fn classify_unsupported_modifier(mod_code: &str) -> (StepPmiUnsupportedKind, &'static str) {
+    let up = mod_code.to_ascii_uppercase();
+    if up.contains("PROJECTED") {
+        (StepPmiUnsupportedKind::ProjectedToleranceZone, "(P)")
+    } else if up.contains("MAXIMUM_MATERIAL") {
+        (StepPmiUnsupportedKind::MaterialConditionModifier, "(M)")
+    } else if up.contains("LEAST_MATERIAL") {
+        (StepPmiUnsupportedKind::MaterialConditionModifier, "(L)")
+    } else if up.contains("UNEQUAL") || up.contains("UNILATERAL") {
+        (StepPmiUnsupportedKind::UnequalBilateralProfile, "(U)")
+    } else if up.contains("COMPOSITE") {
+        (
+            StepPmiUnsupportedKind::CompositeFeatureControlFrame,
+            "COMPOSITE",
+        )
+    } else if up.contains("DEFINED_AREA") {
+        (StepPmiUnsupportedKind::DefinedAreaUnit, "UNIT_AREA")
+    } else if up.contains("STATISTICAL") {
+        (StepPmiUnsupportedKind::OtherComplexModifier, "<ST>")
+    } else if up.contains("FREE_STATE") {
+        (StepPmiUnsupportedKind::OtherComplexModifier, "(F)")
+    } else if up.contains("TANGENT_PLANE") {
+        (StepPmiUnsupportedKind::OtherComplexModifier, "(T)")
+    } else {
+        (StepPmiUnsupportedKind::OtherComplexModifier, "MOD")
+    }
+}
+
+fn format_hydrated_dimension_si(dim: &StepPmiDimensionRecord) -> String {
+    let prefix = if dim.name.eq_ignore_ascii_case("diameter") {
+        "Ø"
+    } else if dim.name.eq_ignore_ascii_case("radius") {
+        "R"
+    } else {
+        ""
+    };
+    let unit = if dim.is_angular { "rad" } else { "mm" };
+    let nom = if dim.is_angular {
+        dim.nominal_rad
+    } else {
+        dim.nominal_mm
+    };
+    let lo_tol = if dim.is_angular {
+        dim.lower_tol_rad
+    } else {
+        dim.lower_tol_mm
+    };
+    let hi_tol = if dim.is_angular {
+        dim.upper_tol_rad
+    } else {
+        dim.upper_tol_mm
+    };
+    let lo_lim = if dim.is_angular {
+        dim.lower_limit_rad
+    } else {
+        dim.lower_limit_mm
+    };
+    let hi_lim = if dim.is_angular {
+        dim.upper_limit_rad
+    } else {
+        dim.upper_limit_mm
+    };
+
+    if let (Some(lo), Some(hi)) = (lo_lim, hi_lim) {
+        return format!("{prefix}{lo:.4}..{hi:.4} {unit}");
+    }
+    if let Some(n) = nom {
+        match (hi_tol, lo_tol) {
+            (Some(hi), Some(lo)) => {
+                if (hi + lo).abs() < 1e-9 && hi > 0.0 {
+                    format!("{prefix}{n:.3} ±{hi:.4} {unit}")
+                } else {
+                    format!("{prefix}{n:.3} {hi:+.4}/{lo:+.4} {unit}")
+                }
+            }
+            (Some(hi), None) => format!("{prefix}{n:.3} {hi:+.4} {unit}"),
+            (None, Some(lo)) => format!("{prefix}{n:.3} {lo:+.4} {unit}"),
+            (None, None) => format!("{prefix}{n:.3} {unit}"),
+        }
+    } else {
+        format!("{} ({unit} unresolved)", dim.name)
+    }
+}
+
+/// Hydrates ISO 10303-242 semantic PMI (datums, GD&T callouts, dimensional tolerances, and
+/// transparent fail-closed records for unsupported/complex modifiers or unresolved targets)
+/// directly from STEP text + optional OCCT XCAF readback onto a live rebuilt solid `mesh` and
+/// `tnp_registry`. Reuses [`parse_step_ap242_semantic_pmi`] and [`inspect_step_xcaf_pmi`] with
+/// strict SI conversion (`mm` / `rad`) and pure 3D geometric face correspondence.
+pub fn hydrate_step_semantic_pmi_from_parts(
+    source_path: &std::path::Path,
+    step_text: &str,
+    xcaf_opt: Option<&StepXcafPmiReport>,
+    mesh: &hainbuch_kernel::RenderMesh,
+    tnp_registry: &crate::tnp::TnpRegistry,
+) -> StepPmiHydrationOutput {
+    let pmi = parse_step_ap242_semantic_pmi(step_text);
+    let char_len_mm = if tnp_registry.characteristic_length_mm.is_finite()
+        && tnp_registry.characteristic_length_mm > 1e-6
+    {
+        tnp_registry.characteristic_length_mm
+    } else {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for f in &mesh.faces {
+            let (fmin, fmax) = face_bbox_f64(f);
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(fmin[k]);
+                bmax[k] = bmax[k].max(fmax[k]);
+            }
+        }
+        if bmin[0].is_finite() && bmax[0].is_finite() {
+            vec3_dist_f64(bmin, bmax).max(1.0)
+        } else {
+            100.0
+        }
+    };
+
+    let face_by_id = |fid: u32| -> Option<&hainbuch_kernel::FaceInfo> {
+        mesh.faces.iter().find(|f| f.id == fid)
+    };
+
+    let xcaf_to_live: BTreeMap<u32, u32> = xcaf_opt
+        .map(|xcaf| map_xcaf_faces_to_live_solid(xcaf, mesh, char_len_mm))
+        .unwrap_or_default();
+
+    let xcaf_datum_hints = |letter: &str| -> Option<BTreeSet<u32>> {
+        let xcaf = xcaf_opt?;
+        let mut set = BTreeSet::new();
+        for d in &xcaf.datums {
+            if d.name.trim().eq_ignore_ascii_case(letter) {
+                for xfid in &d.face_ids {
+                    if let Some(&live_id) = xcaf_to_live.get(xfid) {
+                        set.insert(live_id);
+                    }
+                }
+            }
+        }
+        (!set.is_empty()).then_some(set)
+    };
+
+    let xcaf_gdt_hints = |gt: &StepPmiGeomToleranceRecord| -> Option<BTreeSet<u32>> {
+        let xcaf = xcaf_opt?;
+        let kind_str = match gt.kind {
+            StepPmiGeomTolKind::Flatness => "flatness",
+            StepPmiGeomTolKind::Straightness => "straightness",
+            StepPmiGeomTolKind::Circularity => "circularity",
+            StepPmiGeomTolKind::Cylindricity => "cylindricity",
+            StepPmiGeomTolKind::ProfileOfLine => "profile_of_line",
+            StepPmiGeomTolKind::ProfileOfSurface => "profile_of_surface",
+            StepPmiGeomTolKind::Parallelism => "parallelism",
+            StepPmiGeomTolKind::Perpendicularity => "perpendicularity",
+            StepPmiGeomTolKind::Angularity => "angularity",
+            StepPmiGeomTolKind::Position => "position",
+            StepPmiGeomTolKind::Concentricity => "concentricity",
+            StepPmiGeomTolKind::Coaxiality => "coaxiality",
+            StepPmiGeomTolKind::Symmetry => "symmetry",
+            StepPmiGeomTolKind::CircularRunout => "circular_runout",
+            StepPmiGeomTolKind::TotalRunout => "total_runout",
+            StepPmiGeomTolKind::Unknown => "",
+        };
+        let mut set = BTreeSet::new();
+        for xgt in &xcaf.geom_tolerances {
+            if xgt.kind == kind_str
+                && (xgt.value_mm - gt.value_mm).abs() <= (gt.value_mm * 0.01).max(1e-3)
+                && xgt.datum_letters == gt.datum_letters
+            {
+                for xfid in &xgt.face_ids {
+                    if let Some(&live_id) = xcaf_to_live.get(xfid) {
+                        set.insert(live_id);
+                    }
+                }
+            }
+        }
+        (!set.is_empty()).then_some(set)
+    };
+
+    let resolve_face_list = |step_faces: &[StepTargetFaceInfo],
+                             xcaf_hints: Option<&BTreeSet<u32>>|
+     -> Vec<HydratedStepFaceBinding> {
+        let mut claimed = BTreeSet::new();
+        let mut out = Vec::with_capacity(step_faces.len());
+        for sf in step_faces {
+            if let Some((live_id, src)) =
+                resolve_step_face_to_live_solid(sf, mesh, char_len_mm, xcaf_hints, &claimed)
+            {
+                claimed.insert(live_id);
+                let tnp_face_key = tnp_registry.face_id_to_key.get(&live_id).cloned();
+                let target_face_signature = face_by_id(live_id).map(crate::FaceSignature::from);
+                out.push(HydratedStepFaceBinding {
+                    step_face_entity_id: sf.entity_id,
+                    target_face_id: Some(live_id),
+                    tnp_face_key,
+                    target_face_signature,
+                    match_source: src,
+                });
+            } else {
+                out.push(HydratedStepFaceBinding {
+                    step_face_entity_id: sf.entity_id,
+                    target_face_id: None,
+                    tnp_face_key: None,
+                    target_face_signature: None,
+                    match_source: "Unresolved".into(),
+                });
+            }
+        }
+        out
+    };
+
+    fn pick_primary_binding<'a>(
+        bindings: &'a [HydratedStepFaceBinding],
+        mesh: &hainbuch_kernel::RenderMesh,
+        compat_sym: Option<crate::drawing::GdtSymbol>,
+    ) -> Option<&'a HydratedStepFaceBinding> {
+        bindings
+            .iter()
+            .filter_map(|b| {
+                let fid = b.target_face_id?;
+                let f = mesh.faces.iter().find(|f| f.id == fid)?;
+                if let Some(sym) = compat_sym {
+                    if !gdt_symbol_compatible_with_live_face(sym, f) {
+                        return None;
+                    }
+                }
+                Some((b, f.area_mm2, fid))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(b, _, _)| b)
+    }
+
+    let mut hydrated_datums: Vec<crate::drawing::DatumTag> = Vec::new();
+    let mut hydrated_datum_letters: BTreeSet<String> = BTreeSet::new();
+    let mut hydrated_gdt: Vec<crate::drawing::GdtCallout> = Vec::new();
+    let mut hydrated_dimensions: Vec<HydratedStepDimension> = Vec::new();
+    let mut unsupported_or_complex: Vec<StepPmiUnsupportedRecord> = Vec::new();
+    let mut warnings = pmi.warnings.clone();
+    let mut unresolved_target_count = 0usize;
+
+    // 1. Hydrate Datums (A, B, C, ...)
+    for (idx, d) in pmi.datums.iter().enumerate() {
+        let letter = d.letter.trim().to_uppercase();
+        if letter.is_empty() || hydrated_datum_letters.contains(&letter) {
+            continue;
+        }
+        let hints = xcaf_datum_hints(&letter);
+        let bindings = resolve_face_list(&d.target_faces, hints.as_ref());
+        if let Some(primary) = pick_primary_binding(&bindings, mesh, None) {
+            hydrated_datum_letters.insert(letter.clone());
+            hydrated_datums.push(crate::drawing::DatumTag {
+                letter,
+                x_mm: 20.0 + (idx as f64) * 18.0,
+                y_mm: 20.0,
+                target_face_id: primary.target_face_id,
+                tnp_face_key: primary.tnp_face_key.clone(),
+                target_face_signature: primary.target_face_signature.clone(),
+            });
+        } else {
+            unresolved_target_count += 1;
+            let msg = format!(
+                "STEP Datum '{letter}' (#{}) konnte keiner Live-B-Rep-Flaeche geometrisch eindeutig zugeordnet werden (fail-closed, nicht geraten).",
+                d.datum_entity_id
+            );
+            warnings.push(msg.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DATUM".into(),
+                step_entity_id: d.datum_entity_id,
+                label: format!("Datum {letter}"),
+                kind: StepPmiUnsupportedKind::UnresolvedTargetFace,
+                modifier_code: "UNRESOLVED_FACE".into(),
+                hydrated_base_callout: false,
+                detail: msg,
+            });
+        }
+    }
+
+    // 2. Hydrate Semantic Geometric Tolerances (GD&T)
+    for gt in &pmi.geom_tolerances {
+        let drf = gt.datum_letters.join("|");
+        let dia_sym = if gt.is_diametral { "Ø" } else { "" };
+        let base_label = if drf.is_empty() {
+            format!("{:?} {dia_sym}{:.4} mm", gt.kind, gt.value_mm)
+        } else {
+            format!("{:?} {dia_sym}{:.4} mm | {drf}", gt.kind, gt.value_mm)
+        };
+
+        if gt.applies_to_product_shape && gt.target_faces.is_empty() {
+            let detail = format!(
+                "STEP #{} ({}) gilt fuer gesamtes PRODUCT_DEFINITION_SHAPE ohne explizite Flaechen-Teilmenge (fail-closed: keiner willkuerlichen Flaeche zugeordnet).",
+                gt.entity_id, gt.name
+            );
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label,
+                kind: StepPmiUnsupportedKind::ProductWideWithoutExplicitFaces,
+                modifier_code: "PRODUCT_WIDE_GENERAL".into(),
+                hydrated_base_callout: false,
+                detail,
+            });
+            continue;
+        }
+
+        let Some(sym) = step_geom_tol_kind_to_gdt_symbol(gt.kind) else {
+            let detail = format!(
+                "STEP #{} ({}) Toleranzart {:?} ist noch nicht in GdtSymbol abbildbar (fail-closed).",
+                gt.entity_id, gt.name, gt.kind
+            );
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label,
+                kind: StepPmiUnsupportedKind::UnsupportedToleranceType,
+                modifier_code: format!("{:?}", gt.kind),
+                hydrated_base_callout: false,
+                detail,
+            });
+            continue;
+        };
+
+        let hints = xcaf_gdt_hints(gt);
+        let bindings = resolve_face_list(&gt.target_faces, hints.as_ref());
+        let primary = pick_primary_binding(&bindings, mesh, Some(sym));
+
+        let missing_datums: Vec<String> = gt
+            .datum_letters
+            .iter()
+            .map(|l| l.trim().to_uppercase())
+            .filter(|l| !l.is_empty() && !hydrated_datum_letters.contains(l))
+            .collect();
+
+        let mut mod_badges: Vec<String> = Vec::new();
+        for m in &gt.modifiers {
+            let (_, badge) = classify_unsupported_modifier(m);
+            if badge == "(P)" {
+                if let Some(plen) = gt.projected_zone_length_mm {
+                    mod_badges.push(format!("(P {plen:.3} mm)"));
+                } else {
+                    mod_badges.push("(P)".into());
+                }
+            } else {
+                mod_badges.push(badge.to_string());
+            }
+        }
+        for dm in &gt.datum_modifiers {
+            mod_badges.push(dm.clone());
+        }
+
+        let can_hydrate = primary.is_some() && missing_datums.is_empty();
+        if let Some(prim) = primary.filter(|_| missing_datums.is_empty()) {
+            let mod_suffix = if mod_badges.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", mod_badges.join(", "))
+            };
+            let note = if gt.name.trim().is_empty() {
+                format!(
+                    "STEP #{} {dia_sym}{:.3} mm{mod_suffix}",
+                    gt.entity_id, gt.value_mm
+                )
+            } else {
+                format!(
+                    "STEP #{} [{}] {dia_sym}{:.3} mm{mod_suffix}",
+                    gt.entity_id,
+                    gt.name.trim(),
+                    gt.value_mm
+                )
+            };
+            hydrated_gdt.push(crate::drawing::GdtCallout {
+                symbol: sym,
+                tolerance_mm: gt.value_mm,
+                datum: drf.clone(),
+                note,
+                target_face_id: prim.target_face_id,
+                tnp_face_key: prim.tnp_face_key.clone(),
+                target_face_signature: prim.target_face_signature.clone(),
+            });
+        } else {
+            unresolved_target_count += 1;
+            let detail = if primary.is_none() {
+                format!(
+                    "STEP #{} ({}) konnte keiner kompatiblen Live-B-Rep-Flaeche geometrisch zugeordnet werden (fail-closed).",
+                    gt.entity_id, gt.name
+                )
+            } else {
+                format!(
+                    "STEP #{} ({}) referenziert unaufgeloeste Bezuege {:?} (fail-closed).",
+                    gt.entity_id, gt.name, missing_datums
+                )
+            };
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label.clone(),
+                kind: StepPmiUnsupportedKind::UnresolvedTargetFace,
+                modifier_code: "UNRESOLVED_FACE_OR_DATUM".into(),
+                hydrated_base_callout: false,
+                detail,
+            });
+        }
+
+        // Transparently record EVERY unsupported/complex modifier fail-closed (never silently dropped!).
+        for m in &gt.modifiers {
+            let (ukind, badge) = classify_unsupported_modifier(m);
+            let extra = if ukind == StepPmiUnsupportedKind::ProjectedToleranceZone {
+                gt.projected_zone_length_mm
+                    .map(|l| format!(" (Projektionslaenge {l:.3} mm)"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label.clone(),
+                kind: ukind,
+                modifier_code: m.clone(),
+                hydrated_base_callout: can_hydrate,
+                detail: format!(
+                    "STEP #{} ({}) traegt komplexen/nicht nativ exportierbaren Modifikator {badge} ('{m}'){extra}.",
+                    gt.entity_id, gt.name
+                ),
+            });
+        }
+        for dm in &gt.datum_modifiers {
+            let (ukind, badge) = classify_unsupported_modifier(dm);
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label.clone(),
+                kind: ukind,
+                modifier_code: dm.clone(),
+                hydrated_base_callout: can_hydrate,
+                detail: format!(
+                    "STEP #{} ({}) traegt Bezugs-Modifikator {badge} ('{dm}').",
+                    gt.entity_id, gt.name
+                ),
+            });
+        }
+    }
+
+    // 3. Hydrate Semantic Dimensional Tolerances (strict SI: mm / rad)
+    for dim in &pmi.dimensions {
+        let nom_si = if dim.is_angular {
+            dim.nominal_rad
+        } else {
+            dim.nominal_mm
+        };
+        let lo_tol_si = if dim.is_angular {
+            dim.lower_tol_rad
+        } else {
+            dim.lower_tol_mm
+        };
+        let hi_tol_si = if dim.is_angular {
+            dim.upper_tol_rad
+        } else {
+            dim.upper_tol_mm
+        };
+        let lo_lim_si = if dim.is_angular {
+            dim.lower_limit_rad
+        } else {
+            dim.lower_limit_mm
+        };
+        let hi_lim_si = if dim.is_angular {
+            dim.upper_limit_rad
+        } else {
+            dim.upper_limit_mm
+        };
+        let formatted_si = format_hydrated_dimension_si(dim);
+
+        if nom_si.is_none() && (lo_lim_si.is_none() || hi_lim_si.is_none()) {
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::UnresolvableUnit,
+                modifier_code: dim.unit_name.clone(),
+                hydrated_base_callout: false,
+                detail: format!(
+                    "STEP Dimension #{} ('{}') konnte nicht in SI-Einheiten (mm/rad) konvertiert werden.",
+                    dim.entity_id, dim.name
+                ),
+            });
+            continue;
+        }
+
+        let target_faces = resolve_face_list(&dim.target_faces, None);
+        let secondary_faces = resolve_face_list(&dim.secondary_faces, None);
+        let primary = pick_primary_binding(&target_faces, mesh, None);
+
+        if primary.is_none() {
+            unresolved_target_count += 1;
+            let detail = format!(
+                "STEP Dimension #{} ('{}' = {formatted_si}) konnte keiner Live-B-Rep-Flaeche geometrisch zugeordnet werden.",
+                dim.entity_id, dim.name
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::UnresolvedTargetFace,
+                modifier_code: "UNRESOLVED_FACE".into(),
+                hydrated_base_callout: false,
+                detail,
+            });
+        }
+
+        hydrated_dimensions.push(HydratedStepDimension {
+            step_entity_id: dim.entity_id,
+            kind: dim.kind,
+            name: dim.name.clone(),
+            is_angular: dim.is_angular,
+            source_unit_name: dim.unit_name.clone(),
+            nominal_si: nom_si,
+            lower_tol_si: lo_tol_si,
+            upper_tol_si: hi_tol_si,
+            lower_limit_si: lo_lim_si,
+            upper_limit_si: hi_lim_si,
+            formatted_si,
+            target_face_id: primary.and_then(|p| p.target_face_id),
+            tnp_face_key: primary.and_then(|p| p.tnp_face_key.clone()),
+            target_face_signature: primary.and_then(|p| p.target_face_signature.clone()),
+            target_faces,
+            secondary_faces,
+        });
+    }
+
+    let is_release_grade_complete = unsupported_or_complex.is_empty()
+        && unresolved_target_count == 0
+        && pmi.warnings.is_empty();
+
+    let report = StepPmiHydrationReport {
+        source_path: source_path.display().to_string(),
+        schema_names: pmi.schema_names,
+        is_ap242: pmi.is_ap242,
+        source_unit_name: pmi.file_unit_name,
+        source_length_scale_mm: pmi.file_length_scale_mm,
+        total_step_datums: pmi.datums.len(),
+        hydrated_datums: hydrated_datums.len(),
+        total_step_gdt: pmi.geom_tolerances.len(),
+        hydrated_gdt: hydrated_gdt.len(),
+        total_step_dimensions: pmi.dimensions.len(),
+        hydrated_dimensions: hydrated_dimensions.len(),
+        unresolved_target_count,
+        unsupported_or_complex_count: unsupported_or_complex.len(),
+        is_release_grade_complete,
+        warnings,
+    };
+
+    StepPmiHydrationOutput {
+        datums: hydrated_datums,
+        gdt: hydrated_gdt,
+        dimensions: hydrated_dimensions,
+        unsupported_or_complex,
+        report,
+    }
+}
+
+/// Reads a STEP file from disk, extracts semantic AP242 PMI via [`parse_step_ap242_semantic_pmi`]
+/// and [`inspect_step_xcaf_pmi`] (when AP242 PMI is present), and resolves every datum, GD&T
+/// tolerance, and dimensional tolerance onto the live rebuilt `mesh` and `tnp_registry`.
+pub fn hydrate_step_semantic_pmi_file(
+    path: &std::path::Path,
+    mesh: &hainbuch_kernel::RenderMesh,
+    tnp_registry: &crate::tnp::TnpRegistry,
+) -> Result<StepPmiHydrationOutput, String> {
+    let step_text = std::fs::read_to_string(path)
+        .map_err(|e| format!("STEP-Datei fuer PMI-Hydrierung nicht lesbar: {e}"))?;
+    let xcaf_opt = inspect_step_xcaf_pmi(path).ok();
+    Ok(hydrate_step_semantic_pmi_from_parts(
+        path,
+        &step_text,
+        xcaf_opt.as_ref(),
+        mesh,
+        tnp_registry,
+    ))
 }
 
 #[cfg(test)]

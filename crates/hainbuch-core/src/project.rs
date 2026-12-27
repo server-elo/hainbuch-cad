@@ -17,7 +17,7 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_PACKAGE_VERSION: u32 = 1;
@@ -121,42 +121,36 @@ impl ProjectPackage {
     /// referenced `ImportedStep` file under `imports/` so moving/deleting source files or opening
     /// on another Windows/macOS/Linux PC never breaks external geometry references.
     ///
-    /// Uses exclusive `create_new` sibling staging, full `sync_all()` durability barriers,
-    /// durable pre-replacement backup preservation, and parent directory sync so pre-planted
-    /// `.tmp` symlinks cannot redirect writes and mid-write failures never corrupt an existing
-    /// `.hcproj` archive.
+    /// Uses exclusive `create_new` sibling staging (`openat(..., O_CREAT | O_EXCL | O_NOFOLLOW |
+    /// O_CLOEXEC)` on Unix), full `fsync` durability barriers, durable pre-replacement backup
+    /// preservation, and pinned parent-directory operations (`renameat`/`unlinkat`/`fstatat`/`fsync`
+    /// on Unix) so pre-planted `.tmp` symlinks cannot redirect writes and mid-write failures never
+    /// corrupt an existing `.hcproj` archive.
     pub fn save_hcproj(&self, path: &Path) -> Result<ProjectManifest, CoreError> {
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .ok_or_else(|| {
-                CoreError::InvalidDocument(format!(
-                    "Ungueltiger .hcproj Zielpfad ohne Dateinamen: '{}'",
-                    path.display()
-                ))
-            })?;
+        let stem = validate_hcproj_target_stem(path)?;
+        preflight_check_save_target_not_symlink(path, stem)?;
+        let (manifest, zip_bytes) = self.build_hcproj_zip_bytes()?;
+        atomic_write_hcproj_with_backup(path, stem, &zip_bytes)?;
+        Ok(manifest)
+    }
 
-        // Refuse to write over a pre-existing symlink or non-regular target (directory/FIFO).
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
-                        path.display()
-                    )));
-                }
-                if !meta.file_type().is_file() {
-                    return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
-                        path.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    /// Fault-injection seam for deterministic testing of `.hcproj` save, backup, rollback, and
+    /// recovery under simulated metadata (`stat`/`fstat`), `fsync`, `rename`, and read I/O errors.
+    /// Production callers MUST use [`Self::save_hcproj`].
+    #[doc(hidden)]
+    pub fn save_hcproj_with_fault_plan(
+        &self,
+        path: &Path,
+        faults: &SaveIoFaultPlan,
+    ) -> Result<ProjectManifest, CoreError> {
+        let stem = validate_hcproj_target_stem(path)?;
+        preflight_check_save_target_not_symlink(path, stem)?;
+        let (manifest, zip_bytes) = self.build_hcproj_zip_bytes()?;
+        atomic_write_hcproj_with_backup_with_faults(path, stem, &zip_bytes, faults)?;
+        Ok(manifest)
+    }
 
+    fn build_hcproj_zip_bytes(&self) -> Result<(ProjectManifest, Vec<u8>), CoreError> {
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         let mut inventory: BTreeMap<String, String> = BTreeMap::new();
 
@@ -247,22 +241,51 @@ impl ProjectPackage {
         }
 
         let zip_bytes = write_zip_deflate(&all_entries)?;
-        atomic_write_hcproj_with_backup(path, stem, &zip_bytes)?;
-        Ok(manifest)
+        Ok((manifest, zip_bytes))
     }
 
     /// Opens a `.hcproj` archive strictly fail-closed:
-    /// 1. Reads the archive through a bounded regular-file reader (rejecting symlinks/FIFOs/size races).
+    /// 1. Reads the archive through a bounded regular-file reader (`openat(..., O_NOFOLLOW |
+    ///    O_NONBLOCK | O_CLOEXEC)` through a pinned parent `dirfd` on Unix; rejecting symlinks,
+    ///    FIFOs, non-regular files, and size races).
     /// 2. Validates the entire ZIP structure, entry modes, cross-platform case/Unicode canonical
     ///    uniqueness, Windows/POSIX path safety, `manifest.json`, complete SHA-256 inventory, AND
     ///    all JSON payloads (`part.hcad`, `drawing.hcdrw`, `assembly.hcasm`, `revisions.json`)
     ///    strictly in memory BEFORE creating any directory or writing a single byte to `extract_dir`.
-    /// 3. Verifies `extract_dir` and target subpaths via `symlink_metadata` (never following host
-    ///    symlinks) and extracts embedded STEP imports atomically.
+    /// 3. On Unix, walks and pins `extract_dir` and every relative subdirectory via POSIX `dirfd`
+    ///    (`openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `mkdirat` + `openat(O_EXCL |
+    ///    O_NOFOLLOW)` + `fsync` + `renameat` + `unlinkat`) so concurrent/adversarial directory-to-
+    ///    symlink swaps cannot redirect writes outside the pinned directory inodes. On non-Unix
+    ///    (Windows), uses top-down `symlink_metadata` preflight and exclusive sibling staging.
     pub fn open_hcproj(path: &Path, extract_dir: &Path) -> Result<Self, CoreError> {
         let raw = read_regular_file_bounded(path, MAX_ARCHIVE_FILE_BYTES, ".hcproj Archiv")?;
         let validated = validate_hcproj_bytes_in_memory(&raw, extract_dir)?;
-        extract_verified_imports_safely(extract_dir, &validated.imports_to_extract)?;
+        extract_hcproj_archive_safe(extract_dir, &validated.imports_to_extract)?;
+        Ok(Self {
+            project_name: validated.project_name,
+            part: validated.part,
+            drawing: validated.drawing,
+            assembly: validated.assembly,
+            revisions: validated.revisions,
+            extracted_dir: Some(extract_dir.to_path_buf()),
+        })
+    }
+
+    /// Deterministic step-hook entry point for adversarial directory-swap fault-injection tests
+    /// running the full `.hcproj` open + extraction pipeline. Production callers MUST use
+    /// [`Self::open_hcproj`].
+    #[doc(hidden)]
+    pub fn open_hcproj_with_step_hook<F>(
+        path: &Path,
+        extract_dir: &Path,
+        hook: F,
+    ) -> Result<Self, CoreError>
+    where
+        F: FnMut(ExtractStepEvent<'_>),
+    {
+        let raw = read_regular_file_bounded(path, MAX_ARCHIVE_FILE_BYTES, ".hcproj Archiv")?;
+        let validated = validate_hcproj_bytes_in_memory(&raw, extract_dir)?;
+        extract_hcproj_archive_safe_with_hook(extract_dir, &validated.imports_to_extract, hook)?;
         Ok(Self {
             project_name: validated.project_name,
             part: validated.part,
@@ -290,22 +313,12 @@ impl ProjectPackage {
         path: &Path,
         extract_dir: &Path,
     ) -> Result<(Self, ProjectRecoveryReport), CoreError> {
-        let primary_err = match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(CoreError::Io(e)),
-            Err(e) => return Err(e.into()),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Archiv: Symlink abgelehnt ('{}')",
-                        path.display()
-                    )));
-                }
-                if !meta.file_type().is_file() {
-                    return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Archiv: Keine regulaere Datei ('{}')",
-                        path.display()
-                    )));
-                }
+        let primary_err = match inspect_existing_regular_target(path, ".hcproj Archiv")? {
+            TargetPresence::Missing => Some(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Primaeres .hcproj Archiv fehlt: '{}'", path.display()),
+            ))),
+            TargetPresence::RegularFile => {
                 let raw =
                     read_regular_file_bounded(path, MAX_ARCHIVE_FILE_BYTES, ".hcproj Archiv")?;
                 if raw.is_empty() {
@@ -315,7 +328,7 @@ impl ProjectPackage {
                 } else {
                     match validate_hcproj_bytes_in_memory(&raw, extract_dir) {
                         Ok(validated) => {
-                            extract_verified_imports_safely(
+                            extract_hcproj_archive_safe(
                                 extract_dir,
                                 &validated.imports_to_extract,
                             )?;
@@ -357,17 +370,9 @@ impl ProjectPackage {
             CoreError::InvalidDocument("Unbekannter Fehler beim Oeffnen von .hcproj".into())
         });
         let backup_path = Self::backup_path_for(path);
-        match std::fs::symlink_metadata(&backup_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(original_err),
-            Err(e) => return Err(e.into()),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Backup ist keine regulaere Datei (Symlink/Spezialdatei abgelehnt): '{}'",
-                        backup_path.display()
-                    )));
-                }
-            }
+        match inspect_existing_regular_target(&backup_path, ".hcproj Backup")? {
+            TargetPresence::Missing => return Err(original_err),
+            TargetPresence::RegularFile => {}
         }
 
         let backup_raw = read_regular_file_bounded(
@@ -377,18 +382,9 @@ impl ProjectPackage {
         )?;
         let validated = validate_hcproj_bytes_in_memory(&backup_raw, extract_dir)?;
         // Validate and extract into extract_dir before mutating primary path on disk.
-        extract_verified_imports_safely(extract_dir, &validated.imports_to_extract)?;
+        extract_hcproj_archive_safe(extract_dir, &validated.imports_to_extract)?;
 
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .ok_or_else(|| {
-                CoreError::InvalidDocument(format!(
-                    "Ungueltiger .hcproj Zielpfad fuer Wiederherstellung: '{}'",
-                    path.display()
-                ))
-            })?;
+        let stem = validate_hcproj_target_stem(path)?;
         atomic_write_file_durable(path, stem, &backup_raw)?;
         let removed_stale_backup = remove_stale_backup_if_regular(path);
         let cleaned_temp_files = cleanup_stale_sibling_temps(path);
@@ -410,6 +406,706 @@ impl ProjectPackage {
                 removed_stale_backup,
             },
         ))
+    }
+}
+
+/// Deterministic step-point events emitted by [`extract_hcproj_with_step_hook`] and
+/// [`ProjectPackage::open_hcproj_with_step_hook`] solely for adversarial directory-swap
+/// fault-injection tests. Production calls pass a zero-sized no-op closure with zero overhead.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractStepEvent<'a> {
+    /// Fired immediately after the extraction root directory is opened/created and pinned as a
+    /// Unix `dirfd` (`OwnedFd`), right BEFORE entering or creating any relative subdirectory.
+    AfterPinRoot,
+    /// Fired immediately before entering or creating relative subdirectory `relative_dir`
+    /// (e.g. `"assets"`, `"assets/sub"`, or `"imports"`) via `mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW)`.
+    BeforeEnterSubdir { relative_dir: &'a str },
+    /// Fired immediately after relative subdirectory `relative_dir` has been opened and pinned as
+    /// an `OwnedFd`, right BEFORE staging exclusive temporary files inside it.
+    AfterPinSubdir { relative_dir: &'a str },
+    /// Fired immediately after all temp files are written & fsynced inside their pinned `dirfd`s
+    /// and pre-commit chain verification succeeded, right BEFORE `renameat` commits `relative_path`.
+    BeforeCommitFile { relative_path: &'a str },
+}
+
+/// Deterministic I/O fault-injection plan for [`ProjectPackage::save_hcproj_with_fault_plan`],
+/// covering simulated metadata (`stat`/`fstat`), `fsync`, `rename`, and read I/O failures.
+///
+/// Note on platform verification scope: `simulate_windows_delete_before_rename` exercises the
+/// Windows delete-before-rename and rollback state machine deterministically on macOS/Linux;
+/// native Windows runtime execution awaits a hosted Windows CI runner.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct SaveIoFaultPlan {
+    pub simulate_windows_delete_before_rename: bool,
+    pub fail_backup_read: Option<std::io::ErrorKind>,
+    pub fail_stage_fstat: Option<std::io::ErrorKind>,
+    pub fail_stage_fsync: Option<std::io::ErrorKind>,
+    pub rename_failures: Vec<Option<std::io::ErrorKind>>,
+    pub fail_remove_dest: Option<std::io::ErrorKind>,
+    pub stat_probe_failures: Vec<Option<std::io::ErrorKind>>,
+    pub fail_dir_fsync: Option<std::io::ErrorKind>,
+    pub suppress_real_rename_on_ok_index: Option<usize>,
+}
+
+/// Private, strictly encapsulated Unix `dirfd`-pinned syscall layer using `libc` and
+/// `std::os::fd::OwnedFd` RAII (all `unsafe` in `project.rs` lives exclusively in this module).
+///
+/// # OS/Kernel Guarantees & Honest Residual Boundaries
+/// - **Uniform POSIX.1-2008 strategy (macOS & Linux):** Uses component-wise
+///   `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` rather than Linux-only
+///   `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` so behavior is identical on macOS and Linux
+///   (including Linux kernels < 5.6 and seccomp-filtered containers).
+/// - **macOS system prefix exception:** On macOS ONLY, top-level `/tmp`, `/var`, and `/etc`
+///   symlinks are accepted iff `readlinkat("/", seg)` literally equals `"private/<seg>"` (or
+///   `"/private/<seg>"`), after which traversal still steps through `"private"` and `<seg>` with
+///   `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. No other symlink is ever followed.
+/// - **Zero FD leaks & strict hygiene:** Every descriptor is opened with `O_CLOEXEC` and wrapped
+///   in `OwnedFd`; every interruptible syscall retries strictly on `EINTR`; every single-segment
+///   name is checked for NUL bytes, empty strings, `"."`, `".."`, and `'/'`.
+/// - **Residual boundaries:**
+///   1. If an adversary moves/replaces the caller-supplied root directory path *before*
+///      `open_dir_pinned_root` opens that component, the walk opens whatever real non-symlink
+///      directory exists at open time (still rejecting any symlink with `ELOOP`).
+///   2. Once a directory FD is pinned, child `mkdirat`/`openat`/`renameat`/`unlinkat`/`fstatat`/
+///      `fsync` operations target that pinned inode even if an external pathname is swapped;
+///      pre-commit and post-commit re-walks detect external swaps and fail closed.
+///   3. Non-Unix targets (Windows) do not compile this module and use `std` path checks plus the
+///      `FileReplaceOps` fault-injection state machine (native Windows CI remains pending).
+#[cfg(unix)]
+mod unix_dirfd {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs::File;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    const DIR_MODE: libc::mode_t = 0o700;
+    const FILE_MODE: libc::c_uint = 0o600;
+
+    pub(super) fn is_eloop(err: &io::Error) -> bool {
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        {
+            matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
+        }
+        #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+        {
+            err.raw_os_error() == Some(libc::ELOOP)
+        }
+    }
+
+    pub(super) fn is_enotdir(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(libc::ENOTDIR)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn mode_is_dir(mode: u32) -> bool {
+        (mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn mode_is_reg(mode: u32) -> bool {
+        (mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn mode_is_symlink(mode: u32) -> bool {
+        (mode & (libc::S_IFMT as u32)) == (libc::S_IFLNK as u32)
+    }
+
+    fn retry_eintr_fd(mut op: impl FnMut() -> libc::c_int) -> io::Result<OwnedFd> {
+        loop {
+            let fd = op();
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly created, valid, exclusively owned file descriptor
+                // returned by a POSIX open/openat syscall.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn retry_eintr_unit(mut op: impl FnMut() -> libc::c_int) -> io::Result<()> {
+        loop {
+            if op() == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn cstr_single_segment_os(seg: &OsStr) -> io::Result<CString> {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid single path segment for dirfd operation",
+            ));
+        }
+        CString::new(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interior NUL byte rejected in path segment",
+            )
+        })
+    }
+
+    fn cstr_single_segment(seg: &str) -> io::Result<CString> {
+        cstr_single_segment_os(OsStr::new(seg))
+    }
+
+    fn open_fs_root() -> io::Result<OwnedFd> {
+        let root_c = CString::new("/")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid root path"))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        retry_eintr_fd(|| {
+            // SAFETY: `root_c` is a valid NUL-terminated path and `O_CREAT` is unset.
+            unsafe { libc::open(root_c.as_ptr(), flags) }
+        })
+    }
+
+    fn normalize_dir_open_err(
+        parent_fd: BorrowedFd<'_>,
+        segment: &OsStr,
+        err: io::Error,
+    ) -> io::Error {
+        // On macOS/XNU, `openat(..., O_DIRECTORY | O_NOFOLLOW)` returns `ENOTDIR` rather than
+        // `ELOOP` when `segment` is a symlink. Access was already denied atomically by the kernel;
+        // classify via `fstatat(AT_SYMLINK_NOFOLLOW)` purely for uniform `ELOOP` reporting across
+        // macOS and Linux.
+        if is_enotdir(&err) {
+            if let Ok((_, _, mode, _)) = fstatat_nofollow_in_dir_os(parent_fd, segment) {
+                if mode_is_symlink(mode) {
+                    return io::Error::from_raw_os_error(libc::ELOOP);
+                }
+            }
+        }
+        err
+    }
+
+    pub(super) fn open_subdir_nofollow_os(
+        parent_fd: BorrowedFd<'_>,
+        segment: &OsStr,
+    ) -> io::Result<OwnedFd> {
+        let c_seg = cstr_single_segment_os(segment)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        retry_eintr_fd(|| {
+            // SAFETY: `parent_fd` is a valid borrowed directory FD, `c_seg` is a valid
+            // NUL-terminated single segment, and `O_CREAT` is unset.
+            unsafe { libc::openat(parent_fd.as_raw_fd(), c_seg.as_ptr(), flags) }
+        })
+        .map_err(|e| normalize_dir_open_err(parent_fd, segment, e))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn readlink_in_dir_os(dir_fd: BorrowedFd<'_>, segment: &OsStr) -> io::Result<Vec<u8>> {
+        let c_seg = cstr_single_segment_os(segment)?;
+        let mut buf = [0u8; 256];
+        loop {
+            // SAFETY: `dir_fd` is valid, `c_seg` is NUL-terminated, and `buf` is writable for
+            // `buf.len()` bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    dir_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n >= 0 {
+                let len = n as usize;
+                if len >= buf.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "macOS system prefix symlink target unexpectedly long",
+                    ));
+                }
+                return Ok(buf[..len].to_vec());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_open_macos_root_system_prefix(
+        root_fd: BorrowedFd<'_>,
+        seg: &OsStr,
+    ) -> io::Result<Option<OwnedFd>> {
+        let (expected_rel, expected_abs): (&[u8], &[u8]) = match seg.as_bytes() {
+            b"tmp" => (b"private/tmp", b"/private/tmp"),
+            b"var" => (b"private/var", b"/private/var"),
+            b"etc" => (b"private/etc", b"/private/etc"),
+            _ => return Ok(None),
+        };
+        let target = readlink_in_dir_os(root_fd, seg)?;
+        if target.as_slice() != expected_rel && target.as_slice() != expected_abs {
+            return Ok(None);
+        }
+        // Step through `private` and `<seg>` strictly with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+        let private_fd = open_subdir_nofollow_os(root_fd, OsStr::new("private"))?;
+        let sub_fd = open_subdir_nofollow_os(private_fd.as_fd(), seg)?;
+        Ok(Some(sub_fd))
+    }
+
+    fn collect_absolute_normal_segments(path: &Path) -> io::Result<Vec<OsString>> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut segments = Vec::new();
+        for comp in abs.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let _ = cstr_single_segment_os(seg)?;
+                    segments.push(seg.to_os_string());
+                }
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "parent '..' traversal rejected in pinned dirfd root walk: '{}'",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(segments)
+    }
+
+    fn step_existing_dir_component(
+        cur_fd: BorrowedFd<'_>,
+        seg: &OsStr,
+        depth: usize,
+    ) -> io::Result<OwnedFd> {
+        match open_subdir_nofollow_os(cur_fd, seg) {
+            Ok(next_fd) => Ok(next_fd),
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                if depth == 0 && is_eloop(&err) {
+                    if let Some(sys_fd) = try_open_macos_root_system_prefix(cur_fd, seg)? {
+                        return Ok(sys_fd);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = depth;
+                Err(err)
+            }
+        }
+    }
+
+    /// Walks `path` component-by-component from `/` using
+    /// `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+    /// Respects only exact verified macOS `/tmp -> private/tmp`, `/var -> private/var`,
+    /// `/etc -> private/etc` top-level symlinks and NEVER follows symlinks anywhere else.
+    pub(super) fn open_dir_pinned_root(path: &Path) -> io::Result<OwnedFd> {
+        let segments = collect_absolute_normal_segments(path)?;
+        let mut cur_fd = open_fs_root()?;
+        for (depth, seg) in segments.iter().enumerate() {
+            cur_fd = step_existing_dir_component(cur_fd.as_fd(), seg.as_os_str(), depth)?;
+        }
+        Ok(cur_fd)
+    }
+
+    /// Walks `path` component-by-component from `/` until either all segments are opened or the
+    /// first `NotFound` component is reached, returning `(deepest_existing_fd, missing_segments)`.
+    /// Any symlink (`ELOOP`) or non-directory (`ENOTDIR`) encountered fails closed immediately
+    /// without mutating disk.
+    pub(super) fn walk_existing_prefix_pinned(path: &Path) -> io::Result<(OwnedFd, Vec<OsString>)> {
+        let segments = collect_absolute_normal_segments(path)?;
+        let mut cur_fd = open_fs_root()?;
+        for (depth, seg) in segments.iter().enumerate() {
+            match step_existing_dir_component(cur_fd.as_fd(), seg.as_os_str(), depth) {
+                Ok(next_fd) => cur_fd = next_fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok((cur_fd, segments[depth..].to_vec()));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((cur_fd, Vec::new()))
+    }
+
+    /// Creates missing directory `segment` via `mkdirat(parent_fd, segment, 0o700)` (ignoring
+    /// `EEXIST`) and immediately opens it with `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+    /// O_CLOEXEC)` — immune to a concurrent or pre-existing symlink swap at `segment`.
+    pub(super) fn open_or_create_subdir_pinned_os(
+        parent_fd: BorrowedFd<'_>,
+        segment: &OsStr,
+    ) -> io::Result<OwnedFd> {
+        let c_seg = cstr_single_segment_os(segment)?;
+        let mkdir_res = retry_eintr_unit(|| {
+            // SAFETY: `parent_fd` is a valid directory FD and `c_seg` is a NUL-terminated single
+            // segment name.
+            unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_seg.as_ptr(), DIR_MODE) }
+        });
+        match mkdir_res {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => return Err(e),
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        retry_eintr_fd(|| {
+            // SAFETY: `parent_fd` is valid, `c_seg` is a NUL-terminated single segment, and
+            // `O_CREAT` is unset.
+            unsafe { libc::openat(parent_fd.as_raw_fd(), c_seg.as_ptr(), flags) }
+        })
+        .map_err(|e| normalize_dir_open_err(parent_fd, segment, e))
+    }
+
+    pub(super) fn open_or_create_subdir_pinned(
+        parent_fd: BorrowedFd<'_>,
+        segment: &str,
+    ) -> io::Result<OwnedFd> {
+        open_or_create_subdir_pinned_os(parent_fd, OsStr::new(segment))
+    }
+
+    /// Creates a new regular file exclusively inside `dir_fd` via
+    /// `openat(dir_fd, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)`.
+    pub(super) fn create_exclusive_file_in_dir(
+        dir_fd: BorrowedFd<'_>,
+        filename: &str,
+    ) -> io::Result<File> {
+        let c_name = cstr_single_segment(filename)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = retry_eintr_fd(|| {
+            // SAFETY: `dir_fd` is valid, `c_name` is a NUL-terminated single filename, and
+            // `FILE_MODE` has type `libc::c_uint` matching C default variadic argument promotion
+            // on all Unix ABIs (including macOS arm64 where `mode_t` is `u16`).
+            unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags, FILE_MODE) }
+        })?;
+        Ok(File::from(fd))
+    }
+
+    /// Opens an existing non-symlink file inside `dir_fd` via
+    /// `openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and verifies via
+    /// `fstat` that the opened descriptor is a regular file (`S_IFREG`).
+    pub(super) fn open_regular_file_in_dir_os(
+        dir_fd: BorrowedFd<'_>,
+        filename: &OsStr,
+    ) -> io::Result<(File, u64, u64)> {
+        let c_name = cstr_single_segment_os(filename)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = retry_eintr_fd(|| {
+            // SAFETY: `dir_fd` is valid, `c_name` is a NUL-terminated single filename, and
+            // `O_CREAT` is unset.
+            unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags) }
+        })?;
+        let (dev, ino, mode) = fstat_fd(fd.as_fd())?;
+        if !mode_is_reg(mode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "opened file descriptor is not a regular file",
+            ));
+        }
+        Ok((File::from(fd), dev, ino))
+    }
+
+    /// Atomically renames `old_name` to `new_name` strictly inside `dir_fd` via `renameat`.
+    pub(super) fn rename_in_dir(
+        dir_fd: BorrowedFd<'_>,
+        old_name: &str,
+        new_name: &str,
+    ) -> io::Result<()> {
+        let c_old = cstr_single_segment(old_name)?;
+        let c_new = cstr_single_segment(new_name)?;
+        retry_eintr_unit(|| {
+            // SAFETY: `dir_fd` is valid; `c_old` and `c_new` are valid NUL-terminated single
+            // filenames within `dir_fd`.
+            unsafe {
+                libc::renameat(
+                    dir_fd.as_raw_fd(),
+                    c_old.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    c_new.as_ptr(),
+                )
+            }
+        })
+    }
+
+    /// Unlinks `name` strictly inside `dir_fd` via `unlinkat(dir_fd, name, 0)`.
+    pub(super) fn unlink_in_dir(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+        let c_name = cstr_single_segment(name)?;
+        retry_eintr_unit(|| {
+            // SAFETY: `dir_fd` is valid and `c_name` is a valid NUL-terminated single filename.
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) }
+        })
+    }
+
+    /// Returns `(st_dev, st_ino, st_mode)` for an open file descriptor via `fstat`.
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn fstat_fd(fd: BorrowedFd<'_>) -> io::Result<(u64, u64, u32)> {
+        let mut st = MaybeUninit::<libc::stat>::zeroed();
+        retry_eintr_unit(|| {
+            // SAFETY: `fd` is valid and `st.as_mut_ptr()` points to writable `libc::stat` storage.
+            unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) }
+        })?;
+        // SAFETY: `libc::fstat` succeeded, initializing all fields of `st`.
+        let st = unsafe { st.assume_init() };
+        Ok((st.st_dev as u64, st.st_ino as u64, st.st_mode as u32))
+    }
+
+    /// Returns `(st_dev, st_ino, st_mode, st_size)` for `name` inside `dir_fd` without following
+    /// symlinks (`fstatat(..., AT_SYMLINK_NOFOLLOW)`).
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn fstatat_nofollow_in_dir_os(
+        dir_fd: BorrowedFd<'_>,
+        name: &OsStr,
+    ) -> io::Result<(u64, u64, u32, u64)> {
+        let c_name = cstr_single_segment_os(name)?;
+        let mut st = MaybeUninit::<libc::stat>::zeroed();
+        retry_eintr_unit(|| {
+            // SAFETY: `dir_fd` is valid, `c_name` is a NUL-terminated single filename, and
+            // `st.as_mut_ptr()` points to writable `libc::stat` storage.
+            unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            }
+        })?;
+        // SAFETY: `libc::fstatat` succeeded, initializing all fields of `st`.
+        let st = unsafe { st.assume_init() };
+        let size = u64::try_from(st.st_size).unwrap_or(0);
+        Ok((st.st_dev as u64, st.st_ino as u64, st.st_mode as u32, size))
+    }
+
+    pub(super) fn fstatat_nofollow_in_dir(
+        dir_fd: BorrowedFd<'_>,
+        name: &str,
+    ) -> io::Result<(u64, u64, u32, u64)> {
+        fstatat_nofollow_in_dir_os(dir_fd, OsStr::new(name))
+    }
+
+    /// Flushes data/metadata for `fd` via `fsync` with exact `EINTR` handling.
+    pub(super) fn fsync_fd(fd: BorrowedFd<'_>) -> io::Result<()> {
+        retry_eintr_unit(|| {
+            // SAFETY: `fd` is a valid borrowed file descriptor.
+            unsafe { libc::fsync(fd.as_raw_fd()) }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetPresence {
+    Missing,
+    RegularFile,
+}
+
+fn validate_hcproj_target_stem(path: &Path) -> Result<&str, CoreError> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiger .hcproj Zielpfad ohne Dateinamen: '{}'",
+                path.display()
+            ))
+        })
+}
+
+#[cfg(unix)]
+fn map_dirfd_err(err: std::io::Error, label: &str, target: &str) -> CoreError {
+    if unix_dirfd::is_eloop(&err) {
+        CoreError::InvalidDocument(format!(
+            "{label} ist ein Symlink (O_NOFOLLOW ELOOP) und wird abgelehnt: '{target}'"
+        ))
+    } else if unix_dirfd::is_enotdir(&err) {
+        CoreError::InvalidDocument(format!(
+            "{label} ist kein Verzeichnis (O_DIRECTORY ENOTDIR): '{target}'"
+        ))
+    } else {
+        CoreError::Io(err)
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir_fd_strict_io(dir_fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    match unix_dirfd::fsync_fd(dir_fd) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::EROFS)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn ensure_dir_pinned_root(path: &Path, label: &str) -> Result<std::os::fd::OwnedFd, CoreError> {
+    use std::os::fd::AsFd;
+    let display = path.display().to_string();
+    let (mut cur_fd, missing) = unix_dirfd::walk_existing_prefix_pinned(path)
+        .map_err(|e| map_dirfd_err(e, label, &display))?;
+    for seg in &missing {
+        let seg_str = seg.to_string_lossy();
+        cur_fd = unix_dirfd::open_or_create_subdir_pinned_os(cur_fd.as_fd(), seg.as_os_str())
+            .map_err(|e| map_dirfd_err(e, label, &seg_str))?;
+    }
+    Ok(cur_fd)
+}
+
+#[cfg(unix)]
+fn verify_target_not_symlink_in_dir(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    label: &str,
+) -> Result<(), CoreError> {
+    match unix_dirfd::fstatat_nofollow_in_dir(dir_fd, name) {
+        Ok((_, _, mode, _)) => {
+            if unix_dirfd::mode_is_symlink(mode) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist ein Symlink und wird nicht ueberschrieben: '{name}'"
+                )));
+            }
+            if !unix_dirfd::mode_is_reg(mode) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist keine regulaere Datei: '{name}'"
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn preflight_check_save_target_not_symlink(path: &Path, stem: &str) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let parent = parent_dir_for(path);
+        let parent_display = parent.display().to_string();
+        let (parent_fd, missing) = unix_dirfd::walk_existing_prefix_pinned(parent)
+            .map_err(|e| map_dirfd_err(e, ".hcproj Zielverzeichnis", &parent_display))?;
+        if !missing.is_empty() {
+            return Ok(());
+        }
+        match unix_dirfd::fstatat_nofollow_in_dir(parent_fd.as_fd(), stem) {
+            Ok((_, _, mode, _)) => {
+                if unix_dirfd::mode_is_symlink(mode) {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
+                        path.display()
+                    )));
+                }
+                if !unix_dirfd::mode_is_reg(mode) {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stem;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn inspect_existing_regular_target(path: &Path, label: &str) -> Result<TargetPresence, CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let Some(fname) = path.file_name() else {
+            return Err(CoreError::InvalidDocument(format!(
+                "{label}: Keine regulaere Datei ('{}')",
+                path.display()
+            )));
+        };
+        let parent = parent_dir_for(path);
+        let parent_fd = match unix_dirfd::open_dir_pinned_root(parent) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TargetPresence::Missing)
+            }
+            Err(e) => return Err(map_dirfd_err(e, label, &parent.display().to_string())),
+        };
+        match unix_dirfd::fstatat_nofollow_in_dir_os(parent_fd.as_fd(), fname) {
+            Ok((_, _, mode, _)) => {
+                if unix_dirfd::mode_is_symlink(mode) {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "{label}: Symlink abgelehnt ('{}')",
+                        path.display()
+                    )));
+                }
+                if !unix_dirfd::mode_is_reg(mode) {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "{label}: Keine regulaere Datei ('{}')",
+                        path.display()
+                    )));
+                }
+                Ok(TargetPresence::RegularFile)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TargetPresence::Missing),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TargetPresence::Missing),
+            Err(e) => Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "{label}: Symlink abgelehnt ('{}')",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "{label}: Keine regulaere Datei ('{}')",
+                        path.display()
+                    )));
+                }
+                Ok(TargetPresence::RegularFile)
+            }
+        }
     }
 }
 
@@ -436,19 +1132,93 @@ fn parent_dir_for(path: &Path) -> &Path {
     }
 }
 
-fn sync_dir_best_effort(dir: &Path) {
+#[cfg(any(test, not(unix)))]
+fn sync_dir_best_effort(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        use std::os::fd::AsFd;
+        let dir_fd = unix_dirfd::open_dir_pinned_root(dir)?;
+        sync_dir_fd_strict_io(dir_fd.as_fd())
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
+        Ok(())
     }
 }
 
+#[cfg(unix)]
+fn create_exclusive_sibling_in_dir(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    stem: &str,
+    suffix: &str,
+) -> Result<(String, std::fs::File), CoreError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nonce = next_unique_nonce();
+        let candidate = format!(".{stem}.{pid}.{nonce:016x}.{suffix}");
+        match unix_dirfd::create_exclusive_file_in_dir(dir_fd, &candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("Konnte keine exklusive temporaere Datei fuer '{stem}' anlegen"),
+    )))
+}
+
+#[cfg(unix)]
+fn write_and_sync_exclusive_in_dir(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    stem: &str,
+    suffix: &str,
+    bytes: &[u8],
+    faults: Option<&SaveIoFaultPlan>,
+) -> Result<String, CoreError> {
+    use std::os::fd::AsFd;
+    let (tmp_name, mut tmp_file) = create_exclusive_sibling_in_dir(dir_fd, stem, suffix)?;
+    let write_res: Result<(), CoreError> = (|| {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        if let Some(kind) = faults.and_then(|f| f.fail_stage_fsync) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected stage fsync I/O error",
+            )));
+        }
+        unix_dirfd::fsync_fd(tmp_file.as_fd())?;
+        if let Some(kind) = faults.and_then(|f| f.fail_stage_fstat) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected stage fstat metadata I/O error",
+            )));
+        }
+        let (_dev, _ino, mode) = unix_dirfd::fstat_fd(tmp_file.as_fd())?;
+        if !unix_dirfd::mode_is_reg(mode) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Temporaere Datei '{tmp_name}' ist keine regulaere Datei"
+            )));
+        }
+        let written = tmp_file.metadata()?.len();
+        if written != bytes.len() as u64 {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "Unvollstaendiger Schreibvorgang ({written} != {} Bytes)",
+                bytes.len()
+            ))));
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = unix_dirfd::unlink_in_dir(dir_fd, &tmp_name);
+        return Err(err);
+    }
+    Ok(tmp_name)
+}
+
+#[cfg(not(unix))]
 fn create_exclusive_sibling_file(
     parent: &Path,
     stem: &str,
@@ -460,14 +1230,6 @@ fn create_exclusive_sibling_file(
         let candidate = parent.join(format!(".{stem}.{pid}.{nonce:016x}.{suffix}"));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let nofollow = unix_nofollow_flag();
-            if nofollow != 0 {
-                opts.custom_flags(nofollow);
-            }
-        }
         match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -480,17 +1242,31 @@ fn create_exclusive_sibling_file(
     )))
 }
 
+#[cfg(not(unix))]
 fn write_and_sync_exclusive_file(
     parent: &Path,
     stem: &str,
     suffix: &str,
     bytes: &[u8],
+    faults: Option<&SaveIoFaultPlan>,
 ) -> Result<PathBuf, CoreError> {
     let (tmp_path, mut tmp_file) = create_exclusive_sibling_file(parent, stem, suffix)?;
     let write_res: Result<(), CoreError> = (|| {
         tmp_file.write_all(bytes)?;
         tmp_file.flush()?;
+        if let Some(kind) = faults.and_then(|f| f.fail_stage_fsync) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected stage fsync I/O error",
+            )));
+        }
         tmp_file.sync_all()?;
+        if let Some(kind) = faults.and_then(|f| f.fail_stage_fstat) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected stage fstat metadata I/O error",
+            )));
+        }
         let written = tmp_file.metadata()?.len();
         if written != bytes.len() as u64 {
             return Err(CoreError::Io(std::io::Error::other(format!(
@@ -516,14 +1292,17 @@ trait FileReplaceOps {
     fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()>;
     fn remove_file(&mut self, path: &Path) -> std::io::Result<()>;
     /// Returns `Ok(true)` iff `path` currently exists as a regular non-symlink file (via
-    /// `symlink_metadata`), `Ok(false)` if missing or non-regular, and `Err` on any other
-    /// metadata I/O error (so uncertain filesystem state is treated conservatively).
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` on Unix / `symlink_metadata` on non-Unix), `Ok(false)` if
+    /// missing or non-regular, and `Err` on any other metadata I/O error (so uncertain filesystem
+    /// state is treated conservatively).
     fn path_exists(&mut self, path: &Path) -> std::io::Result<bool>;
-    fn sync_dir(&mut self, dir: &Path);
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()>;
 }
 
+#[cfg(any(test, not(unix)))]
 struct StdFileReplaceOps;
 
+#[cfg(any(test, not(unix)))]
 impl FileReplaceOps for StdFileReplaceOps {
     fn win_fallback_delete_before_rename(&self) -> bool {
         cfg!(windows)
@@ -545,18 +1324,147 @@ impl FileReplaceOps for StdFileReplaceOps {
         }
     }
 
-    fn sync_dir(&mut self, dir: &Path) {
-        sync_dir_best_effort(dir);
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        sync_dir_best_effort(dir)
+    }
+}
+
+#[cfg(unix)]
+struct UnixDirFdReplaceOps<'a> {
+    dir_fd: std::os::fd::BorrowedFd<'a>,
+}
+
+#[cfg(unix)]
+impl UnixDirFdReplaceOps<'_> {
+    fn file_name_str(path: &Path) -> std::io::Result<&str> {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid single filename for dirfd op: '{}'", path.display()),
+                )
+            })
+    }
+}
+
+#[cfg(unix)]
+impl FileReplaceOps for UnixDirFdReplaceOps<'_> {
+    fn win_fallback_delete_before_rename(&self) -> bool {
+        false
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let old_name = Self::file_name_str(from)?;
+        let new_name = Self::file_name_str(to)?;
+        unix_dirfd::rename_in_dir(self.dir_fd, old_name, new_name)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+        let name = Self::file_name_str(path)?;
+        unix_dirfd::unlink_in_dir(self.dir_fd, name)
+    }
+
+    fn path_exists(&mut self, path: &Path) -> std::io::Result<bool> {
+        let name = Self::file_name_str(path)?;
+        match unix_dirfd::fstatat_nofollow_in_dir(self.dir_fd, name) {
+            Ok((_, _, mode, _)) => {
+                Ok(!unix_dirfd::mode_is_symlink(mode) && unix_dirfd::mode_is_reg(mode))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync_dir(&mut self, _dir: &Path) -> std::io::Result<()> {
+        sync_dir_fd_strict_io(self.dir_fd)
+    }
+}
+
+struct FaultInjectedReplaceOps<'a, I: FileReplaceOps> {
+    inner: I,
+    dest_path: &'a Path,
+    faults: &'a SaveIoFaultPlan,
+    rename_calls: usize,
+    stat_calls: usize,
+}
+
+impl<'a, I: FileReplaceOps> FaultInjectedReplaceOps<'a, I> {
+    fn new(inner: I, dest_path: &'a Path, faults: &'a SaveIoFaultPlan) -> Self {
+        Self {
+            inner,
+            dest_path,
+            faults,
+            rename_calls: 0,
+            stat_calls: 0,
+        }
+    }
+}
+
+impl<I: FileReplaceOps> FileReplaceOps for FaultInjectedReplaceOps<'_, I> {
+    fn win_fallback_delete_before_rename(&self) -> bool {
+        self.faults.simulate_windows_delete_before_rename
+            || self.inner.win_fallback_delete_before_rename()
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let idx = self.rename_calls;
+        self.rename_calls += 1;
+        if let Some(Some(kind)) = self.faults.rename_failures.get(idx).copied() {
+            return Err(std::io::Error::new(
+                kind,
+                format!("injected rename I/O error #{idx}"),
+            ));
+        }
+        if self.faults.suppress_real_rename_on_ok_index == Some(idx) {
+            return Ok(());
+        }
+        self.inner.rename(from, to)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+        if path == self.dest_path {
+            if let Some(kind) = self.faults.fail_remove_dest {
+                return Err(std::io::Error::new(
+                    kind,
+                    "injected remove_file(dest) I/O error",
+                ));
+            }
+        }
+        self.inner.remove_file(path)
+    }
+
+    fn path_exists(&mut self, path: &Path) -> std::io::Result<bool> {
+        let idx = self.stat_calls;
+        self.stat_calls += 1;
+        if let Some(Some(kind)) = self.faults.stat_probe_failures.get(idx).copied() {
+            return Err(std::io::Error::new(
+                kind,
+                format!("injected stat/fstatat metadata I/O error #{idx}"),
+            ));
+        }
+        self.inner.path_exists(path)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        if let Some(kind) = self.faults.fail_dir_fsync {
+            return Err(std::io::Error::new(
+                kind,
+                "injected parent directory fsync I/O error",
+            ));
+        }
+        self.inner.sync_dir(dir)
     }
 }
 
 /// Typed outcome of [`replace_file_with_ops`] enforcing the **Guaranteed Backup Preservation
 /// Invariant**: callers may ONLY delete a transient `.bak` file when the new primary was durably
 /// committed (`Committed`) OR when the previous primary is independently verified intact as a
-/// regular file (`FailedPrimaryIntact`). Whenever the primary was removed or its filesystem state
-/// is uncertain (`FailedBackupPreserved`), the backup MUST remain untouched on disk and its exact
-/// path MUST be surfaced to the caller so [`ProjectPackage::recover_and_open_hcproj`] can restore
-/// the byte-identical last-good archive.
+/// regular file (`FailedPrimaryIntact`). Whenever the primary was removed or its filesystem or
+/// durability (`fsync`) state is uncertain (`FailedBackupPreserved`), the backup MUST remain
+/// untouched on disk and its exact path MUST be surfaced to the caller so
+/// [`ProjectPackage::recover_and_open_hcproj`] can restore the byte-identical last-good archive.
 #[derive(Debug)]
 enum ReplaceOutcome {
     /// New primary `dest` was durably renamed into place and parent directory was synced.
@@ -567,8 +1475,9 @@ enum ReplaceOutcome {
         err: std::io::Error,
         restored_from_backup: bool,
     },
-    /// Replacement failed AND `dest` was removed or its state is uncertain while rollback failed
-    /// or could not be verified. Callers MUST NOT delete `backup_path`.
+    /// Replacement failed OR parent-dir `fsync` failed AND `dest` was removed or its state/
+    /// durability is uncertain while rollback failed or could not be verified. Callers MUST NOT
+    /// delete `backup_path`.
     FailedBackupPreserved {
         backup_path: Option<PathBuf>,
         primary_err: std::io::Error,
@@ -578,17 +1487,18 @@ enum ReplaceOutcome {
 
 /// Platform-parametric atomic file replacement with guaranteed rollback backup preservation.
 ///
+/// On Unix, production saves execute through [`UnixDirFdReplaceOps`] (`renameat`/`unlinkat`/
+/// `fstatat(AT_SYMLINK_NOFOLLOW)`/`fsync` on the pinned parent `dirfd`).
 /// On Windows, `std::fs::rename` first attempts atomic replacement (`FileRenameInfo` /
-/// `MoveFileExW` with `ReplaceIfExists`). If that fails (e.g., transient lock / legacy volume
-/// behavior) and `win_fallback_delete_before_rename()` is true, we fall back to deleting the
-/// verified regular destination file and retrying `rename`. If the second rename fails, we
-/// attempt `rename(bak, dest)` and verify `dest` is intact; if rollback fails or state is
-/// uncertain, we NEVER delete `bak` and return [`ReplaceOutcome::FailedBackupPreserved`].
+/// `MoveFileExW` with `ReplaceIfExists`). If that fails and `win_fallback_delete_before_rename()`
+/// is true, we fall back to deleting the verified regular destination file and retrying `rename`.
+/// If the second rename fails, we attempt `rename(bak, dest)` and verify `dest` is intact; if
+/// rollback fails, `sync_dir` (`fsync`) fails, or state is uncertain, we NEVER delete `bak` and
+/// return [`ReplaceOutcome::FailedBackupPreserved`].
 ///
-/// Note on verification scope: this state machine is verified deterministically via
-/// `FileReplaceOps` fault-injection on macOS/Linux (simulating the exact Windows double-rename
-/// and rollback-failure transitions); native Windows runtime execution awaits a hosted Windows CI
-/// runner.
+/// Note on verification scope: the Windows delete-before-rename and rollback-failure state machine
+/// is verified deterministically via `FileReplaceOps` fault-injection on macOS/Linux; native
+/// Windows runtime execution awaits a hosted Windows CI runner.
 fn replace_file_with_ops<O: FileReplaceOps>(
     src_tmp: &Path,
     dest: &Path,
@@ -598,8 +1508,17 @@ fn replace_file_with_ops<O: FileReplaceOps>(
 ) -> ReplaceOutcome {
     match ops.rename(src_tmp, dest) {
         Ok(()) => {
-            ops.sync_dir(parent);
-            ReplaceOutcome::Committed
+            if let Err(sync_err) = ops.sync_dir(parent) {
+                // Durability of the directory entry rename is uncertain on fsync I/O failure:
+                // preserve `.bak` rather than deleting it.
+                ReplaceOutcome::FailedBackupPreserved {
+                    backup_path: rollback_backup.map(Path::to_path_buf),
+                    primary_err: sync_err,
+                    restore_err: None,
+                }
+            } else {
+                ReplaceOutcome::Committed
+            }
         }
         Err(first_err) => {
             if !ops.win_fallback_delete_before_rename() {
@@ -611,7 +1530,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                             restored_from_backup: false,
                         },
                         Ok(false) => {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             ReplaceOutcome::FailedBackupPreserved {
                                 backup_path: Some(bak.to_path_buf()),
                                 primary_err: first_err,
@@ -619,7 +1538,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                             }
                         }
                         Err(probe_err) => {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             ReplaceOutcome::FailedBackupPreserved {
                                 backup_path: Some(bak.to_path_buf()),
                                 primary_err: first_err,
@@ -638,7 +1557,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                 match ops.path_exists(dest) {
                     Err(probe_err) => {
                         let _ = ops.remove_file(src_tmp);
-                        ops.sync_dir(parent);
+                        let _ = ops.sync_dir(parent);
                         return ReplaceOutcome::FailedBackupPreserved {
                             backup_path: rollback_backup.map(Path::to_path_buf),
                             primary_err: first_err,
@@ -648,7 +1567,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                     Ok(false) => {
                         let _ = ops.remove_file(src_tmp);
                         if let Some(bak) = rollback_backup {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             return ReplaceOutcome::FailedBackupPreserved {
                                 backup_path: Some(bak.to_path_buf()),
                                 primary_err: first_err,
@@ -672,7 +1591,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                                 restored_from_backup: false,
                             },
                             Ok(false) => {
-                                ops.sync_dir(parent);
+                                let _ = ops.sync_dir(parent);
                                 ReplaceOutcome::FailedBackupPreserved {
                                     backup_path: Some(bak.to_path_buf()),
                                     primary_err: rm_err,
@@ -680,7 +1599,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                                 }
                             }
                             Err(probe_err) => {
-                                ops.sync_dir(parent);
+                                let _ = ops.sync_dir(parent);
                                 ReplaceOutcome::FailedBackupPreserved {
                                     backup_path: Some(bak.to_path_buf()),
                                     primary_err: rm_err,
@@ -698,13 +1617,20 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                 // `dest` has been removed; retry atomic rename of `src_tmp` -> `dest`.
                 match ops.rename(src_tmp, dest) {
                     Ok(()) => {
-                        ops.sync_dir(parent);
-                        ReplaceOutcome::Committed
+                        if let Err(sync_err) = ops.sync_dir(parent) {
+                            ReplaceOutcome::FailedBackupPreserved {
+                                backup_path: rollback_backup.map(Path::to_path_buf),
+                                primary_err: sync_err,
+                                restore_err: None,
+                            }
+                        } else {
+                            ReplaceOutcome::Committed
+                        }
                     }
                     Err(second_err) => {
                         let _ = ops.remove_file(src_tmp);
                         let Some(bak) = rollback_backup else {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             return ReplaceOutcome::FailedBackupPreserved {
                                 backup_path: None,
                                 primary_err: second_err,
@@ -713,7 +1639,13 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                         };
                         match ops.rename(bak, dest) {
                             Ok(()) => {
-                                ops.sync_dir(parent);
+                                if let Err(sync_err) = ops.sync_dir(parent) {
+                                    return ReplaceOutcome::FailedBackupPreserved {
+                                        backup_path: Some(bak.to_path_buf()),
+                                        primary_err: second_err,
+                                        restore_err: Some(sync_err),
+                                    };
+                                }
                                 match ops.path_exists(dest) {
                                     Ok(true) => ReplaceOutcome::FailedPrimaryIntact {
                                         err: second_err,
@@ -736,7 +1668,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
                             }
                             Err(restore_err) => {
                                 // CRITICAL INVARIANT: NEVER delete `bak` when rollback fails!
-                                ops.sync_dir(parent);
+                                let _ = ops.sync_dir(parent);
                                 ReplaceOutcome::FailedBackupPreserved {
                                     backup_path: Some(bak.to_path_buf()),
                                     primary_err: second_err,
@@ -751,6 +1683,7 @@ fn replace_file_with_ops<O: FileReplaceOps>(
     }
 }
 
+#[cfg(not(unix))]
 fn replace_file_no_backup(src_tmp: &Path, dest: &Path, parent: &Path) -> Result<(), CoreError> {
     let mut ops = StdFileReplaceOps;
     match replace_file_with_ops(src_tmp, dest, parent, None, &mut ops) {
@@ -776,7 +1709,7 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
         ReplaceOutcome::Committed => {
             if let Some(bak) = backup_path {
                 let _ = ops.remove_file(bak);
-                ops.sync_dir(parent);
+                let _ = ops.sync_dir(parent);
             }
             Ok(())
         }
@@ -791,10 +1724,10 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
                     match ops.path_exists(dest) {
                         Ok(true) => {
                             let _ = ops.remove_file(bak);
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                         }
                         Ok(false) => {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             return Err(CoreError::InvalidDocument(format!(
                                 ".hcproj Ersetzung fehlgeschlagen ({err}); Zielzustand '{}' unverifiziert. Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
                                 dest.display(),
@@ -802,7 +1735,7 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
                             )));
                         }
                         Err(probe_err) => {
-                            ops.sync_dir(parent);
+                            let _ = ops.sync_dir(parent);
                             return Err(CoreError::InvalidDocument(format!(
                                 ".hcproj Ersetzung fehlgeschlagen ({err}); Zielpruefung fuer '{}' fehlgeschlagen ({probe_err}). Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
                                 dest.display(),
@@ -820,7 +1753,7 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
             restore_err,
         } => {
             // GUARANTEED PRESERVATION INVARIANT: NEVER remove `backup_path`!
-            ops.sync_dir(parent);
+            let _ = ops.sync_dir(parent);
             match (preserved_bak, restore_err) {
                 (Some(bak), Some(r_err)) => Err(CoreError::InvalidDocument(format!(
                     ".hcproj Ersetzung fehlgeschlagen ({primary_err}); Rueckrollung auf '{}' fehlgeschlagen ({r_err}). Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
@@ -840,27 +1773,123 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
 
 fn atomic_write_file_durable(path: &Path, stem: &str, bytes: &[u8]) -> Result<(), CoreError> {
     let parent = parent_dir_for(path);
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let parent_fd = ensure_dir_pinned_root(parent, ".hcproj Zielverzeichnis")?;
+        let tmp_name =
+            write_and_sync_exclusive_in_dir(parent_fd.as_fd(), stem, "tmp", bytes, None)?;
+        if let Err(err) = verify_target_not_symlink_in_dir(
+            parent_fd.as_fd(),
+            stem,
+            ".hcproj Wiederherstellungsziel",
+        ) {
+            let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+            return Err(err);
+        }
+        if let Err(err) = unix_dirfd::rename_in_dir(parent_fd.as_fd(), &tmp_name, stem) {
+            let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+            return Err(err.into());
+        }
+        sync_dir_fd_strict_io(parent_fd.as_fd())?;
+        Ok(())
     }
-    let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", bytes)?;
-    replace_file_no_backup(&tmp_path, path, parent)?;
+    #[cfg(not(unix))]
+    {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", bytes, None)?;
+        replace_file_no_backup(&tmp_path, path, parent)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_durable_backup_copy_in_dir(
+    parent_fd: std::os::fd::BorrowedFd<'_>,
+    stem: &str,
+    bak_name: &str,
+    faults: Option<&SaveIoFaultPlan>,
+) -> Result<(), CoreError> {
+    use std::os::fd::AsFd;
+    verify_target_not_symlink_in_dir(parent_fd, bak_name, ".hcproj Backup-Pfad")?;
+
+    let mut src_file = open_verified_regular_in_dir_os(
+        parent_fd,
+        std::ffi::OsStr::new(stem),
+        ".hcproj Bestandsdatei",
+    )?;
+    let expected_len = src_file.metadata()?.len();
+    let (bak_tmp, mut bak_file) = create_exclusive_sibling_in_dir(parent_fd, stem, "bak.tmp")?;
+    let copy_res: Result<(), CoreError> = (|| {
+        if let Some(kind) = faults.and_then(|f| f.fail_backup_read) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected read I/O error while copying primary to backup",
+            )));
+        }
+        let copied = std::io::copy(&mut src_file, &mut bak_file)?;
+        bak_file.flush()?;
+        unix_dirfd::fsync_fd(bak_file.as_fd())?;
+        if copied != expected_len {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "Unvollstaendige Backup-Kopie ({copied} != {expected_len} Bytes)"
+            ))));
+        }
+        Ok(())
+    })();
+    drop(bak_file);
+    if let Err(err) = copy_res {
+        let _ = unix_dirfd::unlink_in_dir(parent_fd, &bak_tmp);
+        return Err(err);
+    }
+    if let Err(err) = verify_target_not_symlink_in_dir(parent_fd, bak_name, ".hcproj Backup-Pfad") {
+        let _ = unix_dirfd::unlink_in_dir(parent_fd, &bak_tmp);
+        return Err(err);
+    }
+    if let Err(err) = unix_dirfd::rename_in_dir(parent_fd, &bak_tmp, bak_name) {
+        let _ = unix_dirfd::unlink_in_dir(parent_fd, &bak_tmp);
+        return Err(err.into());
+    }
+    sync_dir_fd_strict_io(parent_fd)?;
+    // Re-open the committed backup strictly inside `parent_fd` via `openat(O_NOFOLLOW | O_NONBLOCK)`
+    // + `fstat` to confirm a real regular backup of exact byte length is durable on disk BEFORE
+    // the primary target is ever touched.
+    let verified_bak = open_verified_regular_in_dir_os(
+        parent_fd,
+        std::ffi::OsStr::new(bak_name),
+        ".hcproj Backup-Archiv",
+    )?;
+    let verified_len = verified_bak.metadata()?.len();
+    if verified_len != expected_len {
+        return Err(CoreError::Io(std::io::Error::other(format!(
+            "Verifizierte Backup-Laenge weicht ab ({verified_len} != {expected_len} Bytes)"
+        ))));
+    }
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn create_durable_backup_copy(
     existing_primary: &Path,
     backup_path: &Path,
     parent: &Path,
     stem: &str,
+    faults: Option<&SaveIoFaultPlan>,
 ) -> Result<(), CoreError> {
-    // Reject a pre-planted symlink at the backup path.
     verify_target_not_symlink_file(backup_path, ".hcproj Backup-Pfad")?;
 
     let mut src_file = open_verified_regular_file(existing_primary, ".hcproj Bestandsdatei")?;
     let expected_len = src_file.metadata()?.len();
     let (bak_tmp, mut bak_file) = create_exclusive_sibling_file(parent, stem, "bak.tmp")?;
     let copy_res: Result<(), CoreError> = (|| {
+        if let Some(kind) = faults.and_then(|f| f.fail_backup_read) {
+            return Err(CoreError::Io(std::io::Error::new(
+                kind,
+                "injected read I/O error while copying primary to backup",
+            )));
+        }
         let copied = std::io::copy(&mut src_file, &mut bak_file)?;
         bak_file.flush()?;
         bak_file.sync_all()?;
@@ -876,15 +1905,11 @@ fn create_durable_backup_copy(
         let _ = std::fs::remove_file(&bak_tmp);
         return Err(err);
     }
-    // Re-check backup_path is not a symlink immediately before replacing it.
     if let Err(err) = verify_target_not_symlink_file(backup_path, ".hcproj Backup-Pfad") {
         let _ = std::fs::remove_file(&bak_tmp);
         return Err(err);
     }
     replace_file_no_backup(&bak_tmp, backup_path, parent)?;
-    // Re-open the committed backup through `open_verified_regular_file` (`O_NOFOLLOW | O_NONBLOCK`
-    // + `(dev, ino)` match) to confirm a real regular backup of exact byte length is durable on
-    // disk BEFORE the primary target is ever touched.
     let verified_bak = open_verified_regular_file(backup_path, ".hcproj Backup-Archiv")?;
     let verified_len = verified_bak.metadata()?.len();
     if verified_len != expected_len {
@@ -900,228 +1925,234 @@ fn atomic_write_hcproj_with_backup(
     stem: &str,
     zip_bytes: &[u8],
 ) -> Result<(), CoreError> {
-    let parent = parent_dir_for(path);
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
-    }
+    atomic_write_hcproj_with_backup_impl(path, stem, zip_bytes, None)
+}
 
-    // Pin parent directory identity on Unix so a mid-save directory swap is detected before commit.
+fn atomic_write_hcproj_with_backup_with_faults(
+    path: &Path,
+    stem: &str,
+    zip_bytes: &[u8],
+    faults: &SaveIoFaultPlan,
+) -> Result<(), CoreError> {
+    atomic_write_hcproj_with_backup_impl(path, stem, zip_bytes, Some(faults))
+}
+
+fn atomic_write_hcproj_with_backup_impl(
+    path: &Path,
+    stem: &str,
+    zip_bytes: &[u8],
+    faults: Option<&SaveIoFaultPlan>,
+) -> Result<(), CoreError> {
+    let parent = parent_dir_for(path);
+    let backup_path = ProjectPackage::backup_path_for(path);
+
     #[cfg(unix)]
-    let parent_dir_id = {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(parent)?;
-        if !m.file_type().is_dir() {
+    {
+        use std::os::fd::AsFd;
+        // Pin parent directory as a real OwnedFd on Unix so EVERY staging, backup, rename,
+        // unlink, metadata check, and fsync syscall operates strictly on this directory inode.
+        let parent_fd = ensure_dir_pinned_root(parent, ".hcproj Zielverzeichnis")?;
+        let (parent_dev, parent_ino, parent_mode) = unix_dirfd::fstat_fd(parent_fd.as_fd())?;
+        if !unix_dirfd::mode_is_dir(parent_mode) {
             return Err(CoreError::InvalidDocument(format!(
                 ".hcproj Zielverzeichnis ist kein Verzeichnis: '{}'",
                 parent.display()
             )));
         }
-        (m.dev(), m.ino())
-    };
 
-    // 1. Write and durably fsync the new archive into an exclusive sibling temp file.
-    let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", zip_bytes)?;
+        // 1. Write and durably fsync the new archive into an exclusive sibling temp file via dirfd.
+        let tmp_name =
+            write_and_sync_exclusive_in_dir(parent_fd.as_fd(), stem, "tmp", zip_bytes, faults)?;
+        let tmp_path = parent.join(&tmp_name);
+        let bak_name = format!(".{stem}.bak");
 
-    // 2. If a primary file already exists, stage a durable, verified backup copy before replacement.
-    let backup_path = ProjectPackage::backup_path_for(path);
-    let created_backup = match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(CoreError::InvalidDocument(format!(
-                    ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
-                    path.display()
-                )));
+        // 2. If a primary file already exists in `parent_fd`, stage a durable verified backup.
+        let created_backup = match unix_dirfd::fstatat_nofollow_in_dir(parent_fd.as_fd(), stem) {
+            Ok((_, _, mode, _)) => {
+                if unix_dirfd::mode_is_symlink(mode) || !unix_dirfd::mode_is_reg(mode) {
+                    let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
+                        path.display()
+                    )));
+                }
+                if let Err(err) =
+                    create_durable_backup_copy_in_dir(parent_fd.as_fd(), stem, &bak_name, faults)
+                {
+                    let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+                    return Err(err);
+                }
+                true
             }
-            if let Err(err) = create_durable_backup_copy(path, &backup_path, parent, stem) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(err);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+                return Err(e.into());
             }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-    };
+        };
 
-    // Re-verify parent directory identity on Unix immediately before final replacement.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let cur_parent = std::fs::metadata(parent)?;
-        if !cur_parent.file_type().is_dir() || (cur_parent.dev(), cur_parent.ino()) != parent_dir_id
-        {
-            let _ = std::fs::remove_file(&tmp_path);
+        // Re-verify parent directory path still resolves to the pinned `(dev, ino)` before commit.
+        let cur_parent_fd = unix_dirfd::open_dir_pinned_root(parent).map_err(|e| {
+            let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+            map_dirfd_err(e, ".hcproj Zielverzeichnis", &parent.display().to_string())
+        })?;
+        let (cur_dev, cur_ino, cur_mode) =
+            unix_dirfd::fstat_fd(cur_parent_fd.as_fd()).map_err(|e| {
+                let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
+                CoreError::Io(e)
+            })?;
+        if !unix_dirfd::mode_is_dir(cur_mode) || (cur_dev, cur_ino) != (parent_dev, parent_ino) {
+            let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
             return Err(CoreError::InvalidDocument(format!(
                 ".hcproj Zielverzeichnis wurde waehrend des Speicherns ausgetauscht: '{}'",
                 parent.display()
             )));
         }
+        drop(cur_parent_fd);
+
+        // 3. Atomically replace target via the guaranteed-backup-preservation state machine over dirfd.
+        let backup_ref = created_backup.then_some(backup_path.as_path());
+        let dirfd_ops = UnixDirFdReplaceOps {
+            dir_fd: parent_fd.as_fd(),
+        };
+        if let Some(plan) = faults {
+            let mut fault_ops = FaultInjectedReplaceOps::new(dirfd_ops, path, plan);
+            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut fault_ops)
+        } else {
+            let mut ops = dirfd_ops;
+            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut ops)
+        }
     }
 
-    // 3. Atomically replace target via the guaranteed-backup-preservation state machine.
-    let backup_ref = created_backup.then_some(backup_path.as_path());
-    let mut ops = StdFileReplaceOps;
-    finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut ops)
+    #[cfg(not(unix))]
+    {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", zip_bytes, faults)?;
+        let created_backup = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
+                        path.display()
+                    )));
+                }
+                if let Err(err) =
+                    create_durable_backup_copy(path, &backup_path, parent, stem, faults)
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+        };
+        let backup_ref = created_backup.then_some(backup_path.as_path());
+        if let Some(plan) = faults {
+            let mut fault_ops = FaultInjectedReplaceOps::new(StdFileReplaceOps, path, plan);
+            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut fault_ops)
+        } else {
+            let mut ops = StdFileReplaceOps;
+            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut ops)
+        }
+    }
 }
 
 #[cfg(unix)]
-fn unix_nofollow_flag() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        // POSIX/BSD O_NOFOLLOW (0x0100)
-        0x0100
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        // Linux x86/x86_64 O_NOFOLLOW (0o400000)
-        0x20000
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        // Linux ARM/AArch64 O_NOFOLLOW (0o100000)
-        0x10000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")),
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm"))
-    )))]
-    {
-        0
-    }
-}
-
-#[cfg(unix)]
-fn unix_nofollow_nonblock_flags() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        // POSIX/BSD O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
-        0x0004 | unix_nofollow_flag()
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm"
-        )
-    ))]
-    {
-        // Linux O_NONBLOCK (0o4000 = 0x0800) | O_NOFOLLOW
-        0x0800 | unix_nofollow_flag()
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm"
-            )
-        )
-    )))]
-    {
-        0
-    }
-}
-
-/// Opens an existing regular non-symlink file using `O_NOFOLLOW | O_NONBLOCK` on Unix and
-/// verifies `(st_dev, st_ino)` matches the pre-open `lstat`.
-///
-/// # Residual Kernel-Level `std` Limitation
-/// `O_NOFOLLOW | O_NONBLOCK` atomically protects the *final* path component against symlink
-/// substitution and FIFO open blocking, and `(dev, ino)` verification detects post-hoc inode
-/// swap. Because Rust `std` does not expose `openat2(RESOLVE_NO_SYMLINKS)` or `dirfd`-pinned
-/// component-wise `openat(O_DIRECTORY | O_NOFOLLOW)` without `libc`/`rustix`, intermediate
-/// ancestor components of `path` are still resolved by pathname in the kernel.
-fn open_verified_regular_file(
-    path: &Path,
+fn open_verified_regular_in_dir_os(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    filename: &std::ffi::OsStr,
     context_label: &str,
 ) -> Result<std::fs::File, CoreError> {
-    let lmeta = std::fs::symlink_metadata(path)?;
-    if lmeta.file_type().is_symlink() {
+    let name_disp = filename.to_string_lossy();
+    let (l_dev, l_ino, l_mode, _) = unix_dirfd::fstatat_nofollow_in_dir_os(dir_fd, filename)?;
+    if unix_dirfd::mode_is_symlink(l_mode) {
         return Err(CoreError::InvalidDocument(format!(
-            "{context_label}: Symlink abgelehnt ('{}')",
-            path.display()
+            "{context_label}: Symlink abgelehnt ('{name_disp}')"
         )));
     }
-    if !lmeta.file_type().is_file() {
+    if !unix_dirfd::mode_is_reg(l_mode) {
         return Err(CoreError::InvalidDocument(format!(
-            "{context_label}: Keine regulaere Datei (FIFO/Verzeichnis/Geraet abgelehnt): '{}'",
-            path.display()
+            "{context_label}: Keine regulaere Datei (FIFO/Verzeichnis/Geraet abgelehnt): '{name_disp}'"
         )));
     }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = unix_nofollow_nonblock_flags();
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
-        opts.open(path).map_err(|e| {
-            // ELOOP on O_NOFOLLOW signals a symlink swapped in between lstat and open(2).
-            if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
+    let (file, f_dev, f_ino) =
+        unix_dirfd::open_regular_file_in_dir_os(dir_fd, filename).map_err(|e| {
+            if unix_dirfd::is_eloop(&e) {
                 CoreError::InvalidDocument(format!(
-                    "{context_label}: Symlink-Austausch (O_NOFOLLOW TOCTOU) beim Oeffnen abgelehnt: '{}'",
-                    path.display()
+                    "{context_label}: Symlink-Austausch (O_NOFOLLOW TOCTOU) beim Oeffnen abgelehnt: '{name_disp}'"
+                ))
+            } else if e.kind() == std::io::ErrorKind::InvalidInput {
+                CoreError::InvalidDocument(format!(
+                    "{context_label}: Geoeffnete Datei ist keine regulaere Datei: '{name_disp}'"
                 ))
             } else {
                 CoreError::Io(e)
             }
-        })?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path)?;
-    let fmeta = file.metadata()?;
-    if !fmeta.file_type().is_file() {
+        })?;
+    if l_dev != f_dev || l_ino != f_ino {
         return Err(CoreError::InvalidDocument(format!(
-            "{context_label}: Geoeffnete Datei ist keine regulaere Datei: '{}'",
-            path.display()
+            "{context_label}: Dateiaustausch (TOCTOU) beim Oeffnen erkannt: '{name_disp}'"
         )));
     }
+    Ok(file)
+}
+
+/// Opens an existing regular non-symlink file strictly fail-closed:
+/// - On Unix: walks `parent` component-by-component via [`unix_dirfd::open_dir_pinned_root`]
+///   (`openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`), inspects the leaf via
+///   `fstatat(..., AT_SYMLINK_NOFOLLOW)`, opens with `openat(..., O_RDONLY | O_NOFOLLOW |
+///   O_NONBLOCK | O_CLOEXEC)`, and confirms `fstat` `S_IFREG` + `(st_dev, st_ino)` match.
+/// - On non-Unix (Windows): uses `symlink_metadata`, `File::open`, and post-open metadata checks.
+fn open_verified_regular_file(
+    path: &Path,
+    context_label: &str,
+) -> Result<std::fs::File, CoreError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+        use std::os::fd::AsFd;
+        let Some(fname) = path.file_name() else {
             return Err(CoreError::InvalidDocument(format!(
-                "{context_label}: Dateiaustausch (TOCTOU) beim Oeffnen erkannt: '{}'",
+                "{context_label}: Keine regulaere Datei: '{}'",
+                path.display()
+            )));
+        };
+        let parent = parent_dir_for(path);
+        let parent_fd = unix_dirfd::open_dir_pinned_root(parent)
+            .map_err(|e| map_dirfd_err(e, context_label, &parent.display().to_string()))?;
+        open_verified_regular_in_dir_os(parent_fd.as_fd(), fname, context_label)
+    }
+    #[cfg(not(unix))]
+    {
+        let lmeta = std::fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(CoreError::InvalidDocument(format!(
+                "{context_label}: Symlink abgelehnt ('{}')",
                 path.display()
             )));
         }
+        if !lmeta.file_type().is_file() {
+            return Err(CoreError::InvalidDocument(format!(
+                "{context_label}: Keine regulaere Datei (FIFO/Verzeichnis/Geraet abgelehnt): '{}'",
+                path.display()
+            )));
+        }
+        let file = std::fs::File::open(path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() {
+            return Err(CoreError::InvalidDocument(format!(
+                "{context_label}: Geoeffnete Datei ist keine regulaere Datei: '{}'",
+                path.display()
+            )));
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 fn read_regular_file_bounded(
@@ -1163,6 +2194,13 @@ fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
     };
     let parent = parent_dir_for(path);
     let prefix = format!(".{stem}.");
+
+    #[cfg(unix)]
+    let parent_fd = match unix_dirfd::open_dir_pinned_root(parent) {
+        Ok(fd) => fd,
+        Err(_) => return cleaned,
+    };
+
     let Ok(rd) = std::fs::read_dir(parent) else {
         return cleaned;
     };
@@ -1172,13 +2210,30 @@ fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
             continue;
         };
         if name_str.starts_with(&prefix) && name_str.ends_with(".tmp") {
-            let p = ent.path();
-            if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                if !meta.file_type().is_symlink()
-                    && meta.file_type().is_file()
-                    && std::fs::remove_file(&p).is_ok()
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                if let Ok((_, _, mode, _)) =
+                    unix_dirfd::fstatat_nofollow_in_dir(parent_fd.as_fd(), name_str)
                 {
-                    cleaned.push(p);
+                    if !unix_dirfd::mode_is_symlink(mode)
+                        && unix_dirfd::mode_is_reg(mode)
+                        && unix_dirfd::unlink_in_dir(parent_fd.as_fd(), name_str).is_ok()
+                    {
+                        cleaned.push(parent.join(name_str));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let p = ent.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if !meta.file_type().is_symlink()
+                        && meta.file_type().is_file()
+                        && std::fs::remove_file(&p).is_ok()
+                    {
+                        cleaned.push(p);
+                    }
                 }
             }
         }
@@ -1189,12 +2244,33 @@ fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
 
 fn remove_stale_backup_if_regular(path: &Path) -> bool {
     let backup_path = ProjectPackage::backup_path_for(path);
-    if let Ok(meta) = std::fs::symlink_metadata(&backup_path) {
-        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-            return std::fs::remove_file(&backup_path).is_ok();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let Some(bak_name) = backup_path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Ok(parent_fd) = unix_dirfd::open_dir_pinned_root(parent_dir_for(&backup_path)) else {
+            return false;
+        };
+        if let Ok((_, _, mode, _)) =
+            unix_dirfd::fstatat_nofollow_in_dir(parent_fd.as_fd(), bak_name)
+        {
+            if !unix_dirfd::mode_is_symlink(mode) && unix_dirfd::mode_is_reg(mode) {
+                return unix_dirfd::unlink_in_dir(parent_fd.as_fd(), bak_name).is_ok();
+            }
         }
+        false
     }
-    false
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(&backup_path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                return std::fs::remove_file(&backup_path).is_ok();
+            }
+        }
+        false
+    }
 }
 
 /// Returns `true` ONLY when `raw` looks like a physically truncated/incomplete ZIP stream
@@ -1318,7 +2394,7 @@ fn validate_hcproj_bytes_in_memory(
                     "Ungueltiger Import-Pfad im Paket: {entry_name}"
                 )));
             }
-            imports_to_extract.push((fname.to_string(), bytes.clone()));
+            imports_to_extract.push((entry_name.clone(), bytes.clone()));
         }
     }
 
@@ -1393,6 +2469,7 @@ fn validate_hcproj_bytes_in_memory(
     })
 }
 
+#[cfg(not(unix))]
 fn verify_path_not_symlink_dir(path: &Path, label: &str) -> Result<bool, CoreError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1415,6 +2492,7 @@ fn verify_path_not_symlink_dir(path: &Path, label: &str) -> Result<bool, CoreErr
     }
 }
 
+#[cfg(not(unix))]
 fn verify_target_not_symlink_file(path: &Path, label: &str) -> Result<(), CoreError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1437,129 +2515,28 @@ fn verify_target_not_symlink_file(path: &Path, label: &str) -> Result<(), CoreEr
     }
 }
 
-fn is_os_root_system_symlink(p: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        matches!(p.to_str(), Some("/tmp" | "/var" | "/etc"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = p;
-        false
-    }
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone)]
-struct PinnedDirComponent {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-    allow_os_root_symlink: bool,
-}
-
-#[cfg(unix)]
-fn pin_verified_dir_component(
-    path: &Path,
-    label: &str,
-    allow_os_root_symlink: bool,
-) -> Result<PinnedDirComponent, CoreError> {
-    use std::os::unix::fs::MetadataExt;
-    let lmeta = std::fs::symlink_metadata(path)?;
-    if allow_os_root_symlink && is_os_root_system_symlink(path) {
-        let target_meta = std::fs::metadata(path)?;
-        if !target_meta.file_type().is_dir() {
-            return Err(CoreError::InvalidDocument(format!(
-                "{label} ist kein Verzeichnis: '{}'",
-                path.display()
-            )));
-        }
-        return Ok(PinnedDirComponent {
-            path: path.to_path_buf(),
-            dev: lmeta.dev(),
-            ino: lmeta.ino(),
-            allow_os_root_symlink: true,
-        });
-    }
-    if lmeta.file_type().is_symlink() {
-        return Err(CoreError::InvalidDocument(format!(
-            "{label} ist ein Symlink und wird abgelehnt: '{}'",
-            path.display()
-        )));
-    }
-    if !lmeta.file_type().is_dir() {
-        return Err(CoreError::InvalidDocument(format!(
-            "{label} ist kein Verzeichnis: '{}'",
-            path.display()
-        )));
-    }
-    Ok(PinnedDirComponent {
-        path: path.to_path_buf(),
-        dev: lmeta.dev(),
-        ino: lmeta.ino(),
-        allow_os_root_symlink: false,
-    })
-}
-
-#[cfg(unix)]
-fn verify_pinned_dir_chain(chain: &[PinnedDirComponent]) -> Result<(), CoreError> {
-    use std::os::unix::fs::MetadataExt;
-    for entry in chain {
-        let cur = std::fs::symlink_metadata(&entry.path)?;
-        if entry.allow_os_root_symlink && is_os_root_system_symlink(&entry.path) {
-            let target_meta = std::fs::metadata(&entry.path)?;
-            if !target_meta.file_type().is_dir() || cur.dev() != entry.dev || cur.ino() != entry.ino
-            {
-                return Err(CoreError::InvalidDocument(format!(
-                    "System-Extraktionsverzeichnis wurde waehrend der Extraktion ausgetauscht: '{}'",
-                    entry.path.display()
-                )));
-            }
-        } else if cur.file_type().is_symlink()
-            || !cur.file_type().is_dir()
-            || cur.dev() != entry.dev
-            || cur.ino() != entry.ino
-        {
-            return Err(CoreError::InvalidDocument(format!(
-                "Extraktionsverzeichnis-Komponente wurde waehrend der Extraktion ausgetauscht: '{}'",
-                entry.path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
+#[cfg(not(unix))]
 struct ExtractPreflightPlan {
     extract_existed: bool,
     missing_components: Vec<PathBuf>,
-    #[cfg(unix)]
-    pinned_existing: Vec<PinnedDirComponent>,
 }
 
-/// Top-down pre-flight audit of EVERY ancestor component of `extract_dir` (and `extract_dir`
-/// itself) without creating any directory on disk.
-///
-/// Unlike single-level parent checking, walking every component prefix from root down to
-/// `extract_dir` detects symlinked grandparents/great-grandparents EVEN when the immediate
-/// parent directory exists inside the symlink target, and rejects non-directory ancestors
-/// before any directory creation occurs. Only exact macOS root system symlinks (`/tmp`, `/var`,
-/// `/etc`) are exempted so `std::env::temp_dir()` (`/var/folders/...`) continues to work.
+#[cfg(not(unix))]
 fn preflight_verify_extract_ancestors(
     extract_dir: &Path,
 ) -> Result<ExtractPreflightPlan, CoreError> {
+    use std::path::Component;
     let mut cur = PathBuf::new();
     let mut saw_missing = false;
     let mut missing_components: Vec<PathBuf> = Vec::new();
-    #[cfg(unix)]
-    let mut pinned_existing: Vec<PinnedDirComponent> = Vec::new();
     let mut checked_any = false;
 
     for comp in extract_dir.components() {
         cur.push(comp.as_os_str());
-        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        if matches!(comp, Component::CurDir) {
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
             continue;
         }
         checked_any = true;
@@ -1571,47 +2548,17 @@ fn preflight_verify_extract_ancestors(
             };
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if is_os_root_system_symlink(&cur) {
-                        let target_meta = std::fs::metadata(&cur)?;
-                        if !target_meta.file_type().is_dir() {
-                            return Err(CoreError::InvalidDocument(format!(
-                                "{label} ist kein Verzeichnis: '{}'",
-                                cur.display()
-                            )));
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            pinned_existing.push(PinnedDirComponent {
-                                path: cur.clone(),
-                                dev: meta.dev(),
-                                ino: meta.ino(),
-                                allow_os_root_symlink: true,
-                            });
-                        }
-                    } else {
-                        if meta.file_type().is_symlink() {
-                            return Err(CoreError::InvalidDocument(format!(
-                                "{label} ist ein Symlink und wird abgelehnt: '{}'",
-                                cur.display()
-                            )));
-                        }
-                        if !meta.file_type().is_dir() {
-                            return Err(CoreError::InvalidDocument(format!(
-                                "{label} ist kein Verzeichnis: '{}'",
-                                cur.display()
-                            )));
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            pinned_existing.push(PinnedDirComponent {
-                                path: cur.clone(),
-                                dev: meta.dev(),
-                                ino: meta.ino(),
-                                allow_os_root_symlink: false,
-                            });
-                        }
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "{label} ist ein Symlink und wird abgelehnt: '{}'",
+                            cur.display()
+                        )));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "{label} ist kein Verzeichnis: '{}'",
+                            cur.display()
+                        )));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1638,173 +2585,541 @@ fn preflight_verify_extract_ancestors(
     }
 
     if !checked_any {
-        // Handles edge paths like `"."` or `"/"`.
         let existed = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
-        #[cfg(unix)]
-        if existed {
-            pinned_existing.push(pin_verified_dir_component(
-                extract_dir,
-                "Extraktionsverzeichnis",
-                true,
-            )?);
-        }
         return Ok(ExtractPreflightPlan {
             extract_existed: existed,
             missing_components,
-            #[cfg(unix)]
-            pinned_existing,
         });
     }
 
     Ok(ExtractPreflightPlan {
         extract_existed: !saw_missing,
         missing_components,
-        #[cfg(unix)]
-        pinned_existing,
     })
 }
 
-/// Extracts pre-validated embedded imports into `extract_dir/imports/` without following symlinks
-/// at any ancestor of `extract_dir`, `extract_dir` itself, `extract_dir/imports`, or any target
-/// filename.
-///
-/// # Pure-`std` Hardening & Honest Residual Kernel TOCTOU Boundaries
-/// - Walks **every** ancestor component top-down before creating any directory or writing any byte,
-///   creates missing directories one component at a time via `create_dir` (never unverified
-///   `create_dir_all`), pins `(st_dev, st_ino)` of EVERY existing and newly created directory
-///   component on Unix, and re-verifies the entire pinned chain before creating each directory,
-///   before staging each `O_CREAT | O_EXCL | O_NOFOLLOW` temp file, and before every rename commit.
-/// - **Residual kernel-level limitation (pure Rust `std`, zero `libc`/`rustix` deps):** Rust `std`
-///   does not expose `dirfd`-relative syscalls (`openat(O_DIRECTORY | O_NOFOLLOW)`, `mkdirat`,
-///   `renameat`, `unlinkat`, or Linux `openat2(RESOLVE_NO_SYMLINKS)`). Every filesystem call still
-///   passes a pathname to the kernel, so a concurrent local attacker with write permission on an
-///   ancestor directory could theoretically race the narrow window between the last
-///   `symlink_metadata` `(dev, ino)` check and the kernel path walk of `create_dir`/`open`/`rename`.
-///   Eliminating that kernel-level race window completely requires `cap-std`/`rustix`/`libc` dirfd
-///   pinning.
-fn extract_verified_imports_safely(
-    extract_dir: &Path,
-    imports: &[(String, Vec<u8>)],
-) -> Result<(), CoreError> {
-    // 1. Complete top-down pre-flight check across EVERY ancestor, extract_dir, imports/, and
-    //    every target file BEFORE creating any directory or writing a single byte.
-    let plan = preflight_verify_extract_ancestors(extract_dir)?;
-    let extract_existed = plan.extract_existed;
-    #[cfg(unix)]
-    let mut pinned_dirs = plan.pinned_existing;
+struct ParsedExtractEntry<'a> {
+    dir_segments: Vec<String>,
+    filename: String,
+    rel_path: &'a str,
+    bytes: &'a [u8],
+}
 
-    let imp_dir = extract_dir.join("imports");
-    let imp_dir_existed = if !imports.is_empty() && extract_existed {
-        let exists = verify_path_not_symlink_dir(&imp_dir, "Import-Extraktionsverzeichnis")?;
-        if exists {
-            for (fname, _) in imports {
-                verify_target_not_symlink_file(&imp_dir.join(fname), "Import-Zieldatei")?;
+fn parse_and_validate_extract_entries<'a>(
+    entries: &'a [(String, Vec<u8>)],
+) -> Result<(Vec<ParsedExtractEntry<'a>>, Vec<Vec<String>>), CoreError> {
+    let mut seen_files: BTreeMap<String, &str> = BTreeMap::new();
+    let mut seen_parent_dirs: BTreeMap<String, &str> = BTreeMap::new();
+    let mut unique_dirs: std::collections::BTreeSet<(usize, Vec<String>)> =
+        std::collections::BTreeSet::new();
+    let mut parsed = Vec::with_capacity(entries.len());
+
+    for (rel_path, bytes) in entries {
+        validate_archive_entry_path(rel_path, false).map_err(CoreError::InvalidDocument)?;
+        let canonical_key = canonical_collision_key(rel_path);
+        if let Some(existing) = seen_files.get(&canonical_key) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Plattformuebergreifende Kollision bei Extraktion abgelehnt: '{existing}' vs '{rel_path}'"
+            )));
+        }
+        if let Some(child) = seen_parent_dirs.get(&canonical_key) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Pfad-Kollision zwischen Datei '{rel_path}' und Elternverzeichnis von '{child}' abgelehnt"
+            )));
+        }
+
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        let Some((&filename, dir_parts)) = parts.split_last() else {
+            return Err(CoreError::InvalidDocument(format!(
+                "Ungueltiger Extraktionspfad ohne Dateinamen: '{rel_path}'"
+            )));
+        };
+
+        let mut prefix_segs: Vec<String> = Vec::with_capacity(dir_parts.len());
+        let mut prefix_str = String::new();
+        for &seg in dir_parts {
+            if !prefix_str.is_empty() {
+                prefix_str.push('/');
+            }
+            prefix_str.push_str(seg);
+            let pkey = canonical_collision_key(&prefix_str);
+            if let Some(existing_file) = seen_files.get(&pkey) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Pfad-Kollision zwischen Verzeichnis '{prefix_str}' und Datei '{existing_file}' abgelehnt"
+                )));
+            }
+            seen_parent_dirs.entry(pkey).or_insert(rel_path.as_str());
+            prefix_segs.push(seg.to_string());
+            unique_dirs.insert((prefix_segs.len(), prefix_segs.clone()));
+        }
+        seen_files.insert(canonical_key, rel_path.as_str());
+
+        parsed.push(ParsedExtractEntry {
+            dir_segments: prefix_segs,
+            filename: filename.to_string(),
+            rel_path: rel_path.as_str(),
+            bytes: bytes.as_slice(),
+        });
+    }
+
+    let ordered_dirs = unique_dirs.into_iter().map(|(_, segs)| segs).collect();
+    Ok((parsed, ordered_dirs))
+}
+
+#[cfg(unix)]
+fn verify_pinned_dir_fd_identity(
+    path: &Path,
+    expected_id: (u64, u64),
+    label: &str,
+) -> Result<(), CoreError> {
+    use std::os::fd::AsFd;
+    let display = path.display().to_string();
+    let cur_fd =
+        unix_dirfd::open_dir_pinned_root(path).map_err(|e| map_dirfd_err(e, label, &display))?;
+    let (dev, ino, mode) = unix_dirfd::fstat_fd(cur_fd.as_fd())?;
+    if !unix_dirfd::mode_is_dir(mode) || (dev, ino) != expected_id {
+        return Err(CoreError::InvalidDocument(format!(
+            "{label} wurde waehrend der Extraktion ausgetauscht: '{display}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_pinned_extract_tree(
+    extract_dir: &Path,
+    root_id: (u64, u64),
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    pinned_subdirs: &BTreeMap<Vec<String>, (std::os::fd::OwnedFd, (u64, u64))>,
+) -> Result<(), CoreError> {
+    use std::os::fd::AsFd;
+    verify_pinned_dir_fd_identity(extract_dir, root_id, "Extraktionsverzeichnis")?;
+    for (dir_segs, (_, expected_id)) in pinned_subdirs {
+        let mut cur_opt: Option<std::os::fd::OwnedFd> = None;
+        let mut walked = String::new();
+        for seg in dir_segs {
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(seg);
+            let parent_fd = cur_opt.as_ref().map_or(root_fd, AsFd::as_fd);
+            let next_fd = unix_dirfd::open_subdir_nofollow_os(parent_fd, std::ffi::OsStr::new(seg))
+                .map_err(|e| {
+                    map_dirfd_err(
+                        e,
+                        "Extraktions-Unterverzeichnis (Mid-Extract Swap)",
+                        &walked,
+                    )
+                })?;
+            cur_opt = Some(next_fd);
+        }
+        if let Some(leaf_fd) = cur_opt {
+            let (dev, ino, mode) = unix_dirfd::fstat_fd(leaf_fd.as_fd())?;
+            if !unix_dirfd::mode_is_dir(mode) || (dev, ino) != *expected_id {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Extraktions-Unterverzeichnis wurde waehrend der Extraktion ausgetauscht: '{}'",
+                    dir_segs.join("/")
+                )));
             }
         }
-        exists
-    } else {
-        false
-    };
-
-    // 2. Create missing directory components one-by-one and immediately verify + pin `(dev, ino)`
-    //    of each newly created component on Unix.
-    for dir_comp in &plan.missing_components {
-        #[cfg(unix)]
-        verify_pinned_dir_chain(&pinned_dirs)?;
-        match std::fs::create_dir(dir_comp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        let _ = verify_path_not_symlink_dir(dir_comp, "Extraktionsverzeichnis")?;
-        #[cfg(unix)]
-        pinned_dirs.push(pin_verified_dir_component(
-            dir_comp,
-            "Extraktionsverzeichnis",
-            false,
-        )?);
     }
-    let _ = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
-    #[cfg(unix)]
-    verify_pinned_dir_chain(&pinned_dirs)?;
+    Ok(())
+}
 
-    if imports.is_empty() {
-        return Ok(());
-    }
+/// Extracts pre-validated relative archive entries into `extract_dir` using POSIX `dirfd`-pinned
+/// operations on Unix and top-down `symlink_metadata` preflight on non-Unix (Windows).
+///
+/// # Unix Kernel-Level Hardening (`#[cfg(unix)] mod unix_dirfd`)
+/// - Walks every ancestor of `extract_dir` from `/` with `openat(..., O_RDONLY | O_DIRECTORY |
+///   O_NOFOLLOW | O_CLOEXEC)` (respecting only exact verified macOS `/tmp -> private/tmp`,
+///   `/var -> private/var`, `/etc -> private/etc` top-level symlinks).
+/// - Executes every relative subdirectory creation/traversal (`mkdirat` + `openat(O_DIRECTORY |
+///   O_NOFOLLOW | O_CLOEXEC)`), exclusive temp file creation (`openat(O_WRONLY | O_CREAT | O_EXCL
+///   | O_NOFOLLOW | O_CLOEXEC)`), `fsync`, target verification (`fstatat(AT_SYMLINK_NOFOLLOW)`),
+///   atomic `renameat`, and cleanup (`unlinkat`) strictly through pinned `OwnedFd` descriptors.
+/// - Re-verifies the entire pinned `(dev, ino)` directory chain from `/` and `root_fd` both
+///   pre-commit and post-commit so even a concurrent external pathname swap is detected fail-closed
+///   while zero bytes escape the pinned directory inodes.
+///
+/// # Honest Residual Boundaries
+/// - Uses portable POSIX component-wise `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` across
+///   both macOS and Linux (without requiring Linux 5.6+ `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`).
+/// - If the caller-supplied root directory itself was moved/replaced to another real non-symlink
+///   directory *before* `open_dir_pinned_root` opened that component, the walk opens that directory.
+/// - On Windows (`#[cfg(not(unix))]`), `dirfd` syscalls are unavailable; extraction falls back to
+///   top-down `symlink_metadata` preflight and exclusive `create_new` staging.
+fn extract_hcproj_archive_safe(
+    extract_dir: &Path,
+    entries: &[(String, Vec<u8>)],
+) -> Result<(), CoreError> {
+    extract_hcproj_archive_safe_with_hook(extract_dir, entries, |_| {})
+}
 
-    // 3. Create extract_dir/imports (if needed), pin its `(dev, ino)`, and re-verify full chain.
-    if !imp_dir_existed {
-        #[cfg(unix)]
-        verify_pinned_dir_chain(&pinned_dirs)?;
-        match std::fs::create_dir(&imp_dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let _ = verify_path_not_symlink_dir(&imp_dir, "Import-Extraktionsverzeichnis")?;
+/// Deterministic fault-injection seam for [`extract_hcproj_archive_safe`] allowing integration
+/// tests to inject adversarial directory-to-symlink swaps at exact `dirfd` step boundaries.
+/// Production callers MUST use [`ProjectPackage::open_hcproj`].
+#[doc(hidden)]
+pub fn extract_hcproj_with_step_hook<F>(
+    extract_dir: &Path,
+    entries: &[(String, Vec<u8>)],
+    hook: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(ExtractStepEvent<'_>),
+{
+    extract_hcproj_archive_safe_with_hook(extract_dir, entries, hook)
+}
+
+fn extract_hcproj_archive_safe_with_hook<F>(
+    extract_dir: &Path,
+    entries: &[(String, Vec<u8>)],
+    mut hook: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(ExtractStepEvent<'_>),
+{
+    // 1. Validate EVERY relative archive path & canonical cross-platform collision in memory
+    //    BEFORE touching disk.
+    let (parsed_entries, ordered_dirs) = parse_and_validate_extract_entries(entries)?;
+
     #[cfg(unix)]
     {
-        verify_pinned_dir_chain(&pinned_dirs)?;
-        pinned_dirs.push(pin_verified_dir_component(
-            &imp_dir,
-            "Import-Extraktionsverzeichnis",
-            false,
-        )?);
+        use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+        struct StagedMember {
+            dir_segments: Vec<String>,
+            tmp_name: String,
+            dest_name: String,
+            rel_path: String,
+        }
+
+        fn dir_fd_for<'a>(
+            dir_segs: &[String],
+            root_fd: BorrowedFd<'a>,
+            subdirs: &'a BTreeMap<Vec<String>, (OwnedFd, (u64, u64))>,
+        ) -> Result<BorrowedFd<'a>, CoreError> {
+            if dir_segs.is_empty() {
+                Ok(root_fd)
+            } else {
+                subdirs
+                    .get(dir_segs)
+                    .map(|(fd, _)| fd.as_fd())
+                    .ok_or_else(|| {
+                        CoreError::InvalidDocument(format!(
+                            "Internes gepinntes Extraktionsverzeichnis fehlt: '{}'",
+                            dir_segs.join("/")
+                        ))
+                    })
+            }
+        }
+
+        let cleanup_staged =
+            |items: &[StagedMember],
+             root_fd: BorrowedFd<'_>,
+             subdirs: &BTreeMap<Vec<String>, (OwnedFd, (u64, u64))>| {
+                for item in items {
+                    if let Ok(fd) = dir_fd_for(&item.dir_segments, root_fd, subdirs) {
+                        let _ = unix_dirfd::unlink_in_dir(fd, &item.tmp_name);
+                    }
+                }
+            };
+
+        // 2. Top-down preflight audit from `/` via `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+        //    BEFORE creating any directory or writing a single byte.
+        let extract_disp = extract_dir.display().to_string();
+        let (mut cur_fd, missing_root_segs) = unix_dirfd::walk_existing_prefix_pinned(extract_dir)
+            .map_err(|e| map_dirfd_err(e, "Extraktionsverzeichnis", &extract_disp))?;
+
+        if missing_root_segs.is_empty() && !parsed_entries.is_empty() {
+            // `extract_dir` already exists: audit any pre-existing relative subdirs & target files
+            // strictly via `cur_fd` without creating anything yet.
+            let mut preflight_dirs: BTreeMap<Vec<String>, OwnedFd> = BTreeMap::new();
+            for dir_segs in &ordered_dirs {
+                let parent_opt = if dir_segs.len() == 1 {
+                    Some(cur_fd.as_fd())
+                } else {
+                    preflight_dirs
+                        .get(&dir_segs[..dir_segs.len() - 1])
+                        .map(AsFd::as_fd)
+                };
+                let Some(parent_fd) = parent_opt else {
+                    continue;
+                };
+                let Some(seg) = dir_segs.last() else {
+                    continue;
+                };
+                match unix_dirfd::open_subdir_nofollow_os(parent_fd, std::ffi::OsStr::new(seg)) {
+                    Ok(sub_fd) => {
+                        preflight_dirs.insert(dir_segs.clone(), sub_fd);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(map_dirfd_err(
+                            e,
+                            "Import-Extraktionsverzeichnis",
+                            &dir_segs.join("/"),
+                        ));
+                    }
+                }
+            }
+            for item in &parsed_entries {
+                let target_parent = if item.dir_segments.is_empty() {
+                    Some(cur_fd.as_fd())
+                } else {
+                    preflight_dirs.get(&item.dir_segments).map(AsFd::as_fd)
+                };
+                if let Some(pfd) = target_parent {
+                    verify_target_not_symlink_in_dir(pfd, &item.filename, "Import-Zieldatei")?;
+                }
+            }
+        }
+
+        // 3. Create missing components of `extract_dir` one-by-one strictly from the pinned
+        //    deepest existing ancestor via `mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW)`.
+        for seg in &missing_root_segs {
+            let seg_disp = seg.to_string_lossy();
+            cur_fd = unix_dirfd::open_or_create_subdir_pinned_os(cur_fd.as_fd(), seg.as_os_str())
+                .map_err(|e| map_dirfd_err(e, "Extraktionsverzeichnis", &seg_disp))?;
+        }
+        let root_fd = cur_fd;
+        let (root_dev, root_ino, root_mode) = unix_dirfd::fstat_fd(root_fd.as_fd())?;
+        if !unix_dirfd::mode_is_dir(root_mode) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Extraktionsverzeichnis ist kein Verzeichnis: '{extract_disp}'"
+            )));
+        }
+        hook(ExtractStepEvent::AfterPinRoot);
+
+        if parsed_entries.is_empty() {
+            return Ok(());
+        }
+
+        // 4. Create/open and pin EVERY relative archive subdirectory strictly through `root_fd`.
+        let mut pinned_subdirs: BTreeMap<Vec<String>, (OwnedFd, (u64, u64))> = BTreeMap::new();
+        for dir_segs in &ordered_dirs {
+            let rel_dir = dir_segs.join("/");
+            let parent_fd = if dir_segs.len() == 1 {
+                root_fd.as_fd()
+            } else {
+                pinned_subdirs
+                    .get(&dir_segs[..dir_segs.len() - 1])
+                    .map(|(fd, _)| fd.as_fd())
+                    .ok_or_else(|| {
+                        CoreError::InvalidDocument(format!(
+                            "Uebergeordnetes Extraktionsverzeichnis fehlt: '{rel_dir}'"
+                        ))
+                    })?
+            };
+            let seg = dir_segs.last().ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Leeres Verzeichnissegment in '{rel_dir}'"))
+            })?;
+            hook(ExtractStepEvent::BeforeEnterSubdir {
+                relative_dir: &rel_dir,
+            });
+            let sub_fd = unix_dirfd::open_or_create_subdir_pinned(parent_fd, seg)
+                .map_err(|e| map_dirfd_err(e, "Import-Extraktionsverzeichnis", &rel_dir))?;
+            let (dev, ino, mode) = unix_dirfd::fstat_fd(sub_fd.as_fd())?;
+            if !unix_dirfd::mode_is_dir(mode) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Import-Extraktionsverzeichnis ist kein Verzeichnis: '{rel_dir}'"
+                )));
+            }
+            pinned_subdirs.insert(dir_segs.clone(), (sub_fd, (dev, ino)));
+            hook(ExtractStepEvent::AfterPinSubdir {
+                relative_dir: &rel_dir,
+            });
+        }
+
+        // 5. Stage EVERY archive member into an exclusive `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`
+        //    temp file strictly inside its pinned `dirfd`, flushing & fsyncing each file.
+        let mut staged: Vec<StagedMember> = Vec::with_capacity(parsed_entries.len());
+        for item in &parsed_entries {
+            let target_dir_fd = dir_fd_for(&item.dir_segments, root_fd.as_fd(), &pinned_subdirs)?;
+            if let Err(err) =
+                verify_target_not_symlink_in_dir(target_dir_fd, &item.filename, "Import-Zieldatei")
+            {
+                cleanup_staged(&staged, root_fd.as_fd(), &pinned_subdirs);
+                return Err(err);
+            }
+            match write_and_sync_exclusive_in_dir(
+                target_dir_fd,
+                "hcproj_extract",
+                "tmp",
+                item.bytes,
+                None,
+            ) {
+                Ok(tmp_name) => staged.push(StagedMember {
+                    dir_segments: item.dir_segments.clone(),
+                    tmp_name,
+                    dest_name: item.filename.clone(),
+                    rel_path: item.rel_path.to_string(),
+                }),
+                Err(err) => {
+                    cleanup_staged(&staged, root_fd.as_fd(), &pinned_subdirs);
+                    return Err(err);
+                }
+            }
+        }
+
+        // 6. Pre-commit invariant check: re-walk `extract_dir` from `/` and every relative subdir
+        //    from `root_fd` via `openat(O_DIRECTORY | O_NOFOLLOW)` to detect any mid-staging swap
+        //    and clean up ALL staged temp files via `unlinkat` on failure.
+        if let Err(err) = verify_pinned_extract_tree(
+            extract_dir,
+            (root_dev, root_ino),
+            root_fd.as_fd(),
+            &pinned_subdirs,
+        ) {
+            cleanup_staged(&staged, root_fd.as_fd(), &pinned_subdirs);
+            return Err(err);
+        }
+
+        // 7. Commit each staged file strictly via `renameat` on its pinned `dirfd`.
+        for (idx, item) in staged.iter().enumerate() {
+            hook(ExtractStepEvent::BeforeCommitFile {
+                relative_path: &item.rel_path,
+            });
+            let target_dir_fd = dir_fd_for(&item.dir_segments, root_fd.as_fd(), &pinned_subdirs)?;
+            let commit_res = verify_target_not_symlink_in_dir(
+                target_dir_fd,
+                &item.dest_name,
+                "Import-Zieldatei",
+            )
+            .and_then(|()| {
+                unix_dirfd::rename_in_dir(target_dir_fd, &item.tmp_name, &item.dest_name)
+                    .map_err(CoreError::Io)
+            });
+            if let Err(err) = commit_res {
+                cleanup_staged(&staged[idx..], root_fd.as_fd(), &pinned_subdirs);
+                return Err(err);
+            }
+        }
+
+        // 8. Sync every touched directory FD + root FD.
+        for (sub_fd, _) in pinned_subdirs.values() {
+            sync_dir_fd_strict_io(sub_fd.as_fd())?;
+        }
+        sync_dir_fd_strict_io(root_fd.as_fd())?;
+
+        // 9. Post-commit invariant verification: if an adversary swapped an external pathname right
+        //    before `renameat`, the write stayed confined strictly to the pinned inode (zero escape
+        //    to any symlink target), and this verification fails closed so callers never trust a
+        //    tampered directory tree.
+        verify_pinned_extract_tree(
+            extract_dir,
+            (root_dev, root_ino),
+            root_fd.as_fd(),
+            &pinned_subdirs,
+        )?;
+        Ok(())
     }
 
-    // 4. Stage every import file into exclusive `create_new` + `O_NOFOLLOW` temp files first;
-    //    re-verify the pinned directory chain before every write and clean up all on any failure.
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(imports.len());
-    for (fname, bytes) in imports {
-        #[cfg(unix)]
-        if let Err(err) = verify_pinned_dir_chain(&pinned_dirs) {
-            for (tmp, _) in &staged {
-                let _ = std::fs::remove_file(tmp);
+    #[cfg(not(unix))]
+    {
+        // Non-Unix (Windows) fallback: top-down `symlink_metadata` preflight + exclusive staging.
+        let plan = preflight_verify_extract_ancestors(extract_dir)?;
+        if plan.extract_existed && !parsed_entries.is_empty() {
+            for dir_segs in &ordered_dirs {
+                let mut cur = extract_dir.to_path_buf();
+                for seg in dir_segs {
+                    cur.push(seg);
+                }
+                let _ = verify_path_not_symlink_dir(&cur, "Import-Extraktionsverzeichnis")?;
             }
-            return Err(err);
-        }
-        let dest = imp_dir.join(fname);
-        if let Err(err) = verify_target_not_symlink_file(&dest, "Import-Zieldatei") {
-            for (tmp, _) in &staged {
-                let _ = std::fs::remove_file(tmp);
+            for item in &parsed_entries {
+                let mut dest = extract_dir.to_path_buf();
+                for seg in &item.dir_segments {
+                    dest.push(seg);
+                }
+                dest.push(&item.filename);
+                verify_target_not_symlink_file(&dest, "Import-Zieldatei")?;
             }
-            return Err(err);
         }
-        match write_and_sync_exclusive_file(&imp_dir, "hcproj_extract", "tmp", bytes) {
-            Ok(tmp_path) => staged.push((tmp_path, dest)),
-            Err(err) => {
-                for (tmp, _) in &staged {
+
+        for dir_comp in &plan.missing_components {
+            match std::fs::create_dir(dir_comp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let _ = verify_path_not_symlink_dir(dir_comp, "Extraktionsverzeichnis")?;
+        }
+        let _ = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
+        hook(ExtractStepEvent::AfterPinRoot);
+
+        if parsed_entries.is_empty() {
+            return Ok(());
+        }
+
+        for dir_segs in &ordered_dirs {
+            let rel_dir = dir_segs.join("/");
+            let mut cur = extract_dir.to_path_buf();
+            for seg in dir_segs {
+                cur.push(seg);
+            }
+            hook(ExtractStepEvent::BeforeEnterSubdir {
+                relative_dir: &rel_dir,
+            });
+            match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let _ = verify_path_not_symlink_dir(&cur, "Import-Extraktionsverzeichnis")?;
+            hook(ExtractStepEvent::AfterPinSubdir {
+                relative_dir: &rel_dir,
+            });
+        }
+
+        let mut staged: Vec<(PathBuf, PathBuf, PathBuf, String)> =
+            Vec::with_capacity(parsed_entries.len());
+        for item in &parsed_entries {
+            let mut target_dir = extract_dir.to_path_buf();
+            for seg in &item.dir_segments {
+                target_dir.push(seg);
+            }
+            let dest = target_dir.join(&item.filename);
+            if let Err(err) = verify_target_not_symlink_file(&dest, "Import-Zieldatei") {
+                for (tmp, _, _, _) in &staged {
                     let _ = std::fs::remove_file(tmp);
                 }
                 return Err(err);
             }
-        }
-    }
-
-    // 5. Re-verify the entire pinned ancestor + extract_dir + imp_dir chain and every target
-    //    immediately before committing each staged file.
-    for idx in 0..staged.len() {
-        let (ref tmp_path, ref dest_path) = staged[idx];
-        #[cfg(unix)]
-        let chain_res = verify_pinned_dir_chain(&pinned_dirs);
-        #[cfg(not(unix))]
-        let chain_res: Result<(), CoreError> = Ok(());
-        let commit_res = chain_res
-            .and_then(|()| verify_target_not_symlink_file(dest_path, "Import-Zieldatei"))
-            .and_then(|()| replace_file_no_backup(tmp_path, dest_path, &imp_dir));
-        if let Err(err) = commit_res {
-            for (rem_tmp, _) in staged.iter().skip(idx) {
-                let _ = std::fs::remove_file(rem_tmp);
+            match write_and_sync_exclusive_file(
+                &target_dir,
+                "hcproj_extract",
+                "tmp",
+                item.bytes,
+                None,
+            ) {
+                Ok(tmp_path) => {
+                    staged.push((tmp_path, dest, target_dir, item.rel_path.to_string()))
+                }
+                Err(err) => {
+                    for (tmp, _, _, _) in &staged {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
+
+        for idx in 0..staged.len() {
+            let (ref tmp_path, ref dest_path, ref target_dir, ref rel_path) = staged[idx];
+            hook(ExtractStepEvent::BeforeCommitFile {
+                relative_path: rel_path,
+            });
+            let commit_res = verify_target_not_symlink_file(dest_path, "Import-Zieldatei")
+                .and_then(|()| replace_file_no_backup(tmp_path, dest_path, target_dir));
+            if let Err(err) = commit_res {
+                for (rem_tmp, _, _, _) in staged.iter().skip(idx) {
+                    let _ = std::fs::remove_file(rem_tmp);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
     }
-    sync_dir_best_effort(&imp_dir);
-    if !imp_dir_existed {
-        sync_dir_best_effort(extract_dir);
-    }
-    Ok(())
 }
 
 fn sanitize_part_entry_stem(raw: &str) -> String {
@@ -4092,10 +5407,10 @@ mod tests {
             }
             return Err(err);
         }
-        ops.sync_dir(parent);
+        let _ = ops.sync_dir(parent);
         if let Some(bak) = rollback_backup {
             let _ = ops.remove_file(bak);
-            ops.sync_dir(parent);
+            let _ = ops.sync_dir(parent);
         }
         Ok(())
     }
@@ -4133,8 +5448,8 @@ mod tests {
             fn path_exists(&mut self, path: &Path) -> std::io::Result<bool> {
                 StdFileReplaceOps.path_exists(path)
             }
-            fn sync_dir(&mut self, dir: &Path) {
-                StdFileReplaceOps.sync_dir(dir);
+            fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+                StdFileReplaceOps.sync_dir(dir)
             }
         }
 
@@ -4272,9 +5587,9 @@ mod tests {
                 StdFileReplaceOps.path_exists(path)
             }
 
-            fn sync_dir(&mut self, dir: &Path) {
+            fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
                 self.sync_dir_calls += 1;
-                StdFileReplaceOps.sync_dir(dir);
+                StdFileReplaceOps.sync_dir(dir)
             }
         }
 
@@ -4697,33 +6012,162 @@ mod tests {
             "got: {err3}"
         );
 
-        // Case 4: Pinned directory chain detects post-pin swap of a directory component
+        // Case 4: Pinned dirfd identity check detects post-pin swap of a directory component
+        use std::os::fd::AsFd;
         let pinned_target = root.join("swappable_dir");
         std::fs::create_dir_all(&pinned_target).unwrap();
-        let pinned =
-            vec![
-                pin_verified_dir_component(&pinned_target, "Extraktionsverzeichnis", false)
-                    .unwrap(),
-            ];
-        assert!(verify_pinned_dir_chain(&pinned).is_ok());
+        let pinned_fd = unix_dirfd::open_dir_pinned_root(&pinned_target).unwrap();
+        let (p_dev, p_ino, p_mode) = unix_dirfd::fstat_fd(pinned_fd.as_fd()).unwrap();
+        assert!(unix_dirfd::mode_is_dir(p_mode));
+        assert!(verify_pinned_dir_fd_identity(
+            &pinned_target,
+            (p_dev, p_ino),
+            "Extraktionsverzeichnis"
+        )
+        .is_ok());
 
         // Swap pinned_target with a brand-new directory (different inode) -> MUST fail!
         let moved_aside = root.join("swappable_dir_old");
         std::fs::rename(&pinned_target, &moved_aside).unwrap();
         std::fs::create_dir(&pinned_target).unwrap();
-        let err_swap = verify_pinned_dir_chain(&pinned)
-            .expect_err("verify_pinned_dir_chain MUST detect directory inode swap");
+        let err_swap =
+            verify_pinned_dir_fd_identity(&pinned_target, (p_dev, p_ino), "Extraktionsverzeichnis")
+                .expect_err("verify_pinned_dir_fd_identity MUST detect directory inode swap");
         assert!(
             format!("{err_swap}").contains("ausgetauscht"),
             "got: {err_swap}"
         );
 
-        // Swap pinned_target with a symlink -> MUST also fail!
+        // Swap pinned_target with a symlink -> MUST fail with ELOOP / Symlink!
         std::fs::remove_dir(&pinned_target).unwrap();
         symlink(&victim, &pinned_target).unwrap();
+        let err_symlink =
+            verify_pinned_dir_fd_identity(&pinned_target, (p_dev, p_ino), "Extraktionsverzeichnis")
+                .expect_err(
+                    "verify_pinned_dir_fd_identity MUST reject directory swapped to symlink",
+                );
         assert!(
-            verify_pinned_dir_chain(&pinned).is_err(),
-            "verify_pinned_dir_chain MUST reject directory swapped to symlink"
+            format!("{err_symlink}").contains("Symlink"),
+            "got: {err_symlink}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_dirfd_primitives_enforce_nofollow_cloexec_eintr_and_reject_invalid_segments() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "hainbuch_unix_dirfd_primitives_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. open_dir_pinned_root succeeds through temp_dir (/var/folders/... on macOS) and pins FD
+        let root_fd = unix_dirfd::open_dir_pinned_root(&root).expect("pin root dir");
+        let (r_dev, r_ino, r_mode) = unix_dirfd::fstat_fd(root_fd.as_fd()).expect("fstat root_fd");
+        assert!(unix_dirfd::mode_is_dir(r_mode));
+        assert!(r_ino != 0 || r_dev != 0);
+        unix_dirfd::fsync_fd(root_fd.as_fd()).expect("fsync root_fd");
+
+        // 2. Nested symlink literally named "tmp" MUST be rejected (only exact top-level /tmp on macOS)
+        let victim = root.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let nested_tmp_link = root.join("tmp");
+        symlink(&victim, &nested_tmp_link).unwrap();
+        let nested_err = unix_dirfd::open_dir_pinned_root(&nested_tmp_link)
+            .expect_err("nested 'tmp' symlink MUST fail with ELOOP");
+        assert!(
+            unix_dirfd::is_eloop(&nested_err),
+            "expected ELOOP on nested tmp symlink, got: {nested_err:?}"
+        );
+
+        // 3. open_or_create_subdir_pinned creates missing subdir, re-opens existing, rejects symlink & file
+        let sub_fd =
+            unix_dirfd::open_or_create_subdir_pinned(root_fd.as_fd(), "assets").expect("mkdirat");
+        let (s_dev, s_ino, s_mode) = unix_dirfd::fstat_fd(sub_fd.as_fd()).expect("fstat sub");
+        assert!(unix_dirfd::mode_is_dir(s_mode));
+        let sub_fd_again = unix_dirfd::open_or_create_subdir_pinned(root_fd.as_fd(), "assets")
+            .expect("reopen existing subdir");
+        let (s2_dev, s2_ino, _) = unix_dirfd::fstat_fd(sub_fd_again.as_fd()).unwrap();
+        assert_eq!((s_dev, s_ino), (s2_dev, s2_ino));
+
+        let sym_sub_err = unix_dirfd::open_or_create_subdir_pinned(root_fd.as_fd(), "tmp")
+            .expect_err("open_or_create_subdir_pinned MUST reject symlink with ELOOP");
+        assert!(
+            unix_dirfd::is_eloop(&sym_sub_err),
+            "expected ELOOP, got: {sym_sub_err:?}"
+        );
+
+        // 4. create_exclusive_file_in_dir, fsync_fd, rename_in_dir, unlink_in_dir
+        let mut f = unix_dirfd::create_exclusive_file_in_dir(sub_fd.as_fd(), "part.tmp")
+            .expect("create exclusive");
+        f.write_all(b"CAD_PAYLOAD").unwrap();
+        unix_dirfd::fsync_fd(f.as_fd()).expect("fsync file");
+        drop(f);
+
+        // Exclusive create rejects already-existing file
+        let dup_err = unix_dirfd::create_exclusive_file_in_dir(sub_fd.as_fd(), "part.tmp")
+            .expect_err("O_EXCL must reject existing file");
+        assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Pre-existing regular file rejected by open_or_create_subdir_pinned with ENOTDIR
+        let notdir_err = unix_dirfd::open_or_create_subdir_pinned(sub_fd.as_fd(), "part.tmp")
+            .expect_err("regular file must fail O_DIRECTORY");
+        assert!(
+            unix_dirfd::is_enotdir(&notdir_err),
+            "expected ENOTDIR, got: {notdir_err:?}"
+        );
+
+        // rename_in_dir & unlink_in_dir
+        unix_dirfd::rename_in_dir(sub_fd.as_fd(), "part.tmp", "part.step").expect("renameat");
+        let (_, _, f_mode, f_size) =
+            unix_dirfd::fstatat_nofollow_in_dir(sub_fd.as_fd(), "part.step").expect("fstatat");
+        assert!(unix_dirfd::mode_is_reg(f_mode));
+        assert_eq!(f_size, 11);
+        unix_dirfd::unlink_in_dir(sub_fd.as_fd(), "part.step").expect("unlinkat");
+        assert_eq!(
+            unix_dirfd::fstatat_nofollow_in_dir(sub_fd.as_fd(), "part.step")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // 5. Invalid single segments (empty, '.', '..', '/', interior NUL) rejected fail-closed
+        for bad in ["", ".", "..", "a/b", "bad\0name"] {
+            assert_eq!(
+                unix_dirfd::open_or_create_subdir_pinned(root_fd.as_fd(), bad)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "open_or_create_subdir_pinned must reject '{bad:?}'"
+            );
+            assert_eq!(
+                unix_dirfd::create_exclusive_file_in_dir(root_fd.as_fd(), bad)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "create_exclusive_file_in_dir must reject '{bad:?}'"
+            );
+            assert_eq!(
+                unix_dirfd::unlink_in_dir(root_fd.as_fd(), bad)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "unlink_in_dir must reject '{bad:?}'"
+            );
+        }
+
+        // 6. Parent '..' in open_dir_pinned_root rejected fail-closed
+        assert_eq!(
+            unix_dirfd::open_dir_pinned_root(&root.join("assets").join(".."))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
         );
 
         let _ = std::fs::remove_dir_all(&root);

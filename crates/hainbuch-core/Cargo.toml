@@ -12,6 +12,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 flate2 = "1.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"
 criterion = "0.5"

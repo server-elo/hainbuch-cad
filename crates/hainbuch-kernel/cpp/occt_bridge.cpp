@@ -102,6 +102,20 @@
 #include <StepBasic_SiUnitAndPlaneAngleUnit.hxx>
 #include <StepData_StepModel.hxx>
 #include <StepDimTol_GeometricTolerance.hxx>
+#include <StepRepr_RepresentationItem.hxx>
+#include <StepShape_AdvancedBrepShapeRepresentation.hxx>
+#include <StepShape_GeometricallyBoundedSurfaceShapeRepresentation.hxx>
+#include <StepShape_HArray1OfShell.hxx>
+#include <StepShape_ManifoldSolidBrep.hxx>
+#include <StepShape_ManifoldSurfaceShapeRepresentation.hxx>
+#include <StepShape_OpenShell.hxx>
+#include <StepShape_Shell.hxx>
+#include <StepShape_ShellBasedSurfaceModel.hxx>
+#include <TopTools_MapOfShape.hxx>
+#include <TransferBRep.hxx>
+#include <Transfer_TransientProcess.hxx>
+#include <XSControl_TransferReader.hxx>
+#include <XSControl_WorkSession.hxx>
 #include <UnitsMethods_LengthUnit.hxx>
 #include <TColgp_Array1OfPnt.hxx>
 #include <TColgp_HArray1OfPnt.hxx>
@@ -11016,10 +11030,18 @@ void export_step_ap242_semantic_pmi_file(
             gobj->SetType(map_pmi_gdt_type(g.gdt_type));
             gobj->SetValue(g.tolerance_mm);
             bool diametral = (g.gdt_type == 9 || g.gdt_type == 10);
+            std::string note = to_std_string(g.note);
+            if (!diametral && g.gdt_type == 7) {
+                const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(g.face_id)));
+                BRepAdaptor_Surface surf(target_face, Standard_False);
+                if (surf.GetType() == GeomAbs_Cylinder &&
+                    (note.find("\xC3\x98") != std::string::npos || note.find("DIA") != std::string::npos)) {
+                    diametral = true;
+                }
+            }
             gobj->SetTypeOfValue(
                 diametral ? XCAFDimTolObjects_GeomToleranceTypeValue_Diameter
                           : XCAFDimTolObjects_GeomToleranceTypeValue_None);
-            std::string note = to_std_string(g.note);
             if (!note.empty()) {
                 gobj->SetSemanticName(new TCollection_HAsciiString(note.c_str()));
             }
@@ -11307,23 +11329,409 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
     }
 }
 
-std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
+static TopoDS_Shape promote_shells_to_solids(const TopoDS_Shape& input, double sew_tol);
+
+struct StepImportClassificationCpp {
+    uint32_t classification_code = 0; // 0=CleanSingleSolid, 1=CleanMultiSolid, 2=ShellOnly, 3=SolidWithSupplementalSurfaces, 4=AmbiguousMixedGeometry
+    uint32_t solid_count = 0;
+    uint32_t primary_shell_count = 0;
+    uint32_t primary_open_shell_count = 0;
+    uint32_t primary_face_count = 0;
+    uint32_t supplemental_shell_count = 0;
+    uint32_t supplemental_open_shell_count = 0;
+    uint32_t supplemental_closed_shell_count = 0;
+    uint32_t supplemental_face_count = 0;
+    uint32_t wireframe_edge_count = 0;
+    uint32_t advanced_brep_rep_count = 0;
+    uint32_t manifold_surface_rep_count = 0;
+    uint32_t geom_bounded_surface_rep_count = 0;
+    uint32_t shell_based_surface_model_count = 0;
+    double primary_solid_area_mm2 = 0.0;
+    double supplemental_area_mm2 = 0.0;
+    double raw_compound_volume_mm3 = 0.0;
+    double raw_compound_area_mm2 = 0.0;
+    std::vector<std::string> supplemental_entity_names;
+    std::vector<std::string> ambiguity_reasons;
+};
+
+static std::unique_ptr<ShapeHandle> finalize_open_surface_shape(
+    const TopoDS_Shape& in,
+    const char* op) {
+    if (in.IsNull()) {
+        throw std::runtime_error(std::string("E_NULL_SHAPE|") + op + ": Ergebnis ist leer");
+    }
+    TopoDS_Shape s = in;
+    BRepCheck_Analyzer analyzer(s);
+    if (!analyzer.IsValid()) {
+        const ShapeFixBudgetCpp budget = compute_shape_fix_budget_for_shape(s);
+        Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
+        apply_shape_fix_budget(fix, budget);
+        fix->Perform();
+        if (!fix->Shape().IsNull() && BRepCheck_Analyzer(fix->Shape()).IsValid()) {
+            s = fix->Shape();
+        } else {
+            throw std::runtime_error(
+                std::string("E_INVALID_SHAPE|") + op +
+                ": ungueltige offene Flaechengeometrie (BRepCheck)");
+        }
+    }
+    TopTools_IndexedMapOfShape faces;
+    TopExp::MapShapes(s, TopAbs_FACE, faces);
+    if (faces.Extent() == 0) {
+        throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": keine Flaechengeometrie");
+    }
+    return std::make_unique<ShapeHandle>(s);
+}
+
+static std::unique_ptr<ShapeHandle> import_step_classified_impl(
+    const std::string& p,
+    StepImportClassificationCpp& cls) {
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ImportSTEP");
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
         STEPControl_Reader reader;
-        std::string p = to_std_string(path);
         IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
         if (st != IFSelect_RetDone) {
             throw std::runtime_error("E_IO|OCCT STEP read failed: " + p);
         }
         reader.TransferRoots();
-        TopoDS_Shape s = reader.OneShape();
-        if (s.IsNull()) {
+        TopoDS_Shape raw = reader.OneShape();
+        if (raw.IsNull()) {
             throw std::runtime_error("E_NULL_SHAPE|Imported STEP file contained no valid geometry");
         }
-        return finalize_solid(s, "ImportStep");
+
+        // Measure raw unseparated compound volume & surface area for Vorher/Nachher diagnostics.
+        {
+            const gp_Pnt ref_pt = shape_bbox_center_safe(raw);
+            GProp_GProps raw_vp;
+            compute_volume_props_accurate(raw, raw_vp, ref_pt, false, false);
+            cls.raw_compound_volume_mm3 = std::isfinite(raw_vp.Mass()) ? std::abs(raw_vp.Mass()) : 0.0;
+            GProp_GProps raw_sp;
+            BRepGProp::SurfaceProperties(raw, raw_sp);
+            cls.raw_compound_area_mm2 = std::isfinite(raw_sp.Mass()) ? std::abs(raw_sp.Mass()) : 0.0;
+        }
+
+        // Collect STEP entity provenance from StepModel + Transfer_TransientProcess so standalone
+        // open shells/faces originating from MANIFOLD_SURFACE_SHAPE_REPRESENTATION,
+        // GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION, or SHELL_BASED_SURFACE_MODEL
+        // are distinguished rigorously from unattributed/broken shells.
+        TopTools_MapOfShape supplemental_surface_shapes;
+        std::set<const TopoDS_TShape*> supplemental_tshapes;
+        std::set<std::string> seen_supp_names;
+
+        auto record_supp_shape = [&](const TopoDS_Shape& sh) {
+            if (sh.IsNull()) {
+                return;
+            }
+            supplemental_surface_shapes.Add(sh);
+            if (!sh.TShape().IsNull()) {
+                supplemental_tshapes.insert(sh.TShape().get());
+            }
+            for (TopExp_Explorer ex(sh, TopAbs_SHELL); ex.More(); ex.Next()) {
+                supplemental_surface_shapes.Add(ex.Current());
+                if (!ex.Current().TShape().IsNull()) {
+                    supplemental_tshapes.insert(ex.Current().TShape().get());
+                }
+            }
+            for (TopExp_Explorer ex(sh, TopAbs_FACE); ex.More(); ex.Next()) {
+                supplemental_surface_shapes.Add(ex.Current());
+                if (!ex.Current().TShape().IsNull()) {
+                    supplemental_tshapes.insert(ex.Current().TShape().get());
+                }
+            }
+        };
+
+        auto is_from_supplemental_rep = [&](const TopoDS_Shape& sh) -> bool {
+            if (sh.IsNull()) {
+                return false;
+            }
+            if (supplemental_surface_shapes.Contains(sh)) {
+                return true;
+            }
+            if (!sh.TShape().IsNull() && supplemental_tshapes.count(sh.TShape().get()) > 0) {
+                return true;
+            }
+            int face_total = 0;
+            int face_matched = 0;
+            for (TopExp_Explorer ex(sh, TopAbs_FACE); ex.More(); ex.Next()) {
+                ++face_total;
+                const TopoDS_Shape& f = ex.Current();
+                if (supplemental_surface_shapes.Contains(f) ||
+                    (!f.TShape().IsNull() && supplemental_tshapes.count(f.TShape().get()) > 0)) {
+                    ++face_matched;
+                }
+            }
+            return face_total > 0 && face_matched == face_total;
+        };
+
+        Handle(StepData_StepModel) model = reader.StepModel();
+        Handle(Transfer_TransientProcess) tp;
+        if (!reader.WS().IsNull() && !reader.WS()->TransferReader().IsNull()) {
+            tp = reader.WS()->TransferReader()->TransientProcess();
+        }
+        if (!model.IsNull()) {
+            const Standard_Integer nb = model->NbEntities();
+            for (Standard_Integer idx = 1; idx <= nb; ++idx) {
+                Handle(Standard_Transient) ent = model->Value(idx);
+                if (ent.IsNull()) {
+                    continue;
+                }
+                if (Handle(StepShape_AdvancedBrepShapeRepresentation) absr =
+                        Handle(StepShape_AdvancedBrepShapeRepresentation)::DownCast(ent)) {
+                    cls.advanced_brep_rep_count++;
+                } else if (Handle(StepShape_ManifoldSurfaceShapeRepresentation) mssr =
+                        Handle(StepShape_ManifoldSurfaceShapeRepresentation)::DownCast(ent)) {
+                    cls.manifold_surface_rep_count++;
+                    if (!tp.IsNull()) {
+                        record_supp_shape(TransferBRep::ShapeResult(tp, mssr));
+                        for (Standard_Integer ii = 1; ii <= mssr->NbItems(); ++ii) {
+                            Handle(StepRepr_RepresentationItem) item = mssr->ItemsValue(ii);
+                            if (!item.IsNull()) {
+                                record_supp_shape(TransferBRep::ShapeResult(tp, item));
+                            }
+                        }
+                    }
+                } else if (Handle(StepShape_GeometricallyBoundedSurfaceShapeRepresentation) gbsr =
+                        Handle(StepShape_GeometricallyBoundedSurfaceShapeRepresentation)::DownCast(ent)) {
+                    cls.geom_bounded_surface_rep_count++;
+                    if (!tp.IsNull()) {
+                        record_supp_shape(TransferBRep::ShapeResult(tp, gbsr));
+                        for (Standard_Integer ii = 1; ii <= gbsr->NbItems(); ++ii) {
+                            Handle(StepRepr_RepresentationItem) item = gbsr->ItemsValue(ii);
+                            if (!item.IsNull()) {
+                                record_supp_shape(TransferBRep::ShapeResult(tp, item));
+                            }
+                        }
+                    }
+                } else if (Handle(StepShape_ShellBasedSurfaceModel) sbsm =
+                        Handle(StepShape_ShellBasedSurfaceModel)::DownCast(ent)) {
+                    cls.shell_based_surface_model_count++;
+                    if (!sbsm->Name().IsNull()) {
+                        std::string nm = sbsm->Name()->ToCString();
+                        if (!nm.empty() && seen_supp_names.insert(nm).second) {
+                            cls.supplemental_entity_names.push_back(nm);
+                        }
+                    }
+                    if (!tp.IsNull()) {
+                        record_supp_shape(TransferBRep::ShapeResult(tp, sbsm));
+                        for (Standard_Integer bi = 1; bi <= sbsm->NbSbsmBoundary(); ++bi) {
+                            StepShape_Shell sh_sel = sbsm->SbsmBoundaryValue(bi);
+                            if (!sh_sel.Value().IsNull()) {
+                                record_supp_shape(TransferBRep::ShapeResult(tp, sh_sel.Value()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Partition transferred B-Rep into solids vs standalone shells/faces/wires.
+        TopTools_IndexedMapOfShape solid_map;
+        TopExp::MapShapes(raw, TopAbs_SOLID, solid_map);
+
+        TopTools_IndexedMapOfShape standalone_shell_map;
+        for (TopExp_Explorer ex(raw, TopAbs_SHELL, TopAbs_SOLID); ex.More(); ex.Next()) {
+            standalone_shell_map.Add(ex.Current());
+        }
+
+        TopTools_IndexedMapOfShape standalone_face_map;
+        for (TopExp_Explorer ex(raw, TopAbs_FACE, TopAbs_SHELL); ex.More(); ex.Next()) {
+            standalone_face_map.Add(ex.Current());
+        }
+
+        TopTools_IndexedMapOfShape wireframe_edge_map;
+        for (TopExp_Explorer ex(raw, TopAbs_EDGE, TopAbs_FACE); ex.More(); ex.Next()) {
+            wireframe_edge_map.Add(ex.Current());
+        }
+        cls.wireframe_edge_count = static_cast<uint32_t>(wireframe_edge_map.Extent());
+
+        // Case A: Zero solids in raw STEP -> handle closed-shell promotion OR preserve shell-only geometry!
+        if (solid_map.Extent() == 0) {
+            uint32_t open_standalone = 0;
+            uint32_t closed_standalone = 0;
+            for (Standard_Integer i = 1; i <= standalone_shell_map.Extent(); ++i) {
+                if (BRep_Tool::IsClosed(standalone_shell_map(i))) {
+                    closed_standalone++;
+                } else {
+                    open_standalone++;
+                }
+            }
+            if (open_standalone == 0 && closed_standalone > 0 && standalone_face_map.Extent() == 0) {
+                TopoDS_Shape promoted = promote_shells_to_solids(raw, 1e-4);
+                TopTools_IndexedMapOfShape promoted_solids;
+                TopExp::MapShapes(promoted, TopAbs_SOLID, promoted_solids);
+                if (promoted_solids.Extent() > 0) {
+                    auto handle = finalize_solid(promoted, "ImportStep");
+                    TopTools_IndexedMapOfShape fin_solids, fin_shells, fin_faces;
+                    TopExp::MapShapes(handle->shape, TopAbs_SOLID, fin_solids);
+                    TopExp::MapShapes(handle->shape, TopAbs_SHELL, fin_shells);
+                    TopExp::MapShapes(handle->shape, TopAbs_FACE, fin_faces);
+                    cls.solid_count = static_cast<uint32_t>(fin_solids.Extent());
+                    cls.primary_shell_count = static_cast<uint32_t>(fin_shells.Extent());
+                    cls.primary_open_shell_count = 0;
+                    cls.primary_face_count = static_cast<uint32_t>(fin_faces.Extent());
+                    GProp_GProps sp;
+                    BRepGProp::SurfaceProperties(handle->shape, sp);
+                    cls.primary_solid_area_mm2 = std::isfinite(sp.Mass()) ? std::abs(sp.Mass()) : 0.0;
+                    cls.classification_code = (cls.solid_count > 1) ? 1u : 0u;
+                    return handle;
+                }
+            }
+
+            if (standalone_shell_map.Extent() == 0 && standalone_face_map.Extent() == 0) {
+                throw std::runtime_error(
+                    "E_NO_SOLID|ImportStep: STEP-Datei enthaelt keine Volumen- oder Flaechengeometrie");
+            }
+
+            BRep_Builder sb;
+            TopoDS_Compound surf_comp;
+            sb.MakeCompound(surf_comp);
+            for (Standard_Integer i = 1; i <= standalone_shell_map.Extent(); ++i) {
+                sb.Add(surf_comp, standalone_shell_map(i));
+            }
+            for (Standard_Integer i = 1; i <= standalone_face_map.Extent(); ++i) {
+                sb.Add(surf_comp, standalone_face_map(i));
+            }
+            TopoDS_Shape surf_shape =
+                (standalone_shell_map.Extent() == 1 && standalone_face_map.Extent() == 0)
+                    ? standalone_shell_map(1)
+                    : TopoDS_Shape(surf_comp);
+            auto handle = finalize_open_surface_shape(surf_shape, "ImportStepShellOnly");
+            TopTools_IndexedMapOfShape fin_shells, fin_faces;
+            TopExp::MapShapes(handle->shape, TopAbs_SHELL, fin_shells);
+            TopExp::MapShapes(handle->shape, TopAbs_FACE, fin_faces);
+            uint32_t fin_open = 0;
+            for (Standard_Integer i = 1; i <= fin_shells.Extent(); ++i) {
+                if (!BRep_Tool::IsClosed(fin_shells(i))) {
+                    fin_open++;
+                }
+            }
+            cls.classification_code = 2u; // ShellOnly
+            cls.solid_count = 0;
+            cls.primary_shell_count = static_cast<uint32_t>(fin_shells.Extent());
+            cls.primary_open_shell_count = fin_open;
+            cls.primary_face_count = static_cast<uint32_t>(fin_faces.Extent());
+            GProp_GProps sp;
+            BRepGProp::SurfaceProperties(handle->shape, sp);
+            cls.primary_solid_area_mm2 = std::isfinite(sp.Mass()) ? std::abs(sp.Mass()) : 0.0;
+            return handle;
+        }
+
+        // Case B & C: One or more solids present — build clean solid-only primary B-Rep so
+        // supplemental open shells or stray construction wireframes never pollute volume, area,
+        // CoG, bounding box, or watertightness.
+        TopoDS_Shape primary_solids_shape;
+        if (solid_map.Extent() == 1) {
+            primary_solids_shape = solid_map(1);
+        } else {
+            BRep_Builder sb;
+            TopoDS_Compound comp;
+            sb.MakeCompound(comp);
+            for (Standard_Integer i = 1; i <= solid_map.Extent(); ++i) {
+                sb.Add(comp, solid_map(i));
+            }
+            primary_solids_shape = comp;
+        }
+        auto handle = finalize_solid(primary_solids_shape, "ImportStep");
+
+        TopTools_IndexedMapOfShape fin_solids, fin_shells, fin_faces;
+        TopExp::MapShapes(handle->shape, TopAbs_SOLID, fin_solids);
+        TopExp::MapShapes(handle->shape, TopAbs_SHELL, fin_shells);
+        TopExp::MapShapes(handle->shape, TopAbs_FACE, fin_faces);
+        uint32_t fin_open = 0;
+        for (Standard_Integer i = 1; i <= fin_shells.Extent(); ++i) {
+            if (!BRep_Tool::IsClosed(fin_shells(i))) {
+                fin_open++;
+            }
+        }
+        GProp_GProps solid_sp;
+        BRepGProp::SurfaceProperties(handle->shape, solid_sp);
+        cls.solid_count = static_cast<uint32_t>(fin_solids.Extent());
+        cls.primary_shell_count = static_cast<uint32_t>(fin_shells.Extent());
+        cls.primary_open_shell_count = fin_open;
+        cls.primary_face_count = static_cast<uint32_t>(fin_faces.Extent());
+        cls.primary_solid_area_mm2 = std::isfinite(solid_sp.Mass()) ? std::abs(solid_sp.Mass()) : 0.0;
+
+        if (standalone_shell_map.Extent() == 0 && standalone_face_map.Extent() == 0) {
+            cls.classification_code = (cls.solid_count > 1) ? 1u : 0u;
+            return handle;
+        }
+
+        // Mixed geometry: analyze every standalone shell & standalone face outside solids.
+        uint32_t supp_shells = static_cast<uint32_t>(standalone_shell_map.Extent());
+        uint32_t supp_open_shells = 0;
+        uint32_t supp_closed_shells = 0;
+        uint32_t supp_faces = static_cast<uint32_t>(standalone_face_map.Extent());
+        uint32_t unmatched_provenance_items = 0;
+        double supp_area = 0.0;
+
+        for (Standard_Integer i = 1; i <= standalone_shell_map.Extent(); ++i) {
+            const TopoDS_Shape& sh = standalone_shell_map(i);
+            if (BRep_Tool::IsClosed(sh)) {
+                supp_closed_shells++;
+            } else {
+                supp_open_shells++;
+            }
+            TopTools_IndexedMapOfShape sh_faces;
+            TopExp::MapShapes(sh, TopAbs_FACE, sh_faces);
+            supp_faces += static_cast<uint32_t>(sh_faces.Extent());
+            GProp_GProps ssp;
+            BRepGProp::SurfaceProperties(sh, ssp);
+            if (std::isfinite(ssp.Mass())) {
+                supp_area += std::abs(ssp.Mass());
+            }
+            if (!is_from_supplemental_rep(sh)) {
+                unmatched_provenance_items++;
+            }
+        }
+        for (Standard_Integer i = 1; i <= standalone_face_map.Extent(); ++i) {
+            const TopoDS_Shape& f = standalone_face_map(i);
+            GProp_GProps fsp;
+            BRepGProp::SurfaceProperties(f, fsp);
+            if (std::isfinite(fsp.Mass())) {
+                supp_area += std::abs(fsp.Mass());
+            }
+            if (!is_from_supplemental_rep(f)) {
+                unmatched_provenance_items++;
+            }
+        }
+
+        cls.supplemental_shell_count = supp_shells;
+        cls.supplemental_open_shell_count = supp_open_shells;
+        cls.supplemental_closed_shell_count = supp_closed_shells;
+        cls.supplemental_face_count = supp_faces;
+        cls.supplemental_area_mm2 = supp_area;
+
+        constexpr double kMaxSupplementalAreaRatio = 0.05; // 5% of primary solid surface area
+        const double area_ratio =
+            (cls.primary_solid_area_mm2 > 1e-6) ? (supp_area / cls.primary_solid_area_mm2) : 1.0;
+
+        if (supp_closed_shells > 0) {
+            cls.ambiguity_reasons.push_back(
+                "Standalone closed shell(s) outside MANIFOLD_SOLID_BREP detected (" +
+                std::to_string(supp_closed_shells) + ")");
+        }
+        if (unmatched_provenance_items > 0) {
+            cls.ambiguity_reasons.push_back(
+                std::to_string(unmatched_provenance_items) +
+                " standalone shell/face item(s) lack explicit MANIFOLD_SURFACE_SHAPE_REPRESENTATION / SHELL_BASED_SURFACE_MODEL provenance");
+        }
+        if (area_ratio > kMaxSupplementalAreaRatio) {
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            oss << std::fixed << std::setprecision(2)
+                << "Standalone surface area (" << supp_area << " mm^2 = " << (area_ratio * 100.0)
+                << "% of primary solid area) exceeds 5.00% supplemental construction threshold";
+            cls.ambiguity_reasons.push_back(oss.str());
+        }
+
+        if (cls.ambiguity_reasons.empty()) {
+            cls.classification_code = 3u; // SolidWithSupplementalSurfaces
+        } else {
+            cls.classification_code = 4u; // AmbiguousMixedGeometry
+        }
+        return handle;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STEP import error: ") + occt_err_msg(ex));
     } catch (const std::exception&) {
@@ -11331,6 +11739,11 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
     } catch (...) {
         throw std::runtime_error("E_IO|Unknown C++ exception in import_step_file");
     }
+}
+
+std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
+    StepImportClassificationCpp cls;
+    return import_step_classified_impl(to_std_string(path), cls);
 }
 
 static TopoDS_Shape promote_shells_to_solids(const TopoDS_Shape& input, double sew_tol) {
@@ -16991,6 +17404,7 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
         TopExp::MapShapes(comp, TopAbs_FACE, face_map);
     }
 
+    std::set<uint32_t> referenced_face_ids;
     auto collect_face_ids = [&](const TDF_LabelSequence& seq) -> std::vector<uint32_t> {
         std::vector<uint32_t> ids;
         std::set<uint32_t> seen;
@@ -17005,6 +17419,7 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
                     const uint32_t u = static_cast<uint32_t>(idx);
                     if (seen.insert(u).second) {
                         ids.push_back(u);
+                        referenced_face_ids.insert(u);
                     }
                 }
             }
@@ -17151,6 +17566,128 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
         write_u32_vec(os, fids);
         os << '}';
     }
+    os << ']';
+
+    // Referenced XCAF face geometries (exact OCCT B-Rep properties in mm so downstream
+    // PMI hydration matches faces strictly by 3D geometry rather than raw index assumptions).
+    os << ",\"face_geometries\":[";
+    bool first_fg = true;
+    for (uint32_t fid : referenced_face_ids) {
+        if (fid == 0 || static_cast<Standard_Integer>(fid) > face_map.Extent()) {
+            continue;
+        }
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<Standard_Integer>(fid)));
+        GProp_GProps fprops;
+        BRepGProp::SurfaceProperties(face, fprops);
+        const double area = finite_or_zero(std::abs(fprops.Mass()));
+        const gp_Pnt cen = fprops.CentreOfMass();
+
+        Bnd_Box fbox;
+        BRepBndLib::AddOptimal(face, fbox, Standard_False, Standard_False);
+        if (fbox.IsVoid()) {
+            BRepBndLib::Add(face, fbox);
+        }
+        double bx0 = 0.0, by0 = 0.0, bz0 = 0.0, bx1 = 0.0, by1 = 0.0, bz1 = 0.0;
+        if (!fbox.IsVoid()) {
+            fbox.Get(bx0, by0, bz0, bx1, by1, bz1);
+        }
+
+        BRepAdaptor_Surface surf(face, Standard_False);
+        std::string skind = "other";
+        double nx = 0.0, ny = 0.0, nz = 0.0;
+        double ox = finite_or_zero(cen.X()), oy = finite_or_zero(cen.Y()), oz = finite_or_zero(cen.Z());
+        double radius_mm = 0.0;
+        const bool reversed = (face.Orientation() == TopAbs_REVERSED);
+        switch (surf.GetType()) {
+            case GeomAbs_Plane: {
+                skind = "plane";
+                gp_Pln pln = surf.Plane();
+                gp_Dir d = pln.Axis().Direction();
+                if (reversed) d.Reverse();
+                nx = finite_or_zero(d.X());
+                ny = finite_or_zero(d.Y());
+                nz = finite_or_zero(d.Z());
+                gp_Pnt loc = pln.Location();
+                ox = finite_or_zero(loc.X());
+                oy = finite_or_zero(loc.Y());
+                oz = finite_or_zero(loc.Z());
+                break;
+            }
+            case GeomAbs_Cylinder: {
+                skind = "cylinder";
+                gp_Cylinder cyl = surf.Cylinder();
+                gp_Dir d = cyl.Axis().Direction();
+                nx = finite_or_zero(d.X());
+                ny = finite_or_zero(d.Y());
+                nz = finite_or_zero(d.Z());
+                gp_Pnt loc = cyl.Location();
+                ox = finite_or_zero(loc.X());
+                oy = finite_or_zero(loc.Y());
+                oz = finite_or_zero(loc.Z());
+                radius_mm = finite_or_zero(cyl.Radius());
+                break;
+            }
+            case GeomAbs_Cone: {
+                skind = "cone";
+                gp_Cone cone = surf.Cone();
+                gp_Dir d = cone.Axis().Direction();
+                nx = finite_or_zero(d.X());
+                ny = finite_or_zero(d.Y());
+                nz = finite_or_zero(d.Z());
+                gp_Pnt loc = cone.Location();
+                ox = finite_or_zero(loc.X());
+                oy = finite_or_zero(loc.Y());
+                oz = finite_or_zero(loc.Z());
+                radius_mm = finite_or_zero(cone.RefRadius());
+                break;
+            }
+            case GeomAbs_Sphere: {
+                skind = "sphere";
+                gp_Sphere sph = surf.Sphere();
+                gp_Pnt loc = sph.Location();
+                ox = finite_or_zero(loc.X());
+                oy = finite_or_zero(loc.Y());
+                oz = finite_or_zero(loc.Z());
+                radius_mm = finite_or_zero(sph.Radius());
+                break;
+            }
+            case GeomAbs_Torus: {
+                skind = "torus";
+                gp_Torus tor = surf.Torus();
+                gp_Dir d = tor.Axis().Direction();
+                nx = finite_or_zero(d.X());
+                ny = finite_or_zero(d.Y());
+                nz = finite_or_zero(d.Z());
+                gp_Pnt loc = tor.Location();
+                ox = finite_or_zero(loc.X());
+                oy = finite_or_zero(loc.Y());
+                oz = finite_or_zero(loc.Z());
+                radius_mm = finite_or_zero(tor.MinorRadius());
+                break;
+            }
+            case GeomAbs_BSplineSurface:
+            case GeomAbs_BezierSurface:
+                skind = "bspline";
+                break;
+            default:
+                skind = "other";
+                break;
+        }
+
+        if (!first_fg) os << ',';
+        first_fg = false;
+        os << "{\"face_id\":" << fid
+           << ",\"surface_kind\":";
+        append_json_escaped(os, skind);
+        os << ",\"area_mm2\":" << area
+           << ",\"centroid_mm\":[" << finite_or_zero(cen.X()) << ',' << finite_or_zero(cen.Y()) << ',' << finite_or_zero(cen.Z()) << ']'
+           << ",\"normal\":[" << nx << ',' << ny << ',' << nz << ']'
+           << ",\"radius_mm\":" << radius_mm
+           << ",\"axis_origin_mm\":[" << ox << ',' << oy << ',' << oz << ']'
+           << ",\"bbox_min_mm\":[" << finite_or_zero(bx0) << ',' << finite_or_zero(by0) << ',' << finite_or_zero(bz0) << ']'
+           << ",\"bbox_max_mm\":[" << finite_or_zero(bx1) << ',' << finite_or_zero(by1) << ',' << finite_or_zero(bz1) << ']'
+           << '}';
+    }
     os << "]}";
     return os.str();
 }
@@ -17158,6 +17695,107 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
 } // namespace hainbuch
 
 extern "C" {
+
+struct StepImportClassificationC {
+    uint32_t classification_code;
+    uint32_t solid_count;
+    uint32_t primary_shell_count;
+    uint32_t primary_open_shell_count;
+    uint32_t primary_face_count;
+    uint32_t supplemental_shell_count;
+    uint32_t supplemental_open_shell_count;
+    uint32_t supplemental_closed_shell_count;
+    uint32_t supplemental_face_count;
+    uint32_t wireframe_edge_count;
+    uint32_t advanced_brep_rep_count;
+    uint32_t manifold_surface_rep_count;
+    uint32_t geom_bounded_surface_rep_count;
+    uint32_t shell_based_surface_model_count;
+    double primary_solid_area_mm2;
+    double supplemental_area_mm2;
+    double raw_compound_volume_mm3;
+    double raw_compound_area_mm2;
+    char* supplemental_names_lines;
+    char* ambiguity_reasons_lines;
+};
+
+hainbuch::ShapeHandle* hainbuch_import_step_classified(
+    const char* path_utf8,
+    StepImportClassificationC* cls_out,
+    char** err_out) {
+    if (err_out != nullptr) {
+        *err_out = nullptr;
+    }
+    if (cls_out != nullptr) {
+        std::memset(cls_out, 0, sizeof(StepImportClassificationC));
+    }
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_INVALID_INPUT|STEP path cannot be empty");
+        }
+        return nullptr;
+    }
+    try {
+        hainbuch::StepImportClassificationCpp cls;
+        std::unique_ptr<hainbuch::ShapeHandle> handle =
+            hainbuch::import_step_classified_impl(std::string(path_utf8), cls);
+        if (cls_out != nullptr) {
+            cls_out->classification_code = cls.classification_code;
+            cls_out->solid_count = cls.solid_count;
+            cls_out->primary_shell_count = cls.primary_shell_count;
+            cls_out->primary_open_shell_count = cls.primary_open_shell_count;
+            cls_out->primary_face_count = cls.primary_face_count;
+            cls_out->supplemental_shell_count = cls.supplemental_shell_count;
+            cls_out->supplemental_open_shell_count = cls.supplemental_open_shell_count;
+            cls_out->supplemental_closed_shell_count = cls.supplemental_closed_shell_count;
+            cls_out->supplemental_face_count = cls.supplemental_face_count;
+            cls_out->wireframe_edge_count = cls.wireframe_edge_count;
+            cls_out->advanced_brep_rep_count = cls.advanced_brep_rep_count;
+            cls_out->manifold_surface_rep_count = cls.manifold_surface_rep_count;
+            cls_out->geom_bounded_surface_rep_count = cls.geom_bounded_surface_rep_count;
+            cls_out->shell_based_surface_model_count = cls.shell_based_surface_model_count;
+            cls_out->primary_solid_area_mm2 = cls.primary_solid_area_mm2;
+            cls_out->supplemental_area_mm2 = cls.supplemental_area_mm2;
+            cls_out->raw_compound_volume_mm3 = cls.raw_compound_volume_mm3;
+            cls_out->raw_compound_area_mm2 = cls.raw_compound_area_mm2;
+
+            std::string names_joined;
+            for (size_t i = 0; i < cls.supplemental_entity_names.size(); ++i) {
+                if (i > 0) names_joined.push_back('\n');
+                names_joined.append(cls.supplemental_entity_names[i]);
+            }
+            if (!names_joined.empty()) {
+                cls_out->supplemental_names_lines = hainbuch::dup_c_string(names_joined);
+            }
+
+            std::string reasons_joined;
+            for (size_t i = 0; i < cls.ambiguity_reasons.size(); ++i) {
+                if (i > 0) reasons_joined.push_back('\n');
+                reasons_joined.append(cls.ambiguity_reasons[i]);
+            }
+            if (!reasons_joined.empty()) {
+                cls_out->ambiguity_reasons_lines = hainbuch::dup_c_string(reasons_joined);
+            }
+        }
+        return handle.release();
+    } catch (const Standard_Failure& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(
+                std::string("E_IO|OCCT STEP import error: ") + hainbuch::occt_err_msg(ex));
+        }
+        return nullptr;
+    } catch (const std::exception& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(ex.what());
+        }
+        return nullptr;
+    } catch (...) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_IO|Unknown C++ exception in hainbuch_import_step_classified");
+        }
+        return nullptr;
+    }
+}
 
 char* hainbuch_inspect_step_xcaf_pmi_json(const char* path_utf8, char** err_out) {
     if (err_out != nullptr) {

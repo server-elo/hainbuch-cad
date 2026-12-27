@@ -2228,13 +2228,15 @@ impl HainbuchCadApp {
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
                 self.ctrl.replace_document(doc, None, None, true);
+                let pmi_note = self.hydrate_step_pmi_if_applicable(path);
                 self.reset_workspaces_for_standalone_part();
                 self.tree_state.selected_feature = Some(id);
                 self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                self.status_toast =
-                    format!("CAD-Modell '{fname}' importiert (Tipp: als .hcproj speichern)");
+                self.status_toast = format!(
+                    "CAD-Modell '{fname}' importiert{pmi_note} (Tipp: als .hcproj speichern)"
+                );
             }
             StartupFileKind::Unsupported => {
                 self.status_toast = format!("Nicht unterstuetztes Dateiformat: {}", path.display());
@@ -2260,6 +2262,45 @@ impl HainbuchCadApp {
         }
     }
 
+    fn hydrate_step_pmi_if_applicable(&mut self, path: &std::path::Path) -> String {
+        let is_step = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+        if !is_step || self.ctrl.solid.is_none() || self.ctrl.mesh.faces.is_empty() {
+            return String::new();
+        }
+        match self.ctrl.doc.hydrate_step_semantic_pmi(
+            path,
+            &self.ctrl.mesh,
+            &self.ctrl.tnp_registry,
+        ) {
+            Ok(rep) => {
+                if rep.hydrated_datums == 0
+                    && rep.hydrated_gdt == 0
+                    && rep.hydrated_dimensions == 0
+                    && rep.unsupported_or_complex_count == 0
+                {
+                    String::new()
+                } else if rep.is_release_grade_complete {
+                    format!(
+                        " — AP242 PMI hydriert: {} Bezuege, {} GD&T, {} Masse (SI)",
+                        rep.hydrated_datums, rep.hydrated_gdt, rep.hydrated_dimensions
+                    )
+                } else {
+                    format!(
+                        " — AP242 PMI hydriert: {} Bezuege, {} GD&T, {} Masse ({} komplexe/ungeloeste Hinweise)",
+                        rep.hydrated_datums,
+                        rep.hydrated_gdt,
+                        rep.hydrated_dimensions,
+                        rep.unsupported_or_complex_count
+                    )
+                }
+            }
+            Err(_) => String::new(),
+        }
+    }
+
     fn import_step_path(&mut self, p: std::path::PathBuf) {
         self.awaiting_sketch_plane = false;
         self.pending_sketch_tool = None;
@@ -2268,6 +2309,7 @@ impl HainbuchCadApp {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Import.step".into());
+        let step_path_for_pmi = p.clone();
         let id = self
             .ctrl
             .doc
@@ -2276,10 +2318,12 @@ impl HainbuchCadApp {
         self.ribbon_tab = RibbonTab::Features;
         self.center_mode = CenterMode::Viewport3D;
         self.ctrl.rebuild();
+        let pmi_note = self.hydrate_step_pmi_if_applicable(&step_path_for_pmi);
+        self.sync_pmi_from_part_to_drawing();
         self.camera
             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
         self.status_toast = format!(
-            "CAD-Modell '{fname}' importiert (Tipp: als .hcproj speichern fuer portable Einbettung)"
+            "CAD-Modell '{fname}' importiert{pmi_note} (Tipp: als .hcproj speichern fuer portable Einbettung)"
         );
     }
 
@@ -9824,5 +9868,366 @@ mod tests {
         );
         cmd.cancel_preview();
         assert!(!cmd.is_preview_computing());
+    }
+
+    #[test]
+    fn desktop_step_import_hydrates_pmi_syncs_drawing_and_atomic_undo_redo() {
+        use hainbuch_core::drawing::{
+            export_step_ap242_with_pmi_verified, generate_drawing, DatumTag, DrawingDocument,
+            GdtCallout, GdtSymbol,
+        };
+        use hainbuch_core::step_validation::StepPmiUnsupportedKind;
+
+        // 1. Build a real machined block with two Ø6.350 mm (Ø0.250 in) through-bores (Datum B & C)
+        //    and top Datum A plane, export AP242 STEP, and enrich with INCH-unit NIST-style PMI
+        //    (T2 Perpendicularity Ø0.015(P)|A, T3 Position Ø0.020(P)|A|B, D1 Ø0.250 +0.003/-0.000,
+        //    and T19 product-wide general profile).
+        let mut src_doc = PartDocument::empty("DesktopStepPmiSource");
+        let mut sk_base = Sketch2D::new();
+        sk_base.add_constrained_rect(-40.0, -25.0, 80.0, 50.0);
+        let f_sk = src_doc.push_feature(
+            "Sketch_Base",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_base,
+            },
+        );
+        src_doc.push_feature(
+            "Extrude_Base",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: f_sk,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_hole_b = Sketch2D::new();
+        sk_hole_b.add_circle(-20.0, 0.0, 3.175, false);
+        let f_sk_hole_b = src_doc.push_feature(
+            "Sketch_HoleB",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_hole_b,
+            },
+        );
+        src_doc.push_feature(
+            "Cut_DatumBoreB",
+            FeatureKind::ExtrudeCut {
+                sketch_id: f_sk_hole_b,
+                depth_mm: 30.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_hole_c = Sketch2D::new();
+        sk_hole_c.add_circle(20.0, 0.0, 3.175, false);
+        let f_sk_hole_c = src_doc.push_feature(
+            "Sketch_HoleC",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_hole_c,
+            },
+        );
+        src_doc.push_feature(
+            "Cut_DatumBoreC",
+            FeatureKind::ExtrudeCut {
+                sketch_id: f_sk_hole_c,
+                depth_mm: 30.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let src_out = src_doc.rebuild(0.25);
+        assert!(!src_out.has_errors());
+        let src_solid = src_out.solid.as_ref().expect("source solid");
+        let face_a = src_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.95)
+            .expect("Datum A top plane");
+        let face_b = src_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.centroid[0] < -10.0)
+            .expect("Datum B cylinder (-X)");
+        let face_c = src_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.centroid[0] > 10.0)
+            .expect("Datum C cylinder (+X)");
+
+        src_doc.pmi_datums.extend([
+            DatumTag {
+                letter: "A".into(),
+                x_mm: 15.0,
+                y_mm: 15.0,
+                target_face_id: Some(face_a.id),
+                ..Default::default()
+            },
+            DatumTag {
+                letter: "B".into(),
+                x_mm: 35.0,
+                y_mm: 15.0,
+                target_face_id: Some(face_b.id),
+                ..Default::default()
+            },
+            DatumTag {
+                letter: "C".into(),
+                x_mm: 55.0,
+                y_mm: 15.0,
+                target_face_id: Some(face_c.id),
+                ..Default::default()
+            },
+        ]);
+        src_doc.pmi_gdt.extend([
+            GdtCallout {
+                symbol: GdtSymbol::Perpendicularity,
+                tolerance_mm: 0.381,
+                datum: "A".into(),
+                note: "T2 Ø0.381 | A".into(),
+                target_face_id: Some(face_b.id),
+                ..Default::default()
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Position,
+                tolerance_mm: 0.508,
+                datum: "A|B".into(),
+                note: "T3 Ø0.508 | A|B".into(),
+                target_face_id: Some(face_c.id),
+                ..Default::default()
+            },
+        ]);
+        src_doc.sync_pmi_bindings(&src_out.mesh, &src_out.tnp_registry);
+
+        let drw_cfg = DrawingDocument::for_part(&src_doc);
+        let drw = generate_drawing(
+            &src_doc,
+            src_solid,
+            &src_out.mesh,
+            &src_out.mass_props,
+            src_out.mass_grams,
+            &drw_cfg,
+        );
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_app_step_pmi_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create test dir");
+        let step_path = tmp.join("ftc07_desktop_fixture.step");
+        export_step_ap242_with_pmi_verified(
+            src_solid,
+            &drw,
+            &step_path,
+            Some(&src_out.tnp_registry),
+            true,
+        )
+        .expect("export base AP242 PMI STEP");
+
+        // Enrich exported AP242 STEP with an INCH-unit D1 dimensional tolerance on Datum B,
+        // a (P) PROJECTED_ZONE_DEFINITION on T2, and a T19 product-wide general profile.
+        let raw_step = std::fs::read_to_string(&step_path).expect("read exported STEP");
+        let pmi_parsed = hainbuch_core::step_validation::parse_step_ap242_semantic_pmi(&raw_step);
+        let dat_b_df = pmi_parsed
+            .datums
+            .iter()
+            .find(|d| d.letter == "B")
+            .and_then(|d| d.datum_feature_entity_id)
+            .expect("Datum B DATUM_FEATURE");
+        let perp_id = pmi_parsed
+            .geom_tolerances
+            .iter()
+            .find(|g| {
+                g.kind == hainbuch_core::step_validation::StepPmiGeomTolKind::Perpendicularity
+            })
+            .map(|g| g.entity_id)
+            .expect("T2 Perpendicularity entity");
+        let mut max_id = 0u64;
+        let mut pds_id = 0u64;
+        let mut ctx_id = 0u64;
+        for stmt in raw_step.split(';') {
+            let t = stmt.trim();
+            if let Some(rest) = t.strip_prefix('#') {
+                if let Some(eq) = rest.find('=') {
+                    if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                        max_id = max_id.max(id);
+                        let rhs = rest[eq + 1..].trim();
+                        if rhs.starts_with("PRODUCT_DEFINITION_SHAPE(") && pds_id == 0 {
+                            pds_id = id;
+                        }
+                        if rhs.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                            && rhs.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                            && ctx_id == 0
+                        {
+                            ctx_id = id;
+                        }
+                    }
+                }
+            }
+        }
+        let b = max_id + 100;
+        let extra = format!(
+            "#{0} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #{1} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#{0});\n\
+             #{2} = ( CONVERSION_BASED_UNIT('INCH',#{1}) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+             #{3} = DIMENSIONAL_SIZE(#{dat_b_df},'diameter');\n\
+             #{4} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(0.25),#{2}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{5} = SHAPE_DIMENSION_REPRESENTATION('',(#{4}),#{ctx_id});\n\
+             #{6} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{3},#{5});\n\
+             #{7} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0),#{2});\n\
+             #{8} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.003),#{2});\n\
+             #{9} = TOLERANCE_VALUE(#{7},#{8});\n\
+             #{10} = PLUS_MINUS_TOLERANCE(#{9},#{3});\n\
+             #{11} = TOLERANCE_ZONE_FORM('cylindrical or circular');\n\
+             #{12} = TOLERANCE_ZONE('',$,#{pds_id},.F.,(#{perp_id}),#{11});\n\
+             #{13} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.425),#{2});\n\
+             #{14} = PROJECTED_ZONE_DEFINITION(#{12},(),#{dat_b_df},#{13});\n\
+             #{15} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.06),#{2});\n\
+             #{16} = SURFACE_PROFILE_TOLERANCE('GeneralProfile.T19','',#{15},#{pds_id});\n",
+            b,
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5,
+            b + 6,
+            b + 7,
+            b + 8,
+            b + 9,
+            b + 10,
+            b + 11,
+            b + 12,
+            b + 13,
+            b + 14,
+            b + 15,
+            b + 16,
+        );
+        let endsec_pos = raw_step.rfind("ENDSEC;").expect("DATA ENDSEC;");
+        let mut enriched = String::with_capacity(raw_step.len() + extra.len() + 8);
+        enriched.push_str(&raw_step[..endsec_pos]);
+        enriched.push_str(&extra);
+        enriched.push_str(&raw_step[endsec_pos..]);
+        std::fs::write(&step_path, &enriched).expect("write enriched AP242 STEP");
+
+        // 2. Desktop `import_step_path`: hydrates PMI + syncs drawing_cfg + atomic Undo/Redo!
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("EmptyStart"));
+        assert!(app.ctrl.doc.features.is_empty());
+        assert!(app.ctrl.doc.pmi_datums.is_empty());
+        assert!(app.ctrl.doc.pmi_gdt.is_empty());
+        assert!(app.ctrl.doc.pmi_dimensions.is_empty());
+
+        app.import_step_path(step_path.clone());
+        assert_eq!(app.ctrl.doc.features.len(), 1);
+        assert_eq!(app.ctrl.doc.pmi_datums.len(), 3);
+        assert_eq!(app.ctrl.doc.pmi_gdt.len(), 2);
+        assert_eq!(app.ctrl.doc.pmi_dimensions.len(), 1);
+        assert!(
+            app.ctrl
+                .doc
+                .pmi_datums
+                .iter()
+                .all(|d| d.target_face_id.is_some()
+                    && d.tnp_face_key.is_some()
+                    && d.target_face_signature.is_some()),
+            "every hydrated datum must have resolved face_id + TNP key + signature"
+        );
+        assert!(
+            app.ctrl
+                .doc
+                .pmi_gdt
+                .iter()
+                .all(|g| g.target_face_id.is_some()
+                    && g.tnp_face_key.is_some()
+                    && g.target_face_signature.is_some()),
+            "every hydrated GDT must have resolved face_id + TNP key + signature"
+        );
+        let d1 = &app.ctrl.doc.pmi_dimensions[0];
+        assert!((d1.nominal_si.expect("D1 nominal mm") - 6.350).abs() < 1e-4);
+        assert!((d1.upper_tol_si.expect("D1 upper tol mm") - 0.0762).abs() < 1e-4);
+        assert!(d1.target_face_id.is_some() && d1.tnp_face_key.is_some());
+
+        // Unsupported/complex modifiers ((P) and T19 general profile) MUST fail closed!
+        assert!(app
+            .ctrl
+            .doc
+            .pmi_unsupported_or_complex
+            .iter()
+            .any(|u| u.kind == StepPmiUnsupportedKind::ProjectedToleranceZone));
+        assert!(app
+            .ctrl
+            .doc
+            .pmi_unsupported_or_complex
+            .iter()
+            .any(|u| u.kind == StepPmiUnsupportedKind::ProductWideWithoutExplicitFaces));
+        let hyd_rep = app
+            .ctrl
+            .doc
+            .pmi_hydration_report
+            .as_ref()
+            .expect("hydration report");
+        assert!(!hyd_rep.is_release_grade_complete);
+
+        // Drawing config & DimXpert must be synced identically!
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.datum_tags,
+            app.ctrl.doc.pmi_datums
+        );
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.gdt_callouts,
+            app.ctrl.doc.pmi_gdt
+        );
+
+        // 3. Atomic Undo: 1 step rolls back ImportedStep + ALL hydrated PMI + drawing_cfg!
+        assert!(app.ctrl.undo_step(), "atomic undo of import_step_path");
+        app.sync_pmi_from_part_to_drawing();
+        assert!(app.ctrl.doc.features.is_empty());
+        assert!(app.ctrl.doc.pmi_datums.is_empty());
+        assert!(app.ctrl.doc.pmi_gdt.is_empty());
+        assert!(app.ctrl.doc.pmi_dimensions.is_empty());
+        assert!(app.ctrl.doc.pmi_unsupported_or_complex.is_empty());
+        assert!(app.ctrl.doc.pmi_hydration_report.is_none());
+        assert!(app.workspaces.drawing.drawing_cfg.datum_tags.is_empty());
+        assert!(app.workspaces.drawing.drawing_cfg.gdt_callouts.is_empty());
+
+        // 4. Atomic Redo: 1 step restores ImportedStep + ALL hydrated PMI + drawing_cfg!
+        assert!(app.ctrl.redo_step(), "atomic redo of import_step_path");
+        app.sync_pmi_from_part_to_drawing();
+        assert_eq!(app.ctrl.doc.features.len(), 1);
+        assert_eq!(app.ctrl.doc.pmi_datums.len(), 3);
+        assert_eq!(app.ctrl.doc.pmi_gdt.len(), 2);
+        assert_eq!(app.ctrl.doc.pmi_dimensions.len(), 1);
+        assert!(!app.ctrl.doc.pmi_unsupported_or_complex.is_empty());
+        assert!(app.ctrl.doc.pmi_hydration_report.is_some());
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.datum_tags,
+            app.ctrl.doc.pmi_datums
+        );
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.gdt_callouts,
+            app.ctrl.doc.pmi_gdt
+        );
+
+        // 5. Direct `open_part_or_project_path` on `.step` ALSO hydrates PMI & syncs drawing!
+        let mut app_open = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Other"));
+        app_open.open_part_or_project_path(&step_path);
+        assert_eq!(app_open.ctrl.doc.pmi_datums.len(), 3);
+        assert_eq!(app_open.ctrl.doc.pmi_gdt.len(), 2);
+        assert_eq!(app_open.ctrl.doc.pmi_dimensions.len(), 1);
+        assert_eq!(
+            app_open.workspaces.drawing.drawing_cfg.datum_tags,
+            app_open.ctrl.doc.pmi_datums
+        );
+        assert_eq!(
+            app_open.workspaces.drawing.drawing_cfg.gdt_callouts,
+            app_open.ctrl.doc.pmi_gdt
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

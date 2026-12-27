@@ -17,11 +17,14 @@
 use hainbuch_core::assembly::AssemblyDocument;
 use hainbuch_core::tolerance_scan::{
     classify_nominal_hole_diameter_mm, compute_vdi2230_verified_preload_n,
-    default_chuck_tolerance_specs, export_calculix_inp, infer_scan_params_from_assembly,
-    infer_scan_params_from_part, run_assembly_tolerance_scan, run_release_grade_tolerance_scan,
-    validate_tolerance_scan_release_readiness, BoltPreloadSpec, CalculixExportConfig,
-    FastenerSpecProvenance, ScanLoadCase, AMBIGUOUS_HOLE_DIAMETER_CODE,
-    FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE, FASTENER_SPEC_UNVERIFIED_CODE,
+    default_chuck_tolerance_specs, export_calculix_inp, export_release_grade_calculix_inp,
+    infer_scan_params_from_assembly, infer_scan_params_from_part, parse_generated_ccx_b31_deck,
+    run_assembly_tolerance_scan, run_release_grade_tolerance_scan, validate_load_case_against_part,
+    validate_tolerance_scan_release_readiness, BoltGeometryBinding, BoltPreloadSpec,
+    CalculixExportConfig, FastenerSpecProvenance, LoadContractStatus, ScanLoadCase,
+    AMBIGUOUS_HOLE_DIAMETER_CODE, FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE,
+    FASTENER_SPEC_UNVERIFIED_CODE, LOAD_CONTRACT_DEMO_DEFAULT_CODE,
+    LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE, LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
     UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N,
 };
 use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
@@ -374,8 +377,9 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
     assert!(compute_vdi2230_verified_preload_n("M99", "12.9").is_err());
     assert!(compute_vdi2230_verified_preload_n("M10", "4.6").is_err());
 
-    // 2. Explicit verified M10 12.9 and M8 12.9 BoltPreloadSpecs PASS cleanly
-    let bolt_m10 = BoltPreloadSpec::explicit_verified(
+    // 2. Unbound explicit_verified & synthetic ScanLoadCase::default() MUST fail closed until
+    //    both BoltGeometryBinding and VerifiedOperatingEnvelope are explicitly supplied.
+    let unbound_m10 = BoltPreloadSpec::explicit_verified(
         "AP140_SpindleFlange_6xM10_12.9",
         6,
         104.8,
@@ -385,7 +389,86 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
         1_800_000.0,
     )
     .expect("verified M10 12.9");
-    let bolt_m8 = BoltPreloadSpec::explicit_verified(
+    assert!(
+        !unbound_m10.is_release_grade_verified(),
+        "Unbound explicit_verified without BoltGeometryBinding must NOT pass release-grade verification"
+    );
+    let unbound_errs = validate_tolerance_scan_release_readiness(&ScanLoadCase {
+        bolts: vec![unbound_m10.clone()],
+        ..ScanLoadCase::default()
+    })
+    .expect_err("Unbound bolt + SyntheticDemoDefault load case must fail closed");
+    assert!(unbound_errs
+        .iter()
+        .any(|e| e.contains(LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE)));
+    assert!(unbound_errs
+        .iter()
+        .any(|e| e.contains(LOAD_CONTRACT_DEMO_DEFAULT_CODE)));
+
+    // 2b. Properly CAD-geometry-bound M10 12.9 & M8 12.9 specs with VerifiedOperatingEnvelope PASS cleanly
+    let flange = PartDocument::sample_hainbuch_flange();
+    let lochkreis_fid = flange
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, FeatureKind::CircularHolePattern { .. }))
+        .expect("Lochkreis1 in sample_hainbuch_flange")
+        .id;
+    let flange_binding =
+        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.5, 2.5)
+            .expect("derive CAD BoltGeometryBinding from sample_hainbuch_flange Lochkreis1");
+
+    let bolt_m10 = BoltPreloadSpec::explicit_verified_bound(
+        "DN110_SpindleFlange_6xM10_12.9",
+        6,
+        88.0,
+        "M10",
+        "12.9",
+        "DN110_SpindleMountingFlange",
+        1_800_000.0,
+        flange_binding,
+    )
+    .expect("bound verified M10 12.9");
+
+    let ap140_binding_m10 = BoltGeometryBinding {
+        cad_feature_id: None,
+        cad_interface_id: "AP140_SpindleFlange_LK104_8_6xM10".into(),
+        verified_hole_count: 6,
+        verified_bolt_circle_dia_mm: 104.8,
+        verified_hole_dia_mm: 8.5,
+        flange_plane_y_mm: 22.0,
+        clamped_length_mm: 24.0,
+        flange_outer_radius_mm: 82.5,
+        flange_inner_radius_mm: 25.0,
+        max_radial_snap_tolerance_mm: 2.5,
+        max_axial_snap_tolerance_mm: 2.5,
+        bolt_youngs_modulus_mpa: 210_000.0,
+    };
+    let ap140_binding_m8 = BoltGeometryBinding {
+        cad_feature_id: None,
+        cad_interface_id: "AP140_FrontEndstop_LK112_6xM8".into(),
+        verified_hole_count: 6,
+        verified_bolt_circle_dia_mm: 112.0,
+        verified_hole_dia_mm: 8.4,
+        flange_plane_y_mm: 22.0,
+        clamped_length_mm: 20.0,
+        flange_outer_radius_mm: 82.5,
+        flange_inner_radius_mm: 25.0,
+        max_radial_snap_tolerance_mm: 2.5,
+        max_axial_snap_tolerance_mm: 2.5,
+        bolt_youngs_modulus_mpa: 210_000.0,
+    };
+    let bolt_ap140_m10 = BoltPreloadSpec::explicit_verified_bound(
+        "AP140_SpindleFlange_6xM10_12.9",
+        6,
+        104.8,
+        "M10",
+        "12.9",
+        "AP140_SpindleMountingFlange",
+        1_800_000.0,
+        ap140_binding_m10,
+    )
+    .expect("bound AP140 M10 12.9");
+    let bolt_m8 = BoltPreloadSpec::explicit_verified_bound(
         "FrontEndstop_6xM8_12.9",
         6,
         112.0,
@@ -393,48 +476,79 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
         "12.9",
         "FrontEndstopFlange",
         1_500_000.0,
+        ap140_binding_m8,
     )
-    .expect("verified M8 12.9");
+    .expect("bound verified M8 12.9");
     assert!(bolt_m10.is_release_grade_verified());
+    assert!(bolt_ap140_m10.is_release_grade_verified());
     assert!(bolt_m8.is_release_grade_verified());
     assert_eq!(bolt_m10.bolt_size_label, "M10 12.9");
     assert_eq!(bolt_m8.bolt_size_label, "M8 12.9");
 
     let lc_verified = ScanLoadCase {
-        bolts: vec![bolt_m10.clone(), bolt_m8.clone()],
+        bolts: vec![bolt_ap140_m10.clone(), bolt_m8.clone()],
         ..ScanLoadCase::default()
-    };
+    }
+    .with_verified_operating_envelope("LC_AP140_VERIFIED_01", "VDI-2230-ISO898-1-AP140")
+    .expect("verified operating envelope");
     assert!(validate_tolerance_scan_release_readiness(&lc_verified).is_ok());
     let specs = default_chuck_tolerance_specs();
     let rep_ok = run_release_grade_tolerance_scan("Verified_AP140_Joint", &lc_verified, &specs, 64)
-        .expect("explicit verified M10 12.9 + M8 12.9 MUST pass release-grade tolerance scan");
+        .expect(
+            "explicit verified bound M10 12.9 + M8 12.9 MUST pass release-grade tolerance scan",
+        );
     assert!(rep_ok.release_grade_fastener_verified);
     assert!(rep_ok.fastener_spec_diagnostics.is_empty());
+    assert_eq!(rep_ok.load_contract.status, LoadContractStatus::ExactMatch);
 
-    // CalculiX export on verified load case emits ZERO fastener warnings
+    // AP140 bolts (LK 104.8 & LK 112.0) MUST be blocked fail-closed when applied to the smaller Ø110 mm flange!
+    let mismatch_part_errs = validate_load_case_against_part(&flange, &lc_verified).expect_err(
+        "LK 104.8 / 112.0 bolts must fail closed against Ø110 mm sample_hainbuch_flange",
+    );
+    assert!(
+        mismatch_part_errs
+            .iter()
+            .any(|e| e.contains(LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE)
+                || e.contains(LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE)),
+        "Expected radial/geometry envelope error, got {mismatch_part_errs:?}"
+    );
+
+    // Release-grade CalculiX export on geometry-matched DN110 flange emits ZERO warnings & exact parsed B31 match
+    let lc_flange_verified = ScanLoadCase {
+        bolts: vec![bolt_m10.clone()],
+        ..ScanLoadCase::default()
+    }
+    .with_verified_operating_envelope("LC_DN110_VERIFIED_01", "VDI-2230-ISO898-1-DN110")
+    .expect("verified DN110 envelope");
     let tmp_inp = std::env::temp_dir().join(format!(
         "hainbuch_verified_m10_clean_{}.inp",
         std::process::id()
     ));
-    let flange = PartDocument::sample_hainbuch_flange();
     let ccx_cfg = CalculixExportConfig {
-        grid_resolution: 4,
+        grid_resolution: 6,
         ..CalculixExportConfig::default()
     };
     let ccx_rep =
-        export_calculix_inp(&flange, &lc_verified, &ccx_cfg, &tmp_inp).expect("verified export");
+        export_release_grade_calculix_inp(&flange, &lc_flange_verified, &ccx_cfg, &tmp_inp)
+            .expect("release-grade verified DN110 export");
+    let inp_txt = std::fs::read_to_string(&tmp_inp).expect("read verified .inp");
     let _ = std::fs::remove_file(&tmp_inp);
+    assert_eq!(ccx_rep.load_contract.status, LoadContractStatus::ExactMatch);
     assert!(
         ccx_rep.export_warnings.is_empty(),
-        "Explicit verified bolts should emit zero export_warnings, got {:?}",
+        "Explicit verified bound bolts should emit zero export_warnings, got {:?}",
         ccx_rep.export_warnings
     );
+    let parsed_deck = parse_generated_ccx_b31_deck(&inp_txt);
+    assert_eq!(parsed_deck.b31_element_count, 12);
+    assert_eq!(parsed_deck.pretension_section_count, 6);
+    assert_eq!(parsed_deck.step1_pretension_cload_count, 6);
 
     // 3. Negative tamper / inconsistency fail-closed traps
     // (a) Empty bolts
     let empty_lc = ScanLoadCase {
         bolts: Vec::new(),
-        ..ScanLoadCase::default()
+        ..lc_verified.clone()
     };
     let empty_errs = validate_tolerance_scan_release_readiness(&empty_lc).expect_err("empty bolts");
     assert!(empty_errs
@@ -458,7 +572,7 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
     spoof_label.bolt_size_label = "M8 12.9".into();
     let spoof_errs = validate_tolerance_scan_release_readiness(&ScanLoadCase {
         bolts: vec![spoof_label],
-        ..ScanLoadCase::default()
+        ..lc_verified.clone()
     })
     .expect_err("spoofed label must fail closed");
     assert!(spoof_errs
@@ -475,7 +589,7 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
     };
     assert!(validate_tolerance_scan_release_readiness(&ScanLoadCase {
         bolts: vec![bad_pitch],
-        ..ScanLoadCase::default()
+        ..lc_verified.clone()
     })
     .is_err());
 
@@ -484,23 +598,41 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
     over_preload.preload_per_bolt_n = 90_000.0;
     assert!(validate_tolerance_scan_release_readiness(&ScanLoadCase {
         bolts: vec![over_preload],
-        ..ScanLoadCase::default()
+        ..lc_verified.clone()
     })
     .is_err());
 
     // (f) Mixed rings: 1 verified + 1 UnknownExploratory MUST fail closed!
     let mixed_lc = ScanLoadCase {
         bolts: vec![
-            bolt_m10,
+            bolt_m10.clone(),
             BoltPreloadSpec::unknown_from_nominal_hole("UnverifiedRing", 6, 104.8, 8.5),
         ],
-        ..ScanLoadCase::default()
+        ..lc_verified.clone()
     };
     let mixed_errs = validate_tolerance_scan_release_readiness(&mixed_lc)
         .expect_err("mixed verified + unverified ring must block release");
     assert!(mixed_errs
         .iter()
         .any(|e| e.contains(FASTENER_SPEC_UNVERIFIED_CODE)));
+
+    // (g) Incompatible CAD hole diameter in binding (M10 bound to Ø18.0 mm bore) MUST fail closed!
+    let mut bad_hole_binding = bolt_m10.geometry_binding.clone().expect("binding present");
+    bad_hole_binding.verified_hole_dia_mm = 18.0;
+    assert!(
+        BoltPreloadSpec::explicit_verified_bound(
+            "BadHole",
+            6,
+            88.0,
+            "M10",
+            "12.9",
+            "Flange",
+            1_800_000.0,
+            bad_hole_binding,
+        )
+        .is_err(),
+        "M10 bound to Ø18.0 mm hole must be rejected"
+    );
 
     eprintln!(
         "[VERIFIED VDI 2230] M10 12.9: As={:.2}mm2 F_Mzul={:.0}N F_Mmin={:.0}N | M8 12.9: As={:.2}mm2 F_Mzul={:.0}N F_Mmin={:.0}N",

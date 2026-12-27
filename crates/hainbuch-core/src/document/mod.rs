@@ -498,19 +498,24 @@ impl FeatureKind {
 }
 
 /// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
-/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch.
-pub fn import_cad_file(path: &Path) -> Result<BrepSolid, KernelError> {
+/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch,
+/// returning structured STEP solid-vs-supplemental-surface classification metadata when importing STEP.
+pub fn import_cad_file_classified(
+    path: &Path,
+) -> Result<(BrepSolid, Option<hainbuch_kernel::StepImportClassification>), KernelError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "step" | "stp" => BrepSolid::import_step(path),
-        "iges" | "igs" => BrepSolid::import_iges(path),
-        "brep" | "brp" => BrepSolid::import_brep(path),
-        "stl" => BrepSolid::import_stl(path),
-        "" => BrepSolid::import_step(path),
+        "step" | "stp" | "" => {
+            let (solid, cls) = BrepSolid::import_step_classified(path)?;
+            Ok((solid, Some(cls)))
+        }
+        "iges" | "igs" => Ok((BrepSolid::import_iges(path)?, None)),
+        "brep" | "brp" => Ok((BrepSolid::import_brep(path)?, None)),
+        "stl" => Ok((BrepSolid::import_stl(path)?, None)),
         other => Err(KernelError {
             code: KernelErrorCode::InvalidInput,
             message: format!(
@@ -518,6 +523,12 @@ pub fn import_cad_file(path: &Path) -> Result<BrepSolid, KernelError> {
             ),
         }),
     }
+}
+
+/// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
+/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch.
+pub fn import_cad_file(path: &Path) -> Result<BrepSolid, KernelError> {
+    import_cad_file_classified(path).map(|(solid, _)| solid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,6 +668,17 @@ pub struct PartDocument {
     /// Persistent 3D MBD / PMI GD&T feature control frames saved natively in `.hcad` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
+    /// Persistent hydrated ISO 10303-242 dimensional tolerances (strict SI units: mm / rad)
+    /// with TNP face bindings saved natively in `.hcad` / `.hcproj` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_dimensions: Vec<crate::step_validation::HydratedStepDimension>,
+    /// Transparent fail-closed records of unsupported or complex ISO 10303-242 PMI modifiers,
+    /// composite FCFs, product-wide general tolerances, or unresolved face targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_unsupported_or_complex: Vec<crate::step_validation::StepPmiUnsupportedRecord>,
+    /// Summary report from the most recent STEP AP242 semantic PMI hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi_hydration_report: Option<crate::step_validation::StepPmiHydrationReport>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -689,6 +711,9 @@ impl PartDocument {
             tnp_edge_refs: HashMap::new(),
             pmi_datums: Vec::new(),
             pmi_gdt: Vec::new(),
+            pmi_dimensions: Vec::new(),
+            pmi_unsupported_or_complex: Vec::new(),
+            pmi_hydration_report: None,
             next_id: 1,
         }
     }
@@ -780,6 +805,61 @@ impl PartDocument {
                 &mut g.target_face_signature,
             );
         }
+        for dim in &mut self.pmi_dimensions {
+            sync_one(
+                &mut dim.target_face_id,
+                &mut dim.tnp_face_key,
+                &mut dim.target_face_signature,
+            );
+            for fb in &mut dim.target_faces {
+                sync_one(
+                    &mut fb.target_face_id,
+                    &mut fb.tnp_face_key,
+                    &mut fb.target_face_signature,
+                );
+            }
+            for fb in &mut dim.secondary_faces {
+                sync_one(
+                    &mut fb.target_face_id,
+                    &mut fb.tnp_face_key,
+                    &mut fb.target_face_signature,
+                );
+            }
+        }
+    }
+
+    /// Hydrates ISO 10303-242 semantic PMI from a STEP file directly into this `PartDocument`
+    /// (`pmi_datums`, `pmi_gdt`, `pmi_dimensions`, `pmi_unsupported_or_complex`, and
+    /// `pmi_hydration_report`), resolving every target face via 3D geometric correspondence and
+    /// persistent TNP keys (`sync_pmi_bindings`). Reuses `parse_step_ap242_semantic_pmi` +
+    /// `inspect_step_xcaf_pmi` with strict SI (`mm` / `rad`) conversion and fail-closed handling
+    /// of unsupported/complex modifiers.
+    pub fn hydrate_step_semantic_pmi(
+        &mut self,
+        path: &Path,
+        mesh: &RenderMesh,
+        tnp_registry: &crate::tnp::TnpRegistry,
+    ) -> Result<crate::step_validation::StepPmiHydrationReport, String> {
+        let hydrated =
+            crate::step_validation::hydrate_step_semantic_pmi_file(path, mesh, tnp_registry)?;
+        let mut existing_datum_letters: HashSet<String> = self
+            .pmi_datums
+            .iter()
+            .map(|d| d.letter.trim().to_uppercase())
+            .collect();
+        for dt in hydrated.datums {
+            let key = dt.letter.trim().to_uppercase();
+            if existing_datum_letters.insert(key) {
+                self.pmi_datums.push(dt);
+            }
+        }
+        self.pmi_gdt.extend(hydrated.gdt);
+        self.pmi_dimensions.extend(hydrated.dimensions);
+        self.pmi_unsupported_or_complex
+            .extend(hydrated.unsupported_or_complex);
+        self.pmi_hydration_report = Some(hydrated.report.clone());
+        self.sync_pmi_bindings(mesh, tnp_registry);
+        Ok(hydrated.report)
     }
 
     /// Automatically captures stable OCCT `BRepTools_History` TNP face/edge keys for `feat_id`

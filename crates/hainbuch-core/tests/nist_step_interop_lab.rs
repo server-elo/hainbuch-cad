@@ -12,18 +12,28 @@
 //! Project (17 U.S.C. § 105 public domain; use does not imply NIST recommendation or endorsement).
 
 use hainbuch_core::drawing::{
-    export_step_ap242_with_pmi_verified, generate_drawing, DatumTag, DrawingDocument, GdtCallout,
-    GdtSymbol, StepPmiBindingSource,
+    export_step_ap242_with_pmi_verified, generate_drawing, sha256_hex, DatumTag, DrawingDocument,
+    GdtCallout, GdtSymbol, StepPmiBindingSource,
 };
+use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::step_validation::{
     audit_step_part21_graph, inject_step_validation_properties, inspect_step_xcaf_pmi,
-    parse_step_ap242_semantic_pmi, verify_step_validation_properties, StepPmiDimensionKind,
-    StepPmiFaceSurfaceKind, StepPmiGeomTolKind, StepValidationStatus, CAXIF_DEFAULT_REL_TOL,
+    parse_step_ap242_semantic_pmi, verify_step_validation_properties,
+    verify_step_validation_properties_classified, StepGvpGeometryScope, StepPmiDimensionKind,
+    StepPmiFaceSurfaceKind, StepPmiGeomTolKind, StepPmiUnsupportedKind, StepValidationStatus,
+    CAXIF_DEFAULT_REL_TOL,
 };
 use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
-use hainbuch_kernel::BrepSolid;
+use hainbuch_kernel::{
+    AssemblyStepPart, BrepSolid, StepImportClassification, StepMixedGeometryClassification,
+};
 use hainbuch_sketch::Sketch2D;
 use std::path::{Path, PathBuf};
+
+const NIST_FTC07_AP203_SHA256: &str =
+    "a0bc551656780b26d7a0ee1beedbc07d43f41efa092f74f3c2d8383417f04481";
+const NIST_FTC07_AP242_SHA256: &str =
+    "aa8115c12e12a99cc439477cbfd222916f9ec629fbb3c9002b18e0c264c9a892";
 
 const INCH_TO_MM: f64 = 25.4;
 const IN2_TO_MM2: f64 = 25.4 * 25.4;
@@ -44,6 +54,9 @@ fn locate_nist_ftc07_files() -> Option<(PathBuf, PathBuf)> {
             candidates.push(PathBuf::from(env_dir));
         }
     }
+    candidates.push(PathBuf::from(
+        "/Users/lorenc/.gemini/antigravity/brain/5125d339-525a-463b-8e6b-681af048aa98/scratch/nist/NIST-PMI-STEP-Files",
+    ));
     candidates.push(PathBuf::from(
         "/Users/lorenc/.gemini/antigravity/brain/74ec69c9-12e7-4854-bd08-42d87f5310b8/scratch/nist/NIST-PMI-STEP-Files",
     ));
@@ -80,6 +93,90 @@ fn import_via_desktop_pipeline(step_path: &Path) -> (PartDocument, hainbuch_core
     (doc, out)
 }
 
+fn assert_face_sig_close(
+    a: Option<&hainbuch_core::FaceSignature>,
+    b: Option<&hainbuch_core::FaceSignature>,
+) {
+    assert_eq!(a.is_some(), b.is_some());
+    if let (Some(sa), Some(sb)) = (a, b) {
+        assert_eq!(sa.is_planar, sb.is_planar);
+        assert_eq!(sa.is_cylindrical, sb.is_cylindrical);
+        assert_eq!(sa.surface_type, sb.surface_type);
+        assert_eq!(sa.is_internal, sb.is_internal);
+        assert_eq!(sa.adjacency_hash, sb.adjacency_hash);
+        assert!((sa.radius_mm - sb.radius_mm).abs() < 1e-9);
+        for k in 0..3 {
+            assert!((sa.centroid[k] - sb.centroid[k]).abs() < 1e-5);
+            assert!((sa.normal[k] - sb.normal[k]).abs() < 1e-5);
+        }
+    }
+}
+
+fn assert_pmi_roundtrip_preserved(reloaded: &PartDocument, original: &PartDocument) {
+    assert_eq!(reloaded.pmi_datums.len(), original.pmi_datums.len());
+    for (a, b) in reloaded.pmi_datums.iter().zip(&original.pmi_datums) {
+        assert_eq!(a.letter, b.letter);
+        assert_eq!(a.target_face_id, b.target_face_id);
+        assert_eq!(a.tnp_face_key, b.tnp_face_key);
+        assert_face_sig_close(
+            a.target_face_signature.as_ref(),
+            b.target_face_signature.as_ref(),
+        );
+    }
+    assert_eq!(reloaded.pmi_gdt.len(), original.pmi_gdt.len());
+    for (a, b) in reloaded.pmi_gdt.iter().zip(&original.pmi_gdt) {
+        assert_eq!(a.symbol, b.symbol);
+        assert!((a.tolerance_mm - b.tolerance_mm).abs() < 1e-12);
+        assert_eq!(a.datum, b.datum);
+        assert_eq!(a.note, b.note);
+        assert_eq!(a.target_face_id, b.target_face_id);
+        assert_eq!(a.tnp_face_key, b.tnp_face_key);
+        assert_face_sig_close(
+            a.target_face_signature.as_ref(),
+            b.target_face_signature.as_ref(),
+        );
+    }
+    assert_eq!(reloaded.pmi_dimensions.len(), original.pmi_dimensions.len());
+    for (a, b) in reloaded.pmi_dimensions.iter().zip(&original.pmi_dimensions) {
+        assert_eq!(a.step_entity_id, b.step_entity_id);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.formatted_si, b.formatted_si);
+        assert_eq!(a.target_face_id, b.target_face_id);
+        assert_eq!(a.tnp_face_key, b.tnp_face_key);
+        assert_eq!(a.target_faces.len(), b.target_faces.len());
+        if let (Some(na), Some(nb)) = (a.nominal_si, b.nominal_si) {
+            assert!((na - nb).abs() < 1e-12);
+        } else {
+            assert_eq!(a.nominal_si.is_some(), b.nominal_si.is_some());
+        }
+        assert_face_sig_close(
+            a.target_face_signature.as_ref(),
+            b.target_face_signature.as_ref(),
+        );
+    }
+    assert_eq!(
+        reloaded.pmi_unsupported_or_complex,
+        original.pmi_unsupported_or_complex
+    );
+    assert_eq!(
+        reloaded.pmi_hydration_report.as_ref().map(|r| (
+            r.hydrated_datums,
+            r.hydrated_gdt,
+            r.hydrated_dimensions,
+            r.unsupported_or_complex_count,
+            r.is_release_grade_complete
+        )),
+        original.pmi_hydration_report.as_ref().map(|r| (
+            r.hydrated_datums,
+            r.hydrated_gdt,
+            r.hydrated_dimensions,
+            r.unsupported_or_complex_count,
+            r.is_release_grade_complete
+        ))
+    );
+}
+
 #[test]
 fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
     let Some((ap203_path, ap242_path)) = locate_nist_ftc07_files() else {
@@ -91,10 +188,24 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         return;
     };
 
+    // Verify exact SHA-256 provenance of the official NIST FTC-07 AP203 & AP242-e2 datasets.
+    let bytes_203 = std::fs::read(&ap203_path).expect("read AP203 bytes");
+    let bytes_242 = std::fs::read(&ap242_path).expect("read AP242-e2 bytes");
+    assert_eq!(
+        sha256_hex(&bytes_203),
+        NIST_FTC07_AP203_SHA256,
+        "NIST FTC-07 AP203 SHA-256 mismatch"
+    );
+    assert_eq!(
+        sha256_hex(&bytes_242),
+        NIST_FTC07_AP242_SHA256,
+        "NIST FTC-07 AP242-e2 SHA-256 mismatch"
+    );
+
     // ------------------------------------------------------------------------
     // 1. Official NIST FTC-07 AP203 geometry-only file (`nist_ftc_07_asme1_rd.stp`)
     //    via exact Desktop STEP import path (`PartDocument` -> `FeatureKind::ImportedStep`
-    //    -> `eval.rs` -> `import_cad_file` -> `BrepSolid::import_step` -> `STEPControl_Reader`).
+    //    -> `eval.rs` -> `import_cad_file_classified` -> `BrepSolid::import_step_classified`).
     // ------------------------------------------------------------------------
     let (doc_203, out_203) = import_via_desktop_pipeline(&ap203_path);
     assert!(
@@ -207,8 +318,9 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
 
     // ------------------------------------------------------------------------
     // 2. Official NIST FTC-07 AP242-e2 semantic PMI file (`nist_ftc_07_asme1_ap242-e2.stp`)
+    //    Clean solid separation + classified CAx-IF GVP + Desktop PMI hydration + full lifecycle!
     // ------------------------------------------------------------------------
-    let (doc_242, out_242) = import_via_desktop_pipeline(&ap242_path);
+    let (mut doc_242, out_242) = import_via_desktop_pipeline(&ap242_path);
     assert!(
         !out_242.has_errors(),
         "Desktop import of NIST FTC-07 AP242-e2 failed: {:?}",
@@ -224,26 +336,43 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
     ];
     let text_242 = std::fs::read_to_string(&ap242_path).expect("read AP242-e2 text");
     let char_len_242 = size_242[0].max(size_242[1]).max(size_242[2]);
-    let gvp_242 = verify_step_validation_properties(
+    let step_rep_242 = out_242
+        .step_import_reports
+        .values()
+        .next()
+        .expect("step_import_reports must record NIST AP242 classification");
+    let cls_242 = &step_rep_242.classification;
+    let gvp_242 = verify_step_validation_properties_classified(
         &text_242,
         mp_242.volume_mm3,
         mp_242.surface_area_mm2,
         mp_242.center_of_mass,
+        Some((mp_242.bbox_min, mp_242.bbox_max)),
         char_len_242,
         CAXIF_DEFAULT_REL_TOL,
+        Some(cls_242),
     );
     println!(
-        "[FTC-07 AP242-e2] valid={} issues={:?} solids={} shells={} open_shells={} faces={} edges={} \
-         vol={:.3} mm3 area={:.3} mm2 cog=[{:.6},{:.6},{:.6}] mm size=[{:.4},{:.4},{:.4}] mm \
-         gvp_status={:?} gvp_checked={} dV={:?} dA={:?} dCoG={:?}",
+        "[FTC-07 AP242-e2 CLEAN] valid={} issues={:?} cls={:?} solids={} shells={} open_shells={} \
+         faces={} edges={} supp_shells={} supp_faces={} supp_names={:?} supp_area={:.2} mm2 \
+         raw_vol={:.3} mm3 clean_vol={:.3} mm3 (vs AP203 dV={:.3} mm3) \
+         area={:.3} mm2 cog=[{:.6},{:.6},{:.6}] mm size=[{:.4},{:.4},{:.4}] mm \
+         gvp_status={:?} scope={:?} checked={} dV={:?} dA={:?} dCoG={:?} dBBox={:?}",
         audit_242.is_valid,
         audit_242.issues,
+        cls_242.mixed_geometry_classification,
         audit_242.solid_count,
         audit_242.shell_count,
         audit_242.open_shell_count,
         audit_242.face_count,
         audit_242.edge_count,
+        cls_242.supplemental_shell_count,
+        cls_242.supplemental_face_count,
+        cls_242.supplemental_entity_names,
+        cls_242.supplemental_area_mm2,
+        cls_242.raw_compound_volume_mm3,
         mp_242.volume_mm3,
+        mp_242.volume_mm3 - mp_203.volume_mm3,
         mp_242.surface_area_mm2,
         mp_242.center_of_mass[0],
         mp_242.center_of_mass[1],
@@ -252,38 +381,438 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         size_242[1],
         size_242[2],
         gvp_242.status,
+        gvp_242.geometry_scope,
         gvp_242.checked_count,
         gvp_242.volume_rel_error,
         gvp_242.surface_area_rel_error,
-        gvp_242.centroid_error_mm
+        gvp_242.centroid_error_mm,
+        gvp_242.bbox_max_error_mm
     );
-    // FTC-07 AP242-e2 passes OCCT BRepCheck_Analyzer (zero BRepCheck issues) and has 1 closed
-    // solid (304 faces), PLUS 2 supplemental MANIFOLD_SURFACE OPEN_SHELL helper patches ('Fill.1')
-    // retained by STEPControl_Reader::OneShape() -> 306 total faces and open_shell_count == 2,
-    // which causes validate_geometry_report() to flag non-watertight open shells (`is_valid == false`).
+    // Clean separation: primary solid has 0 open shells, 304 faces, valid watertight B-Rep,
+    // exact match to AP203 volume/area/CoG/bbox (zero +370.8 mm3 / +40.4 mm contamination),
+    // and explicitly reports the 2 separated 'Fill.1' supplemental open shells!
     assert!(
-        !audit_242.issues.iter().any(|i| i.contains("BRepCheck")),
-        "Unexpected BRepCheck error on FTC-07 AP242-e2: {:?}",
+        audit_242.is_valid,
+        "Separated FTC-07 AP242-e2 solid must pass validate_geometry_report(): {:?}",
         audit_242.issues
     );
     assert_eq!(audit_242.solid_count, 1);
-    assert_eq!(audit_242.face_count, 306);
-    assert_eq!(audit_242.open_shell_count, 2);
-    assert!(!audit_242.is_valid);
-    assert!(audit_242
-        .issues
-        .iter()
-        .any(|i| i.contains("Open shell(s) detected: 2")));
+    assert_eq!(audit_242.shell_count, 1);
+    assert_eq!(audit_242.open_shell_count, 0);
+    assert_eq!(audit_242.face_count, 304);
     assert_eq!(
-        gvp_242.status,
-        StepValidationStatus::Verified,
-        "Expected CAx-IF GVP Verified on FTC-07 AP242-e2, got {:?}",
-        gvp_242
+        cls_242.mixed_geometry_classification,
+        StepMixedGeometryClassification::SolidWithSupplementalSurfaces
     );
-    assert!(gvp_242.checked_count >= 3);
-    // Honest verification of current Desktop import limitation: B-Rep + GVP are preserved,
-    // while semantic PMI is NOT yet hydrated into PartDocument::{pmi_datums, pmi_gdt}.
-    assert!(doc_242.pmi_datums.is_empty() && doc_242.pmi_gdt.is_empty());
+    assert_eq!(cls_242.supplemental_shell_count, 2);
+    assert_eq!(cls_242.supplemental_open_shell_count, 2);
+    assert_eq!(cls_242.supplemental_face_count, 2);
+    assert!(cls_242
+        .supplemental_entity_names
+        .iter()
+        .any(|n| n == "Fill.1"));
+    assert!((cls_242.supplemental_area_mm2 - 15.59).abs() < 0.5);
+    assert!(cls_242.ambiguity_reasons.is_empty());
+
+    // Exact match to AP203 solid & NIST independent reference
+    let vol_rel_242 = (mp_242.volume_mm3 - ref_vol_mm3).abs() / ref_vol_mm3;
+    let area_rel_242 = (mp_242.surface_area_mm2 - ref_area_mm2).abs() / ref_area_mm2;
+    let cog_dist_242 = ((mp_242.center_of_mass[0] - ref_cog_mm[0]).powi(2)
+        + (mp_242.center_of_mass[1] - ref_cog_mm[1]).powi(2)
+        + (mp_242.center_of_mass[2] - ref_cog_mm[2]).powi(2))
+    .sqrt();
+    assert!(
+        vol_rel_242 < 1e-5,
+        "AP242 separated solid volume rel err {vol_rel_242:.3e} >= 1e-5"
+    );
+    assert!(
+        area_rel_242 < 1e-5,
+        "AP242 separated solid area rel err {area_rel_242:.3e} >= 1e-5"
+    );
+    assert!(
+        cog_dist_242 < 1e-2,
+        "AP242 separated solid CoG err {cog_dist_242:.6} mm >= 0.01 mm"
+    );
+    for k in 0..3 {
+        assert!(
+            (size_242[k] - size_203[k]).abs() < 1e-3,
+            "AP242 bbox size axis {k} must match AP203 ({} vs {})",
+            size_242[k],
+            size_203[k]
+        );
+    }
+
+    assert_eq!(gvp_242.status, StepValidationStatus::Verified);
+    assert_eq!(
+        gvp_242.geometry_scope,
+        StepGvpGeometryScope::SolidOnlySeparatedFromSupplemental
+    );
+    assert!(gvp_242.checked_count >= 8);
+    assert!(
+        gvp_242.bbox_max_error_mm.expect("bbox GVP checked") < 1e-2,
+        "CAx-IF bbox GVP error must be < 0.01 mm, got {:?}",
+        gvp_242.bbox_max_error_mm
+    );
+
+    // Guard proof: polluted open shells inside primary solid MUST NEVER produce GVP Verified!
+    let mut polluted_cls = cls_242.clone();
+    polluted_cls.primary_open_shell_count = 2;
+    let gvp_polluted = verify_step_validation_properties_classified(
+        &text_242,
+        mp_242.volume_mm3,
+        mp_242.surface_area_mm2,
+        mp_242.center_of_mass,
+        Some((mp_242.bbox_min, mp_242.bbox_max)),
+        char_len_242,
+        CAXIF_DEFAULT_REL_TOL,
+        Some(&polluted_cls),
+    );
+    assert_eq!(gvp_polluted.status, StepValidationStatus::Discrepancy);
+    assert_eq!(
+        gvp_polluted.geometry_scope,
+        StepGvpGeometryScope::PollutedWithOpenShells
+    );
+
+    // ------------------------------------------------------------------------
+    // 2B. True Desktop Semantic PMI Hydration into `PartDocument` + Full Lifecycle
+    // ------------------------------------------------------------------------
+    let hyd_rep = doc_242
+        .hydrate_step_semantic_pmi(&ap242_path, &out_242.mesh, &out_242.tnp_registry)
+        .expect("hydrate NIST FTC-07 AP242 semantic PMI into PartDocument");
+    println!(
+        "[FTC-07 AP242-e2 HYDRATED] datums={}/{} gdt={}/{} dims={}/{} unresolved={} \
+         unsupported_or_complex={} release_grade_complete={}",
+        hyd_rep.hydrated_datums,
+        hyd_rep.total_step_datums,
+        hyd_rep.hydrated_gdt,
+        hyd_rep.total_step_gdt,
+        hyd_rep.hydrated_dimensions,
+        hyd_rep.total_step_dimensions,
+        hyd_rep.unresolved_target_count,
+        hyd_rep.unsupported_or_complex_count,
+        hyd_rep.is_release_grade_complete
+    );
+    assert_eq!(hyd_rep.hydrated_datums, 5);
+    assert_eq!(hyd_rep.total_step_datums, 5);
+    assert_eq!(hyd_rep.hydrated_dimensions, 17);
+    assert_eq!(hyd_rep.total_step_dimensions, 17);
+    assert!(
+        hyd_rep.hydrated_gdt >= 25,
+        "expected >=25 face-bound hydrated GDTs (all 26 face-bound out of 27), got {}",
+        hyd_rep.hydrated_gdt
+    );
+    assert_eq!(
+        hyd_rep.unresolved_target_count, 0,
+        "all explicit face-bound NIST FTC-07 targets must resolve geometrically: {:?}",
+        hyd_rep.warnings
+    );
+    assert!(
+        !hyd_rep.is_release_grade_complete,
+        "NIST FTC-07 has (P), (M), <ST>, unit-area, composite FCFs, and product-wide T19 -> MUST fail closed!"
+    );
+
+    // Check every hydrated datum A..E has real target_face_id + tnp_face_key + target_face_signature
+    for letter in ["A", "B", "C", "D", "E"] {
+        let dt = doc_242
+            .pmi_datums
+            .iter()
+            .find(|d| d.letter == letter)
+            .unwrap_or_else(|| panic!("Missing hydrated Datum {letter}"));
+        let fid = dt.target_face_id.expect("datum target_face_id");
+        assert!(dt.tnp_face_key.is_some(), "Datum {letter} missing TNP key");
+        assert!(
+            dt.target_face_signature.is_some(),
+            "Datum {letter} missing FaceSignature"
+        );
+        let live_f = out_242
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id == fid)
+            .expect("live datum face");
+        match letter {
+            "A" | "D" | "E" => assert!(live_f.is_planar, "Datum {letter} must bind planar face"),
+            "B" | "C" => {
+                assert!(
+                    live_f.is_cylindrical,
+                    "Datum {letter} must bind cylindrical face"
+                );
+                assert!(
+                    (2.0 * live_f.radius_mm - 6.350).abs() < 0.05,
+                    "Datum {letter} bore diameter must be 6.350 mm, got {}",
+                    2.0 * live_f.radius_mm
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Explicitly verify T2 (Perpendicularity Ø0.381 mm (P) | A on Datum B cylinder)
+    let hyd_t2 = doc_242
+        .pmi_gdt
+        .iter()
+        .find(|g| {
+            g.symbol == GdtSymbol::Perpendicularity
+                && (g.tolerance_mm - 0.381).abs() < 1e-4
+                && g.datum == "A"
+        })
+        .expect("Hydrated T2 Perpendicularity Ø0.381 | A");
+    let t2_fid = hyd_t2.target_face_id.expect("T2 face_id");
+    let t2_tnp = hyd_t2.tnp_face_key.clone().expect("T2 TNP key");
+    let t2_sig = hyd_t2
+        .target_face_signature
+        .clone()
+        .expect("T2 FaceSignature");
+    let t2_face = out_242
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == t2_fid)
+        .expect("T2 live face");
+    assert!(t2_face.is_cylindrical && (2.0 * t2_face.radius_mm - 6.350).abs() < 0.05);
+    assert!(
+        doc_242.pmi_unsupported_or_complex.iter().any(|u| {
+            u.step_entity_id == 13984 && u.kind == StepPmiUnsupportedKind::ProjectedToleranceZone
+        }),
+        "T2 (#13984) (P) ProjectedToleranceZone must be flagged transparently"
+    );
+
+    // Explicitly verify T3 (Position Ø0.508 mm (P) | A|B on Datum C cylinder)
+    let hyd_t3 = doc_242
+        .pmi_gdt
+        .iter()
+        .find(|g| {
+            g.symbol == GdtSymbol::Position
+                && (g.tolerance_mm - 0.508).abs() < 1e-4
+                && g.datum == "A|B"
+        })
+        .expect("Hydrated T3 Position Ø0.508 | A|B");
+    let t3_fid = hyd_t3.target_face_id.expect("T3 face_id");
+    let t3_tnp = hyd_t3.tnp_face_key.clone().expect("T3 TNP key");
+    assert!(hyd_t3.target_face_signature.is_some());
+    let t3_face = out_242
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == t3_fid)
+        .expect("T3 live face");
+    assert!(t3_face.is_cylindrical && (2.0 * t3_face.radius_mm - 6.350).abs() < 0.05);
+    assert_ne!(
+        t2_fid, t3_fid,
+        "T2 (Datum B) and T3 (Datum C) MUST bind distinct Ø6.350 mm bore faces"
+    );
+    assert!(
+        doc_242.pmi_unsupported_or_complex.iter().any(|u| {
+            u.step_entity_id == 14025 && u.kind == StepPmiUnsupportedKind::ProjectedToleranceZone
+        }),
+        "T3 (#14025) (P) ProjectedToleranceZone must be flagged transparently"
+    );
+
+    // Explicitly verify D1 (Ø6.350 +0.0762/-0.0000 mm on Datum B cylinders)
+    let hyd_d1 = doc_242
+        .pmi_dimensions
+        .iter()
+        .find(|d| d.step_entity_id == 15130)
+        .expect("Hydrated D1 (#15130)");
+    assert!((hyd_d1.nominal_si.expect("D1 nominal") - 6.350).abs() < 1e-4);
+    assert!((hyd_d1.upper_tol_si.expect("D1 upper tol") - 0.0762).abs() < 1e-4);
+    assert!((hyd_d1.lower_tol_si.expect("D1 lower tol") - 0.0).abs() < 1e-4);
+    assert!(hyd_d1.target_face_id.is_some());
+    assert!(hyd_d1.tnp_face_key.is_some());
+    assert!(hyd_d1.target_face_signature.is_some());
+    assert_eq!(hyd_d1.target_faces.len(), 2);
+    assert!(hyd_d1
+        .target_faces
+        .iter()
+        .all(|fb| fb.target_face_id.is_some()));
+
+    // Verify T19 General Profile, (M) MMC, and composite FCFs are flagged fail-closed!
+    assert!(doc_242.pmi_unsupported_or_complex.iter().any(|u| {
+        u.step_entity_id == 13917
+            && u.kind == StepPmiUnsupportedKind::ProductWideWithoutExplicitFaces
+    }));
+    assert!(doc_242
+        .pmi_unsupported_or_complex
+        .iter()
+        .any(|u| u.kind == StepPmiUnsupportedKind::MaterialConditionModifier));
+    assert!(doc_242
+        .pmi_unsupported_or_complex
+        .iter()
+        .any(|u| u.kind == StepPmiUnsupportedKind::CompositeFeatureControlFrame));
+
+    // Lifecycle 1: Save / Reopen (.hcad JSON AND .hcproj archive) preserves ALL hydrated PMI!
+    let life_dir = std::env::temp_dir().join(format!(
+        "hainbuch_ftc07_live_lifecycle_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&life_dir);
+    std::fs::create_dir_all(&life_dir).expect("create live lifecycle temp dir");
+    let hcad_path = life_dir.join("ftc07_hydrated.hcad");
+    doc_242.save_to_file(&hcad_path).expect("save .hcad");
+    let reloaded_hcad = PartDocument::load_from_file(&hcad_path).expect("reload .hcad");
+    assert_pmi_roundtrip_preserved(&reloaded_hcad, &doc_242);
+
+    let hcproj_path = life_dir.join("ftc07_hydrated.hcproj");
+    let drw_242_cfg = DrawingDocument::for_part(&doc_242);
+    ProjectPackage::from_part(doc_242.clone(), Some(drw_242_cfg.clone()), None)
+        .save_hcproj(&hcproj_path)
+        .expect("save .hcproj");
+    let extract_dir = life_dir.join("extracted");
+    let (pkg_reloaded, _) = ProjectPackage::recover_and_open_hcproj(&hcproj_path, &extract_dir)
+        .expect("reopen .hcproj");
+    assert_pmi_roundtrip_preserved(&pkg_reloaded.part, &doc_242);
+
+    // Lifecycle 2: AP242 Export Round-Trip on live hydrated NIST FTC-07 PartDocument
+    let drw_242_out = generate_drawing(
+        &doc_242,
+        solid_242,
+        &out_242.mesh,
+        &out_242.mass_props,
+        out_242.mass_grams,
+        &drw_242_cfg,
+    );
+    let rt_step_path = life_dir.join("ftc07_reexported_ap242.step");
+    let rt_export_rep = export_step_ap242_with_pmi_verified(
+        solid_242,
+        &drw_242_out,
+        &rt_step_path,
+        Some(&out_242.tnp_registry),
+        true,
+    )
+    .expect("strict TNP AP242 export of hydrated NIST FTC-07");
+    assert_eq!(rt_export_rep.bound_datum_count, 5);
+    assert_eq!(rt_export_rep.bound_gdt_count, doc_242.pmi_gdt.len());
+    assert_eq!(rt_export_rep.unbound_count, 0);
+    assert!(rt_export_rep
+        .bindings
+        .iter()
+        .all(|b| b.binding_source == StepPmiBindingSource::ExplicitTnp));
+    let rt_step_txt = std::fs::read_to_string(&rt_step_path).expect("read re-exported STEP");
+    let rt_graph = audit_step_part21_graph(&rt_step_txt);
+    assert!(rt_graph.dangling_refs.is_empty());
+    assert!(rt_graph.invalid_unit_entities.is_empty());
+    assert!(
+        rt_graph.issues.is_empty(),
+        "rt issues: {:?}",
+        rt_graph.issues
+    );
+    let rt_xcaf =
+        inspect_step_xcaf_pmi(&rt_step_path).expect("XCAF readback of re-exported FTC-07");
+    assert_eq!(rt_xcaf.geom_tolerances.len(), doc_242.pmi_gdt.len());
+    let rt_t2 = rt_xcaf
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == "perpendicularity" && (g.value_mm - 0.381).abs() < 1e-4)
+        .expect("re-exported T2 perpendicularity in XCAF");
+    assert!(rt_t2.is_diametral);
+    assert_eq!(rt_t2.datum_letters, vec!["A".to_string()]);
+    let rt_t3 = rt_xcaf
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == "position" && (g.value_mm - 0.508).abs() < 1e-4)
+        .expect("re-exported T3 position in XCAF");
+    assert!(rt_t3.is_diametral);
+    assert_eq!(rt_t3.datum_letters, vec!["A".to_string(), "B".to_string()]);
+
+    // Lifecycle 3: TNP-Edit on live NIST FTC-07 solid (add a parametric ExtrudeCut pocket at
+    // a clear interior region on bottom plane Y=-123.19 mm, away from Datum B/C/A bores!)
+    // and verify `sync_pmi_bindings` preserves T2, T3, D1, and Datums A..E without scrambling!
+    let mut edited_242 = doc_242.clone();
+    let mut sk_edit = Sketch2D::new();
+    sk_edit.add_circle(0.0, 0.0, 4.0, false);
+    let f_sk_edit = edited_242.push_feature(
+        "Sketch_LiveTnpEdit",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, -110.0),
+            plane_feature_id: None,
+            sketch: sk_edit,
+        },
+    );
+    edited_242.push_feature(
+        "Cut_LiveTnpEdit",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_edit,
+            depth_mm: 20.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+    let out_edited = edited_242.rebuild(0.5);
+    assert!(
+        !out_edited.has_errors(),
+        "TNP-Edit on live FTC-07 failed: {:?}",
+        out_edited.diagnostics
+    );
+    let vol_delta = mp_242.volume_mm3 - out_edited.mass_props.volume_mm3;
+    assert!(
+        vol_delta > 50.0,
+        "Live TNP-Edit cut must actually modify solid geometry (vol_delta={vol_delta:.2} mm3)"
+    );
+    edited_242.sync_pmi_bindings(&out_edited.mesh, &out_edited.tnp_registry);
+    let edited_t2 = edited_242
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Perpendicularity && (g.tolerance_mm - 0.381).abs() < 1e-4)
+        .expect("T2 after TNP-Edit");
+    assert_eq!(edited_t2.tnp_face_key.as_ref(), Some(&t2_tnp));
+    let edited_t2_fid = edited_t2
+        .target_face_id
+        .expect("T2 face_id must survive TNP-Edit");
+    let edited_t2_face = out_edited
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == edited_t2_fid)
+        .expect("live T2 face after edit");
+    println!(
+        "[FTC-07 LIVE TNP-EDIT] t2_before_fid={} t2_after_fid={} after_face=(cyl={} r={:.4} cen={:?} norm={:?} area={:.3} int={})",
+        t2_fid,
+        edited_t2_fid,
+        edited_t2_face.is_cylindrical,
+        edited_t2_face.radius_mm,
+        edited_t2_face.centroid,
+        edited_t2_face.normal,
+        edited_t2_face.area_mm2,
+        edited_t2_face.is_internal
+    );
+    // OCCT boolean finalization unifies the 2 coaxial half-cylinders of Datum B (area 76.01 mm2 each)
+    // into one 360-deg cylinder (area 152.01 mm2, renumbered fid 146 -> 147), and TNP merge-ancestry
+    // tracks T2 directly to the exact Datum B bore at (-5.625, 0.350, +3.875) in = (-142.875, 8.890, +98.425) mm!
+    assert!(edited_t2_face.is_cylindrical && edited_t2_face.is_internal);
+    assert!((2.0 * edited_t2_face.radius_mm - 6.350).abs() < 1e-3);
+    assert!((f64::from(edited_t2_face.centroid[0]) + 142.875).abs() < 0.1);
+    assert!((f64::from(edited_t2_face.centroid[1]) - 8.890).abs() < 0.1);
+    assert!((f64::from(edited_t2_face.centroid[2]) - 98.425).abs() < 0.1);
+    assert!(
+        edited_t2
+            .target_face_signature
+            .as_ref()
+            .expect("refreshed T2 signature")
+            .matches_live_face(edited_t2_face, char_len_242),
+        "sync_pmi_bindings must refresh T2 FaceSignature onto the surviving Datum B cylinder"
+    );
+    assert!(
+        t2_sig.is_cylindrical && (t2_sig.radius_mm - edited_t2_face.radius_mm).abs() < 1e-3,
+        "pre-edit and post-edit Datum B radius must match exactly"
+    );
+    let edited_t3 = edited_242
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Position && (g.tolerance_mm - 0.508).abs() < 1e-4)
+        .expect("T3 after TNP-Edit");
+    assert_eq!(edited_t3.tnp_face_key.as_ref(), Some(&t3_tnp));
+    assert!(edited_t3.target_face_id.is_some());
+    let edited_d1 = edited_242
+        .pmi_dimensions
+        .iter()
+        .find(|d| d.step_entity_id == 15130)
+        .expect("D1 after TNP-Edit");
+    assert!(
+        edited_d1.target_face_id.is_some() && edited_d1.tnp_face_key.is_some(),
+        "D1 must survive TNP-Edit with live face_id and TNP key"
+    );
+    let _ = std::fs::remove_dir_all(&life_dir);
 
     // ------------------------------------------------------------------------
     // 3. Pure-Rust ISO 10303-242 Semantic PMI Extraction & Part-21 Graph Audit on FTC-07 AP242-e2
@@ -1158,4 +1687,762 @@ fn desktop_step_import_path_checks_caxif_gvp_and_surfaces_discrepancy_warnings()
 
     let _ = std::fs::remove_file(&ok_path);
     let _ = std::fs::remove_file(&bad_path);
+}
+
+fn inject_open_surface_patch_into_step(
+    step_txt: &str,
+    model_name: &str,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    w: f64,
+    h: f64,
+) -> String {
+    let mut max_id = 0u64;
+    let mut pds_id = 0u64;
+    let mut ctx_id = 0u64;
+    for stmt in step_txt.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    max_id = max_id.max(id);
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("PRODUCT_DEFINITION_SHAPE(") && pds_id == 0 {
+                        pds_id = id;
+                    }
+                    if rhs.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                        && rhs.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                        && ctx_id == 0
+                    {
+                        ctx_id = id;
+                    }
+                }
+            }
+        }
+    }
+    assert!(pds_id > 0 && ctx_id > 0);
+    let b = max_id + 100;
+    let x1 = x0 + w;
+    let z1 = z0 + h;
+    let block = format!(
+        "#{0} = CARTESIAN_POINT('',({x0:.6},{y0:.6},{z0:.6}));\n\
+         #{1} = CARTESIAN_POINT('',({x1:.6},{y0:.6},{z0:.6}));\n\
+         #{2} = CARTESIAN_POINT('',({x1:.6},{y0:.6},{z1:.6}));\n\
+         #{3} = CARTESIAN_POINT('',({x0:.6},{y0:.6},{z1:.6}));\n\
+         #{4} = VERTEX_POINT('',#{0});\n\
+         #{5} = VERTEX_POINT('',#{1});\n\
+         #{6} = VERTEX_POINT('',#{2});\n\
+         #{7} = VERTEX_POINT('',#{3});\n\
+         #{8} = DIRECTION('',(1.,0.,0.));\n\
+         #{9} = DIRECTION('',(0.,0.,1.));\n\
+         #{10} = DIRECTION('',(-1.,0.,0.));\n\
+         #{11} = DIRECTION('',(0.,0.,-1.));\n\
+         #{12} = VECTOR('',#{8},1.);\n\
+         #{13} = VECTOR('',#{9},1.);\n\
+         #{14} = VECTOR('',#{10},1.);\n\
+         #{15} = VECTOR('',#{11},1.);\n\
+         #{16} = LINE('',#{0},#{12});\n\
+         #{17} = LINE('',#{1},#{13});\n\
+         #{18} = LINE('',#{2},#{14});\n\
+         #{19} = LINE('',#{3},#{15});\n\
+         #{20} = EDGE_CURVE('',#{4},#{5},#{16},.T.);\n\
+         #{21} = EDGE_CURVE('',#{5},#{6},#{17},.T.);\n\
+         #{22} = EDGE_CURVE('',#{6},#{7},#{18},.T.);\n\
+         #{23} = EDGE_CURVE('',#{7},#{4},#{19},.T.);\n\
+         #{24} = ORIENTED_EDGE('',*,*,#{20},.T.);\n\
+         #{25} = ORIENTED_EDGE('',*,*,#{21},.T.);\n\
+         #{26} = ORIENTED_EDGE('',*,*,#{22},.T.);\n\
+         #{27} = ORIENTED_EDGE('',*,*,#{23},.T.);\n\
+         #{28} = EDGE_LOOP('',(#{24},#{25},#{26},#{27}));\n\
+         #{29} = FACE_OUTER_BOUND('',#{28},.T.);\n\
+         #{30} = DIRECTION('',(0.,1.,0.));\n\
+         #{31} = AXIS2_PLACEMENT_3D('',#{0},#{30},#{8});\n\
+         #{32} = PLANE('',#{31});\n\
+         #{33} = ADVANCED_FACE('',(#{29}),#{32},.T.);\n\
+         #{34} = OPEN_SHELL('',(#{33}));\n\
+         #{35} = SHELL_BASED_SURFACE_MODEL('{model_name}',(#{34}));\n\
+         #{36} = MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{35}),#{ctx_id});\n\
+         #{37} = SHAPE_DEFINITION_REPRESENTATION(#{pds_id},#{36});\n",
+        b,
+        b + 1,
+        b + 2,
+        b + 3,
+        b + 4,
+        b + 5,
+        b + 6,
+        b + 7,
+        b + 8,
+        b + 9,
+        b + 10,
+        b + 11,
+        b + 12,
+        b + 13,
+        b + 14,
+        b + 15,
+        b + 16,
+        b + 17,
+        b + 18,
+        b + 19,
+        b + 20,
+        b + 21,
+        b + 22,
+        b + 23,
+        b + 24,
+        b + 25,
+        b + 26,
+        b + 27,
+        b + 28,
+        b + 29,
+        b + 30,
+        b + 31,
+        b + 32,
+        b + 33,
+        b + 34,
+        b + 35,
+        b + 36,
+        b + 37,
+    );
+    let pos = step_txt.rfind("ENDSEC;").expect("DATA ENDSEC;");
+    let mut out = String::with_capacity(step_txt.len() + block.len() + 8);
+    out.push_str(&step_txt[..pos]);
+    out.push_str(&block);
+    out.push_str(&step_txt[pos..]);
+    out
+}
+
+#[test]
+fn ci_reproducible_shell_only_multi_solid_and_ambiguous_mixed_step_import() {
+    let tmp = std::env::temp_dir().join(format!("hainbuch_ci_step_modes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // 1. Shell-only STEP (0 solids, 1 open shell) -> preserved cleanly via Desktop eval pipeline!
+    let shell_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('CI shell-only STEP'),'2;1');
+FILE_NAME('ci_shell_only.stp','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = APPLICATION_CONTEXT('managed model based 3d engineering');
+#2 = PRODUCT_CONTEXT('',#1,'mechanical');
+#3 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#4 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#5 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4)) REPRESENTATION_CONTEXT('','3D') );
+#6 = PRODUCT('ShellOnly','ShellOnly','',(#2));
+#7 = PRODUCT_DEFINITION_FORMATION('','',#6);
+#8 = PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');
+#9 = PRODUCT_DEFINITION('design','',#7,#8);
+#10 = PRODUCT_DEFINITION_SHAPE('','',#9);
+#20 = CARTESIAN_POINT('',(0.,0.,0.));
+#21 = CARTESIAN_POINT('',(40.,0.,0.));
+#22 = CARTESIAN_POINT('',(40.,0.,25.));
+#23 = CARTESIAN_POINT('',(0.,0.,25.));
+#24 = VERTEX_POINT('',#20);
+#25 = VERTEX_POINT('',#21);
+#26 = VERTEX_POINT('',#22);
+#27 = VERTEX_POINT('',#23);
+#28 = DIRECTION('',(1.,0.,0.));
+#29 = DIRECTION('',(0.,0.,1.));
+#30 = DIRECTION('',(-1.,0.,0.));
+#31 = DIRECTION('',(0.,0.,-1.));
+#32 = VECTOR('',#28,1.);
+#33 = VECTOR('',#29,1.);
+#34 = VECTOR('',#30,1.);
+#35 = VECTOR('',#31,1.);
+#36 = LINE('',#20,#32);
+#37 = LINE('',#21,#33);
+#38 = LINE('',#22,#34);
+#39 = LINE('',#23,#35);
+#40 = EDGE_CURVE('',#24,#25,#36,.T.);
+#41 = EDGE_CURVE('',#25,#26,#37,.T.);
+#42 = EDGE_CURVE('',#26,#27,#38,.T.);
+#43 = EDGE_CURVE('',#27,#24,#39,.T.);
+#44 = ORIENTED_EDGE('',*,*,#40,.T.);
+#45 = ORIENTED_EDGE('',*,*,#41,.T.);
+#46 = ORIENTED_EDGE('',*,*,#42,.T.);
+#47 = ORIENTED_EDGE('',*,*,#43,.T.);
+#48 = EDGE_LOOP('',(#44,#45,#46,#47));
+#49 = FACE_OUTER_BOUND('',#48,.T.);
+#50 = DIRECTION('',(0.,1.,0.));
+#51 = AXIS2_PLACEMENT_3D('',#20,#50,#28);
+#52 = PLANE('',#51);
+#53 = ADVANCED_FACE('',(#49),#52,.T.);
+#54 = OPEN_SHELL('',(#53));
+#55 = SHELL_BASED_SURFACE_MODEL('SheetSurface',(#54));
+#56 = MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#55),#5);
+#57 = SHAPE_DEFINITION_REPRESENTATION(#10,#56);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let shell_path = tmp.join("shell_only.stp");
+    std::fs::write(&shell_path, shell_step).expect("write shell_only.stp");
+    let (_sdoc, sout) = import_via_desktop_pipeline(&shell_path);
+    assert!(
+        !sout.has_errors(),
+        "shell-only must not error: {:?}",
+        sout.diagnostics
+    );
+    assert_eq!(sout.mass_props.num_solids, 0);
+    assert_eq!(sout.mass_props.num_faces, 1);
+    assert!((sout.mass_props.surface_area_mm2 - 1000.0).abs() < 1e-1);
+    let srep = sout
+        .step_import_reports
+        .values()
+        .next()
+        .expect("shell report");
+    assert_eq!(
+        srep.classification.mixed_geometry_classification,
+        StepMixedGeometryClassification::ShellOnly
+    );
+    assert!(sout
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("ShellOnly")));
+
+    // 2. Multi-solid compound assembly STEP (2 solids preserved intact!)
+    let b1 = BrepSolid::make_box([25.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("b1");
+    let b2 = BrepSolid::make_box([15.0, 20.0, 20.0], [40.0, 0.0, 0.0]).expect("b2");
+    let multi_path = tmp.join("multi_solid.step");
+    let parts = [
+        AssemblyStepPart {
+            solid: &b1,
+            name: "BodyA".into(),
+            rgba: [0.7, 0.7, 0.7, 1.0],
+        },
+        AssemblyStepPart {
+            solid: &b2,
+            name: "BodyB".into(),
+            rgba: [0.4, 0.6, 0.8, 1.0],
+        },
+    ];
+    BrepSolid::export_assembly_step(&multi_path, "MultiAsm", &parts).expect("export multi STEP");
+    let (_mdoc, mout) = import_via_desktop_pipeline(&multi_path);
+    assert!(!mout.has_errors());
+    assert_eq!(mout.mass_props.num_solids, 2);
+    assert!((mout.mass_props.volume_mm3 - 16_000.0).abs() < 1e-1);
+    let mrep = mout
+        .step_import_reports
+        .values()
+        .next()
+        .expect("multi report");
+    assert_eq!(
+        mrep.classification.mixed_geometry_classification,
+        StepMixedGeometryClassification::CleanMultiSolid
+    );
+
+    // 3. Ambiguous mixed geometry (solid + large 40x40 mm open shell > 5% of solid area)
+    //    MUST surface visibly in diagnostics AND fail-closed in GVP!
+    let cube = BrepSolid::make_box([50.0, 50.0, 50.0], [0.0, 0.0, 0.0]).expect("cube");
+    let cube_mp = cube.mass_properties();
+    let cube_path = tmp.join("cube_ambig.step");
+    cube.export_step_ap242(&cube_path).expect("export cube");
+    let cube_txt = std::fs::read_to_string(&cube_path).expect("read cube STEP");
+    let with_gvp = inject_step_validation_properties(
+        &cube_txt,
+        cube_mp.volume_mm3,
+        cube_mp.surface_area_mm2,
+        cube_mp.center_of_mass,
+    )
+    .expect("inject GVP");
+    let ambig_txt = inject_open_surface_patch_into_step(
+        &with_gvp,
+        "LargeUnsewnWall",
+        80.0,
+        0.0,
+        0.0,
+        40.0,
+        40.0,
+    );
+    std::fs::write(&cube_path, &ambig_txt).expect("write ambig STEP");
+    let (_adoc, aout) = import_via_desktop_pipeline(&cube_path);
+    assert!(!aout.has_errors());
+    let arep = aout
+        .step_import_reports
+        .values()
+        .next()
+        .expect("ambig report");
+    assert_eq!(
+        arep.classification.mixed_geometry_classification,
+        StepMixedGeometryClassification::AmbiguousMixedGeometry
+    );
+    assert!(aout.diagnostics.iter().any(|d| d
+        .message
+        .contains("unklare/nicht unterstuetzte Mischgeometrie")));
+    let agvp = arep.gvp.as_ref().expect("ambig GVP report");
+    assert_eq!(agvp.status, StepValidationStatus::Discrepancy);
+    assert_eq!(
+        agvp.geometry_scope,
+        StepGvpGeometryScope::SolidWithAmbiguousMixedGeometry
+    );
+
+    // Verify synthetic polluted compound check never reports GVP Verified
+    let synthetic_polluted = StepImportClassification {
+        solid_count: 1,
+        primary_open_shell_count: 1,
+        ..StepImportClassification::default()
+    };
+    let poll_rep = verify_step_validation_properties_classified(
+        &with_gvp,
+        cube_mp.volume_mm3,
+        cube_mp.surface_area_mm2,
+        cube_mp.center_of_mass,
+        Some((cube_mp.bbox_min, cube_mp.bbox_max)),
+        50.0,
+        CAXIF_DEFAULT_REL_TOL,
+        Some(&synthetic_polluted),
+    );
+    assert_eq!(poll_rep.status, StepValidationStatus::Discrepancy);
+    assert_eq!(
+        poll_rep.geometry_scope,
+        StepGvpGeometryScope::PollutedWithOpenShells
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ci_reproducible_mixed_solid_pmi_hydration_and_full_lifecycle() {
+    // 100% self-contained CI-reproducible end-to-end lab exercising EVERY Cycle 8 capability:
+    // - Mixed Solid + 2 offset 'Fill.1' helper shells -> clean separation + exact solid GVP
+    // - INCH-unit AP242 semantic PMI hydration (Datums A/B/C, T2 Perpendicularity Ø0.381(P)|A,
+    //   T3 Position Ø0.508(P)|A|B, D1 Ø6.350 +0.0762/-0.0000 mm, T19 general profile fail-closed)
+    // - Save/Reopen (.hcad + .hcproj) round-trip
+    // - TNP-Edit (parametric ExtrudeCut on top of imported STEP solid) preserving T2/T3/D1
+    // - Strict TNP AP242 re-export verified via Part-21 graph audit + OCCT XCAF readback
+    let tmp = std::env::temp_dir().join(format!("hainbuch_ci_pmi_life_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let mut src_doc = PartDocument::empty("CI_FTC07_MixedSolid");
+    let mut sk_base = Sketch2D::new();
+    sk_base.add_constrained_rect(-50.0, -30.0, 100.0, 60.0);
+    let f_sk = src_doc.push_feature(
+        "Sketch_Base",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_base,
+        },
+    );
+    src_doc.push_feature(
+        "Extrude_Base",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: f_sk,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_bore_b = Sketch2D::new();
+    sk_bore_b.add_circle(-25.0, 0.0, 3.175, false);
+    let f_sk_bore_b = src_doc.push_feature(
+        "Sketch_DatumBoreB",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_bore_b,
+        },
+    );
+    src_doc.push_feature(
+        "Cut_DatumBoreB",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_bore_b,
+            depth_mm: 30.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_bore_c = Sketch2D::new();
+    sk_bore_c.add_circle(25.0, 0.0, 3.175, false);
+    let f_sk_bore_c = src_doc.push_feature(
+        "Sketch_DatumBoreC",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_bore_c,
+        },
+    );
+    src_doc.push_feature(
+        "Cut_DatumBoreC",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_bore_c,
+            depth_mm: 30.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let src_out = src_doc.rebuild(0.25);
+    assert!(!src_out.has_errors());
+    let src_solid = src_out.solid.as_ref().expect("source solid");
+    let src_mp = src_solid.mass_properties();
+
+    let f_a = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95)
+        .expect("Datum A plane (+Y)");
+    let f_b = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.centroid[0] < -15.0)
+        .expect("Datum B bore");
+    let f_c = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.centroid[0] > 15.0)
+        .expect("Datum C bore");
+
+    src_doc.pmi_datums.extend([
+        DatumTag {
+            letter: "A".into(),
+            x_mm: 15.0,
+            y_mm: 15.0,
+            target_face_id: Some(f_a.id),
+            ..Default::default()
+        },
+        DatumTag {
+            letter: "B".into(),
+            x_mm: 35.0,
+            y_mm: 15.0,
+            target_face_id: Some(f_b.id),
+            ..Default::default()
+        },
+        DatumTag {
+            letter: "C".into(),
+            x_mm: 55.0,
+            y_mm: 15.0,
+            target_face_id: Some(f_c.id),
+            ..Default::default()
+        },
+    ]);
+    src_doc.pmi_gdt.extend([
+        GdtCallout {
+            symbol: GdtSymbol::Perpendicularity,
+            tolerance_mm: 0.381,
+            datum: "A".into(),
+            note: "Perpendicularity.1 Ø0.381 | A".into(),
+            target_face_id: Some(f_b.id),
+            ..Default::default()
+        },
+        GdtCallout {
+            symbol: GdtSymbol::Position,
+            tolerance_mm: 0.508,
+            datum: "A|B".into(),
+            note: "Position.1 Ø0.508 | A|B".into(),
+            target_face_id: Some(f_c.id),
+            ..Default::default()
+        },
+    ]);
+    src_doc.sync_pmi_bindings(&src_out.mesh, &src_out.tnp_registry);
+
+    let src_drw_cfg = DrawingDocument::for_part(&src_doc);
+    let src_drw = generate_drawing(
+        &src_doc,
+        src_solid,
+        &src_out.mesh,
+        &src_mp,
+        src_out.mass_grams,
+        &src_drw_cfg,
+    );
+    let step_path = tmp.join("ci_ftc07_mixed_ap242.step");
+    export_step_ap242_with_pmi_verified(
+        src_solid,
+        &src_drw,
+        &step_path,
+        Some(&src_out.tnp_registry),
+        true,
+    )
+    .expect("export base AP242");
+
+    // Inject CAx-IF GVP, 2 offset 'Fill.1' helper patches (+40 mm outside bbox!), INCH D1, (P) on T2 & T3, and T19!
+    let raw = std::fs::read_to_string(&step_path).expect("read exported STEP");
+    let with_gvp = inject_step_validation_properties(
+        &raw,
+        src_mp.volume_mm3,
+        src_mp.surface_area_mm2,
+        src_mp.center_of_mass,
+    )
+    .expect("inject GVP");
+    let with_fill1 =
+        inject_open_surface_patch_into_step(&with_gvp, "Fill.1", 90.0, 0.0, 70.0, 2.0, 2.0);
+    let with_fill2 =
+        inject_open_surface_patch_into_step(&with_fill1, "Fill.1", -92.0, 0.0, -72.0, 2.0, 2.0);
+
+    let parsed = parse_step_ap242_semantic_pmi(&with_fill2);
+    let df_b = parsed
+        .datums
+        .iter()
+        .find(|d| d.letter == "B")
+        .and_then(|d| d.datum_feature_entity_id)
+        .expect("Datum B feature");
+    let t2_eid = parsed
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == StepPmiGeomTolKind::Perpendicularity)
+        .map(|g| g.entity_id)
+        .expect("T2 entity");
+    let t3_eid = parsed
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == StepPmiGeomTolKind::Position)
+        .map(|g| g.entity_id)
+        .expect("T3 entity");
+    let mut max_id = 0u64;
+    let mut pds_id = 0u64;
+    let mut ctx_id = 0u64;
+    for stmt in with_fill2.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    max_id = max_id.max(id);
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("PRODUCT_DEFINITION_SHAPE(") && pds_id == 0 {
+                        pds_id = id;
+                    }
+                    if rhs.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                        && rhs.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                        && ctx_id == 0
+                    {
+                        ctx_id = id;
+                    }
+                }
+            }
+        }
+    }
+    let b = max_id + 100;
+    let extra_pmi = format!(
+        "#{0} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+         #{1} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#{0});\n\
+         #{2} = ( CONVERSION_BASED_UNIT('INCH',#{1}) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+         #{3} = DIMENSIONAL_SIZE(#{df_b},'diameter');\n\
+         #{4} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(0.25),#{2}) REPRESENTATION_ITEM('nominal value') );\n\
+         #{5} = SHAPE_DIMENSION_REPRESENTATION('',(#{4}),#{ctx_id});\n\
+         #{6} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{3},#{5});\n\
+         #{7} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0),#{2});\n\
+         #{8} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.003),#{2});\n\
+         #{9} = TOLERANCE_VALUE(#{7},#{8});\n\
+         #{10} = PLUS_MINUS_TOLERANCE(#{9},#{3});\n\
+         #{11} = TOLERANCE_ZONE_FORM('cylindrical or circular');\n\
+         #{12} = TOLERANCE_ZONE('',$,#{pds_id},.F.,(#{t2_eid}),#{11});\n\
+         #{13} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.425),#{2});\n\
+         #{14} = PROJECTED_ZONE_DEFINITION(#{12},(),#{df_b},#{13});\n\
+         #{15} = TOLERANCE_ZONE('',$,#{pds_id},.F.,(#{t3_eid}),#{11});\n\
+         #{16} = PROJECTED_ZONE_DEFINITION(#{15},(),#{df_b},#{13});\n\
+         #{17} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.06),#{2});\n\
+         #{18} = SURFACE_PROFILE_TOLERANCE('GeneralProfile.T19','',#{17},#{pds_id});\n",
+        b,
+        b + 1,
+        b + 2,
+        b + 3,
+        b + 4,
+        b + 5,
+        b + 6,
+        b + 7,
+        b + 8,
+        b + 9,
+        b + 10,
+        b + 11,
+        b + 12,
+        b + 13,
+        b + 14,
+        b + 15,
+        b + 16,
+        b + 17,
+        b + 18,
+    );
+    let endsec = with_fill2.rfind("ENDSEC;").expect("DATA ENDSEC;");
+    let mut final_step = String::with_capacity(with_fill2.len() + extra_pmi.len() + 8);
+    final_step.push_str(&with_fill2[..endsec]);
+    final_step.push_str(&extra_pmi);
+    final_step.push_str(&with_fill2[endsec..]);
+    std::fs::write(&step_path, &final_step).expect("write CI fixture STEP");
+
+    // 1. Desktop import separates 2 'Fill.1' helper patches -> exact solid volume & bbox!
+    let (mut doc, out) = import_via_desktop_pipeline(&step_path);
+    assert!(!out.has_errors(), "import errors: {:?}", out.diagnostics);
+    let solid = out.solid.as_ref().expect("imported solid");
+    let audit = solid.validate_geometry_report();
+    assert!(audit.is_valid && audit.solid_count == 1 && audit.open_shell_count == 0);
+    let mp = solid.mass_properties();
+    assert!((mp.volume_mm3 - src_mp.volume_mm3).abs() / src_mp.volume_mm3 < 1e-5);
+    assert!((mp.bbox_max[0] - 50.0).abs() < 1e-3 && (mp.bbox_min[0] + 50.0).abs() < 1e-3);
+    let rep = out
+        .step_import_reports
+        .values()
+        .next()
+        .expect("step import report");
+    assert_eq!(
+        rep.classification.mixed_geometry_classification,
+        StepMixedGeometryClassification::SolidWithSupplementalSurfaces
+    );
+    assert_eq!(rep.classification.supplemental_shell_count, 2);
+    assert_eq!(rep.classification.supplemental_face_count, 2);
+    assert_eq!(
+        rep.gvp.as_ref().expect("gvp").status,
+        StepValidationStatus::Verified
+    );
+    assert_eq!(
+        rep.gvp.as_ref().expect("gvp").geometry_scope,
+        StepGvpGeometryScope::SolidOnlySeparatedFromSupplemental
+    );
+
+    // 2. Hydrate semantic PMI into PartDocument
+    let hrep = doc
+        .hydrate_step_semantic_pmi(&step_path, &out.mesh, &out.tnp_registry)
+        .expect("hydrate CI fixture PMI");
+    assert_eq!(hrep.hydrated_datums, 3);
+    assert_eq!(hrep.hydrated_gdt, 2);
+    assert_eq!(hrep.hydrated_dimensions, 1);
+    assert_eq!(hrep.unresolved_target_count, 0);
+    assert!(!hrep.is_release_grade_complete);
+
+    let d1 = &doc.pmi_dimensions[0];
+    assert!((d1.nominal_si.expect("D1 nom") - 6.350).abs() < 1e-4);
+    assert!((d1.upper_tol_si.expect("D1 hi") - 0.0762).abs() < 1e-4);
+    assert!(d1.target_face_id.is_some() && d1.tnp_face_key.is_some());
+    assert_eq!(
+        doc.pmi_unsupported_or_complex
+            .iter()
+            .filter(|u| u.kind == StepPmiUnsupportedKind::ProjectedToleranceZone)
+            .count(),
+        2
+    );
+    assert!(doc
+        .pmi_unsupported_or_complex
+        .iter()
+        .any(|u| u.kind == StepPmiUnsupportedKind::ProductWideWithoutExplicitFaces));
+
+    // 3. Save / Reopen (.hcad + .hcproj)
+    let hcad_p = tmp.join("ci_hydrated.hcad");
+    doc.save_to_file(&hcad_p).expect("save .hcad");
+    let doc_re = PartDocument::load_from_file(&hcad_p).expect("load .hcad");
+    assert_pmi_roundtrip_preserved(&doc_re, &doc);
+
+    let hcproj_p = tmp.join("ci_hydrated.hcproj");
+    let drw_cfg = DrawingDocument::for_part(&doc);
+    ProjectPackage::from_part(doc.clone(), Some(drw_cfg.clone()), None)
+        .save_hcproj(&hcproj_p)
+        .expect("save .hcproj");
+    let (pkg_re, _) =
+        ProjectPackage::recover_and_open_hcproj(&hcproj_p, &tmp.join("ext")).expect("open .hcproj");
+    assert_pmi_roundtrip_preserved(&pkg_re.part, &doc);
+
+    // 4. TNP-Edit: cut a center Ø10 mm hole into the imported STEP solid and verify TNP survival!
+    let t2_tnp_before = doc
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Perpendicularity)
+        .and_then(|g| g.tnp_face_key.clone())
+        .expect("T2 TNP key");
+    let t3_tnp_before = doc
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Position)
+        .and_then(|g| g.tnp_face_key.clone())
+        .expect("T3 TNP key");
+    let mut edited = doc.clone();
+    let mut sk_center = Sketch2D::new();
+    sk_center.add_circle(0.0, 0.0, 5.0, false);
+    let f_sk_c = edited.push_feature(
+        "Sketch_CenterHole",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_center,
+        },
+    );
+    edited.push_feature(
+        "Cut_CenterHole",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_c,
+            depth_mm: 30.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let edit_out = edited.rebuild(0.25);
+    assert!(!edit_out.has_errors());
+    assert!(edit_out.mass_props.volume_mm3 < mp.volume_mm3 - 1000.0);
+    edited.sync_pmi_bindings(&edit_out.mesh, &edit_out.tnp_registry);
+    let t2_after = edited
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Perpendicularity)
+        .expect("T2 after edit");
+    assert_eq!(t2_after.tnp_face_key.as_ref(), Some(&t2_tnp_before));
+    let t2_after_f = edit_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| Some(f.id) == t2_after.target_face_id)
+        .expect("live T2 face after edit");
+    assert!(t2_after_f.is_cylindrical && t2_after_f.centroid[0] < -15.0);
+    let t3_after = edited
+        .pmi_gdt
+        .iter()
+        .find(|g| g.symbol == GdtSymbol::Position)
+        .expect("T3 after edit");
+    assert_eq!(t3_after.tnp_face_key.as_ref(), Some(&t3_tnp_before));
+    let t3_after_f = edit_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| Some(f.id) == t3_after.target_face_id)
+        .expect("live T3 face after edit");
+    assert!(t3_after_f.is_cylindrical && t3_after_f.centroid[0] > 15.0);
+    assert!(edited.pmi_dimensions[0].target_face_id.is_some());
+
+    // 5. Strict AP242 Export Round-Trip + Part-21 Graph Audit + OCCT XCAF Readback!
+    let edit_solid = edit_out.solid.as_ref().expect("edited solid");
+    let edit_drw_cfg = DrawingDocument::for_part(&edited);
+    let edit_drw = generate_drawing(
+        &edited,
+        edit_solid,
+        &edit_out.mesh,
+        &edit_out.mass_props,
+        edit_out.mass_grams,
+        &edit_drw_cfg,
+    );
+    let rt_path = tmp.join("ci_reexported_after_tnp_edit.step");
+    let rt_rep = export_step_ap242_with_pmi_verified(
+        edit_solid,
+        &edit_drw,
+        &rt_path,
+        Some(&edit_out.tnp_registry),
+        true,
+    )
+    .expect("strict TNP AP242 re-export after TNP-Edit");
+    assert_eq!(rt_rep.bound_datum_count, 3);
+    assert_eq!(rt_rep.bound_gdt_count, 2);
+    assert_eq!(rt_rep.unbound_count, 0);
+    let rt_txt = std::fs::read_to_string(&rt_path).expect("read re-exported STEP");
+    let rt_graph = audit_step_part21_graph(&rt_txt);
+    assert!(rt_graph.dangling_refs.is_empty());
+    assert!(rt_graph.invalid_unit_entities.is_empty());
+    assert!(rt_graph.issues.is_empty());
+    let rt_xcaf = inspect_step_xcaf_pmi(&rt_path).expect("XCAF readback");
+    assert_eq!(rt_xcaf.geom_tolerances.len(), 2);
+    let x_t2 = rt_xcaf
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == "perpendicularity")
+        .expect("XCAF T2");
+    assert!((x_t2.value_mm - 0.381).abs() < 1e-4 && x_t2.is_diametral);
+    let x_t3 = rt_xcaf
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == "position")
+        .expect("XCAF T3");
+    assert!((x_t3.value_mm - 0.508).abs() < 1e-4 && x_t3.is_diametral);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

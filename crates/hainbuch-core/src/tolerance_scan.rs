@@ -276,6 +276,72 @@ pub const FASTENER_SPEC_MISSING_CODE: &str = "FASTENER_SPEC_MISSING";
 /// inconsistent thread, pitch, strength class, label, or out-of-envelope preload parameters.
 pub const FASTENER_SPEC_INCONSISTENT_CODE: &str = "FASTENER_SPEC_INCONSISTENT";
 
+/// Diagnostic code emitted when a load case is a synthetic demo/template default (e.g.
+/// `ScanLoadCase::default()` or heuristic inference) without verified operating load provenance.
+pub const LOAD_CONTRACT_DEMO_DEFAULT_CODE: &str = "LOAD_CONTRACT_DEMO_DEFAULT";
+
+/// Diagnostic code emitted when a fastener lacks a verified [`BoltGeometryBinding`] or its
+/// geometry binding contradicts the actual CAD feature tree or solid envelope.
+pub const LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE: &str = "LOAD_CONTRACT_UNBOUND_GEOMETRY";
+
+/// Diagnostic code emitted when requested bolt count differs from effective or parsed B31 bolt count.
+pub const LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE: &str = "LOAD_CONTRACT_BOLT_COUNT_MISMATCH";
+
+/// Diagnostic code emitted when the meshed solid lacks enough unique free flange nodes to attach
+/// all requested B31 bolts without violating CalculiX `*EQUATION` dependent-DOF uniqueness.
+pub const LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE: &str =
+    "LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES";
+
+/// Diagnostic code emitted when a requested bolt circle radius lies outside the solid/flange
+/// radial envelope or exceeds the permissible mesh-node radial snap tolerance.
+pub const LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE: &str = "LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE";
+
+/// Diagnostic code emitted when requested bolt preload differs from effective/parsed `*CLOAD`
+/// force or violates admissible physical/VDI 2230 preload bounds.
+pub const LOAD_CONTRACT_PRELOAD_MISMATCH_CODE: &str = "LOAD_CONTRACT_PRELOAD_MISMATCH";
+
+/// Diagnostic code emitted when requested bolt shank diameter differs from the effective/parsed
+/// CalculiX `*BEAM SECTION` equivalent shank diameter.
+pub const LOAD_CONTRACT_SHANK_MISMATCH_CODE: &str = "LOAD_CONTRACT_SHANK_MISMATCH";
+
+/// Diagnostic code emitted when synthetic proxy geometry (e.g. hardcoded clamped length,
+/// hardcoded flange plane Y, proxy cone area, or host-part material) is substituted for verified
+/// CAD fastener/interface data.
+pub const LOAD_CONTRACT_PROXY_GEOMETRY_CODE: &str = "LOAD_CONTRACT_PROXY_GEOMETRY";
+
+/// Diagnostic code emitted when an operating load parameter is clamped or outside the shared
+/// 1D/CCX valid range.
+pub const LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE: &str = "LOAD_CONTRACT_OPERATING_LOAD_CLAMPED";
+
+/// Diagnostic code emitted when a required input parameter is non-finite, zero, or negative.
+pub const LOAD_CONTRACT_INVALID_INPUT_CODE: &str = "LOAD_CONTRACT_INVALID_INPUT";
+
+/// Diagnostic code emitted when the independently parsed generated CalculiX `.inp` deck disagrees
+/// with the requested load contract.
+pub const LOAD_CONTRACT_DECK_MISMATCH_CODE: &str = "LOAD_CONTRACT_DECK_MISMATCH";
+
+/// Diagnostic code emitted when the declared operating load unit system is missing or unsupported.
+pub const LOAD_CONTRACT_UNIT_MISMATCH_CODE: &str = "LOAD_CONTRACT_UNIT_MISMATCH";
+
+/// Diagnostic code emitted when effective 1D analytical bolt/load parameters disagree with
+/// effective CalculiX B31 deck parameters.
+pub const LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE: &str = "LOAD_CONTRACT_CROSS_SOLVER_MISMATCH";
+
+/// Required consistent SI/engineering unit-system tag for release-grade `ScanLoadCase` inputs
+/// and CalculiX `.inp` exports (`mm`, `N`, `MPa`, `tonne`, `s`).
+pub const VERIFIED_LOAD_UNIT_SYSTEM: &str = "mm-N-MPa-tonne-s";
+
+/// Maximum supported bolts per ring for deterministic 1D/B31 modeling without arbitrary 12-bolt
+/// truncation (requests above this ceiling fail closed explicitly as `BlockedUnsupported`).
+pub const MAX_SUPPORTED_BOLTS_PER_RING: usize = 64;
+
+/// Default ISO 898-1 alloy steel fastener Young's modulus (`210,000 MPa`).
+pub const DEFAULT_BOLT_STEEL_YOUNGS_MODULUS_MPA: f64 = 210_000.0;
+
+fn default_bolt_steel_youngs_modulus_mpa() -> f64 {
+    DEFAULT_BOLT_STEEL_YOUNGS_MODULUS_MPA
+}
+
 /// Conservative unverified lower-bound exploratory screening preload (N) assigned to ambiguous
 /// nominal-bore `UnknownExploratory` bolt circles (`~M6 8.8` VDI 2230 minimum floor).
 ///
@@ -589,6 +655,369 @@ pub fn format_unknown_exploratory_bolt_label(
     )
 }
 
+/// Explicit CAD geometry, flange interface, and mesh-compatibility binding proving that a
+/// [`BoltPreloadSpec`] corresponds to a real physical bolt circle on the analyzed part/assembly
+/// (eliminating synthetic proxy bolt length, proxy flange plane Y, host-material substitution,
+/// and out-of-envelope radii).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoltGeometryBinding {
+    /// Optional CAD feature ID (`CircularHolePattern` / `HoleWizard`) verified against the part tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_feature_id: Option<u32>,
+    /// Non-empty CAD feature, datum, or assembly interface identifier.
+    pub cad_interface_id: String,
+    /// Verified CAD hole count (must equal `BoltPreloadSpec::bolt_count`).
+    pub verified_hole_count: usize,
+    /// Verified CAD bolt circle diameter in mm (must equal `BoltPreloadSpec::bolt_circle_dia_mm`).
+    pub verified_bolt_circle_dia_mm: f64,
+    /// Verified CAD nominal hole/bore diameter in mm (checked for DIN 336 tap-drill or ISO 273
+    /// clearance compatibility against the declared ISO thread designation).
+    pub verified_hole_dia_mm: f64,
+    /// Explicit axial Y coordinate of the bolted flange seating plane (mm) in part/assembly space.
+    pub flange_plane_y_mm: f64,
+    /// Explicit clamped bolt grip length `l_k` (mm) derived from CAD flange thickness.
+    pub clamped_length_mm: f64,
+    /// Verified solid outer radius of the mounting flange (mm).
+    pub flange_outer_radius_mm: f64,
+    /// Verified solid inner bore radius of the mounting flange (mm, `0.0` when solid).
+    pub flange_inner_radius_mm: f64,
+    /// Maximum permissible radial deviation (mm) between requested bolt radius and attached mesh node.
+    pub max_radial_snap_tolerance_mm: f64,
+    /// Maximum permissible axial deviation (mm) between `flange_plane_y_mm` and attached mesh node Y.
+    pub max_axial_snap_tolerance_mm: f64,
+    /// Verified fastener steel Young's modulus (MPa, ISO 898-1 standard `210,000 MPa`).
+    #[serde(default = "default_bolt_steel_youngs_modulus_mpa")]
+    pub bolt_youngs_modulus_mpa: f64,
+}
+
+impl BoltGeometryBinding {
+    /// Derives a verified [`BoltGeometryBinding`] directly from an unsuppressed
+    /// `CircularHolePattern` feature in `part` and its rebuilt 3D solid radial/axial envelope.
+    pub fn from_part_hole_pattern(
+        part: &PartDocument,
+        feature_id: u32,
+        flange_plane_y_mm: f64,
+        clamped_length_mm: f64,
+        max_radial_snap_tolerance_mm: f64,
+        max_axial_snap_tolerance_mm: f64,
+    ) -> Result<Self, String> {
+        let feat = part
+            .features
+            .iter()
+            .find(|f| f.id == feature_id)
+            .ok_or_else(|| {
+                format!(
+                    "Feature F{feature_id} not found in part '{}' for BoltGeometryBinding",
+                    part.name
+                )
+            })?;
+        if feat.suppressed {
+            return Err(format!(
+                "Feature F{feature_id} ('{}') is suppressed in part '{}'",
+                feat.name, part.name
+            ));
+        }
+        let (bolt_circle_dia_mm, hole_dia_mm, count) = match &feat.kind {
+            FeatureKind::CircularHolePattern {
+                bolt_circle_dia_mm,
+                hole_dia_mm,
+                count,
+                ..
+            } => (*bolt_circle_dia_mm, *hole_dia_mm, *count as usize),
+            other => {
+                return Err(format!(
+                    "Feature F{feature_id} ('{}') is not a CircularHolePattern (got {:?})",
+                    feat.name, other
+                ));
+            }
+        };
+        let rebuild = part.rebuild(0.3);
+        if rebuild.mesh.positions.is_empty() {
+            return Err(format!(
+                "Part '{}' rebuilt with empty mesh; cannot establish solid radial envelope",
+                part.name
+            ));
+        }
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for p in &rebuild.mesh.positions {
+            for k in 0..3 {
+                let v = f64::from(p[k]);
+                bmin[k] = bmin[k].min(v);
+                bmax[k] = bmax[k].max(v);
+            }
+        }
+        let cx = 0.5 * (bmin[0] + bmax[0]);
+        let cz = 0.5 * (bmin[2] + bmax[2]);
+        let mut r_min = f64::INFINITY;
+        let mut r_max = 0.0_f64;
+        for p in &rebuild.mesh.positions {
+            let r = (f64::from(p[0]) - cx).hypot(f64::from(p[2]) - cz);
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+        if !r_min.is_finite() {
+            r_min = 0.0;
+        }
+        if !flange_plane_y_mm.is_finite()
+            || flange_plane_y_mm < bmin[1] - 0.5
+            || flange_plane_y_mm > bmax[1] + 0.5
+        {
+            return Err(format!(
+                "flange_plane_y_mm={flange_plane_y_mm} lies outside part '{}' axial Y envelope [{:.2}, {:.2}] mm",
+                part.name, bmin[1], bmax[1]
+            ));
+        }
+        Ok(Self {
+            cad_feature_id: Some(feature_id),
+            cad_interface_id: format!("part:{}:F{}:{}", part.name, feat.id, feat.name),
+            verified_hole_count: count,
+            verified_bolt_circle_dia_mm: bolt_circle_dia_mm,
+            verified_hole_dia_mm: hole_dia_mm,
+            flange_plane_y_mm,
+            clamped_length_mm,
+            flange_outer_radius_mm: r_max,
+            flange_inner_radius_mm: r_min,
+            max_radial_snap_tolerance_mm,
+            max_axial_snap_tolerance_mm,
+            bolt_youngs_modulus_mpa: DEFAULT_BOLT_STEEL_YOUNGS_MODULUS_MPA,
+        })
+    }
+}
+
+/// Provenance & unit-system declaration for a [`ScanLoadCase`], separating synthetic demo/template
+/// defaults from verified engineering operating load envelopes with explicit `mm-N-MPa-tonne-s` units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LoadCaseProvenance {
+    /// Synthetic demo/template load case (e.g. `ScanLoadCase::default()` or heuristic inference
+    /// without verified operating load & CAD interface provenance).
+    /// Strictly for exploratory screening; NEVER permitted to pass release-grade gates or emit
+    /// unqualified production/manufacturing recommendations.
+    SyntheticDemoDefault { source: String, reason: String },
+    /// Explicitly verified engineering operating load case with declared consistent unit system
+    /// (`mm-N-MPa-tonne-s`), load-case identifier, and specification reference.
+    VerifiedOperatingEnvelope {
+        load_case_id: String,
+        specification_ref: String,
+        unit_system: String,
+    },
+}
+
+fn default_synthetic_load_case_provenance() -> LoadCaseProvenance {
+    LoadCaseProvenance::SyntheticDemoDefault {
+        source: "ScanLoadCase::default".into(),
+        reason: "Synthetic demo/template operating load case without verified CAD interface or operating envelope specification; exploratory screening only.".into(),
+    }
+}
+
+/// Shared contract status governing both 1D analytical tolerance scanning and CalculiX B31 export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LoadContractStatus {
+    /// Requested == Effective across all bolt rings, operating loads, units, CAD geometry bindings,
+    /// and (for CalculiX) independently parsed `.inp` deck verification.
+    ExactMatch,
+    /// Exploratory screening completed with one or more discrepancies, proxy geometry assumptions,
+    /// unverified fasteners, or synthetic demo defaults. NEVER release-grade ready.
+    #[default]
+    ExploratoryWithDiscrepancies,
+    /// One or more requested parameters are invalid, non-finite, out of solid geometry envelope,
+    /// or unsupported (e.g. insufficient free flange nodes, zero bolts, parsed deck mismatch).
+    BlockedUnsupported,
+}
+
+/// Scope in which a [`LoadContractDiscrepancy`] or [`LoadContractAudit`] was evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadContractScope {
+    Analytical1D,
+    CalculixB31Deck,
+    CrossSolver1DVsCcx,
+}
+
+/// Requested bolt-ring specification recorded verbatim before any solver discretization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestedBoltRing {
+    pub ring_index: usize,
+    pub name: String,
+    pub bolt_count: usize,
+    pub bolt_circle_dia_mm: f64,
+    pub bolt_circle_radius_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shank_diameter_mm: Option<f64>,
+    pub preload_per_bolt_n: f64,
+    pub bolt_stiffness_n_per_mm: f64,
+    pub flange_stiffness_n_per_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flange_plane_y_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamped_length_mm: Option<f64>,
+    pub has_verified_provenance: bool,
+    pub has_geometry_binding: bool,
+}
+
+/// Effective bolt-ring parameters actually realized by the 1D solver or CalculiX B31 exporter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveBoltRing {
+    pub ring_index: usize,
+    pub name: String,
+    pub effective_bolt_count: usize,
+    pub effective_radius_mean_mm: f64,
+    pub effective_radius_min_mm: f64,
+    pub effective_radius_max_mm: f64,
+    pub max_radial_error_mm: f64,
+    pub max_axial_error_mm: f64,
+    pub effective_shank_diameter_mm: f64,
+    pub effective_preload_per_bolt_n: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_bolt_length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_flange_plane_y_mm: Option<f64>,
+    pub used_proxy_bolt_length: bool,
+    pub used_proxy_flange_plane: bool,
+    pub used_proxy_part_material: bool,
+    pub used_proxy_shank_diameter: bool,
+}
+
+/// Itemized requested-vs-effective discrepancy recorded by the shared load contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadContractDiscrepancy {
+    pub code: String,
+    pub scope: LoadContractScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_index: Option<usize>,
+    pub field: String,
+    pub requested: String,
+    pub effective: String,
+    pub blocks_release: bool,
+    pub unsupported: bool,
+    pub message: String,
+}
+
+/// Shared typed load-contract audit embedded in both [`ToleranceScanReport`] and
+/// [`CalculixExportReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LoadContractAudit {
+    pub status: LoadContractStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LoadContractScope>,
+    pub unit_system: String,
+    pub release_grade_ready: bool,
+    #[serde(default)]
+    pub requested_rings: Vec<RequestedBoltRing>,
+    #[serde(default)]
+    pub effective_rings: Vec<EffectiveBoltRing>,
+    #[serde(default)]
+    pub discrepancies: Vec<LoadContractDiscrepancy>,
+    #[serde(default)]
+    pub proxy_caveats: Vec<String>,
+}
+
+impl LoadContractAudit {
+    /// Returns `true` ONLY when status is [`LoadContractStatus::ExactMatch`], `release_grade_ready`
+    /// is set, and zero discrepancies block release.
+    pub fn is_release_grade_ready(&self) -> bool {
+        self.status == LoadContractStatus::ExactMatch
+            && self.release_grade_ready
+            && !self.discrepancies.iter().any(|d| d.blocks_release)
+    }
+
+    /// Returns formatted blocking discrepancy messages in deterministic order.
+    pub fn blocking_messages(&self) -> Vec<String> {
+        self.discrepancies
+            .iter()
+            .filter(|d| d.blocks_release)
+            .map(|d| d.message.clone())
+            .collect()
+    }
+
+    fn finalize_status(&mut self) {
+        if self.discrepancies.iter().any(|d| d.unsupported) {
+            self.status = LoadContractStatus::BlockedUnsupported;
+            self.release_grade_ready = false;
+        } else if self.discrepancies.iter().any(|d| d.blocks_release) {
+            self.status = LoadContractStatus::ExploratoryWithDiscrepancies;
+            self.release_grade_ready = false;
+        } else {
+            self.status = LoadContractStatus::ExactMatch;
+            self.release_grade_ready = true;
+        }
+    }
+}
+
+/// Parsed `*BEAM SECTION` record reconstructed directly from a generated CalculiX `.inp` deck.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedB31BeamSection {
+    pub elset: String,
+    pub material: String,
+    pub section_type: String,
+    pub side_a_mm: f64,
+    pub side_b_mm: f64,
+    pub area_mm2: f64,
+    pub equivalent_shank_dia_mm: f64,
+}
+
+/// Individual 1D `B31` pre-tensioned bolt reconstructed purely from a generated `.inp` deck.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedB31Bolt {
+    pub upper_elem_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_elem_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_node_id: Option<usize>,
+    pub mid_node_id: usize,
+    pub top_node_id: usize,
+    pub ctrl_node_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupled_solid_node_id: Option<usize>,
+    pub head_pos_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_pos_mm: Option<[f64; 3]>,
+    /// Radial coordinate `hypot(head_x - cx, head_z - cz)` reconstructed from generated `*NODE` coords.
+    pub radius_mm: f64,
+    pub bolt_length_mm: f64,
+    pub equivalent_shank_dia_mm: f64,
+    pub beam_material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cload_preload_n: Option<f64>,
+    pub pretension_normal: [f64; 3],
+}
+
+/// Reconstructed geometric bolt ring clustered directly from parsed `.inp` `B31` bolts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedB31Ring {
+    pub ring_index: usize,
+    pub bolt_count: usize,
+    pub mean_radius_mm: f64,
+    pub min_radius_mm: f64,
+    pub max_radius_mm: f64,
+    pub mean_head_y_mm: f64,
+    pub mean_bolt_length_mm: f64,
+    pub mean_equivalent_shank_dia_mm: f64,
+    pub mean_cload_preload_n: f64,
+    pub min_cload_preload_n: f64,
+    pub max_cload_preload_n: f64,
+}
+
+/// Deterministic parse summary of the ACTUALLY GENERATED CalculiX `.inp` `B31` pretension deck.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ParsedCcxB31Deck {
+    pub solid_node_count: usize,
+    pub solid_axis_center_xz: [f64; 2],
+    pub solid_r_min_mm: f64,
+    pub solid_r_max_mm: f64,
+    pub b31_element_count: usize,
+    pub pretension_section_count: usize,
+    pub step1_pretension_cload_count: usize,
+    pub step2_pretension_locked: bool,
+    #[serde(default)]
+    pub beam_sections: Vec<ParsedB31BeamSection>,
+    #[serde(default)]
+    pub bolts: Vec<ParsedB31Bolt>,
+    #[serde(default)]
+    pub rings: Vec<ParsedB31Ring>,
+    #[serde(default)]
+    pub parse_errors: Vec<String>,
+}
+
 /// 1D bolted flange joint preload specification (VDI 2230).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoltPreloadSpec {
@@ -604,12 +1033,20 @@ pub struct BoltPreloadSpec {
     /// defaults fail-closed to [`FastenerSpecProvenance::UnknownExploratory`].
     #[serde(default = "default_unverified_fastener_provenance")]
     pub provenance: FastenerSpecProvenance,
+    /// Explicit CAD geometry, flange interface, and mesh-tolerance binding proof.
+    /// Deserializing legacy JSON without this field defaults fail-closed to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_binding: Option<BoltGeometryBinding>,
 }
 
 impl BoltPreloadSpec {
-    /// Constructs a release-grade verified [`BoltPreloadSpec`] from explicit ISO 261/DIN 13
-    /// thread designation, ISO 898-1 strength class (`"8.8"`, `"10.9"`, `"12.9"`), and structural
-    /// interface role, computing verified VDI 2230 minimum assembly preload (`F_M,min`).
+    /// Constructs an ISO 261/DIN 13 + ISO 898-1 + VDI 2230 [`BoltPreloadSpec`] with verified
+    /// thread, strength class, and structural interface role.
+    ///
+    /// Note: release-grade validation ALSO requires a verified [`BoltGeometryBinding`] (attach via
+    /// [`Self::with_geometry_binding`] or construct directly with [`Self::explicit_verified_bound`])
+    /// so radius, hole diameter, hole count, flange plane, and clamped length are bound to real CAD
+    /// geometry end-to-end.
     pub fn explicit_verified(
         name: impl Into<String>,
         bolt_count: usize,
@@ -622,6 +1059,11 @@ impl BoltPreloadSpec {
         if bolt_count < 3 {
             return Err(format!(
                 "Bolted flange ring requires at least 3 bolts, got {bolt_count}"
+            ));
+        }
+        if bolt_count > MAX_SUPPORTED_BOLTS_PER_RING {
+            return Err(format!(
+                "Bolted flange ring bolt_count={bolt_count} exceeds MAX_SUPPORTED_BOLTS_PER_RING ({MAX_SUPPORTED_BOLTS_PER_RING})"
             ));
         }
         if !bolt_circle_dia_mm.is_finite() || bolt_circle_dia_mm <= 0.0 {
@@ -656,7 +1098,70 @@ impl BoltPreloadSpec {
                 strength_class: vdi.strength_class,
                 interface_role: role_str,
             },
+            geometry_binding: None,
         })
+    }
+
+    /// Attaches and validates a [`BoltGeometryBinding`] against this fastener specification,
+    /// updating `bolt_stiffness_n_per_mm` to use the verified CAD `clamped_length_mm` and
+    /// `bolt_youngs_modulus_mpa` rather than the `3 * d` proxy length.
+    pub fn with_geometry_binding(mut self, binding: BoltGeometryBinding) -> Result<Self, String> {
+        let vdi = match &self.provenance {
+            FastenerSpecProvenance::ExplicitVerified {
+                thread_designation,
+                strength_class,
+                ..
+            } => compute_vdi2230_verified_preload_n(thread_designation, strength_class)?,
+            FastenerSpecProvenance::UnknownExploratory { .. } => {
+                return Err(
+                    "Cannot attach release-grade BoltGeometryBinding to an UnknownExploratory fastener"
+                        .into(),
+                );
+            }
+        };
+        if binding.clamped_length_mm.is_finite()
+            && binding.clamped_length_mm > 0.0
+            && binding.bolt_youngs_modulus_mpa.is_finite()
+            && binding.bolt_youngs_modulus_mpa > 0.0
+        {
+            self.bolt_stiffness_n_per_mm =
+                binding.bolt_youngs_modulus_mpa * vdi.stress_area_mm2 / binding.clamped_length_mm;
+        }
+        let errs = validate_bolt_geometry_binding_discrepancies(0, &self, &binding, Some(&vdi));
+        if !errs.is_empty() {
+            return Err(errs
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join(" | "));
+        }
+        self.geometry_binding = Some(binding);
+        Ok(self)
+    }
+
+    /// Constructs a release-grade verified [`BoltPreloadSpec`] with full ISO 261/ISO 898-1/VDI 2230
+    /// fastener provenance AND verified [`BoltGeometryBinding`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn explicit_verified_bound(
+        name: impl Into<String>,
+        bolt_count: usize,
+        bolt_circle_dia_mm: f64,
+        thread_designation: &str,
+        strength_class: &str,
+        interface_role: impl Into<String>,
+        flange_stiffness_n_per_mm: f64,
+        binding: BoltGeometryBinding,
+    ) -> Result<Self, String> {
+        Self::explicit_verified(
+            name,
+            bolt_count,
+            bolt_circle_dia_mm,
+            thread_designation,
+            strength_class,
+            interface_role,
+            flange_stiffness_n_per_mm,
+        )?
+        .with_geometry_binding(binding)
     }
 
     /// Constructs an explicitly unverified exploratory [`BoltPreloadSpec`] from a plain unthreaded
@@ -689,11 +1194,12 @@ impl BoltPreloadSpec {
             bolt_stiffness_n_per_mm: 450_000.0,
             flange_stiffness_n_per_mm: 1_800_000.0,
             provenance,
+            geometry_binding: None,
         }
     }
 
-    /// Returns `true` ONLY when this bolt specification carries [`FastenerSpecProvenance::ExplicitVerified`]
-    /// AND passes all structural consistency checks.
+    /// Returns `true` ONLY when this bolt specification carries [`FastenerSpecProvenance::ExplicitVerified`],
+    /// a verified [`BoltGeometryBinding`], AND passes all structural/geometric consistency checks.
     pub fn is_release_grade_verified(&self) -> bool {
         validate_single_bolt_release_readiness(0, self).is_empty()
     }
@@ -702,19 +1208,19 @@ impl BoltPreloadSpec {
 impl Default for BoltPreloadSpec {
     fn default() -> Self {
         Self {
-            name: "Spindelflansch DIN 912 M10 12.9".into(),
+            name: "Spindelflansch DIN 912 M10 12.9 (Demo-Vorlage)".into(),
             bolt_count: 6,
             bolt_size_label: "M10 12.9".into(),
             bolt_circle_dia_mm: 112.0,
             preload_per_bolt_n: 32_000.0,
             bolt_stiffness_n_per_mm: 450_000.0,
             flange_stiffness_n_per_mm: 1_800_000.0,
-            provenance: FastenerSpecProvenance::ExplicitVerified {
-                thread_designation: "M10".into(),
-                pitch_mm: 1.5,
-                strength_class: "12.9".into(),
-                interface_role: "SpindleMountingFlange".into(),
+            provenance: FastenerSpecProvenance::UnknownExploratory {
+                nominal_hole_dia_mm: 0.0,
+                candidate_interpretations: Vec::new(),
+                reason: "Synthetic BoltPreloadSpec::default() template without identified CAD hole or verified BoltGeometryBinding; exploratory screening only.".into(),
             },
+            geometry_binding: None,
         }
     }
 }
@@ -739,6 +1245,36 @@ pub struct ScanLoadCase {
     pub target_max_runout_um: f64,
     pub max_allowed_gap_um: f64,
     pub bolts: Vec<BoltPreloadSpec>,
+    /// Operating load envelope & unit-system provenance. Defaults fail-closed to
+    /// [`LoadCaseProvenance::SyntheticDemoDefault`] so synthetic/demo defaults can NEVER pass
+    /// release-grade validation.
+    #[serde(default = "default_synthetic_load_case_provenance")]
+    pub load_case_provenance: LoadCaseProvenance,
+}
+
+impl ScanLoadCase {
+    /// Marks this [`ScanLoadCase`] with an explicit verified engineering operating envelope and
+    /// canonical `mm-N-MPa-tonne-s` unit system after validating non-empty metadata.
+    pub fn with_verified_operating_envelope(
+        mut self,
+        load_case_id: impl Into<String>,
+        specification_ref: impl Into<String>,
+    ) -> Result<Self, String> {
+        let id = load_case_id.into();
+        let spec_ref = specification_ref.into();
+        if id.trim().is_empty() {
+            return Err("VerifiedOperatingEnvelope requires a non-empty load_case_id".into());
+        }
+        if spec_ref.trim().is_empty() {
+            return Err("VerifiedOperatingEnvelope requires a non-empty specification_ref".into());
+        }
+        self.load_case_provenance = LoadCaseProvenance::VerifiedOperatingEnvelope {
+            load_case_id: id,
+            specification_ref: spec_ref,
+            unit_system: VERIFIED_LOAD_UNIT_SYSTEM.to_string(),
+        };
+        Ok(self)
+    }
 }
 
 impl Default for ScanLoadCase {
@@ -761,6 +1297,7 @@ impl Default for ScanLoadCase {
             target_max_runout_um: 10.0,
             max_allowed_gap_um: 5.0,
             bolts: vec![BoltPreloadSpec::default()],
+            load_case_provenance: default_synthetic_load_case_provenance(),
         }
     }
 }
@@ -839,9 +1376,12 @@ pub struct ToleranceScanReport {
     #[serde(default)]
     pub release_grade_fastener_verified: bool,
     /// Structured fastener specification & release-gate diagnostics (empty when verified;
-    /// contains `FASTENER_SPEC_UNVERIFIED` / `AMBIGUOUS_HOLE_DIAMETER` codes when blocked).
+    /// contains `FASTENER_SPEC_UNVERIFIED` / `AMBIGUOUS_HOLE_DIAMETER` / `LOAD_CONTRACT_*` codes when blocked).
     #[serde(default)]
     pub fastener_spec_diagnostics: Vec<String>,
+    /// Shared typed requested-vs-effective load contract audit for the 1D analytical solver.
+    #[serde(default)]
+    pub load_contract: LoadContractAudit,
 }
 
 /// Returns the 6 industrial clamping-chuck tolerance parameters audited by the Angst-Toleranzen scanner.
@@ -910,11 +1450,351 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
     ]
 }
 
+fn hole_dia_compatible_with_thread(
+    thread_designation: &str,
+    hole_dia_mm: f64,
+) -> Result<(), String> {
+    if !hole_dia_mm.is_finite() || hole_dia_mm <= 0.0 {
+        return Err(format!(
+            "Non-finite or non-positive verified_hole_dia_mm={hole_dia_mm}"
+        ));
+    }
+    let iso = crate::threads::lookup_thread_spec(thread_designation).ok_or_else(|| {
+        format!(
+            "Unknown ISO metric thread '{}' while validating CAD hole Ø{:.2} mm",
+            thread_designation.trim(),
+            hole_dia_mm
+        )
+    })?;
+    if iso.is_pipe() {
+        return Err(format!(
+            "Pipe thread '{}' cannot bind to a structural metric bolt hole",
+            iso.designation
+        ));
+    }
+    if (hole_dia_mm - iso.core_drill_mm).abs() <= 0.35 {
+        return Ok(());
+    }
+    let nom_d = iso.nominal_dia_mm;
+    let ref_match = ISO_HOLE_REFERENCES.iter().find(|entry| {
+        let prefix = format!("M{}×", nom_d as u32);
+        entry.thread_label.starts_with(&prefix)
+    });
+    if let Some(entry) = ref_match {
+        if (hole_dia_mm - entry.tap_drill_mm).abs() <= 0.35
+            || (hole_dia_mm >= entry.clearance_fine_mm - 0.35
+                && hole_dia_mm <= entry.clearance_coarse_mm + 0.35)
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "CAD hole Ø{:.2} mm is physically incompatible with ISO thread '{}' (expected DIN 336 tap-drill Ø{:.2}±0.35 mm or ISO 273 clearance Ø{:.2}..Ø{:.2} mm)",
+            hole_dia_mm,
+            iso.designation,
+            iso.core_drill_mm,
+            entry.clearance_fine_mm,
+            entry.clearance_coarse_mm
+        ));
+    }
+    if hole_dia_mm >= nom_d + 0.15 && hole_dia_mm <= nom_d * 1.25 + 1.0 {
+        return Ok(());
+    }
+    Err(format!(
+        "CAD hole Ø{:.2} mm is physically incompatible with ISO thread '{}' (expected tap-drill Ø{:.2}±0.35 mm or clearance Ø{:.2}..Ø{:.2} mm)",
+        hole_dia_mm,
+        iso.designation,
+        iso.core_drill_mm,
+        nom_d + 0.15,
+        nom_d * 1.25 + 1.0
+    ))
+}
+
+fn validate_bolt_geometry_binding_discrepancies(
+    idx: usize,
+    bolt: &BoltPreloadSpec,
+    binding: &BoltGeometryBinding,
+    vdi_opt: Option<&Vdi2230FastenerPreload>,
+) -> Vec<LoadContractDiscrepancy> {
+    let mut out = Vec::new();
+    let push_err = |out: &mut Vec<LoadContractDiscrepancy>,
+                    code: &str,
+                    field: &str,
+                    requested: String,
+                    effective: String,
+                    unsupported: bool,
+                    msg: String| {
+        out.push(LoadContractDiscrepancy {
+            code: code.to_string(),
+            scope: LoadContractScope::Analytical1D,
+            ring_index: Some(idx),
+            field: field.to_string(),
+            requested,
+            effective,
+            blocks_release: true,
+            unsupported,
+            message: format!("{code}: Bolt ring #{idx} ('{}'): {msg}", bolt.name),
+        });
+    };
+
+    if binding.cad_interface_id.trim().is_empty() {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.cad_interface_id",
+            "<empty>".into(),
+            "missing".into(),
+            false,
+            "BoltGeometryBinding requires a non-empty cad_interface_id.".into(),
+        );
+    }
+    if binding.verified_hole_count != bolt.bolt_count {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE,
+            "geometry_binding.verified_hole_count",
+            bolt.bolt_count.to_string(),
+            binding.verified_hole_count.to_string(),
+            true,
+            format!(
+                "Requested bolt_count={} disagrees with CAD verified_hole_count={}.",
+                bolt.bolt_count, binding.verified_hole_count
+            ),
+        );
+    }
+    if !binding.verified_bolt_circle_dia_mm.is_finite()
+        || !bolt.bolt_circle_dia_mm.is_finite()
+        || (binding.verified_bolt_circle_dia_mm - bolt.bolt_circle_dia_mm).abs() > 1e-3
+    {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE,
+            "geometry_binding.verified_bolt_circle_dia_mm",
+            format!("{:.3} mm", bolt.bolt_circle_dia_mm),
+            format!("{:.3} mm", binding.verified_bolt_circle_dia_mm),
+            true,
+            format!(
+                "Requested bolt_circle_dia_mm={:.3} disagrees with CAD verified_bolt_circle_dia_mm={:.3}.",
+                bolt.bolt_circle_dia_mm, binding.verified_bolt_circle_dia_mm
+            ),
+        );
+    }
+    if !binding.flange_outer_radius_mm.is_finite()
+        || !binding.flange_inner_radius_mm.is_finite()
+        || binding.flange_inner_radius_mm < 0.0
+        || binding.flange_outer_radius_mm <= binding.flange_inner_radius_mm
+    {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.flange_radius_envelope",
+            format!("BCD={:.3} mm", bolt.bolt_circle_dia_mm),
+            format!(
+                "[{:.3}, {:.3}] mm",
+                binding.flange_inner_radius_mm, binding.flange_outer_radius_mm
+            ),
+            true,
+            format!(
+                "Invalid flange radial envelope [r_inner={:.3}, r_outer={:.3}] mm.",
+                binding.flange_inner_radius_mm, binding.flange_outer_radius_mm
+            ),
+        );
+    } else if bolt.bolt_circle_dia_mm.is_finite() && binding.verified_hole_dia_mm.is_finite() {
+        let r_bolt = 0.5 * bolt.bolt_circle_dia_mm;
+        let r_hole = 0.5 * binding.verified_hole_dia_mm.max(0.0);
+        let min_wall = 0.5_f64;
+        if r_bolt - r_hole <= binding.flange_inner_radius_mm + min_wall
+            || r_bolt + r_hole >= binding.flange_outer_radius_mm - min_wall
+        {
+            push_err(
+                &mut out,
+                LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE,
+                "bolt_circle_radius_mm",
+                format!(
+                    "r={:.3} mm (hole Ø{:.2} mm -> span [{:.3}, {:.3}] mm)",
+                    r_bolt,
+                    binding.verified_hole_dia_mm,
+                    r_bolt - r_hole,
+                    r_bolt + r_hole
+                ),
+                format!(
+                    "flange [{:.3}, {:.3}] mm (min wall {:.2} mm)",
+                    binding.flange_inner_radius_mm, binding.flange_outer_radius_mm, min_wall
+                ),
+                true,
+                format!(
+                    "Bolt circle r={:.3} mm with Ø{:.2} mm holes violates flange radial envelope [{:.3}, {:.3}] mm.",
+                    r_bolt,
+                    binding.verified_hole_dia_mm,
+                    binding.flange_inner_radius_mm,
+                    binding.flange_outer_radius_mm
+                ),
+            );
+        }
+    }
+
+    if !binding.flange_plane_y_mm.is_finite() {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.flange_plane_y_mm",
+            format!("{}", binding.flange_plane_y_mm),
+            "non-finite".into(),
+            true,
+            "flange_plane_y_mm must be finite.".into(),
+        );
+    }
+    if !binding.clamped_length_mm.is_finite() || binding.clamped_length_mm <= 0.0 {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.clamped_length_mm",
+            format!("{}", binding.clamped_length_mm),
+            "invalid".into(),
+            true,
+            format!(
+                "Invalid clamped_length_mm={} (must be finite and > 0).",
+                binding.clamped_length_mm
+            ),
+        );
+    }
+    if !binding.bolt_youngs_modulus_mpa.is_finite()
+        || !(180_000.0..=230_000.0).contains(&binding.bolt_youngs_modulus_mpa)
+    {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.bolt_youngs_modulus_mpa",
+            format!("{:.1} MPa", binding.bolt_youngs_modulus_mpa),
+            "expected [180000, 230000] MPa".into(),
+            true,
+            format!(
+                "bolt_youngs_modulus_mpa={:.1} MPa outside ISO 898-1 steel range [180000, 230000] MPa.",
+                binding.bolt_youngs_modulus_mpa
+            ),
+        );
+    }
+
+    let r_bolt_safe = if bolt.bolt_circle_dia_mm.is_finite() && bolt.bolt_circle_dia_mm > 0.0 {
+        0.5 * bolt.bolt_circle_dia_mm
+    } else {
+        10.0
+    };
+    let max_allowed_rad_tol = (0.15 * r_bolt_safe).clamp(1.0, 8.0);
+    if !binding.max_radial_snap_tolerance_mm.is_finite()
+        || binding.max_radial_snap_tolerance_mm <= 0.0
+        || binding.max_radial_snap_tolerance_mm > max_allowed_rad_tol
+    {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.max_radial_snap_tolerance_mm",
+            format!("{:.3} mm", binding.max_radial_snap_tolerance_mm),
+            format!("(0, {:.3}] mm", max_allowed_rad_tol),
+            true,
+            format!(
+                "max_radial_snap_tolerance_mm={:.3} mm must lie in (0, {:.3}] mm.",
+                binding.max_radial_snap_tolerance_mm, max_allowed_rad_tol
+            ),
+        );
+    }
+    let max_allowed_ax_tol =
+        if binding.clamped_length_mm.is_finite() && binding.clamped_length_mm > 0.0 {
+            (0.25 * binding.clamped_length_mm).clamp(1.0, 8.0)
+        } else {
+            5.0
+        };
+    if !binding.max_axial_snap_tolerance_mm.is_finite()
+        || binding.max_axial_snap_tolerance_mm <= 0.0
+        || binding.max_axial_snap_tolerance_mm > max_allowed_ax_tol
+    {
+        push_err(
+            &mut out,
+            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            "geometry_binding.max_axial_snap_tolerance_mm",
+            format!("{:.3} mm", binding.max_axial_snap_tolerance_mm),
+            format!("(0, {:.3}] mm", max_allowed_ax_tol),
+            true,
+            format!(
+                "max_axial_snap_tolerance_mm={:.3} mm must lie in (0, {:.3}] mm.",
+                binding.max_axial_snap_tolerance_mm, max_allowed_ax_tol
+            ),
+        );
+    }
+
+    if let Some(vdi) = vdi_opt {
+        if let Err(msg) =
+            hole_dia_compatible_with_thread(&vdi.thread_designation, binding.verified_hole_dia_mm)
+        {
+            push_err(
+                &mut out,
+                LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+                "geometry_binding.verified_hole_dia_mm",
+                format!(
+                    "{} / Ø{:.2} mm",
+                    vdi.thread_designation, binding.verified_hole_dia_mm
+                ),
+                "incompatible".into(),
+                true,
+                msg,
+            );
+        }
+        if binding.clamped_length_mm.is_finite() && binding.clamped_length_mm > 0.0 {
+            let min_lk = vdi.nominal_dia_mm;
+            let max_lk = 20.0 * vdi.nominal_dia_mm;
+            if binding.clamped_length_mm < min_lk || binding.clamped_length_mm > max_lk {
+                push_err(
+                    &mut out,
+                    LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+                    "geometry_binding.clamped_length_mm",
+                    format!("{:.2} mm", binding.clamped_length_mm),
+                    format!("[{:.2}, {:.2}] mm", min_lk, max_lk),
+                    true,
+                    format!(
+                        "clamped_length_mm={:.2} mm outside VDI 2230 structural grip range [{:.2}, {:.2}] mm for {}.",
+                        binding.clamped_length_mm, min_lk, max_lk, vdi.thread_designation
+                    ),
+                );
+            } else if binding.bolt_youngs_modulus_mpa.is_finite()
+                && binding.bolt_youngs_modulus_mpa > 0.0
+                && bolt.bolt_stiffness_n_per_mm.is_finite()
+                && bolt.bolt_stiffness_n_per_mm > 0.0
+            {
+                let ref_ks = binding.bolt_youngs_modulus_mpa * vdi.stress_area_mm2
+                    / binding.clamped_length_mm;
+                let lo_ks = 0.35 * ref_ks;
+                let hi_ks = 1.50 * ref_ks;
+                if bolt.bolt_stiffness_n_per_mm < lo_ks || bolt.bolt_stiffness_n_per_mm > hi_ks {
+                    push_err(
+                        &mut out,
+                        FASTENER_SPEC_INCONSISTENT_CODE,
+                        "bolt_stiffness_n_per_mm",
+                        format!("{:.1} N/mm", bolt.bolt_stiffness_n_per_mm),
+                        format!("expected [{:.1}, {:.1}] N/mm for E*As/lk={:.1}", lo_ks, hi_ks, ref_ks),
+                        false,
+                        format!(
+                            "bolt_stiffness_n_per_mm={:.1} N/mm is inconsistent with bound grip length lk={:.2} mm (E*As/lk={:.1} N/mm).",
+                            bolt.bolt_stiffness_n_per_mm, binding.clamped_length_mm, ref_ks
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn validate_single_bolt_release_readiness(idx: usize, bolt: &BoltPreloadSpec) -> Vec<String> {
     let mut errs = Vec::new();
     if bolt.bolt_count < 3 {
         errs.push(format!(
             "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has bolt_count={} (< 3).",
+            bolt.name, bolt.bolt_count
+        ));
+    }
+    if bolt.bolt_count > MAX_SUPPORTED_BOLTS_PER_RING {
+        errs.push(format!(
+            "{LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE}: Bolt ring #{idx} ('{}') has bolt_count={} (> MAX_SUPPORTED_BOLTS_PER_RING={MAX_SUPPORTED_BOLTS_PER_RING}).",
             bolt.name, bolt.bolt_count
         ));
     }
@@ -925,15 +1805,17 @@ fn validate_single_bolt_release_readiness(idx: usize, bolt: &BoltPreloadSpec) ->
         ));
     }
     if !bolt.bolt_stiffness_n_per_mm.is_finite()
-        || bolt.bolt_stiffness_n_per_mm <= 0.0
+        || bolt.bolt_stiffness_n_per_mm < 1_000.0
         || !bolt.flange_stiffness_n_per_mm.is_finite()
-        || bolt.flange_stiffness_n_per_mm <= 0.0
+        || bolt.flange_stiffness_n_per_mm < 1_000.0
     {
         errs.push(format!(
-            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has invalid stiffness values.",
+            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has invalid stiffness values (must be finite and >= 1000 N/mm).",
             bolt.name
         ));
     }
+
+    let mut verified_vdi: Option<Vdi2230FastenerPreload> = None;
 
     match &bolt.provenance {
         FastenerSpecProvenance::UnknownExploratory {
@@ -1010,6 +1892,7 @@ fn validate_single_bolt_release_readiness(idx: usize, bolt: &BoltPreloadSpec) ->
                             vdi.strength_class
                         ));
                     }
+                    verified_vdi = Some(vdi);
                 }
                 Err(msg) => {
                     errs.push(format!(
@@ -1020,24 +1903,672 @@ fn validate_single_bolt_release_readiness(idx: usize, bolt: &BoltPreloadSpec) ->
             }
         }
     }
+
+    match &bolt.geometry_binding {
+        None => {
+            errs.push(format!(
+                "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') lacks a verified BoltGeometryBinding (CAD feature/interface, flange envelope, flange plane Y, and clamped length required for release).",
+                bolt.name
+            ));
+        }
+        Some(binding) => {
+            for d in validate_bolt_geometry_binding_discrepancies(
+                idx,
+                bolt,
+                binding,
+                verified_vdi.as_ref(),
+            ) {
+                errs.push(d.message);
+            }
+        }
+    }
+
     errs
 }
 
-/// Fail-closed release-readiness gate verifying that every bolted joint in `load_case` carries an
-/// explicit, physically consistent ISO thread + ISO 898-1 strength class + structural interface
-/// provenance (NEVER allowing inferred/unthreaded nominal bore heuristics to pass release approval).
+/// Evaluates the shared typed requested-vs-effective load contract for the 1D analytical tolerance
+/// scanner, catching every operating-load clamp, invalid/non-finite input, synthetic demo default,
+/// unverified fastener provenance, and missing/inconsistent CAD geometry binding.
+pub fn audit_1d_load_contract(load_case: &ScanLoadCase) -> LoadContractAudit {
+    let mut audit = LoadContractAudit {
+        status: LoadContractStatus::ExactMatch,
+        scope: Some(LoadContractScope::Analytical1D),
+        unit_system: match &load_case.load_case_provenance {
+            LoadCaseProvenance::VerifiedOperatingEnvelope { unit_system, .. } => {
+                unit_system.clone()
+            }
+            LoadCaseProvenance::SyntheticDemoDefault { .. } => {
+                "UNVERIFIED_DEMO (assumed mm-N-MPa-tonne-s)".into()
+            }
+        },
+        release_grade_ready: false,
+        requested_rings: Vec::with_capacity(load_case.bolts.len()),
+        effective_rings: Vec::with_capacity(load_case.bolts.len()),
+        discrepancies: Vec::new(),
+        proxy_caveats: vec![
+            "1D analytical VDI 2230 evaluates each bolt ring conservatively against 100% of external tipping moment and axial cutting load (no parallel multi-ring stiffness load sharing).".into(),
+            "1D elastic ensemble uses analytical screening parameters (body_rear_coax_mean=10.5 um, cone lock micro-slip s_slip=0.045 mm, nominal elastomer slot=2.5 mm, spindle lateral stiffness=500 kN/mm).".into(),
+        ],
+    };
+
+    // 1. Operating load provenance & unit-system check
+    match &load_case.load_case_provenance {
+        LoadCaseProvenance::SyntheticDemoDefault { source, reason } => {
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_DEMO_DEFAULT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: None,
+                field: "load_case_provenance".into(),
+                requested: source.clone(),
+                effective: "exploratory_only".into(),
+                blocks_release: true,
+                unsupported: false,
+                message: format!(
+                    "{LOAD_CONTRACT_DEMO_DEFAULT_CODE}: Synthetic/demo load case ('{source}') BLOCKS release approval. {reason}"
+                ),
+            });
+        }
+        LoadCaseProvenance::VerifiedOperatingEnvelope {
+            load_case_id,
+            specification_ref,
+            unit_system,
+        } => {
+            if load_case_id.trim().is_empty() || specification_ref.trim().is_empty() {
+                audit.discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_DEMO_DEFAULT_CODE.into(),
+                    scope: LoadContractScope::Analytical1D,
+                    ring_index: None,
+                    field: "load_case_provenance".into(),
+                    requested: format!("id='{load_case_id}', ref='{specification_ref}'"),
+                    effective: "incomplete".into(),
+                    blocks_release: true,
+                    unsupported: false,
+                    message: format!(
+                        "{LOAD_CONTRACT_DEMO_DEFAULT_CODE}: VerifiedOperatingEnvelope requires non-empty load_case_id and specification_ref."
+                    ),
+                });
+            }
+            if unit_system.trim() != VERIFIED_LOAD_UNIT_SYSTEM {
+                audit.discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_UNIT_MISMATCH_CODE.into(),
+                    scope: LoadContractScope::Analytical1D,
+                    ring_index: None,
+                    field: "unit_system".into(),
+                    requested: unit_system.clone(),
+                    effective: VERIFIED_LOAD_UNIT_SYSTEM.into(),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_UNIT_MISMATCH_CODE}: Declared unit_system '{unit_system}' does not match required canonical '{VERIFIED_LOAD_UNIT_SYSTEM}'."
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Operating load & 1D parameter bounds (ZERO silent clamps!)
+    let mut check_range = |field: &str, val: f64, min: f64, max: f64, unit: &str, hard_lo: f64| {
+        if !val.is_finite() || val < hard_lo {
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: None,
+                field: field.into(),
+                requested: format!("{val} {unit}"),
+                effective: format!("clamped/fallback to [{min}, {max}] {unit}"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Operating parameter '{field}'={val} {unit} is non-finite or below physical lower bound {hard_lo} {unit}."
+                ),
+            });
+        } else if val < min || val > max {
+            let eff = val.clamp(min, max);
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: None,
+                field: field.into(),
+                requested: format!("{val:.4} {unit}"),
+                effective: format!("{eff:.4} {unit}"),
+                blocks_release: true,
+                unsupported: false,
+                message: format!(
+                    "{LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE}: Operating parameter '{field}'={val:.4} {unit} lies outside shared 1D/CCX range [{min:.4}, {max:.4}] {unit} (would be clamped to {eff:.4})."
+                ),
+            });
+        }
+    };
+
+    check_range(
+        "axial_draw_force_n",
+        load_case.axial_draw_force_n,
+        0.0,
+        1.0e7,
+        "N",
+        0.0,
+    );
+    check_range("spindle_rpm", load_case.spindle_rpm, 0.0, 1.0e6, "rpm", 0.0);
+    check_range(
+        "cone_half_angle_deg",
+        load_case.cone_half_angle_deg,
+        1.0,
+        45.0,
+        "deg",
+        1e-6,
+    );
+    check_range(
+        "cone_friction_mu",
+        load_case.cone_friction_mu,
+        0.0,
+        0.6,
+        "-",
+        0.0,
+    );
+    check_range(
+        "segment_mass_kg",
+        load_case.segment_mass_kg,
+        0.0,
+        500.0,
+        "kg",
+        0.0,
+    );
+    check_range(
+        "segment_cg_radius_mm",
+        load_case.segment_cg_radius_mm,
+        0.0,
+        2000.0,
+        "mm",
+        0.0,
+    );
+    check_range(
+        "cone_contact_length_mm",
+        load_case.cone_contact_length_mm,
+        5.0,
+        1000.0,
+        "mm",
+        1e-6,
+    );
+    check_range(
+        "workpiece_dia_mm",
+        load_case.workpiece_dia_mm,
+        5.0,
+        2000.0,
+        "mm",
+        1e-6,
+    );
+    check_range(
+        "radial_cutting_force_n",
+        load_case.radial_cutting_force_n,
+        0.0,
+        5.0e6,
+        "N",
+        0.0,
+    );
+    check_range(
+        "axial_cutting_force_n",
+        load_case.axial_cutting_force_n,
+        0.0,
+        5.0e6,
+        "N",
+        0.0,
+    );
+    check_range(
+        "cutting_overhang_mm",
+        load_case.cutting_overhang_mm,
+        0.0,
+        2000.0,
+        "mm",
+        0.0,
+    );
+    check_range(
+        "segment_radial_stiffness_n_per_mm",
+        load_case.segment_radial_stiffness_n_per_mm,
+        1_000.0,
+        1.0e9,
+        "N/mm",
+        1e-6,
+    );
+    check_range(
+        "elastomer_stiffness_n_per_mm",
+        load_case.elastomer_stiffness_n_per_mm,
+        10.0,
+        1.0e8,
+        "N/mm",
+        1e-6,
+    );
+    check_range(
+        "target_max_runout_um",
+        load_case.target_max_runout_um,
+        1e-6,
+        1.0e5,
+        "um",
+        1e-6,
+    );
+    check_range(
+        "max_allowed_gap_um",
+        load_case.max_allowed_gap_um,
+        0.0,
+        1.0e5,
+        "um",
+        0.0,
+    );
+
+    if !(3..=6).contains(&load_case.segment_count) {
+        let eff_seg = load_case.segment_count.clamp(3, 6);
+        audit.discrepancies.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE.into(),
+            scope: LoadContractScope::Analytical1D,
+            ring_index: None,
+            field: "segment_count".into(),
+            requested: load_case.segment_count.to_string(),
+            effective: eff_seg.to_string(),
+            blocks_release: true,
+            unsupported: load_case.segment_count == 0,
+            message: format!(
+                "{LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE}: segment_count={} lies outside supported 360-deg ensemble range [3, 6] (clamped to {eff_seg}).",
+                load_case.segment_count
+            ),
+        });
+    }
+
+    // 3. Bolted joint specifications
+    if load_case.bolts.is_empty() {
+        audit.discrepancies.push(LoadContractDiscrepancy {
+            code: FASTENER_SPEC_MISSING_CODE.into(),
+            scope: LoadContractScope::Analytical1D,
+            ring_index: None,
+            field: "bolts".into(),
+            requested: "0 rings".into(),
+            effective: "0 rings".into(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{FASTENER_SPEC_MISSING_CODE}: {FASTENER_SPEC_UNVERIFIED_CODE}: No bolted joint specification provided; release approval requires explicit verified fastener provenance and CAD geometry binding."
+            ),
+        });
+    }
+
+    for (idx, bolt) in load_case.bolts.iter().enumerate() {
+        let req_shank = try_resolve_explicit_shank_diameter_mm(bolt);
+        let eff_shank = resolve_b31_bolt_shank_diameter_mm(bolt);
+        let r_req = 0.5 * bolt.bolt_circle_dia_mm;
+        audit.requested_rings.push(RequestedBoltRing {
+            ring_index: idx,
+            name: bolt.name.clone(),
+            bolt_count: bolt.bolt_count,
+            bolt_circle_dia_mm: bolt.bolt_circle_dia_mm,
+            bolt_circle_radius_mm: r_req,
+            shank_diameter_mm: req_shank,
+            preload_per_bolt_n: bolt.preload_per_bolt_n,
+            bolt_stiffness_n_per_mm: bolt.bolt_stiffness_n_per_mm,
+            flange_stiffness_n_per_mm: bolt.flange_stiffness_n_per_mm,
+            flange_plane_y_mm: bolt.geometry_binding.as_ref().map(|b| b.flange_plane_y_mm),
+            clamped_length_mm: bolt.geometry_binding.as_ref().map(|b| b.clamped_length_mm),
+            has_verified_provenance: matches!(
+                bolt.provenance,
+                FastenerSpecProvenance::ExplicitVerified { .. }
+            ),
+            has_geometry_binding: bolt.geometry_binding.is_some(),
+        });
+
+        let mut ring_invalid = false;
+        if bolt.bolt_count == 0 {
+            ring_invalid = true;
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: Some(idx),
+                field: "bolt_count".into(),
+                requested: "0".into(),
+                effective: "blocked".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{idx} ('{}') requested bolt_count=0 (cannot be silently promoted to 1).",
+                    bolt.name
+                ),
+            });
+        }
+        if !bolt.bolt_circle_dia_mm.is_finite() || bolt.bolt_circle_dia_mm <= 0.0 {
+            ring_invalid = true;
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: Some(idx),
+                field: "bolt_circle_dia_mm".into(),
+                requested: format!("{}", bolt.bolt_circle_dia_mm),
+                effective: "blocked".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{idx} ('{}') has invalid bolt_circle_dia_mm={}.",
+                    bolt.name, bolt.bolt_circle_dia_mm
+                ),
+            });
+        }
+        if !bolt.preload_per_bolt_n.is_finite() || bolt.preload_per_bolt_n <= 0.0 {
+            ring_invalid = true;
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: Some(idx),
+                field: "preload_per_bolt_n".into(),
+                requested: format!("{} N", bolt.preload_per_bolt_n),
+                effective: "blocked".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{idx} ('{}') has invalid preload_per_bolt_n={} N (must be finite and > 0).",
+                    bolt.name, bolt.preload_per_bolt_n
+                ),
+            });
+        } else if bolt.preload_per_bolt_n < 100.0 || bolt.preload_per_bolt_n > 1.0e7 {
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PRELOAD_MISMATCH_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: Some(idx),
+                field: "preload_per_bolt_n".into(),
+                requested: format!("{:.3} N", bolt.preload_per_bolt_n),
+                effective: format!("{:.3} N (outside structural VDI 2230 range [100, 1e7] N)", bolt.preload_per_bolt_n),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PRELOAD_MISMATCH_CODE}: Bolt ring #{idx} ('{}') preload_per_bolt_n={:.3} N lies outside structural metric fastener envelope [100.0, 1.0e7] N.",
+                    bolt.name, bolt.preload_per_bolt_n
+                ),
+            });
+        }
+        if !bolt.bolt_stiffness_n_per_mm.is_finite()
+            || bolt.bolt_stiffness_n_per_mm <= 0.0
+            || !bolt.flange_stiffness_n_per_mm.is_finite()
+            || bolt.flange_stiffness_n_per_mm <= 0.0
+        {
+            ring_invalid = true;
+            audit.discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::Analytical1D,
+                ring_index: Some(idx),
+                field: "stiffness_n_per_mm".into(),
+                requested: format!(
+                    "k_s={}, k_p={}",
+                    bolt.bolt_stiffness_n_per_mm, bolt.flange_stiffness_n_per_mm
+                ),
+                effective: "blocked".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{idx} ('{}') has non-finite or non-positive stiffness.",
+                    bolt.name
+                ),
+            });
+        }
+
+        // Fastener provenance + VDI 2230 + BoltGeometryBinding validation
+        for msg in validate_single_bolt_release_readiness(idx, bolt) {
+            let code = msg
+                .split(':')
+                .next()
+                .unwrap_or(FASTENER_SPEC_UNVERIFIED_CODE)
+                .trim()
+                .to_string();
+            let is_unsup = code == LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE
+                || code == LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE
+                || msg.contains("incompatible")
+                || msg.contains("violates flange radial envelope");
+            if !audit.discrepancies.iter().any(|d| d.message == msg) {
+                audit.discrepancies.push(LoadContractDiscrepancy {
+                    code,
+                    scope: LoadContractScope::Analytical1D,
+                    ring_index: Some(idx),
+                    field: "fastener_spec".into(),
+                    requested: bolt.bolt_size_label.clone(),
+                    effective: if bolt.geometry_binding.is_some() {
+                        "bound_check_failed".into()
+                    } else {
+                        "unverified_or_unbound".into()
+                    },
+                    blocks_release: true,
+                    unsupported: is_unsup,
+                    message: msg,
+                });
+            }
+        }
+
+        let eff_r = if r_req.is_finite() && r_req > 0.0 {
+            r_req
+        } else {
+            0.0
+        };
+        let eff_preload = if bolt.preload_per_bolt_n.is_finite() && bolt.preload_per_bolt_n > 0.0 {
+            bolt.preload_per_bolt_n
+        } else {
+            0.0
+        };
+        audit.effective_rings.push(EffectiveBoltRing {
+            ring_index: idx,
+            name: bolt.name.clone(),
+            effective_bolt_count: if ring_invalid { 0 } else { bolt.bolt_count },
+            effective_radius_mean_mm: eff_r,
+            effective_radius_min_mm: eff_r,
+            effective_radius_max_mm: eff_r,
+            max_radial_error_mm: 0.0,
+            max_axial_error_mm: 0.0,
+            effective_shank_diameter_mm: eff_shank,
+            effective_preload_per_bolt_n: eff_preload,
+            effective_bolt_length_mm: bolt.geometry_binding.as_ref().map(|b| b.clamped_length_mm),
+            effective_flange_plane_y_mm: bolt
+                .geometry_binding
+                .as_ref()
+                .map(|b| b.flange_plane_y_mm),
+            used_proxy_bolt_length: bolt.geometry_binding.is_none(),
+            used_proxy_flange_plane: bolt.geometry_binding.is_none(),
+            used_proxy_part_material: bolt.geometry_binding.is_none(),
+            used_proxy_shank_diameter: req_shank.is_none(),
+        });
+    }
+
+    audit.finalize_status();
+    audit
+}
+
+/// Fail-closed release-readiness gate verifying that:
+/// 1. `load_case` declares a verified operating envelope and canonical `mm-N-MPa-tonne-s` units
+///    (blocking `ScanLoadCase::default()` / synthetic demo load cases),
+/// 2. every operating load parameter lies within shared 1D/CCX unclamped bounds, and
+/// 3. every bolted joint carries explicit, physically consistent ISO 261 + ISO 898-1 + VDI 2230
+///    provenance AND a verified [`BoltGeometryBinding`].
 pub fn validate_tolerance_scan_release_readiness(
     load_case: &ScanLoadCase,
 ) -> Result<(), Vec<String>> {
+    let audit = audit_1d_load_contract(load_case);
+    if audit.is_release_grade_ready() {
+        Ok(())
+    } else {
+        Err(audit.blocking_messages())
+    }
+}
+
+/// Validates that every bolted ring's [`BoltGeometryBinding`] matches the actual CAD feature tree
+/// and rebuilt 3D solid radial/axial envelope of `doc`.
+pub fn validate_load_case_against_part(
+    doc: &PartDocument,
+    load_case: &ScanLoadCase,
+) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
-    if load_case.bolts.is_empty() {
-        errs.push(format!(
-            "{FASTENER_SPEC_MISSING_CODE}: {FASTENER_SPEC_UNVERIFIED_CODE}: No bolted joint specification provided; release approval requires explicit verified fastener provenance."
-        ));
-        return Err(errs);
+    if let Err(base_errs) = validate_tolerance_scan_release_readiness(load_case) {
+        errs.extend(base_errs);
+    }
+    let rebuild = doc.rebuild(0.3);
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for p in &rebuild.mesh.positions {
+        for k in 0..3 {
+            let v = f64::from(p[k]);
+            bmin[k] = bmin[k].min(v);
+            bmax[k] = bmax[k].max(v);
+        }
+    }
+    let has_solid =
+        !rebuild.mesh.positions.is_empty() && bmin[0].is_finite() && bmax[0].is_finite();
+    let cx = if has_solid {
+        0.5 * (bmin[0] + bmax[0])
+    } else {
+        0.0
+    };
+    let cz = if has_solid {
+        0.5 * (bmin[2] + bmax[2])
+    } else {
+        0.0
+    };
+    let (solid_r_min, solid_r_max) = if has_solid {
+        let mut rmin = f64::INFINITY;
+        let mut rmax = 0.0_f64;
+        for p in &rebuild.mesh.positions {
+            let r = (f64::from(p[0]) - cx).hypot(f64::from(p[2]) - cz);
+            rmin = rmin.min(r);
+            rmax = rmax.max(r);
+        }
+        (if rmin.is_finite() { rmin } else { 0.0 }, rmax)
+    } else {
+        (0.0, 0.0)
+    };
+
+    for (idx, bolt) in load_case.bolts.iter().enumerate() {
+        let Some(ref binding) = bolt.geometry_binding else {
+            continue;
+        };
+        if let Some(fid) = binding.cad_feature_id {
+            match doc.features.iter().find(|f| f.id == fid) {
+                None => errs.push(format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') binds to missing feature F{fid} in part '{}'.",
+                    bolt.name, doc.name
+                )),
+                Some(feat) if feat.suppressed => errs.push(format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') binds to suppressed feature F{fid} ('{}') in part '{}'.",
+                    bolt.name, feat.name, doc.name
+                )),
+                Some(feat) => {
+                    if let FeatureKind::CircularHolePattern {
+                        bolt_circle_dia_mm,
+                        hole_dia_mm,
+                        count,
+                        ..
+                    } = feat.kind
+                    {
+                        if count as usize != bolt.bolt_count {
+                            errs.push(format!(
+                                "{LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE}: Bolt ring #{idx} ('{}') requests {} bolts, but CAD feature F{fid} ('{}') has {} holes.",
+                                bolt.name, bolt.bolt_count, feat.name, count
+                            ));
+                        }
+                        if (bolt_circle_dia_mm - bolt.bolt_circle_dia_mm).abs() > 1e-3 {
+                            errs.push(format!(
+                                "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{idx} ('{}') requests BCD={:.3} mm, but CAD feature F{fid} ('{}') has BCD={:.3} mm.",
+                                bolt.name, bolt.bolt_circle_dia_mm, feat.name, bolt_circle_dia_mm
+                            ));
+                        }
+                        if (hole_dia_mm - binding.verified_hole_dia_mm).abs() > 1e-3 {
+                            errs.push(format!(
+                                "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') binding claims hole Ø{:.2} mm, but CAD feature F{fid} ('{}') has Ø{:.2} mm.",
+                                bolt.name, binding.verified_hole_dia_mm, feat.name, hole_dia_mm
+                            ));
+                        }
+                    } else {
+                        errs.push(format!(
+                            "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') feature F{fid} ('{}') is not a CircularHolePattern.",
+                            bolt.name, feat.name
+                        ));
+                    }
+                }
+            }
+        }
+        if has_solid {
+            let r_bolt = 0.5 * bolt.bolt_circle_dia_mm;
+            let r_hole = 0.5 * binding.verified_hole_dia_mm.max(0.0);
+            if r_bolt + r_hole > solid_r_max + 0.5 || r_bolt - r_hole < solid_r_min - 0.5 {
+                errs.push(format!(
+                    "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{idx} ('{}') r={:.3} mm (hole Ø{:.2} mm) lies outside part '{}' solid radial envelope [{:.2}, {:.2}] mm.",
+                    bolt.name, r_bolt, binding.verified_hole_dia_mm, doc.name, solid_r_min, solid_r_max
+                ));
+            }
+            let env_tol = (0.05 * solid_r_max).max(2.0);
+            if (binding.flange_outer_radius_mm - solid_r_max).abs() > env_tol {
+                errs.push(format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') binding flange_outer_radius_mm={:.2} mm disagrees with part '{}' actual outer radius {:.2} mm (tol {:.2} mm).",
+                    bolt.name, binding.flange_outer_radius_mm, doc.name, solid_r_max, env_tol
+                ));
+            }
+            if binding.flange_plane_y_mm < bmin[1] - 0.5
+                || binding.flange_plane_y_mm > bmax[1] + 0.5
+            {
+                errs.push(format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') flange_plane_y_mm={:.2} mm lies outside part '{}' axial envelope [{:.2}, {:.2}] mm.",
+                    bolt.name, binding.flange_plane_y_mm, doc.name, bmin[1], bmax[1]
+                ));
+            }
+        }
+    }
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+/// Validates that every bolted ring's [`BoltGeometryBinding`] matches an unsuppressed embedded
+/// part in `asm` (when `cad_feature_id` is specified) and passes all release-grade load-contract checks.
+pub fn validate_load_case_against_assembly(
+    asm: &AssemblyDocument,
+    load_case: &ScanLoadCase,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if let Err(base_errs) = validate_tolerance_scan_release_readiness(load_case) {
+        errs.extend(base_errs);
     }
     for (idx, bolt) in load_case.bolts.iter().enumerate() {
-        errs.extend(validate_single_bolt_release_readiness(idx, bolt));
+        let Some(ref binding) = bolt.geometry_binding else {
+            continue;
+        };
+        if let Some(fid) = binding.cad_feature_id {
+            let mut matched = false;
+            for comp in &asm.components {
+                if comp.suppressed {
+                    continue;
+                }
+                if let ComponentSource::EmbeddedPart(part) = &comp.source {
+                    if let Some(feat) = part.features.iter().find(|f| f.id == fid && !f.suppressed)
+                    {
+                        if let FeatureKind::CircularHolePattern {
+                            bolt_circle_dia_mm,
+                            hole_dia_mm,
+                            count,
+                            ..
+                        } = feat.kind
+                        {
+                            if count as usize == bolt.bolt_count
+                                && (bolt_circle_dia_mm - bolt.bolt_circle_dia_mm).abs() <= 1e-3
+                                && (hole_dia_mm - binding.verified_hole_dia_mm).abs() <= 1e-3
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                errs.push(format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{idx} ('{}') CAD feature F{fid} ({}x Ø{:.2} on BCD {:.2} mm) did not match any unsuppressed embedded part in assembly '{}'.",
+                    bolt.name,
+                    bolt.bolt_count,
+                    binding.verified_hole_dia_mm,
+                    bolt.bolt_circle_dia_mm,
+                    asm.name
+                ));
+            }
+        }
     }
     if errs.is_empty() {
         Ok(())
@@ -1172,6 +2703,20 @@ pub fn infer_scan_params_from_assembly(
 
     if let Some(ref cand) = best_bolt_circle {
         apply_inferred_hole_pattern_unverified(&mut lc, cand);
+    } else if let Some(b0) = lc.bolts.first_mut() {
+        b0.bolt_size_label =
+            "UNKNOWN (no bolted hole pattern found; explicit thread & strength class required)"
+                .into();
+        b0.preload_per_bolt_n = UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N;
+        b0.provenance = FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm: 0.0,
+            candidate_interpretations: Vec::new(),
+            reason: format!(
+                "Assembly '{}' contains no identified bolted hole pattern; explicit thread designation, ISO 898-1 strength class, structural interface role, and BoltGeometryBinding are required.",
+                asm.name
+            ),
+        };
+        b0.geometry_binding = None;
     }
 
     // 2. Refine from actual rebuilt 3D B-Rep geometry & mass properties when provided
@@ -1341,9 +2886,14 @@ pub fn run_assembly_tolerance_scan(
     };
     let f_rad_nom = draw_force / (alpha_rad + rho_f_rad).tan();
     let omega = 2.0 * PI * rpm_clean / 60.0;
-    let n_seg = load_case.segment_count.max(3);
+    let n_seg = load_case.segment_count.clamp(3, 6);
     let centrifugal_loss_n = (n_seg as f64) * seg_mass * (seg_cg_r * 1e-3) * omega * omega;
     let effective_radial_clamping_force_n = (f_rad_nom - centrifugal_loss_n).max(0.0);
+
+    // 1b. Evaluate shared typed 1D load contract BEFORE building recommendations
+    let load_contract = audit_1d_load_contract(load_case);
+    let release_grade_fastener_verified = load_contract.is_release_grade_ready();
+    let fastener_spec_diagnostics = load_contract.blocking_messages();
 
     // 2. Bolted joint 1D VDI 2230 pre-tension & gap opening ("Klaffen")
     let (bolt_lift_off_safety_factor, max_joint_gap_opening_um) =
@@ -1449,7 +2999,7 @@ pub fn run_assembly_tolerance_scan(
             delta_bearing_pct,
         );
 
-        let (recommendation_de, engineering_reason_de) = build_german_guidance(
+        let (raw_recommendation_de, engineering_reason_de) = build_german_guidance(
             spec,
             traffic_light,
             base_sim.p99_runout_um,
@@ -1460,6 +3010,13 @@ pub fn run_assembly_tolerance_scan(
             wide_sim.mean_wear_work_mj,
             effective_radial_clamping_force_n,
         );
+        let recommendation_de = if release_grade_fastener_verified {
+            raw_recommendation_de
+        } else {
+            format!(
+                "[EXPLORATORY / NICHT FREIGABEFÄHIG — unbestätigte oder synthetische Lastannahme] {raw_recommendation_de}"
+            )
+        };
 
         items.push(ToleranceSensitivityItem {
             name: spec.name.clone(),
@@ -1510,12 +3067,6 @@ pub fn run_assembly_tolerance_scan(
         .map(|it| it.estimated_cost_saving_pct)
         .sum();
 
-    let (release_grade_fastener_verified, fastener_spec_diagnostics) =
-        match validate_tolerance_scan_release_readiness(load_case) {
-            Ok(()) => (true, Vec::new()),
-            Err(diags) => (false, diags),
-        };
-
     ToleranceScanReport {
         assembly_name: assembly_name.to_string(),
         sample_count: n_samples,
@@ -1537,6 +3088,7 @@ pub fn run_assembly_tolerance_scan(
         items,
         release_grade_fastener_verified,
         fastener_spec_diagnostics,
+        load_contract,
     }
 }
 
@@ -1587,7 +3139,7 @@ fn compute_rigid_worst_case_runout_um(lc: &ScanLoadCase, p: &TolParamBundle) -> 
         40.0
     };
     let overhang = if lc.cutting_overhang_mm.is_finite() {
-        lc.cutting_overhang_mm.max(5.0)
+        lc.cutting_overhang_mm.max(0.0)
     } else {
         65.0
     };
@@ -1643,7 +3195,7 @@ fn simulate_360_elastic_ensemble(
         40.0
     };
     let overhang = if lc.cutting_overhang_mm.is_finite() {
-        lc.cutting_overhang_mm.max(5.0)
+        lc.cutting_overhang_mm.max(0.0)
     } else {
         65.0
     };
@@ -1658,7 +3210,7 @@ fn simulate_360_elastic_ensemble(
         6.8428_f64.to_radians()
     };
     let mu = if lc.cone_friction_mu.is_finite() {
-        lc.cone_friction_mu.clamp(0.01, 0.5)
+        lc.cone_friction_mu.clamp(0.0, 0.6)
     } else {
         0.12
     };
@@ -1810,32 +3362,40 @@ fn simulate_360_elastic_ensemble(
 
 fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
     if lc.bolts.is_empty() {
-        return (10.0, 0.0);
+        return (0.0, f64::INFINITY);
     }
     if !lc.radial_cutting_force_n.is_finite()
+        || lc.radial_cutting_force_n < 0.0
         || !lc.cutting_overhang_mm.is_finite()
+        || lc.cutting_overhang_mm < 0.0
         || !lc.axial_cutting_force_n.is_finite()
+        || lc.axial_cutting_force_n < 0.0
     {
         return (0.0, f64::INFINITY);
     }
-    let m_cut_n_mm = lc.radial_cutting_force_n.abs() * lc.cutting_overhang_mm.max(0.0);
-    let f_ax_ext_n = lc.axial_cutting_force_n.max(0.0);
+    let m_cut_n_mm = lc.radial_cutting_force_n * lc.cutting_overhang_mm;
+    let f_ax_ext_n = lc.axial_cutting_force_n;
 
     let mut min_sf = f64::INFINITY;
     let mut max_gap_um = 0.0_f64;
 
     for bolt in &lc.bolts {
-        if !bolt.bolt_circle_dia_mm.is_finite()
+        if bolt.bolt_count == 0
+            || !bolt.bolt_circle_dia_mm.is_finite()
+            || bolt.bolt_circle_dia_mm <= 0.0
             || !bolt.bolt_stiffness_n_per_mm.is_finite()
+            || bolt.bolt_stiffness_n_per_mm <= 0.0
             || !bolt.flange_stiffness_n_per_mm.is_finite()
+            || bolt.flange_stiffness_n_per_mm <= 0.0
             || !bolt.preload_per_bolt_n.is_finite()
+            || bolt.preload_per_bolt_n <= 0.0
         {
             return (0.0, f64::INFINITY);
         }
-        let n_bolts = bolt.bolt_count.max(1) as f64;
-        let r_b = (bolt.bolt_circle_dia_mm * 0.5).max(5.0);
-        let k_s = bolt.bolt_stiffness_n_per_mm.max(1_000.0);
-        let k_p = bolt.flange_stiffness_n_per_mm.max(1_000.0);
+        let n_bolts = bolt.bolt_count as f64;
+        let r_b = bolt.bolt_circle_dia_mm * 0.5;
+        let k_s = bolt.bolt_stiffness_n_per_mm;
+        let k_p = bolt.flange_stiffness_n_per_mm;
         let phi = k_s / (k_s + k_p);
 
         // Peak tension-side bolt force under tipping moment M + axial pull F_ax
@@ -1844,7 +3404,7 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
         let f_ext_bolt = f_moment_bolt + f_axial_bolt;
 
         let unload = (1.0 - phi) * f_ext_bolt;
-        let f_preload = bolt.preload_per_bolt_n.max(1.0);
+        let f_preload = bolt.preload_per_bolt_n;
         if !unload.is_finite() || !f_preload.is_finite() {
             return (0.0, f64::INFINITY);
         }
@@ -1875,7 +3435,7 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
     }
 
     if !min_sf.is_finite() {
-        min_sf = 10.0;
+        min_sf = 0.0;
     }
     (min_sf, max_gap_um)
 }
@@ -2132,6 +3692,13 @@ pub struct CalculixExportReport {
     /// Explicit kinematic boundary-condition classification for each meshed body (`Fixed`, `ContactCoupled`, `StabilizedFallback`).
     #[serde(default)]
     pub body_bc_summary: Vec<String>,
+    /// Shared typed requested-vs-effective load contract audit combining 1D, CCX B31 placement,
+    /// and independently parsed `.inp` deck verification.
+    #[serde(default)]
+    pub load_contract: LoadContractAudit,
+    /// Independent parse result of the ACTUALLY GENERATED CalculiX `.inp` `B31` pretension deck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed_b31_deck: Option<ParsedCcxB31Deck>,
 }
 
 /// Exterior triangular boundary face of a CalculiX `C3D4` tetrahedral element.
@@ -2296,19 +3863,28 @@ fn try_parse_bolt_diameter_mm(label: &str) -> Option<f64> {
     None
 }
 
-fn resolve_b31_bolt_shank_diameter_mm(spec: &BoltPreloadSpec) -> f64 {
+fn try_resolve_explicit_shank_diameter_mm(spec: &BoltPreloadSpec) -> Option<f64> {
     if let Some(d) = try_parse_bolt_diameter_mm(&spec.bolt_size_label) {
+        return Some(d);
+    }
+    if let FastenerSpecProvenance::ExplicitVerified {
+        thread_designation, ..
+    } = &spec.provenance
+    {
+        if let Some(iso) = crate::threads::lookup_thread_spec(thread_designation) {
+            return Some(iso.nominal_dia_mm);
+        }
+        return try_parse_bolt_diameter_mm(thread_designation);
+    }
+    None
+}
+
+fn resolve_b31_bolt_shank_diameter_mm(spec: &BoltPreloadSpec) -> f64 {
+    if let Some(d) = try_resolve_explicit_shank_diameter_mm(spec) {
         return d;
     }
     match &spec.provenance {
-        FastenerSpecProvenance::ExplicitVerified {
-            thread_designation, ..
-        } => {
-            if let Some(iso) = crate::threads::lookup_thread_spec(thread_designation) {
-                return iso.nominal_dia_mm.clamp(3.0, 36.0);
-            }
-            try_parse_bolt_diameter_mm(thread_designation).unwrap_or(10.0)
-        }
+        FastenerSpecProvenance::ExplicitVerified { .. } => 10.0,
         FastenerSpecProvenance::UnknownExploratory {
             nominal_hole_dia_mm,
             ..
@@ -2336,64 +3912,133 @@ struct GeneratedBolt1D {
     ctrl_pos: [f64; 3],
     bolt_dia_mm: f64,
     preload_n: f64,
+    bolt_youngs_modulus_mpa: Option<f64>,
     ring_label: String,
 }
 
+struct B31BoltBuildResult {
+    bolts: Vec<GeneratedBolt1D>,
+    effective_rings: Vec<EffectiveBoltRing>,
+    discrepancies: Vec<LoadContractDiscrepancy>,
+    proxy_caveats: Vec<String>,
+}
+
 /// Validates that all numeric fields in a [`ScanLoadCase`] (and its [`BoltPreloadSpec`] rings)
-/// are finite and physically bounded so CalculiX `.inp` exporters NEVER emit literal `NaN`/`inf`.
+/// are finite and physically bounded so CalculiX `.inp` exporters NEVER emit literal `NaN`/`inf`
+/// or silently fabricate bolts from zero/negative inputs.
 fn validate_calculix_load_case(lc: &ScanLoadCase) -> Result<(), CoreError> {
     let check_finite = |name: &str, v: f64| -> Result<(), CoreError> {
         if !v.is_finite() {
             return Err(CoreError::InvalidDocument(format!(
-                "Ungueltiger nicht-endlicher Lastfall-Parameter '{name}' ({v}) fuer CalculiX .inp Export"
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltiger nicht-endlicher Lastfall-Parameter '{name}' ({v}) fuer CalculiX .inp Export"
             )));
         }
         Ok(())
     };
     check_finite("axial_draw_force_n", lc.axial_draw_force_n)?;
+    if lc.axial_draw_force_n < 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Negative axiale Zugkraft axial_draw_force_n ({}) fuer CalculiX .inp Export unzulaessig",
+            lc.axial_draw_force_n
+        )));
+    }
     check_finite("spindle_rpm", lc.spindle_rpm)?;
     if lc.spindle_rpm < 0.0 || lc.spindle_rpm > 1.0e6 {
         return Err(CoreError::InvalidDocument(format!(
-            "Ungueltige Spindeldrehzahl ({}) fuer CalculiX .inp Export (erwartet 0..=1e6 rpm)",
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Spindeldrehzahl ({}) fuer CalculiX .inp Export (erwartet 0..=1e6 rpm)",
             lc.spindle_rpm
         )));
     }
     let omega = 2.0 * PI * lc.spindle_rpm / 60.0;
     if !(omega * omega).is_finite() {
-        return Err(CoreError::InvalidDocument(
-            "Uebergelaufene Zentrifugalbeschleunigung (omega^2) fuer CalculiX .inp Export".into(),
-        ));
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Uebergelaufene Zentrifugalbeschleunigung (omega^2) fuer CalculiX .inp Export"
+        )));
     }
     check_finite("radial_cutting_force_n", lc.radial_cutting_force_n)?;
+    if lc.radial_cutting_force_n < 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Negative radiale Schnittkraft radial_cutting_force_n ({}) unzulaessig",
+            lc.radial_cutting_force_n
+        )));
+    }
     check_finite("axial_cutting_force_n", lc.axial_cutting_force_n)?;
+    if lc.axial_cutting_force_n < 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Negative axiale Schnittkraft axial_cutting_force_n ({}) unzulaessig",
+            lc.axial_cutting_force_n
+        )));
+    }
     check_finite("cone_half_angle_deg", lc.cone_half_angle_deg)?;
+    if lc.cone_half_angle_deg <= 0.0 || lc.cone_half_angle_deg >= 90.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltiger Kegelhalbwinkel cone_half_angle_deg ({}) fuer CalculiX .inp Export (erwartet (0, 90) deg)",
+            lc.cone_half_angle_deg
+        )));
+    }
     check_finite("cone_friction_mu", lc.cone_friction_mu)?;
     if lc.cone_friction_mu < 0.0 {
         return Err(CoreError::InvalidDocument(format!(
-            "Negativer Reibwert cone_friction_mu ({}) fuer CalculiX .inp Export unzulaessig",
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Negativer Reibwert cone_friction_mu ({}) fuer CalculiX .inp Export unzulaessig",
             lc.cone_friction_mu
         )));
     }
     check_finite("workpiece_dia_mm", lc.workpiece_dia_mm)?;
+    if lc.workpiece_dia_mm <= 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltiger Werkstueckdurchmesser workpiece_dia_mm ({})",
+            lc.workpiece_dia_mm
+        )));
+    }
     check_finite("cutting_overhang_mm", lc.cutting_overhang_mm)?;
+    if lc.cutting_overhang_mm < 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Negativer Auskragabstand cutting_overhang_mm ({})",
+            lc.cutting_overhang_mm
+        )));
+    }
     check_finite("cone_contact_length_mm", lc.cone_contact_length_mm)?;
+    if lc.cone_contact_length_mm <= 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Kegelkontaktlaenge cone_contact_length_mm ({})",
+            lc.cone_contact_length_mm
+        )));
+    }
     check_finite("max_allowed_gap_um", lc.max_allowed_gap_um)?;
     check_finite("target_max_runout_um", lc.target_max_runout_um)?;
     for (idx, bolt) in lc.bolts.iter().enumerate() {
+        if bolt.bolt_count == 0 {
+            return Err(CoreError::InvalidDocument(format!(
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Schraubenanzahl bolt_count=0 in Schraubenring #{idx} ('{}') — kein stilles Clamping auf 1",
+                bolt.name
+            )));
+        }
         if !bolt.bolt_circle_dia_mm.is_finite() || bolt.bolt_circle_dia_mm <= 0.0 {
             return Err(CoreError::InvalidDocument(format!(
-                "Ungueltiger Schraubenteilkreis bolt_circle_dia_mm ({}) in Schraubenring #{idx}",
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltiger Schraubenteilkreis bolt_circle_dia_mm ({}) in Schraubenring #{idx}",
                 bolt.bolt_circle_dia_mm
             )));
         }
         if !bolt.preload_per_bolt_n.is_finite() || bolt.preload_per_bolt_n <= 0.0 {
             return Err(CoreError::InvalidDocument(format!(
-                "Ungueltige Schraubenvorspannkraft preload_per_bolt_n ({}) in Schraubenring #{idx}",
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Schraubenvorspannkraft preload_per_bolt_n ({}) in Schraubenring #{idx}",
                 bolt.preload_per_bolt_n
             )));
         }
         check_finite("bolt_stiffness_n_per_mm", bolt.bolt_stiffness_n_per_mm)?;
+        if bolt.bolt_stiffness_n_per_mm <= 0.0 {
+            return Err(CoreError::InvalidDocument(format!(
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Schraubensteifigkeit bolt_stiffness_n_per_mm ({}) in Schraubenring #{idx}",
+                bolt.bolt_stiffness_n_per_mm
+            )));
+        }
         check_finite("flange_stiffness_n_per_mm", bolt.flange_stiffness_n_per_mm)?;
+        if bolt.flange_stiffness_n_per_mm <= 0.0 {
+            return Err(CoreError::InvalidDocument(format!(
+                "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Ungueltige Flanschsteifigkeit flange_stiffness_n_per_mm ({}) in Schraubenring #{idx}",
+                bolt.flange_stiffness_n_per_mm
+            )));
+        }
     }
     Ok(())
 }
@@ -2407,12 +4052,27 @@ fn build_b31_pretension_bolts(
     cx: f64,
     cz: f64,
     bmin_y: f64,
+    bmax_y: f64,
     dy: f64,
     r_max: f64,
     next_node_id: &mut usize,
     next_elem_id: &mut usize,
-) -> Vec<GeneratedBolt1D> {
+) -> B31BoltBuildResult {
     let mut bolts: Vec<GeneratedBolt1D> = Vec::new();
+    let mut effective_rings: Vec<EffectiveBoltRing> = Vec::with_capacity(bolt_specs.len());
+    let mut discrepancies: Vec<LoadContractDiscrepancy> = Vec::new();
+    let mut proxy_caveats: Vec<String> = Vec::new();
+
+    let solid_r_min = solid_nodes
+        .iter()
+        .map(|p| (p[0] - cx).hypot(p[2] - cz))
+        .fold(f64::INFINITY, f64::min);
+    let solid_r_min = if solid_r_min.is_finite() {
+        solid_r_min
+    } else {
+        0.0
+    };
+
     let free_candidates: Vec<(usize, [f64; 3])> = solid_nodes
         .iter()
         .enumerate()
@@ -2425,53 +4085,363 @@ fn build_b31_pretension_bolts(
             }
         })
         .collect();
-    if free_candidates.is_empty() {
-        return bolts;
+
+    if !bolt_specs.is_empty() {
+        proxy_caveats.push(
+            "CalculiX B31 beams use equivalent-area SECTION=RECT (s = d * sqrt(pi)/2 preserving axial EA/L; bending I_rect differs from circular I_circ by +4.7%) and single-node *EQUATION head attachment (zero washer footprint proxy)."
+                .into(),
+        );
     }
 
-    let bolt_len = (dy * 0.25).clamp(12.0, 35.0);
-    let flange_target_y = bmin_y + (dy * 0.25).clamp(4.0, 28.0);
     let mut used_flange_nodes: HashSet<usize> = HashSet::new();
 
     for (bi, spec) in bolt_specs.iter().enumerate() {
-        let n_bolts = spec.bolt_count.clamp(1, 12);
-        let raw_r_bolt = if spec.bolt_circle_dia_mm.is_finite() && spec.bolt_circle_dia_mm > 0.0 {
-            0.5 * spec.bolt_circle_dia_mm
-        } else {
-            r_max * 0.7
-        };
-        let r_bolt = raw_r_bolt.clamp(r_max * 0.25, r_max * 0.95);
+        let req_count = spec.bolt_count;
+        let req_shank = try_resolve_explicit_shank_diameter_mm(spec);
         let d_bolt = resolve_b31_bolt_shank_diameter_mm(spec);
-        let preload_n = if spec.preload_per_bolt_n.is_finite() {
-            spec.preload_per_bolt_n.clamp(100.0, 1.0e7)
+        let used_proxy_shank = req_shank.is_none();
+
+        if used_proxy_shank {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_SHANK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "shank_diameter_mm".into(),
+                requested: spec.bolt_size_label.clone(),
+                effective: format!("{d_bolt:.2} mm (proxy fallback)"),
+                blocks_release: true,
+                unsupported: false,
+                message: format!(
+                    "{LOAD_CONTRACT_SHANK_MISMATCH_CODE}: Bolt ring #{bi} ('{}') has no explicit metric shank diameter; exploratory B31 beam used proxy Ø{d_bolt:.2} mm.",
+                    spec.name
+                ),
+            });
+        }
+
+        // Exact requested preload — NEVER silently clamped to 100..=1e7 N!
+        if !spec.preload_per_bolt_n.is_finite() || spec.preload_per_bolt_n <= 0.0 {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "preload_per_bolt_n".into(),
+                requested: format!("{} N", spec.preload_per_bolt_n),
+                effective: "0 bolts emitted".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{bi} ('{}') has non-finite or non-positive preload_per_bolt_n={} N.",
+                    spec.name, spec.preload_per_bolt_n
+                ),
+            });
+            effective_rings.push(EffectiveBoltRing {
+                ring_index: bi,
+                name: spec.name.clone(),
+                effective_bolt_count: 0,
+                effective_radius_mean_mm: 0.0,
+                effective_radius_min_mm: 0.0,
+                effective_radius_max_mm: 0.0,
+                max_radial_error_mm: f64::INFINITY,
+                max_axial_error_mm: f64::INFINITY,
+                effective_shank_diameter_mm: d_bolt,
+                effective_preload_per_bolt_n: 0.0,
+                effective_bolt_length_mm: None,
+                effective_flange_plane_y_mm: None,
+                used_proxy_bolt_length: spec.geometry_binding.is_none(),
+                used_proxy_flange_plane: spec.geometry_binding.is_none(),
+                used_proxy_part_material: spec.geometry_binding.is_none(),
+                used_proxy_shank_diameter: used_proxy_shank,
+            });
+            continue;
+        }
+        let preload_n = spec.preload_per_bolt_n;
+        if !(100.0..=1.0e7).contains(&preload_n) {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PRELOAD_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "preload_per_bolt_n".into(),
+                requested: format!("{preload_n:.3} N"),
+                effective: format!("{preload_n:.3} N (emitted verbatim, outside structural [100, 1e7] N)"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PRELOAD_MISMATCH_CODE}: Bolt ring #{bi} ('{}') preload={preload_n:.3} N emitted verbatim (no silent clamp), but lies outside structural fastener range [100, 1e7] N.",
+                    spec.name
+                ),
+            });
+        }
+
+        // Exact requested bolt circle radius — NEVER silently clamped to 0.25..=0.95 * r_max!
+        if !spec.bolt_circle_dia_mm.is_finite() || spec.bolt_circle_dia_mm <= 0.0 {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_INVALID_INPUT_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "bolt_circle_dia_mm".into(),
+                requested: format!("{}", spec.bolt_circle_dia_mm),
+                effective: "0 bolts emitted".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_INVALID_INPUT_CODE}: Bolt ring #{bi} ('{}') has invalid bolt_circle_dia_mm={}.",
+                    spec.name, spec.bolt_circle_dia_mm
+                ),
+            });
+            effective_rings.push(EffectiveBoltRing {
+                ring_index: bi,
+                name: spec.name.clone(),
+                effective_bolt_count: 0,
+                effective_radius_mean_mm: 0.0,
+                effective_radius_min_mm: 0.0,
+                effective_radius_max_mm: 0.0,
+                max_radial_error_mm: f64::INFINITY,
+                max_axial_error_mm: f64::INFINITY,
+                effective_shank_diameter_mm: d_bolt,
+                effective_preload_per_bolt_n: preload_n,
+                effective_bolt_length_mm: None,
+                effective_flange_plane_y_mm: None,
+                used_proxy_bolt_length: spec.geometry_binding.is_none(),
+                used_proxy_flange_plane: spec.geometry_binding.is_none(),
+                used_proxy_part_material: spec.geometry_binding.is_none(),
+                used_proxy_shank_diameter: used_proxy_shank,
+            });
+            continue;
+        }
+        let r_requested = 0.5 * spec.bolt_circle_dia_mm;
+
+        // Exact bolt count — NEVER silently clamped to 1..=12!
+        let attempt_count = if req_count == 0 {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "bolt_count".into(),
+                requested: "0".into(),
+                effective: "0".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE}: Bolt ring #{bi} ('{}') requested 0 bolts.",
+                    spec.name
+                ),
+            });
+            0
+        } else if req_count > MAX_SUPPORTED_BOLTS_PER_RING {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "bolt_count".into(),
+                requested: req_count.to_string(),
+                effective: format!("capped at {MAX_SUPPORTED_BOLTS_PER_RING} (BlockedUnsupported)"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE}: Bolt ring #{bi} ('{}') requested {req_count} bolts (> MAX_SUPPORTED_BOLTS_PER_RING={MAX_SUPPORTED_BOLTS_PER_RING}).",
+                    spec.name
+                ),
+            });
+            MAX_SUPPORTED_BOLTS_PER_RING
         } else {
-            10_000.0
+            req_count
         };
 
-        for k in 0..n_bolts {
-            let theta = 2.0 * PI * (k as f64) / (n_bolts as f64);
-            let tx = cx + r_bolt * theta.cos();
-            let tz = cz + r_bolt * theta.sin();
+        // Clamped length, flange plane Y, material & radial/axial tolerances from verified binding vs proxy
+        let (
+            bolt_len,
+            flange_target_y,
+            bolt_youngs_opt,
+            radial_tol_mm,
+            axial_tol_mm,
+            used_proxy_len,
+            used_proxy_plane,
+            used_proxy_mat,
+        ) = if let Some(ref b) = spec.geometry_binding {
+            let env_tol = (0.05 * r_max).max(2.0);
+            if (b.flange_outer_radius_mm - r_max).abs() > env_tol {
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "flange_outer_radius_mm".into(),
+                    requested: format!("{:.2} mm (binding)", b.flange_outer_radius_mm),
+                    effective: format!("{r_max:.2} mm (meshed solid)"),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{bi} ('{}') binding flange_outer_radius_mm={:.2} mm disagrees with meshed solid r_max={r_max:.2} mm.",
+                        spec.name, b.flange_outer_radius_mm
+                    ),
+                });
+            }
+            if b.flange_plane_y_mm < bmin_y - 0.5 || b.flange_plane_y_mm > bmax_y + 0.5 {
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "flange_plane_y_mm".into(),
+                    requested: format!("{:.2} mm", b.flange_plane_y_mm),
+                    effective: format!("solid Y [{bmin_y:.2}, {bmax_y:.2}] mm"),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{bi} ('{}') binding flange_plane_y_mm={:.2} mm lies outside meshed solid Y envelope [{bmin_y:.2}, {bmax_y:.2}] mm.",
+                        spec.name, b.flange_plane_y_mm
+                    ),
+                });
+            }
+            let r_hole = 0.5 * b.verified_hole_dia_mm.max(0.0);
+            if r_requested + r_hole > r_max + 0.5 || r_requested - r_hole < solid_r_min - 0.5 {
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "bolt_circle_radius_mm".into(),
+                    requested: format!("{r_requested:.3} mm (hole Ø{:.2} mm)", b.verified_hole_dia_mm),
+                    effective: format!("meshed solid radial span [{solid_r_min:.2}, {r_max:.2}] mm"),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{bi} ('{}') requested r={r_requested:.3} mm (hole Ø{:.2} mm) exceeds meshed solid radial span [{solid_r_min:.2}, {r_max:.2}] mm.",
+                        spec.name, b.verified_hole_dia_mm
+                    ),
+                });
+            }
+            (
+                b.clamped_length_mm.max(1.0),
+                b.flange_plane_y_mm,
+                Some(b.bolt_youngs_modulus_mpa),
+                b.max_radial_snap_tolerance_mm.max(0.1),
+                b.max_axial_snap_tolerance_mm.max(0.1),
+                false,
+                false,
+                false,
+            )
+        } else {
+            let proxy_len = (dy * 0.25).clamp(12.0, 35.0);
+            let proxy_y = bmin_y + (dy * 0.25).clamp(4.0, 28.0);
+            proxy_caveats.push(format!(
+                "Bolt ring #{bi} ('{}'): unbound proxy geometry used (bolt_len={proxy_len:.2} mm = clamp(0.25*dy,12,35), flange_plane_y={proxy_y:.2} mm = bmin_y+clamp(0.25*dy,4,28), host part material).",
+                spec.name
+            ));
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PROXY_GEOMETRY_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "geometry_binding".into(),
+                requested: "unbounded_bolt_ring".into(),
+                effective: format!(
+                    "proxy bolt_len={proxy_len:.2} mm, proxy flange_plane_y={proxy_y:.2} mm, host material"
+                ),
+                blocks_release: true,
+                unsupported: false,
+                message: format!(
+                    "{LOAD_CONTRACT_PROXY_GEOMETRY_CODE}: Bolt ring #{bi} ('{}') lacks BoltGeometryBinding; exploratory B31 deck used synthetic proxy bolt_len={proxy_len:.2} mm and flange_plane_y={proxy_y:.2} mm.",
+                    spec.name
+                ),
+            });
+            if r_requested < solid_r_min - 1e-3
+                || r_requested > r_max + 1e-3
+                || r_requested < 0.25 * r_max
+                || r_requested > 0.95 * r_max
+            {
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "bolt_circle_radius_mm".into(),
+                    requested: format!("{r_requested:.3} mm"),
+                    effective: format!(
+                        "solid radial envelope [{solid_r_min:.2}, {r_max:.2}] mm (flange zone [{:.2}, {:.2}] mm)",
+                        0.25 * r_max,
+                        0.95 * r_max
+                    ),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{bi} ('{}') requested r={r_requested:.3} mm lies outside admissible flange radial zone [{:.2}, {:.2}] mm of solid [{solid_r_min:.2}, {r_max:.2}] mm (NO silent radius clamping applied).",
+                        spec.name,
+                        0.25 * r_max,
+                        0.95 * r_max
+                    ),
+                });
+            }
+            (
+                proxy_len,
+                proxy_y,
+                None,
+                (0.05 * r_requested).clamp(1.5, 3.5),
+                (0.10 * dy).clamp(1.5, 5.0),
+                true,
+                true,
+                true,
+            )
+        };
+
+        let mut emitted = 0usize;
+        let mut r_sum = 0.0_f64;
+        let mut r_min_eff = f64::INFINITY;
+        let mut r_max_eff = 0.0_f64;
+        let mut max_rad_err = 0.0_f64;
+        let mut max_ax_err = 0.0_f64;
+
+        for k in 0..attempt_count {
+            let theta = 2.0 * PI * (k as f64) / (attempt_count as f64);
+            let tx = cx + r_requested * theta.cos();
+            let tz = cz + r_requested * theta.sin();
 
             // Strictly pick a UNIQUE unused free flange node deterministically (tie-broken by gid)
-            // so each *EQUATION dependent DOF is unique and reproducible across runs.
+            // weighted to preserve exact requested bolt-circle radius and flange plane Y (so on
+            // flanges with cut holes, tangential hole-rim nodes at r ≈ r_requested win cleanly).
             let best_free = free_candidates
                 .iter()
                 .filter(|(gid, _)| !used_flange_nodes.contains(gid))
                 .min_by(|(ga, a), (gb, b)| {
+                    let ra = (a[0] - cx).hypot(a[2] - cz);
+                    let rb = (b[0] - cx).hypot(b[2] - cz);
                     let da = (a[0] - tx).powi(2)
                         + (a[1] - flange_target_y).powi(2)
-                        + (a[2] - tz).powi(2);
+                        + (a[2] - tz).powi(2)
+                        + 4.0 * (ra - r_requested).powi(2)
+                        + 2.0 * (a[1] - flange_target_y).powi(2);
                     let db = (b[0] - tx).powi(2)
                         + (b[1] - flange_target_y).powi(2)
-                        + (b[2] - tz).powi(2);
+                        + (b[2] - tz).powi(2)
+                        + 4.0 * (rb - r_requested).powi(2)
+                        + 2.0 * (b[1] - flange_target_y).powi(2);
                     da.total_cmp(&db).then_with(|| ga.cmp(gb))
                 });
 
             let Some(&(flange_nid, flange_pos)) = best_free else {
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "unique_free_flange_nodes".into(),
+                    requested: format!("{req_count} bolts"),
+                    effective: format!(
+                        "{emitted} bolts emitted (only {} total free solid nodes available)",
+                        free_candidates.len()
+                    ),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE}: Bolt ring #{bi} ('{}') exhausted unique free flange nodes after {emitted}/{req_count} bolts (total free solid nodes={}).",
+                        spec.name,
+                        free_candidates.len()
+                    ),
+                });
                 break;
             };
             used_flange_nodes.insert(flange_nid);
+
+            let actual_r = (flange_pos[0] - cx).hypot(flange_pos[2] - cz);
+            r_sum += actual_r;
+            r_min_eff = r_min_eff.min(actual_r);
+            r_max_eff = r_max_eff.max(actual_r);
+            max_rad_err = max_rad_err.max((actual_r - r_requested).abs());
+            max_ax_err = max_ax_err.max((flange_pos[1] - flange_target_y).abs());
 
             let bot_node_id = *next_node_id;
             *next_node_id += 1;
@@ -2510,15 +4480,113 @@ fn build_b31_pretension_bolts(
                 ctrl_pos,
                 bolt_dia_mm: d_bolt,
                 preload_n,
-                ring_label: format!("{} #{}/{}", spec.name, k + 1, n_bolts),
+                bolt_youngs_modulus_mpa: bolt_youngs_opt,
+                ring_label: format!("{} #{}/{}", spec.name, k + 1, req_count),
+            });
+            emitted += 1;
+        }
+
+        if emitted < req_count
+            && !discrepancies.iter().any(|d| {
+                d.ring_index == Some(bi)
+                    && (d.code == LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE
+                        || d.code == LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE)
+            })
+        {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "bolt_count".into(),
+                requested: req_count.to_string(),
+                effective: emitted.to_string(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE}: Bolt ring #{bi} ('{}') emitted {emitted} bolts vs {req_count} requested.",
+                    spec.name
+                ),
             });
         }
+
+        if emitted > 0 && max_rad_err > radial_tol_mm {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "mesh_node_radial_placement_mm".into(),
+                requested: format!("r={r_requested:.3} mm (tol ±{radial_tol_mm:.3} mm)"),
+                effective: format!(
+                    "mean={:.3} mm, span=[{r_min_eff:.3}, {r_max_eff:.3}] mm, max_err={max_rad_err:.3} mm",
+                    r_sum / (emitted as f64)
+                ),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_rad_err:.3} mm radially from requested r={r_requested:.3} mm (tolerance {radial_tol_mm:.3} mm).",
+                    spec.name
+                ),
+            });
+        }
+        if emitted > 0 && max_ax_err > axial_tol_mm {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "mesh_node_axial_placement_mm".into(),
+                requested: format!("y={flange_target_y:.3} mm (tol ±{axial_tol_mm:.3} mm)"),
+                effective: format!("max_axial_err={max_ax_err:.3} mm"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_ax_err:.3} mm axially from flange_plane_y={flange_target_y:.3} mm (tolerance {axial_tol_mm:.3} mm).",
+                    spec.name
+                ),
+            });
+        }
+
+        let r_mean_eff = if emitted > 0 {
+            r_sum / (emitted as f64)
+        } else {
+            0.0
+        };
+        effective_rings.push(EffectiveBoltRing {
+            ring_index: bi,
+            name: spec.name.clone(),
+            effective_bolt_count: emitted,
+            effective_radius_mean_mm: r_mean_eff,
+            effective_radius_min_mm: if emitted > 0 { r_min_eff } else { 0.0 },
+            effective_radius_max_mm: if emitted > 0 { r_max_eff } else { 0.0 },
+            max_radial_error_mm: if emitted > 0 {
+                max_rad_err
+            } else {
+                f64::INFINITY
+            },
+            max_axial_error_mm: if emitted > 0 {
+                max_ax_err
+            } else {
+                f64::INFINITY
+            },
+            effective_shank_diameter_mm: d_bolt,
+            effective_preload_per_bolt_n: preload_n,
+            effective_bolt_length_mm: Some(bolt_len),
+            effective_flange_plane_y_mm: Some(flange_target_y),
+            used_proxy_bolt_length: used_proxy_len,
+            used_proxy_flange_plane: used_proxy_plane,
+            used_proxy_part_material: used_proxy_mat,
+            used_proxy_shank_diameter: used_proxy_shank,
+        });
     }
 
-    bolts
+    B31BoltBuildResult {
+        bolts,
+        effective_rings,
+        discrepancies,
+        proxy_caveats,
+    }
 }
 
-fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], mat_id: &str) {
+fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], default_mat_id: &str) {
     if bolts.is_empty() {
         return;
     }
@@ -2555,17 +4623,44 @@ fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], mat_id: 
             b.ctrl_node_id, b.ctrl_pos[0], b.ctrl_pos[1], b.ctrl_pos[2]
         );
     }
-    // Group bolts by distinct nominal diameter so multi-ring assemblies get exact per-ring stiffness.
-    // B31 linear beams in CalculiX require SECTION=RECT; side s = d * sqrt(pi)/2 preserves exact
-    // circular shank cross-sectional area (s^2 = pi * d^2 / 4) and axial stiffness EA/L.
-    let mut dia_groups: std::collections::BTreeMap<u32, Vec<&GeneratedBolt1D>> =
+    // Emit dedicated verified bolt-steel *MATERIAL definitions for bound bolts so fastener
+    // stiffness does not silently inherit a non-steel host part material.
+    let mut emitted_bolt_mats: std::collections::BTreeMap<u32, String> =
         std::collections::BTreeMap::new();
     for b in bolts {
-        let d_key = (b.bolt_dia_mm.clamp(3.0, 36.0) * 100.0).round() as u32;
-        dia_groups.entry(d_key).or_default().push(b);
+        if let Some(e_mpa) = b.bolt_youngs_modulus_mpa {
+            let e_key = e_mpa.round() as u32;
+            emitted_bolt_mats.entry(e_key).or_insert_with(|| {
+                let mat_name = if e_key == DEFAULT_BOLT_STEEL_YOUNGS_MODULUS_MPA as u32 {
+                    "MAT_BOLT_STEEL".to_string()
+                } else {
+                    format!("MAT_BOLT_E{e_key}")
+                };
+                let _ = writeln!(inp, "*MATERIAL, NAME={mat_name}");
+                let _ = writeln!(inp, "*ELASTIC");
+                let _ = writeln!(inp, "{e_mpa:.3}, 0.3000");
+                let _ = writeln!(inp, "*DENSITY");
+                let _ = writeln!(inp, "7.850000e-9");
+                mat_name
+            });
+        }
+    }
+
+    // Group bolts by distinct (shank diameter, material) so multi-ring assemblies get exact
+    // per-ring stiffness. B31 linear beams in CalculiX require SECTION=RECT; side
+    // s = d * sqrt(pi)/2 preserves exact circular shank cross-sectional area (s^2 = pi * d^2 / 4).
+    let mut dia_groups: std::collections::BTreeMap<(u32, String), Vec<&GeneratedBolt1D>> =
+        std::collections::BTreeMap::new();
+    for b in bolts {
+        let d_key = (b.bolt_dia_mm.max(0.5) * 100.0).round() as u32;
+        let mat_name = b
+            .bolt_youngs_modulus_mpa
+            .and_then(|e| emitted_bolt_mats.get(&(e.round() as u32)).cloned())
+            .unwrap_or_else(|| default_mat_id.to_string());
+        dia_groups.entry((d_key, mat_name)).or_default().push(b);
     }
     let mut group_elsets: Vec<String> = Vec::with_capacity(dia_groups.len());
-    for (g_idx, (d_key, group)) in dia_groups.into_iter().enumerate() {
+    for (g_idx, ((d_key, mat_name), group)) in dia_groups.into_iter().enumerate() {
         let elset_name = format!("E_BOLTS_G{}", g_idx + 1);
         let _ = writeln!(inp, "*ELEMENT, TYPE=B31, ELSET={elset_name}");
         for b in &group {
@@ -2584,9 +4679,9 @@ fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], mat_id: 
         let eq_side = d_bolt * (PI.sqrt() * 0.5);
         let _ = writeln!(
             inp,
-            "*BEAM SECTION, ELSET={elset_name}, MATERIAL={mat_id}, SECTION=RECT"
+            "*BEAM SECTION, ELSET={elset_name}, MATERIAL={mat_name}, SECTION=RECT"
         );
-        let _ = writeln!(inp, "{eq_side:.3}, {eq_side:.3}");
+        let _ = writeln!(inp, "{eq_side:.4}, {eq_side:.4}");
         let _ = writeln!(inp, "1.0, 0.0, 0.0");
         group_elsets.push(elset_name);
     }
@@ -2616,6 +4711,1094 @@ fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], mat_id: 
             b.b31_upper_elem_id, b.ctrl_node_id
         );
         let _ = writeln!(inp, "0.0, 1.0, 0.0");
+    }
+}
+
+/// Deterministically parses the ACTUALLY GENERATED CalculiX `.inp` deck text (independent of
+/// in-memory export structs), reconstructing solid radial bounds, `*ELEMENT, TYPE=B31` elements,
+/// `*BEAM SECTION` areas/diameters, `*PRE-TENSION SECTION` cards, Step-1 `*CLOAD` forces,
+/// Step-2 `*BOUNDARY, FIXED` lock status, individual bolt radii from `*NODE` coordinates, and
+/// clustered bolt rings.
+pub fn parse_generated_ccx_b31_deck(deck: &str) -> ParsedCcxB31Deck {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ParseCard {
+        None,
+        Node {
+            nset: Option<String>,
+        },
+        Element {
+            elem_type: String,
+            elset: Option<String>,
+        },
+        BeamSection {
+            elset: String,
+            material: String,
+            section_type: String,
+            got_dims: bool,
+        },
+        Equation {
+            expected_terms: usize,
+            collected: usize,
+            dep: Option<(usize, usize)>,
+        },
+        PreTension {
+            elem_id: usize,
+            ctrl_node_id: usize,
+        },
+        Cload,
+        Boundary {
+            is_fixed: bool,
+        },
+    }
+
+    let parse_kv = |header: &str, key: &str| -> Option<String> {
+        let key_u = key.to_ascii_uppercase();
+        for part in header.split(',').skip(1) {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(&key_u) {
+                    return Some(v.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        None
+    };
+
+    let mut parsed = ParsedCcxB31Deck::default();
+    let mut all_nodes: HashMap<usize, [f64; 3]> = HashMap::new();
+    let mut nset_nodes: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut solid_elem_nodes: HashSet<usize> = HashSet::new();
+    let mut b31_elems: HashMap<usize, (usize, usize, String)> = HashMap::new();
+    let mut beam_section_by_elset: HashMap<String, ParsedB31BeamSection> = HashMap::new();
+    let mut eq_tie_by_indep: HashMap<usize, usize> = HashMap::new();
+    let mut pretensions: Vec<(usize, usize, [f64; 3])> = Vec::new();
+    let mut step1_cload_dof1: HashMap<usize, f64> = HashMap::new();
+
+    let mut active = ParseCard::None;
+    let mut step_num = 0usize;
+
+    for (line_idx, raw) in deck.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("**") {
+            continue;
+        }
+        if trimmed.starts_with('*') {
+            let upper = trimmed.to_ascii_uppercase();
+            let kw = upper.split(',').next().unwrap_or("").trim();
+            match kw {
+                "*NODE" => {
+                    let nset = parse_kv(trimmed, "NSET");
+                    active = ParseCard::Node { nset };
+                }
+                "*ELEMENT" => {
+                    let elem_type = parse_kv(trimmed, "TYPE").unwrap_or_default();
+                    let elset = parse_kv(trimmed, "ELSET");
+                    active = ParseCard::Element { elem_type, elset };
+                }
+                "*BEAM SECTION" => {
+                    let elset = parse_kv(trimmed, "ELSET").unwrap_or_default();
+                    let material = parse_kv(trimmed, "MATERIAL").unwrap_or_default();
+                    let section_type =
+                        parse_kv(trimmed, "SECTION").unwrap_or_else(|| "RECT".to_string());
+                    active = ParseCard::BeamSection {
+                        elset,
+                        material,
+                        section_type,
+                        got_dims: false,
+                    };
+                }
+                "*EQUATION" => {
+                    active = ParseCard::Equation {
+                        expected_terms: 0,
+                        collected: 0,
+                        dep: None,
+                    };
+                }
+                "*PRE-TENSION SECTION" => {
+                    let elem_id = parse_kv(trimmed, "ELEMENT")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let ctrl_node_id = parse_kv(trimmed, "NODE")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if elem_id == 0 || ctrl_node_id == 0 {
+                        parsed.parse_errors.push(format!(
+                            "Line {line_no}: *PRE-TENSION SECTION missing valid ELEMENT/NODE"
+                        ));
+                        active = ParseCard::None;
+                    } else {
+                        active = ParseCard::PreTension {
+                            elem_id,
+                            ctrl_node_id,
+                        };
+                    }
+                }
+                "*STEP" => {
+                    step_num += 1;
+                    active = ParseCard::None;
+                }
+                "*CLOAD" => {
+                    active = ParseCard::Cload;
+                }
+                "*BOUNDARY" => {
+                    let is_fixed = upper.split(',').skip(1).any(|p| p.trim() == "FIXED");
+                    active = ParseCard::Boundary { is_fixed };
+                }
+                _ => {
+                    active = ParseCard::None;
+                }
+            }
+            continue;
+        }
+
+        match &mut active {
+            ParseCard::Node { nset } => {
+                let p: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                if p.len() >= 4 {
+                    if let (Ok(nid), Ok(x), Ok(y), Ok(z)) = (
+                        p[0].parse::<usize>(),
+                        p[1].parse::<f64>(),
+                        p[2].parse::<f64>(),
+                        p[3].parse::<f64>(),
+                    ) {
+                        if x.is_finite() && y.is_finite() && z.is_finite() {
+                            all_nodes.insert(nid, [x, y, z]);
+                            if let Some(ref ns) = nset {
+                                nset_nodes.entry(ns.clone()).or_default().push(nid);
+                            }
+                        } else {
+                            parsed.parse_errors.push(format!(
+                                "Line {line_no}: non-finite coordinate on node {nid}"
+                            ));
+                        }
+                    }
+                }
+            }
+            ParseCard::Element { elem_type, elset } => {
+                let p: Vec<&str> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if elem_type == "B31" {
+                    if p.len() >= 3 {
+                        if let (Ok(eid), Ok(n1), Ok(n2)) = (
+                            p[0].parse::<usize>(),
+                            p[1].parse::<usize>(),
+                            p[2].parse::<usize>(),
+                        ) {
+                            parsed.b31_element_count += 1;
+                            b31_elems.insert(eid, (n1, n2, elset.clone().unwrap_or_default()));
+                        }
+                    }
+                } else if elem_type != "SPRING1" && elem_type != "T3D2" && elem_type != "B32" {
+                    for tok in p.iter().skip(1) {
+                        if let Ok(nid) = tok.parse::<usize>() {
+                            solid_elem_nodes.insert(nid);
+                        }
+                    }
+                }
+            }
+            ParseCard::BeamSection {
+                elset,
+                material,
+                section_type,
+                got_dims,
+            } => {
+                if !*got_dims {
+                    let p: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                    if p.len() >= 2 {
+                        if let (Ok(a), Ok(b)) = (p[0].parse::<f64>(), p[1].parse::<f64>()) {
+                            if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 {
+                                let area = if section_type == "CIRC" {
+                                    PI * a * b
+                                } else {
+                                    a * b
+                                };
+                                let eq_dia = 2.0 * (area / PI).sqrt();
+                                let sec = ParsedB31BeamSection {
+                                    elset: elset.clone(),
+                                    material: material.clone(),
+                                    section_type: section_type.clone(),
+                                    side_a_mm: a,
+                                    side_b_mm: b,
+                                    area_mm2: area,
+                                    equivalent_shank_dia_mm: eq_dia,
+                                };
+                                beam_section_by_elset.insert(elset.clone(), sec.clone());
+                                parsed.beam_sections.push(sec);
+                            }
+                        }
+                    }
+                    *got_dims = true;
+                }
+            }
+            ParseCard::Equation {
+                expected_terms,
+                collected,
+                dep,
+            } => {
+                if *expected_terms == 0 {
+                    if let Ok(n) = trimmed.parse::<usize>() {
+                        if n >= 2 {
+                            *expected_terms = n;
+                            *collected = 0;
+                            *dep = None;
+                        }
+                    }
+                } else {
+                    let p: Vec<&str> = trimmed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if p.len().is_multiple_of(3) {
+                        for chunk in p.chunks(3) {
+                            if let (Ok(nid), Ok(dof)) =
+                                (chunk[0].parse::<usize>(), chunk[1].parse::<usize>())
+                            {
+                                if *collected == 0 {
+                                    *dep = Some((nid, dof));
+                                } else if *collected == 1 {
+                                    if let Some((dep_nid, _)) = *dep {
+                                        eq_tie_by_indep.entry(nid).or_insert(dep_nid);
+                                    }
+                                }
+                                *collected += 1;
+                            }
+                        }
+                        if *collected >= *expected_terms {
+                            *expected_terms = 0;
+                            *collected = 0;
+                            *dep = None;
+                        }
+                    }
+                }
+            }
+            ParseCard::PreTension {
+                elem_id,
+                ctrl_node_id,
+            } => {
+                let vals: Vec<f64> = trimmed
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+                let normal = if vals.len() >= 3 {
+                    [vals[0], vals[1], vals[2]]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                pretensions.push((*elem_id, *ctrl_node_id, normal));
+                active = ParseCard::None;
+            }
+            ParseCard::Cload => {
+                if step_num == 1 {
+                    let p: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                    if p.len() >= 3 {
+                        if let (Ok(nid), Ok(dof), Ok(val)) = (
+                            p[0].parse::<usize>(),
+                            p[1].parse::<usize>(),
+                            p[2].parse::<f64>(),
+                        ) {
+                            if dof == 1 && val.is_finite() {
+                                step1_cload_dof1.insert(nid, val);
+                            }
+                        }
+                    }
+                }
+            }
+            ParseCard::Boundary { is_fixed } => {
+                if step_num >= 2 && *is_fixed {
+                    let up = trimmed.to_ascii_uppercase();
+                    if up.starts_with("N_PRETENSION_CTRL") {
+                        parsed.step2_pretension_locked = true;
+                    }
+                }
+            }
+            ParseCard::None => {}
+        }
+    }
+
+    // Reconstruct solid axis center (cx, cz) and mounting-body radial envelope purely from solid *NODEs
+    let mut center_nids: Vec<usize> = Vec::new();
+    let mut body1_nids: Vec<usize> = Vec::new();
+    if let Some(b1) = nset_nodes.get("N_BODY_1") {
+        body1_nids.extend(b1.iter().copied());
+        for (ns, ids) in &nset_nodes {
+            if ns.starts_with("N_BODY_") {
+                center_nids.extend(ids.iter().copied());
+            }
+        }
+    } else if let Some(nall) = nset_nodes.get("NALL") {
+        center_nids.extend(nall.iter().copied());
+        body1_nids.extend(nall.iter().copied());
+    } else {
+        center_nids.extend(solid_elem_nodes.iter().copied());
+        body1_nids.extend(solid_elem_nodes.iter().copied());
+    }
+
+    let mut bmin_x = f64::INFINITY;
+    let mut bmax_x = f64::NEG_INFINITY;
+    let mut bmin_z = f64::INFINITY;
+    let mut bmax_z = f64::NEG_INFINITY;
+    for &nid in &center_nids {
+        if let Some(&p) = all_nodes.get(&nid) {
+            bmin_x = bmin_x.min(p[0]);
+            bmax_x = bmax_x.max(p[0]);
+            bmin_z = bmin_z.min(p[2]);
+            bmax_z = bmax_z.max(p[2]);
+        }
+    }
+    let (cx, cz) =
+        if bmin_x.is_finite() && bmax_x.is_finite() && bmin_z.is_finite() && bmax_z.is_finite() {
+            (0.5 * (bmin_x + bmax_x), 0.5 * (bmin_z + bmax_z))
+        } else {
+            (0.0, 0.0)
+        };
+    let mut r_min = f64::INFINITY;
+    let mut r_max = 0.0_f64;
+    for &nid in &body1_nids {
+        if let Some(&p) = all_nodes.get(&nid) {
+            let r = (p[0] - cx).hypot(p[2] - cz);
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+    }
+    parsed.solid_node_count = center_nids.len();
+    parsed.solid_axis_center_xz = [cx, cz];
+    parsed.solid_r_min_mm = if r_min.is_finite() { r_min } else { 0.0 };
+    parsed.solid_r_max_mm = r_max;
+    parsed.pretension_section_count = pretensions.len();
+
+    // Map mid_node -> lower B31 element (n1 -> n2 == mid_node)
+    let mut lower_by_mid: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (&eid, &(n1, n2, _)) in &b31_elems {
+        lower_by_mid.entry(n2).or_default().push((eid, n1));
+    }
+
+    for (upper_eid, ctrl_nid, normal) in pretensions {
+        let Some(&(mid_nid, top_nid, ref elset)) = b31_elems.get(&upper_eid) else {
+            parsed.parse_errors.push(format!(
+                "*PRE-TENSION SECTION references unknown B31 element {upper_eid}"
+            ));
+            continue;
+        };
+        let lower_match = lower_by_mid
+            .get(&mid_nid)
+            .and_then(|v| v.iter().find(|&&(eid, _)| eid != upper_eid).copied());
+        let (lower_elem_id, bot_node_id) = match lower_match {
+            Some((leid, bnid)) => (Some(leid), Some(bnid)),
+            None => (None, None),
+        };
+        let head_pos_mm = all_nodes.get(&top_nid).copied().unwrap_or([0.0, 0.0, 0.0]);
+        let base_pos_mm = bot_node_id.and_then(|id| all_nodes.get(&id).copied());
+        let radius_mm = (head_pos_mm[0] - cx).hypot(head_pos_mm[2] - cz);
+        let bolt_length_mm = base_pos_mm
+            .map(|bp| {
+                ((head_pos_mm[0] - bp[0]).powi(2)
+                    + (head_pos_mm[1] - bp[1]).powi(2)
+                    + (head_pos_mm[2] - bp[2]).powi(2))
+                .sqrt()
+            })
+            .unwrap_or(0.0);
+        let (eq_dia, beam_mat) = beam_section_by_elset
+            .get(elset)
+            .map(|s| (s.equivalent_shank_dia_mm, s.material.clone()))
+            .unwrap_or((0.0, String::new()));
+        let cload_preload_n = step1_cload_dof1.get(&ctrl_nid).copied();
+        if cload_preload_n.is_some() {
+            parsed.step1_pretension_cload_count += 1;
+        }
+        let coupled_solid_node_id = eq_tie_by_indep.get(&top_nid).copied();
+
+        parsed.bolts.push(ParsedB31Bolt {
+            upper_elem_id: upper_eid,
+            lower_elem_id,
+            bot_node_id,
+            mid_node_id: mid_nid,
+            top_node_id: top_nid,
+            ctrl_node_id: ctrl_nid,
+            coupled_solid_node_id,
+            head_pos_mm,
+            base_pos_mm,
+            radius_mm,
+            bolt_length_mm,
+            equivalent_shank_dia_mm: eq_dia,
+            beam_material: beam_mat,
+            cload_preload_n,
+            pretension_normal: normal,
+        });
+    }
+
+    // Reconstruct bolt rings purely from parsed bolt geometry, *BEAM SECTION dia, and *CLOAD
+    struct RingCluster {
+        bolts: Vec<usize>,
+        r_sum: f64,
+        y_sum: f64,
+        len_sum: f64,
+        dia_sum: f64,
+        cload_sum: f64,
+        cload_min: f64,
+        cload_max: f64,
+        r_min: f64,
+        r_max: f64,
+    }
+    let mut order: Vec<usize> = (0..parsed.bolts.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ba = &parsed.bolts[a];
+        let bb = &parsed.bolts[b];
+        ba.radius_mm
+            .total_cmp(&bb.radius_mm)
+            .then_with(|| {
+                ba.cload_preload_n
+                    .unwrap_or(0.0)
+                    .total_cmp(&bb.cload_preload_n.unwrap_or(0.0))
+            })
+            .then_with(|| {
+                ba.equivalent_shank_dia_mm
+                    .total_cmp(&bb.equivalent_shank_dia_mm)
+            })
+            .then_with(|| ba.upper_elem_id.cmp(&bb.upper_elem_id))
+    });
+    let mut clusters: Vec<RingCluster> = Vec::new();
+    for bi in order {
+        let b = &parsed.bolts[bi];
+        let f = b.cload_preload_n.unwrap_or(0.0);
+        let mut best_ci: Option<usize> = None;
+        let mut best_dist = f64::INFINITY;
+        for (ci, c) in clusters.iter().enumerate() {
+            let n = c.bolts.len() as f64;
+            let c_r = c.r_sum / n;
+            let c_y = c.y_sum / n;
+            let c_dia = c.dia_sum / n;
+            let c_f = c.cload_sum / n;
+            let r_tol = (0.12 * c_r).clamp(4.0, 12.0);
+            let f_tol = (0.01 * c_f.abs()).max(1.0);
+            if (b.equivalent_shank_dia_mm - c_dia).abs() <= 0.20
+                && (f - c_f).abs() <= f_tol
+                && (b.head_pos_mm[1] - c_y).abs() <= 4.0
+                && (b.radius_mm - c_r).abs() <= r_tol
+            {
+                let d = (b.radius_mm - c_r).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best_ci = Some(ci);
+                }
+            }
+        }
+        if let Some(ci) = best_ci {
+            let c = &mut clusters[ci];
+            c.bolts.push(bi);
+            c.r_sum += b.radius_mm;
+            c.y_sum += b.head_pos_mm[1];
+            c.len_sum += b.bolt_length_mm;
+            c.dia_sum += b.equivalent_shank_dia_mm;
+            c.cload_sum += f;
+            c.cload_min = c.cload_min.min(f);
+            c.cload_max = c.cload_max.max(f);
+            c.r_min = c.r_min.min(b.radius_mm);
+            c.r_max = c.r_max.max(b.radius_mm);
+        } else {
+            clusters.push(RingCluster {
+                bolts: vec![bi],
+                r_sum: b.radius_mm,
+                y_sum: b.head_pos_mm[1],
+                len_sum: b.bolt_length_mm,
+                dia_sum: b.equivalent_shank_dia_mm,
+                cload_sum: f,
+                cload_min: f,
+                cload_max: f,
+                r_min: b.radius_mm,
+                r_max: b.radius_mm,
+            });
+        }
+    }
+    for (ri, c) in clusters.into_iter().enumerate() {
+        let n = c.bolts.len() as f64;
+        parsed.rings.push(ParsedB31Ring {
+            ring_index: ri,
+            bolt_count: c.bolts.len(),
+            mean_radius_mm: c.r_sum / n,
+            min_radius_mm: c.r_min,
+            max_radius_mm: c.r_max,
+            mean_head_y_mm: c.y_sum / n,
+            mean_bolt_length_mm: c.len_sum / n,
+            mean_equivalent_shank_dia_mm: c.dia_sum / n,
+            mean_cload_preload_n: c.cload_sum / n,
+            min_cload_preload_n: c.cload_min,
+            max_cload_preload_n: c.cload_max,
+        });
+    }
+
+    parsed
+}
+
+/// Independently compares a parsed generated CalculiX `.inp` deck (`ParsedCcxB31Deck`) against the
+/// requested `ScanLoadCase`, verifying exact B31 element count (2 per bolt), `*PRE-TENSION SECTION`
+/// count, Step-1 `*CLOAD` force magnitudes, unique `*EQUATION` solid attachment nodes, shank
+/// cross-section diameter, bolt length, and reconstructed radial/axial coordinates.
+pub fn verify_parsed_ccx_b31_deck_against_load_case(
+    parsed: &ParsedCcxB31Deck,
+    load_case: &ScanLoadCase,
+) -> Vec<LoadContractDiscrepancy> {
+    let mut diffs: Vec<LoadContractDiscrepancy> = Vec::new();
+    for err in &parsed.parse_errors {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "inp_deck_parse".into(),
+            requested: "valid B31 deck".into(),
+            effective: err.clone(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!("{LOAD_CONTRACT_DECK_MISMATCH_CODE}: {err}"),
+        });
+    }
+
+    let total_req_bolts: usize = load_case.bolts.iter().map(|b| b.bolt_count).sum();
+    let expected_b31 = total_req_bolts.saturating_mul(2);
+    if parsed.b31_element_count != expected_b31 {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "b31_element_count".into(),
+            requested: format!("{expected_b31} (2 x {total_req_bolts} bolts)"),
+            effective: parsed.b31_element_count.to_string(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck has {} B31 elements, expected {expected_b31} (2 per requested bolt across {total_req_bolts} bolts).",
+                parsed.b31_element_count
+            ),
+        });
+    }
+    if parsed.pretension_section_count != total_req_bolts {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "pretension_section_count".into(),
+            requested: total_req_bolts.to_string(),
+            effective: parsed.pretension_section_count.to_string(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck has {} *PRE-TENSION SECTION cards, expected {total_req_bolts}.",
+                parsed.pretension_section_count
+            ),
+        });
+    }
+    if parsed.step1_pretension_cload_count != total_req_bolts {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "step1_pretension_cload_count".into(),
+            requested: total_req_bolts.to_string(),
+            effective: parsed.step1_pretension_cload_count.to_string(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck has {} Step-1 pretension *CLOAD entries, expected {total_req_bolts}.",
+                parsed.step1_pretension_cload_count
+            ),
+        });
+    }
+    if total_req_bolts > 0 && !parsed.step2_pretension_locked {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "step2_pretension_locked".into(),
+            requested: "true (*BOUNDARY, FIXED on N_PRETENSION_CTRL)".into(),
+            effective: "false".into(),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck missing Step-2 *BOUNDARY, FIXED lock on N_PRETENSION_CTRL."
+            ),
+        });
+    }
+
+    // Verify every parsed bolt has a lower segment and unique coupled solid node
+    let mut seen_solid: HashSet<usize> = HashSet::new();
+    for b in &parsed.bolts {
+        if b.lower_elem_id.is_none() {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: None,
+                field: "b31_lower_segment".into(),
+                requested: "2-segment B31 per bolt".into(),
+                effective: format!("upper elem {} missing lower segment", b.upper_elem_id),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed B31 bolt (upper elem {}) is missing its lower B31 segment.",
+                    b.upper_elem_id
+                ),
+            });
+        }
+        match b.coupled_solid_node_id {
+            None => diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: None,
+                field: "equation_solid_tie".into(),
+                requested: "unique *EQUATION tie to solid flange node".into(),
+                effective: format!("bolt head node {} untied", b.top_node_id),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed B31 bolt head node {} has no *EQUATION tie to solid flange.",
+                    b.top_node_id
+                ),
+            }),
+            Some(snid) => {
+                if !seen_solid.insert(snid) {
+                    diffs.push(LoadContractDiscrepancy {
+                        code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                        scope: LoadContractScope::CalculixB31Deck,
+                        ring_index: None,
+                        field: "equation_solid_tie".into(),
+                        requested: "unique solid flange node per bolt".into(),
+                        effective: format!("duplicate solid node {snid}"),
+                        blocks_release: true,
+                        unsupported: true,
+                        message: format!(
+                            "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck shares solid flange node {snid} across multiple B31 bolts."
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // Deterministic 1-to-1 matching of parsed bolts against each requested ring
+    let mut used_parsed: Vec<bool> = vec![false; parsed.bolts.len()];
+    for (ri, spec) in load_case.bolts.iter().enumerate() {
+        let r_req = 0.5 * spec.bolt_circle_dia_mm;
+        let d_req = resolve_b31_bolt_shank_diameter_mm(spec);
+        let f_req = spec.preload_per_bolt_n;
+        let f_tol = (1e-3 * f_req.abs()).max(0.5);
+        let (rad_tol, ax_tol_opt, y_req_opt, len_req_opt) = match &spec.geometry_binding {
+            Some(b) => (
+                b.max_radial_snap_tolerance_mm.max(0.1),
+                Some(b.max_axial_snap_tolerance_mm.max(0.1)),
+                Some(b.flange_plane_y_mm),
+                Some(b.clamped_length_mm),
+            ),
+            None => ((0.05 * r_req).clamp(1.5, 3.5), None, None, None),
+        };
+
+        let mut matched_indices: Vec<usize> = Vec::with_capacity(spec.bolt_count);
+        for _ in 0..spec.bolt_count {
+            let best = parsed
+                .bolts
+                .iter()
+                .enumerate()
+                .filter(|&(pi, _)| !used_parsed[pi])
+                .min_by(|(ia, a), (ib, b)| {
+                    let score = |x: &ParsedB31Bolt| -> f64 {
+                        let df = (x.cload_preload_n.unwrap_or(-1e12) - f_req).abs()
+                            / f_req.abs().max(1.0);
+                        let dd = (x.equivalent_shank_dia_mm - d_req).abs();
+                        let dr = (x.radius_mm - r_req).abs();
+                        let dy_err = y_req_opt
+                            .map(|yr| (x.head_pos_mm[1] - yr).abs())
+                            .unwrap_or(0.0);
+                        df * 1000.0 + dd * 50.0 + dr * 5.0 + dy_err * 2.0
+                    };
+                    score(a).total_cmp(&score(b)).then_with(|| ia.cmp(ib))
+                });
+            let Some((pi, _)) = best else {
+                break;
+            };
+            used_parsed[pi] = true;
+            matched_indices.push(pi);
+        }
+
+        if matched_indices.len() != spec.bolt_count {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(ri),
+                field: "parsed_ring_bolt_count".into(),
+                requested: spec.bolt_count.to_string(),
+                effective: matched_indices.len().to_string(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed .inp deck matched only {}/{} bolts for ring #{ri} ('{}').",
+                    matched_indices.len(),
+                    spec.bolt_count,
+                    spec.name
+                ),
+            });
+        }
+
+        let mut max_f_err = 0.0_f64;
+        let mut worst_f_seen = 0.0_f64;
+        let mut max_d_err = 0.0_f64;
+        let mut worst_d_seen = 0.0_f64;
+        let mut max_r_err = 0.0_f64;
+        let mut worst_r_seen = 0.0_f64;
+        let mut max_y_err = 0.0_f64;
+        let mut max_len_err = 0.0_f64;
+
+        for &pi in &matched_indices {
+            let pb = &parsed.bolts[pi];
+            let pf = pb.cload_preload_n.unwrap_or(0.0);
+            let f_err = (pf - f_req).abs();
+            if f_err > max_f_err {
+                max_f_err = f_err;
+                worst_f_seen = pf;
+            }
+            let d_err = (pb.equivalent_shank_dia_mm - d_req).abs();
+            if d_err > max_d_err {
+                max_d_err = d_err;
+                worst_d_seen = pb.equivalent_shank_dia_mm;
+            }
+            let r_err = (pb.radius_mm - r_req).abs();
+            if r_err > max_r_err {
+                max_r_err = r_err;
+                worst_r_seen = pb.radius_mm;
+            }
+            if let Some(yr) = y_req_opt {
+                max_y_err = max_y_err.max((pb.head_pos_mm[1] - yr).abs());
+            }
+            if let Some(lr) = len_req_opt {
+                max_len_err = max_len_err.max((pb.bolt_length_mm - lr).abs());
+            }
+        }
+
+        if !matched_indices.is_empty() && max_f_err > f_tol {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PRELOAD_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(ri),
+                field: "parsed_cload_preload_n".into(),
+                requested: format!("{f_req:.3} N"),
+                effective: format!("{worst_f_seen:.3} N (max_err={max_f_err:.3} N)"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PRELOAD_MISMATCH_CODE}: Parsed .inp *CLOAD force ({worst_f_seen:.3} N) disagrees with requested preload ({f_req:.3} N) on ring #{ri} ('{}').",
+                    spec.name
+                ),
+            });
+        }
+        if !matched_indices.is_empty() && max_d_err > 0.15 {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_SHANK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(ri),
+                field: "parsed_shank_diameter_mm".into(),
+                requested: format!("{d_req:.3} mm"),
+                effective: format!("{worst_d_seen:.3} mm"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_SHANK_MISMATCH_CODE}: Parsed *BEAM SECTION equivalent diameter ({worst_d_seen:.3} mm) disagrees with requested ({d_req:.3} mm) on ring #{ri} ('{}').",
+                    spec.name
+                ),
+            });
+        }
+        if !matched_indices.is_empty() && max_r_err > rad_tol {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(ri),
+                field: "parsed_bolt_radius_mm".into(),
+                requested: format!("{r_req:.3} mm (tol ±{rad_tol:.3} mm)"),
+                effective: format!("{worst_r_seen:.3} mm (max_err={max_r_err:.3} mm)"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Parsed *NODE bolt radius ({worst_r_seen:.3} mm) deviates by {max_r_err:.3} mm from requested r={r_req:.3} mm (tol {rad_tol:.3} mm) on ring #{ri} ('{}').",
+                    spec.name
+                ),
+            });
+        }
+        if let Some(ax_tol) = ax_tol_opt {
+            if !matched_indices.is_empty() && max_y_err > ax_tol {
+                diffs.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(ri),
+                    field: "parsed_flange_plane_y_mm".into(),
+                    requested: format!("tol ±{ax_tol:.3} mm"),
+                    effective: format!("max_err={max_y_err:.3} mm"),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed bolt head axial Y deviates by {max_y_err:.3} mm (> tol {ax_tol:.3} mm) on ring #{ri} ('{}').",
+                        spec.name
+                    ),
+                });
+            }
+        }
+        if !matched_indices.is_empty() && len_req_opt.is_some() && max_len_err > 0.25 {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(ri),
+                field: "parsed_bolt_length_mm".into(),
+                requested: format!("{:.3} mm", len_req_opt.unwrap_or(0.0)),
+                effective: format!("max_err={max_len_err:.3} mm"),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed B31 bolt length deviates by {max_len_err:.3} mm from bound clamped_length_mm on ring #{ri} ('{}').",
+                    spec.name
+                ),
+            });
+        }
+    }
+
+    diffs
+}
+
+/// Cross-checks effective 1D analytical bolt rings against effective CalculiX B31 bolt rings,
+/// catching any silent solver-to-solver divergence in count, radius, shank diameter, or preload.
+pub fn audit_cross_solver_load_contract(
+    audit_1d: &LoadContractAudit,
+    audit_ccx: &LoadContractAudit,
+) -> Vec<LoadContractDiscrepancy> {
+    let mut diffs = Vec::new();
+    if audit_1d.effective_rings.len() != audit_ccx.effective_rings.len() {
+        diffs.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE.into(),
+            scope: LoadContractScope::CrossSolver1DVsCcx,
+            ring_index: None,
+            field: "ring_count".into(),
+            requested: format!("1D={}", audit_1d.effective_rings.len()),
+            effective: format!("CCX={}", audit_ccx.effective_rings.len()),
+            blocks_release: true,
+            unsupported: true,
+            message: format!(
+                "{LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE}: 1D analytical solver has {} bolt ring(s) vs CalculiX B31 deck {}.",
+                audit_1d.effective_rings.len(),
+                audit_ccx.effective_rings.len()
+            ),
+        });
+        return diffs;
+    }
+    for (r1d, rccx) in audit_1d
+        .effective_rings
+        .iter()
+        .zip(audit_ccx.effective_rings.iter())
+    {
+        if r1d.effective_bolt_count != rccx.effective_bolt_count {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CrossSolver1DVsCcx,
+                ring_index: Some(r1d.ring_index),
+                field: "effective_bolt_count".into(),
+                requested: format!("1D={}", r1d.effective_bolt_count),
+                effective: format!("CCX={}", rccx.effective_bolt_count),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE}: Ring #{} ('{}') bolt count diverges between 1D ({}) and CalculiX B31 ({}).",
+                    r1d.ring_index, r1d.name, r1d.effective_bolt_count, rccx.effective_bolt_count
+                ),
+            });
+        }
+        let f_tol = (1e-3 * r1d.effective_preload_per_bolt_n.abs()).max(0.5);
+        if (r1d.effective_preload_per_bolt_n - rccx.effective_preload_per_bolt_n).abs() > f_tol {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CrossSolver1DVsCcx,
+                ring_index: Some(r1d.ring_index),
+                field: "effective_preload_per_bolt_n".into(),
+                requested: format!("1D={:.3} N", r1d.effective_preload_per_bolt_n),
+                effective: format!("CCX={:.3} N", rccx.effective_preload_per_bolt_n),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE}: Ring #{} ('{}') preload diverges between 1D ({:.3} N) and CalculiX B31 ({:.3} N).",
+                    r1d.ring_index,
+                    r1d.name,
+                    r1d.effective_preload_per_bolt_n,
+                    rccx.effective_preload_per_bolt_n
+                ),
+            });
+        }
+        if (r1d.effective_shank_diameter_mm - rccx.effective_shank_diameter_mm).abs() > 0.15 {
+            diffs.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE.into(),
+                scope: LoadContractScope::CrossSolver1DVsCcx,
+                ring_index: Some(r1d.ring_index),
+                field: "effective_shank_diameter_mm".into(),
+                requested: format!("1D={:.3} mm", r1d.effective_shank_diameter_mm),
+                effective: format!("CCX={:.3} mm", rccx.effective_shank_diameter_mm),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE}: Ring #{} ('{}') shank diameter diverges between 1D ({:.3} mm) and CalculiX B31 ({:.3} mm).",
+                    r1d.ring_index,
+                    r1d.name,
+                    r1d.effective_shank_diameter_mm,
+                    rccx.effective_shank_diameter_mm
+                ),
+            });
+        }
+    }
+    diffs
+}
+
+/// Fail-closed release-readiness validator for an exported CalculiX `.inp` deck: verifies load
+/// contract, optional CAD part/assembly feature binding, strict CalculiX deck syntax, and exact
+/// agreement between the independently parsed `.inp` `B31` deck and the requested load contract.
+pub fn validate_calculix_export_release_readiness(
+    doc: Option<&PartDocument>,
+    asm: Option<&AssemblyDocument>,
+    load_case: &ScanLoadCase,
+    report: &CalculixExportReport,
+    deck_text: &str,
+) -> Result<(), Vec<String>> {
+    let mut errs: Vec<String> = Vec::new();
+    if let Some(d) = doc {
+        if let Err(e) = validate_load_case_against_part(d, load_case) {
+            errs.extend(e);
+        }
+    } else if let Some(a) = asm {
+        if let Err(e) = validate_load_case_against_assembly(a, load_case) {
+            errs.extend(e);
+        }
+    } else if let Err(e) = validate_tolerance_scan_release_readiness(load_case) {
+        errs.extend(e);
+    }
+
+    for syntax_err in validate_calculix_inp(deck_text) {
+        errs.push(format!("{LOAD_CONTRACT_DECK_MISMATCH_CODE}: {syntax_err}"));
+    }
+
+    let parsed = parse_generated_ccx_b31_deck(deck_text);
+    for d in verify_parsed_ccx_b31_deck_against_load_case(&parsed, load_case) {
+        if !errs.contains(&d.message) {
+            errs.push(d.message);
+        }
+    }
+
+    if !report.load_contract.is_release_grade_ready() {
+        for msg in report.load_contract.blocking_messages() {
+            if !errs.contains(&msg) {
+                errs.push(msg);
+            }
+        }
+    }
+    if !report.omitted_components.is_empty() {
+        errs.push(format!(
+            "{LOAD_CONTRACT_PROXY_GEOMETRY_CODE}: Assembly export omitted {} component(s): {}",
+            report.omitted_components.len(),
+            report.omitted_components.join(", ")
+        ));
+    }
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+/// Release-grade single-part CalculiX `.inp` export: fails closed (writing NO `.inp` file to
+/// `out_path`) whenever the load case, CAD geometry binding, B31 mesh placement, deck syntax,
+/// or independently parsed `.inp` deck disagrees with the requested load contract.
+pub fn export_release_grade_calculix_inp(
+    doc: &PartDocument,
+    load_case: &ScanLoadCase,
+    cfg: &CalculixExportConfig,
+    out_path: &Path,
+) -> Result<CalculixExportReport, CoreError> {
+    if !cfg.include_bolt_pretension {
+        return Err(CoreError::InvalidDocument(format!(
+            "{FASTENER_SPEC_MISSING_CODE}: Release-grade CalculiX export requires include_bolt_pretension=true."
+        )));
+    }
+    if let Err(errs) = validate_load_case_against_part(doc, load_case) {
+        return Err(CoreError::InvalidDocument(errs.join(" | ")));
+    }
+    let stage_path = out_path.with_extension("inp.release_staging");
+    let res = export_calculix_inp(doc, load_case, cfg, &stage_path);
+    match res {
+        Ok(mut report) => {
+            let deck_text = std::fs::read_to_string(&stage_path)?;
+            if let Err(errs) = validate_calculix_export_release_readiness(
+                Some(doc),
+                None,
+                load_case,
+                &report,
+                &deck_text,
+            ) {
+                let _ = std::fs::remove_file(&stage_path);
+                return Err(CoreError::InvalidDocument(errs.join(" | ")));
+            }
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::rename(&stage_path, out_path)?;
+            report.output_path = out_path.to_string_lossy().to_string();
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&stage_path);
+            Err(e)
+        }
+    }
+}
+
+/// Release-grade multi-body assembly CalculiX `.inp` export: fails closed (writing NO `.inp` file
+/// to `out_path`) whenever the load case, CAD geometry binding, B31 mesh placement, omitted
+/// bodies, deck syntax, or independently parsed `.inp` deck disagrees with the requested contract.
+pub fn export_release_grade_assembly_calculix_inp(
+    asm: &AssemblyDocument,
+    load_case: &ScanLoadCase,
+    cfg: &CalculixExportConfig,
+    out_path: &Path,
+) -> Result<CalculixExportReport, CoreError> {
+    if !cfg.include_bolt_pretension {
+        return Err(CoreError::InvalidDocument(format!(
+            "{FASTENER_SPEC_MISSING_CODE}: Release-grade assembly CalculiX export requires include_bolt_pretension=true."
+        )));
+    }
+    if let Err(errs) = validate_load_case_against_assembly(asm, load_case) {
+        return Err(CoreError::InvalidDocument(errs.join(" | ")));
+    }
+    let stage_path = out_path.with_extension("inp.release_staging");
+    let res = export_assembly_calculix_inp(asm, load_case, cfg, &stage_path);
+    match res {
+        Ok(mut report) => {
+            let deck_text = std::fs::read_to_string(&stage_path)?;
+            if let Err(errs) = validate_calculix_export_release_readiness(
+                None,
+                Some(asm),
+                load_case,
+                &report,
+                &deck_text,
+            ) {
+                let _ = std::fs::remove_file(&stage_path);
+                return Err(CoreError::InvalidDocument(errs.join(" | ")));
+            }
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::rename(&stage_path, out_path)?;
+            report.output_path = out_path.to_string_lossy().to_string();
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&stage_path);
+            Err(e)
+        }
     }
 }
 
@@ -2774,20 +5957,16 @@ pub fn export_calculix_inp(
         }
     }
 
-    // 3. Build 1D B31 pre-tensioned bolts when enabled
+    // 3. Build 1D B31 pre-tensioned bolts when enabled (ZERO silent default bolt fabrication!)
     let bolt_specs: Vec<BoltPreloadSpec> = if cfg.include_bolt_pretension {
-        if load_case.bolts.is_empty() {
-            vec![BoltPreloadSpec::default()]
-        } else {
-            load_case.bolts.clone()
-        }
+        load_case.bolts.clone()
     } else {
         Vec::new()
     };
 
     let mut next_node_id = nodes.len() + 1;
     let mut next_elem_id = tets.len() + 1;
-    let bolts = build_b31_pretension_bolts(
+    let b31_build = build_b31_pretension_bolts(
         &bolt_specs,
         &nodes,
         0,
@@ -2795,11 +5974,13 @@ pub fn export_calculix_inp(
         cx,
         cz,
         bmin[1],
+        bmax[1],
         dy,
         r_max,
         &mut next_node_id,
         &mut next_elem_id,
     );
+    let bolts = b31_build.bolts;
 
     // 4. Assemble solver-valid CalculiX .inp deck
     let mut inp = String::with_capacity(nodes.len() * 48 + tets.len() * 40 + 6144);
@@ -2826,6 +6007,9 @@ pub fn export_calculix_inp(
         load_case.spindle_rpm,
         load_case.axial_draw_force_n
     );
+    for d in &b31_build.discrepancies {
+        let _ = writeln!(inp, "** LOAD_CONTRACT: {}", d.message);
+    }
 
     // *NODE (solid)
     let _ = writeln!(inp, "*NODE, NSET=NALL");
@@ -2878,13 +6062,32 @@ pub fn export_calculix_inp(
         let _ = writeln!(inp, "N_BOLT_BASE, 1, 6, 0.0");
     }
 
-    // Cone clamping pressure derived from wedge draw force
+    // Cone clamping pressure derived from wedge draw force (no silent 0.5..=180 MPa clamp!)
     let surf_cone_area_mm2: f64 = surf_cone_faces.iter().map(|f| f.area_mm2).sum();
     let alpha_rad = load_case.cone_half_angle_deg.clamp(1.0, 45.0).to_radians();
     let rho_f_rad = load_case.cone_friction_mu.clamp(0.0, 0.6).atan();
     let f_rad_nom = load_case.axial_draw_force_n.max(0.0) / (alpha_rad + rho_f_rad).tan();
+    let mut cone_pressure_clamped_disc: Option<LoadContractDiscrepancy> = None;
     let cone_pressure_mpa = if surf_cone_area_mm2 > 1e-3 && f_rad_nom > 1.0 {
-        (f_rad_nom / surf_cone_area_mm2).clamp(0.5, 180.0)
+        let raw_p = f_rad_nom / surf_cone_area_mm2;
+        if raw_p > 2_500.0 {
+            cone_pressure_clamped_disc = Some(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: None,
+                field: "cone_pressure_mpa".into(),
+                requested: format!("{raw_p:.3} MPa"),
+                effective: "2500.000 MPa".into(),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE}: Derived single-part cone pressure {raw_p:.3} MPa exceeded 2500.0 MPa ceiling (surf_cone_area={surf_cone_area_mm2:.2} mm^2)."
+                ),
+            });
+            2_500.0
+        } else {
+            raw_p
+        }
     } else {
         0.0
     };
@@ -2975,10 +6178,63 @@ pub fn export_calculix_inp(
     let total_nodes = next_node_id - 1;
     let total_elems = next_elem_id - 1;
 
+    // 5. Independently parse the ACTUALLY GENERATED .inp deck & assemble shared LoadContractAudit
+    let parsed_b31 = parse_generated_ccx_b31_deck(&inp);
+    let audit_1d = audit_1d_load_contract(load_case);
+    let mut load_contract = LoadContractAudit {
+        status: LoadContractStatus::ExactMatch,
+        scope: Some(LoadContractScope::CalculixB31Deck),
+        unit_system: audit_1d.unit_system.clone(),
+        release_grade_ready: false,
+        requested_rings: audit_1d.requested_rings.clone(),
+        effective_rings: b31_build.effective_rings,
+        discrepancies: audit_1d.discrepancies.clone(),
+        proxy_caveats: b31_build.proxy_caveats,
+    };
+    load_contract.proxy_caveats.push(format!(
+        "Single-part SURF_CONE pressure patch ({:.1} mm^2, {:.2} MPa) selected geometrically from exterior faces (y_rel >= 0.45, r <= 0.78*r_max); use multi-body assembly export for physical cone contact.",
+        surf_cone_area_mm2, cone_pressure_mpa
+    ));
+    if let Some(d) = cone_pressure_clamped_disc {
+        load_contract.discrepancies.push(d);
+    }
+    if cfg.include_bolt_pretension {
+        for d in b31_build.discrepancies {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+        for d in verify_parsed_ccx_b31_deck_against_load_case(&parsed_b31, load_case) {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+        for d in audit_cross_solver_load_contract(&audit_1d, &load_contract) {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+    }
+    load_contract.finalize_status();
+
     let mut single_export_warnings: Vec<String> = Vec::new();
     if cfg.include_bolt_pretension {
-        if let Err(diags) = validate_tolerance_scan_release_readiness(load_case) {
-            single_export_warnings.extend(diags);
+        for msg in load_contract.blocking_messages() {
+            if !single_export_warnings.contains(&msg) {
+                single_export_warnings.push(msg);
+            }
         }
     }
 
@@ -2998,6 +6254,8 @@ pub fn export_calculix_inp(
             "Body 1 ({}): Fixed (N_SPINDLE_FIX, Einzelteil-Deck)",
             work_doc.name
         )],
+        load_contract,
+        parsed_b31_deck: Some(parsed_b31),
     })
 }
 
@@ -3899,23 +7157,17 @@ pub fn export_assembly_calculix_inp(
         }
     }
 
-    // 1D B31 pre-tensioned flange bolts anchored to Body 1 (strictly excluding fixed & contact nodes)
+    // 1D B31 pre-tensioned flange bolts anchored to Body 1 (strictly excluding fixed & contact nodes;
+    // ZERO silent default-bolt fabrication when load_case.bolts is empty!)
     let mut bolt_excluded_nodes = fixed_set.clone();
     bolt_excluded_nodes.extend(body1_master_contact_nodes.iter().copied());
     bolt_excluded_nodes.extend(all_slave_contact_nodes.iter().copied());
     let bolt_specs: Vec<BoltPreloadSpec> = if cfg.include_bolt_pretension {
-        if let Err(diags) = validate_tolerance_scan_release_readiness(load_case) {
-            export_warnings.extend(diags);
-        }
-        if load_case.bolts.is_empty() {
-            vec![BoltPreloadSpec::default()]
-        } else {
-            load_case.bolts.clone()
-        }
+        load_case.bolts.clone()
     } else {
         Vec::new()
     };
-    let bolts = build_b31_pretension_bolts(
+    let b31_build = build_b31_pretension_bolts(
         &bolt_specs,
         &b1.nodes,
         b1.node_offset,
@@ -3923,11 +7175,13 @@ pub fn export_assembly_calculix_inp(
         cx,
         cz,
         b1.bmin[1],
+        b1.bmax[1],
         b1_dy,
         b1_r_max,
         &mut next_node_id,
         &mut next_elem_id,
     );
+    let bolts = b31_build.bolts;
 
     let total_solid_nodes: usize = bodies.iter().map(|b| b.nodes.len()).sum();
     let total_solid_tets: usize = bodies.iter().map(|b| b.tets.len()).sum();
@@ -3959,6 +7213,9 @@ pub fn export_assembly_calculix_inp(
     }
     for w in &export_warnings {
         let _ = writeln!(inp, "** WARNING: {w}");
+    }
+    for d in &b31_build.discrepancies {
+        let _ = writeln!(inp, "** LOAD_CONTRACT: {}", d.message);
     }
 
     // Emit strictly disjoint nodes & elements per body
@@ -4072,7 +7329,7 @@ pub fn export_assembly_calculix_inp(
         let _ = writeln!(
             inp,
             "{:.4}, 1.0E4",
-            load_case.cone_friction_mu.clamp(0.01, 0.6)
+            load_case.cone_friction_mu.clamp(0.0, 0.6)
         );
         if contact_pairs.len() > 1 {
             let _ = writeln!(inp, "*SURFACE INTERACTION, NAME=INT_AUX_CONTACT");
@@ -4082,7 +7339,7 @@ pub fn export_assembly_calculix_inp(
             let _ = writeln!(
                 inp,
                 "{:.4}, 2.0E3",
-                load_case.cone_friction_mu.clamp(0.01, 0.6)
+                load_case.cone_friction_mu.clamp(0.0, 0.6)
             );
         }
         for (p_idx, pair) in contact_pairs.iter().enumerate() {
@@ -4286,6 +7543,79 @@ pub fn export_assembly_calculix_inp(
 
     let total_overlap_area_mm2: f64 = contact_pairs.iter().map(|p| p.overlap_area_mm2).sum();
 
+    // Independently parse the ACTUALLY GENERATED assembly .inp deck & assemble shared LoadContractAudit
+    let parsed_b31 = parse_generated_ccx_b31_deck(&inp);
+    let audit_1d = audit_1d_load_contract(load_case);
+    let mut load_contract = LoadContractAudit {
+        status: LoadContractStatus::ExactMatch,
+        scope: Some(LoadContractScope::CalculixB31Deck),
+        unit_system: audit_1d.unit_system.clone(),
+        release_grade_ready: false,
+        requested_rings: audit_1d.requested_rings.clone(),
+        effective_rings: b31_build.effective_rings,
+        discrepancies: audit_1d.discrepancies.clone(),
+        proxy_caveats: b31_build.proxy_caveats,
+    };
+    if !omitted_components.is_empty() {
+        load_contract.discrepancies.push(LoadContractDiscrepancy {
+            code: LOAD_CONTRACT_PROXY_GEOMETRY_CODE.into(),
+            scope: LoadContractScope::CalculixB31Deck,
+            ring_index: None,
+            field: "assembly_bodies".into(),
+            requested: format!("{} components", bodies.len() + omitted_components.len()),
+            effective: format!(
+                "{} meshed bodies ({} omitted)",
+                bodies.len(),
+                omitted_components.len()
+            ),
+            blocks_release: true,
+            unsupported: false,
+            message: format!(
+                "{LOAD_CONTRACT_PROXY_GEOMETRY_CODE}: Assembly CalculiX export omitted {} component(s): {}",
+                omitted_components.len(),
+                omitted_components.join(", ")
+            ),
+        });
+    }
+    if cfg.include_bolt_pretension {
+        for d in b31_build.discrepancies {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+        for d in verify_parsed_ccx_b31_deck_against_load_case(&parsed_b31, load_case) {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+        for d in audit_cross_solver_load_contract(&audit_1d, &load_contract) {
+            if !load_contract
+                .discrepancies
+                .iter()
+                .any(|ex| ex.message == d.message)
+            {
+                load_contract.discrepancies.push(d);
+            }
+        }
+    }
+    load_contract.finalize_status();
+
+    if cfg.include_bolt_pretension {
+        for msg in load_contract.blocking_messages() {
+            if !export_warnings.contains(&msg) {
+                export_warnings.push(msg);
+            }
+        }
+    }
+
     Ok(CalculixExportReport {
         output_path: out_path.to_string_lossy().to_string(),
         node_count: next_node_id - 1,
@@ -4299,6 +7629,8 @@ pub fn export_assembly_calculix_inp(
         contact_pairs_count: contact_pairs.len(),
         contact_overlap_area_mm2: total_overlap_area_mm2,
         body_bc_summary,
+        load_contract,
+        parsed_b31_deck: Some(parsed_b31),
     })
 }
 

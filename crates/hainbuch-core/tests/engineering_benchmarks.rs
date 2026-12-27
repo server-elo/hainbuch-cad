@@ -33,6 +33,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static BENCH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Shared read-only `solve_and_build(0.35)` cache for the 3 immutable TOPlus mini 65 example
+/// `.hcasm` assemblies validated by both `bench36` and `bench38`, eliminating duplicate
+/// serialized OCCT narrowphase collision passes on `g_occt_kernel_mutex` without altering any
+/// assertion, threshold, or standalone test behavior.
+struct SharedToplusMiniAssembly {
+    asm: AssemblyDocument,
+    build: std::sync::Mutex<hainbuch_core::assembly::AssemblyBuildOutput>,
+}
+
+fn shared_toplus_mini_65_assembly(asm_file: &str) -> &'static SharedToplusMiniAssembly {
+    use std::sync::{Mutex, OnceLock};
+
+    static ASM_10000747: OnceLock<SharedToplusMiniAssembly> = OnceLock::new();
+    static ASM_EVO_PRO: OnceLock<SharedToplusMiniAssembly> = OnceLock::new();
+    static ASM_EVO_SERIE: OnceLock<SharedToplusMiniAssembly> = OnceLock::new();
+
+    let slot = match asm_file {
+        "hainbuch_toplus_mini_65_ap140_10000747.hcasm" => &ASM_10000747,
+        "hainbuch_toplus_mini_65_evo_pro.hcasm" => &ASM_EVO_PRO,
+        "hainbuch_toplus_mini_65_evo_serie.hcasm" => &ASM_EVO_SERIE,
+        other => panic!("Unexpected shared TOPlus mini 65 assembly fixture: {other}"),
+    };
+    slot.get_or_init(|| {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(asm_file);
+        let asm = AssemblyDocument::load_from_file(&path)
+            .unwrap_or_else(|e| panic!("Failed to load {asm_file}: {e}"));
+        let build = asm.solve_and_build(0.35);
+        SharedToplusMiniAssembly {
+            asm,
+            build: Mutex::new(build),
+        }
+    })
+}
+
 fn temp_bench_file(ext: &str) -> std::path::PathBuf {
     let seq = BENCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
@@ -5547,67 +5583,71 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
     ];
 
     for &(asm_file, expected_comps, op_rpm) in assemblies {
-        let asm = AssemblyDocument::load_from_file(&examples_dir.join(asm_file))
-            .unwrap_or_else(|e| panic!("Failed to load {asm_file}: {e}"));
+        let shared = shared_toplus_mini_65_assembly(asm_file);
+        let asm = &shared.asm;
         assert_eq!(
             asm.components.len(),
             expected_comps,
             "{asm_file} expected {expected_comps} components"
         );
-        let build = asm.solve_and_build(0.35);
-        assert!(
-            build.diagnostics.is_empty(),
-            "{asm_file} build diagnostics: {:?}",
-            build.diagnostics
-        );
-        let interferences: Vec<_> = build
-            .collisions
-            .iter()
-            .filter(|c| c.report.interferes)
-            .collect();
-        assert_eq!(
-            interferences.len(),
-            0,
-            "{asm_file} must have 0 physical interferences: {:?}",
-            interferences
-        );
-        assert_eq!(
-            build.total_remaining_dof, 0,
-            "{asm_file} must be fully constrained (0 DOF)"
-        );
-        // Combined rotating assembly center-of-gravity concentricity (< 2.0 um transverse offset!)
-        let cg_r_um = build.center_of_gravity_mm[0].hypot(build.center_of_gravity_mm[2]) * 1000.0;
-        assert!(
-            cg_r_um < 2.0,
-            "{asm_file} combined assembly CG radial offset too large: {cg_r_um:.3} um"
-        );
+        let lc = {
+            let build = shared.build.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                build.diagnostics.is_empty(),
+                "{asm_file} build diagnostics: {:?}",
+                build.diagnostics
+            );
+            let interferences: Vec<_> = build
+                .collisions
+                .iter()
+                .filter(|c| c.report.interferes)
+                .collect();
+            assert_eq!(
+                interferences.len(),
+                0,
+                "{asm_file} must have 0 physical interferences: {:?}",
+                interferences
+            );
+            assert_eq!(
+                build.total_remaining_dof, 0,
+                "{asm_file} must be fully constrained (0 DOF)"
+            );
+            // Combined rotating assembly center-of-gravity concentricity (< 2.0 um transverse offset!)
+            let cg_r_um =
+                build.center_of_gravity_mm[0].hypot(build.center_of_gravity_mm[2]) * 1000.0;
+            assert!(
+                cg_r_um < 2.0,
+                "{asm_file} combined assembly CG radial offset too large: {cg_r_um:.3} um"
+            );
 
-        // 360-degree Elastic Tolerance Scan & VDI 2230 Bolt Joint Verification
-        let (mut lc, specs) = infer_scan_params_from_assembly(&asm, Some(&build));
-        lc.spindle_rpm = op_rpm;
-        let scan = run_assembly_tolerance_scan(&asm.name, &lc, &specs, 64);
-        eprintln!(
-            "[ASSEMBLY] {asm_file}: comps={}, mass={:.3} kg, interferences={}, min_clear={:?} mm, dof={}, cg_r={:.4} um, F_rad={:.0} N, bolt_sf={:.1}, cone={:.1}%, p99_runout={:.2} um",
-            asm.components.len(),
-            build.total_mass_grams * 1e-3,
-            interferences.len(),
-            build.min_clearance_mm,
-            build.total_remaining_dof,
-            cg_r_um,
-            scan.effective_radial_clamping_force_n,
-            scan.bolt_lift_off_safety_factor,
-            scan.cone_contact_bearing_pct,
-            scan.elastic_p99_runout_um
-        );
-        assert!(
-            scan.effective_radial_clamping_force_n > 50_000.0
-                && scan.bolt_lift_off_safety_factor > 5.0
-                && scan.cone_contact_bearing_pct > 80.0,
-            "{asm_file} tolerance scan failed: F_rad={:.0} N, bolt_sf={:.2}, cone={:.1}%",
-            scan.effective_radial_clamping_force_n,
-            scan.bolt_lift_off_safety_factor,
-            scan.cone_contact_bearing_pct
-        );
+            // 360-degree Elastic Tolerance Scan & VDI 2230 Bolt Joint Verification
+            let (mut lc, specs) = infer_scan_params_from_assembly(asm, Some(&build));
+            lc.spindle_rpm = op_rpm;
+            let scan = run_assembly_tolerance_scan(&asm.name, &lc, &specs, 64);
+            eprintln!(
+                "[ASSEMBLY] {asm_file}: comps={}, mass={:.3} kg, interferences={}, min_clear={:?} mm, dof={}, cg_r={:.4} um, F_rad={:.0} N, bolt_sf={:.1}, cone={:.1}%, p99_runout={:.2} um",
+                asm.components.len(),
+                build.total_mass_grams * 1e-3,
+                interferences.len(),
+                build.min_clearance_mm,
+                build.total_remaining_dof,
+                cg_r_um,
+                scan.effective_radial_clamping_force_n,
+                scan.bolt_lift_off_safety_factor,
+                scan.cone_contact_bearing_pct,
+                scan.elastic_p99_runout_um
+            );
+            assert!(
+                scan.effective_radial_clamping_force_n > 50_000.0
+                    && scan.bolt_lift_off_safety_factor > 5.0
+                    && scan.cone_contact_bearing_pct > 80.0,
+                "{asm_file} tolerance scan failed: F_rad={:.0} N, bolt_sf={:.2}, cone={:.1}%",
+                scan.effective_radial_clamping_force_n,
+                scan.bolt_lift_off_safety_factor,
+                scan.cone_contact_bearing_pct
+            );
+            lc
+        };
 
         // Multi-Body CalculiX Contact Deck Export & Strict Validator on complete 8-comp EVO SERIE
         if asm_file == "hainbuch_toplus_mini_65_evo_serie.hcasm" {
@@ -5616,7 +5656,7 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
                 grid_resolution: 5,
                 ..CalculixExportConfig::default()
             };
-            let ccx_rep = export_assembly_calculix_inp(&asm, &lc, &ccx_cfg, &inp_path)
+            let ccx_rep = export_assembly_calculix_inp(asm, &lc, &ccx_cfg, &inp_path)
                 .expect("export 8-comp EVO SERIE multi-body CalculiX .inp");
             let inp_txt = std::fs::read_to_string(&inp_path).expect("read CalculiX .inp");
             let _ = std::fs::remove_file(&inp_path);
@@ -6517,8 +6557,9 @@ N_SPINDLE_FIX, 1, 3
                 comp.get("name")
             );
         }
-        let asm = AssemblyDocument::from_json_str(&raw).expect("load hcasm");
-        let out = asm.solve_and_build(0.35);
+        let _parsed_asm = AssemblyDocument::from_json_str(&raw).expect("load hcasm");
+        let shared = shared_toplus_mini_65_assembly(fname);
+        let out = shared.build.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             out.mate_residual_mm < 1e-3,
             "{fname} mate residual too high: {:.4} mm",

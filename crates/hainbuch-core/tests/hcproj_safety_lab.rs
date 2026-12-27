@@ -3,7 +3,8 @@ use flate2::Compression;
 use hainbuch_core::assembly::AssemblyDocument;
 use hainbuch_core::drawing::{sha256_hex, DrawingDocument};
 use hainbuch_core::project::{
-    ProjectManifest, ProjectPackage, ProjectRecoverySource, PROJECT_PACKAGE_VERSION,
+    extract_hcproj_with_step_hook, ExtractStepEvent, ProjectManifest, ProjectPackage,
+    ProjectRecoverySource, SaveIoFaultPlan, PROJECT_PACKAGE_VERSION,
 };
 use hainbuch_core::{FeatureKind, PartDocument};
 use hainbuch_kernel::BrepSolid;
@@ -1566,4 +1567,900 @@ fn rejects_deep_grandparent_symlink_and_nondir_ancestors_without_touching_victim
         ProjectPackage::open_hcproj(&archive, &blocker.join("mid").join("out")).is_err(),
         "must reject non-directory ancestor component"
     );
+}
+
+#[cfg(unix)]
+fn snapshot_dir_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir for snapshot")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let p = ent.path();
+            let rel = p.strip_prefix(base).expect("strip prefix").to_path_buf();
+            let meta = std::fs::symlink_metadata(&p).expect("lstat snapshot entry");
+            if meta.file_type().is_dir() {
+                out.insert(rel, None);
+                walk(base, &p, out);
+            } else {
+                let bytes = std::fs::read(&p).expect("read snapshot file");
+                out.insert(rel, Some(bytes));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[cfg(unix)]
+fn count_tmp_files_recursive(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.file_type().is_dir() {
+                count += count_tmp_files_recursive(&p);
+            } else if ent
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".tmp"))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[cfg(unix)]
+#[test]
+fn adversarial_dir_swap_before_subdir_enter_fails_closed_with_zero_victim_writes() {
+    use std::os::unix::fs::symlink;
+
+    let root = CleanupDir(fresh_lab_dir("dirfd_swap_case_a"));
+
+    // --- Case (a1): Swap `dest/assets` -> symlink to `<external_victim_dir>` RIGHT between
+    //     pinning `root_fd` and creating/entering `assets/sub`. ---
+    {
+        let victim_dir = root.0.join("victim_a1");
+        std::fs::create_dir_all(victim_dir.join("sub")).expect("mkdir victim_a1/sub");
+        std::fs::write(victim_dir.join("canary.txt"), b"VICTIM_CANARY_A1_INTACT")
+            .expect("write canary");
+        std::fs::write(
+            victim_dir.join("sub").join("member.step"),
+            b"VICTIM_MEMBER_CANARY_A1",
+        )
+        .expect("write member canary");
+        let victim_before = snapshot_dir_tree(&victim_dir);
+
+        let dest = root.0.join("dest_a1");
+        std::fs::create_dir_all(dest.join("assets")).expect("mkdir dest_a1/assets");
+        let displaced = root.0.join("dest_a1_assets_moved");
+
+        let mut swapped = false;
+        let dest_clone = dest.clone();
+        let victim_clone = victim_dir.clone();
+        let displaced_clone = displaced.clone();
+        let res = extract_hcproj_with_step_hook(
+            &dest,
+            &[(
+                "assets/sub/member.step".to_string(),
+                b"EXTRACTED_MEMBER_BYTES".to_vec(),
+            )],
+            |ev| {
+                if ev == ExtractStepEvent::AfterPinRoot {
+                    // Adversary renames `dest/assets` aside and plants symlink -> victim_dir!
+                    std::fs::rename(dest_clone.join("assets"), &displaced_clone)
+                        .expect("adversary rename assets");
+                    symlink(&victim_clone, dest_clone.join("assets"))
+                        .expect("adversary symlink assets -> victim");
+                    swapped = true;
+                }
+            },
+        );
+        assert!(swapped, "AfterPinRoot hook must have executed");
+        let err = res.expect_err(
+            "Case (a1): openat(root_fd, \"assets\", O_DIRECTORY | O_NOFOLLOW) MUST fail closed with ELOOP",
+        );
+        assert!(
+            format!("{err}").contains("Symlink") || format!("{err}").contains("ELOOP"),
+            "expected symlink/ELOOP rejection, got: {err}"
+        );
+        // PROVE: ZERO modifications to <external_victim_dir> and all canary files!
+        assert_eq!(
+            snapshot_dir_tree(&victim_dir),
+            victim_before,
+            "victim_dir_a1 MUST be 100% untouched (byte-identical canaries, zero new files)"
+        );
+        assert_eq!(
+            std::fs::read_dir(&displaced)
+                .expect("read displaced")
+                .count(),
+            0,
+            "failed openat MUST abort before writing a single byte"
+        );
+        assert_eq!(count_tmp_files_recursive(&dest), 0);
+    }
+
+    // --- Case (a2): Swap nested child `dest/assets/sub` -> symlink to `<external_victim_dir>`
+    //     right before `BeforeEnterSubdir { relative_dir: "assets/sub" }`. ---
+    {
+        let victim_dir = root.0.join("victim_a2");
+        std::fs::create_dir_all(&victim_dir).expect("mkdir victim_a2");
+        std::fs::write(victim_dir.join("canary.txt"), b"VICTIM_CANARY_A2_INTACT")
+            .expect("write canary");
+        std::fs::write(victim_dir.join("member.step"), b"VICTIM_SUB_MEMBER_A2")
+            .expect("write member canary");
+        let victim_before = snapshot_dir_tree(&victim_dir);
+
+        let dest = root.0.join("dest_a2");
+        std::fs::create_dir_all(dest.join("assets").join("sub")).expect("mkdir dest_a2/assets/sub");
+        let displaced = root.0.join("dest_a2_sub_moved");
+
+        let mut swapped = false;
+        let dest_clone = dest.clone();
+        let victim_clone = victim_dir.clone();
+        let displaced_clone = displaced.clone();
+        let res = extract_hcproj_with_step_hook(
+            &dest,
+            &[(
+                "assets/sub/member.step".to_string(),
+                b"EXTRACTED_NESTED_BYTES".to_vec(),
+            )],
+            |ev| {
+                if ev
+                    == (ExtractStepEvent::BeforeEnterSubdir {
+                        relative_dir: "assets/sub",
+                    })
+                {
+                    std::fs::rename(dest_clone.join("assets").join("sub"), &displaced_clone)
+                        .expect("adversary rename sub");
+                    symlink(&victim_clone, dest_clone.join("assets").join("sub"))
+                        .expect("adversary symlink sub -> victim");
+                    swapped = true;
+                }
+            },
+        );
+        assert!(swapped, "BeforeEnterSubdir(\"assets/sub\") hook must fire");
+        let err = res.expect_err(
+            "Case (a2): openat(assets_fd, \"sub\", O_DIRECTORY | O_NOFOLLOW) MUST fail closed with ELOOP",
+        );
+        assert!(
+            format!("{err}").contains("Symlink") || format!("{err}").contains("ELOOP"),
+            "expected symlink/ELOOP rejection, got: {err}"
+        );
+        assert_eq!(
+            snapshot_dir_tree(&victim_dir),
+            victim_before,
+            "victim_dir_a2 MUST remain 100% untouched"
+        );
+        assert_eq!(
+            std::fs::read_dir(&displaced)
+                .expect("read displaced")
+                .count(),
+            0
+        );
+    }
+
+    // --- Case (a3): Full end-to-end `ProjectPackage::open_hcproj_with_step_hook` on a real
+    //     Hainbuch flange `.hcproj`, swapping `dest/imports` -> symlink on `AfterPinRoot`. ---
+    {
+        let step_src = root.0.join("flansch_swap_a3.step");
+        let _ = export_sample_step(&step_src, [22.0, 14.0, 22.0]);
+        let mut part = PartDocument::sample_hainbuch_flange();
+        part.push_feature(
+            "FlanschImport",
+            FeatureKind::ImportedStep {
+                path: step_src.clone(),
+            },
+        );
+        let archive = root.0.join("swap_a3.hcproj");
+        ProjectPackage::from_part(part, None, None)
+            .save_hcproj(&archive)
+            .expect("save archive");
+
+        let victim_dir = root.0.join("victim_a3");
+        std::fs::create_dir_all(&victim_dir).expect("mkdir victim_a3");
+        std::fs::write(
+            victim_dir.join("flansch_swap_a3.step"),
+            b"VICTIM_STEP_CANARY_A3",
+        )
+        .expect("write victim step canary");
+        let victim_before = snapshot_dir_tree(&victim_dir);
+
+        let dest = root.0.join("dest_a3");
+        std::fs::create_dir_all(dest.join("imports")).expect("mkdir dest_a3/imports");
+        let displaced = root.0.join("dest_a3_imports_moved");
+
+        let mut swapped = false;
+        let dest_clone = dest.clone();
+        let victim_clone = victim_dir.clone();
+        let displaced_clone = displaced.clone();
+        let res = ProjectPackage::open_hcproj_with_step_hook(&archive, &dest, |ev| {
+            if ev == ExtractStepEvent::AfterPinRoot {
+                std::fs::rename(dest_clone.join("imports"), &displaced_clone)
+                    .expect("adversary rename imports");
+                symlink(&victim_clone, dest_clone.join("imports"))
+                    .expect("adversary symlink imports -> victim");
+                swapped = true;
+            }
+        });
+        assert!(swapped);
+        let err = res.expect_err("open_hcproj MUST reject mid-extract symlink at dest/imports");
+        assert!(
+            format!("{err}").contains("Symlink") || format!("{err}").contains("ELOOP"),
+            "got: {err}"
+        );
+        assert_eq!(snapshot_dir_tree(&victim_dir), victim_before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn adversarial_dir_swap_after_pin_subdir_and_before_rename_stays_confined_to_pinned_inode() {
+    use std::os::unix::fs::symlink;
+
+    let root = CleanupDir(fresh_lab_dir("dirfd_swap_case_b"));
+
+    // --- Case (b1): Swap `dest/assets` -> symlink to `<external_victim_dir>` right AFTER
+    //     `assets` and `assets/sub` dirfds are pinned (`AfterPinSubdir`), BEFORE temp write! ---
+    // Proves: temp file creation + write + fsync execute strictly inside pinned `sub_dirfd`
+    // (zero writes touch `<external_victim_dir>`), pre-commit chain verification catches `ELOOP`,
+    // and `unlinkat(sub_dirfd, tmp_name, 0)` cleans up all staged temp files!
+    {
+        let victim_dir = root.0.join("victim_b1");
+        std::fs::create_dir_all(victim_dir.join("sub")).expect("mkdir victim_b1/sub");
+        std::fs::write(victim_dir.join("canary.txt"), b"VICTIM_CANARY_B1_INTACT")
+            .expect("write canary");
+        std::fs::write(
+            victim_dir.join("sub").join("member.step"),
+            b"VICTIM_SUB_MEMBER_B1",
+        )
+        .expect("write member canary");
+        let victim_before = snapshot_dir_tree(&victim_dir);
+
+        let dest = root.0.join("dest_b1");
+        std::fs::create_dir_all(&dest).expect("mkdir dest_b1");
+        let displaced = root.0.join("dest_b1_assets_displaced");
+
+        let mut swapped = false;
+        let dest_clone = dest.clone();
+        let victim_clone = victim_dir.clone();
+        let displaced_clone = displaced.clone();
+        let res = extract_hcproj_with_step_hook(
+            &dest,
+            &[(
+                "assets/sub/member.step".to_string(),
+                b"PINNED_INODE_TEMP_WRITE_B1".to_vec(),
+            )],
+            |ev| {
+                if ev
+                    == (ExtractStepEvent::AfterPinSubdir {
+                        relative_dir: "assets/sub",
+                    })
+                {
+                    std::fs::rename(dest_clone.join("assets"), &displaced_clone)
+                        .expect("adversary displace assets after pin");
+                    symlink(&victim_clone, dest_clone.join("assets"))
+                        .expect("adversary plant symlink assets -> victim");
+                    swapped = true;
+                }
+            },
+        );
+        assert!(swapped, "AfterPinSubdir(\"assets/sub\") hook must fire");
+        let err = res.expect_err(
+            "Case (b1): pre-commit dirfd chain verification MUST detect mid-write directory swap",
+        );
+        assert!(
+            format!("{err}").contains("Symlink") || format!("{err}").contains("ausgetauscht"),
+            "expected swap/symlink rejection, got: {err}"
+        );
+        // PROVE: ZERO writes escaped into <external_victim_dir>!
+        assert_eq!(
+            snapshot_dir_tree(&victim_dir),
+            victim_before,
+            "victim_dir_b1 MUST have zero modifications and zero new files"
+        );
+        // PROVE: Staged temp file in displaced original inode was cleanly unlinked via `unlinkat`!
+        assert_eq!(
+            count_tmp_files_recursive(&displaced),
+            0,
+            "all staged temp files MUST be cleaned up via pinned dirfd unlinkat"
+        );
+        assert!(
+            !displaced.join("sub").join("member.step").exists(),
+            "member.step must NOT be committed when pre-commit chain verification fails"
+        );
+    }
+
+    // --- Case (b2): Swap `dest/assets` -> symlink to `<external_victim_dir>` RIGHT BEFORE
+    //     `renameat` executes (`BeforeCommitFile`), with two archive members! ---
+    // Proves: `renameat(sub_dirfd, tmp, sub_dirfd, name)` executes while `dest/assets` is a LIVE
+    // symlink pointing to `<external_victim_dir>`, stays strictly confined to the pinned inode
+    // (`displaced/sub/*`), writes ZERO bytes to `<external_victim_dir>`, leaves ZERO `.tmp` files,
+    // and post-commit invariant verification catches the swap and fails closed!
+    {
+        let victim_dir = root.0.join("victim_b2");
+        std::fs::create_dir_all(victim_dir.join("sub")).expect("mkdir victim_b2/sub");
+        std::fs::write(victim_dir.join("canary.txt"), b"VICTIM_CANARY_B2_INTACT")
+            .expect("write canary");
+        std::fs::write(
+            victim_dir.join("sub").join("first.step"),
+            b"VICTIM_FIRST_CANARY_B2",
+        )
+        .expect("write first canary");
+        std::fs::write(
+            victim_dir.join("sub").join("second.step"),
+            b"VICTIM_SECOND_CANARY_B2",
+        )
+        .expect("write second canary");
+        let victim_before = snapshot_dir_tree(&victim_dir);
+
+        let dest = root.0.join("dest_b2");
+        std::fs::create_dir_all(&dest).expect("mkdir dest_b2");
+        let displaced = root.0.join("dest_b2_assets_displaced");
+
+        let mut swapped = false;
+        let dest_clone = dest.clone();
+        let victim_clone = victim_dir.clone();
+        let displaced_clone = displaced.clone();
+        let res = extract_hcproj_with_step_hook(
+            &dest,
+            &[
+                (
+                    "assets/sub/first.step".to_string(),
+                    b"PINNED_RENAMEAT_FIRST_B2".to_vec(),
+                ),
+                (
+                    "assets/sub/second.step".to_string(),
+                    b"PINNED_RENAMEAT_SECOND_B2".to_vec(),
+                ),
+            ],
+            |ev| {
+                if ev
+                    == (ExtractStepEvent::BeforeCommitFile {
+                        relative_path: "assets/sub/first.step",
+                    })
+                {
+                    // Swap right BEFORE `renameat` executes!
+                    std::fs::rename(dest_clone.join("assets"), &displaced_clone)
+                        .expect("adversary displace assets before renameat");
+                    symlink(&victim_clone, dest_clone.join("assets"))
+                        .expect("adversary plant symlink assets -> victim");
+                    swapped = true;
+                }
+            },
+        );
+        assert!(swapped, "BeforeCommitFile hook must fire");
+        let err = res.expect_err(
+            "Case (b2): post-commit dirfd invariant verification MUST fail closed on live swap",
+        );
+        assert!(
+            format!("{err}").contains("Symlink") || format!("{err}").contains("ausgetauscht"),
+            "expected post-commit swap/symlink rejection, got: {err}"
+        );
+        // PROVE: ZERO writes or renames escaped into <external_victim_dir>!
+        assert_eq!(
+            snapshot_dir_tree(&victim_dir),
+            victim_before,
+            "victim_dir_b2 MUST remain 100% byte-identical with zero new files"
+        );
+        // PROVE: `renameat` targeted ONLY the already-pinned inode (`displaced/sub/*`)!
+        assert_eq!(
+            std::fs::read(displaced.join("sub").join("first.step"))
+                .expect("first.step landed in pinned inode"),
+            b"PINNED_RENAMEAT_FIRST_B2"
+        );
+        assert_eq!(
+            std::fs::read(displaced.join("sub").join("second.step"))
+                .expect("second.step landed in pinned inode"),
+            b"PINNED_RENAMEAT_SECOND_B2"
+        );
+        // PROVE: Zero orphaned `.tmp` files remain anywhere.
+        assert_eq!(count_tmp_files_recursive(&displaced), 0);
+        assert_eq!(count_tmp_files_recursive(&victim_dir), 0);
+    }
+
+    // --- Case (b3): End-to-end `ProjectPackage::open_hcproj_with_step_hook` swapping
+    //     `dest/imports` -> `<external_victim_dir>` after pinning `imports` dirfd AND before rename! ---
+    {
+        let step_src = root.0.join("spannzange_b3.step");
+        let _ = export_sample_step(&step_src, [26.0, 14.0, 26.0]);
+        let mut part = PartDocument::sample_hainbuch_flange();
+        part.push_feature(
+            "SpannzangeB3",
+            FeatureKind::ImportedStep {
+                path: step_src.clone(),
+            },
+        );
+        let archive = root.0.join("swap_b3.hcproj");
+        ProjectPackage::from_part(part, None, None)
+            .save_hcproj(&archive)
+            .expect("save archive");
+
+        for (tag, trigger_on_commit) in [("after_pin", false), ("before_rename", true)] {
+            let victim_dir = root.0.join(format!("victim_b3_{tag}"));
+            std::fs::create_dir_all(&victim_dir).expect("mkdir victim_b3");
+            std::fs::write(
+                victim_dir.join("spannzange_b3.step"),
+                b"VICTIM_CANARY_B3_STEP",
+            )
+            .expect("write canary");
+            let victim_before = snapshot_dir_tree(&victim_dir);
+
+            let dest = root.0.join(format!("dest_b3_{tag}"));
+            let displaced = root.0.join(format!("displaced_b3_{tag}"));
+            let mut swapped = false;
+            let dest_clone = dest.clone();
+            let victim_clone = victim_dir.clone();
+            let displaced_clone = displaced.clone();
+
+            let res = ProjectPackage::open_hcproj_with_step_hook(&archive, &dest, |ev| {
+                let fire = if trigger_on_commit {
+                    ev == (ExtractStepEvent::BeforeCommitFile {
+                        relative_path: "imports/spannzange_b3.step",
+                    })
+                } else {
+                    ev == (ExtractStepEvent::AfterPinSubdir {
+                        relative_dir: "imports",
+                    })
+                };
+                if fire {
+                    std::fs::rename(dest_clone.join("imports"), &displaced_clone)
+                        .expect("displace imports");
+                    symlink(&victim_clone, dest_clone.join("imports"))
+                        .expect("symlink imports -> victim");
+                    swapped = true;
+                }
+            });
+            assert!(swapped, "hook must fire for {tag}");
+            assert!(
+                res.is_err(),
+                "open_hcproj_with_step_hook must fail closed on mid-extract swap ({tag})"
+            );
+            assert_eq!(
+                snapshot_dir_tree(&victim_dir),
+                victim_before,
+                "victim_dir MUST remain 100% untouched ({tag})"
+            );
+            assert_eq!(count_tmp_files_recursive(&displaced), 0);
+        }
+    }
+}
+
+#[test]
+fn save_rollback_and_recovery_preserve_backup_and_exact_geometry_under_io_faults() {
+    let root = CleanupDir(fresh_lab_dir("io_fault_recovery"));
+
+    // Build a real Hainbuch_Spannflansch_DN110 + embedded STEP + DrawingDocument v1 archive.
+    let step_src = root.0.join("Spannhuelse_IOFault.step");
+    let (_, _) = export_sample_step(&step_src, [25.0, 18.0, 25.0]);
+    let mut flange_v1 = PartDocument::sample_hainbuch_flange();
+    flange_v1.push_feature(
+        "Spannhuelse",
+        FeatureKind::ImportedStep {
+            path: step_src.clone(),
+        },
+    );
+    let baseline_reb = flange_v1.rebuild(0.5);
+    assert!(
+        baseline_reb.diagnostics.is_empty(),
+        "baseline diags: {:?}",
+        baseline_reb.diagnostics
+    );
+    let expected_vol = baseline_reb.mass_props.volume_mm3;
+    let drw_v1 = DrawingDocument::for_part(&flange_v1);
+    let pkg_v1 = ProjectPackage::from_part(flange_v1, Some(drw_v1), None);
+
+    let master_v1 = root.0.join("master_v1.hcproj");
+    pkg_v1.save_hcproj(&master_v1).expect("save master v1");
+    let v1_bytes = std::fs::read(&master_v1).expect("read master v1");
+    // Delete original STEP so recovery proves embedded STEP geometry survived intact.
+    std::fs::remove_file(&step_src).expect("delete source step");
+
+    // Updated v2 package to attempt saving over v1 under injected I/O faults.
+    let mut part_v2 = PartDocument::sample_hainbuch_flange();
+    part_v2.name = "Hainbuch_Spannflansch_DN110_Rev2".to_string();
+    let pkg_v2 = ProjectPackage::from_part(part_v2, None, None);
+
+    let assert_recovers_exact_geometry = |dest: &Path, ext_dir: &Path, expected_source| {
+        let (recovered, report) = ProjectPackage::recover_and_open_hcproj(dest, ext_dir)
+            .expect("recover_and_open_hcproj must restore preserved archive");
+        assert_eq!(report.source, expected_source);
+        assert_eq!(recovered.project_name, "Hainbuch_Spannflansch_DN110");
+        assert!(recovered.drawing.is_some());
+        assert!(ext_dir
+            .join("imports")
+            .join("Spannhuelse_IOFault.step")
+            .exists());
+        let reb = recovered.part.rebuild(0.5);
+        assert!(reb.diagnostics.is_empty(), "diags: {:?}", reb.diagnostics);
+        assert!(
+            (reb.mass_props.volume_mm3 - expected_vol).abs() < 2.0,
+            "recovered volume mismatch: {} vs {}",
+            reb.mass_props.volume_mm3,
+            expected_vol
+        );
+    };
+
+    // 1. Simulated READ I/O error while reading existing primary to stage `.bak`
+    {
+        let dir = root.0.join("f1_backup_read_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+        std::fs::write(&bak, &v1_bytes).expect("plant preexisting bak");
+
+        let faults = SaveIoFaultPlan {
+            fail_backup_read: Some(std::io::ErrorKind::Other),
+            ..Default::default()
+        };
+        assert!(pkg_v2.save_hcproj_with_fault_plan(&dest, &faults).is_err());
+        assert_eq!(std::fs::read(&dest).expect("read dest"), v1_bytes);
+        assert_eq!(
+            std::fs::read(&bak).expect("preexisting bak must NOT be deleted"),
+            v1_bytes
+        );
+        assert_recovers_exact_geometry(&dest, &dir.join("ext"), ProjectRecoverySource::Primary);
+    }
+
+    // 2. Simulated `fstat` metadata error during temp staging
+    {
+        let dir = root.0.join("f2_stage_fstat_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+        std::fs::write(&bak, &v1_bytes).expect("plant bak");
+
+        let faults = SaveIoFaultPlan {
+            fail_stage_fstat: Some(std::io::ErrorKind::Other),
+            ..Default::default()
+        };
+        assert!(pkg_v2.save_hcproj_with_fault_plan(&dest, &faults).is_err());
+        assert_eq!(std::fs::read(&dest).expect("read dest"), v1_bytes);
+        assert_eq!(std::fs::read(&bak).expect("bak preserved"), v1_bytes);
+        assert_recovers_exact_geometry(&dest, &dir.join("ext"), ProjectRecoverySource::Primary);
+    }
+
+    // 3. Simulated file `fsync` error during temp staging
+    {
+        let dir = root.0.join("f3_stage_fsync_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+        std::fs::write(&bak, &v1_bytes).expect("plant bak");
+
+        let faults = SaveIoFaultPlan {
+            fail_stage_fsync: Some(std::io::ErrorKind::Other),
+            ..Default::default()
+        };
+        assert!(pkg_v2.save_hcproj_with_fault_plan(&dest, &faults).is_err());
+        assert_eq!(std::fs::read(&dest).expect("read dest"), v1_bytes);
+        assert_eq!(std::fs::read(&bak).expect("bak preserved"), v1_bytes);
+        assert_recovers_exact_geometry(&dest, &dir.join("ext"), ProjectRecoverySource::Primary);
+    }
+
+    // 4. Simulated parent directory `fsync` error AFTER rename -> durability uncertain -> `.bak`
+    //    MUST NEVER BE DELETED! Simulate power-loss truncation of primary and prove exact recovery.
+    {
+        let dir = root.0.join("f4_dir_fsync_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+
+        let faults = SaveIoFaultPlan {
+            fail_dir_fsync: Some(std::io::ErrorKind::Other),
+            ..Default::default()
+        };
+        let err = pkg_v2
+            .save_hcproj_with_fault_plan(&dest, &faults)
+            .expect_err("dir fsync failure must return Err and preserve .bak");
+        assert!(
+            format!("{err}").contains(&bak.display().to_string()),
+            "error must name preserved .bak path, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&bak).expect(".bak MUST be preserved on dir fsync error"),
+            v1_bytes
+        );
+
+        // Simulate power-loss truncated primary -> recover_and_open_hcproj restores exact v1!
+        std::fs::write(&dest, &v1_bytes[..32]).expect("simulate power-loss truncation");
+        assert_recovers_exact_geometry(
+            &dest,
+            &dir.join("ext_rec"),
+            ProjectRecoverySource::RestoredFromBackup,
+        );
+        assert_eq!(std::fs::read(&dest).expect("restored primary"), v1_bytes);
+    }
+
+    // 5. Simulated `stat`/`fstatat` metadata probe error on Unix rename failure -> `.bak` NEVER deleted!
+    {
+        let dir = root.0.join("f5_unix_stat_probe_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+
+        let faults = SaveIoFaultPlan {
+            rename_failures: vec![Some(std::io::ErrorKind::PermissionDenied)],
+            stat_probe_failures: vec![Some(std::io::ErrorKind::Other)],
+            ..Default::default()
+        };
+        let err = pkg_v2
+            .save_hcproj_with_fault_plan(&dest, &faults)
+            .expect_err("uncertain stat probe must preserve .bak");
+        assert!(format!("{err}").contains(&bak.display().to_string()));
+        assert_eq!(
+            std::fs::read(&bak).expect(".bak MUST survive uncertain stat/fstatat error"),
+            v1_bytes
+        );
+
+        std::fs::remove_file(&dest).expect("simulate lost primary");
+        assert_recovers_exact_geometry(
+            &dest,
+            &dir.join("ext_rec"),
+            ProjectRecoverySource::RestoredFromBackup,
+        );
+    }
+
+    // 6. Simulated Windows delete-before-rename + 2nd rename failure + rollback rename failure
+    //    (deterministic FileReplaceOps simulation on macOS/Linux; native Windows awaits CI).
+    {
+        let dir = root.0.join("f6_sim_win_rollback_fail");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+
+        let faults = SaveIoFaultPlan {
+            simulate_windows_delete_before_rename: true,
+            rename_failures: vec![
+                Some(std::io::ErrorKind::AlreadyExists),
+                Some(std::io::ErrorKind::PermissionDenied),
+                Some(std::io::ErrorKind::PermissionDenied),
+            ],
+            ..Default::default()
+        };
+        let err = pkg_v2
+            .save_hcproj_with_fault_plan(&dest, &faults)
+            .expect_err("failed rollback must preserve .bak");
+        assert!(format!("{err}").contains(&bak.display().to_string()));
+        assert!(!dest.exists(), "primary was deleted before 2nd rename");
+        assert_eq!(
+            std::fs::read(&bak).expect(".bak MUST survive rollback rename failure"),
+            v1_bytes
+        );
+
+        assert_recovers_exact_geometry(
+            &dest,
+            &dir.join("ext_rec"),
+            ProjectRecoverySource::RestoredFromBackup,
+        );
+        assert_eq!(std::fs::read(&dest).expect("restored primary"), v1_bytes);
+    }
+
+    // 7. Real Unix read permission I/O error (`chmod 0o000`) during `recover_and_open_hcproj`
+    //    must fail closed WITHOUT deleting `.bak`, allowing clean subsequent recovery.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.0.join("f7_real_read_io_err");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("flange.hcproj");
+        let bak = ProjectPackage::backup_path_for(&dest);
+        std::fs::write(&dest, &v1_bytes).expect("write v1");
+        std::fs::write(&bak, &v1_bytes).expect("plant bak");
+
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        // Verify non-root enforces EACCES before asserting EACCES behavior.
+        let read_blocked = std::fs::File::open(&dest).is_err();
+        if read_blocked {
+            let ext_fail = dir.join("ext_fail");
+            assert!(
+                ProjectPackage::recover_and_open_hcproj(&dest, &ext_fail).is_err(),
+                "unreadable primary must fail closed rather than deleting .bak"
+            );
+            assert_dir_untouched(&ext_fail, false);
+            assert_eq!(
+                std::fs::read(&bak).expect(".bak MUST remain untouched after read I/O error"),
+                v1_bytes
+            );
+        }
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+            .expect("restore perms");
+        std::fs::remove_file(&dest).expect("remove primary for backup recovery");
+        assert_recovers_exact_geometry(
+            &dest,
+            &dir.join("ext_rec"),
+            ProjectRecoverySource::RestoredFromBackup,
+        );
+    }
+}
+
+#[test]
+fn unicode_nfc_nfd_international_roundtrip_collision_rejection_and_fail_closed_boundary() {
+    let root = CleanupDir(fresh_lab_dir("unicode_compat_full"));
+    let step_src = root.0.join("geometry_source.step");
+    let (step_bytes, expected_step_vol) = export_sample_step(&step_src, [30.0, 20.0, 15.0]);
+
+    // 1. Full NFC AND NFD round-trip with real STEP geometry rebuild across ALL allowed script
+    //    families inside the UCD-16-verified 34,157-scalar archive domain.
+    let roundtrip_cases: &[(&str, &str)] = &[
+        (
+            "latin_german_nfc",
+            "imports/Spannh\u{00FC}lse_Ma\u{00DF}.step",
+        ),
+        ("latin_german_nfd", "imports/Spannhu\u{0308}lse_Mass.step"),
+        (
+            "latin_french_nfc",
+            "imports/Pi\u{00E8}ce_\u{00E9}talon.step",
+        ),
+        (
+            "latin_french_nfd",
+            "imports/Pie\u{0300}ce_e\u{0301}talon.step",
+        ),
+        (
+            "greek_nfc",
+            "imports/\u{03A6}\u{03BB}\u{03AC}\u{03BD}\u{03C4}\u{03B6}\u{03B1}.step",
+        ),
+        (
+            "greek_nfd",
+            "imports/\u{03A6}\u{03BB}\u{03B1}\u{0301}\u{03BD}\u{03C4}\u{03B6}\u{03B1}.step",
+        ),
+        (
+            "cyrillic_nfc",
+            "imports/\u{0412}\u{0442}\u{0443}\u{043B}\u{043A}\u{0430}_\u{0451}.step",
+        ),
+        (
+            "cyrillic_nfd",
+            "imports/\u{0412}\u{0442}\u{0443}\u{043B}\u{043A}\u{0430}_\u{0435}\u{0308}.step",
+        ),
+        ("cjk_unified", "imports/\u{5939}\u{5177}_65.step"),
+        ("hangul_nfc", "imports/\u{CC99}_\u{AC00}\u{ACF5}.step"),
+        (
+            "hangul_nfd",
+            "imports/\u{CC99}_\u{1100}\u{1161}\u{ACF5}.step",
+        ),
+    ];
+
+    for (label, import_entry) in roundtrip_cases {
+        let mut part = PartDocument::empty(format!("UniPart_{label}"));
+        part.push_feature(
+            "UnicodeStep",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from(import_entry),
+            },
+        );
+        let part_bytes = serde_json::to_vec_pretty(&part).expect("serialize part");
+        let zip = build_manifest_zip(
+            &format!("parts/UniPart_{label}.hcad"),
+            part_bytes,
+            PROJECT_PACKAGE_VERSION,
+            vec![CustomZipEntry::deflate(*import_entry, step_bytes.clone())],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("rt_{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write archive");
+        let ext = root.0.join(format!("ext_rt_{label}"));
+        let loaded = ProjectPackage::open_hcproj(&archive, &ext)
+            .unwrap_or_else(|e| panic!("round-trip '{label}' ({import_entry}) failed: {e}"));
+        let out = loaded.part.rebuild(0.3);
+        assert!(
+            out.diagnostics.is_empty(),
+            "round-trip '{label}' diagnostics: {:?}",
+            out.diagnostics
+        );
+        assert!(
+            (out.mass_props.volume_mm3 - expected_step_vol).abs() < 1.0,
+            "round-trip '{label}' volume mismatch: {} vs {expected_step_vol}",
+            out.mass_props.volume_mm3
+        );
+    }
+
+    // 2. Paired NFC vs NFD collision rejection across every allowed script family.
+    let part_empty = serde_json::to_vec_pretty(&PartDocument::empty("ColPart")).expect("json");
+    let collision_pairs: &[(&str, &str, &str)] = &[
+        (
+            "german_nfc_nfd",
+            "imports/Spannh\u{00FC}lse.step",
+            "imports/Spannhu\u{0308}lse.step",
+        ),
+        (
+            "french_nfc_nfd",
+            "imports/Pi\u{00E8}ce.step",
+            "imports/Pie\u{0300}ce.step",
+        ),
+        (
+            "greek_nfc_nfd",
+            "imports/\u{03A6}\u{03BB}\u{03AC}\u{03BD}\u{03C4}\u{03B6}\u{03B1}.step",
+            "imports/\u{03A6}\u{03BB}\u{03B1}\u{0301}\u{03BD}\u{03C4}\u{03B6}\u{03B1}.step",
+        ),
+        (
+            "cyrillic_nfc_nfd",
+            "imports/\u{0412}\u{0442}\u{0443}\u{043B}\u{043A}\u{0430}_\u{0451}.step",
+            "imports/\u{0412}\u{0442}\u{0443}\u{043B}\u{043A}\u{0430}_\u{0435}\u{0308}.step",
+        ),
+        (
+            "hangul_nfc_nfd",
+            "imports/\u{CC99}_\u{AC00}\u{ACF5}.step",
+            "imports/\u{CC99}_\u{1100}\u{1161}\u{ACF5}.step",
+        ),
+        (
+            "kana_nfc_nfd",
+            "imports/\u{30AF}\u{30E9}\u{30F3}\u{30D7}_\u{30AC}.step",
+            "imports/\u{30AF}\u{30E9}\u{30F3}\u{30D7}_\u{30AB}\u{3099}.step",
+        ),
+    ];
+    for (label, nfc, nfd) in collision_pairs {
+        let zip = build_manifest_zip(
+            "parts/ColPart.hcad",
+            part_empty.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![
+                CustomZipEntry::store(*nfc, b"NFC".to_vec()),
+                CustomZipEntry::store(*nfd, b"NFD".to_vec()),
+            ],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("col_{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write collision archive");
+        let ext = root.0.join(format!("ext_col_{label}"));
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &ext).is_err(),
+            "must reject NFC/NFD collision for '{label}' ({nfc} vs {nfd})"
+        );
+        assert_dir_untouched(&ext, false);
+    }
+
+    // 3. Conservative fail-closed boundary: Unicode blocks outside the UCD-16-verified 34,157-scalar
+    //    domain (polytonic Greek Extended, Hebrew, Arabic, Devanagari, Tibetan, CJK Compatibility
+    //    Ideographs, rare combining blocks, and NFKD presentation forms) are explicitly NOT promised
+    //    and MUST fail closed before touching `extract_dir`.
+    let conservative_rejected: &[(&str, &str)] = &[
+        ("polytonic_greek", "imports/\u{1F00}lpha.step"),
+        ("hebrew", "imports/\u{05D0}\u{05B0}.step"),
+        ("arabic", "imports/\u{0627}\u{0653}.step"),
+        ("devanagari", "imports/\u{0915}\u{093C}.step"),
+        ("tibetan", "imports/\u{0F40}.step"),
+        ("cjk_compat", "imports/\u{F900}.step"),
+        ("combining_ext", "imports/p\u{1AB0}.step"),
+        ("fullwidth_nfkd", "imports/\u{FF21}.step"),
+    ];
+    for (label, entry) in conservative_rejected {
+        let zip = build_manifest_zip(
+            "parts/ColPart.hcad",
+            part_empty.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![CustomZipEntry::store(*entry, b"OUT_OF_DOMAIN".to_vec())],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("ood_{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write out-of-domain archive");
+        let ext = root.0.join(format!("ext_ood_{label}"));
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &ext).is_err(),
+            "conservative boundary MUST reject unhandled Unicode block '{label}' ({entry})"
+        );
+        assert_dir_untouched(&ext, false);
+    }
 }

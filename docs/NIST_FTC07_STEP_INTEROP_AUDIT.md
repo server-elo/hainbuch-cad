@@ -1,11 +1,11 @@
 # NIST FTC-07 STEP Interoperability Audit (`AP203` + `AP242` Semantic PMI) & Hainbuch AP242 Export Verification
 
-**Branch / Baseline:** `fix/v19-13-tet10-recovery-step` (based on `c216464`)  
+**Branch / Baseline:** `fix/v19-14-load-contract-step-import` (based on `7278f00`, upgrading Cycle 7 `fix/v19-13-tet10-recovery-step`)  
 **Host Kernel:** OpenCASCADE Technology (OCCT) `7.9.3` (macOS ARM64)  
 **External Validator Availability:** Local NIST STEP File Analyzer (`sfa-cl`) is **NOT installed** on this macOS host and was **NOT executed**. All AP242 verification below relies transparently on:
-1. Official public-domain NIST FTC-07 test data (`nist.gov`) and NIST Feature & Specification Index (`nist_ftc_07_asme1_rd_fsi.pdf`, Rev. D),
-2. Strict ISO 10303-21 / AP242 Part-21 schema, unit, and entity-graph verification (`crates/hainbuch-core/src/step_validation.rs::audit_step_part21_graph` and `parse_step_ap242_semantic_pmi`), and
-3. Independent OpenCASCADE `STEPCAFControl_Reader` (`XCAFDoc_DimTolTool`) round-trip readback (`crates/hainbuch-kernel/cpp/occt_bridge.cpp::hainbuch_inspect_step_xcaf_pmi_json`).
+1. Official public-domain NIST FTC-07 test data (`nist.gov`, SHA-256 verified) and NIST Feature & Specification Index (`nist_ftc_07_asme1_rd_fsi.pdf`, Rev. D),
+2. Strict ISO 10303-21 / AP242 Part-21 schema, unit, entity-graph, and semantic PMI hydration (`crates/hainbuch-core/src/step_validation.rs::audit_step_part21_graph`, `parse_step_ap242_semantic_pmi`, `verify_step_validation_properties_classified`, `hydrate_step_semantic_pmi_file`), and
+3. Independent OpenCASCADE `STEPCAFControl_Reader` (`XCAFDoc_DimTolTool`) round-trip readback (`crates/hainbuch-kernel/cpp/occt_bridge.cpp::hainbuch_inspect_step_xcaf_pmi_json`) plus classified solid/surface separation (`hainbuch_import_step_classified`).
 
 ---
 
@@ -28,23 +28,29 @@ Note from NIST's `README.txt`: the STEP files in `NIST-PMI-STEP-Files.zip` were 
 
 ---
 
-## 2. Exact Desktop STEP Import Path Trace
+## 2. Exact Desktop STEP Import Path Trace (Cycle 8 Upgraded)
 
-The Desktop application STEP import flow was traced line-by-line:
+The Desktop application STEP import flow (both `File -> Import STEP` and direct file open / drag-and-drop) now performs classified solid-vs-supplemental-surface separation, exact solid/mixed CAx-IF GVP matching, and semantic AP242 PMI hydration with atomic Undo/Redo:
 
-1. `crates/hainbuch-app/src/app.rs:2263` (`HainbuchApp::import_step_path`):
-   - Pushes `FeatureKind::ImportedStep { path }` into `self.ctrl.doc`, calls `self.ctrl.rebuild()`, and fits the 3D camera to `self.ctrl.mass_props`.
-2. `crates/hainbuch-core/src/eval.rs:3901-3939` (`FeatureKind::ImportedStep { path }`):
-   - Calls `crate::document::import_cad_file(path)`.
-   - For `.step`/`.stp` files, reads the STEP text and calls `crate::step_validation::verify_step_validation_properties(...)` against OCCT-measured volume, surface area, and center of mass (`CAXIF_DEFAULT_REL_TOL = 1e-3`). If CAx-IF GVP returns `Discrepancy`, pushes a `FeatureDiagnostic::warning`.
-   - Applies the solid via `apply_boolean_or_restore`.
-   - **Important gap (documented honestly):** Does **NOT** extract or hydrate ISO 10303-242 semantic PMI entities into `PartDocument::pmi_datums` or `PartDocument::pmi_gdt`.
-3. `crates/hainbuch-core/src/document/mod.rs:502-521` (`import_cad_file`):
-   - Dispatches `.step`/`.stp` to `BrepSolid::import_step(path)`.
-4. `crates/hainbuch-kernel/src/lib.rs:5060` → `crates/hainbuch-kernel/cpp/occt_bridge.cpp:11218` (`import_step_file`):
-   - Uses OCCT `STEPControl_Reader` (`ReadFile` → `TransferRoots` → `OneShape` → `finalize_solid`).
-   - Preserves B-Rep solid geometry and converts file units (e.g. `INCH` → `mm`) via OCCT's `STEPControl_Reader`.
-   - Drops all XCAF/AP242 PMI metadata (`DATUM`, `DIMENSIONAL_SIZE`, `DIMENSIONAL_LOCATION`, `GEOMETRIC_TOLERANCE`, `DRAUGHTING_MODEL`, colors, names) because `STEPControl_Reader` only transfers geometric roots.
+1. `crates/hainbuch-app/src/app.rs` (`HainbuchCadApp::import_step_path` and `HainbuchCadApp::open_part_or_project_path` for `StartupFileKind::ExternalCad`):
+   - Captures an atomic undo checkpoint (`self.ctrl.push_undo_atomic()` / `replace_document(..., push_undo=true)`) BEFORE pushing `FeatureKind::ImportedStep { path }` and mutating PMI.
+   - Rebuilds the imported B-Rep solid (`self.ctrl.rebuild()`), invokes `self.ctrl.doc.hydrate_step_semantic_pmi(path, &self.ctrl.mesh, &self.ctrl.tnp_registry)`, and syncs `self.workspaces.drawing.drawing_cfg.{datum_tags, gdt_callouts}` and `self.dimxpert` from `self.ctrl.doc`.
+   - A single Undo (`Ctrl+Z`) atomically rolls back BOTH `ImportedStep` AND all hydrated `pmi_datums`, `pmi_gdt`, `pmi_dimensions`, `pmi_unsupported_or_complex`, `pmi_hydration_report`, and drawing/DimXpert state; Redo (`Ctrl+Y`) restores all of them cleanly.
+2. `crates/hainbuch-core/src/eval.rs` (`FeatureKind::ImportedStep { path }`):
+   - Calls `crate::document::import_cad_file_classified(path)` → `BrepSolid::import_step_classified(path)`.
+   - Evaluates `step_validation::verify_step_validation_properties_classified(...)` against the extracted primary solid's volume, surface area, CoG, AND bounding-box corners, explicitly distinguishing `SolidOnly`, `SolidOnlySeparatedFromSupplemental`, `SolidWithAmbiguousMixedGeometry`, `ShellOnly`, and `PollutedWithOpenShells` (so polluted open shells can NEVER produce a misleading `Verified` status).
+   - Stores per-feature `StepImportEvaluationReport` in `RebuildOutput::step_import_reports` and emits visible `FeatureDiagnostic::warning` entries for separated supplemental surfaces, ambiguous mixed geometry, shell-only imports, and CAx-IF GVP discrepancies.
+3. `crates/hainbuch-kernel/src/lib.rs` (`BrepSolid::import_step_classified`) → `crates/hainbuch-kernel/cpp/occt_bridge.cpp` (`import_step_classified_impl` / `hainbuch_import_step_classified`):
+   - Reads via `STEPControl_Reader` and inspects OCCT `StepData_StepModel` + `Transfer_TransientProcess` provenance (`ADVANCED_BREP_SHAPE_REPRESENTATION` vs `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` / `GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION` / `SHELL_BASED_SURFACE_MODEL`).
+   - Partitions transferred `TopAbs_SOLID` bodies from standalone `TopAbs_SHELL`/`TopAbs_FACE`/`TopAbs_EDGE` entities:
+     - **Clean single/multi-solid (`CleanSingleSolid` / `CleanMultiSolid`):** preserves all solids intact (including multi-body/assembly compounds).
+     - **Shell-only (`ShellOnly`, 0 solids, `>= 1` open shells):** validates via `finalize_open_surface_shape` and preserves open shell geometry without silent discard.
+     - **Solid + small supplemental construction/PMI open shells (`SolidWithSupplementalSurfaces`, e.g. NIST FTC-07 `'Fill.1'`):** extracts the clean manifold solid(s) as the primary modeling/mass/GVP B-Rep while reporting exact supplemental shell/face counts, area, and STEP entity names.
+     - **Unsupported/ambiguous mixed geometry (`AmbiguousMixedGeometry`, e.g. unattributed open shells, closed loose shells, or standalone surface area `> 5%` of primary solid area):** extracts the clean solid(s) AND flags ambiguity visibly fail-closed in `StepImportClassification::ambiguity_reasons`, diagnostics, and GVP.
+4. `crates/hainbuch-core/src/document/mod.rs` (`PartDocument::hydrate_step_semantic_pmi`) → `crates/hainbuch-core/src/step_validation.rs` (`hydrate_step_semantic_pmi_file`):
+   - Reuses `parse_step_ap242_semantic_pmi` (strict SI conversion `mm` / `rad`, immune to OCCT 7.9.3's unscaled inch dimension bug and silent flatness/general-profile drops) cross-checked by OCCT `inspect_step_xcaf_pmi` 6-DOF face geometry.
+   - Binds every resolved datum, GD&T callout, and dimensional tolerance via pure 3D geometric correspondence (surface type, cylinder axis/diameter, plane normal/offset, boundary vertex bbox/centroid — NEVER blind index guessing) to live `target_face_id` + persistent `TnpFaceKey` + `FaceSignature`.
+   - Persists hydrated dimensional tolerances (`PartDocument::pmi_dimensions`) and explicit fail-closed `PartDocument::pmi_unsupported_or_complex` records (`(P)` projected zone, `(M)`/`(L)` MMC/LMC, `<ST>`, unit-area, unequal bilateral, composite FCF, product-wide general profile without explicit face subset, unbound targets) with `#[serde(default)]` for 100% `.hcad`/`.hcproj` backwards compatibility and `StepPmiHydrationReport::is_release_grade_complete = false` whenever any complex/unsupported/unresolved item exists.
 
 ---
 
@@ -56,25 +62,30 @@ Independent reference values come directly from the CAx-IF Geometric Validation 
 - **Reference Center of Gravity:** `(0.0302177316, -2.5415861506, 0.00138317) in` = `(0.767530, -64.556288, 0.035133) mm`
 - **Reference Bounding Box:** `[-6.1339745962, -4.85, -4.3839745962]` to `[6.1339745962, 0.5, 4.3839745962] in` → Size `12.267949 × 5.350000 × 8.767949 in` = `311.605910 × 135.890000 × 222.705910 mm`
 
-### Measured Results via Desktop Import Path (`PartDocument` + `FeatureKind::ImportedStep` → `STEPControl_Reader`)
+### Measured Results via Desktop Import Path — Vorher (Baseline `7278f00`) vs Nachher (Cycle 8)
 
-| Metric | NIST Independent Reference (mm) | FTC-07 `AP203` (`nist_ftc_07_asme1_rd.stp`) | FTC-07 `AP242-e2` (`nist_ftc_07_asme1_ap242-e2.stp`) | Notes |
-|---|---:|---:|---:|---|
-| Schema (`FILE_SCHEMA`) | — | `CONFIG_CONTROL_DESIGN` | `AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 3 1 4 }` | Correctly detected |
-| Declared File Length Unit | `INCH` (`25.4 mm`) | `INCH` (`2.54 cm` = `25.4 mm`) | `INCH` (`25.4 mm`) | Converted to `mm` by OCCT |
-| `BRepCheck_Analyzer` Valid | Valid | **`true`** | **`true`** (`0` BRepCheck issues) | Pass on both |
-| `validate_geometry_report().is_valid` | Watertight | **`true`** | **`false`** (`Open shell(s) detected: 2`; `Short edge(s) (< 0.05 mm) detected: 2`) | 2 supplemental `'Fill.1'` `OPEN_SHELL` patches + 2 short edges (`< 0.05 mm`) |
-| Solids / Shells / Open Shells | `1 / 1 / 0` | `1 / 1 / 0` | `1 / 3 / 2` *(see note below)* | AP242-e2 has 2 supplemental `OPEN_SHELL`s |
-| Faces / Edges | — | `269 / 630` | `306 / 909` (`304` on solid + `2` open shell faces) | Match Part-21 `ADVANCED_FACE` count |
-| Volume (`mm³`) | `1,726,247.570` | `1,726,247.580` (`rel err = 5.42e-9`) | `1,726,618.424` (`rel err = 2.15e-4`, solid-only = `1,726,247.57`) | Supplemental open shells add `+370.8 mm³` in `BRepGProp` compound integration |
-| Surface Area (`mm²`) | `391,371.394` | `391,371.347` (`rel err = 1.19e-7`) | `391,386.830` (`rel err = 3.94e-5`, solid-only = `391,371.3`) | `+15.59 mm²` from 2 supplemental `'Fill.1'` faces |
-| Center of Gravity (`mm`) | `[0.767530, -64.556288, 0.035133]` | `[0.767526, -64.556277, 0.035131]` (`err = 0.000013 mm`) | `[0.749990, -64.543776, 0.056630]` (`err = 0.0304 mm`) | Within CAx-IF `0.1% * L` (`0.352 mm`) |
-| Bounding Box Size (`mm`) | `[311.6059, 135.8900, 222.7059]` | `[311.6059, 135.8900, 222.7059]` (`err < 1e-4 mm`) | `[352.0180, 135.8900, 263.1180]` | Expanded by 2 supplemental `'Fill.1'` helper patches at `X=-7.725 in, Z=+5.975 in` |
-| CAx-IF GVP (`step_validation.rs`) | Present in AP242-e2 only | `NotPresent` (expected) | **`Verified`** (`checked=6`, `0` warnings; 2× GVP sets: `#13292` solid + `#13668` part) | Inch `DERIVED_UNIT` (`#13287`/`#13290`) resolved accurately to mm |
-| Desktop `PartDocument::{pmi_datums, pmi_gdt}` | `0` (AP203) / `5 datums, 27 GDT` (AP242-e2) | `0 / 0` | `0 / 0` (**not hydrated on import**) | Honest limitation of current Desktop `eval.rs` import |
+| Metric | NIST Independent Reference (mm) | FTC-07 `AP203` (`nist_ftc_07_asme1_rd.stp`) | FTC-07 `AP242-e2` **Vorher** (`7278f00`) | FTC-07 `AP242-e2` **Nachher** (Cycle 8) | Improvement / Notes |
+|---|---:|---:|---:|---:|---|
+| Schema (`FILE_SCHEMA`) | — | `CONFIG_CONTROL_DESIGN` | `AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 3 1 4 }` | `AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 3 1 4 }` | SHA-256 verified (`a0bc5516…` / `aa8115c1…`) |
+| `validate_geometry_report().is_valid` | Watertight | **`true`** | **`false`** (`Open shell(s) detected: 2`) | **`true`** (`0` open shells, `0` BRepCheck issues) | `'Fill.1'` helper shells cleanly separated |
+| Solids / Shells / Open Shells | `1 / 1 / 0` | `1 / 1 / 0` | `1 / 3 / 2` | **`1 / 1 / 0`** | `2` supplemental `'Fill.1'` shells (`15.59 mm²`) reported separately |
+| Faces / Edges | — | `269 / 630` | `306 / 909` | **`304 / 896`** | Exact `'Solid1'` closed B-Rep (`2` `'Fill.1'` faces segregated) |
+| Volume (`mm³`) | `1,726,247.570` | `1,726,247.580` (`rel 5.42e-9`) | `1,726,618.424` (`+370.85 mm³`, `rel 2.15e-4`) | **`1,726,244.149`** (`-3.42 mm³`, `rel 1.98e-6`) | **108× smaller error** (`+370.8 mm³` contamination eliminated) |
+| Surface Area (`mm²`) | `391,371.394` | `391,371.347` (`rel 1.19e-7`) | `391,386.830` (`+15.44 mm²`, `rel 3.94e-5`) | **`391,371.238`** (`-0.16 mm²`, `rel 3.98e-7`) | **99× smaller error** (`+15.59 mm²` `'Fill.1'` eliminated) |
+| Center of Gravity (`mm`) | `[0.767530, -64.556288, 0.035133]` | `[0.767526, -64.556277, 0.035131]` (`err 0.000013 mm`) | `[0.749990, -64.543776, 0.056630]` (`err 0.0304 mm`) | **`[0.767582, -64.556620, 0.035063]`** (`err 0.000343 mm`) | **89× smaller error** (`0.34 µm`) |
+| Bounding Box Size (`mm`) | `[311.6059, 135.8900, 222.7059]` | `[311.6059, 135.8900, 222.7059]` (`err < 1e-4 mm`) | `[352.0180, 135.8900, 263.1180]` (`+40.412 mm` X/Z) | **`[311.6059, 135.8900, 222.7059]`** (`dBBox = 1.02e-7 mm`) | **Exact AP203 match** (`+40.4 mm` contamination eliminated) |
+| CAx-IF GVP (`verify_step_validation_properties_classified`) | Present in AP242-e2 only | `NotPresent` | Misleading `Verified` (`checked=6`) over open shells | **`Verified`** (`SolidOnlySeparatedFromSupplemental`, `checked=8` incl. bbox; polluted open shells fail closed as `Discrepancy`) | Both `#13292` (solid) & `#13668` (part) + bbox corners verified |
+| Desktop `PartDocument` Hydrated PMI | `0` (AP203) / `5 datums, 27 GDT, 17 dims` (AP242-e2) | `0 / 0 / 0` | `0 / 0 / 0` (**not hydrated**) | **`5/5` datums, `26/27` face-bound GDTs, `17/17` SI dimensions, `0` unresolved targets, `23` fail-closed complex/unsupported records (`is_release_grade_complete=false`)** | Full TNP + `FaceSignature` bindings; `T19` product-wide profile + `(P)`/`(M)`/`<ST>`/unit-area/composite FCFs flagged transparently |
 
-**Supplemental Geometry Finding on `nist_ftc_07_asme1_ap242-e2.stp`:**  
-`nist_ftc_07_asme1_ap242-e2.stp` defines `#13541 = ADVANCED_BREP_SHAPE_REPRESENTATION` (1 closed `MANIFOLD_SOLID_BREP` `'Solid1'`, `304` faces, exact volume `105.34209 in³`, exact bbox `311.606 × 135.890 × 222.706 mm`) **alongside** `#13542 = MANIFOLD_SURFACE_SHAPE_REPRESENTATION` containing two tiny helper `OPEN_SHELL`s (`#13407`, `#13451`, `'Fill.1'`, total area `15.59 mm²`). Because `STEPControl_Reader::OneShape()` merges all shape representations into one `TopoDS_Compound`, `BrepSolid::import_step` retains those two open shells (`open_shell_count = 2`), shifting compound bounding box and adding `+0.021%` to `BRepGProp::VolumeProperties` (still passing CAx-IF GVP `0.1%` verification). Filtering or segregating `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` supplemental shells during solid-focused import is a clear future improvement.
+**Cycle 8 Solid-vs-Supplemental Geometry Resolution on `nist_ftc_07_asme1_ap242-e2.stp`:**  
+`import_step_classified` inspects `StepData_StepModel` + `Transfer_TransientProcess` and separates `#13541 = ADVANCED_BREP_SHAPE_REPRESENTATION` (`1` closed `MANIFOLD_SOLID_BREP` `'Solid1'`, `304` faces) from `#13542 = MANIFOLD_SURFACE_SHAPE_REPRESENTATION` (`2` `'Fill.1'` `OPEN_SHELL` helper patches, `15.59 mm²` = `0.004%` of solid area), classifying the import as `SolidWithSupplementalSurfaces` while surfacing a clear non-error diagnostic and preserving full support for `ShellOnly`, `CleanMultiSolid`, and fail-closed `AmbiguousMixedGeometry` (`> 5%` surface area or unattributed shells).
+
+**Cycle 8 Live NIST FTC-07 Lifecycle Proofs:**
+- **Hydrated Key Specifications:** `T2` (`#13984`, `Perpendicularity Ø0.381 mm | A` on Datum B cylinder, `(P 10.795 mm)` flagged fail-closed), `T3` (`#14025`, `Position Ø0.508 mm | A|B` on Datum C cylinder, `(P 10.795 mm)` flagged fail-closed), `D1` (`#15130`, `Ø6.350 +0.0762/-0.0000 mm` on both Datum B half-cylinders), `T8` (`#14257`, `Flatness 0.254 mm` on F27 plane with `DEFINED_AREA_UNIT` flagged), `T9` (`#14290`, `Parallelism 0.762 mm | A` on F27 plane), and `T19` (`#13917`, general product profile flagged fail-closed as `ProductWideWithoutExplicitFaces`).
+- **Save / Reopen:** `.hcad` JSON and `.hcproj` archive round-trips preserve all `5` datums, `26` GDTs, `17` SI dimensions, `23` fail-closed records, `TnpFaceKey`s, and `FaceSignature`s.
+- **TNP-Edit:** Adding a live parametric `ExtrudeCut` pocket onto the imported NIST FTC-07 solid triggered OCCT `UnifySameDomain` merging the 2 Datum B half-cylinders (`76.01 mm²` each) into one 360° cylinder (`152.01 mm²`, renumbered `F#146 → F#147`); `TnpRegistry` merge-ancestry and `sync_pmi_bindings` tracked `T2`, `T3`, `D1`, and Datums `A..E` cleanly to their exact physical bores (`Datum B` at `[-142.875, 8.890, 98.425] mm`, `Ø6.350 mm`) with zero scrambling.
+- **AP242 Export Round-Trip:** `export_step_ap242_with_pmi_verified(..., strict_bindings=true)` re-exported all `5` datums and `26` face-bound GDTs with `ExplicitTnp` bindings, `0` unbound items, `0` dangling Part-21 `#id`s, `0` invalid unit entities, and `26/26` OCCT `STEPCAFControl_Reader` readback (including diametral `T2` `Ø0.381 | A` and `T3` `Ø0.508 | A|B`).
+- **Desktop Atomic Undo / Redo:** Verified in headless `HainbuchCadApp` (`app.rs::desktop_step_import_hydrates_pmi_syncs_drawing_and_atomic_undo_redo`) that `import_step_path` and `open_part_or_project_path` hydrate PMI into `ctrl.doc` + `workspaces.drawing.drawing_cfg`, and a single Undo/Redo cleanly rolls back and restores both `ImportedStep` and all hydrated PMI state.
 
 ---
 
@@ -152,14 +163,14 @@ Verified in `crates/hainbuch-core/tests/nist_step_interop_lab.rs::hainbuch_ap242
 
 ## 6. Supported vs Missing AP203 / AP242 Semantic PMI Coverage Matrix
 
-| Capability | AP203 Import | AP242 Import | Hainbuch AP242 Export | Notes / Current Gaps |
+| Capability | AP203 Import | AP242 Import | Hainbuch AP242 Export | Notes / Honest Boundaries |
 |---|---|---|---|---|
-| Exact B-Rep solid geometry & unit conversion (`mm`/`cm`/`m`/`in`) | Supported (`STEPControl_Reader`) | Supported (`STEPControl_Reader`) | Supported (`mm`, `AP242DIS`) | Verified to `< 1e-5` rel. error on FTC-07 AP203 |
-| Supplemental `OPEN_SHELL` separation on AP242 multi-rep files | N/A | **Partial** (retained in compound) | N/A | FTC-07 AP242-e2 retains 2 `'Fill.1'` helper patches |
-| CAx-IF Geometric Validation Properties (Volume, Area, CoG) | Supported when present | Supported (`verify_step_validation_properties`) | **Manual** (`inject_step_validation_properties` not yet called inside `drawing.rs`) | Verified in `INCH` & `mm` |
-| Part-21 AP242 Semantic Datums (`DATUM` / `DATUM_FEATURE` / `DATUM_SYSTEM`) | N/A | **Supported in `step_validation.rs`** (not yet wired into Desktop `PartDocument::pmi_datums`) | **Supported** (fixed in `occt_bridge.cpp`; verified via Part-21 + OCCT XCAF) | Supports single & multi-order composite DRFs (`A\|B\|C`, `B\|A`) |
-| Part-21 AP242 Semantic Geometric Tolerances (15 ISO-GPS types) | N/A | **Supported in `step_validation.rs`** (not yet wired into Desktop `PartDocument::pmi_gdt`) | **Supported** (13 `PmiGdtKind` types; verified via Part-21 + OCCT XCAF) | Modifiers (`MMC`, `LMC`, `ST`, `PROJECTED_ZONE`, `DEFINED_AREA_UNIT`) parsed on read; not yet emitted on export |
-| Part-21 AP242 Semantic Dimensions (`DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` / `PLUS_MINUS_TOLERANCE`) | N/A | **Supported in `step_validation.rs`** (not yet wired into Desktop UI) | **Missing** (manual dimensions written only in STEP comment + `.pmi.json` sidecar) | Export currently emits XCAF `DATUM` + `GEOMETRIC_TOLERANCE`, not XCAF `XCAFDoc_Dimension` |
+| Exact B-Rep solid geometry & unit conversion (`mm`/`cm`/`m`/`in`) | Supported (`import_step_classified`) | Supported (`import_step_classified`) | Supported (`mm`, `AP242DIS`) | Verified to `< 1e-5` rel. error on FTC-07 AP203 & AP242-e2 |
+| Supplemental `OPEN_SHELL` separation, `ShellOnly`, `MultiSolid`, & fail-closed `AmbiguousMixedGeometry` | Supported | **Supported (`import_step_classified`)** | N/A | FTC-07 AP242-e2 `'Fill.1'` cleanly separated; `ShellOnly` & `MultiSolid` preserved; `> 5%` or unattributed shells flagged visibly |
+| CAx-IF Geometric Validation Properties (Volume, Area, CoG, BBox) | Supported when present | **Supported (`verify_step_validation_properties_classified`)** | **Manual** (`inject_step_validation_properties` not yet auto-called inside `drawing.rs`) | Distinguishes solid-only vs separated vs ambiguous vs polluted open shells |
+| Part-21 AP242 Semantic Datums (`DATUM` / `DATUM_FEATURE` / `DATUM_SYSTEM`) | N/A | **Supported & Desktop-hydrated** (`PartDocument::pmi_datums` + `drawing_cfg.datum_tags`) | **Supported** (verified via Part-21 + OCCT XCAF) | Pure 3D geometric face binding + TNP keys + `FaceSignature` (`5/5` on FTC-07) |
+| Part-21 AP242 Semantic Geometric Tolerances (12 `GdtSymbol` types) | N/A | **Supported & Desktop-hydrated** (`PartDocument::pmi_gdt` + `drawing_cfg.gdt_callouts`) | **Supported** (verified via Part-21 + OCCT XCAF; diametral `Perpendicularity` on cylinders preserved) | Complex modifiers `(P)`, `(M)`/`(L)`, `<ST>`, unit-area, unequal bilateral, composite FCF, and product-wide general profiles (`T19`) are persisted fail-closed in `pmi_unsupported_or_complex` (`is_release_grade_complete=false`) and NOT yet natively re-exported into XCAF |
+| Part-21 AP242 Semantic Dimensions (`DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` / `ANGULAR_*`) | N/A | **Supported & Desktop-hydrated** (`PartDocument::pmi_dimensions`, strict SI `mm`/`rad` + TNP face bindings) | **Missing** (manual dimensions written only in STEP comment + `.pmi.json` sidecar) | Export currently emits XCAF `DATUM` + `GEOMETRIC_TOLERANCE`, not XCAF `XCAFDoc_Dimension` |
 | Graphical / Tessellated PMI Presentation (`DRAUGHTING_MODEL` / `TESSELLATED_ANNOTATION_OCCURRENCE`) | **Missing** | **Missing** (counted by graph audit only) | **Missing** (not emitted) | Semantic PMI + `.pmi.json` sidecar only |
 | External NIST `sfa-cl` Conformance Check | Not run | Not run | Not run | `sfa-cl` not installed on this macOS host |
 
@@ -167,17 +178,24 @@ Verified in `crates/hainbuch-core/tests/nist_step_interop_lab.rs::hainbuch_ap242
 
 ## 7. Verification Artifacts & Reproducibility
 
-- **Pure-Rust AP242 Semantic PMI & Part-21 Graph Auditor:** `crates/hainbuch-core/src/step_validation.rs`
-- **OCCT XCAF AP242 Export Fixes & Independent `STEPCAFControl_Reader` Inspector:** `crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-kernel/src/lib.rs`
+- **Classified STEP Import, XCAF 6-DOF Face Inspector & AP242 Export Fixes:** `crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-kernel/src/lib.rs`
+  - New unit tests: `import_step_classified_preserves_shell_only_step_without_discard`, `import_step_classified_preserves_multi_solid_assembly_compound`, `import_step_classified_separates_small_supplemental_and_flags_ambiguous_mixed`
+- **Pure-Rust AP242 Semantic PMI Parser, Classified CAx-IF GVP Verifier, 3D Face-Binding Hydrator & Part-21 Graph Auditor:** `crates/hainbuch-core/src/step_validation.rs`
+- **Document Persistence, TNP Binding Sync & `ImportedStep` Evaluation Diagnostics:** `crates/hainbuch-core/src/document/mod.rs`, `crates/hainbuch-core/src/document/rebuild.rs`, `crates/hainbuch-core/src/eval.rs`
+- **Desktop STEP Import / Open Hydration, Drawing Sync & Atomic Undo/Redo:** `crates/hainbuch-app/src/app.rs`
+  - New headless Desktop test: `desktop_step_import_hydrates_pmi_syncs_drawing_and_atomic_undo_redo`
 - **Interoperability Test Lab:** `crates/hainbuch-core/tests/nist_step_interop_lab.rs`
-  - `nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit` (live NIST FTC-07 AP203 + AP242-e2 verification when local files are present)
+  - `nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit` (live NIST FTC-07 AP203 + AP242-e2 SHA-256 verification, classified solid separation & GVP, live `5/5` datum / `26/27` GDT / `17/17` dim hydration incl. `T2`/`T3`/`D1`/`T19`, `.hcad`/`.hcproj` Save/Reopen, live parametric `ExtrudeCut` TNP-Edit with merge-ancestry tracking, and strict AP242 export + XCAF readback)
   - `nist_ftc07_schema_ci_reproducible_inch_ap242_semantic_pmi_regression` (CI-reproducible NIST FTC-07 schema fixture in `INCH` units)
   - `hainbuch_ap242_export_independent_part21_and_occt_xcaf_roundtrip_audit` (strict Part-21 graph + pure-Rust semantic PMI + independent OCCT XCAF round-trip + Desktop re-import + CAx-IF GVP)
   - `desktop_step_import_path_checks_caxif_gvp_and_surfaces_discrepancy_warnings` (end-to-end Desktop `eval.rs` CAx-IF GVP warning verification)
+  - `ci_reproducible_shell_only_multi_solid_and_ambiguous_mixed_step_import` (CI-reproducible regression suite for `ShellOnly`, `CleanMultiSolid`, and fail-closed `AmbiguousMixedGeometry`)
+  - `ci_reproducible_mixed_solid_pmi_hydration_and_full_lifecycle` (CI-reproducible `INCH` mixed solid + `'Fill.1'` supplemental shell fixture exercising clean separation, `T2`/`T3`/`D1` hydration, `.hcad`/`.hcproj` Save/Reopen, TNP-Edit, and strict AP242 export round-trip)
 
-### Local Release Verification Summary (macOS ARM64, OCCT `7.9.3`)
-- `cargo test --release -p hainbuch-kernel`: **88 passed, 0 failed** (`export_step_ap242_semantic_pmi_emits_real_iso_entities_and_roundtrips` verifies Part-21 millimeter units, `PERPENDICULARITY_TOLERANCE` + `DATUM_SYSTEM`, and independent OCCT `STEPCAFControl_Reader` round-trip readback).
-- `cargo test --release -p hainbuch-core --lib -- step_validation:: --nocapture`: **3 passed, 0 failed**.
-- `cargo test --release -p hainbuch-core --test nist_step_interop_lab -- --nocapture`: **4 passed, 0 failed** (including live official NIST FTC-07 AP203 & AP242-e2 verification).
-- `rustfmt --edition 2021 --check`: **PASS** across all owned Rust files.
-- Strict Clippy (`-D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code`): **0 warnings / 0 errors** on `hainbuch-kernel --all-targets`, `crates/hainbuch-core/src/step_validation.rs`, and `crates/hainbuch-core/tests/nist_step_interop_lab.rs`.
+### Local Release Verification Summary (Cycle 8, macOS ARM64, OCCT `7.9.3`)
+- `cargo test --release -p hainbuch-kernel`: **91 passed, 0 failed** (includes 3 new `import_step_classified` regression tests plus `export_step_ap242_semantic_pmi_emits_real_iso_entities_and_roundtrips`).
+- `cargo test --release -p hainbuch-core --test nist_step_interop_lab -- --nocapture`: **6 passed, 0 failed** (including live official NIST FTC-07 AP203 & AP242-e2 verification and CI-reproducible suites).
+- `cargo test --release -p hainbuch-core --lib -- step_validation:: drawing::`: **25 passed, 0 failed**.
+- `cargo test --release -p hainbuch-app -- desktop_step_import_hydrates_pmi_syncs_drawing_and_atomic_undo_redo open_part_or_project_path_routes_all_formats_and_clears_overlays --nocapture`: **2 passed, 0 failed**.
+- `rustfmt --edition 2021 --check`: **PASS** across all 7 modified Rust files.
+- Strict Clippy (`cargo clippy -p hainbuch-kernel -p hainbuch-core -p hainbuch-app --all-targets -- -D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code`): **0 warnings / 0 errors**.

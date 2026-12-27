@@ -1090,6 +1090,54 @@ pub struct PmiGdtSpec {
     pub note: String,
 }
 
+/// Classification of top-level B-Rep geometry encountered while importing a STEP file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StepMixedGeometryClassification {
+    /// Single clean manifold solid with zero standalone shells or loose faces.
+    #[default]
+    CleanSingleSolid,
+    /// Multiple clean manifold solids (multi-body or assembly compound) with zero standalone shells.
+    CleanMultiSolid,
+    /// Zero closed solids; open shell / surface geometry preserved intact without silent discard.
+    ShellOnly,
+    /// Clean primary solid(s) separated from minor supplemental construction/PMI open shells
+    /// originating from explicit `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` / `SHELL_BASED_SURFACE_MODEL`
+    /// entities (such as NIST FTC-07 AP242 `'Fill.1'` helper patches).
+    SolidWithSupplementalSurfaces,
+    /// Mixed solid(s) + standalone shell(s)/face(s) that could NOT be clearly classified as small
+    /// supplemental construction/PMI helper surfaces (e.g. unattributed open shells, closed loose
+    /// shells, or surface area > 5% of solid area). Surfaced visibly fail-closed.
+    AmbiguousMixedGeometry,
+}
+
+/// Structured STEP import geometry classification & provenance report produced by
+/// [`BrepSolid::import_step_classified`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StepImportClassification {
+    pub mixed_geometry_classification: StepMixedGeometryClassification,
+    pub solid_count: u32,
+    pub primary_shell_count: u32,
+    pub primary_open_shell_count: u32,
+    pub primary_face_count: u32,
+    pub supplemental_shell_count: u32,
+    pub supplemental_open_shell_count: u32,
+    pub supplemental_closed_shell_count: u32,
+    pub supplemental_face_count: u32,
+    pub wireframe_edge_count: u32,
+    pub advanced_brep_rep_count: u32,
+    pub manifold_surface_rep_count: u32,
+    pub geom_bounded_surface_rep_count: u32,
+    pub shell_based_surface_model_count: u32,
+    pub primary_solid_area_mm2: f64,
+    pub supplemental_area_mm2: f64,
+    pub raw_compound_volume_mm3: f64,
+    pub raw_compound_area_mm2: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_entity_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguity_reasons: Vec<String>,
+}
+
 /// Topological provenance role captured from OCCT `BRepTools_History` (`Modified`/`Generated`/`IsRemoved`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FaceHistoryRole {
@@ -5060,6 +5108,157 @@ impl BrepSolid {
     pub fn import_step(path: &Path) -> Result<Self, KernelError> {
         let s = path.to_string_lossy();
         Self::from_raw(ffi::import_step_file(&s)?)
+    }
+
+    /// Imports a STEP file with explicit classification and separation of primary manifold
+    /// solid(s) vs. supplemental construction/PMI open shells, shell-only geometry, multi-solid
+    /// assemblies, and ambiguous mixed geometry.
+    pub fn import_step_classified(
+        path: &Path,
+    ) -> Result<(Self, StepImportClassification), KernelError> {
+        #[repr(C)]
+        struct StepImportClassificationC {
+            classification_code: u32,
+            solid_count: u32,
+            primary_shell_count: u32,
+            primary_open_shell_count: u32,
+            primary_face_count: u32,
+            supplemental_shell_count: u32,
+            supplemental_open_shell_count: u32,
+            supplemental_closed_shell_count: u32,
+            supplemental_face_count: u32,
+            wireframe_edge_count: u32,
+            advanced_brep_rep_count: u32,
+            manifold_surface_rep_count: u32,
+            geom_bounded_surface_rep_count: u32,
+            shell_based_surface_model_count: u32,
+            primary_solid_area_mm2: f64,
+            supplemental_area_mm2: f64,
+            raw_compound_volume_mm3: f64,
+            raw_compound_area_mm2: f64,
+            supplemental_names_lines: *mut std::ffi::c_char,
+            ambiguity_reasons_lines: *mut std::ffi::c_char,
+        }
+
+        extern "C" {
+            fn hainbuch_import_step_classified(
+                path_utf8: *const std::ffi::c_char,
+                cls_out: *mut StepImportClassificationC,
+                err_out: *mut *mut std::ffi::c_char,
+            ) -> *mut ffi::ShapeHandle;
+            fn hainbuch_free_c_string(ptr: *mut std::ffi::c_char);
+        }
+
+        struct CStrGuard(*mut std::ffi::c_char);
+        impl Drop for CStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Pointer was allocated by `hainbuch::dup_c_string` via `std::malloc`
+                    // and is freed exactly once by `hainbuch_free_c_string`.
+                    unsafe {
+                        hainbuch_free_c_string(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let s = path.to_string_lossy();
+        let c_path = std::ffi::CString::new(s.as_ref()).map_err(|_| KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "STEP file path contains interior NUL byte".into(),
+        })?;
+        let mut raw_cls = StepImportClassificationC {
+            classification_code: 0,
+            solid_count: 0,
+            primary_shell_count: 0,
+            primary_open_shell_count: 0,
+            primary_face_count: 0,
+            supplemental_shell_count: 0,
+            supplemental_open_shell_count: 0,
+            supplemental_closed_shell_count: 0,
+            supplemental_face_count: 0,
+            wireframe_edge_count: 0,
+            advanced_brep_rep_count: 0,
+            manifold_surface_rep_count: 0,
+            geom_bounded_surface_rep_count: 0,
+            shell_based_surface_model_count: 0,
+            primary_solid_area_mm2: 0.0,
+            supplemental_area_mm2: 0.0,
+            raw_compound_volume_mm3: 0.0,
+            raw_compound_area_mm2: 0.0,
+            supplemental_names_lines: std::ptr::null_mut(),
+            ambiguity_reasons_lines: std::ptr::null_mut(),
+        };
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string; out pointers are valid.
+        let raw_shape =
+            unsafe { hainbuch_import_step_classified(c_path.as_ptr(), &mut raw_cls, &mut err_ptr) };
+        let _err_guard = CStrGuard(err_ptr);
+        let _names_guard = CStrGuard(raw_cls.supplemental_names_lines);
+        let _reasons_guard = CStrGuard(raw_cls.ambiguity_reasons_lines);
+
+        if raw_shape.is_null() {
+            let msg = if err_ptr.is_null() {
+                "OCCT classified STEP import returned null without error message".to_string()
+            } else {
+                // SAFETY: `err_ptr` is non-null and NUL-terminated for the lifetime of `_err_guard`.
+                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(parse_kernel_message(&msg));
+        }
+
+        let parse_lines = |ptr: *mut std::ffi::c_char| -> Vec<String> {
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: `ptr` is non-null and NUL-terminated while its CStrGuard is alive.
+            let txt = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
+            txt.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+
+        let mixed_geometry_classification = match raw_cls.classification_code {
+            0 => StepMixedGeometryClassification::CleanSingleSolid,
+            1 => StepMixedGeometryClassification::CleanMultiSolid,
+            2 => StepMixedGeometryClassification::ShellOnly,
+            3 => StepMixedGeometryClassification::SolidWithSupplementalSurfaces,
+            _ => StepMixedGeometryClassification::AmbiguousMixedGeometry,
+        };
+        let cls = StepImportClassification {
+            mixed_geometry_classification,
+            solid_count: raw_cls.solid_count,
+            primary_shell_count: raw_cls.primary_shell_count,
+            primary_open_shell_count: raw_cls.primary_open_shell_count,
+            primary_face_count: raw_cls.primary_face_count,
+            supplemental_shell_count: raw_cls.supplemental_shell_count,
+            supplemental_open_shell_count: raw_cls.supplemental_open_shell_count,
+            supplemental_closed_shell_count: raw_cls.supplemental_closed_shell_count,
+            supplemental_face_count: raw_cls.supplemental_face_count,
+            wireframe_edge_count: raw_cls.wireframe_edge_count,
+            advanced_brep_rep_count: raw_cls.advanced_brep_rep_count,
+            manifold_surface_rep_count: raw_cls.manifold_surface_rep_count,
+            geom_bounded_surface_rep_count: raw_cls.geom_bounded_surface_rep_count,
+            shell_based_surface_model_count: raw_cls.shell_based_surface_model_count,
+            primary_solid_area_mm2: raw_cls.primary_solid_area_mm2,
+            supplemental_area_mm2: raw_cls.supplemental_area_mm2,
+            raw_compound_volume_mm3: raw_cls.raw_compound_volume_mm3,
+            raw_compound_area_mm2: raw_cls.raw_compound_area_mm2,
+            supplemental_entity_names: parse_lines(raw_cls.supplemental_names_lines),
+            ambiguity_reasons: parse_lines(raw_cls.ambiguity_reasons_lines),
+        };
+
+        // SAFETY: `raw_shape` was produced by `std::unique_ptr<hainbuch::ShapeHandle>::release()`
+        // and transfers ownership directly into `cxx::UniquePtr<ffi::ShapeHandle>`.
+        let unique = unsafe { cxx::UniquePtr::from_raw(raw_shape) };
+        let solid = Self::from_raw(unique)?;
+        Ok((solid, cls))
     }
 
     /// Independently inspects ISO 10303-242 semantic PMI inside a STEP file via OpenCASCADE
@@ -12163,5 +12362,359 @@ mod tests {
                 .is_err(),
             "Authoritative coupled seal MUST reject even a tiny sub-grid curved hole"
         );
+    }
+
+    fn inject_open_surface_rep_into_step(
+        step_txt: &str,
+        model_name: &str,
+        x0: f64,
+        y0: f64,
+        z0: f64,
+        w: f64,
+        h: f64,
+    ) -> String {
+        let mut max_id = 0u64;
+        let mut pds_id = 0u64;
+        let mut ctx_id = 0u64;
+        for stmt in step_txt.split(';') {
+            let t = stmt.trim();
+            if let Some(rest) = t.strip_prefix('#') {
+                if let Some(eq) = rest.find('=') {
+                    if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                        max_id = max_id.max(id);
+                        let rhs = rest[eq + 1..].trim();
+                        if rhs.starts_with("PRODUCT_DEFINITION_SHAPE(") && pds_id == 0 {
+                            pds_id = id;
+                        }
+                        if rhs.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                            && rhs.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                            && ctx_id == 0
+                        {
+                            ctx_id = id;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            pds_id > 0 && ctx_id > 0,
+            "base STEP must contain PRODUCT_DEFINITION_SHAPE and 3D unit context"
+        );
+        let b = max_id + 100;
+        let x1 = x0 + w;
+        let z1 = z0 + h;
+        let block = format!(
+            "#{0} = CARTESIAN_POINT('',({x0:.6},{y0:.6},{z0:.6}));\n\
+             #{1} = CARTESIAN_POINT('',({x1:.6},{y0:.6},{z0:.6}));\n\
+             #{2} = CARTESIAN_POINT('',({x1:.6},{y0:.6},{z1:.6}));\n\
+             #{3} = CARTESIAN_POINT('',({x0:.6},{y0:.6},{z1:.6}));\n\
+             #{4} = VERTEX_POINT('',#{0});\n\
+             #{5} = VERTEX_POINT('',#{1});\n\
+             #{6} = VERTEX_POINT('',#{2});\n\
+             #{7} = VERTEX_POINT('',#{3});\n\
+             #{8} = DIRECTION('',(1.,0.,0.));\n\
+             #{9} = DIRECTION('',(0.,0.,1.));\n\
+             #{10} = DIRECTION('',(-1.,0.,0.));\n\
+             #{11} = DIRECTION('',(0.,0.,-1.));\n\
+             #{12} = VECTOR('',#{8},1.);\n\
+             #{13} = VECTOR('',#{9},1.);\n\
+             #{14} = VECTOR('',#{10},1.);\n\
+             #{15} = VECTOR('',#{11},1.);\n\
+             #{16} = LINE('',#{0},#{12});\n\
+             #{17} = LINE('',#{1},#{13});\n\
+             #{18} = LINE('',#{2},#{14});\n\
+             #{19} = LINE('',#{3},#{15});\n\
+             #{20} = EDGE_CURVE('',#{4},#{5},#{16},.T.);\n\
+             #{21} = EDGE_CURVE('',#{5},#{6},#{17},.T.);\n\
+             #{22} = EDGE_CURVE('',#{6},#{7},#{18},.T.);\n\
+             #{23} = EDGE_CURVE('',#{7},#{4},#{19},.T.);\n\
+             #{24} = ORIENTED_EDGE('',*,*,#{20},.T.);\n\
+             #{25} = ORIENTED_EDGE('',*,*,#{21},.T.);\n\
+             #{26} = ORIENTED_EDGE('',*,*,#{22},.T.);\n\
+             #{27} = ORIENTED_EDGE('',*,*,#{23},.T.);\n\
+             #{28} = EDGE_LOOP('',(#{24},#{25},#{26},#{27}));\n\
+             #{29} = FACE_OUTER_BOUND('',#{28},.T.);\n\
+             #{30} = DIRECTION('',(0.,1.,0.));\n\
+             #{31} = AXIS2_PLACEMENT_3D('',#{0},#{30},#{8});\n\
+             #{32} = PLANE('',#{31});\n\
+             #{33} = ADVANCED_FACE('',(#{29}),#{32},.T.);\n\
+             #{34} = OPEN_SHELL('',(#{33}));\n\
+             #{35} = SHELL_BASED_SURFACE_MODEL('{model_name}',(#{34}));\n\
+             #{36} = MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{35}),#{ctx_id});\n\
+             #{37} = SHAPE_DEFINITION_REPRESENTATION(#{pds_id},#{36});\n",
+            b,
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5,
+            b + 6,
+            b + 7,
+            b + 8,
+            b + 9,
+            b + 10,
+            b + 11,
+            b + 12,
+            b + 13,
+            b + 14,
+            b + 15,
+            b + 16,
+            b + 17,
+            b + 18,
+            b + 19,
+            b + 20,
+            b + 21,
+            b + 22,
+            b + 23,
+            b + 24,
+            b + 25,
+            b + 26,
+            b + 27,
+            b + 28,
+            b + 29,
+            b + 30,
+            b + 31,
+            b + 32,
+            b + 33,
+            b + 34,
+            b + 35,
+            b + 36,
+            b + 37,
+        );
+        let pos = step_txt
+            .rfind("ENDSEC;")
+            .expect("DATA ENDSEC; in exported STEP");
+        let mut out = String::with_capacity(step_txt.len() + block.len() + 8);
+        out.push_str(&step_txt[..pos]);
+        out.push_str(&block);
+        out.push_str(&step_txt[pos..]);
+        out
+    }
+
+    #[test]
+    fn import_step_classified_preserves_shell_only_step_without_discard() {
+        let shell_only_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Shell-only STEP regression fixture'),'2;1');
+FILE_NAME('shell_only.stp','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = APPLICATION_CONTEXT('managed model based 3d engineering');
+#2 = PRODUCT_CONTEXT('',#1,'mechanical');
+#3 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#4 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#5 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3,#4)) REPRESENTATION_CONTEXT('','3D') );
+#6 = PRODUCT('ShellOnly','ShellOnly','',(#2));
+#7 = PRODUCT_DEFINITION_FORMATION('','',#6);
+#8 = PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');
+#9 = PRODUCT_DEFINITION('design','',#7,#8);
+#10 = PRODUCT_DEFINITION_SHAPE('','',#9);
+#20 = CARTESIAN_POINT('',(0.,0.,0.));
+#21 = CARTESIAN_POINT('',(50.,0.,0.));
+#22 = CARTESIAN_POINT('',(50.,0.,30.));
+#23 = CARTESIAN_POINT('',(0.,0.,30.));
+#24 = VERTEX_POINT('',#20);
+#25 = VERTEX_POINT('',#21);
+#26 = VERTEX_POINT('',#22);
+#27 = VERTEX_POINT('',#23);
+#28 = DIRECTION('',(1.,0.,0.));
+#29 = DIRECTION('',(0.,0.,1.));
+#30 = DIRECTION('',(-1.,0.,0.));
+#31 = DIRECTION('',(0.,0.,-1.));
+#32 = VECTOR('',#28,1.);
+#33 = VECTOR('',#29,1.);
+#34 = VECTOR('',#30,1.);
+#35 = VECTOR('',#31,1.);
+#36 = LINE('',#20,#32);
+#37 = LINE('',#21,#33);
+#38 = LINE('',#22,#34);
+#39 = LINE('',#23,#35);
+#40 = EDGE_CURVE('',#24,#25,#36,.T.);
+#41 = EDGE_CURVE('',#25,#26,#37,.T.);
+#42 = EDGE_CURVE('',#26,#27,#38,.T.);
+#43 = EDGE_CURVE('',#27,#24,#39,.T.);
+#44 = ORIENTED_EDGE('',*,*,#40,.T.);
+#45 = ORIENTED_EDGE('',*,*,#41,.T.);
+#46 = ORIENTED_EDGE('',*,*,#42,.T.);
+#47 = ORIENTED_EDGE('',*,*,#43,.T.);
+#48 = EDGE_LOOP('',(#44,#45,#46,#47));
+#49 = FACE_OUTER_BOUND('',#48,.T.);
+#50 = DIRECTION('',(0.,1.,0.));
+#51 = AXIS2_PLACEMENT_3D('',#20,#50,#28);
+#52 = PLANE('',#51);
+#53 = ADVANCED_FACE('',(#49),#52,.T.);
+#54 = OPEN_SHELL('',(#53));
+#55 = SHELL_BASED_SURFACE_MODEL('SheetPatch',(#54));
+#56 = MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#55),#5);
+#57 = SHAPE_DEFINITION_REPRESENTATION(#10,#56);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_shell_only_{}.stp",
+            std::process::id()
+        ));
+        std::fs::write(&path, shell_only_step).expect("write shell-only STEP");
+
+        let (shape, cls) =
+            BrepSolid::import_step_classified(&path).expect("shell-only STEP must import cleanly");
+        assert_eq!(
+            cls.mixed_geometry_classification,
+            StepMixedGeometryClassification::ShellOnly
+        );
+        assert_eq!(cls.solid_count, 0);
+        assert_eq!(cls.primary_shell_count, 1);
+        assert_eq!(cls.primary_open_shell_count, 1);
+        assert_eq!(cls.primary_face_count, 1);
+        assert_eq!(cls.supplemental_shell_count, 0);
+
+        let mp = shape.mass_properties();
+        assert_eq!(mp.num_solids, 0);
+        assert_eq!(mp.num_faces, 1);
+        assert!(
+            (mp.surface_area_mm2 - 1500.0).abs() < 1e-2,
+            "expected 50x30=1500 mm^2 open shell, got {}",
+            mp.surface_area_mm2
+        );
+        let mesh = shape.tessellate(0.25, 0.25);
+        assert_eq!(mesh.faces.len(), 1);
+        assert!(!mesh.indices.is_empty());
+
+        // Legacy `import_step` must also preserve shell-only files without error.
+        let legacy = BrepSolid::import_step(&path).expect("legacy import_step on shell-only");
+        assert_eq!(legacy.mass_properties().num_faces, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_step_classified_preserves_multi_solid_assembly_compound() {
+        let box_a = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box A");
+        let box_b = BrepSolid::make_box([30.0, 10.0, 10.0], [40.0, 0.0, 0.0]).expect("box B");
+        let path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_multi_solid_{}.step",
+            std::process::id()
+        ));
+        let parts = [
+            AssemblyStepPart {
+                solid: &box_a,
+                name: "PartA".into(),
+                rgba: [0.7, 0.7, 0.7, 1.0],
+            },
+            AssemblyStepPart {
+                solid: &box_b,
+                name: "PartB".into(),
+                rgba: [0.3, 0.5, 0.8, 1.0],
+            },
+        ];
+        BrepSolid::export_assembly_step(&path, "TwoBodyAsm", &parts)
+            .expect("export multi-solid assembly STEP");
+
+        let (imported, cls) = BrepSolid::import_step_classified(&path)
+            .expect("multi-solid assembly STEP must import cleanly");
+        assert_eq!(
+            cls.mixed_geometry_classification,
+            StepMixedGeometryClassification::CleanMultiSolid
+        );
+        assert_eq!(cls.solid_count, 2);
+        assert_eq!(cls.primary_open_shell_count, 0);
+        assert_eq!(cls.supplemental_shell_count, 0);
+        let mp = imported.mass_properties();
+        assert_eq!(mp.num_solids, 2);
+        assert!(
+            (mp.volume_mm3 - 11_000.0).abs() < 1e-1,
+            "expected combined volume 8000+3000=11000 mm^3, got {}",
+            mp.volume_mm3
+        );
+        let audit = imported.validate_geometry_report();
+        assert!(audit.is_valid && audit.solid_count == 2 && audit.open_shell_count == 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_step_classified_separates_small_supplemental_and_flags_ambiguous_mixed() {
+        let base_box = BrepSolid::make_box([50.0, 50.0, 50.0], [0.0, 0.0, 0.0]).expect("50mm cube");
+        let base_path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_mixed_base_{}.step",
+            std::process::id()
+        ));
+        base_box
+            .export_step_ap242(&base_path)
+            .expect("export base cube");
+        let base_txt = std::fs::read_to_string(&base_path).expect("read base STEP");
+
+        // 1. Small supplemental 'Fill.1' helper patch (2x2 mm = 4 mm^2 = 0.027% of 15,000 mm^2)
+        //    offset +40 mm outside the cube -> MUST be separated so primary bbox & volume stay exact!
+        let supp_txt =
+            inject_open_surface_rep_into_step(&base_txt, "Fill.1", 90.0, 0.0, 90.0, 2.0, 2.0);
+        let supp_path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_mixed_supp_{}.step",
+            std::process::id()
+        ));
+        std::fs::write(&supp_path, &supp_txt).expect("write mixed supplemental STEP");
+
+        let (supp_solid, supp_cls) = BrepSolid::import_step_classified(&supp_path)
+            .expect("mixed solid + small supplemental patch");
+        assert_eq!(
+            supp_cls.mixed_geometry_classification,
+            StepMixedGeometryClassification::SolidWithSupplementalSurfaces,
+            "expected SolidWithSupplementalSurfaces, got {supp_cls:?}"
+        );
+        assert_eq!(supp_cls.solid_count, 1);
+        assert_eq!(supp_cls.primary_open_shell_count, 0);
+        assert_eq!(supp_cls.supplemental_shell_count, 1);
+        assert_eq!(supp_cls.supplemental_open_shell_count, 1);
+        assert_eq!(supp_cls.supplemental_face_count, 1);
+        assert!(supp_cls
+            .supplemental_entity_names
+            .iter()
+            .any(|n| n == "Fill.1"));
+        assert!((supp_cls.supplemental_area_mm2 - 4.0).abs() < 1e-2);
+        assert!(supp_cls.ambiguity_reasons.is_empty());
+
+        let mp_supp = supp_solid.mass_properties();
+        assert!((mp_supp.volume_mm3 - 125_000.0).abs() < 1e-1);
+        assert!((mp_supp.surface_area_mm2 - 15_000.0).abs() < 1e-1);
+        assert!(
+            (mp_supp.bbox_max[0] - 50.0).abs() < 1e-3 && (mp_supp.bbox_max[2] - 50.0).abs() < 1e-3,
+            "offset supplemental patch MUST NOT contaminate solid bbox: {:?}",
+            mp_supp.bbox_max
+        );
+        assert!(supp_solid.validate_geometry_report().is_valid);
+
+        // 2. Large surface body (40x40 mm = 1,600 mm^2 = 10.7% > 5% of solid area) -> MUST be
+        //    flagged fail-closed as AmbiguousMixedGeometry with explicit ambiguity reasons!
+        let ambig_txt = inject_open_surface_rep_into_step(
+            &base_txt,
+            "LargeSheetBody",
+            60.0,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+        );
+        let ambig_path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_mixed_ambig_{}.step",
+            std::process::id()
+        ));
+        std::fs::write(&ambig_path, &ambig_txt).expect("write ambiguous mixed STEP");
+
+        let (ambig_solid, ambig_cls) = BrepSolid::import_step_classified(&ambig_path)
+            .expect("ambiguous mixed STEP extracts primary solid while flagging ambiguity");
+        assert_eq!(
+            ambig_cls.mixed_geometry_classification,
+            StepMixedGeometryClassification::AmbiguousMixedGeometry,
+            "large open shell (> 5% solid area) MUST be flagged AmbiguousMixedGeometry: {ambig_cls:?}"
+        );
+        assert!(!ambig_cls.ambiguity_reasons.is_empty());
+        assert_eq!(ambig_cls.supplemental_shell_count, 1);
+        assert!((ambig_cls.supplemental_area_mm2 - 1600.0).abs() < 1e-1);
+        assert!((ambig_solid.mass_properties().volume_mm3 - 125_000.0).abs() < 1e-1);
+
+        let _ = std::fs::remove_file(&base_path);
+        let _ = std::fs::remove_file(&supp_path);
+        let _ = std::fs::remove_file(&ambig_path);
     }
 }
