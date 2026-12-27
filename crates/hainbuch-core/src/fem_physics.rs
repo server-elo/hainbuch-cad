@@ -188,6 +188,117 @@ pub struct ThermalAnalysisResult {
     pub quality: Option<FemQualityReport>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<crate::fem::MultiPhysicsIntegrityCertificate>,
+}
+
+impl ThermalAnalysisResult {
+    /// Pillar 1 verification: checks Schema v3 cryptographic seal, solver kind (`Thermal`),
+    /// non-forged validation level, discrete volume/BC digests, and live result-payload SHA-256.
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_thermal_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 1b verification: verifies cryptographic integrity AND exact pre-solve binding
+    /// against `(expected_binding, expected_config, expected_mesh, expected_mass_props, expected_registry)`.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &crate::fem::FemModelBindingContext,
+        expected_config: &crate::fem::ThermalFemConfig,
+        expected_mesh: &hainbuch_kernel::RenderMesh,
+        expected_mass_props: &hainbuch_kernel::MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_thermal_result_model_binding(
+            self,
+            expected_binding,
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        )
+    }
+
+    /// Pillar 2 verification: internal numerical self-consistency (finite temperatures/fluxes,
+    /// linear residual `<= 1e-5`, First-Law energy balance `<= 5%`, valid mesh quality).
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.dof_count < 4 || self.temperatures_c.len() != self.dof_count {
+            errs.push(format!(
+                "Ungueltige Thermal-DOF-Anzahl (dof_count={}, temperatures_c={}).",
+                self.dof_count,
+                self.temperatures_c.len()
+            ));
+        }
+        if !self.min_temp_c.is_finite()
+            || !self.max_temp_c.is_finite()
+            || self.min_temp_c < -273.15
+            || self.max_temp_c < self.min_temp_c - 1e-9
+        {
+            errs.push(format!(
+                "Ungueltiger Temperaturbereich [{}, {}] C.",
+                self.min_temp_c, self.max_temp_c
+            ));
+        }
+        if self
+            .temperatures_c
+            .iter()
+            .any(|t| !t.is_finite() || *t < -273.15)
+        {
+            errs.push("Nicht-endliche oder unphysikalische (< -273.15 C) Knotentemperatur.".into());
+        }
+        if !self.max_heat_flux_w_m2.is_finite() || self.max_heat_flux_w_m2 < 0.0 {
+            errs.push(format!(
+                "Ungueltiger maximaler Waermestrom ({}).",
+                self.max_heat_flux_w_m2
+            ));
+        }
+        if self
+            .element_flux_w_m2
+            .iter()
+            .any(|q| q.iter().any(|c| !c.is_finite()))
+        {
+            errs.push("Nicht-endlicher Element-Waermestromvektor.".into());
+        }
+        if !self.relative_residual.is_finite() || self.relative_residual > 1e-5 {
+            errs.push(format!(
+                "Thermisches Solver-Residuum zu gross ({:.3e} > 1e-5).",
+                self.relative_residual
+            ));
+        }
+        let expected_status = classify_thermal_balance(self.heat_balance_error_rel);
+        if !self.heat_balance_error_rel.is_finite()
+            || !self.energy_balance_passed
+            || self.balance_status == ThermalBalanceStatus::Imbalanced
+            || expected_status == ThermalBalanceStatus::Imbalanced
+        {
+            errs.push(format!(
+                "1. Hauptsatz Energiebilanz verletzt (rel_err={:.3e}, status={:?}).",
+                self.heat_balance_error_rel, self.balance_status
+            ));
+        }
+        if let Some(ref q) = self.quality {
+            if q.inverted_elements > 0
+                || !q.min_scaled_jacobian.is_finite()
+                || q.min_scaled_jacobian < 0.0
+            {
+                errs.push(format!(
+                    "Thermisches Netz enthaelt {} invertierte Elemente oder ungueltigen Jacobian ({}).",
+                    q.inverted_elements, q.min_scaled_jacobian
+                ));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 fn default_true_thermal() -> bool {
@@ -623,6 +734,7 @@ pub fn solve_steady_state_thermal(
         energy_balance_passed,
         quality: Some(quality),
         warnings,
+        integrity: None,
     })
 }
 
@@ -667,6 +779,119 @@ pub struct BucklingAnalysisResult {
     pub dof_count: usize,
     #[serde(default)]
     pub max_eigen_residual: f64,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<crate::fem::MultiPhysicsIntegrityCertificate>,
+}
+
+impl BucklingAnalysisResult {
+    /// Pillar 1 verification: checks Schema v3 cryptographic seal, solver kind (`Buckling`),
+    /// non-forged validation level, discrete volume/BC digests, and live result-payload SHA-256.
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_buckling_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 1b verification: verifies cryptographic integrity AND exact pre-solve binding
+    /// against `(expected_binding, expected_config, expected_mesh, expected_mass_props, expected_registry)`.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &crate::fem::FemModelBindingContext,
+        expected_config: &crate::fem::BucklingFemConfig,
+        expected_mesh: &hainbuch_kernel::RenderMesh,
+        expected_mass_props: &hainbuch_kernel::MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_buckling_result_model_binding(
+            self,
+            expected_binding,
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        )
+    }
+
+    /// Pillar 2 verification: internal numerical self-consistency (positive finite critical load
+    /// factor, consistent leading eigenmode, Rayleigh-Ritz residual `<= 5%`, valid pre-buckling).
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.dof_count < 12 || !self.dof_count.is_multiple_of(3) {
+            errs.push(format!("Ungueltige Beul-DOF-Anzahl ({}).", self.dof_count));
+        }
+        if !self.critical_load_factor.is_finite() || self.critical_load_factor <= 0.0 {
+            errs.push(format!(
+                "Ungueltiger kritischer Beullastfaktor ({}).",
+                self.critical_load_factor
+            ));
+        }
+        if self.buckling_safe != (self.critical_load_factor > 1.0) {
+            errs.push(format!(
+                "Inkonsistentes buckling_safe={} bei critical_load_factor={:.4}.",
+                self.buckling_safe, self.critical_load_factor
+            ));
+        }
+        if !self.pre_buckling_max_disp_mm.is_finite() || self.pre_buckling_max_disp_mm < 0.0 {
+            errs.push(format!(
+                "Ungueltige Vorbeul-Verschiebung ({}).",
+                self.pre_buckling_max_disp_mm
+            ));
+        }
+        if !self.max_eigen_residual.is_finite()
+            || self.max_eigen_residual < 0.0
+            || self.max_eigen_residual > 0.05
+        {
+            errs.push(format!(
+                "Beul-Eigenwertresiduum zu gross ({:.3e} > 5e-2).",
+                self.max_eigen_residual
+            ));
+        }
+        if self.modes.is_empty() {
+            errs.push("Keine Beul-Eigenmoden extrahiert.".into());
+        } else {
+            let lead = self.modes[0].load_factor;
+            if !lead.is_finite()
+                || (lead - self.critical_load_factor).abs() > 1e-6 * lead.abs().max(1.0)
+            {
+                errs.push(format!(
+                    "Fuehrender Beulmode ({lead}) stimmt nicht mit critical_load_factor ({}) ueberein.",
+                    self.critical_load_factor
+                ));
+            }
+            for (idx, m) in self.modes.iter().enumerate() {
+                if !m.load_factor.is_finite() || m.load_factor <= 0.0 {
+                    errs.push(format!(
+                        "Beulmode #{} hat ungueltigen Lastfaktor ({}).",
+                        idx + 1,
+                        m.load_factor
+                    ));
+                }
+                if m.mode_shape.len() != self.dof_count
+                    || m.mode_shape.iter().any(|v| !v.is_finite())
+                {
+                    errs.push(format!(
+                        "Beulmode #{} hat ungueltige Eigenform-Laenge oder nicht-endliche Werte.",
+                        idx + 1
+                    ));
+                }
+                if idx > 0 && m.load_factor + 1e-9 < self.modes[idx - 1].load_factor {
+                    errs.push(format!(
+                        "Beul-Eigenmoden sind nicht monoton aufsteigend sortiert (Mode {} < Mode {}).",
+                        idx + 1,
+                        idx
+                    ));
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 pub(crate) fn isotropic_d_matrix(e_mpa: f64, nu: f64) -> [[f64; 6]; 6] {
@@ -1223,6 +1448,7 @@ pub fn solve_linear_buckling(
         modes,
         dof_count: n_dof,
         max_eigen_residual,
+        integrity: None,
     })
 }
 
@@ -1274,6 +1500,127 @@ pub struct ThermoMechanicalResult {
     pub alpha_per_k: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<FemQualityReport>,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<crate::fem::MultiPhysicsIntegrityCertificate>,
+}
+
+impl ThermoMechanicalResult {
+    /// Pillar 1 verification: checks Schema v3 cryptographic seal, solver kind (`ThermoMechanical`),
+    /// non-forged validation level, discrete volume/BC digests, and live result-payload SHA-256.
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_thermomechanical_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 1b verification: verifies cryptographic integrity AND exact pre-solve binding
+    /// against `(expected_binding, expected_config, expected_mesh, expected_mass_props, expected_registry)`.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &crate::fem::FemModelBindingContext,
+        expected_config: &crate::fem::ThermoMechanicalFemConfig,
+        expected_mesh: &hainbuch_kernel::RenderMesh,
+        expected_mass_props: &hainbuch_kernel::MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_thermomechanical_result_model_binding(
+            self,
+            expected_binding,
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        )
+    }
+
+    /// Pillar 2 verification: internal numerical self-consistency across both the coupled thermal
+    /// field and mechanical stress/displacement solve.
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if let Err(th_errs) = self.thermal.verify_numerical_invariants() {
+            errs.extend(th_errs);
+        }
+        let expected_dofs = self.thermal.dof_count.saturating_mul(3);
+        if self.dof_count < 12
+            || self.dof_count != expected_dofs
+            || self.displacements_mm.len() != self.thermal.dof_count
+        {
+            errs.push(format!(
+                "Thermo-mechanische DOF-/Knotenanzahl inkonsistent (dof_count={}, thermal_dofs={}, displacements={}).",
+                self.dof_count,
+                self.thermal.dof_count,
+                self.displacements_mm.len()
+            ));
+        }
+        if !self.ref_temp_c.is_finite() || !self.alpha_per_k.is_finite() || self.alpha_per_k < 0.0 {
+            errs.push(format!(
+                "Ungueltige thermomechanische Werkstoffparameter (T_ref={}, alpha={}).",
+                self.ref_temp_c, self.alpha_per_k
+            ));
+        }
+        if !self.max_displacement_mm.is_finite() || self.max_displacement_mm < 0.0 {
+            errs.push(format!(
+                "Ungueltige maximale Verschiebung ({}).",
+                self.max_displacement_mm
+            ));
+        }
+        if !self.max_von_mises_mpa.is_finite() || self.max_von_mises_mpa < 0.0 {
+            errs.push(format!(
+                "Ungueltige maximale Von-Mises-Spannung ({}).",
+                self.max_von_mises_mpa
+            ));
+        }
+        if !self.min_safety_factor.is_finite() || self.min_safety_factor < 0.0 {
+            errs.push(format!(
+                "Ungueltiger Sicherheitsfaktor ({}).",
+                self.min_safety_factor
+            ));
+        }
+        if !self.relative_residual.is_finite() || self.relative_residual > 1e-5 {
+            errs.push(format!(
+                "Thermo-mechanisches Solver-Residuum zu gross ({:.3e} > 1e-5).",
+                self.relative_residual
+            ));
+        }
+        if self
+            .displacements_mm
+            .iter()
+            .any(|u| u.iter().any(|c| !c.is_finite()))
+        {
+            errs.push("Nicht-endliche thermo-mechanische Verschiebungskomponente.".into());
+        }
+        if self.element_stress_voigt_mpa.len() != self.element_von_mises_mpa.len()
+            || self.element_von_mises_mpa.is_empty()
+        {
+            errs.push("Inkonsistente oder leere Element-Spannungsfelder.".into());
+        }
+        if self
+            .element_von_mises_mpa
+            .iter()
+            .any(|s| !s.is_finite() || *s < 0.0)
+        {
+            errs.push("Nicht-endliche oder negative Element-Von-Mises-Spannung.".into());
+        }
+        if let Some(ref q) = self.quality {
+            if q.inverted_elements > 0
+                || !q.min_scaled_jacobian.is_finite()
+                || q.min_scaled_jacobian < 0.0
+            {
+                errs.push(format!(
+                    "Thermo-mechanisches Netz enthaelt {} invertierte Elemente oder ungueltigen Jacobian ({}).",
+                    q.inverted_elements, q.min_scaled_jacobian
+                ));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 /// Solves coupled 3D thermo-mechanical elasticity on a `Tet4` mesh:
@@ -1564,6 +1911,7 @@ pub fn solve_coupled_thermomechanical(
         ref_temp_c: input.ref_temp_c,
         alpha_per_k: input.alpha_per_k,
         quality: Some(quality),
+        integrity: None,
     })
 }
 

@@ -1556,4 +1556,470 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
         .screen_ray_rel(0.5, 0.5);
     let legacy_hit = pick_assembly_face_ray(&out_ldr, ray_o_0, ray_d_0);
     assert!(legacy_hit.is_some());
+
+    // TRUE END-TO-END UI PICKING PATH BENCHMARK (2,000 real OCCT instances, 64/64 verified rays):
+    // Compare Vorher (Baseline 3743a17: O(N) full-scan `bvh.sync` + `raycast_camera_f64` every pick)
+    // vs. Nachher (O(1) versioned `ws.pick_assembly_face_at` = `sync_assembly_bvh` + `raycast_camera_f64`)!
+    let mut bvh_full_scan = AssemblyBvh::new();
+    let _ = bvh_full_scan.sync(&out_ldr, &HashSet::new(), 1);
+    let empty_hidden = HashSet::new();
+    let mut vorher_e2e_times_ms = Vec::with_capacity(queries.len());
+    let mut vorher_sync_times_ms = Vec::with_capacity(queries.len());
+    for &(exp_cid, exp_fid, _, ref cam) in &queries {
+        let ts = Instant::now();
+        let st = bvh_full_scan.sync(&out_ldr, &empty_hidden, 1);
+        let hit = bvh_full_scan
+            .raycast_camera_f64(cam, 0.5, 0.5, aspect)
+            .unwrap_or_else(|| panic!("Vorher E2E pick missed comp #{exp_cid}"));
+        vorher_e2e_times_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
+        vorher_sync_times_ms.push(st.last_sync_ms);
+        assert_eq!(st.last_build_kind, AssemblyBvhBuildKind::CacheHit);
+        assert_eq!(hit.comp_id, exp_cid);
+        assert_eq!(hit.face_id, exp_fid);
+    }
+    vorher_e2e_times_ms.sort_by(f64::total_cmp);
+    vorher_sync_times_ms.sort_by(f64::total_cmp);
+
+    let mut ws = AssemblyWorkspaceState::default();
+    ws.load_assembly(AssemblyDocument::empty("Bench2000EndToEnd"));
+    ws.apply_solved_output(out_ldr);
+    let e2e_cold = ws.sync_assembly_bvh().expect("e2e cold sync");
+    assert_eq!(e2e_cold.tlas_leaf_count, 2000);
+    let mut e2e_times_ms = Vec::with_capacity(queries.len());
+    let mut e2e_sync_times_ms = Vec::with_capacity(queries.len());
+    for &(exp_cid, exp_fid, exp_pt, ref cam) in &queries {
+        ws.preview_camera = cam.clone();
+        let ts = Instant::now();
+        let hit = ws
+            .pick_assembly_face_at(0.5, 0.5, aspect)
+            .unwrap_or_else(|| panic!("E2E pick missed comp #{exp_cid}"));
+        let dt_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        e2e_times_ms.push(dt_ms);
+        e2e_sync_times_ms.push(ws.assembly_bvh.stats().last_sync_ms);
+        assert_eq!(hit.comp_id, exp_cid);
+        assert_eq!(hit.face_id, exp_fid);
+        assert!(dist3_f64(hit.hit_point_mm_f64, exp_pt) * 1000.0 < 1.0);
+        assert_eq!(
+            ws.assembly_bvh.stats().last_build_kind,
+            AssemblyBvhBuildKind::CacheHit
+        );
+    }
+    e2e_times_ms.sort_by(f64::total_cmp);
+    e2e_sync_times_ms.sort_by(f64::total_cmp);
+
+    // Measure incremental O(log N) hide & unhide on 2,000 components directly via `set_component_visibility`!
+    let target_hide_cid = queries[0].0;
+    let th0 = Instant::now();
+    ws.set_component_visibility(target_hide_cid, false);
+    let inc_hide_ms = ws.assembly_bvh.stats().last_sync_ms;
+    let inc_hide_total_ms = th0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
+    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 1999);
+    ws.preview_camera = queries[0].3.clone();
+    if let Some(after_hide) = ws.pick_assembly_face_at(0.5, 0.5, aspect) {
+        assert_ne!(
+            after_hide.comp_id, target_hide_cid,
+            "hidden 2,000-instance component must never be picked"
+        );
+    }
+    ws.set_component_visibility(target_hide_cid, true);
+    let inc_show_ms = ws.assembly_bvh.stats().last_sync_ms;
+    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
+    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 2000);
+    let after_show = ws
+        .pick_assembly_face_at(0.5, 0.5, aspect)
+        .expect("unhidden component must immediately pick again");
+    assert_eq!(after_show.comp_id, target_hide_cid);
+    assert_eq!(after_show.face_id, queries[0].1);
+
+    let vorher_p50 = percentile_ms(&vorher_e2e_times_ms, 0.50);
+    let vorher_p95 = percentile_ms(&vorher_e2e_times_ms, 0.95);
+    let vorher_max = *vorher_e2e_times_ms.last().unwrap_or(&0.0);
+    let vorher_sync_p50 = percentile_ms(&vorher_sync_times_ms, 0.50);
+    let vorher_sync_p95 = percentile_ms(&vorher_sync_times_ms, 0.95);
+
+    let e2e_p50 = percentile_ms(&e2e_times_ms, 0.50);
+    let e2e_p95 = percentile_ms(&e2e_times_ms, 0.95);
+    let e2e_max = *e2e_times_ms.last().unwrap_or(&0.0);
+    let sync_p50 = percentile_ms(&e2e_sync_times_ms, 0.50);
+    let sync_p95 = percentile_ms(&e2e_sync_times_ms, 0.95);
+    let e2e_speedup_p50 = vorher_p50 / e2e_p50.max(1e-9);
+    let e2e_speedup_p95 = vorher_p95 / e2e_p95.max(1e-9);
+
+    eprintln!(
+        "\n=== TRUE END-TO-END 2,000-COMPONENT UI PICK (sync_assembly_bvh + raycast_camera_f64, 64/64 exact) ===\n\
+         Vorher (3743a17 O(N) sync+pick): p50={:.4} ms ({:.2} us) | p95={:.4} ms ({:.2} us) | max={:.4} ms ({:.2} us) | sync p50={:.4} ms / p95={:.4} ms\n\
+         Nachher (O(1) versioned+pick):   p50={:.4} ms ({:.2} us) | p95={:.4} ms ({:.2} us) | max={:.4} ms ({:.2} us) | sync p50={:.5} ms ({:.3} us) / p95={:.5} ms ({:.3} us)\n\
+         End-to-End Speedup:              {:.1}x (p50) | {:.1}x (p95)\n\
+         Incremental 1/2000 Visibility:   BVH hide={:.4} ms ({:.2} us), unhide={:.4} ms ({:.2} us) (total incl. GPU batch={:.3} ms, 0 BLAS built)\n",
+        vorher_p50,
+        vorher_p50 * 1000.0,
+        vorher_p95,
+        vorher_p95 * 1000.0,
+        vorher_max,
+        vorher_max * 1000.0,
+        vorher_sync_p50,
+        vorher_sync_p95,
+        e2e_p50,
+        e2e_p50 * 1000.0,
+        e2e_p95,
+        e2e_p95 * 1000.0,
+        e2e_max,
+        e2e_max * 1000.0,
+        sync_p50,
+        sync_p50 * 1000.0,
+        sync_p95,
+        sync_p95 * 1000.0,
+        e2e_speedup_p50,
+        e2e_speedup_p95,
+        inc_hide_ms,
+        inc_hide_ms * 1000.0,
+        inc_show_ms,
+        inc_show_ms * 1000.0,
+        inc_hide_total_ms,
+    );
+
+    assert!(
+        e2e_p95 < 0.05,
+        "Nachher true end-to-end 2,000-component sync+pick p95 must be < 0.05 ms (50 us), got {e2e_p95:.4} ms"
+    );
+    assert!(
+        sync_p95 < 0.02,
+        "Nachher O(1) CacheHit sync p95 must be < 0.02 ms (20 us), got {sync_p95:.5} ms"
+    );
+    assert!(
+        e2e_speedup_p95 > 20.0,
+        "Nachher must deliver > 20x end-to-end p95 speedup over 3743a17 O(N) sync+pick (got {e2e_speedup_p95:.1}x)"
+    );
+}
+
+#[test]
+fn assembly_bvh_v19_11_dynamic_hide_reparent_undo_redo_and_direct_mutation_contract() {
+    let asym_part = make_asym_1um_step_part();
+    let local_step_pt = [-3.25_f64, 10.001, 1.75];
+    let local_base_pt = [2.75_f64, 10.000, -1.50];
+
+    // 1. Reparenting into & out of a moved/rotated SubAssembly at BOTH 0 m and 250 m!
+    for (scale_lbl, base_offset) in [
+        ("0m", [0.0_f64, 0.0, 0.0]),
+        ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+    ] {
+        let mut asm = AssemblyDocument::empty(format!("Reparent_{scale_lbl}"));
+        let child_local_t = [12.0_f64, 4.0, -3.0];
+        let child_local_r = [0.0_f64, 0.0, 0.0];
+        // Place part at child_local_t before reparent so after reparenting into moved/rotated
+        // SubAssembly at (sub_t, sub_r) its world transform becomes exact M_sub * M_child.
+        let part_id = asm.add_part_component(
+            "MovableStep",
+            "HB-REP-1",
+            asym_part.clone(),
+            child_local_t,
+            child_local_r,
+            true,
+            [0.65, 0.72, 0.80],
+        );
+        let sub_t = [
+            base_offset[0] + 50.0,
+            base_offset[1] + 30.0,
+            base_offset[2] - 15.0,
+        ];
+        let sub_r = [15.0_f64, 35.0, -20.0];
+        let mut empty_sub = AssemblyDocument::empty("TargetSub");
+        // Include one anchor plate well clear of the probe rays so the subassembly is non-empty before reparenting
+        empty_sub.add_part_component(
+            "SubBasePlate",
+            "HB-SUB-BASE",
+            make_plate_part(8.0, 8.0, 2.0),
+            [0.0, -120.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.5, 0.5, 0.55],
+        );
+        let sub_id = asm.add_subassembly_component(
+            "MovedRotatedSub",
+            "SUB-MR",
+            empty_sub,
+            sub_t,
+            sub_r,
+            true,
+            [0.7; 3],
+        );
+
+        let mut ws = AssemblyWorkspaceState::default();
+        ws.solve_deflection_mm = 0.05;
+        ws.load_assembly(asm);
+        let _ = ws.resolve_and_sync();
+
+        let m_child = mat4_from_pose_f64(child_local_t, child_local_r);
+        let m_sub = mat4_from_pose_f64(sub_t, sub_r);
+        let m_composed = hainbuch_core::assembly::mat4_mul_f64(m_sub, m_child);
+
+        let orig_step_pt = mat4_transform_point_f64(&m_child, local_step_pt);
+        let comp_step_pt = mat4_transform_point_f64(&m_composed, local_step_pt);
+        let comp_base_pt = mat4_transform_point_f64(&m_composed, local_base_pt);
+
+        // Before reparent: hits original root part, misses composed subassembly pose!
+        ws.preview_camera =
+            camera_looking_at(orig_step_pt, 0.12, 1.46, 35.0, ProjectionMode::Perspective);
+        let pre_hit = ws
+            .pick_assembly_face_at(0.5, 0.5, 1.5)
+            .unwrap_or_else(|| panic!("[{scale_lbl}] pre-reparent hit missed"));
+        assert_eq!(pre_hit.comp_id, part_id);
+        assert_eq!(pre_hit.leaf_path, vec![part_id]);
+        assert!(dist3_f64(pre_hit.hit_point_mm_f64, orig_step_pt) * 1000.0 < 1.0);
+
+        ws.preview_camera =
+            camera_looking_at(comp_step_pt, 0.25, 1.20, 35.0, ProjectionMode::Perspective);
+        assert!(
+            ws.pick_assembly_face_at(0.5, 0.5, 1.5).is_none(),
+            "[{scale_lbl}] composed subassembly location must be empty before reparent"
+        );
+
+        // Reparent into moved/rotated SubAssembly -> IMMEDIATELY picks composed f64 world transform!
+        let new_child_id = ws
+            .reparent_component_into_subassembly(part_id, sub_id)
+            .expect("reparent into subassembly");
+
+        // Old location must now MISS (zero stale BVH hit!)
+        ws.preview_camera =
+            camera_looking_at(orig_step_pt, 0.12, 1.46, 35.0, ProjectionMode::Perspective);
+        assert!(
+            ws.pick_assembly_face_at(0.5, 0.5, 1.5).is_none(),
+            "[{scale_lbl}] old root pose must immediately miss after reparent (zero stale hit!)"
+        );
+
+        // New composed world pose must hit BOTH 1 um step & base faces with < 1 um error!
+        ws.preview_camera =
+            camera_looking_at(comp_step_pt, 0.25, 1.20, 35.0, ProjectionMode::Perspective);
+        let post_step = ws
+            .pick_assembly_face_at(0.5, 0.5, 1.5)
+            .unwrap_or_else(|| panic!("[{scale_lbl}] post-reparent step hit missed"));
+        ws.preview_camera =
+            camera_looking_at(comp_base_pt, 0.25, 1.20, 35.0, ProjectionMode::Perspective);
+        let post_base = ws
+            .pick_assembly_face_at(0.5, 0.5, 1.5)
+            .unwrap_or_else(|| panic!("[{scale_lbl}] post-reparent base hit missed"));
+        assert_eq!(post_step.comp_id, sub_id);
+        assert_eq!(post_step.leaf_path, vec![sub_id, new_child_id]);
+        assert_ne!(post_step.face_id, post_base.face_id);
+        let err_step_um = dist3_f64(post_step.hit_point_mm_f64, comp_step_pt) * 1000.0;
+        let err_base_um = dist3_f64(post_base.hit_point_mm_f64, comp_base_pt) * 1000.0;
+        assert!(
+            err_step_um < 1.0 && err_base_um < 1.0,
+            "[{scale_lbl}] reparented composed f64 hit error step={err_step_um:.4} um, base={err_base_um:.4} um"
+        );
+        let n_world = [m_composed[1][0], m_composed[1][1], m_composed[1][2]];
+        let diff = [
+            post_step.hit_point_mm_f64[0] - post_base.hit_point_mm_f64[0],
+            post_step.hit_point_mm_f64[1] - post_base.hit_point_mm_f64[1],
+            post_step.hit_point_mm_f64[2] - post_base.hit_point_mm_f64[2],
+        ];
+        let step_n_um =
+            (diff[0] * n_world[0] + diff[1] * n_world[1] + diff[2] * n_world[2]) * 1000.0;
+        assert!(
+            (step_n_um - 1.0).abs() < 0.05,
+            "[{scale_lbl}] reparented normal step height = {step_n_um:.4} um (expected 1.000 um)"
+        );
+
+        // Reparent back out of SubAssembly -> immediately picks at root pose again!
+        let restored_top_id = ws
+            .reparent_component_out_of_subassembly(sub_id, new_child_id)
+            .expect("reparent out of subassembly");
+        ws.preview_camera =
+            camera_looking_at(orig_step_pt, 0.12, 1.46, 35.0, ProjectionMode::Perspective);
+        let out_hit = ws
+            .pick_assembly_face_at(0.5, 0.5, 1.5)
+            .unwrap_or_else(|| panic!("[{scale_lbl}] reparent-out hit missed"));
+        assert_eq!(out_hit.comp_id, restored_top_id);
+        assert!(dist3_f64(out_hit.hit_point_mm_f64, orig_step_pt) * 1000.0 < 1.0);
+    }
+
+    // 2. Full Undo / Redo chain across Dynamic Hide + Pose Move + Reparent + Exploded View at 250 m
+    //    (verifying < 1 um f64 hit precision and zero stale hits after EVERY undo and redo step!)
+    let offset = [250_000.0_f64, 0.0, 0.0];
+    let mut asm = AssemblyDocument::empty("UndoRedo250m");
+    let id_rear = asm.add_part_component(
+        "RearStep250m",
+        "HB-R250",
+        asym_part.clone(),
+        offset,
+        [0.0; 3],
+        true,
+        [0.6, 0.7, 0.8],
+    );
+    let id_front = asm.add_part_component(
+        "FrontCover250m",
+        "HB-F250",
+        make_plate_part(14.0, 12.0, 2.0),
+        [offset[0], 32.0, offset[2]],
+        [0.0; 3],
+        true,
+        [0.85, 0.3, 0.3],
+    );
+    let sub_t = [offset[0] + 60.0, 25.0, offset[2] - 20.0];
+    let sub_r = [0.0_f64, 45.0, 0.0];
+    let mut sub_doc = AssemblyDocument::empty("Sub250m");
+    sub_doc.add_part_component(
+        "SubCarrier",
+        "HB-SC",
+        make_plate_part(6.0, 6.0, 2.0),
+        [0.0, -120.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.5; 3],
+    );
+    let id_sub =
+        asm.add_subassembly_component("Sub250m", "SUB-250", sub_doc, sub_t, sub_r, true, [0.7; 3]);
+
+    let mut ws = AssemblyWorkspaceState::default();
+    ws.solve_deflection_mm = 0.05;
+    ws.load_assembly(asm);
+    let _ = ws.resolve_and_sync();
+
+    let probe_x = offset[0] + local_step_pt[0];
+    let probe_z = offset[2] + local_step_pt[2];
+    let cam_stack = camera_looking_at(
+        [probe_x, 10.001, probe_z],
+        0.0,
+        1.56,
+        75.0,
+        ProjectionMode::Orthographic,
+    );
+
+    // State 0: FrontCover visible -> hits FrontCover at Y = 34.0
+    ws.preview_camera = cam_stack.clone();
+    let h0 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("state 0 hit");
+    assert_eq!(h0.comp_id, id_front);
+    assert!((h0.hit_point_mm_f64[1] - 34.0).abs() < 1e-3);
+
+    // Step 1: Hide FrontCover -> IMMEDIATELY picks RearStep250m at Y = 10.001 (< 1 um)
+    ws.set_component_visibility(id_front, false);
+    let h1 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("state 1 hit");
+    assert_eq!(h1.comp_id, id_rear);
+    assert!((h1.hit_point_mm_f64[1] - 10.001).abs() < 1e-3);
+
+    // Step 2: Move RearStep250m up by +7.5 mm -> picks RearStep250m at Y = 17.501 (< 1 um)
+    let moved_pose = [offset[0], 7.5, offset[2]];
+    assert!(ws.set_component_pose(id_rear, moved_pose, [0.0; 3]));
+    let h2 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("state 2 hit");
+    assert_eq!(h2.comp_id, id_rear);
+    assert!((h2.hit_point_mm_f64[1] - 17.501).abs() < 1e-3);
+
+    // Step 3: Reparent RearStep250m into rotated Sub250m -> old stack ray MISSES; composed pose HITS!
+    let moved_local = [10.0_f64, 0.0, 0.0];
+    assert!(ws.set_component_pose(id_rear, moved_local, [0.0; 3]));
+    let rep_child = ws
+        .reparent_component_into_subassembly(id_rear, id_sub)
+        .expect("reparent in undo test");
+    ws.preview_camera = cam_stack.clone();
+    assert!(
+        ws.pick_assembly_face_at(0.5, 0.5, 1.5).is_none(),
+        "reparented rear part must vanish from original stack ray"
+    );
+    let m_rep = hainbuch_core::assembly::mat4_mul_f64(
+        mat4_from_pose_f64(sub_t, sub_r),
+        mat4_from_pose_f64(moved_local, [0.0; 3]),
+    );
+    let exp_rep_pt = mat4_transform_point_f64(&m_rep, local_step_pt);
+    let cam_rep = camera_looking_at(exp_rep_pt, 0.12, 1.46, 35.0, ProjectionMode::Perspective);
+    ws.preview_camera = cam_rep.clone();
+    let h3 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("state 3 reparent hit");
+    assert_eq!(h3.comp_id, id_sub);
+    assert_eq!(h3.leaf_path, vec![id_sub, rep_child]);
+    assert!(dist3_f64(h3.hit_point_mm_f64, exp_rep_pt) * 1000.0 < 1.0);
+
+    // Undo reparent + local-prep pose -> back to Step 2 (Y = 17.501 at 250 m, < 1 um error!)
+    assert!(ws.undo());
+    assert!(ws.undo());
+    ws.preview_camera = cam_rep.clone();
+    assert!(
+        ws.pick_assembly_face_at(0.5, 0.5, 1.5).is_none(),
+        "undone reparent must immediately clear subassembly child from BVH"
+    );
+    ws.preview_camera = cam_stack.clone();
+    let hu2 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("undo to step 2");
+    assert_eq!(hu2.comp_id, id_rear);
+    assert!((hu2.hit_point_mm_f64[1] - 17.501).abs() < 1e-3);
+
+    // Undo pose move -> back to Step 1 (Y = 10.001 at 250 m, < 1 um error, FrontCover still hidden!)
+    assert!(ws.undo());
+    let hu1 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("undo to step 1");
+    assert_eq!(hu1.comp_id, id_rear);
+    assert!((hu1.hit_point_mm_f64[1] - 10.001).abs() < 1e-3);
+
+    // Undo hide -> back to State 0 (FrontCover visible again -> hits Y = 34.0, 0 BLAS rebuilds!)
+    assert!(ws.undo());
+    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
+    let hu0 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("undo to state 0");
+    assert_eq!(hu0.comp_id, id_front);
+    assert!((hu0.hit_point_mm_f64[1] - 34.0).abs() < 1e-3);
+
+    // Redo all the way forward -> verifies Redo restores visibility, pose, and reparent cleanly!
+    assert!(ws.redo()); // hide FrontCover
+    let hr1 = ws.pick_assembly_face_at(0.5, 0.5, 1.5).expect("redo 1");
+    assert_eq!(hr1.comp_id, id_rear);
+    assert!((hr1.hit_point_mm_f64[1] - 10.001).abs() < 1e-3);
+
+    assert!(ws.redo()); // move RearStep to Y=7.5
+    let hr2 = ws.pick_assembly_face_at(0.5, 0.5, 1.5).expect("redo 2");
+    assert_eq!(hr2.comp_id, id_rear);
+    assert!((hr2.hit_point_mm_f64[1] - 17.501).abs() < 1e-3);
+
+    assert!(ws.redo()); // local prep pose
+    assert!(ws.redo()); // reparent into Sub250m
+    ws.preview_camera = cam_rep;
+    let hr3 = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("redo reparent");
+    assert_eq!(hr3.comp_id, id_sub);
+    assert!(dist3_f64(hr3.hit_point_mm_f64, exp_rep_pt) * 1000.0 < 1.0);
+
+    // 3. Direct in-place mutation safety contract (`sync_assembly_bvh_full_validate` & raw `AssemblyBvh::sync`)
+    //    Mutate TNP face IDs directly inside `ws.assembly_out` WITHOUT bumping `ws.revision`!
+    let orig_fid = hr3.face_id;
+    if let Some(ref mut out) = ws.assembly_out {
+        for comp in &mut out.components {
+            if comp.id == id_sub {
+                for leaf in &mut comp.leaf_instances {
+                    let mut mutated = (*leaf.local_mesh).clone();
+                    for fid in &mut mutated.vert_face_ids {
+                        *fid = fid.saturating_add(250);
+                    }
+                    for fm in &mut mutated.faces {
+                        fm.id = fm.id.saturating_add(250);
+                    }
+                    leaf.local_mesh = Arc::new(mutated);
+                }
+            }
+        }
+    }
+    // Full-validation sync catches direct unversioned in-place TNP mutation immediately!
+    let st_full = ws
+        .sync_assembly_bvh_full_validate()
+        .expect("full validation sync");
+    assert_eq!(st_full.last_build_kind, AssemblyBvhBuildKind::FullRebuild);
+    let hit_after_tnp = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("hit after direct TNP full validate");
+    assert_eq!(hit_after_tnp.face_id, orig_fid + 250);
+
+    // Exploded view via workspace helper + undo restores cleanly
+    ws.set_exploded_factor(1.2);
+    assert!(ws.assembly.exploded_factor > 1.0);
+    assert!(ws.undo());
+    assert!(ws.assembly.exploded_factor.abs() < 1e-9);
 }

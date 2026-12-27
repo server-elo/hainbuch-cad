@@ -1,7 +1,7 @@
 use crate::MaterialKind;
-use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+use hainbuch_kernel::{BrepSolid, MassProperties, MeshProvenanceTrust, RenderMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -843,14 +843,26 @@ fn verify_solid_matches_mass_props(
 /// binding): runs 100% exhaustive, ZERO-cap, ZERO-skip C++ OCCT B-Rep verification over ALL faces
 /// (`1..=num_faces`), ALL vertices, ALL triangles, ALL 3 `vert_face_ids` per triangle, and per-face
 /// triangle area coverage.
+fn verify_solid_matches_mesh_and_mass_props_with_trust(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+) -> Result<(MassProperties, MeshProvenanceTrust), String> {
+    let actual = verify_solid_matches_mass_props(solid, mass_props)?;
+    let trust = solid
+        .verify_mesh_provenance_trust(mesh, explicit_provenance)
+        .map_err(|e| e.to_string())?;
+    Ok((actual, trust))
+}
+
 fn verify_solid_matches_mesh_and_mass_props(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
 ) -> Result<MassProperties, String> {
-    let actual = verify_solid_matches_mass_props(solid, mass_props)?;
-    let _ = solid.verify_mesh_provenance(mesh, &actual)?;
-    Ok(actual)
+    verify_solid_matches_mesh_and_mass_props_with_trust(solid, mesh, mass_props, None)
+        .map(|(actual, _)| actual)
 }
 
 /// Runs 100% exhaustive, ZERO-cap, ZERO-skip verification of `(solid, mesh, mass_props)` directly
@@ -940,6 +952,8 @@ pub struct FemModelBindingContext {
     material_sha256: String,
     /// Deterministic v2 TNP registry SHA-256.
     tnp_registry_sha256: String,
+    /// Verified B-Rep-to-mesh provenance trust tier (`AuthoritativeCoupled` vs `ColdExternalHeuristic`).
+    provenance_trust: MeshProvenanceTrust,
 }
 
 impl FemModelBindingContext {
@@ -965,6 +979,10 @@ impl FemModelBindingContext {
 
     pub fn tnp_registry_sha256(&self) -> &str {
         &self.tnp_registry_sha256
+    }
+
+    pub fn provenance_trust(&self) -> MeshProvenanceTrust {
+        self.provenance_trust
     }
 }
 
@@ -1007,13 +1025,41 @@ pub fn capture_fem_model_binding_from_parts(
     mass_props: &MassProperties,
     tnp_registry: &crate::tnp::TnpRegistry,
 ) -> Result<FemModelBindingContext, String> {
+    capture_fem_model_binding_from_parts_with_provenance(
+        doc,
+        geometry_stale,
+        blocked_feature_ids,
+        solid,
+        mesh,
+        mass_props,
+        tnp_registry,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_fem_model_binding_from_parts_with_provenance(
+    doc: &crate::document::PartDocument,
+    geometry_stale: bool,
+    blocked_feature_ids: &[crate::FeatureId],
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    tnp_registry: &crate::tnp::TnpRegistry,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+) -> Result<FemModelBindingContext, String> {
     if geometry_stale {
         return Err(
             "Parametrische Geometrie ist veraltet (geometry_stale=true) — keine gueltige FEM-Modellbindung moeglich."
                 .into(),
         );
     }
-    let actual_mp = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
+    let (actual_mp, provenance_trust) = verify_solid_matches_mesh_and_mass_props_with_trust(
+        solid,
+        mesh,
+        mass_props,
+        explicit_provenance,
+    )?;
     let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(doc.material)?;
@@ -1035,6 +1081,7 @@ pub fn capture_fem_model_binding_from_parts(
         geometry_sha256,
         material_sha256,
         tnp_registry_sha256,
+        provenance_trust,
     })
 }
 
@@ -1167,7 +1214,7 @@ impl FemSolveSnapshot {
         tnp_registry: crate::tnp::TnpRegistry,
     ) -> Result<Self, String> {
         provenance.verify_against(solid, &mesh)?;
-        let binding = capture_fem_model_binding_from_parts(
+        let binding = capture_fem_model_binding_from_parts_with_provenance(
             doc,
             geometry_stale,
             blocked_feature_ids,
@@ -1175,6 +1222,7 @@ impl FemSolveSnapshot {
             &mesh,
             &mass_props,
             &tnp_registry,
+            Some(provenance),
         )?;
         let solid_copy = solid
             .deep_copy()
@@ -1246,6 +1294,7 @@ struct PreSolveFemProof {
     material_sha256: String,
     tnp_registry_sha256: String,
     bc_provenance_sha256: String,
+    provenance_trust: MeshProvenanceTrust,
 }
 
 /// Internal discretized volume-mesh & discrete-BC digests captured immediately before stiffness
@@ -1262,8 +1311,14 @@ fn capture_presolve_fem_proof(
     config: &FemConfig,
     registry: Option<&crate::tnp::TnpRegistry>,
     binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
 ) -> Result<PreSolveFemProof, String> {
-    let actual_mp = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
+    let (actual_mp, provenance_trust) = verify_solid_matches_mesh_and_mass_props_with_trust(
+        solid,
+        mesh,
+        mass_props,
+        explicit_provenance,
+    )?;
     let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let input_geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(config.material)?;
@@ -1300,6 +1355,12 @@ fn capture_presolve_fem_proof(
                     .into(),
             );
         }
+        if b.provenance_trust != provenance_trust {
+            return Err(format!(
+                "Pre-Solve-Bindungsfehler: Provenienz-Vertrauensstufe weicht ab (binding={:?}, live={:?}).",
+                b.provenance_trust, provenance_trust
+            ));
+        }
         Some(b.model_hash.clone())
     } else {
         None
@@ -1312,6 +1373,7 @@ fn capture_presolve_fem_proof(
         material_sha256,
         tnp_registry_sha256,
         bc_provenance_sha256,
+        provenance_trust,
     })
 }
 
@@ -1354,6 +1416,10 @@ pub struct FemIntegrityCertificate {
     pub discrete_bc_sha256: Option<String>,
     /// Deterministic SHA-256 of the full nodal displacement & von Mises stress output fields.
     pub field_payload_sha256: String,
+    /// Verified B-Rep-to-mesh provenance trust tier (`AuthoritativeCoupled` required for
+    /// release-grade certification; `ColdExternalHeuristic` or `None` is exploratory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_trust: Option<MeshProvenanceTrust>,
     /// Canonical SHA-256 sealing every schema v3 provenance hash, discrete mesh/BC digest, scalar
     /// metric, 6-DOF equilibrium residual, mesh quality report, solver/OCCT version, and nodal field hash.
     pub certificate_sha256: String,
@@ -1401,6 +1467,1420 @@ pub struct FemVerificationPillars {
     /// external physical test record in [`crate::evidence::EngineeringEvidenceGraph`].
     pub externally_physically_validated: bool,
     pub diagnostics: Vec<String>,
+}
+
+/// Current Schema version for [`MultiPhysicsIntegrityCertificate`] (matches [`FEM_INTEGRITY_SCHEMA_VERSION`]).
+pub const MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION: u32 = 3;
+
+/// Explicit policy / attach rejection code for exploratory-only multi-physics solvers that are
+/// NOT eligible for release-grade approval.
+pub const MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE: &str =
+    "MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND";
+
+/// Explicit policy rejection code when a FEM or multi-physics certificate lacks cryptographically
+/// coupled authoritative tessellation provenance (`ColdExternalHeuristic` or `None`) under any
+/// release-grade validation policy.
+pub const FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE: &str =
+    "FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE";
+
+/// Enumerates every user-reachable multi-physics FEM solver family in Hainbuch CAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MultiPhysicsSolverKind {
+    Thermal,
+    ThermoMechanical,
+    Modal,
+    Buckling,
+    Elastoplastic,
+    Nlgeom,
+    MultibodyContact,
+}
+
+/// Explicit release-governance eligibility tier for multi-physics FEM solvers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MultiPhysicsReleaseClassification {
+    /// Fully hardened pre-solve Schema v3 snapshot, discrete volume/BC, and result-payload binding.
+    ReleaseBindable,
+    /// Exploratory engineering screening only — NEVER eligible for release approval.
+    ExploratoryNotReleaseBound,
+}
+
+impl MultiPhysicsSolverKind {
+    /// Returns `true` ONLY for the fully hardened, snapshot-bound, evidence-gated solvers
+    /// (`Thermal`, `ThermoMechanical`, `Modal`, `Buckling`). Explicitly `false` for non-release-grade
+    /// exploratory solvers (`Elastoplastic`, `Nlgeom`, `MultibodyContact`).
+    pub const fn release_binding_supported(self) -> bool {
+        matches!(
+            self,
+            Self::Thermal | Self::ThermoMechanical | Self::Modal | Self::Buckling
+        )
+    }
+
+    pub const fn release_classification(self) -> MultiPhysicsReleaseClassification {
+        if self.release_binding_supported() {
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        } else {
+            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Thermal => "Thermal",
+            Self::ThermoMechanical => "ThermoMechanical",
+            Self::Modal => "Modal",
+            Self::Buckling => "Buckling",
+            Self::Elastoplastic => "Elastoplastic",
+            Self::Nlgeom => "Nlgeom",
+            Self::MultibodyContact => "MultibodyContact",
+        }
+    }
+}
+
+/// Typed configuration for snapshot-bound 3D steady-state thermal conduction FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalFemConfig {
+    pub base: FemConfig,
+    pub hot_temp_c: f64,
+    pub cold_temp_c: f64,
+    pub conductivity_w_mk: f64,
+    #[serde(default)]
+    pub internal_heat_w_m3: f64,
+}
+
+impl ThermalFemConfig {
+    pub fn from_fem_config(
+        base: FemConfig,
+        hot_temp_c: f64,
+        cold_temp_c: f64,
+        conductivity_w_mk: f64,
+    ) -> Self {
+        Self {
+            base,
+            hot_temp_c,
+            cold_temp_c,
+            conductivity_w_mk,
+            internal_heat_w_m3: 0.0,
+        }
+    }
+}
+
+/// Typed configuration for snapshot-bound coupled 3D thermo-mechanical FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermoMechanicalFemConfig {
+    pub base: FemConfig,
+    pub hot_temp_c: f64,
+    pub cold_temp_c: f64,
+    pub ref_temp_c: f64,
+    pub conductivity_w_mk: f64,
+    pub alpha_per_k: f64,
+    #[serde(default)]
+    pub internal_heat_w_m3: f64,
+}
+
+impl ThermoMechanicalFemConfig {
+    pub fn from_fem_config(
+        base: FemConfig,
+        hot_temp_c: f64,
+        cold_temp_c: f64,
+        ref_temp_c: f64,
+        conductivity_w_mk: f64,
+        alpha_per_k: f64,
+    ) -> Self {
+        Self {
+            base,
+            hot_temp_c,
+            cold_temp_c,
+            ref_temp_c,
+            conductivity_w_mk,
+            alpha_per_k,
+            internal_heat_w_m3: 0.0,
+        }
+    }
+}
+
+/// Typed configuration for snapshot-bound 3D linear modal / natural frequency FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalFemConfig {
+    pub base: FemConfig,
+    pub num_modes: usize,
+}
+
+impl ModalFemConfig {
+    pub fn from_fem_config(base: FemConfig, num_modes: usize) -> Self {
+        Self { base, num_modes }
+    }
+}
+
+/// Typed configuration for snapshot-bound 3D linear eigenvalue buckling FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucklingFemConfig {
+    pub base: FemConfig,
+    pub num_modes: usize,
+}
+
+impl BucklingFemConfig {
+    pub fn from_fem_config(base: FemConfig, num_modes: usize) -> Self {
+        Self { base, num_modes }
+    }
+}
+
+/// Shared, versioned, fail-closed Schema v3 cryptographic integrity & provenance certificate for
+/// multi-physics FEM solves (`Thermal`, `ThermoMechanical`, `Modal`, `Buckling`, and explicit
+/// non-release-grade exploratory tagging for `Elastoplastic`, `Nlgeom`, `MultibodyContact`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiPhysicsIntegrityCertificate {
+    /// Certificate schema version (`< 3` rejected fail-closed).
+    #[serde(default)]
+    pub schema_version: u32,
+    pub solver_kind: MultiPhysicsSolverKind,
+    /// `true` ONLY for release-bindable solvers (`Thermal`, `ThermoMechanical`, `Modal`, `Buckling`).
+    /// Explicitly `false` for exploratory-only solvers (`Elastoplastic`, `Nlgeom`, `MultibodyContact`).
+    pub release_binding_supported: bool,
+    pub release_classification: MultiPhysicsReleaseClassification,
+    pub engine_version: String,
+    pub occt_version: String,
+    pub mesher_used: String,
+    /// Pre-solve authoritative `PartDocument` + `RebuildOutput` revision hash (`None` for unbound
+    /// exploratory runs; mandatory `Some(...)` for Evidence Graph attachment & release gates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
+    /// Deterministic v3 canonical OCCT B-Rep solid SHA-256.
+    #[serde(default)]
+    pub brep_solid_sha256: String,
+    /// Deterministic v2 full `f64` surface mesh coordinates/indices/topology + mass properties SHA-256.
+    #[serde(default)]
+    pub geometry_mesh_sha256: String,
+    /// Deterministic v2 material constants SHA-256 (`E`, `nu`, `Sy`, `rho`, `alpha`, `k`).
+    #[serde(default)]
+    pub material_fingerprint_sha256: String,
+    /// Deterministic v2 TNP registry SHA-256.
+    #[serde(default)]
+    pub tnp_registry_sha256: String,
+    /// Deterministic v3 SHA-256 binding ALL solver/BC/load/thermal/mode parameters
+    /// (`t_hot_c`, `t_cold_c`, `k_w_mk`, `t_ref_c`, `alpha_per_k`, `num_modes`, `force_n`,
+    /// `fixed_side`/`load_side`, resolved face IDs, `mesh_resolution_mm`, `mesher`).
+    #[serde(default)]
+    pub physics_config_sha256: String,
+    /// Deterministic v3 SHA-256 of the actual solved 3D volume mesh nodes & connectivity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrete_volume_mesh_sha256: Option<String>,
+    /// Deterministic v3 SHA-256 of the actual resolved discrete BCs (fixed DOFs/temps, loads, fluxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrete_bc_sha256: Option<String>,
+    /// Cryptographic SHA-256 digest over the actual solved scalar, modal, and field outputs so ANY
+    /// post-solve tampering with temperatures, stresses, frequencies, or buckling load factors invalidates the seal.
+    #[serde(default)]
+    pub result_payload_sha256: String,
+    /// Strictly capped at software numerical level (`ValidationLevel::NumericalSimulation`);
+    /// NEVER self-promoted to `PhysicallyValidated` without calibrated Pillar-3 lab sign-off.
+    pub validation_level: crate::evidence::ValidationLevel,
+    /// Verified B-Rep-to-mesh provenance trust tier (`AuthoritativeCoupled` required for
+    /// release-grade certification; `ColdExternalHeuristic` or `None` is exploratory only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_trust: Option<MeshProvenanceTrust>,
+    /// Canonical SHA-256 sealing EVERY field of this certificate.
+    #[serde(default)]
+    pub certificate_sha256: String,
+}
+
+/// Detailed Pillar 1 integrity verification report for a multi-physics FEM result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiPhysicsIntegrityReport {
+    pub valid: bool,
+    pub schema_version: u32,
+    pub solver_kind: Option<MultiPhysicsSolverKind>,
+    pub release_binding_supported: bool,
+    pub release_classification: MultiPhysicsReleaseClassification,
+    pub document_bound: bool,
+    pub model_hash: Option<String>,
+    pub validation_level: Option<crate::evidence::ValidationLevel>,
+    pub errors: Vec<String>,
+}
+
+/// Explicit non-release-grade exploratory wrapper for `Elastoplastic`, `Nlgeom`, and
+/// `MultibodyContact` / N-body contact results, disclosing `release_grade = false` and
+/// [`MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound`] without altering legacy
+/// solver return types.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExploratoryMultiPhysicsResult<T> {
+    pub result: T,
+    pub certificate: MultiPhysicsIntegrityCertificate,
+    pub release_grade: bool,
+    pub release_classification: MultiPhysicsReleaseClassification,
+    pub release_block_reason_code: String,
+    pub externally_physically_validated: bool,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PreSolveMultiPhysicsProof {
+    model_hash: Option<String>,
+    brep_solid_sha256: String,
+    geometry_mesh_sha256: String,
+    material_fingerprint_sha256: String,
+    tnp_registry_sha256: String,
+    physics_config_sha256: String,
+    provenance_trust: Option<MeshProvenanceTrust>,
+}
+
+fn norm_f64_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding all thermal solver & boundary
+/// parameters (`hot_temp_c`, `cold_temp_c`, `conductivity_w_mk`, `internal_heat_w_m3`, sides,
+/// resolved face IDs, TNP refs, `grid_resolution`, `mesh_resolution_mm`, `mesher`, `material`).
+pub fn compute_thermal_physics_config_fingerprint_v3(
+    config: &ThermalFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    if !config.hot_temp_c.is_finite()
+        || !config.cold_temp_c.is_finite()
+        || !config.conductivity_w_mk.is_finite()
+        || config.conductivity_w_mk <= 0.0
+        || !config.internal_heat_w_m3.is_finite()
+    {
+        return Err(
+            "Ungueltige oder nicht-endliche ThermalFemConfig-Parameter (T_hot, T_cold, k, q_dot)."
+                .into(),
+        );
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in ThermalFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        hot_temp_c: f64,
+        cold_temp_c: f64,
+        conductivity_w_mk: f64,
+        internal_heat_w_m3: f64,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::Thermal,
+        base_bc_sha256: &bc_sha,
+        hot_temp_c: norm_f64_zero(config.hot_temp_c),
+        cold_temp_c: norm_f64_zero(config.cold_temp_c),
+        conductivity_w_mk: norm_f64_zero(config.conductivity_w_mk),
+        internal_heat_w_m3: norm_f64_zero(config.internal_heat_w_m3),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(384);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Thermal-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding all coupled thermo-mechanical solver,
+/// thermal, expansion, material, load, and boundary parameters.
+pub fn compute_thermomechanical_physics_config_fingerprint_v3(
+    config: &ThermoMechanicalFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    if !config.hot_temp_c.is_finite()
+        || !config.cold_temp_c.is_finite()
+        || !config.ref_temp_c.is_finite()
+        || !config.conductivity_w_mk.is_finite()
+        || config.conductivity_w_mk <= 0.0
+        || !config.alpha_per_k.is_finite()
+        || config.alpha_per_k < 0.0
+        || !config.internal_heat_w_m3.is_finite()
+    {
+        return Err(
+            "Ungueltige oder nicht-endliche ThermoMechanicalFemConfig-Parameter (T_hot, T_cold, T_ref, k, alpha, q_dot)."
+                .into(),
+        );
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in ThermoMechanicalFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        hot_temp_c: f64,
+        cold_temp_c: f64,
+        ref_temp_c: f64,
+        conductivity_w_mk: f64,
+        alpha_per_k: f64,
+        internal_heat_w_m3: f64,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::ThermoMechanical,
+        base_bc_sha256: &bc_sha,
+        hot_temp_c: norm_f64_zero(config.hot_temp_c),
+        cold_temp_c: norm_f64_zero(config.cold_temp_c),
+        ref_temp_c: norm_f64_zero(config.ref_temp_c),
+        conductivity_w_mk: norm_f64_zero(config.conductivity_w_mk),
+        alpha_per_k: norm_f64_zero(config.alpha_per_k),
+        internal_heat_w_m3: norm_f64_zero(config.internal_heat_w_m3),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(448);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("ThermoMechanical-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding all modal solver parameters
+/// (`num_modes`, `material` incl. `E`, `nu`, `density`, `fixed_side`, resolved fixed face IDs,
+/// TNP refs, `grid_resolution`, `mesh_resolution_mm`, `mesher`).
+pub fn compute_modal_physics_config_fingerprint_v3(
+    config: &ModalFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    if config.num_modes == 0 {
+        return Err("ModalFemConfig.num_modes muss >= 1 sein.".into());
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in ModalFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        num_modes: usize,
+        effective_num_modes: usize,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::Modal,
+        base_bc_sha256: &bc_sha,
+        num_modes: config.num_modes,
+        effective_num_modes: config.num_modes.clamp(1, 6),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(320);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Modal-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding all linear eigenvalue buckling
+/// parameters (`num_modes`, `force_n`, `material` incl. `E`/`nu`, `fixed_side`/`load_side`,
+/// resolved face IDs, TNP refs, `grid_resolution`, `mesh_resolution_mm`, `mesher`).
+pub fn compute_buckling_physics_config_fingerprint_v3(
+    config: &BucklingFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    if config.num_modes == 0 {
+        return Err("BucklingFemConfig.num_modes muss >= 1 sein.".into());
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in BucklingFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        num_modes: usize,
+        effective_num_modes: usize,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::Buckling,
+        base_bc_sha256: &bc_sha,
+        num_modes: config.num_modes,
+        effective_num_modes: config.num_modes.clamp(1, 6),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(320);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Buckling-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete thermal BCs right before assembly/solve.
+pub fn compute_thermal_discrete_bc_fingerprint_v3(
+    dirichlet_bcs: &[crate::fem_physics::ThermalDirichletBc],
+    convection_bcs: &[crate::fem_physics::ThermalConvectionBc],
+    heat_flux_bcs: &[crate::fem_physics::ThermalHeatFluxBc],
+    conductivity_w_mk: f64,
+    internal_heat_w_m3: f64,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"hainbuch-thermal-discrete-bc-v3\0");
+    push_f64_canonical(&mut buf, conductivity_w_mk, "thermal.conductivity_w_mk")?;
+    push_f64_canonical(&mut buf, internal_heat_w_m3, "thermal.internal_heat_w_m3")?;
+    buf.extend_from_slice(&(dirichlet_bcs.len() as u64).to_le_bytes());
+    for bc in dirichlet_bcs {
+        push_f64_canonical(
+            &mut buf,
+            bc.temperature_c,
+            "thermal.dirichlet.temperature_c",
+        )?;
+        let mut sorted = bc.node_indices.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+        for nid in sorted {
+            buf.extend_from_slice(&(nid as u64).to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(&(convection_bcs.len() as u64).to_le_bytes());
+    for cb in convection_bcs {
+        push_f64_canonical(&mut buf, cb.h_w_m2k, "thermal.conv.h_w_m2k")?;
+        push_f64_canonical(&mut buf, cb.t_ambient_c, "thermal.conv.t_ambient_c")?;
+        buf.extend_from_slice(&(cb.surface_tris.len() as u64).to_le_bytes());
+        for tri in &cb.surface_tris {
+            for &nid in tri {
+                buf.extend_from_slice(&(nid as u64).to_le_bytes());
+            }
+        }
+    }
+    buf.extend_from_slice(&(heat_flux_bcs.len() as u64).to_le_bytes());
+    for hb in heat_flux_bcs {
+        push_f64_canonical(&mut buf, hb.flux_w_m2, "thermal.flux.flux_w_m2")?;
+        buf.extend_from_slice(&(hb.surface_tris.len() as u64).to_le_bytes());
+        for tri in &hb.surface_tris {
+            for &nid in tri {
+                buf.extend_from_slice(&(nid as u64).to_le_bytes());
+            }
+        }
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete coupled thermo-mechanical BCs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_thermomechanical_discrete_bc_fingerprint_v3(
+    thermal_bc_sha256: &str,
+    n_dof: usize,
+    fixed_nodes: &[usize],
+    fixed_dofs: &[(usize, usize)],
+    nodal_forces_n: &[(usize, [f64; 3])],
+    ref_temp_c: f64,
+    alpha_per_k: f64,
+    youngs_modulus_mpa: f64,
+    poissons_ratio: f64,
+    yield_strength_mpa: f64,
+) -> Result<String, String> {
+    let mut fixed_mask = vec![false; n_dof];
+    for &nid in fixed_nodes {
+        if 3 * nid + 2 < n_dof {
+            fixed_mask[3 * nid] = true;
+            fixed_mask[3 * nid + 1] = true;
+            fixed_mask[3 * nid + 2] = true;
+        }
+    }
+    for &(nid, axis) in fixed_dofs {
+        if axis < 3 && 3 * nid + axis < n_dof {
+            fixed_mask[3 * nid + axis] = true;
+        }
+    }
+    let mut rhs = vec![0.0_f64; n_dof];
+    for &(nid, f) in nodal_forces_n {
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err("Nicht-endliche thermo-mechanische Knotenkraft.".into());
+            }
+            if 3 * nid + c < n_dof && !fixed_mask[3 * nid + c] {
+                rhs[3 * nid + c] += fc;
+            }
+        }
+    }
+    let mech_bc_sha = compute_discrete_bc_fingerprint_v3(&fixed_mask, &rhs)?;
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"hainbuch-thermomechanical-discrete-bc-v3\0");
+    push_len_prefixed_bytes(&mut buf, thermal_bc_sha256.as_bytes());
+    push_len_prefixed_bytes(&mut buf, mech_bc_sha.as_bytes());
+    push_f64_canonical(&mut buf, ref_temp_c, "tm.ref_temp_c")?;
+    push_f64_canonical(&mut buf, alpha_per_k, "tm.alpha_per_k")?;
+    push_f64_canonical(&mut buf, youngs_modulus_mpa, "tm.youngs_modulus_mpa")?;
+    push_f64_canonical(&mut buf, poissons_ratio, "tm.poissons_ratio")?;
+    push_f64_canonical(&mut buf, yield_strength_mpa, "tm.yield_strength_mpa")?;
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete modal BCs (fixed DOFs, lumped masses,
+/// elastic constants, density, and mode count).
+pub fn compute_modal_discrete_bc_fingerprint_v3(
+    fixed_dof: &[bool],
+    mass_diag: &[f64],
+    e_mpa: f64,
+    nu: f64,
+    rho_tonne_per_mm3: f64,
+    num_modes: usize,
+) -> Result<String, String> {
+    if fixed_dof.len() != mass_diag.len() {
+        return Err(format!(
+            "Inkonsistente Modal-BC-Laenge: fixed_dof={} vs mass_diag={}.",
+            fixed_dof.len(),
+            mass_diag.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity((128 + fixed_dof.len() * 9).min(16 * 1024 * 1024));
+    buf.extend_from_slice(b"hainbuch-modal-discrete-bc-v3\0");
+    push_f64_canonical(&mut buf, e_mpa, "modal.e_mpa")?;
+    push_f64_canonical(&mut buf, nu, "modal.nu")?;
+    push_f64_canonical(&mut buf, rho_tonne_per_mm3, "modal.rho_tonne_per_mm3")?;
+    buf.extend_from_slice(&(num_modes as u64).to_le_bytes());
+    buf.extend_from_slice(&(fixed_dof.len() as u64).to_le_bytes());
+    for &is_fix in fixed_dof {
+        buf.push(u8::from(is_fix));
+    }
+    for &m in mass_diag {
+        push_f64_canonical(&mut buf, m, "modal.mass_diag")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete linear buckling BCs (fixed DOFs,
+/// nodal load vector, elastic constants, and mode count).
+pub fn compute_buckling_discrete_bc_fingerprint_v3(
+    n_dof: usize,
+    fixed_nodes: &[usize],
+    nodal_forces_n: &[(usize, [f64; 3])],
+    e_mpa: f64,
+    nu: f64,
+    num_modes: usize,
+) -> Result<String, String> {
+    let mut fixed_mask = vec![false; n_dof];
+    for &nid in fixed_nodes {
+        if 3 * nid + 2 < n_dof {
+            fixed_mask[3 * nid] = true;
+            fixed_mask[3 * nid + 1] = true;
+            fixed_mask[3 * nid + 2] = true;
+        }
+    }
+    let mut rhs = vec![0.0_f64; n_dof];
+    for &(nid, f) in nodal_forces_n {
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err("Nicht-endliche Beul-Knotenkraft.".into());
+            }
+            if 3 * nid + c < n_dof && !fixed_mask[3 * nid + c] {
+                rhs[3 * nid + c] += fc;
+            }
+        }
+    }
+    let mech_bc_sha = compute_discrete_bc_fingerprint_v3(&fixed_mask, &rhs)?;
+    let mut buf = Vec::with_capacity(160);
+    buf.extend_from_slice(b"hainbuch-buckling-discrete-bc-v3\0");
+    push_len_prefixed_bytes(&mut buf, mech_bc_sha.as_bytes());
+    push_f64_canonical(&mut buf, e_mpa, "buckling.e_mpa")?;
+    push_f64_canonical(&mut buf, nu, "buckling.nu")?;
+    buf.extend_from_slice(&(num_modes as u64).to_le_bytes());
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of a
+/// [`crate::fem_physics::ThermalAnalysisResult`].
+pub fn compute_thermal_result_payload_sha256(
+    res: &crate::fem_physics::ThermalAnalysisResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(
+        (256 + res.temperatures_c.len() * 8 + res.element_flux_w_m2.len() * 24)
+            .min(16 * 1024 * 1024),
+    );
+    buf.extend_from_slice(b"hainbuch-thermal-result-payload-v3\0");
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    push_f64_canonical(&mut buf, res.min_temp_c, "thermal.min_temp_c")?;
+    push_f64_canonical(&mut buf, res.max_temp_c, "thermal.max_temp_c")?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_heat_flux_w_m2,
+        "thermal.max_heat_flux_w_m2",
+    )?;
+    push_f64_canonical(&mut buf, res.relative_residual, "thermal.relative_residual")?;
+    buf.extend_from_slice(&(res.applied_dirichlet_nodes as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.applied_convection_tris as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.applied_heat_flux_tris as u64).to_le_bytes());
+    push_f64_canonical(
+        &mut buf,
+        res.heat_balance_error_rel,
+        "thermal.heat_balance_error_rel",
+    )?;
+    buf.push(match res.balance_status {
+        crate::fem_physics::ThermalBalanceStatus::Balanced => 1,
+        crate::fem_physics::ThermalBalanceStatus::Warning => 2,
+        crate::fem_physics::ThermalBalanceStatus::Imbalanced => 3,
+    });
+    buf.push(u8::from(res.energy_balance_passed));
+    buf.extend_from_slice(&(res.temperatures_c.len() as u64).to_le_bytes());
+    for &t in &res.temperatures_c {
+        push_f64_canonical(&mut buf, t, "thermal.temperatures_c")?;
+    }
+    buf.extend_from_slice(&(res.element_flux_w_m2.len() as u64).to_le_bytes());
+    for q in &res.element_flux_w_m2 {
+        for &c in q {
+            push_f64_canonical(&mut buf, c, "thermal.element_flux_w_m2")?;
+        }
+    }
+    if let Some(ref q) = res.quality {
+        buf.push(1);
+        let q_json = serde_json::to_vec(q)
+            .map_err(|e| format!("Thermal-Quality-Serialisierung fehlgeschlagen: {e}"))?;
+        push_len_prefixed_bytes(&mut buf, &q_json);
+    } else {
+        buf.push(0);
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of a
+/// [`crate::fem_physics::ThermoMechanicalResult`].
+pub fn compute_thermomechanical_result_payload_sha256(
+    res: &crate::fem_physics::ThermoMechanicalResult,
+) -> Result<String, String> {
+    let thermal_payload_sha = compute_thermal_result_payload_sha256(&res.thermal)?;
+    let mut buf = Vec::with_capacity(
+        (256 + res.displacements_mm.len() * 24 + res.element_stress_voigt_mpa.len() * 56)
+            .min(16 * 1024 * 1024),
+    );
+    buf.extend_from_slice(b"hainbuch-thermomechanical-result-payload-v3\0");
+    push_len_prefixed_bytes(&mut buf, thermal_payload_sha.as_bytes());
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    push_f64_canonical(&mut buf, res.max_displacement_mm, "tm.max_displacement_mm")?;
+    push_f64_canonical(&mut buf, res.max_von_mises_mpa, "tm.max_von_mises_mpa")?;
+    push_f64_canonical(&mut buf, res.min_safety_factor, "tm.min_safety_factor")?;
+    push_f64_canonical(&mut buf, res.relative_residual, "tm.relative_residual")?;
+    push_f64_canonical(&mut buf, res.ref_temp_c, "tm.ref_temp_c")?;
+    push_f64_canonical(&mut buf, res.alpha_per_k, "tm.alpha_per_k")?;
+    buf.extend_from_slice(&(res.displacements_mm.len() as u64).to_le_bytes());
+    for u in &res.displacements_mm {
+        for &c in u {
+            push_f64_canonical(&mut buf, c, "tm.displacements_mm")?;
+        }
+    }
+    buf.extend_from_slice(&(res.element_stress_voigt_mpa.len() as u64).to_le_bytes());
+    for sig in &res.element_stress_voigt_mpa {
+        for &c in sig {
+            push_f64_canonical(&mut buf, c, "tm.element_stress_voigt_mpa")?;
+        }
+    }
+    buf.extend_from_slice(&(res.element_von_mises_mpa.len() as u64).to_le_bytes());
+    for &vm in &res.element_von_mises_mpa {
+        push_f64_canonical(&mut buf, vm, "tm.element_von_mises_mpa")?;
+    }
+    if let Some(ref q) = res.quality {
+        buf.push(1);
+        let q_json = serde_json::to_vec(q)
+            .map_err(|e| format!("ThermoMechanical-Quality-Serialisierung fehlgeschlagen: {e}"))?;
+        push_len_prefixed_bytes(&mut buf, &q_json);
+    } else {
+        buf.push(0);
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of a
+/// [`ModalAnalysisResult`].
+pub fn compute_modal_result_payload_sha256(res: &ModalAnalysisResult) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"hainbuch-modal-result-payload-v3\0");
+    let status_json = serde_json::to_vec(&res.status)
+        .map_err(|e| format!("Modal-Status-Serialisierung fehlgeschlagen: {e}"))?;
+    push_len_prefixed_bytes(&mut buf, &status_json);
+    push_len_prefixed_bytes(&mut buf, res.mesher_used.as_bytes());
+    buf.extend_from_slice(&(res.num_elements as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.num_nodes as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.modes.len() as u64).to_le_bytes());
+    for m in &res.modes {
+        buf.extend_from_slice(&(m.mode_index as u64).to_le_bytes());
+        push_f64_canonical(&mut buf, m.frequency_hz, "modal.mode.frequency_hz")?;
+        push_f64_canonical(&mut buf, m.omega_rad_s, "modal.mode.omega_rad_s")?;
+        buf.extend_from_slice(&(m.vertex_amplitudes.len() as u64).to_le_bytes());
+        for &amp in &m.vertex_amplitudes {
+            push_f32_canonical(&mut buf, amp, "modal.mode.vertex_amplitudes")?;
+        }
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of a
+/// [`crate::fem_physics::BucklingAnalysisResult`].
+pub fn compute_buckling_result_payload_sha256(
+    res: &crate::fem_physics::BucklingAnalysisResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"hainbuch-buckling-result-payload-v3\0");
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    push_f64_canonical(
+        &mut buf,
+        res.critical_load_factor,
+        "buckling.critical_load_factor",
+    )?;
+    buf.push(u8::from(res.buckling_safe));
+    push_f64_canonical(
+        &mut buf,
+        res.pre_buckling_max_disp_mm,
+        "buckling.pre_buckling_max_disp_mm",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_eigen_residual,
+        "buckling.max_eigen_residual",
+    )?;
+    buf.extend_from_slice(&(res.modes.len() as u64).to_le_bytes());
+    for m in &res.modes {
+        push_f64_canonical(&mut buf, m.load_factor, "buckling.mode.load_factor")?;
+        buf.extend_from_slice(&(m.mode_shape.len() as u64).to_le_bytes());
+        for &v in &m.mode_shape {
+            push_f64_canonical(&mut buf, v, "buckling.mode.mode_shape")?;
+        }
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic SHA-256 payload digest over an exploratory solver output (`Elastoplastic`,
+/// `Nlgeom`, `MultibodyContact`, `NBodyContact`).
+pub fn compute_exploratory_result_payload_sha256<T: Serialize>(
+    solver_kind: MultiPhysicsSolverKind,
+    result: &T,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Payload<'a, T: Serialize> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        result: &'a T,
+    }
+    let p = Payload {
+        schema: "hainbuch-exploratory-multiphysics-payload-v3",
+        solver_kind,
+        result,
+    };
+    let mut out = String::with_capacity(512);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&p)
+        .map_err(|e| format!("Exploratory-Payload-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_multiphysics_certificate_digest_v3(
+    schema_version: u32,
+    solver_kind: MultiPhysicsSolverKind,
+    release_binding_supported: bool,
+    release_classification: MultiPhysicsReleaseClassification,
+    engine_version: &str,
+    occt_version: &str,
+    mesher_used: &str,
+    model_hash: Option<&str>,
+    brep_solid_sha256: &str,
+    geometry_mesh_sha256: &str,
+    material_fingerprint_sha256: &str,
+    tnp_registry_sha256: &str,
+    physics_config_sha256: &str,
+    discrete_volume_mesh_sha256: Option<&str>,
+    discrete_bc_sha256: Option<&str>,
+    result_payload_sha256: &str,
+    validation_level: crate::evidence::ValidationLevel,
+    provenance_trust: Option<MeshProvenanceTrust>,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct CanonicalMpCert<'a> {
+        schema_version: u32,
+        solver_kind: MultiPhysicsSolverKind,
+        release_binding_supported: bool,
+        release_classification: MultiPhysicsReleaseClassification,
+        engine_version: &'a str,
+        occt_version: &'a str,
+        mesher_used: &'a str,
+        model_hash: Option<&'a str>,
+        brep_solid_sha256: &'a str,
+        geometry_mesh_sha256: &'a str,
+        material_fingerprint_sha256: &'a str,
+        tnp_registry_sha256: &'a str,
+        physics_config_sha256: &'a str,
+        discrete_volume_mesh_sha256: Option<&'a str>,
+        discrete_bc_sha256: Option<&'a str>,
+        result_payload_sha256: &'a str,
+        validation_level: crate::evidence::ValidationLevel,
+        provenance_trust: Option<MeshProvenanceTrust>,
+    }
+    let payload = CanonicalMpCert {
+        schema_version,
+        solver_kind,
+        release_binding_supported,
+        release_classification,
+        engine_version,
+        occt_version,
+        mesher_used,
+        model_hash,
+        brep_solid_sha256,
+        geometry_mesh_sha256,
+        material_fingerprint_sha256,
+        tnp_registry_sha256,
+        physics_config_sha256,
+        discrete_volume_mesh_sha256,
+        discrete_bc_sha256,
+        result_payload_sha256,
+        validation_level,
+        provenance_trust,
+    };
+    let mut out = String::with_capacity(896);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("MultiPhysics-Zertifikats-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_presolve_multiphysics_proof(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    material: MaterialKind,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    physics_config_sha256: String,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+) -> Result<PreSolveMultiPhysicsProof, String> {
+    let (actual_mp, provenance_trust) = verify_solid_matches_mesh_and_mass_props_with_trust(
+        solid,
+        mesh,
+        mass_props,
+        explicit_provenance,
+    )?;
+    let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
+    let geometry_mesh_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
+    let material_fingerprint_sha256 = compute_fem_material_fingerprint_v2(material)?;
+    let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(registry)?;
+
+    let model_hash = if let Some(b) = binding {
+        if !is_hex64(&b.model_hash) {
+            return Err(
+                "FemModelBindingContext enthaelt keinen gueltigen 64-Hex model_hash.".into(),
+            );
+        }
+        if b.brep_solid_sha256 != brep_solid_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.brep_solid_sha256 stimmt nicht mit dem uebergebenen BrepSolid ueberein."
+                    .into(),
+            );
+        }
+        if b.geometry_sha256 != geometry_mesh_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.geometry_sha256 stimmt nicht mit Mesh/MassProperties ueberein."
+                    .into(),
+            );
+        }
+        if b.material_sha256 != material_fingerprint_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.material_sha256 stimmt nicht mit dem Werkstoff ueberein."
+                    .into(),
+            );
+        }
+        if b.tnp_registry_sha256 != tnp_registry_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.tnp_registry_sha256 stimmt nicht mit dem TnpRegistry ueberein."
+                    .into(),
+            );
+        }
+        if b.provenance_trust != provenance_trust {
+            return Err(format!(
+                "Pre-Solve-Bindungsfehler: MultiPhysics-Provenienz-Vertrauensstufe weicht ab (binding={:?}, live={:?}).",
+                b.provenance_trust, provenance_trust
+            ));
+        }
+        Some(b.model_hash.clone())
+    } else {
+        None
+    };
+
+    Ok(PreSolveMultiPhysicsProof {
+        model_hash,
+        brep_solid_sha256,
+        geometry_mesh_sha256,
+        material_fingerprint_sha256,
+        tnp_registry_sha256,
+        physics_config_sha256,
+        provenance_trust: Some(provenance_trust),
+    })
+}
+
+fn seal_multiphysics_certificate(
+    solver_kind: MultiPhysicsSolverKind,
+    mesher_used: impl Into<String>,
+    proof: PreSolveMultiPhysicsProof,
+    discrete: Option<DiscreteSolveProof>,
+    result_payload_sha256: String,
+) -> Result<MultiPhysicsIntegrityCertificate, String> {
+    let release_binding_supported = solver_kind.release_binding_supported();
+    let release_classification = solver_kind.release_classification();
+    let validation_level = crate::evidence::ValidationLevel::NumericalSimulation;
+    let engine_version = env!("CARGO_PKG_VERSION").to_string();
+    let occt_version = hainbuch_kernel::occt_version().to_string();
+    let mesher_used = mesher_used.into();
+    let (discrete_volume_mesh_sha256, discrete_bc_sha256) = match discrete {
+        Some(d) => (Some(d.volume_mesh_sha256), Some(d.discrete_bc_sha256)),
+        None => (None, None),
+    };
+    let certificate_sha256 = compute_multiphysics_certificate_digest_v3(
+        MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION,
+        solver_kind,
+        release_binding_supported,
+        release_classification,
+        &engine_version,
+        &occt_version,
+        &mesher_used,
+        proof.model_hash.as_deref(),
+        &proof.brep_solid_sha256,
+        &proof.geometry_mesh_sha256,
+        &proof.material_fingerprint_sha256,
+        &proof.tnp_registry_sha256,
+        &proof.physics_config_sha256,
+        discrete_volume_mesh_sha256.as_deref(),
+        discrete_bc_sha256.as_deref(),
+        &result_payload_sha256,
+        validation_level,
+        proof.provenance_trust,
+    )?;
+    Ok(MultiPhysicsIntegrityCertificate {
+        schema_version: MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION,
+        solver_kind,
+        release_binding_supported,
+        release_classification,
+        engine_version,
+        occt_version,
+        mesher_used,
+        model_hash: proof.model_hash,
+        brep_solid_sha256: proof.brep_solid_sha256,
+        geometry_mesh_sha256: proof.geometry_mesh_sha256,
+        material_fingerprint_sha256: proof.material_fingerprint_sha256,
+        tnp_registry_sha256: proof.tnp_registry_sha256,
+        physics_config_sha256: proof.physics_config_sha256,
+        discrete_volume_mesh_sha256,
+        discrete_bc_sha256,
+        result_payload_sha256,
+        validation_level,
+        provenance_trust: proof.provenance_trust,
+        certificate_sha256,
+    })
+}
+
+/// Core fail-closed Pillar 1 verifier shared across all multi-physics result types and
+/// `EngineeringEvidenceGraph`.
+pub fn verify_multiphysics_certificate_core(
+    cert_opt: Option<&MultiPhysicsIntegrityCertificate>,
+    expected_solver_kind: MultiPhysicsSolverKind,
+    live_payload_sha: Result<String, String>,
+    require_discrete_digests: bool,
+) -> MultiPhysicsIntegrityReport {
+    let mut errors = Vec::new();
+    let Some(cert) = cert_opt else {
+        return MultiPhysicsIntegrityReport {
+            valid: false,
+            schema_version: 0,
+            solver_kind: None,
+            release_binding_supported: false,
+            release_classification: MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound,
+            document_bound: false,
+            model_hash: None,
+            validation_level: None,
+            errors: vec!["MultiPhysicsIntegrityCertificate fehlt.".into()],
+        };
+    };
+
+    if cert.schema_version < MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION {
+        errors.push(format!(
+            "Veraltetes MultiPhysicsIntegrityCertificate Schema v{} abgelehnt (erforderlich >= v{}).",
+            cert.schema_version, MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION
+        ));
+    }
+    if cert.solver_kind != expected_solver_kind {
+        errors.push(format!(
+            "MultiPhysics-Solver-Typ-Mismatch: Zertifikat={:?}, erwartet={:?} (Cross-Kind-Swap blockiert).",
+            cert.solver_kind, expected_solver_kind
+        ));
+    }
+    if cert.release_binding_supported != cert.solver_kind.release_binding_supported() {
+        errors.push(format!(
+            "Manipuliertes release_binding_supported={} fuer Solver {:?} (erwartet {}).",
+            cert.release_binding_supported,
+            cert.solver_kind,
+            cert.solver_kind.release_binding_supported()
+        ));
+    }
+    if cert.release_classification != cert.solver_kind.release_classification() {
+        errors.push(format!(
+            "Manipulierte release_classification={:?} fuer Solver {:?} (erwartet {:?}).",
+            cert.release_classification,
+            cert.solver_kind,
+            cert.solver_kind.release_classification()
+        ));
+    }
+    if cert.validation_level > crate::evidence::ValidationLevel::NumericalSimulation {
+        errors.push(format!(
+            "Unzulaessige Selbst-Promotion von validation_level={:?} im Software-FEM-Zertifikat (maximal NumericalSimulation ohne Pillar-3 Laborzertifikat).",
+            cert.validation_level
+        ));
+    }
+    if cert.engine_version.trim().is_empty() {
+        errors.push("MultiPhysicsIntegrityCertificate.engine_version ist leer.".into());
+    }
+    if cert.occt_version.trim().is_empty() {
+        errors.push("MultiPhysicsIntegrityCertificate.occt_version ist leer.".into());
+    }
+    if cert.mesher_used.trim().is_empty() {
+        errors.push("MultiPhysicsIntegrityCertificate.mesher_used ist leer.".into());
+    }
+    if let Some(ref mh) = cert.model_hash {
+        if !is_hex64(mh) {
+            errors.push("Ungueltiger model_hash (erwartet 64 Hex-Zeichen).".into());
+        }
+    }
+    if !is_hex64(&cert.brep_solid_sha256) {
+        errors.push("Ungueltiger brep_solid_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if !is_hex64(&cert.geometry_mesh_sha256) {
+        errors.push("Ungueltiger geometry_mesh_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if !is_hex64(&cert.material_fingerprint_sha256) {
+        errors.push("Ungueltiger material_fingerprint_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if !is_hex64(&cert.tnp_registry_sha256) {
+        errors.push("Ungueltiger tnp_registry_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if !is_hex64(&cert.physics_config_sha256) {
+        errors.push("Ungueltiger physics_config_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if let Some(ref vmh) = cert.discrete_volume_mesh_sha256 {
+        if !is_hex64(vmh) {
+            errors
+                .push("Ungueltiger discrete_volume_mesh_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+    } else if require_discrete_digests {
+        errors
+            .push("Fehlender discrete_volume_mesh_sha256 bei gueltigem MultiPhysics-Solve.".into());
+    }
+    if let Some(ref dbh) = cert.discrete_bc_sha256 {
+        if !is_hex64(dbh) {
+            errors.push("Ungueltiger discrete_bc_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+    } else if require_discrete_digests {
+        errors.push("Fehlender discrete_bc_sha256 bei gueltigem MultiPhysics-Solve.".into());
+    }
+    if !is_hex64(&cert.result_payload_sha256) {
+        errors.push("Ungueltiger result_payload_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+    if !is_hex64(&cert.certificate_sha256) {
+        errors.push("Ungueltiger certificate_sha256 (erwartet 64 Hex-Zeichen).".into());
+    }
+
+    match live_payload_sha {
+        Ok(live) => {
+            if live != cert.result_payload_sha256 {
+                errors.push(
+                    "Ergebnis-Payload-Hash (result_payload_sha256) stimmt nicht ueberein (Manipulation von Temperaturen, Spannungen, Frequenzen oder Beullastfaktoren erkannt)."
+                        .into(),
+                );
+            }
+        }
+        Err(e) => errors.push(e),
+    }
+
+    if cert.schema_version >= MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION {
+        match compute_multiphysics_certificate_digest_v3(
+            cert.schema_version,
+            cert.solver_kind,
+            cert.release_binding_supported,
+            cert.release_classification,
+            &cert.engine_version,
+            &cert.occt_version,
+            &cert.mesher_used,
+            cert.model_hash.as_deref(),
+            &cert.brep_solid_sha256,
+            &cert.geometry_mesh_sha256,
+            &cert.material_fingerprint_sha256,
+            &cert.tnp_registry_sha256,
+            &cert.physics_config_sha256,
+            cert.discrete_volume_mesh_sha256.as_deref(),
+            cert.discrete_bc_sha256.as_deref(),
+            &cert.result_payload_sha256,
+            cert.validation_level,
+            cert.provenance_trust,
+        ) {
+            Ok(expected_cert) => {
+                if expected_cert != cert.certificate_sha256 {
+                    errors.push(
+                        "Kryptografischer MultiPhysics-Zertifikatshash (certificate_sha256) stimmt nicht ueberein (Manipulation erkannt)."
+                            .into(),
+                    );
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+
+    MultiPhysicsIntegrityReport {
+        valid: errors.is_empty(),
+        schema_version: cert.schema_version,
+        solver_kind: Some(cert.solver_kind),
+        release_binding_supported: cert.release_binding_supported
+            && cert.solver_kind.release_binding_supported(),
+        release_classification: cert.solver_kind.release_classification(),
+        document_bound: cert.model_hash.is_some(),
+        model_hash: cert.model_hash.clone(),
+        validation_level: Some(cert.validation_level),
+        errors,
+    }
+}
+
+/// Verifies a [`MultiPhysicsIntegrityCertificate`] against a live [`FemModelBindingContext`] and
+/// expected `physics_config_sha256`. Fails closed on exploratory-only solvers, missing/legacy
+/// certificates, cross-kind swaps, unbound solves, foreign/stale models, material drift, TNP
+/// drift, or physics/BC config mismatch.
+pub fn verify_multiphysics_certificate_against_binding(
+    cert_opt: Option<&MultiPhysicsIntegrityCertificate>,
+    expected_solver_kind: MultiPhysicsSolverKind,
+    live_payload_sha: Result<String, String>,
+    require_discrete_digests: bool,
+    expected_binding: &FemModelBindingContext,
+    expected_physics_config_sha256: Result<String, String>,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    let report = verify_multiphysics_certificate_core(
+        cert_opt,
+        expected_solver_kind,
+        live_payload_sha,
+        require_discrete_digests,
+    );
+    if !report.valid {
+        errs.extend(report.errors);
+    }
+    let Some(cert) = cert_opt else {
+        return Err(errs);
+    };
+    if !expected_solver_kind.release_binding_supported()
+        || !cert.release_binding_supported
+        || !cert.solver_kind.release_binding_supported()
+    {
+        errs.push(format!(
+            "{MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE}: Solver {:?} ist als ExploratoryNotReleaseBound eingestuft und darf nicht als freigabefaehige Evidenz gebunden werden.",
+            cert.solver_kind
+        ));
+    }
+    match cert.model_hash.as_deref() {
+        None => errs.push(
+            "MultiPhysics-Ergebnis wurde ohne Pre-Solve-Dokumentbindung erzeugt (model_hash fehlt) — Evidence-Bindung blockiert."
+                .into(),
+        ),
+        Some(actual_rev) if actual_rev != expected_binding.model_hash => errs.push(format!(
+            "Modellrevisions-Mismatch: MultiPhysics-Ergebnis gehoert zu Revision '{}', aktives Modell hat Revision '{}'.",
+            &actual_rev[..actual_rev.len().min(16)],
+            &expected_binding.model_hash[..expected_binding.model_hash.len().min(16)]
+        )),
+        Some(_) => {}
+    }
+    if cert.brep_solid_sha256 != expected_binding.brep_solid_sha256 {
+        errs.push(
+            "B-Rep-Solid-Bindungs-Mismatch: Geloester OCCT-BrepSolid stimmt nicht mit dem aktuellen Modell-Solid ueberein."
+                .into(),
+        );
+    }
+    if cert.geometry_mesh_sha256 != expected_binding.geometry_sha256 {
+        errs.push(
+            "Geometrie-/Mesh-Bindungs-Mismatch: Geloester Oberflaechen-Mesh/MassProperties-Hash stimmt nicht mit dem aktuellen Modell ueberein."
+                .into(),
+        );
+    }
+    if cert.material_fingerprint_sha256 != expected_binding.material_sha256 {
+        errs.push(
+            "Werkstoff-Bindungs-Mismatch: Werkstoff-Fingerprint (E, nu, Sy, rho, alpha, k) stimmt nicht mit dem aktuellen PartDocument ueberein."
+                .into(),
+        );
+    }
+    if cert.tnp_registry_sha256 != expected_binding.tnp_registry_sha256 {
+        errs.push(
+            "TNP-Provenienz-Mismatch: TNP-Registry-Hash stimmt nicht mit dem aktuellen Rebuild ueberein."
+                .into(),
+        );
+    }
+    if cert.provenance_trust != Some(expected_binding.provenance_trust) {
+        errs.push(format!(
+            "MultiPhysics-Provenienz-Vertrauensstufe-Mismatch: Zertifikat={:?}, erwartetes Modell={:?}.",
+            cert.provenance_trust, expected_binding.provenance_trust
+        ));
+    }
+    match expected_physics_config_sha256 {
+        Ok(exp_cfg) => {
+            if cert.physics_config_sha256 != exp_cfg {
+                errs.push(
+                    "Physik-/Randbedingungs-Konfigurations-Mismatch: physics_config_sha256 stimmt nicht mit den erwarteten Solver-/BC-/Last-/Thermik-/Moden-Parametern ueberein."
+                        .into(),
+                );
+            }
+        }
+        Err(e) => errs.push(format!(
+            "Erwartete MultiPhysics-Konfiguration konnte nicht gehasht werden: {e}"
+        )),
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+pub fn verify_thermal_result_integrity_detailed(
+    res: &crate::fem_physics::ThermalAnalysisResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::Thermal,
+        compute_thermal_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_thermal_result_model_binding(
+    res: &crate::fem_physics::ThermalAnalysisResult,
+    expected_binding: &FemModelBindingContext,
+    expected_config: &ThermalFemConfig,
+    expected_mesh: &RenderMesh,
+    expected_mass_props: &MassProperties,
+    expected_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<(), Vec<String>> {
+    verify_multiphysics_certificate_against_binding(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::Thermal,
+        compute_thermal_result_payload_sha256(res),
+        true,
+        expected_binding,
+        compute_thermal_physics_config_fingerprint_v3(
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        ),
+    )
+}
+
+pub fn verify_thermomechanical_result_integrity_detailed(
+    res: &crate::fem_physics::ThermoMechanicalResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::ThermoMechanical,
+        compute_thermomechanical_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_thermomechanical_result_model_binding(
+    res: &crate::fem_physics::ThermoMechanicalResult,
+    expected_binding: &FemModelBindingContext,
+    expected_config: &ThermoMechanicalFemConfig,
+    expected_mesh: &RenderMesh,
+    expected_mass_props: &MassProperties,
+    expected_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<(), Vec<String>> {
+    verify_multiphysics_certificate_against_binding(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::ThermoMechanical,
+        compute_thermomechanical_result_payload_sha256(res),
+        true,
+        expected_binding,
+        compute_thermomechanical_physics_config_fingerprint_v3(
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        ),
+    )
+}
+
+pub fn verify_buckling_result_integrity_detailed(
+    res: &crate::fem_physics::BucklingAnalysisResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::Buckling,
+        compute_buckling_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_buckling_result_model_binding(
+    res: &crate::fem_physics::BucklingAnalysisResult,
+    expected_binding: &FemModelBindingContext,
+    expected_config: &BucklingFemConfig,
+    expected_mesh: &RenderMesh,
+    expected_mass_props: &MassProperties,
+    expected_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<(), Vec<String>> {
+    verify_multiphysics_certificate_against_binding(
+        res.integrity.as_ref(),
+        MultiPhysicsSolverKind::Buckling,
+        compute_buckling_result_payload_sha256(res),
+        true,
+        expected_binding,
+        compute_buckling_physics_config_fingerprint_v3(
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1510,6 +2990,7 @@ impl FemResult {
         volume_mesh_sha256: Option<&str>,
         discrete_bc_sha256: Option<&str>,
         field_payload_sha256: &str,
+        provenance_trust: Option<MeshProvenanceTrust>,
     ) -> Result<String, String> {
         #[derive(Serialize)]
         struct CanonicalFemSealV3<'a> {
@@ -1525,6 +3006,7 @@ impl FemResult {
             volume_mesh_sha256: Option<&'a str>,
             discrete_bc_sha256: Option<&'a str>,
             field_payload_sha256: &'a str,
+            provenance_trust: Option<MeshProvenanceTrust>,
             status: FemStatus,
             mesher_used: &'a str,
             num_elements: usize,
@@ -1560,6 +3042,7 @@ impl FemResult {
             volume_mesh_sha256,
             discrete_bc_sha256,
             field_payload_sha256,
+            provenance_trust,
             status: self.status,
             mesher_used: &self.mesher_used,
             num_elements: self.num_elements,
@@ -1624,6 +3107,7 @@ impl FemResult {
             volume_mesh_sha256.as_deref(),
             discrete_bc_sha256.as_deref(),
             &field_payload_sha256,
+            Some(proof.provenance_trust),
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -1647,6 +3131,7 @@ impl FemResult {
             volume_mesh_sha256,
             discrete_bc_sha256,
             field_payload_sha256,
+            provenance_trust: Some(proof.provenance_trust),
             certificate_sha256,
         });
     }
@@ -1848,6 +3333,7 @@ impl FemResult {
                 cert.volume_mesh_sha256.as_deref(),
                 cert.discrete_bc_sha256.as_deref(),
                 &cert.field_payload_sha256,
+                cert.provenance_trust,
             ) {
                 Ok(expected_cert) => {
                     if expected_cert != cert.certificate_sha256 {
@@ -1998,6 +3484,12 @@ impl FemResult {
                 "TNP-Provenienz-Mismatch: Topologische Referenz-Registry beim Solve stimmt nicht mit dem aktuellen Rebuild ueberein."
                     .into(),
             );
+        }
+        if cert.provenance_trust != Some(expected_binding.provenance_trust) {
+            errs.push(format!(
+                "Provenienz-Vertrauensstufe-Mismatch: Zertifikat={:?}, erwartetes Modell={:?}.",
+                cert.provenance_trust, expected_binding.provenance_trust
+            ));
         }
         match compute_fem_bc_provenance_fingerprint_v2(
             expected_config,
@@ -2162,6 +3654,113 @@ pub struct ModalAnalysisResult {
     pub modes: Vec<ModalMode>,
     pub elapsed_ms: f64,
     pub warnings: Vec<String>,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<MultiPhysicsIntegrityCertificate>,
+}
+
+impl ModalAnalysisResult {
+    /// Pillar 1 verification: checks Schema v3 cryptographic seal, solver kind (`Modal`),
+    /// non-forged validation level, discrete volume/BC digests, and live result-payload SHA-256.
+    pub fn verify_integrity_detailed(&self) -> MultiPhysicsIntegrityReport {
+        verify_multiphysics_certificate_core(
+            self.integrity.as_ref(),
+            MultiPhysicsSolverKind::Modal,
+            compute_modal_result_payload_sha256(self),
+            self.status == FemStatus::Valid,
+        )
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 1b verification: verifies cryptographic integrity AND exact pre-solve binding
+    /// against `(expected_binding, expected_config, expected_mesh, expected_mass_props, expected_registry)`.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &FemModelBindingContext,
+        expected_config: &ModalFemConfig,
+        expected_mesh: &RenderMesh,
+        expected_mass_props: &MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        verify_multiphysics_certificate_against_binding(
+            self.integrity.as_ref(),
+            MultiPhysicsSolverKind::Modal,
+            compute_modal_result_payload_sha256(self),
+            self.status == FemStatus::Valid,
+            expected_binding,
+            compute_modal_physics_config_fingerprint_v3(
+                expected_config,
+                expected_mesh,
+                expected_mass_props,
+                expected_registry,
+            ),
+        )
+    }
+
+    /// Pillar 2 verification: internal numerical self-consistency (`FemStatus::Valid`, non-empty
+    /// mesh, positive finite monotonically ordered natural frequencies matching `omega = 2*pi*f`).
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.status != FemStatus::Valid {
+            errs.push(format!(
+                "Modalanalyse-Status ist {:?} (erforderlich Valid).",
+                self.status
+            ));
+        }
+        if self.num_elements == 0 || self.num_nodes == 0 {
+            errs.push(format!(
+                "Ungueltiges Modalnetz (num_elements={}, num_nodes={}).",
+                self.num_elements, self.num_nodes
+            ));
+        }
+        if self.modes.is_empty() {
+            errs.push("Keine Eigenmoden in ModalAnalysisResult vorhanden.".into());
+        }
+        for (idx, m) in self.modes.iter().enumerate() {
+            if !m.frequency_hz.is_finite() || m.frequency_hz <= 0.0 {
+                errs.push(format!(
+                    "Mode #{} hat ungueltige Eigenfrequenz ({} Hz).",
+                    idx + 1,
+                    m.frequency_hz
+                ));
+            }
+            let expected_omega = m.frequency_hz * std::f64::consts::TAU;
+            if !m.omega_rad_s.is_finite()
+                || (m.omega_rad_s - expected_omega).abs() > 1e-4 * expected_omega.abs().max(1.0)
+            {
+                errs.push(format!(
+                    "Mode #{} Kreisfrequenz omega={} stimmt nicht mit 2*pi*f={} ueberein.",
+                    idx + 1,
+                    m.omega_rad_s,
+                    expected_omega
+                ));
+            }
+            if m.vertex_amplitudes
+                .iter()
+                .any(|a| !a.is_finite() || *a < 0.0)
+            {
+                errs.push(format!(
+                    "Mode #{} enthaelt nicht-endliche oder negative Eigenform-Amplituden.",
+                    idx + 1
+                ));
+            }
+            if idx > 0 && m.frequency_hz + 1e-6 < self.modes[idx - 1].frequency_hz {
+                errs.push(format!(
+                    "Eigenfrequenzen sind nicht monoton aufsteigend sortiert (Mode {} < Mode {}).",
+                    idx + 1,
+                    idx
+                ));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 const HEX_CORNERS: [[f64; 3]; 8] = [
@@ -3545,6 +5144,68 @@ impl GmshStrategy {
     }
 }
 
+/// High-order Gmsh curved-element optimization profile used for quadratic (`order = 2`) Tet10 meshes.
+/// Strictly Netgen-free (uses Gmsh's built-in OptHom elastic + barrier untangler) so Debian/Ubuntu
+/// apt `gmsh` builds behave identically to macOS Homebrew and Windows builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GmshHighOrderProfile {
+    /// Linear (`order = 1`) meshing: no high-order curving directives emitted.
+    None,
+    /// Fast bounded elastic + barrier high-order Jacobian optimization (`HighOrderOptimize = 2`).
+    StandardElasticOpt,
+    /// Deeper bounded elastic + barrier high-order untangling retry when standard optimization
+    /// leaves residual curved inversions on tight small-radius fillets.
+    DeepElasticOpt,
+}
+
+impl GmshHighOrderProfile {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Linear",
+            Self::StandardElasticOpt => "HO-ElasticOpt(L1/P5/I25)",
+            Self::DeepElasticOpt => "HO-DeepElasticOpt(L2/P10/I50)",
+        }
+    }
+
+    fn geo_directives(self, strategy_already_sets_optimize: bool) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::StandardElasticOpt => {
+                if strategy_already_sets_optimize {
+                    "Mesh.HighOrderOptimize = 2;\n\
+                     Mesh.HighOrderNumLayers = 1;\n\
+                     Mesh.HighOrderPassMax = 5;\n\
+                     Mesh.HighOrderIterMax = 25;\n"
+                } else {
+                    "Mesh.Optimize = 1;\n\
+                     Mesh.HighOrderOptimize = 2;\n\
+                     Mesh.HighOrderNumLayers = 1;\n\
+                     Mesh.HighOrderPassMax = 5;\n\
+                     Mesh.HighOrderIterMax = 25;\n"
+                }
+            }
+            Self::DeepElasticOpt => {
+                if strategy_already_sets_optimize {
+                    "Mesh.OptimizeThreshold = 0.5;\n\
+                     Mesh.HighOrderOptimize = 2;\n\
+                     Mesh.HighOrderNumLayers = 2;\n\
+                     Mesh.HighOrderPassMax = 10;\n\
+                     Mesh.HighOrderIterMax = 50;\n\
+                     Mesh.HighOrderThresholdMin = 0.15;\n"
+                } else {
+                    "Mesh.Optimize = 1;\n\
+                     Mesh.OptimizeThreshold = 0.5;\n\
+                     Mesh.HighOrderOptimize = 2;\n\
+                     Mesh.HighOrderNumLayers = 2;\n\
+                     Mesh.HighOrderPassMax = 10;\n\
+                     Mesh.HighOrderIterMax = 50;\n\
+                     Mesh.HighOrderThresholdMin = 0.15;\n"
+                }
+            }
+        }
+    }
+}
+
 /// Builds a Gmsh `.geo` script enabling OpenCASCADE geometry healing (`OCCFixDegenerated`,
 /// `OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCAutoFix`, `OCCMakeSolids`, plus `OCCSewFaces`
 /// selectively in Stage 2) and curvature-adaptive sizing before merging the STEP solid, with
@@ -3557,6 +5218,20 @@ pub fn build_gmsh_healing_geo(
     base_clmax: f64,
     strategy: GmshStrategy,
 ) -> String {
+    build_gmsh_healing_geo_with_high_order(
+        step_path,
+        base_clmax,
+        strategy,
+        GmshHighOrderProfile::None,
+    )
+}
+
+fn build_gmsh_healing_geo_with_high_order(
+    step_path: &std::path::Path,
+    base_clmax: f64,
+    strategy: GmshStrategy,
+    ho_profile: GmshHighOrderProfile,
+) -> String {
     let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
     let min_ratio = match strategy {
         GmshStrategy::Stage1DelaunayOccAutoFix | GmshStrategy::Stage2HxtMeshAdapt => 0.25,
@@ -3565,58 +5240,64 @@ pub fn build_gmsh_healing_geo(
     };
     let min_size = (eff_clmax * min_ratio).max(1e-4);
     let escaped_step = escape_gmsh_geo_path(step_path);
-    let (occ_sew_faces, occ_make_solids, curvature_pts, strategy_opts) = match strategy {
-        GmshStrategy::Stage1DelaunayOccAutoFix => (
-            0,
-            1,
-            10,
-            format!(
-                "Mesh.Algorithm = 6;\n\
+    let (occ_sew_faces, occ_make_solids, curvature_pts, sets_optimize, strategy_opts) =
+        match strategy {
+            GmshStrategy::Stage1DelaunayOccAutoFix => (
+                0,
+                1,
+                10,
+                false,
+                format!(
+                    "Mesh.Algorithm = 6;\n\
                  Mesh.Algorithm3D = 1;\n\
                  Mesh.MeshSizeMin = {min_size:.6};\n\
                  Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+                ),
             ),
-        ),
-        GmshStrategy::Stage2HxtMeshAdapt => (
-            1,
-            1,
-            10,
-            format!(
-                "Geometry.Tolerance = 1e-4;\n\
+            GmshStrategy::Stage2HxtMeshAdapt => (
+                1,
+                1,
+                10,
+                false,
+                format!(
+                    "Geometry.Tolerance = 1e-4;\n\
                  Mesh.ToleranceEdgeLength = 0.05;\n\
                  Mesh.Algorithm = 1;\n\
                  Mesh.Algorithm3D = 10;\n\
                  Mesh.MeshSizeMin = {min_size:.6};\n\
                  Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+                ),
             ),
-        ),
-        GmshStrategy::Stage3DelaunayFine => (
-            0,
-            1,
-            12,
-            format!(
-                "Geometry.Tolerance = 1e-4;\n\
+            GmshStrategy::Stage3DelaunayFine => (
+                0,
+                1,
+                12,
+                true,
+                format!(
+                    "Geometry.Tolerance = 1e-4;\n\
                  Mesh.MeshSizeFactor = 0.65;\n\
                  Mesh.Optimize = 1;\n\
                  Mesh.Algorithm = 1;\n\
                  Mesh.Algorithm3D = 1;\n\
                  Mesh.MeshSizeMin = {min_size:.6};\n\
                  Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+                ),
             ),
-        ),
-        GmshStrategy::Stage4FineDelaunayRecovery => (
-            0,
-            0,
-            15,
-            format!(
-                "Mesh.Optimize = 1;\n\
+            GmshStrategy::Stage4FineDelaunayRecovery => (
+                0,
+                0,
+                15,
+                true,
+                format!(
+                    "Mesh.Optimize = 1;\n\
                  Mesh.Algorithm = 1;\n\
                  Mesh.Algorithm3D = 1;\n\
                  Mesh.MeshSizeMin = {min_size:.6};\n\
                  Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+                ),
             ),
-        ),
-    };
+        };
+    let ho_opts = ho_profile.geo_directives(sets_optimize);
     format!(
         "SetFactory(\"OpenCASCADE\");\n\
          General.NumThreads = 1;\n\
@@ -3629,6 +5310,7 @@ pub fn build_gmsh_healing_geo(
          Geometry.OCCMakeSolids = {occ_make_solids};\n\
          Mesh.MeshSizeFromCurvature = {curvature_pts};\n\
          {strategy_opts}\
+         {ho_opts}\
          Merge \"{escaped_step}\";\n\
          v() = Volume{{:}};\n\
          If (#v() == 0)\n\
@@ -3637,6 +5319,95 @@ pub fn build_gmsh_healing_geo(
            Volume(1) = {{1}};\n\
          EndIf\n"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gmsh_single_stage(
+    gmsh_bin: &Path,
+    step_path: &Path,
+    tmp_dir: &Path,
+    attempt_stem: &str,
+    base_clmax: f64,
+    strategy: GmshStrategy,
+    order: u8,
+    ho_profile: GmshHighOrderProfile,
+    timeout: Duration,
+    ctx: &crate::job::JobContext,
+) -> Result<(String, f64), String> {
+    if let Err(je) = ctx.check() {
+        return Err(format!("CANCELLED: {je}"));
+    }
+    let expected_etype = if order == 2 { 11 } else { 4 };
+    let geo_path = tmp_dir.join(format!("{attempt_stem}.geo"));
+    let msh_path = tmp_dir.join(format!("{attempt_stem}.msh"));
+    let geo_src =
+        build_gmsh_healing_geo_with_high_order(step_path, base_clmax, strategy, ho_profile);
+    std::fs::write(&geo_path, geo_src)
+        .map_err(|e| format!("{}: .geo write failed ({e})", strategy.label()))?;
+
+    let mut cmd = Command::new(gmsh_bin);
+    cmd.arg(&geo_path).arg("-3");
+    if order == 2 {
+        cmd.arg("-order").arg("2");
+    }
+    cmd.arg("-format")
+        .arg("msh2")
+        .arg("-v")
+        .arg("1")
+        .arg("-o")
+        .arg(&msh_path);
+
+    let output = run_command_with_timeout_ctx(cmd, timeout, ctx);
+    let _ = std::fs::remove_file(&geo_path);
+
+    match output {
+        Ok(out) if out.status.success() && msh_path.exists() => {
+            match std::fs::read_to_string(&msh_path) {
+                Ok(msh_txt) => {
+                    let _ = std::fs::remove_file(&msh_path);
+                    if msh2_has_volume_elements(&msh_txt, expected_etype) {
+                        let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
+                        Ok((msh_txt, eff_clmax))
+                    } else {
+                        let stderr_snippet =
+                            String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let reason = if stderr_snippet.is_empty() {
+                            "0 Volumenelemente erzeugt".to_string()
+                        } else {
+                            format!("0 Volumenelemente ({stderr_snippet})")
+                        };
+                        Err(format!(
+                            "{} [{}]: {reason}",
+                            strategy.label(),
+                            ho_profile.label()
+                        ))
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&msh_path);
+                    Err(format!(
+                        "{} [{}]: MSH-Lesefehler ({e})",
+                        strategy.label(),
+                        ho_profile.label()
+                    ))
+                }
+            }
+        }
+        Ok(out) => {
+            let _ = std::fs::remove_file(&msh_path);
+            let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "{} [{}]: exit {:?} ({stderr_snippet})",
+                strategy.label(),
+                ho_profile.label(),
+                out.status.code()
+            ))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&msh_path);
+            Err(format!("Gmsh-Aufruf fehlgeschlagen: {e}"))
+        }
+    }
 }
 
 /// Checks whether a Gmsh MSH2 text payload contains at least one 3D tetrahedral volume element
@@ -5134,12 +6905,672 @@ fn compute_moment_equilibrium_error_rel(
 /// node 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3).
 const TET10_EDGE_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (2, 3), (1, 3)];
 
+const TET10_CORNER_BARY: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+const TET10_DL: [[f64; 3]; 4] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
+
+/// Evaluates the quadratic Tet10 Jacobian determinant `det(J(L))` and Frobenius volume scale
+/// `(||J(L)||_F / sqrt(3))^3` at barycentric coordinates `l = [L0, L1, L2, L3]`.
+#[inline]
+fn tet10_jacobian_det_and_scale(pts: &[[f64; 3]; 10], l: [f64; 4]) -> (f64, f64) {
+    let mut jac = [[0.0_f64; 3]; 3];
+    for i in 0..4 {
+        let f = 4.0 * l[i] - 1.0;
+        for a in 0..3 {
+            let d_ia = f * TET10_DL[i][a];
+            jac[a][0] += d_ia * pts[i][0];
+            jac[a][1] += d_ia * pts[i][1];
+            jac[a][2] += d_ia * pts[i][2];
+        }
+    }
+    for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
+        let k = 4 + e_idx;
+        for a in 0..3 {
+            let d_ka = 4.0 * (l[eb] * TET10_DL[ea][a] + l[ea] * TET10_DL[eb][a]);
+            jac[a][0] += d_ka * pts[k][0];
+            jac[a][1] += d_ka * pts[k][1];
+            jac[a][2] += d_ka * pts[k][2];
+        }
+    }
+    let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+        - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+        + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+    let j_frob = (jac[0][0] * jac[0][0]
+        + jac[0][1] * jac[0][1]
+        + jac[0][2] * jac[0][2]
+        + jac[1][0] * jac[1][0]
+        + jac[1][1] * jac[1][1]
+        + jac[1][2] * jac[1][2]
+        + jac[2][0] * jac[2][0]
+        + jac[2][1] * jac[2][1]
+        + jac[2][2] * jac[2][2])
+        .sqrt();
+    let j_scale = (j_frob / 3.0_f64.sqrt()).powi(3);
+    (det, j_scale)
+}
+
+/// Summary of strict per-element linear + quadratic (4 Gauss points AND 4 corners) Jacobian audit
+/// over a 3D Tet10 mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tet10JacobianAuditSummary {
+    pub total_elements: usize,
+    pub inverted_linear_elements: usize,
+    pub inverted_gauss_elements: usize,
+    pub inverted_corner_elements: usize,
+    pub total_invalid_elements: usize,
+    pub min_linear_scaled_jacobian: f64,
+    pub min_quadratic_scaled_jacobian: f64,
+    pub volume_mm3: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tet10ElemAudit {
+    linear_ok: bool,
+    gauss_ok: bool,
+    corner_ok: bool,
+    lin_sj: f64,
+    min_quad_sj: f64,
+    elem_vol: f64,
+}
+
+impl Tet10ElemAudit {
+    #[inline]
+    fn is_valid(self) -> bool {
+        self.linear_ok && self.gauss_ok && self.corner_ok
+    }
+}
+
+fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
+    let sqrt5 = 5.0_f64.sqrt();
+    let alpha = (5.0 + 3.0 * sqrt5) / 20.0;
+    let beta = (5.0 - sqrt5) / 20.0;
+    let gp_l: [[f64; 4]; 4] = [
+        [alpha, beta, beta, beta],
+        [beta, alpha, beta, beta],
+        [beta, beta, alpha, beta],
+        [beta, beta, beta, alpha],
+    ];
+
+    let (lin_sj, _ar, _dih, lin_inv) =
+        crate::fem_direct::tet4_element_quality([pts[0], pts[1], pts[2], pts[3]]);
+    let e01 = [
+        pts[1][0] - pts[0][0],
+        pts[1][1] - pts[0][1],
+        pts[1][2] - pts[0][2],
+    ];
+    let e02 = [
+        pts[2][0] - pts[0][0],
+        pts[2][1] - pts[0][1],
+        pts[2][2] - pts[0][2],
+    ];
+    let e03 = [
+        pts[3][0] - pts[0][0],
+        pts[3][1] - pts[0][1],
+        pts[3][2] - pts[0][2],
+    ];
+    let det_lin = e01[0] * (e02[1] * e03[2] - e02[2] * e03[1])
+        - e01[1] * (e02[0] * e03[2] - e02[2] * e03[0])
+        + e01[2] * (e02[0] * e03[1] - e02[1] * e03[0]);
+    let linear_ok =
+        !lin_inv && lin_sj.is_finite() && lin_sj > 0.0 && det_lin.is_finite() && det_lin > 0.0;
+    let ref_sign = if det_lin.is_finite() && det_lin != 0.0 {
+        det_lin.signum()
+    } else {
+        1.0
+    };
+
+    let mut gauss_ok = true;
+    let mut corner_ok = true;
+    let mut first_gp_sign = 0.0_f64;
+    let mut min_quad_sj = 1.0_f64;
+    let mut elem_vol = 0.0_f64;
+
+    for (g_idx, &l) in gp_l.iter().enumerate() {
+        let (det, j_scale) = tet10_jacobian_det_and_scale(pts, l);
+        let det_floor = (1e-11 * j_scale).max(1e-300);
+        if !det.is_finite() || !j_scale.is_finite() || j_scale <= 0.0 || det.abs() <= det_floor {
+            gauss_ok = false;
+            min_quad_sj = min_quad_sj.min(-1.0);
+        } else {
+            let signed_q = (det * ref_sign) / j_scale;
+            min_quad_sj = min_quad_sj.min(signed_q);
+            elem_vol += det.abs() / 24.0;
+            if g_idx == 0 {
+                first_gp_sign = det.signum();
+            } else if det * first_gp_sign <= 0.0 {
+                gauss_ok = false;
+            }
+            if linear_ok && det * ref_sign <= 0.0 {
+                gauss_ok = false;
+            }
+        }
+    }
+
+    let expected_sign = if first_gp_sign != 0.0 {
+        first_gp_sign
+    } else {
+        ref_sign
+    };
+    for &l in &TET10_CORNER_BARY {
+        let (det, j_scale) = tet10_jacobian_det_and_scale(pts, l);
+        let det_floor = (1e-11 * j_scale).max(1e-300);
+        if !det.is_finite() || !j_scale.is_finite() || j_scale <= 0.0 || det.abs() <= det_floor {
+            corner_ok = false;
+            min_quad_sj = min_quad_sj.min(-1.0);
+        } else {
+            let signed_q = (det * ref_sign) / j_scale;
+            min_quad_sj = min_quad_sj.min(signed_q);
+            if det * expected_sign <= 0.0 || (linear_ok && det * ref_sign <= 0.0) {
+                corner_ok = false;
+            }
+        }
+    }
+
+    Tet10ElemAudit {
+        linear_ok,
+        gauss_ok,
+        corner_ok,
+        lin_sj,
+        min_quad_sj,
+        elem_vol,
+    }
+}
+
+fn audit_tet10_mesh(
+    node_coords: &[[f64; 3]],
+    tets: &[[usize; 10]],
+) -> (Tet10JacobianAuditSummary, Vec<usize>) {
+    let mut inverted_linear = 0usize;
+    let mut inverted_gauss = 0usize;
+    let mut inverted_corner = 0usize;
+    let mut min_lin_sj = 1.0_f64;
+    let mut min_quad_sj = 1.0_f64;
+    let mut volume_mm3 = 0.0_f64;
+    let mut invalid_indices = Vec::new();
+
+    for (ei, tet) in tets.iter().enumerate() {
+        if tet.iter().any(|&nid| nid >= node_coords.len()) {
+            inverted_linear += 1;
+            inverted_gauss += 1;
+            inverted_corner += 1;
+            min_lin_sj = min_lin_sj.min(-1.0);
+            min_quad_sj = min_quad_sj.min(-1.0);
+            invalid_indices.push(ei);
+            continue;
+        }
+        let mut pts = [[0.0_f64; 3]; 10];
+        for a in 0..10 {
+            pts[a] = node_coords[tet[a]];
+        }
+        let ea = audit_single_tet10(&pts);
+        if !ea.linear_ok {
+            inverted_linear += 1;
+        }
+        if !ea.gauss_ok {
+            inverted_gauss += 1;
+        }
+        if !ea.corner_ok {
+            inverted_corner += 1;
+        }
+        if !ea.is_valid() {
+            invalid_indices.push(ei);
+        }
+        min_lin_sj = min_lin_sj.min(ea.lin_sj);
+        min_quad_sj = min_quad_sj.min(ea.min_quad_sj);
+        volume_mm3 += ea.elem_vol;
+    }
+
+    let summary = Tet10JacobianAuditSummary {
+        total_elements: tets.len(),
+        inverted_linear_elements: inverted_linear,
+        inverted_gauss_elements: inverted_gauss,
+        inverted_corner_elements: inverted_corner,
+        total_invalid_elements: invalid_indices.len(),
+        min_linear_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_lin_sj },
+        min_quadratic_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_quad_sj },
+        volume_mm3,
+    };
+    (summary, invalid_indices)
+}
+
+fn parse_msh2_tet10(msh_txt: &str) -> (Vec<[f64; 3]>, Vec<[usize; 10]>) {
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut tets: Vec<[usize; 10]> = Vec::new();
+    let mut section = "";
+    let mut skip_count_line = false;
+    for line in msh_txt.lines() {
+        let t = line.trim();
+        if t == "$Nodes" {
+            section = "nodes";
+            skip_count_line = true;
+            continue;
+        } else if t == "$EndNodes" || t == "$EndElements" {
+            section = "";
+            continue;
+        } else if t == "$Elements" {
+            section = "elems";
+            skip_count_line = true;
+            continue;
+        }
+        if skip_count_line {
+            skip_count_line = false;
+            continue;
+        }
+        if section == "nodes" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 4 {
+                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
+                    parts[0].parse::<usize>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = node_coords.len();
+                        id_to_idx.insert(id, idx);
+                        node_coords.push([x, y, z]);
+                    }
+                }
+            }
+        } else if section == "elems" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 13 {
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                {
+                    if etype == 11 && parts.len() >= 3 + ntags + 10 {
+                        let base = 3 + ntags;
+                        let mut conn = [0usize; 10];
+                        let mut ok = true;
+                        for (k, slot) in conn.iter_mut().enumerate() {
+                            if let Ok(raw_id) = parts[base + k].parse::<usize>() {
+                                if let Some(&idx) = id_to_idx.get(&raw_id) {
+                                    *slot = idx;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            tets.push(conn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (node_coords, tets)
+}
+
+/// Bounded local mid-edge relaxation untangler invoked ONLY if all Gmsh high-order optimization
+/// passes still leave residual curved-only inversions on strictly valid linear tetrahedra
+/// (`inverted_linear_elements == 0`). Never modifies corner nodes, never removes geometry features,
+/// and enforces strict volumetric accuracy (`<= 1.0%` vs B-Rep and `<= 0.25%` delta vs pre-untangle).
+fn try_untangle_curved_tet10_midnodes(
+    node_coords: &mut [[f64; 3]],
+    tets: &[[usize; 10]],
+    target_brep_vol_mm3: f64,
+) -> Option<(usize, Tet10JacobianAuditSummary)> {
+    let (before_audit, mut invalid_elems) = audit_tet10_mesh(node_coords, tets);
+    if before_audit.inverted_linear_elements > 0 || invalid_elems.is_empty() {
+        return None;
+    }
+
+    // Build incident element adjacency for mid-edge nodes
+    let mut mid_incident: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ei, tet) in tets.iter().enumerate() {
+        for &mid_nid in &tet[4..10] {
+            mid_incident.entry(mid_nid).or_default().push(ei);
+        }
+    }
+
+    let mut cand = node_coords.to_vec();
+    let mut relaxed_midnodes: HashSet<usize> = HashSet::new();
+
+    for _pass in 0..4 {
+        if invalid_elems.is_empty() {
+            break;
+        }
+        let mut mid_edges: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for &ei in &invalid_elems {
+            let tet = tets[ei];
+            for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
+                mid_edges
+                    .entry(tet[4 + e_idx])
+                    .or_insert((tet[ea], tet[eb]));
+            }
+        }
+        let mut any_changed = false;
+        for (mid_nid, (na, nb)) in mid_edges {
+            let orig_p = cand[mid_nid];
+            let pa = cand[na];
+            let pb = cand[nb];
+            let straight_p = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
+            let Some(inc) = mid_incident.get(&mid_nid) else {
+                continue;
+            };
+            let eval_incident = |coords: &[[f64; 3]]| -> (usize, f64) {
+                let mut inv_cnt = 0usize;
+                let mut worst_q = 1.0_f64;
+                for &ti in inc {
+                    let tet = tets[ti];
+                    let mut pts = [[0.0_f64; 3]; 10];
+                    for a in 0..10 {
+                        pts[a] = coords[tet[a]];
+                    }
+                    let ea = audit_single_tet10(&pts);
+                    if !ea.is_valid() {
+                        inv_cnt += 1;
+                    }
+                    worst_q = worst_q.min(ea.min_quad_sj);
+                }
+                (inv_cnt, worst_q)
+            };
+
+            let (base_inv, base_q) = eval_incident(&cand);
+            if base_inv == 0 {
+                continue;
+            }
+            let mut best_p = orig_p;
+            let mut best_inv = base_inv;
+            let mut best_q = base_q;
+            for &t in &[0.5_f64, 0.75_f64, 1.0_f64] {
+                cand[mid_nid] = [
+                    orig_p[0] + t * (straight_p[0] - orig_p[0]),
+                    orig_p[1] + t * (straight_p[1] - orig_p[1]),
+                    orig_p[2] + t * (straight_p[2] - orig_p[2]),
+                ];
+                let (c_inv, c_q) = eval_incident(&cand);
+                if c_inv < best_inv || (c_inv == best_inv && c_q > best_q + 1e-6) {
+                    best_inv = c_inv;
+                    best_q = c_q;
+                    best_p = cand[mid_nid];
+                    if best_inv == 0 {
+                        break;
+                    }
+                }
+            }
+            cand[mid_nid] = best_p;
+            if best_inv < base_inv || best_q > base_q + 1e-6 {
+                relaxed_midnodes.insert(mid_nid);
+                any_changed = true;
+            }
+        }
+        let (_, next_inv) = audit_tet10_mesh(&cand, tets);
+        invalid_elems = next_inv;
+        if !any_changed {
+            break;
+        }
+    }
+
+    let (after_audit, remaining) = audit_tet10_mesh(&cand, tets);
+    if !remaining.is_empty()
+        || after_audit.total_invalid_elements > 0
+        || !after_audit.min_linear_scaled_jacobian.is_finite()
+        || after_audit.min_linear_scaled_jacobian <= 0.0
+        || !after_audit.min_quadratic_scaled_jacobian.is_finite()
+        || after_audit.min_quadratic_scaled_jacobian <= 0.0
+    {
+        return None;
+    }
+    if target_brep_vol_mm3.is_finite() && target_brep_vol_mm3 > 1e-9 {
+        let rel_brep_err =
+            (after_audit.volume_mm3 - target_brep_vol_mm3).abs() / target_brep_vol_mm3;
+        let rel_delta =
+            (after_audit.volume_mm3 - before_audit.volume_mm3).abs() / target_brep_vol_mm3;
+        if rel_brep_err > 0.01 || rel_delta > 0.0025 {
+            return None;
+        }
+    }
+
+    node_coords.copy_from_slice(&cand);
+    Some((relaxed_midnodes.len(), after_audit))
+}
+
+struct ValidatedTet10Mesh {
+    node_coords: Vec<[f64; 3]>,
+    tets: Vec<[usize; 10]>,
+    strategy_used: GmshStrategy,
+    effective_clmax_mm: f64,
+    warnings: Vec<String>,
+}
+
+/// Runs bounded, deterministic, Netgen-free Gmsh Tet10 meshing & high-order Jacobian optimization
+/// directly on the ORIGINAL un-defeatured `BrepSolid`, validating EVERY element at ALL 4 Gauss
+/// points AND ALL 4 corners before returning. Fails closed with an explicit structured diagnostic
+/// error if any inverted or degenerate element remains across all bounded attempts.
+fn generate_validated_tet10_mesh(
+    gmsh_bin: &Path,
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+    base_clmax: f64,
+    tag: &str,
+    ctx: &crate::job::JobContext,
+) -> Result<ValidatedTet10Mesh, String> {
+    if let Err(je) = ctx.check() {
+        return Err(format!("CANCELLED: {je}"));
+    }
+    let tmp_dir = PrivateTempDir::new(&format!("hainbuch_{tag}"))?;
+    let step_path = tmp_dir.path.join("model.step");
+    solid
+        .export_step(&step_path)
+        .map_err(|e| format!("STEP-Export für Gmsh fehlgeschlagen: {e}"))?;
+
+    let attempts: [(GmshStrategy, GmshHighOrderProfile); 5] = [
+        (
+            GmshStrategy::Stage1DelaunayOccAutoFix,
+            GmshHighOrderProfile::StandardElasticOpt,
+        ),
+        (
+            GmshStrategy::Stage1DelaunayOccAutoFix,
+            GmshHighOrderProfile::DeepElasticOpt,
+        ),
+        (
+            GmshStrategy::Stage2HxtMeshAdapt,
+            GmshHighOrderProfile::StandardElasticOpt,
+        ),
+        (
+            GmshStrategy::Stage3DelaunayFine,
+            GmshHighOrderProfile::StandardElasticOpt,
+        ),
+        (
+            GmshStrategy::Stage4FineDelaunayRecovery,
+            GmshHighOrderProfile::StandardElasticOpt,
+        ),
+    ];
+
+    let timeout = gmsh_timeout();
+    let mut attempt_logs: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    struct Tet10LinearValidCandidate {
+        node_coords: Vec<[f64; 3]>,
+        tets: Vec<[usize; 10]>,
+        strategy: GmshStrategy,
+        eff_clmax: f64,
+        audit: Tet10JacobianAuditSummary,
+    }
+    let mut best_linear_valid: Option<Tet10LinearValidCandidate> = None;
+    let mut last_audit: Option<Tet10JacobianAuditSummary> = None;
+
+    for (idx, &(strategy, ho_profile)) in attempts.iter().enumerate() {
+        if let Err(je) = ctx.check() {
+            return Err(format!("CANCELLED: {je}"));
+        }
+        let stem = format!("tet10_attempt_{idx}");
+        let (msh_txt, eff_clmax) = match run_gmsh_single_stage(
+            gmsh_bin,
+            &step_path,
+            &tmp_dir.path,
+            &stem,
+            base_clmax,
+            strategy,
+            2,
+            ho_profile,
+            timeout,
+            ctx,
+        ) {
+            Ok(ok) => ok,
+            Err(e) if e.starts_with("CANCELLED:") => return Err(e),
+            Err(e) => {
+                attempt_logs.push(format!("Versuch {}: {e}", idx + 1));
+                continue;
+            }
+        };
+
+        let (node_coords, tets) = parse_msh2_tet10(&msh_txt);
+        if tets.is_empty() || node_coords.len() < 10 {
+            attempt_logs.push(format!(
+                "Versuch {} ({} / {}): 0 gueltige Tet10-Elemente geparst",
+                idx + 1,
+                strategy.label(),
+                ho_profile.label()
+            ));
+            continue;
+        }
+        let (audit, _) = audit_tet10_mesh(&node_coords, &tets);
+        last_audit = Some(audit);
+        if audit.total_invalid_elements == 0 {
+            if idx > 0 {
+                warnings.push(format!(
+                    "Kontrollierter Tet10-Retry erfolgreich via {} [{}] (0/{} invertiert, min_lin_sj={:.4}, min_quad_sj={:.4}) nach: {}",
+                    strategy.label(),
+                    ho_profile.label(),
+                    audit.total_elements,
+                    audit.min_linear_scaled_jacobian,
+                    audit.min_quadratic_scaled_jacobian,
+                    attempt_logs.join(" | ")
+                ));
+            }
+            return Ok(ValidatedTet10Mesh {
+                node_coords,
+                tets,
+                strategy_used: strategy,
+                effective_clmax_mm: eff_clmax,
+                warnings,
+            });
+        }
+
+        attempt_logs.push(format!(
+            "Versuch {} ({} / {}): {}/{} ungueltige Tet10-Elemente (lin={}, gp={}, corner={}, min_lin_sj={:.4}, min_quad_sj={:.4})",
+            idx + 1,
+            strategy.label(),
+            ho_profile.label(),
+            audit.total_invalid_elements,
+            audit.total_elements,
+            audit.inverted_linear_elements,
+            audit.inverted_gauss_elements,
+            audit.inverted_corner_elements,
+            audit.min_linear_scaled_jacobian,
+            audit.min_quadratic_scaled_jacobian,
+        ));
+
+        if audit.inverted_linear_elements == 0 {
+            let better = match &best_linear_valid {
+                None => true,
+                Some(prev) => {
+                    audit.total_invalid_elements < prev.audit.total_invalid_elements
+                        || (audit.total_invalid_elements == prev.audit.total_invalid_elements
+                            && audit.min_quadratic_scaled_jacobian
+                                > prev.audit.min_quadratic_scaled_jacobian)
+                }
+            };
+            if better {
+                best_linear_valid = Some(Tet10LinearValidCandidate {
+                    node_coords,
+                    tets,
+                    strategy,
+                    eff_clmax,
+                    audit,
+                });
+            }
+        }
+    }
+
+    // Bounded local mid-edge relaxation ONLY on strictly valid linear tets with residual curved inversions
+    if let Some(Tet10LinearValidCandidate {
+        node_coords: mut coords,
+        tets,
+        strategy,
+        eff_clmax,
+        audit: before_audit,
+    }) = best_linear_valid
+    {
+        if let Some((relaxed_edges, clean_audit)) =
+            try_untangle_curved_tet10_midnodes(&mut coords, &tets, mass_props.volume_mm3)
+        {
+            let vol_err_pct = if mass_props.volume_mm3 > 1e-9 {
+                (clean_audit.volume_mm3 - mass_props.volume_mm3) / mass_props.volume_mm3 * 100.0
+            } else {
+                0.0
+            };
+            warnings.push(format!(
+                "Kontrollierte lokale Tet10-Kantenmitten-Entwirrung erfolgreich auf {} ({relaxed_edges} Kantenmitten entspannt; {} -> 0/{} invertierte Elemente, min_lin_sj={:.4}, min_quad_sj={:.4}, V_err={vol_err_pct:+.4}%).",
+                strategy.label(),
+                before_audit.total_invalid_elements,
+                clean_audit.total_elements,
+                clean_audit.min_linear_scaled_jacobian,
+                clean_audit.min_quadratic_scaled_jacobian,
+            ));
+            return Ok(ValidatedTet10Mesh {
+                node_coords: coords,
+                tets,
+                strategy_used: strategy,
+                effective_clmax_mm: eff_clmax,
+                warnings,
+            });
+        }
+    }
+
+    let diag = match last_audit {
+        Some(a) => format!(
+            "TET10_INVERTED_ELEMENTS_REJECTED: Kontrollierte Tet10-Vernetzung nach {} Versuchen abgebrochen — {}/{} ungueltige Tet10-Elemente (linear={}, gauss={}, corner={}, min_lin_sj={:.4}, min_quad_sj={:.4}); kein stilles Defeaturing erlaubt. Diagnose: {}",
+            attempts.len(),
+            a.total_invalid_elements,
+            a.total_elements,
+            a.inverted_linear_elements,
+            a.inverted_gauss_elements,
+            a.inverted_corner_elements,
+            a.min_linear_scaled_jacobian,
+            a.min_quadratic_scaled_jacobian,
+            attempt_logs.join(" | ")
+        ),
+        None => format!(
+            "TET10_INVERTED_ELEMENTS_REJECTED: Alle {} kontrollierten Gmsh-Tet10-Versuche fehlgeschlagen: {}",
+            attempts.len(),
+            attempt_logs.join(" | ")
+        ),
+    };
+    Err(diag)
+}
+
 type Tet10GaussPoints = [([[f64; 30]; 6], f64); 4];
 type Tet10StiffnessData = ([[f64; 30]; 30], Tet10GaussPoints);
 
 /// Computes the 30x30 quadratic 10-node tetrahedral (C3D10 / Tet10) stiffness matrix `Ke` via
 /// 4-point Gauss quadrature (exact for quadratic elements, eliminating Tet4 shear locking)
 /// and returns `(Ke, gp_b_and_w)` where each of the 4 Gauss points carries `(B_6x30, weight_vol)`.
+///
+/// Strictly rejects any element whose quadratic Jacobian is degenerate or flips sign across ANY
+/// of the 4 Gauss points OR ANY of the 4 corner vertices.
 fn tet10_stiffness_and_gp(
     pts: &[[f64; 3]; 10],
     dmat: &[[f64; 6]; 6],
@@ -5155,12 +7586,7 @@ fn tet10_stiffness_and_gp(
         [beta, beta, beta, alpha],
     ];
     // dL_i / d(r, s, t) where L0 = 1-r-s-t, L1 = r, L2 = s, L3 = t
-    const DL: [[f64; 3]; 4] = [
-        [-1.0, -1.0, -1.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ];
+    const DL: [[f64; 3]; 4] = TET10_DL;
     const W_GP: f64 = 1.0 / 24.0;
 
     let mut ke = [[0.0_f64; 30]; 30];
@@ -5280,6 +7706,20 @@ fn tet10_stiffness_and_gp(
         }
     }
 
+    // Also reject any element whose curved quadratic Jacobian inverts or degenerates at ANY corner
+    for &cl in &TET10_CORNER_BARY {
+        let (det_c, j_scale_c) = tet10_jacobian_det_and_scale(pts, cl);
+        let det_floor_c = (1e-11 * j_scale_c).max(1e-300);
+        if !det_c.is_finite()
+            || !j_scale_c.is_finite()
+            || j_scale_c <= 0.0
+            || det_c.abs() <= det_floor_c
+            || det_c * first_det_sign <= 0.0
+        {
+            return None;
+        }
+    }
+
     Some((ke, gp_out))
 }
 
@@ -5309,6 +7749,14 @@ pub struct DiscreteTet10Problem {
     pub volume_mesh_sha256: String,
     pub discrete_bc_sha256: String,
     source_mesh_geometry_sha256: String,
+}
+
+impl DiscreteTet10Problem {
+    /// Audits ALL Tet10 elements at linear corners, all 4 Gauss points, and all 4 quadratic corners,
+    /// returning exact element inversion counts, minimum scaled Jacobians, and 4-pt Gauss volume.
+    pub fn audit_jacobians(&self) -> Tet10JacobianAuditSummary {
+        audit_tet10_mesh(&self.node_coords, &self.tets).0
+    }
 }
 
 /// Linear-system solver telemetry captured during FEM solves (`K * u = rhs`).
@@ -5578,81 +8026,14 @@ fn build_discrete_tet10_problem_internal(
 
     ctx.set_progress(0.1);
     let t_mesh = Instant::now();
-    let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "fem10", ctx)?;
+    let ValidatedTet10Mesh {
+        node_coords,
+        mut tets,
+        strategy_used,
+        effective_clmax_mm: clmax,
+        mut warnings,
+    } = generate_validated_tet10_mesh(gmsh_bin, solid, mass_props, base_clmax, "fem10", ctx)?;
     ctx.set_progress(0.45);
-
-    // Parse MSH2 $Nodes and $Elements (type 11 = 10-node second-order tetrahedron)
-    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
-    let mut node_coords: Vec<[f64; 3]> = Vec::new();
-    let mut tets: Vec<[usize; 10]> = Vec::new();
-    let mut section = "";
-    let mut skip_count_line = false;
-    for line in msh_txt.lines() {
-        let t = line.trim();
-        if t == "$Nodes" {
-            section = "nodes";
-            skip_count_line = true;
-            continue;
-        } else if t == "$EndNodes" || t == "$EndElements" {
-            section = "";
-            continue;
-        } else if t == "$Elements" {
-            section = "elems";
-            skip_count_line = true;
-            continue;
-        }
-        if skip_count_line {
-            skip_count_line = false;
-            continue;
-        }
-        if section == "nodes" {
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() >= 4 {
-                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
-                    parts[0].parse::<usize>(),
-                    parts[1].parse::<f64>(),
-                    parts[2].parse::<f64>(),
-                    parts[3].parse::<f64>(),
-                ) {
-                    if x.is_finite() && y.is_finite() && z.is_finite() {
-                        let idx = node_coords.len();
-                        id_to_idx.insert(id, idx);
-                        node_coords.push([x, y, z]);
-                    }
-                }
-            }
-        } else if section == "elems" {
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() >= 13 {
-                if let (Ok(etype), Ok(ntags)) =
-                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
-                {
-                    if etype == 11 && parts.len() >= 3 + ntags + 10 {
-                        let base = 3 + ntags;
-                        let mut conn = [0usize; 10];
-                        let mut ok = true;
-                        for k in 0..10 {
-                            if let Ok(raw_id) = parts[base + k].parse::<usize>() {
-                                if let Some(&idx) = id_to_idx.get(&raw_id) {
-                                    conn[k] = idx;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            tets.push(conn);
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     if tets.is_empty() || node_coords.len() < 10 {
         return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
@@ -6647,6 +9028,7 @@ pub fn run_fem_analysis(
         config,
         None,
         None,
+        None,
         &crate::job::JobContext::new(),
     )
 }
@@ -6665,13 +9047,14 @@ pub fn run_fem_analysis_with_tnp(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> FemResult {
-    run_fem_analysis_internal_bound(solid, mesh, mass_props, config, registry, None, ctx)
+    run_fem_analysis_internal_bound(solid, mesh, mass_props, config, registry, None, None, ctx)
 }
 
 /// Module-private bound solver implementation. External callers MUST pass a coupled immutable
 /// [`FemSolveSnapshot`] via [`run_fem_analysis_on_snapshot`] or `(doc, rebuild)` via
 /// [`run_fem_analysis_for_document`] so a foreign `BrepSolid` can never be paired with another
 /// document's `FemModelBindingContext`.
+#[allow(clippy::too_many_arguments)]
 fn run_fem_analysis_internal_bound(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -6679,6 +9062,7 @@ fn run_fem_analysis_internal_bound(
     config: &FemConfig,
     registry: Option<&crate::tnp::TnpRegistry>,
     binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
     ctx: &crate::job::JobContext,
 ) -> FemResult {
     let t0 = Instant::now();
@@ -6695,23 +9079,30 @@ fn run_fem_analysis_internal_bound(
             Vec::new(),
         );
     }
-    let presolve_proof =
-        match capture_presolve_fem_proof(solid, mesh, mass_props, config, registry, binding) {
-            Ok(p) => p,
-            Err(msg) => {
-                return fail_fem(
-                    FemStatus::InvalidBoundaryReference,
-                    "Pre-Solve Binding Check",
-                    config.material.youngs_modulus_mpa(),
-                    config.material.poissons_ratio(),
-                    config.material.yield_strength_mpa(),
-                    mesh.positions.len(),
-                    t0,
-                    msg,
-                    Vec::new(),
-                );
-            }
-        };
+    let presolve_proof = match capture_presolve_fem_proof(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        registry,
+        binding,
+        explicit_provenance,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            return fail_fem(
+                FemStatus::InvalidBoundaryReference,
+                "Pre-Solve Binding Check",
+                config.material.youngs_modulus_mpa(),
+                config.material.poissons_ratio(),
+                config.material.yield_strength_mpa(),
+                mesh.positions.len(),
+                t0,
+                msg,
+                Vec::new(),
+            );
+        }
+    };
     let mut discrete_proof = None;
     let mut res = run_fem_analysis_with_tnp_inner(
         solid,
@@ -6751,6 +9142,7 @@ pub fn run_fem_analysis_on_snapshot(
         config,
         Some(&snapshot.tnp_registry),
         Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
         ctx,
     ))
 }
@@ -9319,7 +11711,7 @@ pub fn run_adaptive_mesh_convergence(
         cfg.grid_resolution = cur_res;
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
         let presolve_proof = match capture_presolve_fem_proof(
-            solid, mesh, mass_props, &cfg, registry, None,
+            solid, mesh, mass_props, &cfg, registry, None, None,
         ) {
             Ok(proof) => proof,
             Err(msg) => {
@@ -9756,6 +12148,8 @@ struct ModalAssembly {
     free_dofs: Vec<usize>,
     search_radius: f64,
     warnings: Vec<String>,
+    discrete_volume_mesh_sha256: String,
+    discrete_bc_sha256: String,
 }
 
 fn fail_modal(
@@ -9774,6 +12168,7 @@ fn fail_modal(
         modes: Vec::new(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         warnings,
+        integrity: None,
     }
 }
 
@@ -9922,6 +12317,7 @@ fn finalize_modal_csr(
     (csr_cols, inv_diag, free_dofs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_modal_tet10(
     gmsh_bin: &Path,
     solid: &BrepSolid,
@@ -9929,6 +12325,7 @@ fn assemble_modal_tet10(
     mass_props: &MassProperties,
     cfg: &FemConfig,
     rho_tonne_per_mm3: f64,
+    num_modes: usize,
     ctx: &crate::job::JobContext,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
@@ -9938,8 +12335,14 @@ fn assemble_modal_tet10(
         mass_props.bbox_max,
         cfg.grid_resolution,
     );
-    let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "modal10", ctx).map_err(|e| {
+    let ValidatedTet10Mesh {
+        node_coords,
+        mut tets,
+        strategy_used,
+        effective_clmax_mm: clmax,
+        mut warnings,
+    } = generate_validated_tet10_mesh(gmsh_bin, solid, mass_props, base_clmax, "modal10", ctx)
+        .map_err(|e| {
             let st = if e.starts_with("CANCELLED:") || ctx.is_cancelled() {
                 FemStatus::Cancelled
             } else {
@@ -9947,77 +12350,6 @@ fn assemble_modal_tet10(
             };
             (st, e, Vec::new())
         })?;
-
-    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
-    let mut node_coords: Vec<[f64; 3]> = Vec::new();
-    let mut tets: Vec<[usize; 10]> = Vec::new();
-    let mut section = "";
-    let mut skip_count_line = false;
-    for line in msh_txt.lines() {
-        let t = line.trim();
-        if t == "$Nodes" {
-            section = "nodes";
-            skip_count_line = true;
-            continue;
-        } else if t == "$EndNodes" || t == "$EndElements" {
-            section = "";
-            continue;
-        } else if t == "$Elements" {
-            section = "elems";
-            skip_count_line = true;
-            continue;
-        }
-        if skip_count_line {
-            skip_count_line = false;
-            continue;
-        }
-        if section == "nodes" {
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() >= 4 {
-                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
-                    parts[0].parse::<usize>(),
-                    parts[1].parse::<f64>(),
-                    parts[2].parse::<f64>(),
-                    parts[3].parse::<f64>(),
-                ) {
-                    if x.is_finite() && y.is_finite() && z.is_finite() {
-                        let idx = node_coords.len();
-                        id_to_idx.insert(id, idx);
-                        node_coords.push([x, y, z]);
-                    }
-                }
-            }
-        } else if section == "elems" {
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() >= 13 {
-                if let (Ok(etype), Ok(ntags)) =
-                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
-                {
-                    if etype == 11 && parts.len() >= 3 + ntags + 10 {
-                        let base = 3 + ntags;
-                        let mut conn = [0usize; 10];
-                        let mut ok = true;
-                        for k in 0..10 {
-                            if let Ok(raw_id) = parts[base + k].parse::<usize>() {
-                                if let Some(&idx) = id_to_idx.get(&raw_id) {
-                                    conn[k] = idx;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            tets.push(conn);
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     if tets.is_empty() || node_coords.len() < 10 {
         return Err((
@@ -10173,11 +12505,30 @@ fn assemble_modal_tet10(
                     }
                 }
             }
+        } else {
+            return Err((
+                FemStatus::MeshingFailed,
+                "TET10_INVERTED_ELEMENTS_REJECTED: Lokal invertiertes oder degeneriertes Tet10-Element bei Modal-Assemblierung abgelehnt."
+                    .into(),
+                warnings,
+            ));
         }
     }
 
     let (csr_cols, inv_diag, free_dofs) =
         finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    let discrete_volume_mesh_sha256 =
+        compute_volume_mesh_fingerprint_v3("Tet10-Modal", &node_coords, &tets)
+            .map_err(|e| (FemStatus::InvalidEmptyMesh, e, warnings.clone()))?;
+    let discrete_bc_sha256 = compute_modal_discrete_bc_fingerprint_v3(
+        &fixed_dof,
+        &mass_diag,
+        e_mpa,
+        nu,
+        rho_tonne_per_mm3,
+        num_modes,
+    )
+    .map_err(|e| (FemStatus::InvalidBoundaryReference, e, warnings.clone()))?;
     Ok(ModalAssembly {
         mesher_used: format!(
             "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
@@ -10191,9 +12542,12 @@ fn assemble_modal_tet10(
         free_dofs,
         search_radius: clmax * 0.6,
         warnings,
+        discrete_volume_mesh_sha256,
+        discrete_bc_sha256,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_modal_tet4(
     gmsh_bin: &Path,
     solid: &BrepSolid,
@@ -10201,6 +12555,7 @@ fn assemble_modal_tet4(
     mass_props: &MassProperties,
     cfg: &FemConfig,
     rho_tonne_per_mm3: f64,
+    num_modes: usize,
     ctx: &crate::job::JobContext,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
@@ -10435,6 +12790,18 @@ fn assemble_modal_tet4(
 
     let (csr_cols, inv_diag, free_dofs) =
         finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    let discrete_volume_mesh_sha256 =
+        compute_volume_mesh_fingerprint_v3("Tet4-Modal", &node_coords, &tets)
+            .map_err(|e| (FemStatus::InvalidEmptyMesh, e, warnings.clone()))?;
+    let discrete_bc_sha256 = compute_modal_discrete_bc_fingerprint_v3(
+        &fixed_dof,
+        &mass_diag,
+        e_mpa,
+        nu,
+        rho_tonne_per_mm3,
+        num_modes,
+    )
+    .map_err(|e| (FemStatus::InvalidBoundaryReference, e, warnings.clone()))?;
     Ok(ModalAssembly {
         mesher_used: format!(
             "Conformal Tet4 (Gmsh {}, clmax={clmax:.1} mm)",
@@ -10448,15 +12815,19 @@ fn assemble_modal_tet4(
         free_dofs,
         search_radius: clmax * 0.75,
         warnings,
+        discrete_volume_mesh_sha256,
+        discrete_bc_sha256,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_modal_hex8(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     cfg: &FemConfig,
     rho_tonne_per_mm3: f64,
+    num_modes: usize,
     mut warnings: Vec<String>,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
@@ -10801,6 +13172,18 @@ fn assemble_modal_hex8(
 
     let (csr_cols, inv_diag, free_dofs) =
         finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    let discrete_volume_mesh_sha256 =
+        compute_volume_mesh_fingerprint_v3("Hex8-Modal", &node_coords, &elem_nodes)
+            .map_err(|e| (FemStatus::InvalidEmptyMesh, e, warnings.clone()))?;
+    let discrete_bc_sha256 = compute_modal_discrete_bc_fingerprint_v3(
+        &fixed_dof,
+        &mass_diag,
+        e_mpa,
+        nu,
+        rho_tonne_per_mm3,
+        num_modes,
+    )
+    .map_err(|e| (FemStatus::InvalidBoundaryReference, e, warnings.clone()))?;
     Ok(ModalAssembly {
         mesher_used: format!("Voxel Hex8 ({nx}x{ny}x{nz})"),
         num_elements: elems.len(),
@@ -10811,6 +13194,8 @@ fn assemble_modal_hex8(
         free_dofs,
         search_radius: hx.max(hy).max(hz) * 1.2,
         warnings,
+        discrete_volume_mesh_sha256,
+        discrete_bc_sha256,
     })
 }
 
@@ -10835,7 +13220,73 @@ pub fn run_modal_analysis(
     )
 }
 
-/// Cooperative-cancellation and TNP-aware modal eigenvalue analysis.
+/// Authoritative snapshot-bound 3D modal analysis entry point sealing a Schema v3
+/// [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_modal_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &ModalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<ModalAnalysisResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Modal-FEM-Solve: ModalFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if config.num_modes == 0 {
+        return Err("ModalFemConfig.num_modes muss >= 1 sein.".into());
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    let physics_cfg_sha = compute_modal_physics_config_fingerprint_v3(
+        config,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        Some(&snapshot.tnp_registry),
+    )?;
+    let presolve = capture_presolve_multiphysics_proof(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config.base.material,
+        Some(&snapshot.tnp_registry),
+        physics_cfg_sha,
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+    )?;
+    Ok(run_modal_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        &config.base,
+        config.num_modes,
+        Some(&snapshot.tnp_registry),
+        Some(presolve),
+        ctx,
+    ))
+}
+
+/// Authoritative document-bound 3D modal analysis entry point capturing an immutable
+/// [`FemSolveSnapshot`] from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_modal_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &ModalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<ModalAnalysisResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Modal-FEM-Solve: ModalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_modal_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
+/// Cooperative-cancellation and TNP-aware modal eigenvalue analysis (unbound exploratory when
+/// called directly; seals Schema v3 hashes with `model_hash = None` so it is never attachable).
 pub fn run_modal_analysis_with_context(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -10846,58 +13297,144 @@ pub fn run_modal_analysis_with_context(
     ctx: &crate::job::JobContext,
 ) -> ModalAnalysisResult {
     let t0 = Instant::now();
+    let modal_cfg = ModalFemConfig::from_fem_config(cfg.clone(), num_modes.max(1));
+    let presolve =
+        match compute_modal_physics_config_fingerprint_v3(&modal_cfg, mesh, mass_props, registry)
+            .and_then(|cfg_sha| {
+                capture_presolve_multiphysics_proof(
+                    solid,
+                    mesh,
+                    mass_props,
+                    cfg.material,
+                    registry,
+                    cfg_sha,
+                    None,
+                    None,
+                )
+            }) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                return fail_modal(
+                    FemStatus::InvalidBoundaryReference,
+                    "Pre-Solve Provenance Check",
+                    t0,
+                    Vec::new(),
+                    msg,
+                );
+            }
+        };
+    run_modal_analysis_internal_bound(
+        solid, mesh, mass_props, cfg, num_modes, registry, presolve, ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_modal_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    num_modes: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    presolve: Option<PreSolveMultiPhysicsProof>,
+    ctx: &crate::job::JobContext,
+) -> ModalAnalysisResult {
+    let t0 = Instant::now();
     let k_req = num_modes.clamp(1, 6);
     let density_kg_m3 = cfg.material.density_g_cm3() * 1000.0;
     let rho_tonne_per_mm3 = density_kg_m3 * 1e-12;
     let mut warnings = Vec::new();
 
+    let seal_result = |mut res: ModalAnalysisResult,
+                       discrete: Option<DiscreteSolveProof>|
+     -> ModalAnalysisResult {
+        if let Some(proof) = presolve.clone() {
+            match compute_modal_result_payload_sha256(&res).and_then(|payload_sha| {
+                seal_multiphysics_certificate(
+                    MultiPhysicsSolverKind::Modal,
+                    res.mesher_used.clone(),
+                    proof,
+                    discrete,
+                    payload_sha,
+                )
+            }) {
+                Ok(cert) => res.integrity = Some(cert),
+                Err(e) => {
+                    res.integrity = None;
+                    res.warnings
+                        .push(format!("Modal-Integritaetsversiegelung abgelehnt: {e}"));
+                }
+            }
+        }
+        res
+    };
+
     if let Err(je) = ctx.check() {
-        return fail_modal(
-            FemStatus::Cancelled,
-            "Pre-Check",
-            t0,
-            warnings,
-            je.to_string(),
+        return seal_result(
+            fail_modal(
+                FemStatus::Cancelled,
+                "Pre-Check",
+                t0,
+                warnings,
+                je.to_string(),
+            ),
+            None,
         );
     }
     if let Err(msg) = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props) {
-        return fail_modal(
-            FemStatus::InvalidBoundaryReference,
-            "Pre-Solve Provenance Check",
-            t0,
-            warnings,
-            msg,
+        return seal_result(
+            fail_modal(
+                FemStatus::InvalidBoundaryReference,
+                "Pre-Solve Provenance Check",
+                t0,
+                warnings,
+                msg,
+            ),
+            None,
         );
     }
     let resolved_cfg = match resolve_fem_boundaries(cfg, mesh, registry) {
         Ok(c) => c,
         Err(msg) => {
-            return fail_modal(
-                FemStatus::InvalidBoundaryReference,
-                "TNP Boundary Check",
-                t0,
-                warnings,
-                msg,
+            return seal_result(
+                fail_modal(
+                    FemStatus::InvalidBoundaryReference,
+                    "TNP Boundary Check",
+                    t0,
+                    warnings,
+                    msg,
+                ),
+                None,
             );
         }
     };
     let cfg = &resolved_cfg;
 
     if !rho_tonne_per_mm3.is_finite() || rho_tonne_per_mm3 <= 0.0 {
-        return fail_modal(
-            FemStatus::InvalidEmptyMesh,
-            "Pre-Check",
-            t0,
-            warnings,
-            "Ungueltige Werkstoffdichte fuer die Modalanalyse.",
+        return seal_result(
+            fail_modal(
+                FemStatus::InvalidEmptyMesh,
+                "Pre-Check",
+                t0,
+                warnings,
+                "Ungueltige Werkstoffdichte fuer die Modalanalyse.",
+            ),
+            None,
         );
     }
 
     let asm_res: Result<ModalAssembly, (FemStatus, String, Vec<String>)> = match cfg.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
-            Some(bin) => {
-                assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3, ctx)
-            }
+            Some(bin) => assemble_modal_tet10(
+                &bin,
+                solid,
+                mesh,
+                mass_props,
+                cfg,
+                rho_tonne_per_mm3,
+                k_req,
+                ctx,
+            ),
             None => Err((
                 FemStatus::MeshingFailed,
                 "Gmsh nicht gefunden — Tet10-Modalanalyse nicht verfuegbar.".into(),
@@ -10905,9 +13442,16 @@ pub fn run_modal_analysis_with_context(
             )),
         },
         FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
-            Some(bin) => {
-                assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3, ctx)
-            }
+            Some(bin) => assemble_modal_tet4(
+                &bin,
+                solid,
+                mesh,
+                mass_props,
+                cfg,
+                rho_tonne_per_mm3,
+                k_req,
+                ctx,
+            ),
             None => Err((
                 FemStatus::MeshingFailed,
                 "Gmsh nicht gefunden — Tet4-Modalanalyse nicht verfuegbar.".into(),
@@ -10923,6 +13467,7 @@ pub fn run_modal_analysis_with_context(
                     mass_props,
                     cfg,
                     rho_tonne_per_mm3,
+                    k_req,
                     ctx,
                 ) {
                     Ok(a) => Ok(a),
@@ -10930,7 +13475,15 @@ pub fn run_modal_analysis_with_context(
                         w.push(format!(
                             "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
                         ));
-                        assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, w)
+                        assemble_modal_hex8(
+                            solid,
+                            mesh,
+                            mass_props,
+                            cfg,
+                            rho_tonne_per_mm3,
+                            k_req,
+                            w,
+                        )
                     }
                     Err((status, msg, w)) => Err((status, msg, w)),
                 }
@@ -10938,17 +13491,37 @@ pub fn run_modal_analysis_with_context(
                 warnings.push(
                     "Hinweis: Gmsh nicht installiert — Modalanalyse nutzt Voxel-Hex8.".into(),
                 );
-                assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, warnings)
+                assemble_modal_hex8(
+                    solid,
+                    mesh,
+                    mass_props,
+                    cfg,
+                    rho_tonne_per_mm3,
+                    k_req,
+                    warnings,
+                )
             }
         }
-        FemMesherKind::VoxelHex8 => {
-            assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, warnings)
-        }
+        FemMesherKind::VoxelHex8 => assemble_modal_hex8(
+            solid,
+            mesh,
+            mass_props,
+            cfg,
+            rho_tonne_per_mm3,
+            k_req,
+            warnings,
+        ),
     };
 
     let asm = match asm_res {
         Ok(a) => a,
-        Err((status, msg, w)) => return fail_modal(status, cfg.mesher.label(), t0, w, msg),
+        Err((status, msg, w)) => {
+            return seal_result(fail_modal(status, cfg.mesher.label(), t0, w, msg), None);
+        }
+    };
+    let discrete_proof = DiscreteSolveProof {
+        volume_mesh_sha256: asm.discrete_volume_mesh_sha256.clone(),
+        discrete_bc_sha256: asm.discrete_bc_sha256.clone(),
     };
 
     let num_nodes = asm.node_coords.len();
@@ -11352,15 +13925,19 @@ pub fn run_modal_analysis_with_context(
         });
     }
 
-    ModalAnalysisResult {
-        status: FemStatus::Valid,
-        mesher_used: asm.mesher_used,
-        num_elements: asm.num_elements,
-        num_nodes,
-        modes,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        warnings,
-    }
+    seal_result(
+        ModalAnalysisResult {
+            status: FemStatus::Valid,
+            mesher_used: asm.mesher_used,
+            num_elements: asm.num_elements,
+            num_nodes,
+            modes,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            warnings,
+            integrity: None,
+        },
+        Some(discrete_proof),
+    )
 }
 
 pub(crate) type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>, f64);
@@ -11560,6 +14137,52 @@ pub fn run_thermal_analysis(
     )
 }
 
+/// Authoritative snapshot-bound 3D steady-state thermal conduction FEM entry point sealing a
+/// Schema v3 [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_thermal_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &ThermalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Thermal-FEM-Solve: ThermalFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    run_thermal_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        ctx,
+    )
+}
+
+/// Authoritative document-bound 3D steady-state thermal conduction FEM entry point capturing an
+/// immutable [`FemSolveSnapshot`] directly from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_thermal_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &ThermalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Thermal-FEM-Solve: ThermalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_thermal_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_thermal_analysis_with_context(
     solid: &BrepSolid,
@@ -11572,15 +14195,53 @@ pub fn run_thermal_analysis_with_context(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    let th_cfg = ThermalFemConfig::from_fem_config(
+        config.clone(),
+        hot_temp_c,
+        cold_temp_c,
+        conductivity_w_mk,
+    );
+    run_thermal_analysis_internal_bound(solid, mesh, mass_props, &th_cfg, registry, None, None, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_thermal_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    th_cfg: &ThermalFemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
-    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
-    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let physics_cfg_sha =
+        compute_thermal_physics_config_fingerprint_v3(th_cfg, mesh, mass_props, registry)?;
+    let presolve = capture_presolve_multiphysics_proof(
+        solid,
+        mesh,
+        mass_props,
+        th_cfg.base.material,
+        registry,
+        physics_cfg_sha,
+        binding,
+        explicit_provenance,
+    )?;
+    let resolved_cfg = resolve_fem_boundaries(&th_cfg.base, mesh, registry)?;
     let config = &resolved_cfg;
+    let hot_temp_c = th_cfg.hot_temp_c;
+    let cold_temp_c = th_cfg.cold_temp_c;
+    let conductivity_w_mk = th_cfg.conductivity_w_mk;
+    let internal_heat_w_m3 = th_cfg.internal_heat_w_m3;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() {
         return Err("Thermal boundary temperatures must be finite".into());
     }
     if !conductivity_w_mk.is_finite() || conductivity_w_mk <= 0.0 {
         return Err("Thermal conductivity must be finite and strictly positive".into());
+    }
+    if !internal_heat_w_m3.is_finite() {
+        return Err("Thermal internal heat generation must be finite".into());
     }
     if config.fixed_face_ids.is_empty()
         && config.load_face_ids.is_empty()
@@ -11621,24 +14282,48 @@ pub fn run_thermal_analysis_with_context(
                 .into(),
         );
     }
-    crate::fem_physics::solve_steady_state_thermal(&crate::fem_physics::ThermalAnalysisInput {
-        nodes_mm: nodes,
-        tets,
+    let dirichlet_bcs = vec![
+        crate::fem_physics::ThermalDirichletBc {
+            node_indices: cold_nodes,
+            temperature_c: cold_temp_c,
+        },
+        crate::fem_physics::ThermalDirichletBc {
+            node_indices: hot_nodes,
+            temperature_c: hot_temp_c,
+        },
+    ];
+    let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("Tet4-Thermal", &nodes, &tets)?;
+    let discrete_bc_sha256 = compute_thermal_discrete_bc_fingerprint_v3(
+        &dirichlet_bcs,
+        &[],
+        &[],
         conductivity_w_mk,
-        internal_heat_w_m3: 0.0,
-        dirichlet_bcs: vec![
-            crate::fem_physics::ThermalDirichletBc {
-                node_indices: cold_nodes,
-                temperature_c: cold_temp_c,
-            },
-            crate::fem_physics::ThermalDirichletBc {
-                node_indices: hot_nodes,
-                temperature_c: hot_temp_c,
-            },
-        ],
-        convection_bcs: vec![],
-        heat_flux_bcs: vec![],
-    })
+        internal_heat_w_m3,
+    )?;
+    let mut res = crate::fem_physics::solve_steady_state_thermal(
+        &crate::fem_physics::ThermalAnalysisInput {
+            nodes_mm: nodes,
+            tets,
+            conductivity_w_mk,
+            internal_heat_w_m3,
+            dirichlet_bcs,
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        },
+    )?;
+    let payload_sha = compute_thermal_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::Thermal,
+        format!("Conformal Tet4 Thermal (Gmsh, clmax={clmax:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(cert);
+    Ok(res)
 }
 
 /// Runs live 3D linear eigenvalue buckling analysis (`K * phi = -lambda * K_G * phi`) on a B-Rep
@@ -11663,6 +14348,55 @@ pub fn run_buckling_analysis(
     )
 }
 
+/// Authoritative snapshot-bound 3D linear eigenvalue buckling FEM entry point sealing a Schema v3
+/// [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_buckling_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &BucklingFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Buckling-FEM-Solve: BucklingFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if config.num_modes == 0 {
+        return Err("BucklingFemConfig.num_modes muss >= 1 sein.".into());
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    run_buckling_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        ctx,
+    )
+}
+
+/// Authoritative document-bound 3D linear eigenvalue buckling FEM entry point capturing an
+/// immutable [`FemSolveSnapshot`] directly from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_buckling_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &BucklingFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Buckling-FEM-Solve: BucklingFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_buckling_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
 pub fn run_buckling_analysis_with_context(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -11672,10 +14406,39 @@ pub fn run_buckling_analysis_with_context(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    let bk_cfg = BucklingFemConfig::from_fem_config(config.clone(), num_modes.max(1));
+    run_buckling_analysis_internal_bound(
+        solid, mesh, mass_props, &bk_cfg, registry, None, None, ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_buckling_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    bk_cfg: &BucklingFemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
-    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
-    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let physics_cfg_sha =
+        compute_buckling_physics_config_fingerprint_v3(bk_cfg, mesh, mass_props, registry)?;
+    let presolve = capture_presolve_multiphysics_proof(
+        solid,
+        mesh,
+        mass_props,
+        bk_cfg.base.material,
+        registry,
+        physics_cfg_sha,
+        binding,
+        explicit_provenance,
+    )?;
+    let resolved_cfg = resolve_fem_boundaries(&bk_cfg.base, mesh, registry)?;
     let config = &resolved_cfg;
+    let effective_modes = bk_cfg.num_modes.clamp(1, 6);
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Buckling force_n components must all be finite".into());
     }
@@ -11729,15 +14492,40 @@ pub fn run_buckling_analysis_with_context(
             )
         })
         .collect();
-    crate::fem_physics::solve_linear_buckling(&crate::fem_physics::BucklingAnalysisInput {
-        nodes_mm: nodes,
-        tets,
-        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
-        poissons_ratio: config.material.poissons_ratio(),
-        fixed_nodes,
-        nodal_forces_n,
-        num_modes: num_modes.clamp(1, 6),
-    })
+    let e_mpa = config.material.youngs_modulus_mpa();
+    let nu = config.material.poissons_ratio();
+    let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("Tet4-Buckling", &nodes, &tets)?;
+    let discrete_bc_sha256 = compute_buckling_discrete_bc_fingerprint_v3(
+        nodes.len() * 3,
+        &fixed_nodes,
+        &nodal_forces_n,
+        e_mpa,
+        nu,
+        effective_modes,
+    )?;
+    let mut res =
+        crate::fem_physics::solve_linear_buckling(&crate::fem_physics::BucklingAnalysisInput {
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            fixed_nodes,
+            nodal_forces_n,
+            num_modes: effective_modes,
+        })?;
+    let payload_sha = compute_buckling_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::Buckling,
+        format!("Conformal Tet4 Buckling (Gmsh, clmax={clmax:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(cert);
+    Ok(res)
 }
 
 /// Runs live 3D coupled thermo-mechanical FEM (`T(x,y,z) -> eps_th = alpha*(T - T_ref) ->
@@ -11774,6 +14562,52 @@ pub fn run_thermomechanical_analysis(
     )
 }
 
+/// Authoritative snapshot-bound coupled 3D thermo-mechanical FEM entry point sealing a Schema v3
+/// [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_thermomechanical_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &ThermoMechanicalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor ThermoMechanical-FEM-Solve: ThermoMechanicalFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    run_thermomechanical_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        ctx,
+    )
+}
+
+/// Authoritative document-bound coupled 3D thermo-mechanical FEM entry point capturing an
+/// immutable [`FemSolveSnapshot`] directly from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_thermomechanical_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &ThermoMechanicalFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor ThermoMechanical-FEM-Solve: ThermoMechanicalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_thermomechanical_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_thermomechanical_analysis_with_context(
     solid: &BrepSolid,
@@ -11788,10 +14622,51 @@ pub fn run_thermomechanical_analysis_with_context(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    let tm_cfg = ThermoMechanicalFemConfig::from_fem_config(
+        config.clone(),
+        hot_temp_c,
+        cold_temp_c,
+        ref_temp_c,
+        conductivity_w_mk,
+        alpha_per_k,
+    );
+    run_thermomechanical_analysis_internal_bound(
+        solid, mesh, mass_props, &tm_cfg, registry, None, None, ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_thermomechanical_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    tm_cfg: &ThermoMechanicalFemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
-    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
-    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let physics_cfg_sha =
+        compute_thermomechanical_physics_config_fingerprint_v3(tm_cfg, mesh, mass_props, registry)?;
+    let presolve = capture_presolve_multiphysics_proof(
+        solid,
+        mesh,
+        mass_props,
+        tm_cfg.base.material,
+        registry,
+        physics_cfg_sha,
+        binding,
+        explicit_provenance,
+    )?;
+    let resolved_cfg = resolve_fem_boundaries(&tm_cfg.base, mesh, registry)?;
     let config = &resolved_cfg;
+    let hot_temp_c = tm_cfg.hot_temp_c;
+    let cold_temp_c = tm_cfg.cold_temp_c;
+    let ref_temp_c = tm_cfg.ref_temp_c;
+    let conductivity_w_mk = tm_cfg.conductivity_w_mk;
+    let alpha_per_k = tm_cfg.alpha_per_k;
+    let internal_heat_w_m3 = tm_cfg.internal_heat_w_m3;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() || !ref_temp_c.is_finite() {
         return Err("Thermo-mechanical temperatures must be finite".into());
     }
@@ -11800,6 +14675,9 @@ pub fn run_thermomechanical_analysis_with_context(
     }
     if !alpha_per_k.is_finite() || alpha_per_k < 0.0 {
         return Err("Thermal expansion coefficient alpha_per_k must be finite and >= 0".into());
+    }
+    if !internal_heat_w_m3.is_finite() {
+        return Err("Thermo-mechanical internal heat generation must be finite".into());
     }
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Thermo-mechanical force_n components must be finite".into());
@@ -11847,7 +14725,7 @@ pub fn run_thermomechanical_analysis_with_context(
     if !force_mag.is_finite() || force_mag > 1e12 {
         return Err("Thermo-mechanical force_n magnitude must be finite and <= 1e12 N".into());
     }
-    let nodal_forces_n = if force_mag > 1e-12 {
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = if force_mag > 1e-12 {
         let inv_n = 1.0 / (hot_load_nodes.len() as f64);
         hot_load_nodes
             .iter()
@@ -11866,34 +14744,75 @@ pub fn run_thermomechanical_analysis_with_context(
         Vec::new()
     };
 
-    crate::fem_physics::solve_coupled_thermomechanical(&crate::fem_physics::ThermoMechanicalInput {
-        thermal: crate::fem_physics::ThermalAnalysisInput {
-            nodes_mm: nodes,
-            tets,
-            conductivity_w_mk,
-            internal_heat_w_m3: 0.0,
-            dirichlet_bcs: vec![
-                crate::fem_physics::ThermalDirichletBc {
-                    node_indices: cold_fixed_nodes.clone(),
-                    temperature_c: cold_temp_c,
-                },
-                crate::fem_physics::ThermalDirichletBc {
-                    node_indices: hot_load_nodes,
-                    temperature_c: hot_temp_c,
-                },
-            ],
-            convection_bcs: vec![],
-            heat_flux_bcs: vec![],
+    let dirichlet_bcs = vec![
+        crate::fem_physics::ThermalDirichletBc {
+            node_indices: cold_fixed_nodes.clone(),
+            temperature_c: cold_temp_c,
         },
+        crate::fem_physics::ThermalDirichletBc {
+            node_indices: hot_load_nodes,
+            temperature_c: hot_temp_c,
+        },
+    ];
+    let e_mpa = config.material.youngs_modulus_mpa();
+    let nu = config.material.poissons_ratio();
+    let sy_mpa = config.material.yield_strength_mpa();
+    let volume_mesh_sha256 =
+        compute_volume_mesh_fingerprint_v3("Tet4-ThermoMechanical", &nodes, &tets)?;
+    let thermal_bc_sha = compute_thermal_discrete_bc_fingerprint_v3(
+        &dirichlet_bcs,
+        &[],
+        &[],
+        conductivity_w_mk,
+        internal_heat_w_m3,
+    )?;
+    let discrete_bc_sha256 = compute_thermomechanical_discrete_bc_fingerprint_v3(
+        &thermal_bc_sha,
+        nodes.len() * 3,
+        &cold_fixed_nodes,
+        &[],
+        &nodal_forces_n,
         ref_temp_c,
         alpha_per_k,
-        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
-        poissons_ratio: config.material.poissons_ratio(),
-        yield_strength_mpa: config.material.yield_strength_mpa(),
-        fixed_nodes: cold_fixed_nodes,
-        fixed_dofs: vec![],
-        nodal_forces_n,
-    })
+        e_mpa,
+        nu,
+        sy_mpa,
+    )?;
+
+    let mut res = crate::fem_physics::solve_coupled_thermomechanical(
+        &crate::fem_physics::ThermoMechanicalInput {
+            thermal: crate::fem_physics::ThermalAnalysisInput {
+                nodes_mm: nodes,
+                tets,
+                conductivity_w_mk,
+                internal_heat_w_m3,
+                dirichlet_bcs,
+                convection_bcs: vec![],
+                heat_flux_bcs: vec![],
+            },
+            ref_temp_c,
+            alpha_per_k,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            yield_strength_mpa: sy_mpa,
+            fixed_nodes: cold_fixed_nodes,
+            fixed_dofs: vec![],
+            nodal_forces_n,
+        },
+    )?;
+    let payload_sha = compute_thermomechanical_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::ThermoMechanical,
+        format!("Conformal Tet4 ThermoMechanical (Gmsh, clmax={clmax:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(cert);
+    Ok(res)
 }
 
 /// Runs live 3D nonlinear elastoplastic FEM (`J2 von Mises` radial-return plasticity with bilinear
@@ -12292,6 +15211,158 @@ pub fn run_nbody_assembly_contact_analysis(
         nodal_forces_n,
         bolt_pretension_n,
     })
+}
+
+/// Builds an explicit non-release-grade exploratory [`MultiPhysicsIntegrityCertificate`] for
+/// `Elastoplastic`, `Nlgeom`, or `MultibodyContact` (`release_binding_supported = false`,
+/// `release_classification = ExploratoryNotReleaseBound`, `validation_level = NumericalSimulation`).
+pub fn build_exploratory_multiphysics_certificate<T: Serialize>(
+    solver_kind: MultiPhysicsSolverKind,
+    mesher_used: impl Into<String>,
+    result: &T,
+    binding: Option<&FemModelBindingContext>,
+    physics_config_summary: &str,
+) -> Result<MultiPhysicsIntegrityCertificate, String> {
+    if solver_kind.release_binding_supported() {
+        return Err(format!(
+            "build_exploratory_multiphysics_certificate ist nur fuer explorative Solver zulaessig (nicht {:?}).",
+            solver_kind
+        ));
+    }
+    let zero_hash = crate::drawing::sha256_hex(b"hainbuch-exploratory-unbound-v3");
+    let config_hash = crate::drawing::sha256_hex(
+        format!(
+            "hainbuch-exploratory-config-v3:{:?}:{physics_config_summary}",
+            solver_kind
+        )
+        .as_bytes(),
+    );
+    let proof = PreSolveMultiPhysicsProof {
+        model_hash: binding.map(|b| b.model_hash.clone()),
+        brep_solid_sha256: binding
+            .map(|b| b.brep_solid_sha256.clone())
+            .unwrap_or_else(|| zero_hash.clone()),
+        geometry_mesh_sha256: binding
+            .map(|b| b.geometry_sha256.clone())
+            .unwrap_or_else(|| zero_hash.clone()),
+        material_fingerprint_sha256: binding
+            .map(|b| b.material_sha256.clone())
+            .unwrap_or_else(|| zero_hash.clone()),
+        tnp_registry_sha256: binding
+            .map(|b| b.tnp_registry_sha256.clone())
+            .unwrap_or(zero_hash),
+        physics_config_sha256: config_hash,
+        provenance_trust: binding.map(|b| b.provenance_trust),
+    };
+    let payload_sha = compute_exploratory_result_payload_sha256(solver_kind, result)?;
+    seal_multiphysics_certificate(solver_kind, mesher_used, proof, None, payload_sha)
+}
+
+/// Wraps an exploratory (`Elastoplastic`, `Nlgeom`, `MultibodyContact`) result with explicit
+/// `release_grade = false`, `ExploratoryNotReleaseBound` classification, and a non-release-bound
+/// Schema v3 certificate that `EngineeringEvidenceGraph` strictly rejects with
+/// `MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND`.
+pub fn wrap_exploratory_multiphysics_result<T: Serialize>(
+    solver_kind: MultiPhysicsSolverKind,
+    mesher_used: impl Into<String>,
+    result: T,
+    binding: Option<&FemModelBindingContext>,
+    physics_config_summary: &str,
+) -> Result<ExploratoryMultiPhysicsResult<T>, String> {
+    let certificate = build_exploratory_multiphysics_certificate(
+        solver_kind,
+        mesher_used,
+        &result,
+        binding,
+        physics_config_summary,
+    )?;
+    let diag = format!(
+        "{MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE}: Solver {:?} ist als ExploratoryNotReleaseBound (release_grade=false) eingestuft und nicht fuer freigaberelevante Nachweise zugelassen; keine externe physische Validierung.",
+        solver_kind
+    );
+    Ok(ExploratoryMultiPhysicsResult {
+        result,
+        certificate,
+        release_grade: false,
+        release_classification: MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound,
+        release_block_reason_code: MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.to_string(),
+        externally_physically_validated: false,
+        diagnostics: vec![diag],
+    })
+}
+
+/// Runs J2 elastoplastic FEM on a [`FemSolveSnapshot`] and returns an explicitly non-release-grade
+/// [`ExploratoryMultiPhysicsResult`] (`release_grade = false`, `ExploratoryNotReleaseBound`).
+pub fn run_elastoplastic_exploratory_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &FemConfig,
+    tangent_modulus_mpa: f64,
+    num_load_steps: usize,
+    ctx: &crate::job::JobContext,
+) -> Result<ExploratoryMultiPhysicsResult<crate::fem_physics::ElastoplasticResult>, String> {
+    if config.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Elastoplastic-FEM-Solve: FemConfig.material={:?} vs Snapshot.material={:?}.",
+            config.material, snapshot.material
+        ));
+    }
+    let res = run_elastoplastic_analysis_with_context(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        tangent_modulus_mpa,
+        num_load_steps,
+        Some(&snapshot.tnp_registry),
+        ctx,
+    )?;
+    let cfg_summary = format!(
+        "mat={:?};et={tangent_modulus_mpa:.6};steps={num_load_steps};res={};F={:?}",
+        config.material, config.grid_resolution, config.force_n
+    );
+    wrap_exploratory_multiphysics_result(
+        MultiPhysicsSolverKind::Elastoplastic,
+        "Conformal Tet4 Elastoplastic J2 (Exploratory)",
+        res,
+        Some(&snapshot.binding),
+        &cfg_summary,
+    )
+}
+
+/// Runs geometrically nonlinear `NLGEOM` FEM on a [`FemSolveSnapshot`] and returns an explicitly
+/// non-release-grade [`ExploratoryMultiPhysicsResult`] (`release_grade = false`, `ExploratoryNotReleaseBound`).
+pub fn run_nlgeom_exploratory_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &FemConfig,
+    num_load_steps: usize,
+    ctx: &crate::job::JobContext,
+) -> Result<ExploratoryMultiPhysicsResult<crate::fem_physics::NlgeomResult>, String> {
+    if config.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor NLGEOM-FEM-Solve: FemConfig.material={:?} vs Snapshot.material={:?}.",
+            config.material, snapshot.material
+        ));
+    }
+    let res = run_nlgeom_analysis_with_context(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        num_load_steps,
+        Some(&snapshot.tnp_registry),
+        ctx,
+    )?;
+    let cfg_summary = format!(
+        "mat={:?};steps={num_load_steps};res={};F={:?}",
+        config.material, config.grid_resolution, config.force_n
+    );
+    wrap_exploratory_multiphysics_result(
+        MultiPhysicsSolverKind::Nlgeom,
+        "Conformal Tet4 NLGEOM Total-Lagrangian (Exploratory)",
+        res,
+        Some(&snapshot.binding),
+        &cfg_summary,
+    )
 }
 
 #[cfg(test)]
@@ -13251,6 +16322,65 @@ mod tests {
         assert!(
             tet10_stiffness_and_gp(&pts, &dmat).is_none(),
             "locally inverted Tet10 must be rejected when Gauss-point Jacobians disagree in sign"
+        );
+        // Subtle mid-edge shift that leaves Gauss points positive but inverts corner 0 Jacobian!
+        let mut corner_inv_pts = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [2.0, 0.0, 0.0], // shifted close to vertex 0 -> corner Jacobian < 0!
+            [5.0, 5.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 5.0, 5.0],
+            [5.0, 0.0, 5.0],
+        ];
+        let ca = audit_single_tet10(&corner_inv_pts);
+        assert!(ca.linear_ok && !ca.corner_ok && !ca.is_valid());
+        assert!(
+            tet10_stiffness_and_gp(&corner_inv_pts, &dmat).is_none(),
+            "corner-inverted curved Tet10 MUST also be rejected fail-closed"
+        );
+        // Bounded local mid-node untangler recovers strictly valid curved Tet10 while preserving volume
+        let tets_one = [[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+        let exact_vol = 10.0 * 10.0 * 10.0 / 6.0;
+        let untangled =
+            try_untangle_curved_tet10_midnodes(&mut corner_inv_pts, &tets_one, exact_vol);
+        assert!(
+            untangled.is_some(),
+            "bounded mid-node untangler must rescue curved-only corner inversion"
+        );
+        let (n_relaxed, clean_a) = untangled.unwrap();
+        assert!(n_relaxed >= 1);
+        assert_eq!(clean_a.total_invalid_elements, 0);
+        assert!(clean_a.min_linear_scaled_jacobian > 0.0);
+        assert!(clean_a.min_quadratic_scaled_jacobian > 0.0);
+        assert!(tet10_stiffness_and_gp(&corner_inv_pts, &dmat).is_some());
+
+        // Genuinely linear-inverted Tet10 (swapped corners 1 <-> 2) MUST NEVER be rescued!
+        let mut lin_inv_pts = corner_inv_pts;
+        lin_inv_pts.swap(1, 2);
+        let la = audit_single_tet10(&lin_inv_pts);
+        assert!(!la.linear_ok && !la.is_valid());
+        assert!(
+            try_untangle_curved_tet10_midnodes(&mut lin_inv_pts, &tets_one, exact_vol).is_none(),
+            "linear-inverted Tet10 MUST fail closed (never silently bypassed)"
+        );
+
+        // Verify high-order Gmsh geo emits Netgen-free OptHom directives before Merge
+        let ho_geo = build_gmsh_healing_geo_with_high_order(
+            std::path::Path::new("/tmp/dn110_r1.step"),
+            16.0,
+            GmshStrategy::Stage1DelaunayOccAutoFix,
+            GmshHighOrderProfile::StandardElasticOpt,
+        );
+        assert!(ho_geo.contains("Mesh.HighOrderOptimize = 2;"));
+        assert!(ho_geo.contains("Mesh.Optimize = 1;"));
+        assert!(!ho_geo.contains("Mesh.OptimizeNetgen"));
+        assert!(!ho_geo.contains("Mesh.Algorithm3D = 4;"));
+        assert!(
+            ho_geo.find("Mesh.HighOrderOptimize = 2;").unwrap() < ho_geo.find("Merge ").unwrap()
         );
 
         // 3. Single-element-thick pure bending test: 8-GP trilinear extrapolation recovers

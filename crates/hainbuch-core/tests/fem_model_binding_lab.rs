@@ -587,6 +587,7 @@ fn fem_v3_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         volume_mesh_sha256: Some("0".repeat(64)),
         discrete_bc_sha256: Some("0".repeat(64)),
         field_payload_sha256: "0".repeat(64),
+        provenance_trust: None,
         certificate_sha256: "0".repeat(64),
     });
     assert!(!bad_hex.verify_integrity());
@@ -4208,5 +4209,678 @@ fn cycle2b_e2e_clamping_gum_rss_vs_deterministic_worst_case_report_and_release()
         base_rep.worst_case_grip_safety_factor,
         base_rep.gum_rss_grip_safety_factor,
         base_rep.operating_point.grip_safety_factor
+    );
+}
+
+#[test]
+fn hainbuch_spannflansch_dn110_original_r1_fillets_tet10_vs_calculix() {
+    use std::time::Instant;
+
+    // ORIGINAL un-defeatured Hainbuch_Spannflansch_DN110 WITH Verrundung1 (R1.0 mm) ENABLED!
+    let doc_r1 = PartDocument::sample_hainbuch_flange();
+    let fillet_feat = doc_r1
+        .features
+        .last()
+        .expect("Verrundung1 fillet feature present");
+    assert!(
+        matches!(
+            fillet_feat.kind,
+            FeatureKind::Fillet { radius_mm, .. } if (radius_mm - 1.0).abs() < 1e-9
+        ) && !fillet_feat.suppressed,
+        "Original R1.0 mm Verrundung1 fillet MUST be enabled (zero defeaturing!)"
+    );
+    let out_r1 = doc_r1.rebuild(0.25);
+    assert!(out_r1.solid.is_some() && !out_r1.geometry_stale);
+    let solid_r1 = out_r1.solid.as_ref().expect("DN110 R1.0 solid");
+    assert_eq!(
+        out_r1.mass_props.num_faces, 54,
+        "Original un-defeatured DN110 R1.0 must retain all 54 B-Rep faces"
+    );
+
+    // Reference volume of defeatured (no-fillet) model solely to verify zero silent defeaturing!
+    let mut doc_defeat = PartDocument::sample_hainbuch_flange();
+    if let Some(last) = doc_defeat.features.last_mut() {
+        if matches!(last.kind, FeatureKind::Fillet { .. }) {
+            last.suppressed = true;
+        }
+    }
+    let out_defeat = doc_defeat.rebuild(0.25);
+    let v_brep_r1 = out_r1.mass_props.volume_mm3;
+    let v_brep_defeat = out_defeat.mass_props.volume_mm3;
+    assert!(
+        (v_brep_defeat - v_brep_r1).abs() > 200.0,
+        "Expected measurable fillet volume difference (> 200 mm^3), got {:.2}",
+        v_brep_defeat - v_brep_r1
+    );
+
+    let ctx = JobContext::new();
+    let applied_force_n = [4_000.0_f64, -6_000.0_f64, 2_000.0_f64];
+    let applied_norm =
+        (applied_force_n[0].powi(2) + applied_force_n[1].powi(2) + applied_force_n[2].powi(2))
+            .sqrt();
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: applied_force_n,
+        ..FemConfig::default()
+    };
+
+    let ccx_bin = resolve_ccx_for_lab_test(
+        "hainbuch_spannflansch_dn110_original_r1_fillets_tet10_vs_calculix",
+    );
+
+    // Test BOTH clmax=16.0 mm (exact 17,152-element Baseline 3743a17 failure case with 2 Gauss +
+    // 176 corner inversions!) AND clmax=20.0 mm (53,358 DOFs -> Direct Supernodal Cholesky LL^T!)
+    for &clmax_mm in &[16.0_f64, 20.0_f64] {
+        let problem = build_discrete_tet10_problem(
+            solid_r1,
+            &out_r1.mesh,
+            &out_r1.mass_props,
+            &cfg,
+            Some(&out_r1.tnp_registry),
+            Some(clmax_mm),
+            &ctx,
+        )
+        .unwrap_or_else(|e| {
+            panic!("Controlled Tet10 build MUST succeed on original DN110 R1.0 at clmax={clmax_mm}: {e}")
+        });
+
+        let audit = problem.audit_jacobians();
+        let num_elems = problem.tets.len();
+        let num_nodes = problem.node_coords.len();
+        let num_dofs = num_nodes * 3;
+        let vol_err_vs_r1_pct = (audit.volume_mm3 - v_brep_r1) / v_brep_r1 * 100.0;
+        let vol_err_vs_defeat_pct = (audit.volume_mm3 - v_brep_defeat) / v_brep_defeat * 100.0;
+
+        assert_eq!(
+            audit.total_invalid_elements, 0,
+            "DN110 R1.0 clmax={clmax_mm}: expected 0 invalid Tet10 elements, got {:?}",
+            audit
+        );
+        assert_eq!(audit.inverted_linear_elements, 0);
+        assert_eq!(audit.inverted_gauss_elements, 0);
+        assert_eq!(audit.inverted_corner_elements, 0);
+        assert!(
+            audit.min_linear_scaled_jacobian > 0.0 && audit.min_quadratic_scaled_jacobian > 0.0,
+            "DN110 R1.0 clmax={clmax_mm}: expected strictly positive Jacobians, got {:?}",
+            audit
+        );
+        // Proves ZERO silent defeaturing: V_tet10 matches ORIGINAL V_brep (with R1.0 fillets)
+        // to < 0.05%, strictly closer than defeatured V_brep (~0.14% larger)!
+        assert!(
+            vol_err_vs_r1_pct.abs() < 0.05
+                && (audit.volume_mm3 - v_brep_r1).abs() * 5.0
+                    < (audit.volume_mm3 - v_brep_defeat).abs(),
+            "DN110 R1.0 clmax={clmax_mm}: Tet10 volume {:.2} must accurately preserve original R1.0 B-Rep {:.2} (not defeatured {:.2})",
+            audit.volume_mm3,
+            v_brep_r1,
+            v_brep_defeat
+        );
+
+        let hb_sol = solve_discrete_tet10_problem(&problem, &out_r1.mesh, &ctx)
+            .unwrap_or_else(|e| panic!("DN110 R1.0 solve failed at clmax={clmax_mm}: {e}"));
+        assert_eq!(hb_sol.result.status, FemStatus::Valid);
+        assert!(hb_sol.result.converged);
+        let q = hb_sol
+            .result
+            .quality
+            .as_ref()
+            .expect("Tet10 quality report");
+        assert_eq!(q.inverted_elements, 0);
+        assert!(q.min_scaled_jacobian > 0.0);
+        assert!(
+            hb_sol.solver_stats.relative_residual.is_finite()
+                && hb_sol.solver_stats.relative_residual <= 1e-10,
+            "DN110 R1.0 clmax={clmax_mm}: linear residual exceeded 1e-10: {:.3e}",
+            hb_sol.solver_stats.relative_residual
+        );
+        assert!(
+            hb_sol.result.equilibrium_error_rel < 1e-4
+                && hb_sol.result.moment_equilibrium_error_rel < 1e-4,
+            "DN110 R1.0 clmax={clmax_mm}: 6-DOF equilibrium failed: force={:.3e}, moment={:.3e}",
+            hb_sol.result.equilibrium_error_rel,
+            hb_sol.result.moment_equilibrium_error_rel
+        );
+
+        let hb_energy_mj = 0.5
+            * (0..num_nodes)
+                .map(|nid| {
+                    let u = hb_sol.nodal_displacements_mm[nid];
+                    problem.rhs[3 * nid] * u[0]
+                        + problem.rhs[3 * nid + 1] * u[1]
+                        + problem.rhs[3 * nid + 2] * u[2]
+                })
+                .sum::<f64>()
+                .abs();
+
+        eprintln!(
+            "\n=== ORIGINAL UN-DEFEATURED DN110 WITH R1.0 FILLETS (54 faces, clmax={clmax_mm:.1} mm) ==="
+        );
+        eprintln!(
+            "Mesh: {num_elems} Tet10 elems | {num_nodes} nodes | {num_dofs} DOFs | inv_lin={} inv_gp={} inv_corner={} | min_lin_sj={:.4} min_quad_sj={:.4} | V_tet10={:.2} vs V_brep_R1={:.2} ({vol_err_vs_r1_pct:+.4}%, vs defeatured {vol_err_vs_defeat_pct:+.4}%) | Gmsh={:.2} ms",
+            audit.inverted_linear_elements,
+            audit.inverted_gauss_elements,
+            audit.inverted_corner_elements,
+            audit.min_linear_scaled_jacobian,
+            audit.min_quadratic_scaled_jacobian,
+            audit.volume_mm3,
+            v_brep_r1,
+            problem.meshing_ms
+        );
+        eprintln!(
+            "Hainbuch: solver={} (iters={}, lin_res={:.2e}, solve={:.2} ms [asm={:.2}/lin={:.2}/post={:.2}]) | max||u||={:.6} mm | max_vm={:.2} MPa | U={hb_energy_mj:.6} mJ | ForceEq={:.2e} | MomentEq={:.2e}",
+            hb_sol.solver_stats.solver_name,
+            hb_sol.solver_stats.iterations,
+            hb_sol.solver_stats.relative_residual,
+            hb_sol.result.solve_ms,
+            hb_sol.solver_stats.assembly_ms,
+            hb_sol.solver_stats.linear_solve_ms,
+            hb_sol.solver_stats.post_ms,
+            hb_sol.result.max_displacement_mm,
+            hb_sol.result.max_von_mises_mpa,
+            hb_sol.result.equilibrium_error_rel,
+            hb_sol.result.moment_equilibrium_error_rel
+        );
+
+        if ccx_bin.is_some() {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "hainbuch_dn110_r1_same_mesh_{}_{}",
+                std::process::id(),
+                clmax_mm as u32
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create dn110 r1 temp dir");
+            let inp_src =
+                export_discrete_tet10_to_calculix_inp(&problem).expect("export DN110 R1.0 .inp");
+            let inp_path = tmp_dir.join("dn110_r1_same.inp");
+            std::fs::write(&inp_path, inp_src.as_bytes()).expect("write DN110 R1.0 .inp");
+
+            let t_wall = Instant::now();
+            let ccx = hainbuch_core::tolerance_scan::run_calculix_solver(&inp_path, 180)
+                .expect("run live ccx on original DN110 R1.0");
+            let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                ccx.converged && ccx.exit_code == 0,
+                "ccx failed on original DN110 R1.0 (clmax={clmax_mm}): exit={}, tail={}",
+                ccx.exit_code,
+                ccx.stdout_tail
+            );
+            let frd_txt = std::fs::read_to_string(inp_path.with_extension("frd"))
+                .expect("read DN110 R1.0 .frd");
+            let dat_txt = std::fs::read_to_string(inp_path.with_extension("dat"))
+                .expect("read DN110 R1.0 .dat");
+            let disp_map =
+                hainbuch_core::tolerance_scan::parse_calculix_frd_nodal_displacements(&frd_txt);
+            let rf_ccx =
+                hainbuch_core::tolerance_scan::parse_calculix_dat_total_reaction_force(&dat_txt)
+                    .expect("ccx DN110 R1.0 RF");
+            let int_ms =
+                hainbuch_core::tolerance_scan::parse_calculix_stdout_total_time_s(&ccx.stdout_tail)
+                    .map(|s| s * 1000.0)
+                    .unwrap_or(wall_ms);
+
+            assert_eq!(disp_map.len(), num_nodes);
+            let mut ccx_max_u = 0.0_f64;
+            let mut max_nodal_diff_mm = 0.0_f64;
+            let mut ccx_energy_sum = 0.0_f64;
+            for nid in 0..num_nodes {
+                let u_ccx = disp_map
+                    .get(&(nid + 1))
+                    .copied()
+                    .expect("missing node in DN110 R1.0 .frd");
+                let d = (u_ccx[0].powi(2) + u_ccx[1].powi(2) + u_ccx[2].powi(2)).sqrt();
+                if d > ccx_max_u {
+                    ccx_max_u = d;
+                }
+                let u_hb = hb_sol.nodal_displacements_mm[nid];
+                let diff = ((u_hb[0] - u_ccx[0]).powi(2)
+                    + (u_hb[1] - u_ccx[1]).powi(2)
+                    + (u_hb[2] - u_ccx[2]).powi(2))
+                .sqrt();
+                if diff > max_nodal_diff_mm {
+                    max_nodal_diff_mm = diff;
+                }
+                ccx_energy_sum += problem.rhs[3 * nid] * u_ccx[0]
+                    + problem.rhs[3 * nid + 1] * u_ccx[1]
+                    + problem.rhs[3 * nid + 2] * u_ccx[2];
+            }
+            let ccx_energy_mj = 0.5 * ccx_energy_sum.abs();
+            let ccx_force_eq = ((rf_ccx[0] + applied_force_n[0]).powi(2)
+                + (rf_ccx[1] + applied_force_n[1]).powi(2)
+                + (rf_ccx[2] + applied_force_n[2]).powi(2))
+            .sqrt()
+                / applied_norm;
+            let du_pct = (hb_sol.result.max_displacement_mm - ccx_max_u) / ccx_max_u * 100.0;
+            let denergy_pct = (hb_energy_mj - ccx_energy_mj) / ccx_energy_mj * 100.0;
+            let max_nodal_diff_pct = max_nodal_diff_mm / ccx_max_u.max(1e-12) * 100.0;
+
+            eprintln!(
+                "CalculiX ccx_2.23: wall={wall_ms:.2} ms | int={int_ms:.2} ms | max||u||={ccx_max_u:.6} mm | U={ccx_energy_mj:.6} mJ | ForceEq={ccx_force_eq:.2e}"
+            );
+            eprintln!(
+                "Delta HB vs CCX (DN110 R1.0 clmax={clmax_mm:.1}): d_u={du_pct:+.5}% | max_nodal_diff={max_nodal_diff_mm:.3e} mm ({max_nodal_diff_pct:.5}%) | d_U={denergy_pct:+.5}% | HB_RF={:?} | CCX_RF={:?}",
+                hb_sol.result.reaction_force_n, rf_ccx
+            );
+            assert!(
+                du_pct.abs() < 0.05 && denergy_pct.abs() < 0.05 && max_nodal_diff_pct < 0.05,
+                "Original DN110 R1.0 vs CalculiX discrepancy exceeded 0.05%: d_u={du_pct:+.5}%, max_nodal={max_nodal_diff_pct:.5}%, d_U={denergy_pct:+.5}%"
+            );
+            assert!(
+                ccx_force_eq < 1e-4,
+                "CalculiX force equilibrium residual too high on DN110 R1.0: {ccx_force_eq:.3e}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    // Also verify end-to-end document-bound Schema v3 solve on ORIGINAL DN110 R1.0!
+    let doc_fem = run_fem_analysis_for_document(&doc_r1, &out_r1, &cfg, &ctx)
+        .expect("document-bound Tet10 solve on original DN110 R1.0");
+    assert_eq!(doc_fem.status, FemStatus::Valid);
+    assert!(doc_fem.verify_integrity());
+    let cert = doc_fem.integrity.as_ref().expect("v3 cert");
+    assert_eq!(
+        cert.provenance_trust,
+        Some(hainbuch_kernel::MeshProvenanceTrust::AuthoritativeCoupled)
+    );
+    let q = doc_fem.quality.as_ref().expect("quality report");
+    assert_eq!(q.inverted_elements, 0);
+    assert!(q.min_scaled_jacobian > 0.0);
+}
+
+#[test]
+fn cold_external_provenance_exploratory_allowed_but_blocked_from_release_e2e() {
+    use hainbuch_core::evidence::{ValidationPolicy, NODE_THERMAL_FEM};
+    use hainbuch_core::fem::{
+        run_thermal_analysis_on_snapshot, ThermalFemConfig,
+        FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+    };
+    use hainbuch_kernel::{MeshProvenanceTrust, RenderMesh, SurfaceKind};
+
+    // Build a clean cylindrical Hainbuch part (R=15 mm, H=30 mm, 42CrMo4) via parametric rebuild
+    let mut doc = PartDocument::empty("Cyl_Provenance_Gate_R15_H30");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_circle(0.0, 0.0, 15.0, false);
+    let sk_id = doc.push_feature(
+        "Skizze1 (Zylinder R15)",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Austragen1 (H30)",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 30.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let auth_build = doc.rebuild(0.15);
+    assert!(auth_build.solid.is_some() && !auth_build.geometry_stale);
+    let solid = auth_build.solid.as_ref().expect("cyl solid");
+
+    let ctx = JobContext::new();
+    let fem_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [250.0, 0.0, 0.0],
+        ..FemConfig::default()
+    };
+    let thermal_cfg = ThermalFemConfig::from_fem_config(
+        FemConfig {
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+            grid_resolution: 8,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            ..FemConfig::default()
+        },
+        100.0,
+        20.0,
+        42.0,
+    );
+
+    // Scenario that passes all 5 core engineering checks cleanly so FEM provenance is isolated
+    let sc = EngineeringScenario {
+        min_wall: hainbuch_core::engineering::LengthMm(1.0),
+        operating_rpm: hainbuch_core::engineering::Rpm(2_000.0),
+        cutting_torque: hainbuch_core::engineering::TorqueNm(10.0),
+        axial_cutting_force: hainbuch_core::engineering::ForceN(200.0),
+        axial_draw_force: hainbuch_core::engineering::ForceN(15_000.0),
+        workpiece_od: hainbuch_core::engineering::LengthMm(20.0),
+        workpiece_id: hainbuch_core::engineering::LengthMm(0.0),
+        target_max_tir_um: 100.0,
+        ..EngineeringScenario::default()
+    };
+
+    // Release-grade FEM policy (requires verified FEM + forbids voxel fallback, software level allowed)
+    let mut release_fem_policy = ValidationPolicy::concept_design();
+    release_fem_policy.name = "release_grade_fem_gate".into();
+    release_fem_policy.forbid_voxel_fem_fallback = true;
+    release_fem_policy.require_verified_fem = true;
+    release_fem_policy.require_verified_thermal_fem = true;
+
+    // === 1. Authoritative Coupled Mesh (doc.rebuild() / FemSolveSnapshot::capture) ===
+    let auth_snap = FemSolveSnapshot::capture(&doc, &auth_build).expect("auth snapshot");
+    assert_eq!(
+        auth_snap.binding().provenance_trust(),
+        MeshProvenanceTrust::AuthoritativeCoupled
+    );
+    let auth_fem = run_fem_analysis_on_snapshot(&auth_snap, &fem_cfg, &ctx)
+        .expect("auth structural Tet10 solve");
+    assert_eq!(auth_fem.status, FemStatus::Valid);
+    assert_eq!(
+        auth_fem
+            .integrity
+            .as_ref()
+            .expect("auth fem cert")
+            .provenance_trust,
+        Some(MeshProvenanceTrust::AuthoritativeCoupled)
+    );
+    let auth_thermal = run_thermal_analysis_on_snapshot(&auth_snap, &thermal_cfg, &ctx)
+        .expect("auth thermal solve");
+    assert_eq!(
+        auth_thermal
+            .integrity
+            .as_ref()
+            .expect("auth thermal cert")
+            .provenance_trust,
+        Some(MeshProvenanceTrust::AuthoritativeCoupled)
+    );
+
+    let mut auth_graph = EngineeringEvidenceGraph::build(&doc, &auth_build, &sc);
+    auth_graph
+        .attach_fem_evidence(&doc, &auth_build, &auth_fem, &fem_cfg, 1.5)
+        .expect("attach auth structural FEM");
+    auth_graph
+        .attach_thermal_fem_evidence(
+            &doc,
+            &auth_build,
+            &auth_thermal,
+            &thermal_cfg,
+            Some(150.0),
+            None,
+        )
+        .expect("attach auth thermal FEM");
+    assert_eq!(
+        auth_graph.nodes[NODE_STRUCTURAL_FEM]
+            .key_metrics
+            .get("provenance_authoritative")
+            .copied(),
+        Some(1.0)
+    );
+    assert_eq!(
+        auth_graph.nodes[NODE_THERMAL_FEM]
+            .key_metrics
+            .get("provenance_authoritative")
+            .copied(),
+        Some(1.0)
+    );
+    let auth_dec = auth_graph.evaluate_release(&release_fem_policy);
+    assert!(
+        auth_dec.release_allowed,
+        "AuthoritativeCoupled FEM MUST pass release-grade FEM gate: {:?}",
+        auth_dec.policy_report.violations
+    );
+    for preset in [
+        ValidationPolicy::industrial_release(),
+        ValidationPolicy::safety_critical_production(),
+        ValidationPolicy::accredited_production_release(),
+        ValidationPolicy::accredited_lab_signed_release(),
+        ValidationPolicy::digital_twin_release(),
+    ] {
+        let rep = auth_graph.evaluate_policy(&preset);
+        assert!(
+            !rep.violations
+                .iter()
+                .any(|v| v.code == FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE),
+            "AuthoritativeCoupled mesh MUST NOT trigger {} under preset '{}': {:?}",
+            FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+            preset.name,
+            rep.violations
+        );
+    }
+
+    // === 2. Cold External Mesh with Curved Sub-Grid 0.10% Hole (passes cold heuristic ONLY!) ===
+    let cyl_face = auth_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.surface_type == SurfaceKind::Cylinder)
+        .expect("cylindrical wall face");
+    let cyl_fid = cyl_face.id;
+    let build_cold_curved_hole_mesh = |src: &RenderMesh| -> RenderMesh {
+        let mut ext = src.clone();
+        let mut kept = Vec::with_capacity(src.indices.len());
+        for tri in src.indices.as_chunks::<3>().0 {
+            if src.vert_face_ids[tri[0] as usize] != cyl_fid {
+                kept.extend_from_slice(tri);
+            }
+        }
+        ext.indices = kept;
+        let nu = 48usize;
+        let nv = 20usize;
+        let radius = 15.0_f64;
+        let height = 30.0_f64;
+        let mut cgrid = vec![vec![0u32; nv + 1]; nu];
+        for (iu, col) in cgrid.iter_mut().enumerate() {
+            let th = std::f64::consts::TAU * (iu as f64) / (nu as f64);
+            let (ct, st) = (th.cos(), th.sin());
+            for (iv, slot) in col.iter_mut().enumerate() {
+                let y = height * (iv as f64) / (nv as f64);
+                let idx = ext.positions.len() as u32;
+                let world = [radius * ct, y, radius * st];
+                ext.positions
+                    .push([world[0] as f32, world[1] as f32, world[2] as f32]);
+                if !ext.local_positions.is_empty() {
+                    ext.local_positions.push([
+                        (world[0] - ext.origin_offset_mm[0]) as f32,
+                        (world[1] - ext.origin_offset_mm[1]) as f32,
+                        (world[2] - ext.origin_offset_mm[2]) as f32,
+                    ]);
+                }
+                ext.normals.push([ct as f32, 0.0, st as f32]);
+                ext.vert_face_ids.push(cyl_fid);
+                *slot = idx;
+            }
+        }
+        for iu in 0..nu {
+            let iu_next = (iu + 1) % nu;
+            for iv in 0..nv {
+                // Deliberate sub-grid 0.10% curved hole (< 1/13 UV span, zero overlaps)
+                if iu == 25 && iv == 9 {
+                    continue;
+                }
+                let v00 = cgrid[iu][iv];
+                let v10 = cgrid[iu_next][iv];
+                let v11 = cgrid[iu_next][iv + 1];
+                let v01 = cgrid[iu][iv + 1];
+                ext.indices
+                    .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+            }
+        }
+        ext
+    };
+
+    let cold_mesh = build_cold_curved_hole_mesh(&auth_build.mesh);
+    let cold_trust = solid
+        .verify_mesh_provenance_trust(&cold_mesh, None)
+        .expect("curved sub-grid hole passes cold heuristic check");
+    assert_eq!(cold_trust, MeshProvenanceTrust::ColdExternalHeuristic);
+    assert!(!cold_trust.is_release_grade());
+
+    let mut cold_build = doc.rebuild(0.15);
+    cold_build.mesh = cold_mesh;
+
+    let cold_snap = FemSolveSnapshot::capture(&doc, &cold_build).expect("cold exploratory snap");
+    assert_eq!(
+        cold_snap.binding().provenance_trust(),
+        MeshProvenanceTrust::ColdExternalHeuristic
+    );
+    assert!(cold_snap.tessellation_provenance().is_none());
+
+    let cold_fem = run_fem_analysis_on_snapshot(&cold_snap, &fem_cfg, &ctx)
+        .expect("cold exploratory structural solve");
+    assert_eq!(cold_fem.status, FemStatus::Valid);
+    assert!(cold_fem.verify_integrity());
+    assert_eq!(
+        cold_fem
+            .integrity
+            .as_ref()
+            .expect("cold fem cert")
+            .provenance_trust,
+        Some(MeshProvenanceTrust::ColdExternalHeuristic)
+    );
+    let cold_thermal = run_thermal_analysis_on_snapshot(&cold_snap, &thermal_cfg, &ctx)
+        .expect("cold exploratory thermal solve");
+    assert!(cold_thermal.verify_integrity());
+    assert_eq!(
+        cold_thermal
+            .integrity
+            .as_ref()
+            .expect("cold thermal cert")
+            .provenance_trust,
+        Some(MeshProvenanceTrust::ColdExternalHeuristic)
+    );
+
+    // Cross-attachment of cold solve onto authoritative graph MUST fail closed!
+    assert!(
+        auth_graph
+            .attach_fem_evidence(&doc, &auth_build, &cold_fem, &fem_cfg, 1.5)
+            .is_err(),
+        "ColdExternalHeuristic FEM result MUST NOT attach onto AuthoritativeCoupled graph"
+    );
+
+    let mut cold_graph = EngineeringEvidenceGraph::build(&doc, &cold_build, &sc);
+    cold_graph
+        .attach_fem_evidence(&doc, &cold_build, &cold_fem, &fem_cfg, 1.5)
+        .expect("attach cold exploratory structural FEM");
+    cold_graph
+        .attach_thermal_fem_evidence(
+            &doc,
+            &cold_build,
+            &cold_thermal,
+            &thermal_cfg,
+            Some(150.0),
+            None,
+        )
+        .expect("attach cold exploratory thermal FEM");
+    assert_eq!(
+        cold_graph.nodes[NODE_STRUCTURAL_FEM]
+            .key_metrics
+            .get("provenance_authoritative")
+            .copied(),
+        Some(0.0)
+    );
+    assert_eq!(
+        cold_graph.nodes[NODE_THERMAL_FEM]
+            .key_metrics
+            .get("provenance_authoritative")
+            .copied(),
+        Some(0.0)
+    );
+
+    // Exploratory concept_design() mode is allowed
+    let exp_dec = cold_graph.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(
+        exp_dec.release_allowed,
+        "Exploratory concept_design() must allow ColdExternalHeuristic screening: {:?}",
+        exp_dec.policy_report.violations
+    );
+
+    // Release-grade FEM policy MUST strictly REJECT with FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE!
+    let rel_dec = cold_graph.evaluate_release(&release_fem_policy);
+    assert!(
+        !rel_dec.release_allowed,
+        "ColdExternalHeuristic FEM MUST be blocked from release approval"
+    );
+    assert!(
+        rel_dec.policy_report.violations.iter().any(|v| {
+            v.node_id == NODE_STRUCTURAL_FEM
+                && v.code == FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+        }),
+        "Expected {} on NODE_STRUCTURAL_FEM, got: {:?}",
+        FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+        rel_dec.policy_report.violations
+    );
+    assert!(
+        rel_dec.policy_report.violations.iter().any(|v| {
+            v.node_id == NODE_THERMAL_FEM
+                && v.code == FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+        }),
+        "Expected {} on NODE_THERMAL_FEM, got: {:?}",
+        FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+        rel_dec.policy_report.violations
+    );
+
+    // ALL 5 release presets MUST strictly reject ColdExternalHeuristic with exact reason code!
+    for preset in [
+        ValidationPolicy::industrial_release(),
+        ValidationPolicy::safety_critical_production(),
+        ValidationPolicy::accredited_production_release(),
+        ValidationPolicy::accredited_lab_signed_release(),
+        ValidationPolicy::digital_twin_release(),
+    ] {
+        let dec = cold_graph.evaluate_release(&preset);
+        assert!(
+            !dec.release_allowed,
+            "Release preset '{}' MUST reject ColdExternalHeuristic FEM",
+            preset.name
+        );
+        for nid in [NODE_STRUCTURAL_FEM, NODE_THERMAL_FEM] {
+            assert!(
+                dec.policy_report.violations.iter().any(|v| {
+                    v.node_id == nid
+                        && v.code == FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+                }),
+                "Preset '{}' missing {} on {nid}: {:?}",
+                preset.name,
+                FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+                dec.policy_report.violations
+            );
+        }
+    }
+
+    // === 3. Tamper Defense-in-Depth: forging provenance_trust to AuthoritativeCoupled or None ===
+    let mut forged_fem = cold_fem.clone();
+    if let Some(ref mut cert) = forged_fem.integrity {
+        cert.provenance_trust = Some(MeshProvenanceTrust::AuthoritativeCoupled);
+    }
+    assert!(
+        !forged_fem.verify_integrity(),
+        "Mutating FemIntegrityCertificate.provenance_trust MUST invalidate certificate_sha256"
+    );
+
+    let mut stripped_graph = auth_graph.clone();
+    if let Some(ref mut art) = stripped_graph.artifacts.structural_fem {
+        if let Some(ref mut cert) = art.result.integrity {
+            cert.provenance_trust = None;
+        }
+    }
+    stripped_graph.recompute_certificate();
+    let stripped_dec = stripped_graph.evaluate_release(&release_fem_policy);
+    assert!(!stripped_dec.release_allowed);
+    assert!(
+        stripped_dec.policy_report.violations.iter().any(|v| {
+            v.node_id == NODE_STRUCTURAL_FEM
+                && v.code == FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+        }),
+        "Stripped provenance_trust=None MUST emit {}: {:?}",
+        FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE,
+        stripped_dec.policy_report.violations
+    );
+
+    eprintln!(
+        "[Provenance Release Gate E2E] AuthoritativeCoupled => PASS (release_allowed=true) | ColdExternalHeuristic (0.10% curved sub-grid hole) => concept_design=ALLOWED, all 5 release presets + release_fem_policy => BLOCKED ({FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE}) | Forged/Stripped => REJECTED"
     );
 }

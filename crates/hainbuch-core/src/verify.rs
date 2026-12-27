@@ -11,8 +11,9 @@
 
 use crate::cache::part_content_key;
 use crate::fem::{
-    run_buckling_analysis, run_fem_analysis_for_document, run_thermal_analysis, BoundarySide,
-    FemConfig, FemStatus,
+    run_buckling_analysis_for_document, run_fem_analysis_for_document,
+    run_thermal_analysis_for_document, BoundarySide, BucklingFemConfig, FemConfig, FemStatus,
+    ThermalFemConfig,
 };
 use crate::iso286::{evaluate_fit_pair, FitType};
 use crate::{FeatureKind, MaterialKind, PartDocument};
@@ -1353,7 +1354,7 @@ pub fn verify_part_engineering(
         }
     }
 
-    // 11. Optional 3D Thermal Conduction FEM Check
+    // 11. Optional 3D Thermal Conduction FEM Check (Schema v3 pre-solve document-bound)
     if let Some(th_req) = &spec.fem_thermal {
         let effective_res = th_req.grid_resolution.clamp(4, 24);
         let res_clamped = effective_res != th_req.grid_resolution;
@@ -1364,16 +1365,26 @@ pub fn verify_part_engineering(
             load_side: th_req.hot_side,
             ..FemConfig::default()
         };
-        match run_thermal_analysis(
-            solid,
-            &out.mesh,
-            &mp,
-            &cfg,
+        let th_cfg = ThermalFemConfig::from_fem_config(
+            cfg,
             th_req.hot_temp_c,
             th_req.cold_temp_c,
             th_req.conductivity_w_mk,
-        ) {
+        );
+        let job_ctx = crate::job::JobContext::new();
+        match run_thermal_analysis_for_document(doc, &out, &th_cfg, &job_ctx) {
             Ok(tres) => {
+                let integrity_ok = tres.verify_integrity();
+                let num_ok = tres.verify_numerical_invariants().is_ok();
+                let model_bound = tres
+                    .integrity
+                    .as_ref()
+                    .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
+                if !integrity_ok || !num_ok || !model_bound {
+                    hints.push(format!(
+                        "Thermal FEM Schema v3 integrity/binding failed (integrity={integrity_ok}, num={num_ok}, model_bound={model_bound})"
+                    ));
+                }
                 let flux_ok = th_req
                     .max_allowed_heat_flux_w_m2
                     .map(|lim| tres.max_heat_flux_w_m2 <= lim)
@@ -1415,7 +1426,7 @@ pub fn verify_part_engineering(
                 checks.push(VerificationCheckResult {
                     category: "FEM Thermal".into(),
                     name: "3D Steady-State Heat Conduction".into(),
-                    status: if !flux_ok || !balance_ok {
+                    status: if !integrity_ok || !num_ok || !model_bound || !flux_ok || !balance_ok {
                         CheckStatus::Fail
                     } else if res_clamped || balance_warn {
                         CheckStatus::Warn
@@ -1440,8 +1451,8 @@ pub fn verify_part_engineering(
                         tres.heat_balance_error_rel * 100.0
                     ),
                     detail: format!(
-                        "DOFs={}, k={:.2} W/(m*K){}",
-                        tres.dof_count, th_req.conductivity_w_mk, clamp_note
+                        "DOFs={}, k={:.2} W/(m*K), integrity_v3={integrity_ok}, model_bound={model_bound}{clamp_note}",
+                        tres.dof_count, th_req.conductivity_w_mk
                     ),
                 });
             }
@@ -1460,7 +1471,7 @@ pub fn verify_part_engineering(
         }
     }
 
-    // 12. Optional Linear Buckling FEM Check
+    // 12. Optional Linear Buckling FEM Check (Schema v3 pre-solve document-bound)
     if let Some(bk_req) = &spec.fem_buckling {
         let effective_res = bk_req.grid_resolution.clamp(4, 24);
         let res_clamped = effective_res != bk_req.grid_resolution;
@@ -1472,13 +1483,24 @@ pub fn verify_part_engineering(
             force_n: bk_req.force_n,
             ..FemConfig::default()
         };
-        match run_buckling_analysis(solid, &out.mesh, &mp, &cfg, bk_req.num_modes) {
+        let bk_cfg = BucklingFemConfig::from_fem_config(cfg, bk_req.num_modes.max(1));
+        let job_ctx = crate::job::JobContext::new();
+        match run_buckling_analysis_for_document(doc, &out, &bk_cfg, &job_ctx) {
             Ok(bres) => {
-                let ok = bres.critical_load_factor.is_finite()
+                let integrity_ok = bres.verify_integrity();
+                let num_ok = bres.verify_numerical_invariants().is_ok();
+                let model_bound = bres
+                    .integrity
+                    .as_ref()
+                    .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
+                let ok = integrity_ok
+                    && num_ok
+                    && model_bound
+                    && bres.critical_load_factor.is_finite()
                     && bres.critical_load_factor >= bk_req.min_critical_load_factor;
                 if !ok {
                     hints.push(format!(
-                        "Buckling critical load factor {:.2} is below required {:.2}",
+                        "Buckling check failed: lambda_cr={:.2} (min {:.2}), integrity_v3={integrity_ok}, num={num_ok}, model_bound={model_bound}",
                         bres.critical_load_factor, bk_req.min_critical_load_factor
                     ));
                 }
@@ -1514,11 +1536,10 @@ pub fn verify_part_engineering(
                         bres.critical_load_factor - bk_req.min_critical_load_factor
                     ),
                     detail: format!(
-                        "DOFs={}, extracted_modes={}, pre_disp={:.4} mm{}",
+                        "DOFs={}, extracted_modes={}, pre_disp={:.4} mm, integrity_v3={integrity_ok}, model_bound={model_bound}{clamp_note}",
                         bres.dof_count,
                         bres.modes.len(),
-                        bres.pre_buckling_max_disp_mm,
-                        clamp_note
+                        bres.pre_buckling_max_disp_mm
                     ),
                 });
             }

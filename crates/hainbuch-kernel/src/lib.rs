@@ -3176,6 +3176,39 @@ impl AuthoritativeTessellation {
     }
 }
 
+/// Explicit, tamper-proof provenance trust tier for verifying a [`RenderMesh`] against a
+/// [`BrepSolid`] via [`BrepSolid::verify_mesh_provenance_trust`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeshProvenanceTrust {
+    /// Mesh was authoritatively tessellated directly from the exact coupled `BrepSolid`
+    /// and matches its sealed FIPS 180-4 SHA-256 geometry & B-Rep digests bit-for-bit.
+    /// Eligible for release-grade FEM certification.
+    AuthoritativeCoupled,
+    /// Cold external mesh passed heuristic geometric/manifold/UV checks against the `BrepSolid`,
+    /// but lacks an authoritative coupled tessellation seal. Useful for exploratory analysis,
+    /// NOT eligible for release-grade FEM certification because finite cold checks cannot
+    /// mathematically rule out sub-tolerance holes on curved faces.
+    ColdExternalHeuristic,
+}
+
+impl MeshProvenanceTrust {
+    /// Returns `true` ONLY for [`MeshProvenanceTrust::AuthoritativeCoupled`], which is
+    /// cryptographically eligible for release-grade FEM certification.
+    #[inline]
+    pub const fn is_release_grade(self) -> bool {
+        matches!(self, Self::AuthoritativeCoupled)
+    }
+
+    /// Stable machine-readable trust-tier label for diagnostics and certificates.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthoritativeCoupled => "AuthoritativeCoupled",
+            Self::ColdExternalHeuristic => "ColdExternalHeuristic",
+        }
+    }
+}
+
 /// Summary report returned by [`BrepSolid::verify_mesh_exhaustive`] and
 /// [`BrepSolid::verify_mesh_provenance`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3186,6 +3219,18 @@ pub struct MeshBrepVerificationReport {
     pub max_vertex_error_mm: f64,
     pub max_face_area_rel_error: f64,
     pub used_authoritative_provenance: bool,
+}
+
+impl MeshBrepVerificationReport {
+    /// Returns the explicit [`MeshProvenanceTrust`] tier achieved by this verification report.
+    #[inline]
+    pub const fn trust_tier(&self) -> MeshProvenanceTrust {
+        if self.used_authoritative_provenance {
+            MeshProvenanceTrust::AuthoritativeCoupled
+        } else {
+            MeshProvenanceTrust::ColdExternalHeuristic
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -4304,20 +4349,28 @@ impl BrepSolid {
             })
         };
         if let Some((lin, ang, fc, tc, cached_brep)) = uid_hit {
+            if mesh.faces.len() != fc as usize || mesh.indices.len() != tc * 3 {
+                return None;
+            }
+            let live_brep = self.canonical_brep_sha256_bytes().ok()?;
             let brep_bytes = match cached_brep {
-                Some(b) => b,
+                Some(b) => {
+                    if b != live_brep {
+                        return None;
+                    }
+                    b
+                }
                 None => {
-                    let b = self.canonical_brep_sha256_bytes().ok()?;
                     record_authoritative_tessellation(ProvenanceLedgerEntry {
                         solid_uid: self.solid_uid,
-                        brep_sha256: Some(b),
+                        brep_sha256: Some(live_brep),
                         mesh_sha256: mesh_bytes,
                         linear_deflection: lin,
                         angular_deflection: ang,
                         face_count: fc,
                         triangle_count: tc,
                     });
-                    b
+                    live_brep
                 }
             };
             return Some(TessellationProvenance {
@@ -4336,7 +4389,11 @@ impl BrepSolid {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.entries.iter().rev().find_map(|e| {
-            if e.brep_sha256 == Some(brep_bytes) && e.mesh_sha256 == mesh_bytes {
+            if e.brep_sha256 == Some(brep_bytes)
+                && e.mesh_sha256 == mesh_bytes
+                && mesh.faces.len() == e.face_count as usize
+                && mesh.indices.len() == e.triangle_count * 3
+            {
                 Some(TessellationProvenance {
                     canonical_brep_sha256: sha256_bytes_to_hex(brep_bytes),
                     complete_mesh_geometry_sha256: sha256_bytes_to_hex(mesh_bytes),
@@ -4631,6 +4688,84 @@ impl BrepSolid {
             }
         }
         self.verify_mesh_exhaustive(mesh, actual_mp)
+    }
+
+    /// Classifies and verifies the provenance trust tier of `mesh` against `self`.
+    ///
+    /// - Returns `Ok(MeshProvenanceTrust::AuthoritativeCoupled)` ONLY when a valid sealed
+    ///   [`TessellationProvenance`] (explicitly supplied OR matched in the kernel-private
+    ///   `ProvenanceLedger`) matches BOTH `self.canonical_brep_sha256()` AND
+    ///   `mesh.complete_geometry_sha256()` bit-for-bit.
+    /// - If `provenance` is `Some(prov)` and fails verification against `(self, mesh)`, this
+    ///   method FAILS CLOSED (`Err`) and NEVER silently downgrades a mismatched or tampered seal
+    ///   to [`MeshProvenanceTrust::ColdExternalHeuristic`].
+    /// - Returns `Ok(MeshProvenanceTrust::ColdExternalHeuristic)` ONLY when `provenance` is `None`,
+    ///   no matching authoritative coupled seal exists in the ledger, AND `mesh` passes all
+    ///   hardened cold external exhaustive geometric, manifold, exact 2D triangle-triangle
+    ///   non-overlap, planar boundary/area, and UV-coverage checks.
+    /// - Returns `Err` whenever ANY tamper, missing micro-face, overlap, uncovered region, or
+    ///   mismatch is detected.
+    pub fn verify_mesh_provenance_trust(
+        &self,
+        mesh: &RenderMesh,
+        provenance: Option<&TessellationProvenance>,
+    ) -> Result<MeshProvenanceTrust, KernelError> {
+        if let Some(prov) = provenance {
+            prov.verify_against(self, mesh)
+                .map_err(|message| KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message,
+                })?;
+            if mesh.positions.len() < 4
+                || mesh.indices.len() < 12
+                || !mesh.indices.len().is_multiple_of(3)
+            {
+                return Err(KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message:
+                        "Autoritative Tessellierungs-Provenienz verletzt: Ungueltige Mesh-Puffer."
+                            .to_string(),
+                });
+            }
+            if let Some(&mp) = self.mass_props_cache.get() {
+                if mp.num_faces != prov.face_count() || mesh.faces.len() != mp.num_faces as usize {
+                    return Err(KernelError {
+                        code: KernelErrorCode::InvalidInput,
+                        message: "Autoritative Tessellierungs-Provenienz verletzt: Face-Anzahl weicht vom BrepSolid ab."
+                            .to_string(),
+                    });
+                }
+            }
+            return Ok(MeshProvenanceTrust::AuthoritativeCoupled);
+        }
+
+        if let Some(ledger_prov) = self.lookup_authoritative_tessellation_provenance(mesh) {
+            if mesh.positions.len() >= 4
+                && mesh.indices.len() >= 12
+                && mesh.indices.len().is_multiple_of(3)
+                && mesh.faces.len() == ledger_prov.face_count() as usize
+                && mesh.indices.len() == ledger_prov.triangle_count() * 3
+            {
+                if let Some(&mp) = self.mass_props_cache.get() {
+                    if mp.num_faces != ledger_prov.face_count() {
+                        return Err(KernelError {
+                            code: KernelErrorCode::InvalidInput,
+                            message: "Autoritative Tessellierungs-Provenienz verletzt: Face-Anzahl weicht vom BrepSolid ab."
+                                .to_string(),
+                        });
+                    }
+                }
+                return Ok(MeshProvenanceTrust::AuthoritativeCoupled);
+            }
+        }
+
+        let actual_mp = self.mass_properties();
+        self.verify_mesh_exhaustive(mesh, &actual_mp)
+            .map_err(|message| KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message,
+            })?;
+        Ok(MeshProvenanceTrust::ColdExternalHeuristic)
     }
 
     pub fn mass_properties(&self) -> MassProperties {
@@ -11600,6 +11735,360 @@ mod tests {
         assert!(
             box_solid.verify_mesh_exhaustive(&dup_mesh, &box_mp).is_err(),
             "Cold external verifier must reject shifted disjoint-edge overlapping strips matching area+centroid"
+        );
+    }
+
+    #[test]
+    fn provenance_trust_tier_and_exact_2d_overlap_and_planar_boundaries() {
+        let strip_face = |mesh: &RenderMesh, target_fid: u32| -> RenderMesh {
+            let mut out = mesh.clone();
+            out.indices = mesh
+                .indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|t| mesh.vert_face_ids[t[0] as usize] != target_fid)
+                .flatten()
+                .copied()
+                .collect();
+            out
+        };
+        let push_v = |m: &mut RenderMesh, p: [f64; 3], n: [f32; 3], fid: u32| -> u32 {
+            let idx = m.positions.len() as u32;
+            m.positions.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+            if !m.local_positions.is_empty() {
+                m.local_positions.push([
+                    (p[0] - m.origin_offset_mm[0]) as f32,
+                    (p[1] - m.origin_offset_mm[1]) as f32,
+                    (p[2] - m.origin_offset_mm[2]) as f32,
+                ]);
+            }
+            m.normals.push(n);
+            m.vert_face_ids.push(fid);
+            idx
+        };
+
+        // 0. Enum contract (Copy, Clone, Eq, Hash, release-grade predicate, stable labels)
+        assert!(MeshProvenanceTrust::AuthoritativeCoupled.is_release_grade());
+        assert!(!MeshProvenanceTrust::ColdExternalHeuristic.is_release_grade());
+        assert_eq!(
+            MeshProvenanceTrust::AuthoritativeCoupled.as_str(),
+            "AuthoritativeCoupled"
+        );
+        assert_eq!(
+            MeshProvenanceTrust::ColdExternalHeuristic.as_str(),
+            "ColdExternalHeuristic"
+        );
+        let mut tier_set = std::collections::HashSet::new();
+        tier_set.insert(MeshProvenanceTrust::AuthoritativeCoupled);
+        tier_set.insert(MeshProvenanceTrust::ColdExternalHeuristic);
+        assert_eq!(tier_set.len(), 2);
+
+        // === Planar 20x20x20 box ===
+        let box_solid = BrepSolid::make_box([20.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("box");
+        let box_mp = box_solid.mass_properties();
+        let box_auth = box_solid
+            .tessellate_authoritative(0.25, 0.25)
+            .expect("box authoritative");
+        let box_mesh = box_auth.mesh();
+        let top_face = box_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99)
+            .expect("top face");
+        let top_fid = top_face.id;
+        let top_n = top_face.normal;
+        let y_top = 20.0_f64;
+
+        // Authoritative coupled checks (explicit seal, ledger hit, deep_copy cross-instance hit)
+        assert_eq!(
+            box_solid
+                .verify_mesh_provenance_trust(box_mesh, Some(box_auth.provenance()))
+                .expect("explicit authoritative seal"),
+            MeshProvenanceTrust::AuthoritativeCoupled
+        );
+        assert_eq!(
+            box_solid
+                .verify_mesh_provenance_trust(box_mesh, None)
+                .expect("ledger authoritative hit"),
+            MeshProvenanceTrust::AuthoritativeCoupled
+        );
+        let box_copy = box_solid.deep_copy().expect("deep copy box");
+        assert_eq!(
+            box_copy
+                .verify_mesh_provenance_trust(box_mesh, Some(box_auth.provenance()))
+                .expect("deep copy explicit seal"),
+            MeshProvenanceTrust::AuthoritativeCoupled
+        );
+        assert_eq!(
+            box_copy
+                .verify_mesh_provenance_trust(box_mesh, None)
+                .expect("deep copy ledger canonical brep match"),
+            MeshProvenanceTrust::AuthoritativeCoupled
+        );
+
+        // Cold external valid mesh (reordered triangles -> different SHA-256, not in ledger)
+        let mut box_reordered = box_mesh.clone();
+        if box_reordered.indices.len() >= 6 {
+            let t0 = [
+                box_reordered.indices[0],
+                box_reordered.indices[1],
+                box_reordered.indices[2],
+            ];
+            let t1 = [
+                box_reordered.indices[3],
+                box_reordered.indices[4],
+                box_reordered.indices[5],
+            ];
+            box_reordered.indices[0..3].copy_from_slice(&t1);
+            box_reordered.indices[3..6].copy_from_slice(&t0);
+        }
+        assert_eq!(
+            box_solid
+                .verify_mesh_provenance_trust(&box_reordered, None)
+                .expect("valid reordered cold external mesh"),
+            MeshProvenanceTrust::ColdExternalHeuristic
+        );
+        // Supplying stale/mismatched explicit provenance MUST fail closed (never silently downgrade!)
+        assert!(
+            box_solid
+                .verify_mesh_provenance_trust(&box_reordered, Some(box_auth.provenance()))
+                .is_err(),
+            "Mismatched explicit TessellationProvenance must fail closed"
+        );
+        let foreign_box =
+            BrepSolid::make_box([21.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("foreign box");
+        assert!(
+            foreign_box
+                .verify_mesh_provenance_trust(box_mesh, Some(box_auth.provenance()))
+                .is_err(),
+            "Foreign solid with explicit provenance must fail closed"
+        );
+        assert!(
+            foreign_box
+                .verify_mesh_provenance_trust(box_mesh, None)
+                .is_err(),
+            "Foreign solid cold verification must fail closed"
+        );
+
+        // C1: Planar narrow strip overlap [+0.3, +0.7] x [-10, 10] (bypassed Baseline 3743a17!)
+        let mut c1 = strip_face(box_mesh, top_fid);
+        let l0 = push_v(&mut c1, [-9.8, y_top, -10.0], top_n, top_fid);
+        let l1 = push_v(&mut c1, [-9.8, y_top, 10.0], top_n, top_fid);
+        let l2 = push_v(&mut c1, [0.7, y_top, 10.0], top_n, top_fid);
+        let l3 = push_v(&mut c1, [0.7, y_top, -10.0], top_n, top_fid);
+        let r0 = push_v(&mut c1, [0.3, y_top, -10.0], top_n, top_fid);
+        let r1 = push_v(&mut c1, [0.3, y_top, 10.0], top_n, top_fid);
+        let r2 = push_v(&mut c1, [9.8, y_top, 10.0], top_n, top_fid);
+        let r3 = push_v(&mut c1, [9.8, y_top, -10.0], top_n, top_fid);
+        c1.indices
+            .extend_from_slice(&[l0, l1, l2, l0, l2, l3, r0, r1, r2, r0, r2, r3]);
+        assert!(
+            box_solid.verify_mesh_exhaustive(&c1, &box_mp).is_err(),
+            "Candidate MUST reject C1 planar narrow strip overlap"
+        );
+        assert!(box_solid.verify_mesh_provenance_trust(&c1, None).is_err());
+
+        // C2: Planar near-sliver overlap (width 0.0006 mm < 1e-3 mm, bypassed Baseline 3743a17!)
+        let mut c2 = box_mesh.clone();
+        let s0 = push_v(&mut c2, [0.5000, y_top, -10.0], top_n, top_fid);
+        let s1 = push_v(&mut c2, [0.5000, y_top, 10.0], top_n, top_fid);
+        let s2 = push_v(&mut c2, [0.5006, y_top, 10.0], top_n, top_fid);
+        let s3 = push_v(&mut c2, [0.5006, y_top, -10.0], top_n, top_fid);
+        c2.indices.extend_from_slice(&[s0, s1, s2, s0, s2, s3]);
+        assert!(
+            box_solid.verify_mesh_exhaustive(&c2, &box_mp).is_err(),
+            "Candidate MUST reject C2 planar near-sliver overlap"
+        );
+        assert!(box_solid.verify_mesh_provenance_trust(&c2, None).is_err());
+
+        // D1: Planar sub-grid small interior hole [+0.3, +1.2]^2 (0.81 mm^2, bypassed Baseline 3743a17!)
+        let mut d1 = strip_face(box_mesh, top_fid);
+        let xs = [-10.0, 0.3, 1.2, 10.0];
+        let zs = [-10.0, 0.3, 1.2, 10.0];
+        let mut grid = vec![vec![0u32; zs.len()]; xs.len()];
+        for (ix, &x) in xs.iter().enumerate() {
+            for (iz, &z) in zs.iter().enumerate() {
+                grid[ix][iz] = push_v(&mut d1, [x, y_top, z], top_n, top_fid);
+            }
+        }
+        for ix in 0..3 {
+            for iz in 0..3 {
+                if ix == 1 && iz == 1 {
+                    continue;
+                }
+                let v00 = grid[ix][iz];
+                let v01 = grid[ix][iz + 1];
+                let v11 = grid[ix + 1][iz + 1];
+                let v10 = grid[ix + 1][iz];
+                d1.indices
+                    .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+            }
+        }
+        assert!(
+            box_solid.verify_mesh_exhaustive(&d1, &box_mp).is_err(),
+            "Candidate MUST reject D1 planar sub-grid interior hole"
+        );
+        assert!(box_solid.verify_mesh_provenance_trust(&d1, None).is_err());
+
+        // D1b: Planar polygonal outer boundary shrunk inward by 0.005 mm (< eff_vertex_tol 0.034 mm)
+        let mut d1b = strip_face(box_mesh, top_fid);
+        let p0 = push_v(&mut d1b, [-9.995, y_top, -9.995], top_n, top_fid);
+        let p1 = push_v(&mut d1b, [-9.995, y_top, 9.995], top_n, top_fid);
+        let p2 = push_v(&mut d1b, [9.995, y_top, 9.995], top_n, top_fid);
+        let p3 = push_v(&mut d1b, [9.995, y_top, -9.995], top_n, top_fid);
+        d1b.indices.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
+        assert!(
+            box_solid.verify_mesh_exhaustive(&d1b, &box_mp).is_err(),
+            "Candidate MUST reject D1b polygonal outer shrink via exact planar area conservation"
+        );
+
+        // === Curved cylinder R=15, H=30 ===
+        let cyl_solid =
+            BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+        let cyl_mp = cyl_solid.mass_properties();
+        let cyl_auth = cyl_solid
+            .tessellate_authoritative(0.15, 0.15)
+            .expect("cyl authoritative");
+        let cyl_mesh = cyl_auth.mesh();
+        let cyl_face = cyl_mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cyl face");
+        let cyl_fid = cyl_face.id;
+        let radius = 15.0_f64;
+        let height = 30.0_f64;
+
+        assert_eq!(
+            cyl_solid
+                .verify_mesh_provenance_trust(cyl_mesh, Some(cyl_auth.provenance()))
+                .expect("cyl authoritative explicit"),
+            MeshProvenanceTrust::AuthoritativeCoupled
+        );
+
+        // C3: Curved cylinder narrow strip overlap (2 deg = 0.035 rad, bypassed Baseline 3743a17!)
+        let mut c3 = strip_face(cyl_mesh, cyl_fid);
+        let n_u = 24usize;
+        let n_v = 2usize;
+        let du = 2.0 * std::f64::consts::PI / (n_u as f64);
+        for iu in 0..n_u {
+            let mut th0 = (iu as f64) * du;
+            let th1 = ((iu + 1) as f64) * du;
+            if iu == 12 {
+                th0 -= 0.035;
+            }
+            let mut panel = vec![vec![0u32; n_v + 1]; 2];
+            for (k, &th) in [th0, th1].iter().enumerate() {
+                let (ct, st) = (th.cos(), th.sin());
+                for (iv, slot) in panel[k].iter_mut().enumerate() {
+                    let y = height * (iv as f64) / (n_v as f64);
+                    *slot = push_v(
+                        &mut c3,
+                        [radius * ct, y, radius * st],
+                        [ct as f32, 0.0, st as f32],
+                        cyl_fid,
+                    );
+                }
+            }
+            for iv in 0..n_v {
+                let v00 = panel[0][iv];
+                let v10 = panel[1][iv];
+                let v11 = panel[1][iv + 1];
+                let v01 = panel[0][iv + 1];
+                c3.indices
+                    .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+            }
+        }
+        assert!(
+            cyl_solid.verify_mesh_exhaustive(&c3, &cyl_mp).is_err(),
+            "Candidate MUST reject C3 curved cylinder narrow strip overlap"
+        );
+        assert!(cyl_solid.verify_mesh_provenance_trust(&c3, None).is_err());
+
+        // C4: Curved cylinder near-sliver overlap (arc width ~0.0006 mm < 1e-3 mm)
+        let mut c4 = cyl_mesh.clone();
+        let dth_sliver = 0.0006 / radius;
+        let th_a = 3.25_f64;
+        let th_b = th_a + dth_sliver;
+        let cs0 = push_v(
+            &mut c4,
+            [radius * th_a.cos(), 0.0, radius * th_a.sin()],
+            [th_a.cos() as f32, 0.0, th_a.sin() as f32],
+            cyl_fid,
+        );
+        let cs1 = push_v(
+            &mut c4,
+            [radius * th_a.cos(), height, radius * th_a.sin()],
+            [th_a.cos() as f32, 0.0, th_a.sin() as f32],
+            cyl_fid,
+        );
+        let cs2 = push_v(
+            &mut c4,
+            [radius * th_b.cos(), height, radius * th_b.sin()],
+            [th_b.cos() as f32, 0.0, th_b.sin() as f32],
+            cyl_fid,
+        );
+        let cs3 = push_v(
+            &mut c4,
+            [radius * th_b.cos(), 0.0, radius * th_b.sin()],
+            [th_b.cos() as f32, 0.0, th_b.sin() as f32],
+            cyl_fid,
+        );
+        c4.indices
+            .extend_from_slice(&[cs0, cs1, cs2, cs0, cs2, cs3]);
+        assert!(
+            cyl_solid.verify_mesh_exhaustive(&c4, &cyl_mp).is_err(),
+            "Candidate MUST reject C4 curved cylinder near-sliver overlap"
+        );
+
+        // D2: Curved cylinder sub-grid small hole (< 1/13 UV span, 0.10% area, zero overlaps):
+        //     Honest curved cold-heuristic boundary — NEVER promoted to AuthoritativeCoupled!
+        let mut d2 = strip_face(cyl_mesh, cyl_fid);
+        let nu_d2 = 48usize;
+        let nv_d2 = 20usize;
+        let mut cgrid = vec![vec![0u32; nv_d2 + 1]; nu_d2];
+        for (iu, col) in cgrid.iter_mut().enumerate() {
+            let th = 2.0 * std::f64::consts::PI * (iu as f64) / (nu_d2 as f64);
+            let (ct, st) = (th.cos(), th.sin());
+            for (iv, slot) in col.iter_mut().enumerate() {
+                let y = height * (iv as f64) / (nv_d2 as f64);
+                *slot = push_v(
+                    &mut d2,
+                    [radius * ct, y, radius * st],
+                    [ct as f32, 0.0, st as f32],
+                    cyl_fid,
+                );
+            }
+        }
+        for iu in 0..nu_d2 {
+            let iu_next = (iu + 1) % nu_d2;
+            for iv in 0..nv_d2 {
+                if iu == 25 && iv == 9 {
+                    continue;
+                }
+                let v00 = cgrid[iu][iv];
+                let v10 = cgrid[iu_next][iv];
+                let v11 = cgrid[iu_next][iv + 1];
+                let v01 = cgrid[iu][iv + 1];
+                d2.indices
+                    .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+            }
+        }
+        let d2_trust = cyl_solid
+            .verify_mesh_provenance_trust(&d2, None)
+            .expect("curved sub-grid hole demonstrates cold heuristic boundary");
+        assert_eq!(d2_trust, MeshProvenanceTrust::ColdExternalHeuristic);
+        assert!(
+            !d2_trust.is_release_grade(),
+            "Cold external curved mesh MUST NEVER be eligible for release-grade certification"
+        );
+        // With the authoritative coupled seal, the same curved sub-grid hole FAILS CLOSED immediately!
+        assert!(
+            cyl_solid
+                .verify_mesh_provenance_trust(&d2, Some(cyl_auth.provenance()))
+                .is_err(),
+            "Authoritative coupled seal MUST reject even a tiny sub-grid curved hole"
         );
     }
 }

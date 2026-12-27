@@ -8588,6 +8588,7 @@ mod tests {
             ],
             elapsed_ms: 12.0,
             warnings: Vec::new(),
+            integrity: None,
         };
         fem_ws.apply_modal_result(modal_res);
         assert!(fem_ws.show_modal_in_3d);
@@ -8663,6 +8664,7 @@ mod tests {
             }],
             elapsed_ms: 5.0,
             warnings: Vec::new(),
+            integrity: None,
         };
         app.workspaces.fem.apply_modal_result(modal_res);
         assert!(app.workspaces.fem.show_3d_heatmap);

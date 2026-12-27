@@ -1661,6 +1661,74 @@ impl AssemblyDocument {
         }
     }
 
+    /// Reparents a top-level component (`comp_id`) into an existing top-level SubAssembly
+    /// (`target_sub_id`), keeping the component's local `(translation_mm, rotation_deg)` inside
+    /// the subassembly frame so its world transform immediately composes as `M_sub * M_child`.
+    /// Returns the newly assigned child `ComponentId` inside the target subassembly.
+    pub fn reparent_component_into_subassembly(
+        &mut self,
+        comp_id: ComponentId,
+        target_sub_id: ComponentId,
+    ) -> Option<ComponentId> {
+        if comp_id == target_sub_id {
+            return None;
+        }
+        let target_is_sub = self
+            .components
+            .iter()
+            .any(|c| c.id == target_sub_id && matches!(c.source, ComponentSource::SubAssembly(_)));
+        if !target_is_sub {
+            return None;
+        }
+        let src_pos = self.components.iter().position(|c| c.id == comp_id)?;
+        let mut moved = self.components.remove(src_pos);
+        self.mates
+            .retain(|m| m.comp_a != comp_id && m.comp_b != comp_id);
+        self.patterns.retain(|p| p.source_component_id() != comp_id);
+        self.in_context_links
+            .retain(|l| l.source_comp_id != comp_id && l.target_comp_id != comp_id);
+
+        let target_comp = self.components.iter_mut().find(|c| c.id == target_sub_id)?;
+        let ComponentSource::SubAssembly(ref mut sub_doc) = target_comp.source else {
+            return None;
+        };
+        let new_child_id = sub_doc.next_comp_id;
+        sub_doc.next_comp_id = sub_doc.next_comp_id.saturating_add(1);
+        moved.id = new_child_id;
+        sub_doc.components.push(moved);
+        Some(new_child_id)
+    }
+
+    /// Reparents a child component (`child_id`) out of a top-level SubAssembly (`sub_id`) back to
+    /// the root assembly component list. Returns the newly assigned top-level `ComponentId`.
+    pub fn reparent_component_out_of_subassembly(
+        &mut self,
+        sub_id: ComponentId,
+        child_id: ComponentId,
+    ) -> Option<ComponentId> {
+        let sub_comp = self.components.iter_mut().find(|c| c.id == sub_id)?;
+        let ComponentSource::SubAssembly(ref mut sub_doc) = sub_comp.source else {
+            return None;
+        };
+        let child_pos = sub_doc.components.iter().position(|c| c.id == child_id)?;
+        let mut extracted = sub_doc.components.remove(child_pos);
+        sub_doc
+            .mates
+            .retain(|m| m.comp_a != child_id && m.comp_b != child_id);
+        sub_doc
+            .patterns
+            .retain(|p| p.source_component_id() != child_id);
+        sub_doc
+            .in_context_links
+            .retain(|l| l.source_comp_id != child_id && l.target_comp_id != child_id);
+
+        let new_top_id = self.next_comp_id;
+        self.next_comp_id = self.next_comp_id.saturating_add(1);
+        extracted.id = new_top_id;
+        self.components.push(extracted);
+        Some(new_top_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn add_linear_pattern(
         &mut self,
@@ -3068,7 +3136,6 @@ impl AssemblyDocument {
                 dof_status,
             ) = {
                 // Compute authoritative rank & nullspace over valid (non-conflicting, finite) rows
-                let mut jac_dense_opt: Option<Vec<f64>> = None;
                 let (rk, nb_opt, d_status) = if !use_sparse_qr {
                     let mut jac_dense = vec![0.0_f64; m_total * n_vars];
                     for (row, jrow) in jac_sparse.iter().enumerate() {
@@ -3110,7 +3177,6 @@ impl AssemblyDocument {
                     } else {
                         None
                     };
-                    jac_dense_opt = Some(jac_dense);
                     (rk, nb_opt, d_status)
                 } else {
                     let mut qr = SparseGivensQr::new(n_vars);
@@ -3162,11 +3228,14 @@ impl AssemblyDocument {
                     (rk, nb_opt, d_status)
                 };
 
-                // Classify per-mate independence & partial/full redundancy without masking `0 < rank_gain < rows`.
-                // Fast path: when `active_row_indices.len() == rk`, every valid active equation is independent.
-                // When redundant (`active_row_indices.len() > rk`), clusters with <= 64 valid active mates use
-                // exact duplicate dedup + leave-one-out essential rank (`rank(J_all) - rank(J_without_i)`) for
-                // 100% permutation-invariant classification; huge clusters (> 64 mates) use sequential QR rank gain.
+                // Classify per-mate independence & partial/full redundancy for ANY cluster size (incl. > 64, 128, 256+):
+                // - Fast path: when `active_row_indices.len() == rk`, every valid active equation is independent.
+                // - When redundant (`active_row_indices.len() > rk`):
+                //   1. O(M) bucketed exact duplicate deduplication (preserving `[dup1=Satisfied, dup2=Redundant]`).
+                //   2. ONE column-pivoted sparse Givens QR factorization of J_kept yielding an exact orthonormal
+                //      basis U in R^{m_kept x k} of the left nullspace ker(J_kept^T) via reverse Givens rotations.
+                //   3. Exact permutation-invariant essential rank contribution for every kept mate M_i (row set I_i):
+                //        essential_gain(M_i) = rank(J_kept) - rank(J_{kept \ {i}}) = |I_i| - rank(U_{I_i, :}).
                 let has_cluster_redundancy = active_row_indices.len() > rk;
                 let mut per_mate_indep: Vec<usize> = mate_pre
                     .iter()
@@ -3188,82 +3257,86 @@ impl AssemblyDocument {
                         })
                         .collect();
 
-                    let subset_rank = |rows: &[usize]| -> usize {
-                        if rows.is_empty() || n_vars == 0 {
-                            return 0;
-                        }
-                        if let Some(ref jac_dense) = jac_dense_opt {
-                            matrix_rank_subset(jac_dense, n_vars, rows, rank_tol)
-                        } else {
-                            let mut qr = SparseGivensQr::new(n_vars);
-                            for &r in rows {
-                                qr.insert_row(jac_sparse[r].cols.clone(), rank_tol);
-                            }
-                            qr.rank
-                        }
-                    };
+                    let mut kept: Vec<usize> = Vec::with_capacity(active_mates_idx.len());
+                    let mut dup_buckets: HashMap<((usize, usize), usize, usize), Vec<usize>> =
+                        HashMap::new();
+                    let mut pair_buf: Vec<usize> = Vec::with_capacity(12);
+                    let body_tol = rank_tol * 0.1;
 
-                    if active_mates_idx.len() <= 64 {
-                        let own_ranks: Vec<usize> = mate_pre
-                            .iter()
-                            .map(|p| {
-                                if p.is_conflicting || p.active_rows.is_empty() {
-                                    0
-                                } else {
-                                    subset_rank(&p.active_rows)
-                                }
-                            })
-                            .collect();
-                        let mut kept: Vec<usize> = Vec::with_capacity(active_mates_idx.len());
-                        let mut pair_buf: Vec<usize> = Vec::with_capacity(12);
-                        for &mi in &active_mates_idx {
-                            let rows_i = &mate_pre[mi].active_rows;
-                            let rk_i = own_ranks[mi];
-                            let mut is_exact_dup = false;
-                            if rk_i > 0 {
-                                for &mj in &kept {
-                                    if mate_pre[mj].active_rows.len() == rows_i.len()
-                                        && own_ranks[mj] == rk_i
-                                    {
-                                        pair_buf.clear();
-                                        pair_buf.extend_from_slice(&mate_pre[mj].active_rows);
-                                        pair_buf.extend_from_slice(rows_i);
-                                        if subset_rank(&pair_buf) == rk_i {
-                                            is_exact_dup = true;
-                                            break;
-                                        }
+                    for &mi in &active_mates_idx {
+                        let rows_i = &mate_pre[mi].active_rows;
+                        let rk_i = sparse_small_subset_rank(&jac_sparse, rows_i, rank_tol);
+                        let mut is_exact_dup = false;
+                        let mut b0 = usize::MAX;
+                        let mut b1 = usize::MAX;
+                        for &r in rows_i {
+                            for &(c, v) in &jac_sparse[r].cols {
+                                if v.is_finite() && v.abs() > body_tol {
+                                    let blk = c / 6;
+                                    if b0 == usize::MAX || blk == b0 {
+                                        b0 = blk;
+                                    } else if b1 == usize::MAX || blk == b1 {
+                                        b1 = blk;
                                     }
                                 }
                             }
-                            if is_exact_dup {
-                                per_mate_indep[mi] = 0;
-                            } else {
-                                kept.push(mi);
+                        }
+                        let support_key = if b0 <= b1 { (b0, b1) } else { (b1, b0) };
+                        if rk_i > 0 {
+                            let bucket_key = (support_key, rows_i.len(), rk_i);
+                            if let Some(candidates) = dup_buckets.get(&bucket_key) {
+                                for &mj in candidates {
+                                    pair_buf.clear();
+                                    pair_buf.extend_from_slice(&mate_pre[mj].active_rows);
+                                    pair_buf.extend_from_slice(rows_i);
+                                    if sparse_small_subset_rank(&jac_sparse, &pair_buf, rank_tol)
+                                        == rk_i
+                                    {
+                                        is_exact_dup = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !is_exact_dup {
+                                dup_buckets.entry(bucket_key).or_default().push(mi);
                             }
                         }
-                        let mut without_rows: Vec<usize> =
-                            Vec::with_capacity(active_row_indices.len());
+                        if is_exact_dup {
+                            per_mate_indep[mi] = 0;
+                        } else {
+                            kept.push(mi);
+                        }
+                    }
+
+                    let m_kept: usize = kept.iter().map(|&mi| mate_pre[mi].active_rows.len()).sum();
+                    if m_kept > rk {
+                        let mut qr_left = SparseGivensQr::new_with_left_nullspace(n_vars, m_kept);
+                        let mut kept_spans: Vec<(usize, usize, usize)> =
+                            Vec::with_capacity(kept.len());
+                        let mut row_cursor = 0usize;
                         for &mi in &kept {
-                            without_rows.clear();
-                            for &mj in &kept {
-                                if mj != mi {
-                                    without_rows.extend_from_slice(&mate_pre[mj].active_rows);
-                                }
+                            let rows_i = &mate_pre[mi].active_rows;
+                            let start = row_cursor;
+                            for &r in rows_i {
+                                qr_left.insert_row(jac_sparse[r].cols.clone(), rank_tol);
+                                row_cursor += 1;
                             }
-                            let rk_without = subset_rank(&without_rows);
-                            let essential = rk.saturating_sub(rk_without);
-                            per_mate_indep[mi] = essential.min(mate_pre[mi].active_rows.len());
+                            kept_spans.push((mi, start, rows_i.len()));
                         }
-                    } else {
-                        let mut qr_inc = SparseGivensQr::new(n_vars);
-                        for &mi in &active_mates_idx {
-                            let mut gain = 0usize;
-                            for &r in &mate_pre[mi].active_rows {
-                                if qr_inc.insert_row(jac_sparse[r].cols.clone(), rank_tol) {
-                                    gain += 1;
+                        let (k_null, u_mat) = qr_left.extract_left_nullspace_matrix();
+                        if k_null > 0 {
+                            let mut sub_u: Vec<f64> = Vec::with_capacity(6 * k_null);
+                            for &(mi, start, p) in &kept_spans {
+                                sub_u.clear();
+                                let slice_start = start * k_null;
+                                let slice_end = (start + p) * k_null;
+                                if let Some(u_slice) = u_mat.get(slice_start..slice_end) {
+                                    sub_u.extend_from_slice(u_slice);
+                                    let u_rk =
+                                        left_nullspace_block_rank(&mut sub_u, p, k_null, 1e-6);
+                                    per_mate_indep[mi] = p.saturating_sub(u_rk);
                                 }
                             }
-                            per_mate_indep[mi] = gain;
                         }
                     }
                 }
@@ -9156,15 +9229,89 @@ fn dense_rank(mut mat: Vec<f64>, rows: usize, cols: usize, tol: f64) -> usize {
     rank
 }
 
-fn matrix_rank_subset(jac: &[f64], n_cols: usize, rows: &[usize], tol: f64) -> usize {
-    if rows.is_empty() || n_cols == 0 {
+/// Exact numerical rank of a small sparse row subset projected onto ONLY its active nonzero columns.
+/// For 1–2 mates (<= 12 rows, <= 12 columns), executes in O(1) time regardless of `n_vars`.
+fn sparse_small_subset_rank(jac_sparse: &[SparseJacRow], rows: &[usize], tol: f64) -> usize {
+    if rows.is_empty() {
         return 0;
     }
-    let mut sub = Vec::with_capacity(rows.len() * n_cols);
+    let mut cols: Vec<usize> = Vec::with_capacity(12);
     for &r in rows {
-        sub.extend_from_slice(&jac[r * n_cols..(r + 1) * n_cols]);
+        if let Some(jrow) = jac_sparse.get(r) {
+            for &(c, v) in &jrow.cols {
+                if v.is_finite() && v.abs() > 1e-15 && !cols.contains(&c) {
+                    cols.push(c);
+                }
+            }
+        }
     }
-    dense_rank(sub, rows.len(), n_cols, tol)
+    if cols.is_empty() {
+        return 0;
+    }
+    cols.sort_unstable();
+    let nc = cols.len();
+    let nr = rows.len();
+    let mut dense = vec![0.0_f64; nr * nc];
+    for (ri, &r) in rows.iter().enumerate() {
+        if let Some(jrow) = jac_sparse.get(r) {
+            for &(c, v) in &jrow.cols {
+                if let Ok(ci) = cols.binary_search(&c) {
+                    dense[ri * nc + ci] = v;
+                }
+            }
+        }
+    }
+    dense_rank(dense, nr, nc, tol)
+}
+
+/// Exact numerical rank of a small `p x k` submatrix (`p <= 6`) extracted from an orthonormal
+/// left-nullspace basis `U` (`U^T U = I_k`) using row-pivoted two-pass Modified Gram-Schmidt.
+fn left_nullspace_block_rank(sub: &mut [f64], p: usize, k: usize, tol: f64) -> usize {
+    if p == 0 || k == 0 || sub.len() < p.saturating_mul(k) {
+        return 0;
+    }
+    let tol_sq = tol * tol;
+    let mut rank = 0usize;
+    let limit = p.min(k);
+    for step in 0..limit {
+        let mut best_r = step;
+        let mut best_n2 = 0.0_f64;
+        for r in step..p {
+            let row = &sub[r * k..(r + 1) * k];
+            let n2: f64 = row.iter().map(|&v| v * v).sum();
+            if n2 > best_n2 {
+                best_n2 = n2;
+                best_r = r;
+            }
+        }
+        if !best_n2.is_finite() || best_n2 <= tol_sq {
+            break;
+        }
+        if best_r != step {
+            for c in 0..k {
+                sub.swap(step * k + c, best_r * k + c);
+            }
+        }
+        let inv_norm = 1.0 / best_n2.sqrt();
+        for c in 0..k {
+            sub[step * k + c] *= inv_norm;
+        }
+        for r in (step + 1)..p {
+            for _pass in 0..2 {
+                let mut dot = 0.0_f64;
+                for c in 0..k {
+                    dot += sub[r * k + c] * sub[step * k + c];
+                }
+                if dot.abs() > 1e-18 {
+                    for c in 0..k {
+                        sub[r * k + c] -= dot * sub[step * k + c];
+                    }
+                }
+            }
+        }
+        rank += 1;
+    }
+    rank
 }
 
 /// Computes exact minimum Euclidean distance and closest boundary points between two AABBs.
@@ -9612,7 +9759,8 @@ fn format_mate_partially_redundant(
     )
 }
 
-/// Incremental column-pivoted row-sparse Givens QR factorization for large kinematic clusters (`> 120` DOFs).
+/// Incremental column-pivoted row-sparse Givens QR factorization for large kinematic clusters (`> 120` DOFs)
+/// and exact order-invariant left-nullspace (`ker(J^T)`) extraction for redundant clusters of ANY size.
 /// Eliminates previously pivoted columns in strict pivot-rank order via Givens rotations, checks the exact
 /// orthogonal residual L2 norm against the scale-relative tolerance `tol`, and pivots on `argmax |v|` among
 /// remaining unpivoted columns so weak couplings are preserved intact and diagonal pivots stay well-conditioned.
@@ -9621,6 +9769,11 @@ struct SparseGivensQr {
     pivot_rank: Vec<Option<usize>>,
     r_rows: Vec<(usize, Vec<(usize, f64)>)>,
     rank: usize,
+    track_left_nullspace: bool,
+    next_row_slot: usize,
+    r_row_slots: Vec<usize>,
+    dependent_slots: Vec<usize>,
+    givens_log: Vec<(usize, usize, f64, f64)>,
 }
 
 impl SparseGivensQr {
@@ -9630,10 +9783,31 @@ impl SparseGivensQr {
             pivot_rank: vec![None; n_cols],
             r_rows: Vec::new(),
             rank: 0,
+            track_left_nullspace: false,
+            next_row_slot: 0,
+            r_row_slots: Vec::new(),
+            dependent_slots: Vec::new(),
+            givens_log: Vec::new(),
+        }
+    }
+
+    fn new_with_left_nullspace(n_cols: usize, m_hint: usize) -> Self {
+        Self {
+            n_cols,
+            pivot_rank: vec![None; n_cols],
+            r_rows: Vec::with_capacity(m_hint.min(n_cols)),
+            rank: 0,
+            track_left_nullspace: true,
+            next_row_slot: 0,
+            r_row_slots: Vec::with_capacity(m_hint.min(n_cols)),
+            dependent_slots: Vec::new(),
+            givens_log: Vec::with_capacity(m_hint.saturating_mul(4)),
         }
     }
 
     fn insert_row(&mut self, mut row: Vec<(usize, f64)>, tol: f64) -> bool {
+        let slot_j = self.next_row_slot;
+        self.next_row_slot = self.next_row_slot.saturating_add(1);
         let drop_tol = (tol * 1e-8).max(1e-15);
         row.retain(|&(c, v)| c < self.n_cols && v.is_finite() && v.abs() > drop_tol);
         row.sort_unstable_by_key(|&(c, _)| c);
@@ -9666,6 +9840,11 @@ impl SparseGivensQr {
             }
             let c_rot = r_piv / hyp;
             let s_rot = x_piv / hyp;
+            if self.track_left_nullspace {
+                if let Some(&slot_t) = self.r_row_slots.get(t) {
+                    self.givens_log.push((slot_t, slot_j, c_rot, s_rot));
+                }
+            }
             let mut new_r = Vec::with_capacity(r_old.len() + row.len());
             let mut new_x = Vec::with_capacity(r_old.len() + row.len());
             let mut ir = 0usize;
@@ -9710,6 +9889,9 @@ impl SparseGivensQr {
 
         let norm2: f64 = row.iter().map(|&(_, v)| v * v).sum();
         if !norm2.is_finite() || norm2.sqrt() <= tol {
+            if self.track_left_nullspace {
+                self.dependent_slots.push(slot_j);
+            }
             return false;
         }
         let mut best_col = 0usize;
@@ -9722,13 +9904,54 @@ impl SparseGivensQr {
             }
         }
         if best_abs <= 0.0 {
+            if self.track_left_nullspace {
+                self.dependent_slots.push(slot_j);
+            }
             return false;
         }
         let t = self.rank;
         self.pivot_rank[best_col] = Some(t);
         self.r_rows.push((best_col, row));
+        if self.track_left_nullspace {
+            self.r_row_slots.push(slot_j);
+        }
         self.rank += 1;
         true
+    }
+
+    /// Extracts an exact orthonormal basis `U in R^{m x k}` (row-major, `U^T U = I_k`, `U^T J = 0`)
+    /// of the left nullspace `ker(J^T)` by reverse-applying the orthogonal Givens rotation log to
+    /// the unit vectors `{e_d : d in dependent_slots}` without ever materializing `Q in R^{m x m}`.
+    fn extract_left_nullspace_matrix(&self) -> (usize, Vec<f64>) {
+        let m = self.next_row_slot;
+        let k = self.dependent_slots.len();
+        if !self.track_left_nullspace || m == 0 || k == 0 {
+            return (0, Vec::new());
+        }
+        let mut u_mat = vec![0.0_f64; m.saturating_mul(k)];
+        let mut row_active = vec![false; m];
+        for (col, &slot_d) in self.dependent_slots.iter().enumerate() {
+            if slot_d < m {
+                u_mat[slot_d * k + col] = 1.0;
+                row_active[slot_d] = true;
+            }
+        }
+        for &(slot_t, slot_j, c, s) in self.givens_log.iter().rev() {
+            if slot_t >= m || slot_j >= m || (!row_active[slot_t] && !row_active[slot_j]) {
+                continue;
+            }
+            row_active[slot_t] = true;
+            row_active[slot_j] = true;
+            let t_off = slot_t * k;
+            let j_off = slot_j * k;
+            for col in 0..k {
+                let ut = u_mat[t_off + col];
+                let uj = u_mat[j_off + col];
+                u_mat[t_off + col] = c * ut - s * uj;
+                u_mat[j_off + col] = s * ut + c * uj;
+            }
+        }
+        (k, u_mat)
     }
 
     /// Exact `O(nnz(R))` reverse dependency propagation through upper-triangular `R` in reverse pivot order.

@@ -47,9 +47,21 @@ pub struct ValidationPolicy {
     #[serde(default)]
     pub require_verified_fem: bool,
     /// Reject unverified non-conformal `VoxelHex8` (or unknown) FEM fallback solves on
-    /// `NODE_STRUCTURAL_FEM` for release-grade approval.
+    /// `NODE_STRUCTURAL_FEM` (and `NODE_MODAL_FEM`) for release-grade approval.
     #[serde(default)]
     pub forbid_voxel_fem_fallback: bool,
+    /// Require an attached, integrity-verified `NODE_THERMAL_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_thermal_fem: bool,
+    /// Require an attached, integrity-verified `NODE_THERMOMECHANICAL_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_thermomechanical_fem: bool,
+    /// Require an attached, integrity-verified `NODE_MODAL_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_modal_fem: bool,
+    /// Require an attached, integrity-verified `NODE_BUCKLING_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_buckling_fem: bool,
 }
 
 impl ValidationPolicy {
@@ -71,6 +83,10 @@ impl ValidationPolicy {
             require_lab_signed_certificates: false,
             require_verified_fem: false,
             forbid_voxel_fem_fallback: false,
+            require_verified_thermal_fem: false,
+            require_verified_thermomechanical_fem: false,
+            require_verified_modal_fem: false,
+            require_verified_buckling_fem: false,
         }
     }
 
@@ -92,6 +108,10 @@ impl ValidationPolicy {
             require_lab_signed_certificates: false,
             require_verified_fem: false,
             forbid_voxel_fem_fallback: true,
+            require_verified_thermal_fem: false,
+            require_verified_thermomechanical_fem: false,
+            require_verified_modal_fem: false,
+            require_verified_buckling_fem: false,
         }
     }
 
@@ -123,6 +143,10 @@ impl ValidationPolicy {
             require_lab_signed_certificates: false,
             require_verified_fem: false,
             forbid_voxel_fem_fallback: true,
+            require_verified_thermal_fem: false,
+            require_verified_thermomechanical_fem: false,
+            require_verified_modal_fem: false,
+            require_verified_buckling_fem: false,
         }
     }
 
@@ -155,6 +179,10 @@ impl ValidationPolicy {
             require_lab_signed_certificates: false,
             require_verified_fem: false,
             forbid_voxel_fem_fallback: true,
+            require_verified_thermal_fem: false,
+            require_verified_thermomechanical_fem: false,
+            require_verified_modal_fem: false,
+            require_verified_buckling_fem: false,
         }
     }
 
@@ -187,6 +215,10 @@ impl ValidationPolicy {
             require_lab_signed_certificates: false,
             require_verified_fem: false,
             forbid_voxel_fem_fallback: true,
+            require_verified_thermal_fem: false,
+            require_verified_thermomechanical_fem: false,
+            require_verified_modal_fem: false,
+            require_verified_buckling_fem: false,
         }
     }
 }

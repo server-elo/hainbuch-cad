@@ -1337,3 +1337,807 @@ pub(super) fn build_structural_fem_evidence(
     };
     Ok((rec, art))
 }
+
+fn validate_multiphysics_cert_for_attach<'a>(
+    cert_opt: Option<&'a crate::fem::MultiPhysicsIntegrityCertificate>,
+    expected_kind: crate::fem::MultiPhysicsSolverKind,
+    integ: &crate::fem::MultiPhysicsIntegrityReport,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+) -> Result<&'a crate::fem::MultiPhysicsIntegrityCertificate, String> {
+    if !integ.valid {
+        return Err(format!(
+            "MultiPhysics-Integritaetspruefung fehlgeschlagen (Pillar 1): {}",
+            integ.errors.join(" | ")
+        ));
+    }
+    let Some(cert) = cert_opt else {
+        return Err("MultiPhysicsIntegrityCertificate fehlt.".into());
+    };
+    if cert.schema_version < crate::fem::MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION {
+        return Err(format!(
+            "Veraltetes MultiPhysicsIntegrityCertificate Schema v{} abgelehnt (erforderlich >= v{}).",
+            cert.schema_version,
+            crate::fem::MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION
+        ));
+    }
+    if !cert.release_binding_supported || !cert.solver_kind.release_binding_supported() {
+        return Err(format!(
+            "{}: Solver {:?} ist nicht freigabefaehig (ExploratoryNotReleaseBound).",
+            crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE,
+            cert.solver_kind
+        ));
+    }
+    if cert.solver_kind != expected_kind {
+        return Err(format!(
+            "MultiPhysics-Solver-Typ-Mismatch: Zertifikat={:?}, erwartet={:?}.",
+            cert.solver_kind, expected_kind
+        ));
+    }
+    if cert.validation_level > ValidationLevel::NumericalSimulation {
+        return Err(format!(
+            "Unzulaessige Selbst-Promotion von validation_level={:?} im MultiPhysics-Zertifikat.",
+            cert.validation_level
+        ));
+    }
+    if cert.model_hash.as_deref() != Some(model_hash.as_str())
+        || cert.model_hash.as_deref() != Some(binding.model_hash())
+        || cert.brep_solid_sha256 != binding.brep_solid_sha256()
+        || cert.geometry_mesh_sha256 != binding.geometry_sha256()
+        || cert.material_fingerprint_sha256 != binding.material_sha256()
+        || cert.tnp_registry_sha256 != binding.tnp_registry_sha256()
+        || cert.physics_config_sha256 != expected_config_sha256
+    {
+        return Err(
+            "MultiPhysics-Modellbindung (Pillar 1b) verletzt: Zertifikatshashes stimmen nicht mit der aktuellen Dokument-/B-Rep-/Geometrie-/Werkstoff-/TNP-/Konfigurations-Revision ueberein."
+                .into(),
+        );
+    }
+    if cert.discrete_volume_mesh_sha256.is_none() || cert.discrete_bc_sha256.is_none() {
+        return Err(
+            "MultiPhysics-Modellbindung (Pillar 1b) verletzt: Diskrete Volumennetz-/BC-Hashes fehlen."
+                .into(),
+        );
+    }
+    Ok(cert)
+}
+
+fn multiphysics_input_hash(
+    cert: &crate::fem::MultiPhysicsIntegrityCertificate,
+    binding: &crate::fem::FemModelBindingContext,
+    solver: &SolverIdentity,
+) -> ContentHash {
+    ContentHash::from_bytes(
+        format!(
+            "schema=v{};kind={:?};model={};brep={};geom={};mat={};tnp={};cfg={};vol={};dbc={};res={};solver={}",
+            cert.schema_version,
+            cert.solver_kind,
+            binding.model_hash(),
+            cert.brep_solid_sha256,
+            cert.geometry_mesh_sha256,
+            cert.material_fingerprint_sha256,
+            cert.tnp_registry_sha256,
+            cert.physics_config_sha256,
+            cert.discrete_volume_mesh_sha256.as_deref().unwrap_or(""),
+            cert.discrete_bc_sha256.as_deref().unwrap_or(""),
+            cert.result_payload_sha256,
+            solver.fingerprint().as_str(),
+        )
+        .as_bytes(),
+    )
+}
+
+pub(super) fn build_thermal_fem_evidence(
+    res: &crate::fem_physics::ThermalAnalysisResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    max_allowed_temp_c: Option<f64>,
+    max_allowed_heat_flux_w_m2: Option<f64>,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::ThermalAnalysisResult>,
+    ),
+    String,
+> {
+    if let Some(lim) = max_allowed_temp_c {
+        if !lim.is_finite() {
+            return Err("max_allowed_temp_c muss endlich sein.".into());
+        }
+    }
+    if let Some(lim) = max_allowed_heat_flux_w_m2 {
+        if !lim.is_finite() || lim <= 0.0 {
+            return Err("max_allowed_heat_flux_w_m2 muss endlich und > 0 sein.".into());
+        }
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_ref(),
+        crate::fem::MultiPhysicsSolverKind::Thermal,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische Thermal-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let num_elems = res.element_flux_w_m2.len();
+    let base_rel = 0.08_f64;
+    let coarse_rel = if num_elems == 0 {
+        0.30
+    } else if (num_elems as f64) < 1_000.0 {
+        (0.06 * ((1_000.0 / (num_elems as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.30)
+    } else {
+        0.0
+    };
+    let jac_pen = res.quality.as_ref().map_or(0.05, |q| {
+        let mut p = if q.min_scaled_jacobian < 0.20 {
+            0.15 * ((0.20 - q.min_scaled_jacobian.max(0.0)) / 0.20)
+        } else {
+            0.0
+        };
+        if q.degenerate_elements > 0 {
+            p = p.max(0.10);
+        }
+        p
+    });
+    let eq_rel = 2.0
+        * res
+            .heat_balance_error_rel
+            .max(res.relative_residual)
+            .max(0.0);
+    let total_rel = base_rel + coarse_rel + jac_pen + eq_rel;
+    let delta_t_span = (res.max_temp_c - res.min_temp_c).abs().max(1.0);
+    let temp_u_k = delta_t_span * total_rel;
+    let max_temp_upper_c = res.max_temp_c + temp_u_k;
+    let max_flux_upper_w_m2 = res.max_heat_flux_w_m2 * (1.0 + total_rel);
+
+    let temp_ok = max_allowed_temp_c.is_none_or(|lim| max_temp_upper_c <= lim);
+    let flux_ok = max_allowed_heat_flux_w_m2.is_none_or(|lim| max_flux_upper_w_m2 <= lim);
+    let balance_ok = res.energy_balance_passed
+        && res.balance_status != crate::fem_physics::ThermalBalanceStatus::Imbalanced;
+    let verdict = if temp_ok && flux_ok && balance_ok {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_thermal_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Config/Result Binding + First-Law Heat Balance (no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(temp_u_k),
+        "K",
+        2.0,
+        vec![
+            format!(
+                "Conformal Tet4 steady-state thermal discretization floor ({:.1}%, {} elems)",
+                base_rel * 100.0,
+                num_elems
+            ),
+            format!(
+                "Coarse-mesh & Jacobian quality penalty ({:.2}%)",
+                (coarse_rel + jac_pen) * 100.0
+            ),
+            format!(
+                "First-Law heat balance & linear residual k=2 ({:.3}%)",
+                eq_rel * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-THERMAL-STEADY".into(),
+            description: "Stationaere 3D-Waermeleitung (Tet4, temperaturunabhaengige Leitfaehigkeit k) mit Schema-v3 Pre-Solve-Bindung und 1.-Hauptsatz-Waermebilanzpruefung.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-THERMAL-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet & Waermebilanz ersetzen KEINE physische Thermoelement-/IR-Validierung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let mut metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("min_temp_c".into(), res.min_temp_c),
+        ("max_temp_c".into(), res.max_temp_c),
+        ("temp_uncertainty_k".into(), temp_u_k),
+        ("max_temp_upper_bound_c".into(), max_temp_upper_c),
+        ("max_heat_flux_w_m2".into(), res.max_heat_flux_w_m2),
+        ("max_heat_flux_upper_w_m2".into(), max_flux_upper_w_m2),
+        ("relative_residual".into(), res.relative_residual),
+        ("heat_balance_error_rel".into(), res.heat_balance_error_rel),
+        ("dof_count".into(), res.dof_count as f64),
+        ("num_elements".into(), num_elems as f64),
+    ]);
+    if let Some(lim) = max_allowed_temp_c {
+        metrics.insert("max_allowed_temp_c".into(), lim);
+    }
+    if let Some(lim) = max_allowed_heat_flux_w_m2 {
+        metrics.insert("max_allowed_heat_flux_w_m2".into(), lim);
+    }
+    let summary_de = format!(
+        "{:?}: Thermal-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (T=[{:.2}, {:.2}] C +/- {:.2} K, q_max={:.1} W/m^2, q_bal={:.2}%)",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.min_temp_c,
+        res.max_temp_c,
+        temp_u_k,
+        res.max_heat_flux_w_m2,
+        res.heat_balance_error_rel * 100.0,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_THERMAL_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_THERMAL_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+pub(super) fn build_thermomechanical_fem_evidence(
+    res: &crate::fem_physics::ThermoMechanicalResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    yield_strength_mpa: f64,
+    min_required_sf: f64,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::ThermoMechanicalResult>,
+    ),
+    String,
+> {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 {
+        return Err("yield_strength_mpa muss endlich und > 0 sein.".into());
+    }
+    if !min_required_sf.is_finite() || min_required_sf <= 0.0 {
+        return Err("min_required_sf muss endlich und > 0 sein.".into());
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_ref(),
+        crate::fem::MultiPhysicsSolverKind::ThermoMechanical,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische ThermoMechanical-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let num_elems = res.element_von_mises_mpa.len();
+    let base_rel = 0.25_f64; // Conformal Tet4 without 3-grid GCI
+    let coarse_rel = if num_elems == 0 {
+        0.45
+    } else if (num_elems as f64) < 2_000.0 {
+        (0.10 * ((2_000.0 / (num_elems as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
+    let (zz_rel, jac_pen) = if let Some(ref q) = res.quality {
+        let zz = if q.zz_stress_error_pct.is_finite() && q.zz_stress_error_pct >= 0.0 {
+            (q.zz_stress_error_pct / 100.0).min(2.0)
+        } else {
+            0.25
+        };
+        let mut jp = if q.min_scaled_jacobian < 0.20 {
+            0.20 * ((0.20 - q.min_scaled_jacobian.max(0.0)) / 0.20)
+        } else {
+            0.0
+        };
+        if q.degenerate_elements > 0 {
+            jp = jp.max(0.10);
+        }
+        (zz, jp)
+    } else {
+        (0.0, 0.15)
+    };
+    let res_margin = res
+        .relative_residual
+        .max(res.thermal.heat_balance_error_rel)
+        .max(0.0);
+    let total_rel = zz_rel.hypot(base_rel) + coarse_rel + jac_pen + 2.0 * res_margin;
+    let stress_u_mpa = res.max_von_mises_mpa * total_rel;
+    let sigma_upper_mpa = res.max_von_mises_mpa + stress_u_mpa;
+    let guard_banded_sf = if sigma_upper_mpa.is_finite() && sigma_upper_mpa > 1e-9 {
+        res.min_safety_factor
+            .min((yield_strength_mpa / sigma_upper_mpa).min(999.0))
+    } else {
+        res.min_safety_factor.min(999.0)
+    };
+    let verdict = if guard_banded_sf.is_finite() && guard_banded_sf >= min_required_sf {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_thermomechanical_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Config/Result Binding + Guard-Banded Thermal Stress Uncertainty (no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(stress_u_mpa),
+        "MPa",
+        2.0,
+        vec![
+            format!(
+                "Tet4 coupled thermo-mechanical base floor & ZZ error (base={:.1}%, zz={:.2}%)",
+                base_rel * 100.0,
+                zz_rel * 100.0
+            ),
+            format!(
+                "Coarse-mesh & Jacobian quality penalty ({:.2}%, {} elems)",
+                (coarse_rel + jac_pen) * 100.0,
+                num_elems
+            ),
+            format!(
+                "Thermal balance & mechanical residual k=2 ({:.3}%)",
+                2.0 * res_margin * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-THERMOMECH-ONEWAY".into(),
+            description: "Einweg-gekoppelte lineare 3D-Thermo-Mechanik (Tet4, isotrope Waermeausdehnung) mit Schema-v3 Pre-Solve-Bindung und guard-banded Sicherheitsfaktor.".into(),
+            conservative: true,
+        },
+        ModelAssumption {
+            id: "ASM-THERMOMECH-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet & interne numerische Konsistenz ersetzen KEINE physische Pruefstand-/DMS-Validierung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("min_temp_c".into(), res.thermal.min_temp_c),
+        ("max_temp_c".into(), res.thermal.max_temp_c),
+        ("max_displacement_mm".into(), res.max_displacement_mm),
+        ("max_von_mises_mpa".into(), res.max_von_mises_mpa),
+        ("stress_uncertainty_mpa".into(), stress_u_mpa),
+        ("sigma_upper_bound_mpa".into(), sigma_upper_mpa),
+        ("min_safety_factor".into(), res.min_safety_factor),
+        ("guard_banded_safety_factor".into(), guard_banded_sf),
+        ("min_required_sf".into(), min_required_sf),
+        ("relative_residual".into(), res.relative_residual),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    let summary_de = format!(
+        "{:?}: ThermoMech-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (T=[{:.1},{:.1}] C, max_vm={:.2} +/- {:.2} MPa, SF_guard={:.2} vs. >= {:.2})",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.thermal.min_temp_c,
+        res.thermal.max_temp_c,
+        res.max_von_mises_mpa,
+        stress_u_mpa,
+        guard_banded_sf,
+        min_required_sf,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_THERMOMECHANICAL_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_THERMOMECHANICAL_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+pub(super) fn build_modal_fem_evidence(
+    res: &crate::fem::ModalAnalysisResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    min_first_natural_freq_hz: Option<f64>,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem::ModalAnalysisResult>,
+    ),
+    String,
+> {
+    if let Some(min_f) = min_first_natural_freq_hz {
+        if !min_f.is_finite() || min_f < 0.0 {
+            return Err("min_first_natural_freq_hz muss endlich und >= 0 sein.".into());
+        }
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_ref(),
+        crate::fem::MultiPhysicsSolverKind::Modal,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische Modal-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let fidelity = classify_fem_mesher(&res.mesher_used);
+    let base_rel = match fidelity {
+        FemMesherFidelity::ConformalTet10 => 0.05,
+        FemMesherFidelity::ConformalTet4 => 0.12,
+        FemMesherFidelity::VoxelHex8 | FemMesherFidelity::Unknown => 0.20,
+    };
+    let n_ref = match fidelity {
+        FemMesherFidelity::ConformalTet10 => 300.0_f64,
+        _ => 1_000.0_f64,
+    };
+    let coarse_rel = if res.num_elements == 0 {
+        0.25
+    } else if (res.num_elements as f64) < n_ref {
+        (0.05 * ((n_ref / (res.num_elements as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+    let total_rel = base_rel + coarse_rel;
+    let f1_hz = res.modes.first().map_or(0.0, |m| m.frequency_hz);
+    let freq_u_hz = f1_hz * total_rel;
+    let f1_lower_hz = (f1_hz - freq_u_hz).max(0.0);
+    let verdict = match min_first_natural_freq_hz {
+        Some(min_f) => {
+            if f1_lower_hz >= min_f {
+                VerificationVerdict::Pass
+            } else {
+                VerificationVerdict::Fail
+            }
+        }
+        None => VerificationVerdict::Pass,
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_modal_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Config/Result Binding + Shift-Invert Subspace Modal (no external physical validation)",
+            res.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(freq_u_hz),
+        "Hz",
+        2.0,
+        vec![
+            format!(
+                "Modal discretization & lumped-mass floor ({}, base={:.1}%, {} elems)",
+                fidelity.label(),
+                base_rel * 100.0,
+                res.num_elements
+            ),
+            format!("Coarse-mesh penalty ({:.2}%)", coarse_rel * 100.0),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-MODAL-UNDAMPED".into(),
+            description: "Ungedaempfte lineare 3D-Modalanalyse (HRZ/konsistente Massenmatrix, starre Einspannung) mit Schema-v3 Pre-Solve-Bindung.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-MODAL-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet & Eigenwertkonvergenz ersetzen KEINE experimentelle Modalanalyse (EMA / Impulshammer-Pruefung, Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let mut metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("first_natural_freq_hz".into(), f1_hz),
+        ("freq_uncertainty_hz".into(), freq_u_hz),
+        ("first_natural_freq_lower_bound_hz".into(), f1_lower_hz),
+        ("mode_count".into(), res.modes.len() as f64),
+        ("num_elements".into(), res.num_elements as f64),
+        ("num_nodes".into(), res.num_nodes as f64),
+        ("mesher_fidelity_tier".into(), fidelity.tier_code()),
+    ]);
+    if let Some(min_f) = min_first_natural_freq_hz {
+        metrics.insert("min_first_natural_freq_hz".into(), min_f);
+    }
+    let summary_de = format!(
+        "{:?}: Modal-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (f1={:.2} +/- {:.2} Hz, f1_lower={:.2} Hz, modes={})",
+        verdict,
+        res.mesher_used,
+        cert.schema_version,
+        f1_hz,
+        freq_u_hz,
+        f1_lower_hz,
+        res.modes.len(),
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_MODAL_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_MODAL_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+pub(super) fn build_buckling_fem_evidence(
+    res: &crate::fem_physics::BucklingAnalysisResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    min_critical_load_factor: f64,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::BucklingAnalysisResult>,
+    ),
+    String,
+> {
+    if !min_critical_load_factor.is_finite() || min_critical_load_factor <= 0.0 {
+        return Err("min_critical_load_factor muss endlich und > 0 sein.".into());
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_ref(),
+        crate::fem::MultiPhysicsSolverKind::Buckling,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische Buckling-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    // Linear Tet4 buckling is a Rayleigh-Ritz upper bound; apply conservative guard band.
+    let base_rel = 0.18_f64;
+    let coarse_rel = if (res.dof_count as f64) < 3_000.0 {
+        (0.08 * ((3_000.0 / (res.dof_count.max(12) as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.30)
+    } else {
+        0.0
+    };
+    let eig_pen = 2.0 * res.max_eigen_residual.max(0.0);
+    let total_rel = base_rel + coarse_rel + eig_pen;
+    let lambda_u = res.critical_load_factor * total_rel;
+    let lambda_lower = (res.critical_load_factor - lambda_u).max(0.0);
+    let verdict = if res.critical_load_factor >= min_critical_load_factor
+        && lambda_lower >= min_critical_load_factor
+    {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_buckling_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Config/Result Binding + Linear Eigenvalue Buckling (no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(lambda_u),
+        "load_factor",
+        2.0,
+        vec![
+            format!(
+                "Tet4 linear buckling Rayleigh-Ritz shear-stiffening floor ({:.1}%)",
+                base_rel * 100.0
+            ),
+            format!(
+                "Coarse-DOF penalty ({:.2}%, {} DOFs)",
+                coarse_rel * 100.0,
+                res.dof_count
+            ),
+            format!(
+                "Eigenpair Rayleigh-Ritz residual k=2 ({:.3}%)",
+                eig_pen * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-BUCKLING-LINEAR-BIFURCATION".into(),
+            description: "Lineare Eigenwert-Beulanalyse (K*phi = -lambda*K_G*phi, ideale Geometrie ohne Vorverformungen) liefert obere Schranke; konservatives Guard-Band angewendet.".into(),
+            conservative: true,
+        },
+        ModelAssumption {
+            id: "ASM-BUCKLING-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet & Eigenwertresiduum ersetzen KEINE nichtlineare Imperfektionsanalyse oder physische Knickpruefung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("critical_load_factor".into(), res.critical_load_factor),
+        ("load_factor_uncertainty".into(), lambda_u),
+        ("guard_banded_load_factor".into(), lambda_lower),
+        ("min_critical_load_factor".into(), min_critical_load_factor),
+        (
+            "pre_buckling_max_disp_mm".into(),
+            res.pre_buckling_max_disp_mm,
+        ),
+        ("max_eigen_residual".into(), res.max_eigen_residual),
+        ("mode_count".into(), res.modes.len() as f64),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    let summary_de = format!(
+        "{:?}: Buckling-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (lambda_cr={:.3} +/- {:.3}, lambda_guard={:.3} vs. >= {:.2})",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.critical_load_factor,
+        lambda_u,
+        lambda_lower,
+        min_critical_load_factor,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_BUCKLING_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_BUCKLING_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}

@@ -5,13 +5,17 @@ use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
-    run_adaptive_mesh_convergence, run_buckling_analysis_with_context,
-    run_elastoplastic_analysis_with_context, run_fem_analysis_on_snapshot,
-    run_fem_analysis_with_tnp, run_mesh_convergence_with_context, run_modal_analysis_with_context,
-    run_nlgeom_analysis_with_context, run_thermal_analysis_with_context,
+    run_adaptive_mesh_convergence, run_buckling_analysis_on_snapshot,
+    run_buckling_analysis_with_context, run_elastoplastic_analysis_with_context,
+    run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, run_mesh_convergence_with_context,
+    run_modal_analysis_on_snapshot, run_modal_analysis_with_context,
+    run_nlgeom_analysis_with_context, run_thermal_analysis_on_snapshot,
+    run_thermal_analysis_with_context, run_thermomechanical_analysis_on_snapshot,
     run_thermomechanical_analysis_with_context, AdaptiveConvergenceConfig,
-    AdaptiveConvergenceReport, FemConfig, FemResult, FemSolveSnapshot, MeshConvergenceReport,
-    MeshConvergenceTolerance, ModalAnalysisResult,
+    AdaptiveConvergenceReport, BucklingFemConfig, FemConfig, FemResult, FemSolveSnapshot,
+    MeshConvergenceReport, MeshConvergenceTolerance, ModalAnalysisResult, ModalFemConfig,
+    MultiPhysicsReleaseClassification, MultiPhysicsSolverKind, ThermalFemConfig,
+    ThermoMechanicalFemConfig,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
@@ -138,7 +142,7 @@ impl Drop for PdmTempGuard {
     }
 }
 
-#[allow(clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
 pub enum BackgroundResult {
     FemAnalysis {
         doc_name: String,
@@ -542,6 +546,55 @@ impl BackgroundWorker {
         })
     }
 
+    /// Explicit release-governance tier for multi-physics worker jobs.
+    pub fn multiphysics_release_classification(
+        kind: MultiPhysicsSolverKind,
+    ) -> MultiPhysicsReleaseClassification {
+        kind.release_classification()
+    }
+
+    /// Snapshot-bound 3D modal FEM submission sealing a document-bound Schema v3
+    /// `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_modal_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: ModalFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor Modal-FEM-Solve: ModalFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        let num_modes = cfg.num_modes;
+        self.spawn_job(
+            format!("Modalanalyse ({num_modes} Moden, modellgebunden v3)"),
+            move |job_ctx| match run_modal_analysis_on_snapshot(&snapshot, &cfg, job_ctx) {
+                Ok(result) => Some(BackgroundResult::FemModal {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                }),
+                Err(e) => {
+                    if job_ctx.is_cancelled() {
+                        None
+                    } else {
+                        Some(BackgroundResult::WorkerAborted {
+                            label: format!("Modalanalyse: {e}"),
+                        })
+                    }
+                }
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fem_modal(
         &mut self,
@@ -571,6 +624,39 @@ impl BackgroundWorker {
                     job_ctx,
                 );
                 Some(BackgroundResult::FemModal {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                })
+            },
+        )
+    }
+
+    /// Snapshot-bound 3D steady-state thermal FEM submission sealing a document-bound Schema v3
+    /// `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_thermal_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: ThermalFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor Thermal-FEM-Solve: ThermalFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        self.spawn_job(
+            "3D-Thermik-FEM (modellgebunden v3)".into(),
+            move |job_ctx| {
+                let result = run_thermal_analysis_on_snapshot(&snapshot, &cfg, job_ctx);
+                Some(BackgroundResult::FemThermal {
                     doc_name,
                     mesh_revision,
                     result,
@@ -617,6 +703,39 @@ impl BackgroundWorker {
         })
     }
 
+    /// Snapshot-bound coupled 3D thermo-mechanical FEM submission sealing a document-bound
+    /// Schema v3 `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_thermomechanical_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: ThermoMechanicalFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor ThermoMechanical-FEM-Solve: ThermoMechanicalFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        self.spawn_job(
+            "Thermo-Mechanik-FEM (modellgebunden v3)".into(),
+            move |job_ctx| {
+                let result = run_thermomechanical_analysis_on_snapshot(&snapshot, &cfg, job_ctx);
+                Some(BackgroundResult::FemThermoMechanical {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                })
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fem_thermomechanical(
         &mut self,
@@ -657,6 +776,40 @@ impl BackgroundWorker {
                 result,
             })
         })
+    }
+
+    /// Snapshot-bound 3D linear eigenvalue buckling FEM submission sealing a document-bound
+    /// Schema v3 `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_buckling_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: BucklingFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor Buckling-FEM-Solve: BucklingFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        let num_modes = cfg.num_modes;
+        self.spawn_job(
+            format!("Eigenwert-Beulen ({num_modes} Moden, modellgebunden v3)"),
+            move |job_ctx| {
+                let result = run_buckling_analysis_on_snapshot(&snapshot, &cfg, job_ctx);
+                Some(BackgroundResult::FemBuckling {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                })
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,9 +864,10 @@ impl BackgroundWorker {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
+        let cls = Self::multiphysics_release_classification(MultiPhysicsSolverKind::Nlgeom);
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         self.spawn_job(
-            format!("NLGEOM ({num_load_steps} Schritte)"),
+            format!("NLGEOM ({num_load_steps} Schritte, {cls:?}, release_grade=false)"),
             move |job_ctx| {
                 let result = run_nlgeom_analysis_with_context(
                     &solid_copy,
@@ -749,9 +903,12 @@ impl BackgroundWorker {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
+        let cls = Self::multiphysics_release_classification(MultiPhysicsSolverKind::Elastoplastic);
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         self.spawn_job(
-            format!("Elastoplastizitaet J2 ({num_load_steps} Lastschritte)"),
+            format!(
+                "Elastoplastizitaet J2 ({num_load_steps} Lastschritte, {cls:?}, release_grade=false)"
+            ),
             move |job_ctx| {
                 let result = run_elastoplastic_analysis_with_context(
                     &solid_copy,
@@ -1486,5 +1643,185 @@ mod tests {
 
         drop(worker);
         assert_eq!(live_counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn multiphysics_worker_snapshot_binding_and_exploratory_classification() {
+        use hainbuch_core::fem::{BoundarySide, FemMesherKind, FemStatus};
+        use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(MultiPhysicsSolverKind::Thermal),
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(
+                MultiPhysicsSolverKind::ThermoMechanical
+            ),
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(MultiPhysicsSolverKind::Modal),
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(MultiPhysicsSolverKind::Buckling),
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(
+                MultiPhysicsSolverKind::Elastoplastic
+            ),
+            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(MultiPhysicsSolverKind::Nlgeom),
+            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(
+                MultiPhysicsSolverKind::MultibodyContact
+            ),
+            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+        );
+
+        let mut doc = PartDocument::empty("WorkerMPBar");
+        doc.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = doc.push_feature(
+            "Rect",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Bar",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 80.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.25);
+        let snap_bad = FemSolveSnapshot::capture(&doc, &out).expect("capture snapshot");
+        let mut worker = BackgroundWorker::default();
+
+        // Fail closed synchronously on material mismatch BEFORE spawning
+        let wrong_mat_cfg = ModalFemConfig::from_fem_config(
+            FemConfig {
+                material: MaterialKind::Aluminum6061,
+                mesher: FemMesherKind::VoxelHex8,
+                grid_resolution: 4,
+                fixed_side: BoundarySide::BottomY,
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(worker
+            .submit_fem_modal_on_snapshot("WorkerMPBar".into(), 1, snap_bad, wrong_mat_cfg)
+            .is_err());
+
+        // Matching snapshot submission produces a valid document-bound Schema v3 Modal certificate
+        let snap_ok = FemSolveSnapshot::capture(&doc, &out).expect("capture snapshot");
+        let expected_binding = snap_ok.binding().clone();
+        let modal_cfg = ModalFemConfig::from_fem_config(
+            FemConfig {
+                material: MaterialKind::AlloySteel42CrMo4,
+                mesher: FemMesherKind::VoxelHex8,
+                grid_resolution: 4,
+                fixed_side: BoundarySide::BottomY,
+                ..Default::default()
+            },
+            2,
+        );
+        worker
+            .submit_fem_modal_on_snapshot("WorkerMPBar".into(), 2, snap_ok, modal_cfg.clone())
+            .expect("submit modal on snapshot");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut modal_out = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                modal_out = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let Some(BackgroundResult::FemModal {
+            mesh_revision: 2,
+            result: modal_res,
+            ..
+        }) = modal_out
+        else {
+            panic!("expected BackgroundResult::FemModal from snapshot-bound worker");
+        };
+        assert_eq!(modal_res.status, FemStatus::Valid);
+        assert!(modal_res.verify_integrity());
+        assert!(modal_res
+            .verify_model_binding(
+                &expected_binding,
+                &modal_cfg,
+                &out.mesh,
+                &out.mass_props,
+                Some(&out.tnp_registry),
+            )
+            .is_ok());
+
+        // Also test pre-spawn material mismatch fail-closed on thermal, thermomechanical, buckling
+        let snap_t = FemSolveSnapshot::capture(&doc, &out).expect("capture snapshot");
+        assert!(worker
+            .submit_fem_thermal_on_snapshot(
+                "WorkerMPBar".into(),
+                3,
+                snap_t,
+                ThermalFemConfig::from_fem_config(
+                    FemConfig {
+                        material: MaterialKind::Aluminum6061,
+                        ..Default::default()
+                    },
+                    100.0,
+                    20.0,
+                    167.0,
+                ),
+            )
+            .is_err());
+        let snap_tm = FemSolveSnapshot::capture(&doc, &out).expect("capture snapshot");
+        assert!(worker
+            .submit_fem_thermomechanical_on_snapshot(
+                "WorkerMPBar".into(),
+                4,
+                snap_tm,
+                ThermoMechanicalFemConfig::from_fem_config(
+                    FemConfig {
+                        material: MaterialKind::Aluminum6061,
+                        ..Default::default()
+                    },
+                    100.0,
+                    20.0,
+                    20.0,
+                    167.0,
+                    23.1e-6,
+                ),
+            )
+            .is_err());
+        let snap_bk = FemSolveSnapshot::capture(&doc, &out).expect("capture snapshot");
+        assert!(worker
+            .submit_fem_buckling_on_snapshot(
+                "WorkerMPBar".into(),
+                5,
+                snap_bk,
+                BucklingFemConfig::from_fem_config(
+                    FemConfig {
+                        material: MaterialKind::Aluminum6061,
+                        ..Default::default()
+                    },
+                    2,
+                ),
+            )
+            .is_err());
     }
 }

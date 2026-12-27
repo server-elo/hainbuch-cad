@@ -8,6 +8,7 @@ use crate::ui::i18n::{active_unit_system, t};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
+use crate::viewport::bvh::{compute_hidden_guard, compute_output_guard, AssemblyBvhSceneVersion};
 use crate::viewport::{
     build_culled_lod_assembly_batches_with_visibility, AssemblyBvh, AssemblyBvhBuildKind,
     AssemblyBvhHitF64, AssemblyBvhStats, CadViewportCallback, DisplayMode, InstancedMeshBatch,
@@ -132,6 +133,14 @@ pub fn measure_assembly_anchor_distance_mm_f64(a: &AssemblyFacePick, b: &Assembl
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+#[derive(Clone)]
+struct AssemblyWorkspaceSnapshot {
+    assembly: AssemblyDocument,
+    hidden_components: HashSet<u32>,
+    selected_comp: Option<u32>,
+    doc_generation: u64,
+}
+
 pub struct AssemblyWorkspaceState {
     pub assembly: AssemblyDocument,
     pub assembly_out: Option<AssemblyBuildOutput>,
@@ -139,6 +148,22 @@ pub struct AssemblyWorkspaceState {
     pub preview_camera: OrbitCamera,
     pub fit_camera_on_next_solve: bool,
     pub revision: u64,
+    /// Monotone scene-state epoch bumped on every pose, visibility, reparent, suppression,
+    /// exploded-view, mirror/pattern, geometry, or undo/redo change (O(1) BVH cache-hit guard).
+    pub bvh_scene_epoch: u64,
+    /// Monotone document-mutation generation distinguishing geometry/hierarchy edits from pure
+    /// visibility toggles during undo/redo.
+    pub doc_generation: u64,
+    /// Monotone generation bumped whenever `assembly_out` is replaced or re-solved.
+    pub solved_generation: u64,
+    /// Monotone version bumped whenever `hidden_components` changes.
+    pub hidden_version: u64,
+    /// Active tessellation deflection (mm) used by workspace solve/undo/reparent helpers.
+    pub solve_deflection_mm: f64,
+    bvh_dirty_comp_ids: Vec<u32>,
+    bvh_dirty_all: bool,
+    undo_stack: Vec<AssemblyWorkspaceSnapshot>,
+    redo_stack: Vec<AssemblyWorkspaceSnapshot>,
 
     // Hardware-accelerated wgpu GPU-instanced 3D assembly batch cache & two-level BLAS/TLAS BVH
     pub gpu_mesh: Arc<RenderMesh>,
@@ -205,6 +230,15 @@ impl Default for AssemblyWorkspaceState {
             preview_camera: cam,
             fit_camera_on_next_solve: true,
             revision: 0,
+            bvh_scene_epoch: 1,
+            doc_generation: 1,
+            solved_generation: 0,
+            hidden_version: 0,
+            solve_deflection_mm: 0.35,
+            bvh_dirty_comp_ids: Vec::new(),
+            bvh_dirty_all: true,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             gpu_mesh: Arc::new(RenderMesh::default()),
             gpu_instanced_batches: Arc::new(Vec::new()),
             instancing_stats: InstancingStats::default(),
@@ -268,6 +302,14 @@ impl AssemblyWorkspaceState {
         self.picked_face_a = None;
         self.last_pick = None;
         self.hidden_components.clear();
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.solved_generation = self.solved_generation.saturating_add(1);
+        self.hidden_version = self.hidden_version.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.assembly_bvh.invalidate();
         self.link_src_comp = a;
         self.link_tgt_comp = b;
@@ -277,9 +319,303 @@ impl AssemblyWorkspaceState {
         self.fit_camera_on_next_solve = true;
     }
 
+    /// Captures the current document/visibility/selection snapshot onto the undo stack
+    /// (bounded to 64 entries) and clears the redo stack.
+    pub fn push_undo_snapshot(&mut self) {
+        const MAX_UNDO: usize = 64;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyWorkspaceSnapshot {
+            assembly: self.assembly.clone(),
+            hidden_components: self.hidden_components.clone(),
+            selected_comp: self.selected_comp,
+            doc_generation: self.doc_generation,
+        });
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Restores the previous workspace snapshot (pose, visibility, suppression, reparenting,
+    /// exploded factor, mates, patterns, or part edits), bumping all BVH version tokens and
+    /// immediately resyncing the solved output & BVH when a solved scene is active.
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur_doc_gen = self.doc_generation;
+        self.redo_stack.push(AssemblyWorkspaceSnapshot {
+            assembly: self.assembly.clone(),
+            hidden_components: self.hidden_components.clone(),
+            selected_comp: self.selected_comp,
+            doc_generation: cur_doc_gen,
+        });
+        self.restore_snapshot(prev, cur_doc_gen);
+        true
+    }
+
+    /// Re-applies the most recently undone workspace snapshot and immediately resyncs BVH state.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur_doc_gen = self.doc_generation;
+        self.undo_stack.push(AssemblyWorkspaceSnapshot {
+            assembly: self.assembly.clone(),
+            hidden_components: self.hidden_components.clone(),
+            selected_comp: self.selected_comp,
+            doc_generation: cur_doc_gen,
+        });
+        self.restore_snapshot(next, cur_doc_gen);
+        true
+    }
+
+    fn restore_snapshot(&mut self, snap: AssemblyWorkspaceSnapshot, prev_doc_gen: u64) {
+        let had_solved = self.assembly_out.is_some();
+        let doc_changed = snap.doc_generation != prev_doc_gen;
+        self.assembly = snap.assembly;
+        self.hidden_components = snap.hidden_components;
+        self.selected_comp = snap.selected_comp;
+        self.doc_generation = snap.doc_generation;
+        self.picked_face_a = None;
+        self.last_pick = None;
+        self.motion_report = None;
+        self.contact_result = None;
+        self.nbody_contact_result = None;
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.hidden_version = self.hidden_version.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.assembly_bvh.invalidate_scene_version();
+        if doc_changed {
+            self.solved_generation = self.solved_generation.saturating_add(1);
+            if had_solved {
+                let out = solve_assembly_with_mode(self);
+                self.assembly_out = Some(out);
+                self.rebuild_gpu_mesh();
+            } else {
+                self.assembly_out = None;
+            }
+        } else if had_solved {
+            self.rebuild_gpu_mesh();
+        }
+    }
+
+    /// Applies a newly solved [`AssemblyBuildOutput`], bumping the BVH scene epoch and solved
+    /// generation so the next sync updates the TLAS/BLAS cleanly with zero stale hits.
+    pub fn apply_solved_output(&mut self, out: AssemblyBuildOutput) {
+        self.assembly_out = Some(out);
+        self.solved_generation = self.solved_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.last_pick = None;
+    }
+
+    /// Solves the active assembly with `self.solve_deflection_mm` and immediately synchronizes
+    /// both GPU batches and the two-level `AssemblyBvh`.
+    pub fn resolve_and_sync(&mut self) -> Option<AssemblyBvhStats> {
+        let out = solve_assembly_with_mode(self);
+        self.apply_solved_output(out);
+        self.rebuild_gpu_mesh();
+        Some(self.assembly_bvh.stats())
+    }
+
+    /// Marks the entire scene dirty (e.g., after external document edits or TNP mutations).
+    pub fn mark_scene_dirty(&mut self) {
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.assembly_bvh.invalidate_scene_version();
+    }
+
+    /// Updates a top-level component's pose (with undo snapshot) and immediately resyncs the
+    /// solved assembly & BVH when active.
+    pub fn set_component_pose(
+        &mut self,
+        comp_id: u32,
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+    ) -> bool {
+        let exists = self.assembly.components.iter().any(|c| c.id == comp_id);
+        if !exists {
+            return false;
+        }
+        self.push_undo_snapshot();
+        if let Some(comp) = self
+            .assembly
+            .components
+            .iter_mut()
+            .find(|c| c.id == comp_id)
+        {
+            comp.translation_mm = translation_mm;
+            comp.rotation_deg = rotation_deg;
+        }
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+        true
+    }
+
+    /// Toggles suppression for a top-level component (with undo snapshot) and resyncs BVH.
+    pub fn set_component_suppressed(&mut self, comp_id: u32, suppressed: bool) -> bool {
+        let Some(cur) = self
+            .assembly
+            .components
+            .iter()
+            .find(|c| c.id == comp_id)
+            .map(|c| c.suppressed)
+        else {
+            return false;
+        };
+        if cur == suppressed {
+            return false;
+        }
+        self.push_undo_snapshot();
+        if let Some(comp) = self
+            .assembly
+            .components
+            .iter_mut()
+            .find(|c| c.id == comp_id)
+        {
+            comp.suppressed = suppressed;
+        }
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+        true
+    }
+
+    /// Updates exploded-view factor (with undo snapshot) and immediately resyncs BVH.
+    pub fn set_exploded_factor(&mut self, factor: f64) {
+        if (self.assembly.exploded_factor - factor).abs() <= 1e-12 {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.assembly.exploded_factor = factor;
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+    }
+
+    /// Reparents a top-level component (`comp_id`) into a top-level SubAssembly (`target_sub_id`)
+    /// with full undo history, version invalidation, and immediate BVH resync so picking reflects
+    /// the new composed `f64` world transform (`M_sub * M_child`) immediately.
+    pub fn reparent_component_into_subassembly(
+        &mut self,
+        comp_id: u32,
+        target_sub_id: u32,
+    ) -> Option<u32> {
+        let snap = AssemblyWorkspaceSnapshot {
+            assembly: self.assembly.clone(),
+            hidden_components: self.hidden_components.clone(),
+            selected_comp: self.selected_comp,
+            doc_generation: self.doc_generation,
+        };
+        let new_child_id = self
+            .assembly
+            .reparent_component_into_subassembly(comp_id, target_sub_id)?;
+        const MAX_UNDO: usize = 64;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+
+        self.hidden_components.remove(&comp_id);
+        if self.selected_comp == Some(comp_id) {
+            self.selected_comp = Some(target_sub_id);
+        }
+        self.picked_face_a = None;
+        self.last_pick = None;
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.hidden_version = self.hidden_version.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.assembly_bvh.invalidate_scene_version();
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+        Some(new_child_id)
+    }
+
+    /// Reparents a child component (`child_id`) out of a SubAssembly (`sub_id`) back to the root
+    /// assembly with undo history and immediate BVH resync.
+    pub fn reparent_component_out_of_subassembly(
+        &mut self,
+        sub_id: u32,
+        child_id: u32,
+    ) -> Option<u32> {
+        let snap = AssemblyWorkspaceSnapshot {
+            assembly: self.assembly.clone(),
+            hidden_components: self.hidden_components.clone(),
+            selected_comp: self.selected_comp,
+            doc_generation: self.doc_generation,
+        };
+        let new_top_id = self
+            .assembly
+            .reparent_component_out_of_subassembly(sub_id, child_id)?;
+        const MAX_UNDO: usize = 64;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+
+        self.picked_face_a = None;
+        self.last_pick = None;
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.assembly_bvh.invalidate_scene_version();
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+        Some(new_top_id)
+    }
+
     /// Inserts a parametric DIN/ISO Toolbox standard part directly into the active assembly.
     pub fn insert_toolbox_component(&mut self, spec: &ToolboxSpec) -> Result<u32, String> {
         let part_doc = generate_toolbox_part_document(spec).map_err(|e| e.to_string())?;
+        self.push_undo_snapshot();
         let offset_x = (self.assembly.components.len() as f64) * 55.0;
         let id = self.assembly.add_part_component(
             spec.display_name(),
@@ -292,32 +628,94 @@ impl AssemblyWorkspaceState {
         );
         self.selected_comp = Some(id);
         self.assembly_out = None;
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.solved_generation = self.solved_generation.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
         self.revision = self.revision.saturating_add(1);
         Ok(id)
     }
 
     /// Toggles viewport visibility for a resolved assembly component, updating GPU batches
-    /// and invalidating the Assembly TLAS while reusing cached per-geometry BLASes.
+    /// and incrementally refitting the affected Assembly TLAS nodes in O(log N) while reusing
+    /// 100% of cached per-geometry BLASes.
     pub fn set_component_visibility(&mut self, comp_id: u32, visible: bool) {
-        let changed = if visible {
-            self.hidden_components.remove(&comp_id)
+        let would_change = if visible {
+            self.hidden_components.contains(&comp_id)
         } else {
-            self.hidden_components.insert(comp_id)
+            !self.hidden_components.contains(&comp_id)
         };
-        if changed {
-            self.revision = self.revision.saturating_add(1);
-            self.rebuild_gpu_mesh();
+        if !would_change {
+            return;
+        }
+        self.push_undo_snapshot();
+        if visible {
+            self.hidden_components.remove(&comp_id);
+        } else {
+            self.hidden_components.insert(comp_id);
+        }
+        self.hidden_version = self.hidden_version.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        if !self.bvh_dirty_all && !self.bvh_dirty_comp_ids.contains(&comp_id) {
+            self.bvh_dirty_comp_ids.push(comp_id);
+        }
+        self.rebuild_gpu_mesh();
+    }
+
+    /// Builds the O(1) scene version fingerprint covering workspace epoch, document revision,
+    /// solved generation, visibility version, exploded factor, and output/hidden guards.
+    pub fn current_bvh_scene_version(&self, out: &AssemblyBuildOutput) -> AssemblyBvhSceneVersion {
+        let exp = if self.assembly.exploded_factor == 0.0 {
+            0.0_f64
+        } else {
+            self.assembly.exploded_factor
+        };
+        AssemblyBvhSceneVersion {
+            scene_epoch: self.bvh_scene_epoch,
+            doc_revision: self.revision,
+            solved_generation: self.solved_generation,
+            hidden_version: self.hidden_version,
+            exploded_factor_bits: exp.to_bits(),
+            output_guard: compute_output_guard(out),
+            hidden_guard: compute_hidden_guard(&self.hidden_components, self.hidden_version),
         }
     }
 
-    /// Synchronizes the cached BLAS/TLAS `AssemblyBvh` against the current solved assembly,
-    /// visibility set, and revision.
+    /// Synchronizes the cached BLAS/TLAS `AssemblyBvh` against the current solved assembly:
+    /// - Warm unchanged scene -> O(1) `CacheHit` via [`AssemblyBvh::sync_if_revision_unchanged`].
+    /// - Small dirty component set -> O(K log N) incremental refit via [`AssemblyBvh::sync_dirty_components`].
+    /// - Any version/topology/geometry change -> full validation sync reusing cached BLASes.
     pub fn sync_assembly_bvh(&mut self) -> Option<AssemblyBvhStats> {
         let out = self.assembly_out.as_ref()?;
-        Some(
+        let version = self.current_bvh_scene_version(out);
+        let stats = if !self.bvh_dirty_all && !self.bvh_dirty_comp_ids.is_empty() {
+            let dirty = std::mem::take(&mut self.bvh_dirty_comp_ids);
             self.assembly_bvh
-                .sync(out, &self.hidden_components, self.revision),
-        )
+                .sync_dirty_components(out, &self.hidden_components, &dirty, version)
+        } else {
+            self.bvh_dirty_all = false;
+            self.bvh_dirty_comp_ids.clear();
+            self.assembly_bvh
+                .sync_if_revision_unchanged(out, &self.hidden_components, version)
+        };
+        Some(stats)
+    }
+
+    /// Explicit full-validation BVH sync (validates every leaf's transform, visibility, and
+    /// `BlasKey` even if an external caller mutated `assembly_out` in-place without bumping
+    /// `revision` or calling a workspace mutation helper).
+    pub fn sync_assembly_bvh_full_validate(&mut self) -> Option<AssemblyBvhStats> {
+        let out = self.assembly_out.as_ref()?;
+        self.bvh_dirty_all = false;
+        self.bvh_dirty_comp_ids.clear();
+        let version = self.current_bvh_scene_version(out);
+        let stats = self
+            .assembly_bvh
+            .sync(out, &self.hidden_components, self.revision);
+        self.assembly_bvh.record_synced_version(version);
+        Some(stats)
     }
 
     /// Picks the nearest visible assembly surface via the cached two-level `AssemblyBvh` using
@@ -363,8 +761,7 @@ impl AssemblyWorkspaceState {
         self.gpu_mesh = Arc::new(edge_mesh);
         self.gpu_instanced_batches = Arc::new(batches);
         self.instancing_stats = stats;
-        self.assembly_bvh
-            .sync(out, &self.hidden_components, self.revision);
+        let _ = self.sync_assembly_bvh();
         self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
         self.gpu_selected_comp = self.selected_comp;
         self.last_cull_view_proj = Some(vp_arr);
@@ -472,7 +869,25 @@ pub fn ui_assembly(
             *status_toast = "HAINBUCH Spannfutter-Baugruppe geladen".into();
         }
         if ui.button("Neu loesen").clicked() {
-            need_solve = true;
+            state.mark_scene_dirty();
+            let _ = state.resolve_and_sync();
+            let _ = state.sync_assembly_bvh_full_validate();
+            need_solve = false;
+            *status_toast = "Baugruppe neu geloest & BVH vollstaendig validiert".into();
+        }
+        if ui
+            .add_enabled(state.can_undo(), egui::Button::new("Rueckgaengig"))
+            .clicked()
+            && state.undo()
+        {
+            *status_toast = "Letzte Baugruppen-Aenderung rueckgaengig gemacht".into();
+        }
+        if ui
+            .add_enabled(state.can_redo(), egui::Button::new("Wiederholen"))
+            .clicked()
+            && state.redo()
+        {
+            *status_toast = "Baugruppen-Aenderung wiederhergestellt".into();
         }
         if ui
             .button(format!("Ansicht: {}", state.display_mode.label()))
@@ -489,14 +904,15 @@ pub fn ui_assembly(
         }
         ui.separator();
         ui.label("Explosion:");
+        let mut exploded_val = state.assembly.exploded_factor;
         if ui
-            .add(egui::Slider::new(
-                &mut state.assembly.exploded_factor,
-                0.0..=2.0,
-            ))
+            .add(egui::Slider::new(&mut exploded_val, 0.0..=2.0))
             .changed()
         {
-            need_solve = true;
+            state.set_exploded_factor(exploded_val);
+            if state.assembly_out.is_none() {
+                need_solve = true;
+            }
             user_mutated = true;
         }
         if let Some(ref out) = state.assembly_out {
@@ -596,7 +1012,7 @@ pub fn ui_assembly(
             }
             state.fit_camera_on_next_solve = false;
         }
-        state.assembly_out = Some(out);
+        state.apply_solved_output(out);
         state.rebuild_gpu_mesh();
     } else if state.gpu_selected_comp != state.selected_comp {
         state.rebuild_gpu_mesh();
@@ -776,6 +1192,7 @@ pub fn ui_assembly(
                         if let Some(res) = inferred {
                             match res {
                                 Ok((kind, anchor_a, anchor_b, label)) => {
+                                    state.push_undo_snapshot();
                                     state.assembly.add_geometric_mate(
                                         label.clone(),
                                         first.comp_id,
@@ -784,7 +1201,9 @@ pub fn ui_assembly(
                                         Some(anchor_a),
                                         Some(anchor_b),
                                     );
-                                    state.assembly_out = Some(solve_assembly_with_mode(state));
+                                    state.doc_generation = state.doc_generation.saturating_add(1);
+                                    let solved = solve_assembly_with_mode(state);
+                                    state.apply_solved_output(solved);
                                     state.rebuild_gpu_mesh();
                                     user_mutated = true;
                                     *status_toast = format!(
@@ -856,6 +1275,10 @@ pub fn ui_assembly(
     }
     if need_ldr_resolve {
         state.assembly_out = None;
+        state.solved_generation = state.solved_generation.saturating_add(1);
+        state.bvh_scene_epoch = state.bvh_scene_epoch.saturating_add(1);
+        state.bvh_dirty_comp_ids.clear();
+        state.bvh_dirty_all = true;
     } else if need_gpu_rebuild {
         state.rebuild_gpu_mesh();
     }
@@ -873,10 +1296,20 @@ pub fn ui_assembly(
         // Left Column: Components + Interactive Move/Rotate/Fix
         cols[0].strong("Komponenten (Anklicken zum Verschieben/Fixieren)");
         let mut vis_toggle: Option<(u32, bool)> = None;
+        let mut sup_toggle: Option<(u32, bool)> = None;
+        let mut reparent_into: Option<(u32, u32)> = None;
+        let mut reparent_out: Option<(u32, u32)> = None;
+        let first_sub_id = state
+            .assembly
+            .components
+            .iter()
+            .find(|c| matches!(c.source, ComponentSource::SubAssembly(_)))
+            .map(|c| c.id);
         for c in &mut state.assembly.components {
             let sel = state.selected_comp == Some(c.id);
             let swatch = component_color32(c.color);
             let mut is_visible = !state.hidden_components.contains(&c.id);
+            let mut is_suppressed = c.suppressed;
             cols[0].horizontal(|ui| {
                 let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().rect_filled(sw_rect, 2.0, swatch);
@@ -897,18 +1330,39 @@ pub fn ui_assembly(
                 if ui.checkbox(&mut is_visible, "Sichtbar").changed() {
                     vis_toggle = Some((c.id, is_visible));
                 }
+                if ui.checkbox(&mut is_suppressed, "Unterdr.").changed() {
+                    sup_toggle = Some((c.id, is_suppressed));
+                }
                 if ui.checkbox(&mut c.fixed, "Fixiert").changed() {
                     comp_changed = true;
                 }
-                if matches!(c.source, ComponentSource::SubAssembly(_))
-                    && ui
+                if let ComponentSource::SubAssembly(ref sub_doc) = c.source {
+                    if ui
                         .checkbox(&mut c.flexible, "Flexible")
                         .on_hover_text(
                             "Unterbaugruppe flexibel loesen (interne Freiheitsgrade aktivieren)",
                         )
                         .changed()
-                {
-                    comp_changed = true;
+                    {
+                        comp_changed = true;
+                    }
+                    if let Some(last_child) = sub_doc.components.last() {
+                        if ui
+                            .small_button("↑")
+                            .on_hover_text("Letztes Kind aus Unterbaugruppe herausloesen")
+                            .clicked()
+                        {
+                            reparent_out = Some((c.id, last_child.id));
+                        }
+                    }
+                } else if let Some(target_sub) = first_sub_id {
+                    if ui
+                        .small_button("→Sub")
+                        .on_hover_text("In Unterbaugruppe verschieben (Reparent)")
+                        .clicked()
+                    {
+                        reparent_into = Some((c.id, target_sub));
+                    }
                 }
                 if ui
                     .small_button("×")
@@ -922,37 +1376,58 @@ pub fn ui_assembly(
         if let Some((cid, vis)) = vis_toggle {
             state.set_component_visibility(cid, vis);
         }
+        if let Some((cid, sup)) = sup_toggle {
+            state.set_component_suppressed(cid, sup);
+        }
+        if let Some((cid, target_sub)) = reparent_into {
+            if let Some(new_cid) = state.reparent_component_into_subassembly(cid, target_sub) {
+                *status_toast = format!(
+                    "Komponente #{cid} in Unterbaugruppe #{target_sub} verschoben (Kind #{new_cid})"
+                );
+            }
+        }
+        if let Some((sub_id, child_id)) = reparent_out {
+            if let Some(new_top) = state.reparent_component_out_of_subassembly(sub_id, child_id) {
+                *status_toast = format!(
+                    "Kind #{child_id} aus Unterbaugruppe #{sub_id} auf Hauptebene (#{new_top}) verschoben"
+                );
+            }
+        }
 
+        let mut pose_update: Option<(u32, [f64; 3], [f64; 3])> = None;
         if let Some(sel_id) = state.selected_comp {
             if let Some(comp) = state
                 .assembly
                 .components
-                .iter_mut()
+                .iter()
                 .find(|c| c.id == sel_id)
             {
+                let mut tr = comp.translation_mm;
+                let mut rot = comp.rotation_deg;
+                let mut pose_dirty = false;
                 cols[0].separator();
                 cols[0].strong(format!("Position / Drehung: #{} {}", comp.id, comp.name));
                 cols[0].horizontal(|ui| {
                     ui.label("Pos:");
-                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    pose_dirty |= crate::ui::i18n::drag_length_mm_prefixed(
                         ui,
-                        &mut comp.translation_mm[0],
+                        &mut tr[0],
                         "X ",
                         1.0,
                         -10_000.0..=10_000.0,
                     )
                     .changed();
-                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    pose_dirty |= crate::ui::i18n::drag_length_mm_prefixed(
                         ui,
-                        &mut comp.translation_mm[1],
+                        &mut tr[1],
                         "Y ",
                         1.0,
                         -10_000.0..=10_000.0,
                     )
                     .changed();
-                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    pose_dirty |= crate::ui::i18n::drag_length_mm_prefixed(
                         ui,
-                        &mut comp.translation_mm[2],
+                        &mut tr[2],
                         "Z ",
                         1.0,
                         -10_000.0..=10_000.0,
@@ -961,29 +1436,35 @@ pub fn ui_assembly(
                 });
                 cols[0].horizontal(|ui| {
                     ui.label("Rot (°):");
-                    comp_changed |= ui
+                    pose_dirty |= ui
                         .add(
-                            egui::DragValue::new(&mut comp.rotation_deg[0])
+                            egui::DragValue::new(&mut rot[0])
                                 .prefix("Rx ")
                                 .speed(2.0),
                         )
                         .changed();
-                    comp_changed |= ui
+                    pose_dirty |= ui
                         .add(
-                            egui::DragValue::new(&mut comp.rotation_deg[1])
+                            egui::DragValue::new(&mut rot[1])
                                 .prefix("Ry ")
                                 .speed(2.0),
                         )
                         .changed();
-                    comp_changed |= ui
+                    pose_dirty |= ui
                         .add(
-                            egui::DragValue::new(&mut comp.rotation_deg[2])
+                            egui::DragValue::new(&mut rot[2])
                                 .prefix("Rz ")
                                 .speed(2.0),
                         )
                         .changed();
                 });
+                if pose_dirty {
+                    pose_update = Some((sel_id, tr, rot));
+                }
             }
+        }
+        if let Some((cid, tr, rot)) = pose_update {
+            state.set_component_pose(cid, tr, rot);
         }
 
         // Komponenten-Muster (Linear / Kreis / Spiegeln)
@@ -1904,7 +2385,9 @@ pub fn ui_assembly(
         },
     );
     if comp_changed {
-        state.assembly_out = Some(solve_assembly_with_mode(state));
+        state.doc_generation = state.doc_generation.saturating_add(1);
+        let solved = solve_assembly_with_mode(state);
+        state.apply_solved_output(solved);
         state.rebuild_gpu_mesh();
         user_mutated = true;
     }
@@ -1943,6 +2426,7 @@ pub fn ui_assembly(
         });
 
     if user_mutated {
+        state.bvh_scene_epoch = state.bvh_scene_epoch.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
     }
     ui_action
@@ -2116,10 +2600,11 @@ pub fn ensure_component_world_meshes(out: &mut AssemblyBuildOutput) {
 }
 
 fn solve_assembly_with_mode(state: &AssemblyWorkspaceState) -> AssemblyBuildOutput {
+    let defl = state.solve_deflection_mm.clamp(0.01, 2.0);
     let mut out = if state.lightweight_ldr_mode {
-        state.assembly.solve_and_build_lightweight(0.35, None)
+        state.assembly.solve_and_build_lightweight(defl, None)
     } else {
-        state.assembly.solve_and_build(0.35)
+        state.assembly.solve_and_build(defl)
     };
     ensure_component_world_meshes(&mut out);
     out

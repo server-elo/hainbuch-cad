@@ -164,10 +164,12 @@ pub mod policy;
 
 pub use calibration::*;
 use compute::{
-    balancing_solver_identity, build_structural_fem_evidence, clamping_solver_identity,
-    compute_balancing_evidence, compute_clamping_evidence, compute_monte_carlo_evidence,
-    compute_rotordynamics_evidence, compute_wall_thickness_evidence, monte_carlo_solver_identity,
-    release_gate_solver_identity, rotordynamics_solver_identity, wall_thickness_solver_identity,
+    balancing_solver_identity, build_buckling_fem_evidence, build_modal_fem_evidence,
+    build_structural_fem_evidence, build_thermal_fem_evidence, build_thermomechanical_fem_evidence,
+    clamping_solver_identity, compute_balancing_evidence, compute_clamping_evidence,
+    compute_monte_carlo_evidence, compute_rotordynamics_evidence, compute_wall_thickness_evidence,
+    monte_carlo_solver_identity, release_gate_solver_identity, rotordynamics_solver_identity,
+    wall_thickness_solver_identity,
 };
 pub use policy::*;
 
@@ -291,6 +293,19 @@ pub struct EvidenceArtifactStore {
     pub monte_carlo_3d: Option<EngineeringEvidence<MonteCarlo3DReport>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_fem: Option<EngineeringEvidence<crate::fem::FemResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_fem: Option<EngineeringEvidence<crate::fem_physics::ThermalAnalysisResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermomechanical_fem:
+        Option<EngineeringEvidence<crate::fem_physics::ThermoMechanicalResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_fem: Option<EngineeringEvidence<crate::fem::ModalAnalysisResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling_fem: Option<EngineeringEvidence<crate::fem_physics::BucklingAnalysisResult>>,
+    /// Diagnostic-only slot: any presence ALWAYS triggers fail-closed `MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploratory_multiphysics_fem:
+        Option<EngineeringEvidence<crate::fem::MultiPhysicsIntegrityCertificate>>,
 }
 
 /// Full Engineering Evidence Graph tracking root inputs, analysis nodes, transitive staleness,
@@ -340,6 +355,26 @@ pub struct EngineeringEvidenceGraph {
     /// Tracks whether `expected_fem_config` is governed by `EngineeringScenario.structural_fem_load_case`.
     #[serde(default)]
     pub expected_fem_bc_from_scenario: bool,
+    /// Authoritative expected 3D thermal FEM configuration and its Schema v3 physics config digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_thermal_fem_config: Option<crate::fem::ThermalFemConfig>,
+    #[serde(default)]
+    pub expected_thermal_fem_config_sha256: String,
+    /// Authoritative expected coupled 3D thermo-mechanical FEM configuration and its Schema v3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_thermomechanical_fem_config: Option<crate::fem::ThermoMechanicalFemConfig>,
+    #[serde(default)]
+    pub expected_thermomechanical_fem_config_sha256: String,
+    /// Authoritative expected 3D modal FEM configuration and its Schema v3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_modal_fem_config: Option<crate::fem::ModalFemConfig>,
+    #[serde(default)]
+    pub expected_modal_fem_config_sha256: String,
+    /// Authoritative expected 3D linear buckling FEM configuration and its Schema v3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_buckling_fem_config: Option<crate::fem::BucklingFemConfig>,
+    #[serde(default)]
+    pub expected_buckling_fem_config_sha256: String,
     pub artifacts: EvidenceArtifactStore,
 }
 
@@ -356,6 +391,11 @@ pub const NODE_ROTORDYNAMICS: &str = "analysis.rotordynamics_campbell";
 pub const NODE_CLAMPING: &str = "analysis.clamping_envelope";
 pub const NODE_MONTE_CARLO: &str = "analysis.tolerance_monte_carlo_3d";
 pub const NODE_STRUCTURAL_FEM: &str = "analysis.structural_fem";
+pub const NODE_THERMAL_FEM: &str = "analysis.thermal_fem";
+pub const NODE_THERMOMECHANICAL_FEM: &str = "analysis.thermomechanical_fem";
+pub const NODE_MODAL_FEM: &str = "analysis.modal_fem";
+pub const NODE_BUCKLING_FEM: &str = "analysis.buckling_fem";
+pub const NODE_EXPLORATORY_MULTIPHYSICS_FEM: &str = "analysis.exploratory_multiphysics_fem";
 pub const NODE_RELEASE_GATE: &str = "gate.workholding_release";
 
 struct RootHashes {
@@ -781,6 +821,21 @@ fn compute_live_artifact_manifest(
     if let Some(ref a) = artifacts.structural_fem {
         insert_entry(&mut manifest, NODE_STRUCTURAL_FEM, a);
     }
+    if let Some(ref a) = artifacts.thermal_fem {
+        insert_entry(&mut manifest, NODE_THERMAL_FEM, a);
+    }
+    if let Some(ref a) = artifacts.thermomechanical_fem {
+        insert_entry(&mut manifest, NODE_THERMOMECHANICAL_FEM, a);
+    }
+    if let Some(ref a) = artifacts.modal_fem {
+        insert_entry(&mut manifest, NODE_MODAL_FEM, a);
+    }
+    if let Some(ref a) = artifacts.buckling_fem {
+        insert_entry(&mut manifest, NODE_BUCKLING_FEM, a);
+    }
+    if let Some(ref a) = artifacts.exploratory_multiphysics_fem {
+        insert_entry(&mut manifest, NODE_EXPLORATORY_MULTIPHYSICS_FEM, a);
+    }
     manifest
 }
 
@@ -812,6 +867,14 @@ impl EngineeringEvidenceGraph {
             expected_fem_config: None,
             expected_fem_bc_sha256: String::new(),
             expected_fem_bc_from_scenario: false,
+            expected_thermal_fem_config: None,
+            expected_thermal_fem_config_sha256: String::new(),
+            expected_thermomechanical_fem_config: None,
+            expected_thermomechanical_fem_config_sha256: String::new(),
+            expected_modal_fem_config: None,
+            expected_modal_fem_config_sha256: String::new(),
+            expected_buckling_fem_config: None,
+            expected_buckling_fem_config_sha256: String::new(),
             artifacts: EvidenceArtifactStore::default(),
         };
         let _ = graph.refresh_incremental(doc, build, scenario);
@@ -916,6 +979,79 @@ impl EngineeringEvidenceGraph {
                 }
             } else {
                 self.expected_fem_bc_sha256.clear();
+            }
+        }
+        let mut mp_cfg_fingerprint_errors: Vec<(&'static str, String)> = Vec::new();
+        if let Some(ref cfg) = self.expected_thermal_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_thermal_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_thermal_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_thermal_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_THERMAL_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_thermal_fem_config_sha256.clear();
+            }
+        }
+        if let Some(ref cfg) = self.expected_thermomechanical_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_thermomechanical_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_thermomechanical_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_thermomechanical_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_THERMOMECHANICAL_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_thermomechanical_fem_config_sha256.clear();
+            }
+        }
+        if let Some(ref cfg) = self.expected_modal_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_modal_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_modal_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_modal_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_MODAL_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_modal_fem_config_sha256.clear();
+            }
+        }
+        if let Some(ref cfg) = self.expected_buckling_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_buckling_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_buckling_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_buckling_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_BUCKLING_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_buckling_fem_config_sha256.clear();
             }
         }
 
@@ -1212,10 +1348,114 @@ impl EngineeringEvidenceGraph {
             }
         }
 
+        let mp_cert_stale = |cert_opt: Option<&crate::fem::MultiPhysicsIntegrityCertificate>,
+                             expected_kind: crate::fem::MultiPhysicsSolverKind,
+                             expected_cfg_present: bool,
+                             expected_cfg_sha: &str|
+         -> bool {
+            let Some(cert) = cert_opt else {
+                return true;
+            };
+            build.geometry_stale
+                || cert.schema_version < crate::fem::MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION
+                || cert.solver_kind != expected_kind
+                || !cert.release_binding_supported
+                || cert.model_hash.as_deref() != Some(self.model_hash.as_str())
+                || cert.brep_solid_sha256 != self.fem_brep_solid_sha256
+                || cert.geometry_mesh_sha256 != self.fem_geometry_sha256
+                || cert.material_fingerprint_sha256 != self.fem_material_sha256
+                || cert.tnp_registry_sha256 != self.fem_tnp_registry_sha256
+                || cert.physics_config_sha256 != expected_cfg_sha
+                || cert.discrete_volume_mesh_sha256.is_none()
+                || cert.discrete_bc_sha256.is_none()
+                || self.fem_brep_solid_sha256.is_empty()
+                || self.fem_geometry_sha256.is_empty()
+                || self.fem_material_sha256.is_empty()
+                || self.fem_tnp_registry_sha256.is_empty()
+                || expected_cfg_sha.is_empty()
+                || !expected_cfg_present
+        };
+        if self.artifacts.thermal_fem.as_ref().is_some_and(|a| {
+            mp_cert_stale(
+                a.result.integrity.as_ref(),
+                crate::fem::MultiPhysicsSolverKind::Thermal,
+                self.expected_thermal_fem_config.is_some(),
+                &self.expected_thermal_fem_config_sha256,
+            )
+        }) {
+            if let Some(n) = self.nodes.get_mut(NODE_THERMAL_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+        if self
+            .artifacts
+            .thermomechanical_fem
+            .as_ref()
+            .is_some_and(|a| {
+                mp_cert_stale(
+                    a.result.integrity.as_ref(),
+                    crate::fem::MultiPhysicsSolverKind::ThermoMechanical,
+                    self.expected_thermomechanical_fem_config.is_some(),
+                    &self.expected_thermomechanical_fem_config_sha256,
+                )
+            })
+        {
+            if let Some(n) = self.nodes.get_mut(NODE_THERMOMECHANICAL_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+        if self.artifacts.modal_fem.as_ref().is_some_and(|a| {
+            mp_cert_stale(
+                a.result.integrity.as_ref(),
+                crate::fem::MultiPhysicsSolverKind::Modal,
+                self.expected_modal_fem_config.is_some(),
+                &self.expected_modal_fem_config_sha256,
+            )
+        }) {
+            if let Some(n) = self.nodes.get_mut(NODE_MODAL_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+        if self.artifacts.buckling_fem.as_ref().is_some_and(|a| {
+            mp_cert_stale(
+                a.result.integrity.as_ref(),
+                crate::fem::MultiPhysicsSolverKind::Buckling,
+                self.expected_buckling_fem_config.is_some(),
+                &self.expected_buckling_fem_config_sha256,
+            )
+        }) {
+            if let Some(n) = self.nodes.get_mut(NODE_BUCKLING_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+
+        let mp_specs: [(&str, bool); 4] = [
+            (NODE_THERMAL_FEM, self.expected_thermal_fem_config.is_some()),
+            (
+                NODE_THERMOMECHANICAL_FEM,
+                self.expected_thermomechanical_fem_config.is_some(),
+            ),
+            (NODE_MODAL_FEM, self.expected_modal_fem_config.is_some()),
+            (
+                NODE_BUCKLING_FEM,
+                self.expected_buckling_fem_config.is_some(),
+            ),
+        ];
+        let mp_blocks_gate = !mp_cfg_fingerprint_errors.is_empty()
+            || self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
+            || self.artifacts.exploratory_multiphysics_fem.is_some()
+            || mp_specs.iter().any(|&(nid, expected)| {
+                (expected && !self.nodes.contains_key(nid))
+                    || self.nodes.get(nid).is_some_and(|n| {
+                        n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
+                    })
+            });
+
         let fem_expected_missing =
             self.expected_fem_config.is_some() && !self.nodes.contains_key(NODE_STRUCTURAL_FEM);
         let fem_blocks_gate = fem_expected_missing
             || fem_bc_fingerprint_error.is_some()
+            || mp_blocks_gate
             || self.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
                 n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
             });
@@ -1311,6 +1551,47 @@ impl EngineeringEvidenceGraph {
                 verdicts.push(VerificationVerdict::NotVerified);
                 limiting.push(format!(
                     "{NODE_STRUCTURAL_FEM}: Erwarteter FEM-Lastfall im EngineeringScenario konfiguriert, aber noch kein gueltiger FEM-Nachweis angehaengt."
+                ));
+            }
+            for (nid, cfg_err) in &mp_cfg_fingerprint_errors {
+                verdicts.push(VerificationVerdict::SolverError);
+                limiting.push(format!(
+                    "{nid}: MultiPhysics-Konfigurations-Fingerabdruck fehlgeschlagen (fail-closed): {cfg_err}"
+                ));
+            }
+            for &(nid, expected) in &mp_specs {
+                if let Some(mp_node) = self.nodes.get(nid) {
+                    if mp_node.validation < min_validation {
+                        min_validation = mp_node.validation;
+                    }
+                    if mp_node.status == EvidenceStatus::Stale {
+                        verdicts.push(VerificationVerdict::NotVerified);
+                        limiting.push(format!(
+                            "{nid}: MultiPhysics-FEM-Evidenz veraltet (Stale nach Geometrie-, Werkstoff- oder Konfigurationsaenderung)"
+                        ));
+                    } else {
+                        verdicts.push(mp_node.verdict);
+                        if mp_node.verdict != VerificationVerdict::Pass
+                            || mp_node.status != EvidenceStatus::Valid
+                        {
+                            limiting.push(format!("{nid}: {}", mp_node.summary_de));
+                        }
+                    }
+                } else if expected {
+                    min_validation = ValidationLevel::AnalyticalEstimate;
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    limiting.push(format!(
+                        "{nid}: Erwartete MultiPhysics-FEM-Konfiguration gesetzt, aber noch kein gueltiger Nachweis angehaengt."
+                    ));
+                }
+            }
+            if self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
+                || self.artifacts.exploratory_multiphysics_fem.is_some()
+            {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!(
+                    "{NODE_EXPLORATORY_MULTIPHYSICS_FEM}: {}: Explorativer MultiPhysics-Solver ist nicht freigabefaehig.",
+                    crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE
                 ));
             }
             let overall_verdict = if verdicts.contains(&VerificationVerdict::SolverError) {
@@ -1442,6 +1723,14 @@ impl EngineeringEvidenceGraph {
             expected_fem_config: &'a Option<crate::fem::FemConfig>,
             expected_fem_bc_sha256: &'a str,
             expected_fem_bc_from_scenario: bool,
+            expected_thermal_fem_config: &'a Option<crate::fem::ThermalFemConfig>,
+            expected_thermal_fem_config_sha256: &'a str,
+            expected_thermomechanical_fem_config: &'a Option<crate::fem::ThermoMechanicalFemConfig>,
+            expected_thermomechanical_fem_config_sha256: &'a str,
+            expected_modal_fem_config: &'a Option<crate::fem::ModalFemConfig>,
+            expected_modal_fem_config_sha256: &'a str,
+            expected_buckling_fem_config: &'a Option<crate::fem::BucklingFemConfig>,
+            expected_buckling_fem_config_sha256: &'a str,
             nodes: Vec<CanonicalNodePayload<'a>>,
         }
 
@@ -1485,6 +1774,15 @@ impl EngineeringEvidenceGraph {
             expected_fem_config: &self.expected_fem_config,
             expected_fem_bc_sha256: &self.expected_fem_bc_sha256,
             expected_fem_bc_from_scenario: self.expected_fem_bc_from_scenario,
+            expected_thermal_fem_config: &self.expected_thermal_fem_config,
+            expected_thermal_fem_config_sha256: &self.expected_thermal_fem_config_sha256,
+            expected_thermomechanical_fem_config: &self.expected_thermomechanical_fem_config,
+            expected_thermomechanical_fem_config_sha256: &self
+                .expected_thermomechanical_fem_config_sha256,
+            expected_modal_fem_config: &self.expected_modal_fem_config,
+            expected_modal_fem_config_sha256: &self.expected_modal_fem_config_sha256,
+            expected_buckling_fem_config: &self.expected_buckling_fem_config,
+            expected_buckling_fem_config_sha256: &self.expected_buckling_fem_config_sha256,
             nodes,
         };
         let mut out = String::with_capacity(2048);
@@ -1706,6 +2004,9 @@ impl EngineeringEvidenceGraph {
                         ("mm", "m") => Some(1e-3),
                         ("Hz", "rpm") => Some(60.0),
                         ("rpm", "Hz") => Some(1.0 / 60.0),
+                        ("kHz", "Hz") => Some(1_000.0),
+                        ("Hz", "kHz") => Some(1e-3),
+                        ("degC", "K") | ("C", "K") | ("K", "degC") | ("K", "C") => Some(1.0),
                         ("GPa", "MPa") => Some(1_000.0),
                         ("kPa", "MPa") => Some(1e-3),
                         ("Pa", "MPa") => Some(1e-6),
@@ -1864,6 +2165,30 @@ impl EngineeringEvidenceGraph {
             || self.expected_fem_config.is_some()
         {
             analysis_ids.push(NODE_STRUCTURAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_THERMAL_FEM)
+            || self.artifacts.thermal_fem.is_some()
+            || self.expected_thermal_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_THERMAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_THERMOMECHANICAL_FEM)
+            || self.artifacts.thermomechanical_fem.is_some()
+            || self.expected_thermomechanical_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_THERMOMECHANICAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_MODAL_FEM)
+            || self.artifacts.modal_fem.is_some()
+            || self.expected_modal_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_MODAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_BUCKLING_FEM)
+            || self.artifacts.buckling_fem.is_some()
+            || self.expected_buckling_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_BUCKLING_FEM);
         }
         let mut limiting = Vec::new();
         let mut verdicts = Vec::new();
@@ -2101,13 +2426,18 @@ impl EngineeringEvidenceGraph {
             ));
         }
 
-        let (mut rec, art) = build_structural_fem_evidence(
+        let (mut rec, mut art) = build_structural_fem_evidence(
             fem_res,
             &live_binding,
             &expected_bc_sha256,
             &self.model_hash,
             min_required_sf,
         )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            fem_res.integrity.as_ref().and_then(|c| c.provenance_trust),
+        );
         // Preserve append-only physical_validation_history on NODE_STRUCTURAL_FEM across re-attaches
         // so historical physical FAIL records on an unchanged input_hash can never be erased!
         if let Some(prev) = self.nodes.get(NODE_STRUCTURAL_FEM) {
@@ -2131,8 +2461,108 @@ impl EngineeringEvidenceGraph {
         self.expected_fem_bc_sha256 = expected_bc_sha256;
         self.nodes.insert(NODE_STRUCTURAL_FEM.to_string(), rec);
         self.artifacts.structural_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
 
-        // Recompute aggregate release gate consistently from ALL roots, 5 core nodes, and NODE_STRUCTURAL_FEM.
+    fn verify_graph_synced_with_binding(
+        &self,
+        live_binding: &crate::fem::FemModelBindingContext,
+    ) -> Result<(), String> {
+        if self.model_hash.as_str() != live_binding.model_hash()
+            || self.fem_brep_solid_sha256 != live_binding.brep_solid_sha256()
+            || self.fem_geometry_sha256 != live_binding.geometry_sha256()
+            || self.fem_material_sha256 != live_binding.material_sha256()
+            || self.fem_tnp_registry_sha256 != live_binding.tnp_registry_sha256()
+            || self
+                .nodes
+                .get(NODE_GEOMETRY)
+                .is_some_and(|n| n.status == EvidenceStatus::Stale)
+        {
+            return Err(
+                "Evidence Graph ist nicht synchron mit dem uebergebenen (PartDocument, RebuildOutput) — zuerst refresh_incremental() ausfuehren."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn annotate_fem_provenance_trust<T>(
+        rec: &mut EvidenceNodeRecord,
+        art: &mut EngineeringEvidence<T>,
+        provenance_trust: Option<hainbuch_kernel::MeshProvenanceTrust>,
+    ) {
+        let is_authoritative =
+            provenance_trust == Some(hainbuch_kernel::MeshProvenanceTrust::AuthoritativeCoupled);
+        rec.key_metrics.insert(
+            "provenance_authoritative".into(),
+            if is_authoritative { 1.0 } else { 0.0 },
+        );
+        if !is_authoritative {
+            let assumption = ModelAssumption {
+                id: "ASM-PROVENANCE-COLD-EXTERNAL".into(),
+                description: format!(
+                    "Externe/nicht-autoritative Mesh-Provenienz ({:?}) ist nur explorativ nutzbar und fuer freigaberelevante Richtlinien fail-closed gesperrt ({}).",
+                    provenance_trust,
+                    crate::fem::FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+                ),
+                conservative: false,
+            };
+            rec.assumptions.push(assumption.clone());
+            art.assumptions.push(assumption);
+        }
+    }
+
+    fn preserve_physical_history_for_node(&self, node_id: &str, rec: &mut EvidenceNodeRecord) {
+        if let Some(prev) = self.nodes.get(node_id) {
+            rec.physical_validation_history = prev.physical_validation_history.clone();
+            let has_hist_fail_for_rev = rec
+                .physical_validation_history
+                .iter()
+                .any(|h| !h.passed_physical_test && h.bound_input_hash == rec.input_hash);
+            if has_hist_fail_for_rev {
+                if rec.verdict != VerificationVerdict::SolverError {
+                    rec.verdict = VerificationVerdict::Fail;
+                    rec.status = EvidenceStatus::Failed;
+                }
+                rec.summary_de = format!(
+                    "FAIL (historischer physischer FAIL-Pruefbericht fuer unveraenderte Eingabe-Revision vorhanden) — {}",
+                    rec.summary_de
+                );
+            }
+        }
+    }
+
+    fn mark_multiphysics_config_changed(&mut self, node_id: &str, mismatched_or_missing: bool) {
+        if mismatched_or_missing {
+            if let Some(node) = self.nodes.get_mut(node_id) {
+                node.status = EvidenceStatus::Stale;
+            }
+            self.release_allowed = false;
+            self.overall_verdict = VerificationVerdict::NotVerified;
+            let msg = format!(
+                "{node_id}: Erwartete MultiPhysics-Konfiguration geaendert — bestehender Nachweis ist veraltet (Stale) oder fehlt."
+            );
+            if !self.limiting_factors.contains(&msg) {
+                self.limiting_factors.push(msg);
+            }
+            if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
+                gate.verdict = VerificationVerdict::NotVerified;
+                gate.solver_verdict = VerificationVerdict::NotVerified;
+                gate.status = EvidenceStatus::NotVerified;
+                gate.key_metrics.insert(
+                    "limiting_factor_count".into(),
+                    self.limiting_factors.len() as f64,
+                );
+            }
+        }
+        self.recompute_certificate();
+    }
+
+    /// Recomputes `overall_verdict`, `release_allowed`, `limiting_factors`, `NODE_RELEASE_GATE`,
+    /// and the cryptographic certificate across ALL roots, 5 core analyses, `NODE_STRUCTURAL_FEM`,
+    /// and all attached/expected multi-physics FEM nodes.
+    fn recompute_aggregate_release_gate(&mut self) {
         let root_ids = [
             NODE_GEOMETRY,
             NODE_MATERIAL,
@@ -2141,14 +2571,43 @@ impl EngineeringEvidenceGraph {
             NODE_CLAMPING_LOADS,
             NODE_REQUIREMENTS,
         ];
-        let analysis_ids = [
+        let mut analysis_ids: Vec<&str> = vec![
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
             NODE_ROTORDYNAMICS,
             NODE_CLAMPING,
             NODE_MONTE_CARLO,
-            NODE_STRUCTURAL_FEM,
         ];
+        if self.nodes.contains_key(NODE_STRUCTURAL_FEM)
+            || self.artifacts.structural_fem.is_some()
+            || self.expected_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_STRUCTURAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_THERMAL_FEM)
+            || self.artifacts.thermal_fem.is_some()
+            || self.expected_thermal_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_THERMAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_THERMOMECHANICAL_FEM)
+            || self.artifacts.thermomechanical_fem.is_some()
+            || self.expected_thermomechanical_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_THERMOMECHANICAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_MODAL_FEM)
+            || self.artifacts.modal_fem.is_some()
+            || self.expected_modal_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_MODAL_FEM);
+        }
+        if self.nodes.contains_key(NODE_BUCKLING_FEM)
+            || self.artifacts.buckling_fem.is_some()
+            || self.expected_buckling_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_BUCKLING_FEM);
+        }
         let all_roots_fresh = root_ids.iter().all(|rid| {
             self.nodes
                 .get(*rid)
@@ -2190,6 +2649,15 @@ impl EngineeringEvidenceGraph {
                 limiting.push(format!("{aid}: fehlender Evidenzknoten"));
             }
         }
+        if self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
+            || self.artifacts.exploratory_multiphysics_fem.is_some()
+        {
+            verdicts.push(VerificationVerdict::NotVerified);
+            limiting.push(format!(
+                "{NODE_EXPLORATORY_MULTIPHYSICS_FEM}: {}: Explorativer MultiPhysics-Solver blockiert Freigabe.",
+                crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE
+            ));
+        }
         if let Some(ref clamp_art) = self.artifacts.clamping {
             let rep = &clamp_art.result;
             if !rep.worst_case_passed
@@ -2224,8 +2692,13 @@ impl EngineeringEvidenceGraph {
                 .get(*aid)
                 .is_some_and(|n| n.status == EvidenceStatus::Valid)
         });
+        let has_exploratory = self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
+            || self.artifacts.exploratory_multiphysics_fem.is_some();
         self.overall_verdict = overall;
-        self.release_allowed = overall == VerificationVerdict::Pass && all_valid && all_roots_fresh;
+        self.release_allowed = overall == VerificationVerdict::Pass
+            && all_valid
+            && all_roots_fresh
+            && !has_exploratory;
         self.limiting_factors = limiting;
         if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
             gate.validation = min_validation;
@@ -2238,7 +2711,435 @@ impl EngineeringEvidenceGraph {
             );
         }
         self.recompute_certificate();
+    }
+
+    /// Sets or updates the authoritative expected 3D thermal FEM configuration on this graph.
+    pub fn set_expected_thermal_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::ThermalFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "ThermalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_thermal_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_thermal_fem_config = Some(config.clone());
+        self.expected_thermal_fem_config_sha256 = cfg_sha;
+        let mismatch = self.artifacts.thermal_fem.as_ref().is_none_or(|a| {
+            a.result
+                .integrity
+                .as_ref()
+                .is_none_or(|c| c.physics_config_sha256 != self.expected_thermal_fem_config_sha256)
+        });
+        self.mark_multiphysics_config_changed(NODE_THERMAL_FEM, mismatch);
         Ok(())
+    }
+
+    /// Sets or updates the authoritative expected coupled thermo-mechanical FEM configuration.
+    pub fn set_expected_thermomechanical_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::ThermoMechanicalFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "ThermoMechanicalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_thermomechanical_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_thermomechanical_fem_config = Some(config.clone());
+        self.expected_thermomechanical_fem_config_sha256 = cfg_sha;
+        let mismatch = self
+            .artifacts
+            .thermomechanical_fem
+            .as_ref()
+            .is_none_or(|a| {
+                a.result.integrity.as_ref().is_none_or(|c| {
+                    c.physics_config_sha256 != self.expected_thermomechanical_fem_config_sha256
+                })
+            });
+        self.mark_multiphysics_config_changed(NODE_THERMOMECHANICAL_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Sets or updates the authoritative expected 3D modal FEM configuration.
+    pub fn set_expected_modal_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::ModalFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "ModalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_modal_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_modal_fem_config = Some(config.clone());
+        self.expected_modal_fem_config_sha256 = cfg_sha;
+        let mismatch = self.artifacts.modal_fem.as_ref().is_none_or(|a| {
+            a.result
+                .integrity
+                .as_ref()
+                .is_none_or(|c| c.physics_config_sha256 != self.expected_modal_fem_config_sha256)
+        });
+        self.mark_multiphysics_config_changed(NODE_MODAL_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Sets or updates the authoritative expected 3D linear buckling FEM configuration.
+    pub fn set_expected_buckling_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::BucklingFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "BucklingFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_buckling_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_buckling_fem_config = Some(config.clone());
+        self.expected_buckling_fem_config_sha256 = cfg_sha;
+        let mismatch = self.artifacts.buckling_fem.as_ref().is_none_or(|a| {
+            a.result
+                .integrity
+                .as_ref()
+                .is_none_or(|c| c.physics_config_sha256 != self.expected_buckling_fem_config_sha256)
+        });
+        self.mark_multiphysics_config_changed(NODE_BUCKLING_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound 3D steady-state thermal FEM result
+    /// as [`NODE_THERMAL_FEM`]. Fails closed on any missing/tampered certificate, foreign/stale
+    /// model, material drift, thermal/BC config drift, cross-kind swap, or failed heat balance.
+    pub fn attach_thermal_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem_physics::ThermalAnalysisResult,
+        expected_config: &crate::fem::ThermalFemConfig,
+        max_allowed_temp_c: Option<f64>,
+        max_allowed_heat_flux_w_m2: Option<f64>,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "ThermalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_thermal_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_thermal_fem_config.is_some()
+            && self.expected_thermal_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene ThermalFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_thermal_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "Thermal-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_thermal_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            max_allowed_temp_c,
+            max_allowed_heat_flux_w_m2,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_ref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_THERMAL_FEM, &mut rec);
+        self.expected_thermal_fem_config = Some(expected_config.clone());
+        self.expected_thermal_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_THERMAL_FEM.to_string(), rec);
+        self.artifacts.thermal_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound coupled 3D thermo-mechanical FEM
+    /// result as [`NODE_THERMOMECHANICAL_FEM`]. Fails closed on any binding, material, thermal,
+    /// config, solver-kind, tamper, or numerical-invariant violation.
+    pub fn attach_thermomechanical_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem_physics::ThermoMechanicalResult,
+        expected_config: &crate::fem::ThermoMechanicalFemConfig,
+        min_required_sf: f64,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "ThermoMechanicalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_thermomechanical_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_thermomechanical_fem_config.is_some()
+            && self.expected_thermomechanical_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene ThermoMechanicalFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_thermomechanical_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "ThermoMechanical-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_thermomechanical_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            doc.material.yield_strength_mpa(),
+            min_required_sf,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_ref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_THERMOMECHANICAL_FEM, &mut rec);
+        self.expected_thermomechanical_fem_config = Some(expected_config.clone());
+        self.expected_thermomechanical_fem_config_sha256 = expected_cfg_sha;
+        self.nodes
+            .insert(NODE_THERMOMECHANICAL_FEM.to_string(), rec);
+        self.artifacts.thermomechanical_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound 3D modal FEM result as
+    /// [`NODE_MODAL_FEM`]. Fails closed on any binding, material (`E`, `nu`, `density`),
+    /// `num_modes`/BC drift, solver-kind swap, result tamper, or numerical-invariant failure.
+    pub fn attach_modal_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem::ModalAnalysisResult,
+        expected_config: &crate::fem::ModalFemConfig,
+        min_first_natural_freq_hz: Option<f64>,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "ModalFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_modal_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_modal_fem_config.is_some()
+            && self.expected_modal_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene ModalFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_modal_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "Modal-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_modal_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            min_first_natural_freq_hz,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_ref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_MODAL_FEM, &mut rec);
+        self.expected_modal_fem_config = Some(expected_config.clone());
+        self.expected_modal_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_MODAL_FEM.to_string(), rec);
+        self.artifacts.modal_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound 3D linear eigenvalue buckling FEM
+    /// result as [`NODE_BUCKLING_FEM`]. Fails closed on any binding, material, load/`num_modes`/BC
+    /// drift, solver-kind swap, result tamper, or eigen-residual failure.
+    pub fn attach_buckling_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem_physics::BucklingAnalysisResult,
+        expected_config: &crate::fem::BucklingFemConfig,
+        min_critical_load_factor: f64,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "BucklingFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_buckling_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_buckling_fem_config.is_some()
+            && self.expected_buckling_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene BucklingFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_buckling_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "Buckling-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_buckling_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            min_critical_load_factor,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_ref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_BUCKLING_FEM, &mut rec);
+        self.expected_buckling_fem_config = Some(expected_config.clone());
+        self.expected_buckling_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_BUCKLING_FEM.to_string(), rec);
+        self.artifacts.buckling_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Strictly rejects any attempt to promote/attach an unbound exploratory multi-physics solver
+    /// (`Elastoplastic`, `Nlgeom`, `MultibodyContact`) as release-eligible evidence in the graph.
+    /// Always fails closed with explicit reason code `MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND`.
+    pub fn attach_exploratory_multiphysics_evidence(
+        &mut self,
+        cert: &crate::fem::MultiPhysicsIntegrityCertificate,
+    ) -> Result<(), String> {
+        if !cert.solver_kind.release_binding_supported()
+            || !cert.release_binding_supported
+            || cert.release_classification
+                != crate::fem::MultiPhysicsReleaseClassification::ReleaseBindable
+        {
+            return Err(format!(
+                "{}: Explorativer MultiPhysics-Solver {:?} (release_binding_supported={}, classification={:?}) darf nicht als freigabefaehige Evidenz angehaengt werden.",
+                crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE,
+                cert.solver_kind,
+                cert.release_binding_supported,
+                cert.release_classification
+            ));
+        }
+        Err(format!(
+            "Solver {:?} muss ueber die typsichere attach_*_fem_evidence()-Methode mit verifiziertem Ergebnisobjekt angehaengt werden.",
+            cert.solver_kind
+        ))
     }
 
     /// Single authoritative release evaluator unifying policy governance, solver errors, physical
@@ -2457,6 +3358,50 @@ impl EngineeringEvidenceGraph {
                 .contains_key(NODE_STRUCTURAL_FEM);
         let include_fem = has_fem_node || has_fem_art || fem_required;
 
+        let mp_node_required = |node_id: &str, policy_req: bool, expected_present: bool| -> bool {
+            policy_req
+                || expected_present
+                || policy.per_node_min_level.contains_key(node_id)
+                || policy.max_node_uncertainty.contains_key(node_id)
+                || policy.max_model_uncertainty.contains_key(node_id)
+                || policy.max_measurement_uncertainty.contains_key(node_id)
+        };
+        let has_thermal_node = self.nodes.contains_key(NODE_THERMAL_FEM);
+        let has_thermal_art = self.artifacts.thermal_fem.is_some();
+        let thermal_required = mp_node_required(
+            NODE_THERMAL_FEM,
+            policy.require_verified_thermal_fem,
+            self.expected_thermal_fem_config.is_some(),
+        );
+        let include_thermal = has_thermal_node || has_thermal_art || thermal_required;
+
+        let has_tm_node = self.nodes.contains_key(NODE_THERMOMECHANICAL_FEM);
+        let has_tm_art = self.artifacts.thermomechanical_fem.is_some();
+        let tm_required = mp_node_required(
+            NODE_THERMOMECHANICAL_FEM,
+            policy.require_verified_thermomechanical_fem,
+            self.expected_thermomechanical_fem_config.is_some(),
+        );
+        let include_tm = has_tm_node || has_tm_art || tm_required;
+
+        let has_modal_node = self.nodes.contains_key(NODE_MODAL_FEM);
+        let has_modal_art = self.artifacts.modal_fem.is_some();
+        let modal_required = mp_node_required(
+            NODE_MODAL_FEM,
+            policy.require_verified_modal_fem,
+            self.expected_modal_fem_config.is_some(),
+        );
+        let include_modal = has_modal_node || has_modal_art || modal_required;
+
+        let has_buckling_node = self.nodes.contains_key(NODE_BUCKLING_FEM);
+        let has_buckling_art = self.artifacts.buckling_fem.is_some();
+        let buckling_required = mp_node_required(
+            NODE_BUCKLING_FEM,
+            policy.require_verified_buckling_fem,
+            self.expected_buckling_fem_config.is_some(),
+        );
+        let include_buckling = has_buckling_node || has_buckling_art || buckling_required;
+
         let mut analysis_ids: Vec<&str> = vec![
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
@@ -2466,6 +3411,18 @@ impl EngineeringEvidenceGraph {
         ];
         if include_fem {
             analysis_ids.push(NODE_STRUCTURAL_FEM);
+        }
+        if include_thermal {
+            analysis_ids.push(NODE_THERMAL_FEM);
+        }
+        if include_tm {
+            analysis_ids.push(NODE_THERMOMECHANICAL_FEM);
+        }
+        if include_modal {
+            analysis_ids.push(NODE_MODAL_FEM);
+        }
+        if include_buckling {
+            analysis_ids.push(NODE_BUCKLING_FEM);
         }
         let mut lowest_level = ValidationLevel::PhysicallyValidated;
 
@@ -2478,6 +3435,21 @@ impl EngineeringEvidenceGraph {
                         code: "FEM_EVIDENCE_MISSING".into(),
                         message_de: format!(
                             "Policy '{}' bzw. konfigurierter FEM-Lastfall verlangt einen modellgebundenen, integritaetsgeprueften 3D-FEM-Evidenzknoten ({NODE_STRUCTURAL_FEM}).",
+                            policy.name
+                        ),
+                    });
+                } else if matches!(
+                    *aid,
+                    NODE_THERMAL_FEM
+                        | NODE_THERMOMECHANICAL_FEM
+                        | NODE_MODAL_FEM
+                        | NODE_BUCKLING_FEM
+                ) {
+                    violations.push(PolicyViolation {
+                        node_id: (*aid).to_string(),
+                        code: "MULTIPHYSICS_EVIDENCE_MISSING".into(),
+                        message_de: format!(
+                            "Policy '{}' bzw. konfigurierte MultiPhysics-Spezifikation verlangt einen modellgebundenen Schema-v3 Evidenzknoten ('{aid}').",
                             policy.name
                         ),
                     });
@@ -2687,6 +3659,21 @@ impl EngineeringEvidenceGraph {
             }
             let requires_physical_cert = required_level == ValidationLevel::PhysicallyValidated
                 || node.validation == ValidationLevel::PhysicallyValidated;
+            if node.validation == ValidationLevel::PhysicallyValidated {
+                let has_valid_phys = node.physical_validation.as_ref().is_some_and(|pv| {
+                    pv.passed_physical_test && pv.bound_input_hash == node.input_hash
+                });
+                if !has_valid_phys {
+                    violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "PHYSICAL_VALIDATION_UNSUBSTANTIATED".into(),
+                        message_de: format!(
+                            "Knoten '{}' beansprucht ValidationLevel::PhysicallyValidated ohne gueltigen, revisionsgebundenen physischen Pruefbericht (Selbst-Promotion blockiert).",
+                            node.id.0
+                        ),
+                    });
+                }
+            }
             if policy.require_calibrated_physical_certificates
                 && requires_physical_cert
                 && node
@@ -3057,6 +4044,32 @@ impl EngineeringEvidenceGraph {
                                     message_de: "Fehlende diskrete Volumennetz- oder DOF-/Last-Bindung (volume_mesh_sha256 / discrete_bc_sha256) im FEM-Zertifikat.".into(),
                                 });
                             }
+                            let is_release_grade_fem_policy = policy.forbid_voxel_fem_fallback
+                                || policy.require_verified_fem
+                                || policy.require_verified_thermal_fem
+                                || policy.require_verified_thermomechanical_fem
+                                || policy.require_verified_modal_fem
+                                || policy.require_verified_buckling_fem
+                                || policy.require_signed_certificate
+                                || policy.require_calibrated_physical_certificates
+                                || policy.require_lab_signed_certificates
+                                || policy.min_validation_level
+                                    >= ValidationLevel::IndependentlyBenchmarked;
+                            if is_release_grade_fem_policy
+                                && cert.provenance_trust
+                                    != Some(
+                                        hainbuch_kernel::MeshProvenanceTrust::AuthoritativeCoupled,
+                                    )
+                            {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_STRUCTURAL_FEM.into(),
+                                    code: crate::fem::FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE.into(),
+                                    message_de: format!(
+                                        "B-Rep-zu-Mesh-Provenienz ({:?}) ist fuer freigaberelevante Policy '{}' nicht freigabefaehig — kryptografisch gekoppelte AuthoritativeCoupled-Tessellierung erforderlich.",
+                                        cert.provenance_trust, policy.name
+                                    ),
+                                });
+                            }
                         }
                     }
                     // Pillar 2: Separate internal numerical verification (6-DOF equilibrium, energy, mesh quality)
@@ -3115,6 +4128,408 @@ impl EngineeringEvidenceGraph {
                 }
             }
         }
+
+        // Explicitly reject ANY exploratory-only multi-physics solver (`Elastoplastic`, `Nlgeom`,
+        // `MultibodyContact`) present in the graph or artifact store!
+        if self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
+            || self.artifacts.exploratory_multiphysics_fem.is_some()
+        {
+            violations.push(PolicyViolation {
+                node_id: NODE_EXPLORATORY_MULTIPHYSICS_FEM.into(),
+                code: crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.into(),
+                message_de: "Explorativer MultiPhysics-Solver (Elastoplastic / NLGEOM / Contact) ist nicht freigabefaehig und blockiert die Freigabe fail-closed.".into(),
+            });
+        }
+        for (nid, node) in &self.nodes {
+            let sname = node.solver.name.to_ascii_lowercase();
+            if nid != NODE_EXPLORATORY_MULTIPHYSICS_FEM
+                && (nid.starts_with("analysis.exploratory_")
+                    || sname.contains("elastoplastic")
+                    || sname.contains("nlgeom")
+                    || sname.contains("multibody_contact")
+                    || sname.contains("nbody_contact"))
+            {
+                violations.push(PolicyViolation {
+                    node_id: nid.clone(),
+                    code: crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.into(),
+                    message_de: format!(
+                        "Knoten '{nid}' nutzt einen explorativen, nicht freigabefaehigen MultiPhysics-Solver ('{}').",
+                        node.solver.name
+                    ),
+                });
+            }
+        }
+
+        // Audit ALL 4 hardened multi-physics FEM nodes (Thermal, ThermoMechanical, Modal, Buckling)
+        // with full Schema v3 Pillar 1a/1b cryptographic binding + Pillar 2 numerical invariants.
+        #[allow(clippy::too_many_arguments)]
+        fn audit_multiphysics_artifact(
+            graph: &EngineeringEvidenceGraph,
+            policy: &ValidationPolicy,
+            node_id: &str,
+            expected_kind: crate::fem::MultiPhysicsSolverKind,
+            has_node: bool,
+            has_art: bool,
+            required: bool,
+            art_model_hash: Option<&ContentHash>,
+            cert_opt: Option<&crate::fem::MultiPhysicsIntegrityCertificate>,
+            integ_opt: Option<crate::fem::MultiPhysicsIntegrityReport>,
+            num_invariants_opt: Option<Result<(), Vec<String>>>,
+            expected_cfg_present: bool,
+            expected_cfg_sha: &str,
+            mesher_for_voxel_check: Option<&str>,
+            violations: &mut Vec<PolicyViolation>,
+        ) {
+            if required && has_node && !has_art {
+                violations.push(PolicyViolation {
+                    node_id: node_id.into(),
+                    code: "MULTIPHYSICS_EVIDENCE_MISSING".into(),
+                    message_de: format!(
+                        "Policy '{}' bzw. konfigurierte MultiPhysics-Spezifikation verlangt ein vollstaendiges Artefakt fuer {node_id}.",
+                        policy.name
+                    ),
+                });
+            }
+            if !(has_node || has_art) {
+                return;
+            }
+            if !has_art {
+                violations.push(PolicyViolation {
+                    node_id: node_id.into(),
+                    code: "MULTIPHYSICS_INTEGRITY_INVALID".into(),
+                    message_de: format!(
+                        "Evidenzknoten '{node_id}' vorhanden, aber zugehoeriges MultiPhysics-Artefakt fehlt."
+                    ),
+                });
+                return;
+            }
+            match cert_opt {
+                None => {
+                    violations.push(PolicyViolation {
+                        node_id: node_id.into(),
+                        code: "MULTIPHYSICS_INTEGRITY_INVALID".into(),
+                        message_de: format!(
+                            "MultiPhysicsIntegrityCertificate fehlt im gespeicherten Artefakt '{node_id}'."
+                        ),
+                    });
+                }
+                Some(cert) => {
+                    if cert.schema_version < crate::fem::MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_LEGACY_CERT_UNSUPPORTED".into(),
+                            message_de: format!(
+                                "Veraltetes MultiPhysicsIntegrityCertificate Schema v{} abgelehnt (erforderlich >= v{}).",
+                                cert.schema_version,
+                                crate::fem::MULTIPHYSICS_INTEGRITY_SCHEMA_VERSION
+                            ),
+                        });
+                    }
+                    if !cert.release_binding_supported
+                        || !cert.solver_kind.release_binding_supported()
+                    {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.into(),
+                            message_de: format!(
+                                "Solver {:?} im Artefakt '{node_id}' ist nicht freigabefaehig (ExploratoryNotReleaseBound).",
+                                cert.solver_kind
+                            ),
+                        });
+                    }
+                    if cert.solver_kind != expected_kind {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_SOLVER_KIND_MISMATCH".into(),
+                            message_de: format!(
+                                "Cross-Kind-Swap erkannt in '{node_id}': Zertifikat={:?}, erwartet={:?}.",
+                                cert.solver_kind, expected_kind
+                            ),
+                        });
+                    }
+                    if cert.validation_level > ValidationLevel::NumericalSimulation {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_VALIDATION_LEVEL_FORGED".into(),
+                            message_de: format!(
+                                "Unzulaessige Selbst-Promotion validation_level={:?} im MultiPhysics-Zertifikat '{node_id}'.",
+                                cert.validation_level
+                            ),
+                        });
+                    }
+                    if let Some(ref integ) = integ_opt {
+                        if !integ.valid {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_INTEGRITY_INVALID".into(),
+                                message_de: format!(
+                                    "MultiPhysics-Zertifikats-/Payload-Pruefung fehlgeschlagen: {}",
+                                    integ.errors.join(" | ")
+                                ),
+                            });
+                        }
+                    }
+                    if graph.fem_brep_solid_sha256.is_empty()
+                        || graph.fem_geometry_sha256.is_empty()
+                        || graph.fem_material_sha256.is_empty()
+                        || graph.fem_tnp_registry_sha256.is_empty()
+                        || cert.model_hash.is_none()
+                    {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_MODEL_BINDING_MISSING".into(),
+                            message_de: format!(
+                                "Unvollstaendige oder fehlende Pre-Solve-Modellbindung fuer '{node_id}'."
+                            ),
+                        });
+                    } else {
+                        if cert.model_hash.as_deref() != Some(graph.model_hash.as_str())
+                            || art_model_hash.is_some_and(|mh| mh != &graph.model_hash)
+                            || graph
+                                .nodes
+                                .get(node_id)
+                                .is_some_and(|n| n.model_hash != graph.model_hash)
+                        {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_MODEL_BINDING_MISMATCH".into(),
+                                message_de: format!(
+                                    "MultiPhysics-Zertifikat '{node_id}' gehoert zu einer anderen Dokument-/Modellrevision."
+                                ),
+                            });
+                        }
+                        if cert.brep_solid_sha256 != graph.fem_brep_solid_sha256 {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_BREP_SOLID_BINDING_MISMATCH".into(),
+                                message_de: format!(
+                                    "B-Rep-Solid-Fingerprint in '{node_id}' stimmt nicht mit dem aktiven OCCT-Solid ueberein."
+                                ),
+                            });
+                        }
+                        if cert.geometry_mesh_sha256 != graph.fem_geometry_sha256 {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_GEOMETRY_BINDING_MISMATCH".into(),
+                                message_de: format!(
+                                    "Geometrie-/Mesh-Fingerprint in '{node_id}' stimmt nicht mit der aktiven Modellgeometrie ueberein."
+                                ),
+                            });
+                        }
+                        if cert.material_fingerprint_sha256 != graph.fem_material_sha256 {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_MATERIAL_BINDING_MISMATCH".into(),
+                                message_de: format!(
+                                    "Werkstoff-Fingerprint in '{node_id}' stimmt nicht mit PartDocument.material ueberein."
+                                ),
+                            });
+                        }
+                        if cert.tnp_registry_sha256 != graph.fem_tnp_registry_sha256 {
+                            violations.push(PolicyViolation {
+                                node_id: node_id.into(),
+                                code: "MULTIPHYSICS_TNP_BINDING_MISMATCH".into(),
+                                message_de: format!(
+                                    "TNP-Registry-Fingerprint in '{node_id}' stimmt nicht mit dem aktiven Rebuild ueberein."
+                                ),
+                            });
+                        }
+                    }
+                    if !expected_cfg_present || expected_cfg_sha.is_empty() {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_CONFIG_BINDING_MISSING".into(),
+                            message_de: format!(
+                                "Autoritative erwartete MultiPhysics-Konfiguration fehlt fuer '{node_id}'."
+                            ),
+                        });
+                    } else if cert.physics_config_sha256 != expected_cfg_sha {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_CONFIG_BINDING_MISMATCH".into(),
+                            message_de: format!(
+                                "physics_config_sha256 in '{node_id}' stimmt nicht mit der autoritativen erwarteten Konfiguration ueberein."
+                            ),
+                        });
+                    }
+                    if cert.discrete_volume_mesh_sha256.is_none()
+                        || cert.discrete_bc_sha256.is_none()
+                    {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: "MULTIPHYSICS_DISCRETE_BINDING_MISSING".into(),
+                            message_de: format!(
+                                "Diskrete Volumennetz- oder BC-Hashes fehlen im MultiPhysics-Zertifikat '{node_id}'."
+                            ),
+                        });
+                    }
+                    let is_release_grade_fem_policy = policy.forbid_voxel_fem_fallback
+                        || policy.require_verified_fem
+                        || policy.require_verified_thermal_fem
+                        || policy.require_verified_thermomechanical_fem
+                        || policy.require_verified_modal_fem
+                        || policy.require_verified_buckling_fem
+                        || policy.require_signed_certificate
+                        || policy.require_calibrated_physical_certificates
+                        || policy.require_lab_signed_certificates
+                        || policy.min_validation_level >= ValidationLevel::IndependentlyBenchmarked;
+                    if is_release_grade_fem_policy
+                        && cert.provenance_trust
+                            != Some(hainbuch_kernel::MeshProvenanceTrust::AuthoritativeCoupled)
+                    {
+                        violations.push(PolicyViolation {
+                            node_id: node_id.into(),
+                            code: crate::fem::FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE
+                                .into(),
+                            message_de: format!(
+                                "B-Rep-zu-Mesh-Provenienz ({:?}) auf '{node_id}' ist fuer freigaberelevante Policy '{}' nicht freigabefaehig — kryptografisch gekoppelte AuthoritativeCoupled-Tessellierung erforderlich.",
+                                cert.provenance_trust, policy.name
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(Err(num_errs)) = num_invariants_opt {
+                violations.push(PolicyViolation {
+                    node_id: node_id.into(),
+                    code: "MULTIPHYSICS_NUMERICAL_VERIFICATION_FAILED".into(),
+                    message_de: format!(
+                        "Interne numerische MultiPhysics-Verifikation (Pillar 2) fuer '{node_id}' fehlgeschlagen: {}",
+                        num_errs.join(" | ")
+                    ),
+                });
+            }
+            if let Some(mesher_str) = mesher_for_voxel_check {
+                let fidelity = compute::classify_fem_mesher(mesher_str);
+                let is_release_grade = policy.forbid_voxel_fem_fallback
+                    || policy.min_validation_level >= ValidationLevel::IndependentlyBenchmarked;
+                let phys_ok = graph
+                    .nodes
+                    .get(node_id)
+                    .is_some_and(|n| n.validation == ValidationLevel::PhysicallyValidated);
+                if is_release_grade && fidelity.is_voxel_or_unverified_fallback() && !phys_ok {
+                    violations.push(PolicyViolation {
+                        node_id: node_id.into(),
+                        code: "FEM_VOXEL_FALLBACK_DISALLOWED".into(),
+                        message_de: format!(
+                            "Nicht-konformes Voxel-Ersatznetz ('{mesher_str}') auf '{node_id}' ist fuer freigaberelevante Policy '{}' ohne externe physische Validierung gesperrt.",
+                            policy.name
+                        ),
+                    });
+                }
+            }
+        }
+
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_THERMAL_FEM,
+            crate::fem::MultiPhysicsSolverKind::Thermal,
+            has_thermal_node,
+            has_thermal_art,
+            thermal_required,
+            self.artifacts.thermal_fem.as_ref().map(|a| &a.model_hash),
+            self.artifacts
+                .thermal_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_ref()),
+            self.artifacts
+                .thermal_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .thermal_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_thermal_fem_config.is_some(),
+            &self.expected_thermal_fem_config_sha256,
+            None,
+            &mut violations,
+        );
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_THERMOMECHANICAL_FEM,
+            crate::fem::MultiPhysicsSolverKind::ThermoMechanical,
+            has_tm_node,
+            has_tm_art,
+            tm_required,
+            self.artifacts
+                .thermomechanical_fem
+                .as_ref()
+                .map(|a| &a.model_hash),
+            self.artifacts
+                .thermomechanical_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_ref()),
+            self.artifacts
+                .thermomechanical_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .thermomechanical_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_thermomechanical_fem_config.is_some(),
+            &self.expected_thermomechanical_fem_config_sha256,
+            None,
+            &mut violations,
+        );
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_MODAL_FEM,
+            crate::fem::MultiPhysicsSolverKind::Modal,
+            has_modal_node,
+            has_modal_art,
+            modal_required,
+            self.artifacts.modal_fem.as_ref().map(|a| &a.model_hash),
+            self.artifacts
+                .modal_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_ref()),
+            self.artifacts
+                .modal_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .modal_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_modal_fem_config.is_some(),
+            &self.expected_modal_fem_config_sha256,
+            self.artifacts
+                .modal_fem
+                .as_ref()
+                .map(|a| a.result.mesher_used.as_str()),
+            &mut violations,
+        );
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_BUCKLING_FEM,
+            crate::fem::MultiPhysicsSolverKind::Buckling,
+            has_buckling_node,
+            has_buckling_art,
+            buckling_required,
+            self.artifacts.buckling_fem.as_ref().map(|a| &a.model_hash),
+            self.artifacts
+                .buckling_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_ref()),
+            self.artifacts
+                .buckling_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .buckling_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_buckling_fem_config.is_some(),
+            &self.expected_buckling_fem_config_sha256,
+            None,
+            &mut violations,
+        );
 
         let compliant = violations.is_empty();
         let summary_de = if compliant {

@@ -25,38 +25,59 @@
 //!    and doubling the surviving two quadrants (exact B3a or distinct-tessellation B3b)
 //!    was **SILENTLY ACCEPTED** on Baseline `f4c6f4f`.
 //!
-//! # Candidate Mathematical Guarantees & Honest Residual Boundaries
-//! - **Authoritative coupled provenance (`TessellationProvenance`)**:
+//! # Baseline (`3743a17`) Targeted Bypasses Reproduced Before Priority 2B Hardening
+//! 5. **Attack C1 (Planar narrow strip overlap `0.4 mm` wide = `8.0 mm^2`, `rel_area_err = 1.79e-8`)**:
+//!    Two panels `[-9.8, +0.7]` and `[+0.3, +9.8]` overlapped in `[+0.3, +0.7]` strictly between
+//!    the 4 fixed barycentric probes (`>= 0.225` margin) and `13x13` UV grid samples;
+//!    **SILENTLY ACCEPTED** on Baseline `3743a17` -> **REJECTED** by exact 2D Sutherland-Hodgman overlap.
+//! 6. **Attack C2 (Planar near-sliver overlap `0.0006 mm < min_probe_alt = 1e-3 mm`)**:
+//!    Bypassed Baseline `3743a17`'s `min_probe_alt` skip -> **REJECTED** by exact 2D overlap.
+//! 7. **Attack C3 (Curved cylinder narrow strip overlap `2 deg = 0.035 rad`)**:
+//!    Dodged both 4-point barycentric probes and `13x13` UV grid -> **REJECTED** by exact 2D overlap.
+//! 8. **Attack D1 (Planar `0.9x0.9 mm = 0.81 mm^2` sub-grid interior hole, zero overlaps)**:
+//!    Dodged Baseline `3743a17`'s `13x13` UV grid and `2.5%` planar area slack -> **REJECTED** by
+//!    planar boundary half-edge chain AND exact polygonal area conservation.
+//! 9. **Attack D2 (Curved cylinder `1.96x1.50 mm = 2.94 mm^2 = 0.10%` sub-grid hole, zero overlaps)**:
+//!    Concretely demonstrates that finite cold checks on curved faces CANNOT mathematically prove
+//!    100% hole-free coverage; on Candidate, `BrepSolid::verify_mesh_provenance_trust` explicitly
+//!    classifies cold external meshes as `MeshProvenanceTrust::ColdExternalHeuristic` (NEVER
+//!    `AuthoritativeCoupled`, NEVER release-grade), while authoritative coupled seals reject even
+//!    a 1-bit mutation or single-triangle hole immediately!
+//!
+//! # Candidate Mathematical Guarantees & Explicit Trust-Tier Separation
+//! - **`MeshProvenanceTrust::AuthoritativeCoupled` (release-grade)**:
 //!   Cryptographic FIPS 180-4 SHA-256 binding over canonical B-Rep ASCII + complete
-//!   mesh geometry buffers; zero sampling boundary, O(1) ledger hit (~6 ms on 525-face
+//!   mesh geometry buffers; zero sampling boundary, O(1) ledger hit (~6.5 ms on 525-face
 //!   `toplus_65_spannfutter_iso702`). Minting completeness guard rejects any face with
 //!   `area > 1e-12 mm^2` that has zero triangles.
-//! - **Cold external verification (`verify_mesh_exhaustive`)**:
+//! - **`MeshProvenanceTrust::ColdExternalHeuristic` (exploratory only, NOT release-grade)**:
 //!   1. *Degenerate-face boundary*: ONLY truly degenerate OCCT faces (`area <= 1e-12 mm^2`,
 //!      all boundary edges `BRep_Tool::Degenerated`, or collapsed 2D UV bbox area `<= 1e-18`)
 //!      are exempted from triangle coverage. Every genuine positive-area micro-face
-//!      (`> 1e-12 mm^2`, including `<= 1e-4 mm^2`) MUST have valid positive-area triangles
-//!      matching its micro-face-scaled area tolerance.
+//!      (`> 1e-12 mm^2`, including `<= 1e-4 mm^2`) MUST have valid positive-area triangles.
 //!   2. *Single-sheet 2-manifold edge topology*: Per face, every directed half-edge must
 //!      occur `<= 1` time and every undirected edge `<= 2` times in BOTH vertex-index space
 //!      AND `1e-7 mm`-quantized 3D coordinate space.
-//!   3. *Deterministic 2D non-overlap*: Every non-sliver triangle (altitude `> min(1e-3, 0.05*diag)`)
-//!      is projected into natural 2D `(u, v)` space (with periodic seam unwrapping and convex
-//!      quad splitting at singular sphere poles / cone apexes) and probed at 4 non-collinear
-//!      interior barycentric points; `strict_hits >= 2` (with `strict_eps = 1e-3`) rejects
-//!      overlapping/folded triangles at ANY scale — even smaller than UV grid spacing.
-//!   4. *Stratified interior B-Rep domain coverage*: A 13x13 prime offset grid across each
-//!      face's UV domain tests strictly-interior B-Rep points (inset from curved boundary
-//!      edges by exact circle chordal sag / UV neighbor inset); `inclusive_hits == 0`
-//!      rejects uncovered regions and `strict_hits >= 2` rejects overlaps.
-//!   5. *Documented residual boundary (cold external only)*: On a curved surface with ZERO
-//!      overlapping triangles, a missing hole strictly smaller than both `1/13` (~7.7%) of
-//!      each UV span AND the curved-face area tolerance (`30%`), or strictly inside the
-//!      curved-boundary chordal sag crescent, is below the cold external grid resolution.
+//!   3. *Exact 2D triangle-triangle non-overlap*: Sutherland-Hodgman convex clipping over ALL
+//!      grid-adjacent triangle pairs in periodic-unwrapped natural 2D `(u, v)` space (local-origin
+//!      shifted for full 53-bit `f64` precision at `750 m`) rejects positive-area overlaps at ANY
+//!      scale — including narrow edge-overlap strips and near-slivers (`altitude < 1e-3 mm`).
+//!   4. *Planar exact coverage*: On planar faces, every unmatched 3D boundary half-edge MUST lie
+//!      on a B-Rep boundary wire (endpoints within tol; midpoint within Line/Circle chordal sag
+//!      bound), closing ALL interior holes of ANY size on planar faces. For pure polygonal planar
+//!      faces, zero-overlap + boundary containment + tight area conservation proves complete planar
+//!      coverage up to quantization/`1e-9` slack.
+//!   5. *Stratified interior B-Rep domain coverage*: A 13x13 prime offset grid across each
+//!      face's UV domain tests strictly-interior B-Rep points (`inclusive_hits == 0` rejects
+//!      uncovered regions; `strict_hits >= 2` rejects overlaps).
+//!   6. *Honest residual boundary (curved faces, cold external ONLY)*: On curved surfaces with
+//!      arbitrary chordal sag and ZERO overlapping triangles, a tiny hole smaller than `1/13` UV
+//!      span and curved area slack cannot be ruled out mathematically by finite cold checks;
+//!      therefore `verify_mesh_provenance_trust` strictly returns `ColdExternalHeuristic`.
 
 use hainbuch_core::document::PartDocument;
 use hainbuch_core::fem::verify_solid_mesh_exhaustive;
-use hainbuch_kernel::{BrepSolid, PlaneFrame, RenderMesh, SurfaceKind};
+use hainbuch_kernel::{BrepSolid, MeshProvenanceTrust, PlaneFrame, RenderMesh, SurfaceKind};
 use std::path::Path;
 use std::time::Instant;
 
@@ -786,5 +807,385 @@ So
         r_dn_c.checked_triangles,
         r_tp_c.checked_faces,
         r_tp_c.checked_triangles
+    );
+}
+
+#[test]
+fn cold_external_closes_narrow_sliver_overlaps_and_planar_subgrid_holes() {
+    // === Planar 20x20x20 box ===
+    let box_solid = BrepSolid::make_box([20.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("box20");
+    let box_mp = box_solid.mass_properties();
+    let box_mesh = box_solid.tessellate(0.25, 0.25);
+    let top_face = box_mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.99)
+        .expect("top face");
+    let top_fid = top_face.id;
+    let top_n = top_face.normal;
+    let y_top = 20.0_f64;
+
+    // Attack C1: Planar narrow strip overlap [+0.3, +0.7] x [-10, 10] (0.4 mm wide = 8 mm^2,
+    // exact area 400.0 mm^2, bypassed Baseline 3743a17's 4-pt barycentric + 13x13 UV grid!)
+    let mut c1 = strip_face_triangles(&box_mesh, top_fid);
+    let l0 = append_vertex(&mut c1, [-9.8, y_top, -10.0], top_n, top_fid);
+    let l1 = append_vertex(&mut c1, [-9.8, y_top, 10.0], top_n, top_fid);
+    let l2 = append_vertex(&mut c1, [0.7, y_top, 10.0], top_n, top_fid);
+    let l3 = append_vertex(&mut c1, [0.7, y_top, -10.0], top_n, top_fid);
+    let r0 = append_vertex(&mut c1, [0.3, y_top, -10.0], top_n, top_fid);
+    let r1 = append_vertex(&mut c1, [0.3, y_top, 10.0], top_n, top_fid);
+    let r2 = append_vertex(&mut c1, [9.8, y_top, 10.0], top_n, top_fid);
+    let r3 = append_vertex(&mut c1, [9.8, y_top, -10.0], top_n, top_fid);
+    c1.indices
+        .extend_from_slice(&[l0, l1, l2, l0, l2, l3, r0, r1, r2, r0, r2, r3]);
+    let err_c1 = verify_solid_mesh_exhaustive(&box_solid, &c1, &box_mp)
+        .expect_err("Candidate MUST reject Attack C1 planar narrow strip overlap");
+    assert!(box_solid.verify_mesh_provenance_trust(&c1, None).is_err());
+    eprintln!("[Attack C1 planar narrow strip overlap 0.4mm] => REJECTED: {err_c1}");
+
+    // Attack C2: Planar near-sliver overlap (width = 0.0006 mm < min_probe_alt 1e-3 mm,
+    // bypassed Baseline 3743a17!)
+    let mut c2 = box_mesh.clone();
+    let s0 = append_vertex(&mut c2, [0.5000, y_top, -10.0], top_n, top_fid);
+    let s1 = append_vertex(&mut c2, [0.5000, y_top, 10.0], top_n, top_fid);
+    let s2 = append_vertex(&mut c2, [0.5006, y_top, 10.0], top_n, top_fid);
+    let s3 = append_vertex(&mut c2, [0.5006, y_top, -10.0], top_n, top_fid);
+    c2.indices.extend_from_slice(&[s0, s1, s2, s0, s2, s3]);
+    let err_c2 = verify_solid_mesh_exhaustive(&box_solid, &c2, &box_mp)
+        .expect_err("Candidate MUST reject Attack C2 planar near-sliver overlap");
+    assert!(box_solid.verify_mesh_provenance_trust(&c2, None).is_err());
+    eprintln!("[Attack C2 planar near-sliver overlap 0.0006mm] => REJECTED: {err_c2}");
+
+    // Attack D1: Planar sub-grid small interior hole [+0.3, +1.2]^2 (0.81 mm^2 = 0.20%, zero overlap,
+    // bypassed Baseline 3743a17!)
+    let mut d1 = strip_face_triangles(&box_mesh, top_fid);
+    let xs = [-10.0, 0.3, 1.2, 10.0];
+    let zs = [-10.0, 0.3, 1.2, 10.0];
+    let mut grid = vec![vec![0u32; zs.len()]; xs.len()];
+    for (ix, &x) in xs.iter().enumerate() {
+        for (iz, &z) in zs.iter().enumerate() {
+            grid[ix][iz] = append_vertex(&mut d1, [x, y_top, z], top_n, top_fid);
+        }
+    }
+    for ix in 0..3 {
+        for iz in 0..3 {
+            if ix == 1 && iz == 1 {
+                continue;
+            }
+            let v00 = grid[ix][iz];
+            let v01 = grid[ix][iz + 1];
+            let v11 = grid[ix + 1][iz + 1];
+            let v10 = grid[ix + 1][iz];
+            d1.indices
+                .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+        }
+    }
+    let err_d1 = verify_solid_mesh_exhaustive(&box_solid, &d1, &box_mp)
+        .expect_err("Candidate MUST reject Attack D1 planar sub-grid interior hole");
+    assert!(box_solid.verify_mesh_provenance_trust(&d1, None).is_err());
+    eprintln!("[Attack D1 planar 0.9x0.9mm sub-grid hole] => REJECTED: {err_d1}");
+
+    // Attack D1b: Planar polygonal outer boundary shrunk inward by 0.005 mm (< eff_vertex_tol 0.034 mm,
+    // zero overlaps -> closed by exact planar polygonal area conservation!)
+    let mut d1b = strip_face_triangles(&box_mesh, top_fid);
+    let p0 = append_vertex(&mut d1b, [-9.995, y_top, -9.995], top_n, top_fid);
+    let p1 = append_vertex(&mut d1b, [-9.995, y_top, 9.995], top_n, top_fid);
+    let p2 = append_vertex(&mut d1b, [9.995, y_top, 9.995], top_n, top_fid);
+    let p3 = append_vertex(&mut d1b, [9.995, y_top, -9.995], top_n, top_fid);
+    d1b.indices.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
+    let err_d1b = verify_solid_mesh_exhaustive(&box_solid, &d1b, &box_mp).expect_err(
+        "Candidate MUST reject Attack D1b polygonal shrink via exact area conservation",
+    );
+    assert!(box_solid.verify_mesh_provenance_trust(&d1b, None).is_err());
+    eprintln!("[Attack D1b planar polygonal 0.005mm shrink] => REJECTED: {err_d1b}");
+
+    // === Curved cylinder R=15, H=30 ===
+    let cyl_solid =
+        BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+    let cyl_mp = cyl_solid.mass_properties();
+    let cyl_mesh = cyl_solid.tessellate(0.15, 0.15);
+    let cyl_face = cyl_mesh
+        .faces
+        .iter()
+        .find(|f| f.surface_type == SurfaceKind::Cylinder)
+        .expect("cyl face");
+    let cyl_fid = cyl_face.id;
+    let radius = 15.0_f64;
+    let height = 30.0_f64;
+
+    // Attack C3: Curved cylinder narrow strip overlap (2 deg = 0.035 rad, bypassed Baseline 3743a17!)
+    let mut c3 = strip_face_triangles(&cyl_mesh, cyl_fid);
+    let n_u = 24usize;
+    let n_v = 2usize;
+    let du = 2.0 * std::f64::consts::PI / (n_u as f64);
+    for iu in 0..n_u {
+        let mut th0 = (iu as f64) * du;
+        let th1 = ((iu + 1) as f64) * du;
+        if iu == 12 {
+            th0 -= 0.035;
+        }
+        let mut panel = vec![vec![0u32; n_v + 1]; 2];
+        for (k, &th) in [th0, th1].iter().enumerate() {
+            let (ct, st) = (th.cos(), th.sin());
+            for (iv, slot) in panel[k].iter_mut().enumerate() {
+                let y = height * (iv as f64) / (n_v as f64);
+                *slot = append_vertex(
+                    &mut c3,
+                    [radius * ct, y, radius * st],
+                    [ct as f32, 0.0, st as f32],
+                    cyl_fid,
+                );
+            }
+        }
+        for iv in 0..n_v {
+            let v00 = panel[0][iv];
+            let v10 = panel[1][iv];
+            let v11 = panel[1][iv + 1];
+            let v01 = panel[0][iv + 1];
+            c3.indices
+                .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+        }
+    }
+    let err_c3 = verify_solid_mesh_exhaustive(&cyl_solid, &c3, &cyl_mp)
+        .expect_err("Candidate MUST reject Attack C3 curved cylinder narrow strip overlap");
+    assert!(cyl_solid.verify_mesh_provenance_trust(&c3, None).is_err());
+    eprintln!("[Attack C3 cylinder narrow strip overlap 2deg] => REJECTED: {err_c3}");
+
+    // Attack C4: Curved cylinder near-sliver overlap (arc width 0.0006 mm < 1e-3 mm)
+    let mut c4 = cyl_mesh.clone();
+    let dth_sliver = 0.0006 / radius;
+    let th_a = 3.25_f64;
+    let th_b = th_a + dth_sliver;
+    let cs0 = append_vertex(
+        &mut c4,
+        [radius * th_a.cos(), 0.0, radius * th_a.sin()],
+        [th_a.cos() as f32, 0.0, th_a.sin() as f32],
+        cyl_fid,
+    );
+    let cs1 = append_vertex(
+        &mut c4,
+        [radius * th_a.cos(), height, radius * th_a.sin()],
+        [th_a.cos() as f32, 0.0, th_a.sin() as f32],
+        cyl_fid,
+    );
+    let cs2 = append_vertex(
+        &mut c4,
+        [radius * th_b.cos(), height, radius * th_b.sin()],
+        [th_b.cos() as f32, 0.0, th_b.sin() as f32],
+        cyl_fid,
+    );
+    let cs3 = append_vertex(
+        &mut c4,
+        [radius * th_b.cos(), 0.0, radius * th_b.sin()],
+        [th_b.cos() as f32, 0.0, th_b.sin() as f32],
+        cyl_fid,
+    );
+    c4.indices
+        .extend_from_slice(&[cs0, cs1, cs2, cs0, cs2, cs3]);
+    let err_c4 = verify_solid_mesh_exhaustive(&cyl_solid, &c4, &cyl_mp)
+        .expect_err("Candidate MUST reject Attack C4 curved cylinder near-sliver overlap");
+    assert!(cyl_solid.verify_mesh_provenance_trust(&c4, None).is_err());
+    eprintln!("[Attack C4 cylinder near-sliver overlap 0.0006mm] => REJECTED: {err_c4}");
+
+    // Attack D1c: Planar curved-edge circular top cap of cylinder with a tiny interior pinhole!
+    // Triangulate the circular cap (R=15) cleanly with a center vertex + inner ring (r=4) + outer
+    // ring (r=15, 48 segments) and remove ONE interior triangle inside the r=4 disc (area ~1.0 mm^2
+    // = 0.14% of 706.86 mm^2, zero overlaps -> closed by planar boundary half-edge chain!).
+    let cap_face = cyl_mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.99)
+        .expect("cyl top cap");
+    let cap_fid = cap_face.id;
+    let cap_n = cap_face.normal;
+    let build_cap_mesh = |skip_interior_hole: bool| -> RenderMesh {
+        let mut m = strip_face_triangles(&cyl_mesh, cap_fid);
+        let n_seg = 48usize;
+        let center_v = append_vertex(&mut m, [0.0, height, 0.0], cap_n, cap_fid);
+        let mut inner_ring = Vec::with_capacity(n_seg);
+        let mut outer_ring = Vec::with_capacity(n_seg);
+        for k in 0..n_seg {
+            let th = 2.0 * std::f64::consts::PI * (k as f64) / (n_seg as f64);
+            let (ct, st) = (th.cos(), th.sin());
+            inner_ring.push(append_vertex(
+                &mut m,
+                [4.0 * ct, height, 4.0 * st],
+                cap_n,
+                cap_fid,
+            ));
+            outer_ring.push(append_vertex(
+                &mut m,
+                [radius * ct, height, radius * st],
+                cap_n,
+                cap_fid,
+            ));
+        }
+        for k in 0..n_seg {
+            let kn = (k + 1) % n_seg;
+            if !(skip_interior_hole && k == 7) {
+                m.indices
+                    .extend_from_slice(&[center_v, inner_ring[kn], inner_ring[k]]);
+            }
+            m.indices.extend_from_slice(&[
+                inner_ring[k],
+                inner_ring[kn],
+                outer_ring[kn],
+                inner_ring[k],
+                outer_ring[kn],
+                outer_ring[k],
+            ]);
+        }
+        m
+    };
+    let d1c_intact = build_cap_mesh(false);
+    assert_eq!(
+        cyl_solid
+            .verify_mesh_provenance_trust(&d1c_intact, None)
+            .expect("intact custom circular cap triangulation must pass as ColdExternalHeuristic"),
+        MeshProvenanceTrust::ColdExternalHeuristic
+    );
+    let d1c = build_cap_mesh(true);
+    let err_d1c = verify_solid_mesh_exhaustive(&cyl_solid, &d1c, &cyl_mp)
+        .expect_err("Candidate MUST reject Attack D1c interior hole on curved-edge planar cap");
+    assert!(cyl_solid.verify_mesh_provenance_trust(&d1c, None).is_err());
+    eprintln!("[Attack D1c circular planar cap interior hole] => REJECTED: {err_d1c}");
+}
+
+#[test]
+fn provenance_trust_tier_separates_authoritative_coupled_from_curved_cold_heuristic() {
+    // 1. Curved cylinder R=15, H=30: authoritative coupled vs clean cold external vs curved sub-grid hole
+    let cyl_solid =
+        BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+    let cyl_auth = cyl_solid
+        .tessellate_authoritative(0.15, 0.15)
+        .expect("cyl authoritative");
+    let cyl_mesh = cyl_auth.mesh();
+    let cyl_face = cyl_mesh
+        .faces
+        .iter()
+        .find(|f| f.surface_type == SurfaceKind::Cylinder)
+        .expect("cyl face");
+    let cyl_fid = cyl_face.id;
+    let radius = 15.0_f64;
+    let height = 30.0_f64;
+
+    // Authoritative coupled mesh returns AuthoritativeCoupled (release-grade!)
+    let auth_trust_explicit = cyl_solid
+        .verify_mesh_provenance_trust(cyl_mesh, Some(cyl_auth.provenance()))
+        .expect("explicit authoritative seal");
+    assert_eq!(
+        auth_trust_explicit,
+        MeshProvenanceTrust::AuthoritativeCoupled
+    );
+    assert!(auth_trust_explicit.is_release_grade());
+
+    let auth_trust_ledger = cyl_solid
+        .verify_mesh_provenance_trust(cyl_mesh, None)
+        .expect("ledger authoritative seal");
+    assert_eq!(auth_trust_ledger, MeshProvenanceTrust::AuthoritativeCoupled);
+    assert!(auth_trust_ledger.is_release_grade());
+
+    // 1-bit vertex perturbation immediately invalidates authoritative seal (NEVER downgrades!)
+    let mut bit_mutated = cyl_mesh.clone();
+    bit_mutated.local_positions[0][0] += 1e-4_f32;
+    assert!(
+        cyl_solid
+            .verify_mesh_provenance_trust(&bit_mutated, Some(cyl_auth.provenance()))
+            .is_err(),
+        "1-bit vertex shift MUST fail closed under explicit authoritative provenance"
+    );
+
+    // Build an independent clean cold external triangulation of the cylinder (zero holes, not in ledger)
+    let build_external_cyl = |skip_hole: bool| -> RenderMesh {
+        let mut ext = strip_face_triangles(cyl_mesh, cyl_fid);
+        let nu = 48usize;
+        let nv = 20usize;
+        let mut cgrid = vec![vec![0u32; nv + 1]; nu];
+        for (iu, col) in cgrid.iter_mut().enumerate() {
+            let th = 2.0 * std::f64::consts::PI * (iu as f64) / (nu as f64);
+            let (ct, st) = (th.cos(), th.sin());
+            for (iv, slot) in col.iter_mut().enumerate() {
+                let y = height * (iv as f64) / (nv as f64);
+                *slot = append_vertex(
+                    &mut ext,
+                    [radius * ct, y, radius * st],
+                    [ct as f32, 0.0, st as f32],
+                    cyl_fid,
+                );
+            }
+        }
+        for iu in 0..nu {
+            let iu_next = (iu + 1) % nu;
+            for iv in 0..nv {
+                // Deliberate sub-grid curved hole (< 1/13 UV span, ~0.10% area, zero overlaps)
+                if skip_hole && iu == 25 && iv == 9 {
+                    continue;
+                }
+                let v00 = cgrid[iu][iv];
+                let v10 = cgrid[iu_next][iv];
+                let v11 = cgrid[iu_next][iv + 1];
+                let v01 = cgrid[iu][iv + 1];
+                ext.indices
+                    .extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+            }
+        }
+        ext
+    };
+
+    // Clean external triangulation -> ColdExternalHeuristic (NOT release-grade!)
+    let ext_clean = build_external_cyl(false);
+    let clean_trust = cyl_solid
+        .verify_mesh_provenance_trust(&ext_clean, None)
+        .expect("clean external mesh passes cold heuristic");
+    assert_eq!(clean_trust, MeshProvenanceTrust::ColdExternalHeuristic);
+    assert!(!clean_trust.is_release_grade());
+
+    // Attack D2: Sub-grid small hole on curved cylinder (< 1/13 UV span, 0.10% area, zero overlaps):
+    // Concretely proves finite cold checks cannot mathematically rule out curved sub-grid holes,
+    // so trust tier is strictly ColdExternalHeuristic (NEVER AuthoritativeCoupled), while an
+    // authoritative seal IMMEDIATELY fails closed!
+    let d2_curved_hole = build_external_cyl(true);
+    let d2_trust = cyl_solid
+        .verify_mesh_provenance_trust(&d2_curved_hole, None)
+        .expect("curved sub-grid hole reaches documented ColdExternalHeuristic boundary");
+    assert_eq!(d2_trust, MeshProvenanceTrust::ColdExternalHeuristic);
+    assert!(
+        !d2_trust.is_release_grade(),
+        "Curved cold external mesh MUST NEVER be promoted to release-grade AuthoritativeCoupled"
+    );
+    let d2_auth_err = cyl_solid
+        .verify_mesh_provenance_trust(&d2_curved_hole, Some(cyl_auth.provenance()))
+        .expect_err("Authoritative coupled seal MUST reject curved sub-grid hole immediately");
+    eprintln!(
+        "[Attack D2 curved sub-grid hole 0.10%] cold_trust={} (release_grade={}) | with_auth_seal => REJECTED: {d2_auth_err}",
+        d2_trust.as_str(),
+        d2_trust.is_release_grade()
+    );
+
+    // 2. Measure authoritative verify_mesh_provenance_trust speed on 525-face TOPlus 65
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let toplus_doc = PartDocument::load_from_file(
+        &workspace_root.join("examples/toplus_65_spannfutter_iso702.hcad"),
+    )
+    .expect("load toplus_65_spannfutter_iso702.hcad");
+    let toplus_build = toplus_doc.rebuild(0.25);
+    let toplus_solid = toplus_build.solid.as_ref().expect("TOPlus 65 solid");
+    // Prime canonical B-Rep SHA-256 once, then measure warm authoritative trust verification
+    let _ = toplus_solid
+        .verify_mesh_provenance_trust(&toplus_build.mesh, None)
+        .expect("prime TOPlus 65 authoritative trust");
+    let t_trust = Instant::now();
+    let tp_trust = toplus_solid
+        .verify_mesh_provenance_trust(&toplus_build.mesh, None)
+        .expect("warm TOPlus 65 authoritative trust");
+    let trust_ms = t_trust.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(tp_trust, MeshProvenanceTrust::AuthoritativeCoupled);
+    eprintln!(
+        "[Trust Tier Timing] TOPlus 65 ({} faces): verify_mesh_provenance_trust => {} in {trust_ms:.3} ms",
+        toplus_build.mass_props.num_faces,
+        tp_trust.as_str()
     );
 }

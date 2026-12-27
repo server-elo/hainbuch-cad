@@ -3967,9 +3967,12 @@ fn v19_9_partial_redundancy_and_permutation_consistency_dense_and_sparse() {
         }
     }
 
-    // 5. Huge sparse cluster (> 64 mates) exercises sequential QR partial-redundancy fallback cleanly
+    // 5. Huge sparse cluster (> 64 mates) uses exact order-invariant left-nullspace classification (ker(J^T))!
+    //    In BOTH [Dist, Rigid] and [Rigid, Dist] orders:
+    //      - Dist  is ALWAYS Redundant (0/1, redundant=1)
+    //      - Rigid is ALWAYS PartiallyRedundant (5/6, redundant=1)
     for rev_order in [false, true] {
-        let mut asm = AssemblyDocument::empty("HugeSparseFallback68");
+        let mut asm = AssemblyDocument::empty("HugeSparseLeftNullspace68");
         let ca = asm.add_part_component(
             "Base",
             "A",
@@ -4047,26 +4050,37 @@ fn v19_9_partial_redundancy_and_permutation_consistency_dense_and_sparse() {
             prev = nxt;
         }
         let s = asm.solve_kinematics_summary();
+        let d_dist = s
+            .mate_diagnostics
+            .iter()
+            .find(|d| d.name == "Dist")
+            .expect("Dist diag");
+        let d_rigid = s
+            .mate_diagnostics
+            .iter()
+            .find(|d| d.name == "Rigid")
+            .expect("Rigid diag");
         eprintln!(
-            "[HUGE_SPARSE_68 rev={rev_order}] used_sparse_qr={} status={:?} dof={} m0={:?} m1={:?}",
+            "[HUGE_SPARSE_68 rev={rev_order}] used_sparse_qr={} status={:?} dof={} Dist={:?}({}/{}) Rigid={:?}({}/{})",
             s.used_sparse_qr,
             s.solve_status,
             s.total_remaining_dof,
-            s.mate_diagnostics[0].status,
-            s.mate_diagnostics[1].status
+            d_dist.status,
+            d_dist.independent_rank_contribution,
+            d_dist.active_equation_count,
+            d_rigid.status,
+            d_rigid.independent_rank_contribution,
+            d_rigid.active_equation_count,
         );
         assert!(s.used_sparse_qr);
         assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
         assert_eq!(s.total_remaining_dof, 0);
-        if !rev_order {
-            assert_eq!(s.mate_diagnostics[1].status, MateStatus::PartiallyRedundant);
-            assert_eq!(s.mate_diagnostics[1].independent_rank_contribution, 5);
-            assert_eq!(s.mate_diagnostics[1].redundant_equation_count, 1);
-        } else {
-            assert_eq!(s.mate_diagnostics[1].status, MateStatus::Redundant);
-            assert_eq!(s.mate_diagnostics[1].independent_rank_contribution, 0);
-            assert_eq!(s.mate_diagnostics[1].redundant_equation_count, 1);
-        }
+        assert_eq!(d_dist.status, MateStatus::Redundant);
+        assert_eq!(d_dist.independent_rank_contribution, 0);
+        assert_eq!(d_dist.redundant_equation_count, 1);
+        assert_eq!(d_rigid.status, MateStatus::PartiallyRedundant);
+        assert_eq!(d_rigid.independent_rank_contribution, 5);
+        assert_eq!(d_rigid.redundant_equation_count, 1);
     }
 }
 
@@ -4282,4 +4296,658 @@ fn v19_9_flexible_subassembly_propagates_unverified_even_with_other_free_childre
         Some(&ComponentDofStatus::Unverified),
         "Flexible subassembly with any Unverified child MUST report Unverified even when another child has free DOFs"
     );
+}
+
+#[test]
+fn v19_11_large_assembly_order_invariant_rank_and_scaling_64_128_256() {
+    use crate::cache::cache_stats;
+    use std::time::Instant;
+
+    let dummy = PartDocument::empty("LargeScaleNode");
+
+    // Helper: build a single coupled cluster with `target_mates` mates containing:
+    //  - Head block A: [Coinc(Y,20), Rev(Y,20)] (or reversed) -> 3+5=8 eqs, rank 5
+    //  - Head block B: [Dist(Y,20), Rigid([0,20,0])] (or reversed) -> 1+6=7 eqs, rank 6
+    //  - Head block C: [ConcY, ParY, PerpX] in chosen permutation -> 4+2+1=7 eqs, rank 5
+    //  - Exact duplicate pair: [DupDist1, DupDist2] -> 1+1=2 eqs, rank 1 (dup1=Satisfied, dup2=Redundant)
+    //  - Conflicting pair (optional): [ConfD40, ConfD80] on an independent free link
+    //  - Remaining sparse chain links (Rigid) to reach `target_mates` total mates.
+    let build_single_cluster =
+        |target_mates: usize, rev_order: bool, with_conflict: bool| -> AssemblyDocument {
+            let mut asm = AssemblyDocument::empty(format!("ScaleSingle_{target_mates}"));
+            let base = asm.add_part_component(
+                "Base",
+                "B0",
+                dummy.clone(),
+                [0.0; 3],
+                [0.0; 3],
+                true,
+                [0.6; 3],
+            );
+
+            // Body 1: Coinc + Rev (5 eq rank, 1 DOF)
+            let c1 = asm.add_part_component(
+                "BodyCR",
+                "CR",
+                dummy.clone(),
+                [0.0, 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+            // Body 2: Dist + Rigid (6 eq rank, 0 DOF)
+            let c2 = asm.add_part_component(
+                "BodyDR",
+                "DR",
+                dummy.clone(),
+                [30.0, 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+            // Body 3: ConcY + ParY + PerpX (5 eq rank, 1 DOF)
+            let c3 = asm.add_part_component(
+                "BodyCPP",
+                "CPP",
+                dummy.clone(),
+                [60.0, 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+            // Body 4: Exact duplicate pair DupDist1 + DupDist2 (1 eq rank, 5 DOF)
+            let c4 = asm.add_part_component(
+                "BodyDup",
+                "DUP",
+                dummy.clone(),
+                [90.0, 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+
+            // Tie c1..c4 together into ONE single connected cluster rooted at `c1` via tree links:
+            // Wait: c1, c2, c3, c4 all mate to `base` (fixed), which splits into separate clusters!
+            // To make ONE coupled cluster, connect `c1 -> c2 -> c3 -> c4` as a chain!
+            if !rev_order {
+                asm.add_mate(
+                    "Coinc",
+                    base,
+                    c1,
+                    MateKind::Coincident {
+                        axis: MateAxis::Y,
+                        offset_mm: 20.0,
+                    },
+                );
+                asm.add_mate(
+                    "Rev",
+                    base,
+                    c1,
+                    MateKind::Revolute {
+                        axis: MateAxis::Y,
+                        axial_offset_mm: 20.0,
+                    },
+                );
+                asm.add_mate(
+                    "Dist",
+                    c1,
+                    c2,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+                asm.add_mate(
+                    "Rigid",
+                    c1,
+                    c2,
+                    MateKind::Rigid {
+                        offset_mm: [30.0, 0.0, 0.0],
+                    },
+                );
+                asm.add_mate("ConcY", c2, c3, MateKind::Concentric { axis: MateAxis::Y });
+                asm.add_mate("ParY", c2, c3, MateKind::Parallel { axis: MateAxis::Y });
+                asm.add_geometric_mate(
+                    "PerpX",
+                    c2,
+                    c3,
+                    MateKind::Perpendicular { axis: MateAxis::X },
+                    Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+                    Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+                );
+                asm.add_mate(
+                    "DupDist1",
+                    c3,
+                    c4,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+                asm.add_mate(
+                    "DupDist2",
+                    c3,
+                    c4,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+            } else {
+                // Reversed order inside every redundant group + placed AFTER the chain tail!
+                // (We add the chain first below, then reversed redundant groups at the end)
+            }
+
+            let mut prev = c4;
+            let head_count = 9 + if with_conflict { 2 } else { 0 };
+            let chain_len = target_mates.saturating_sub(head_count);
+            for k in 0..chain_len {
+                let nxt = asm.add_part_component(
+                    format!("Chain_{k}"),
+                    "CH",
+                    dummy.clone(),
+                    [100.0 + (k as f64) * 10.0, 20.0, 0.0],
+                    [0.0; 3],
+                    false,
+                    [0.7; 3],
+                );
+                asm.add_mate(
+                    format!("ChainRigid_{k}"),
+                    prev,
+                    nxt,
+                    MateKind::Rigid {
+                        offset_mm: [10.0, 0.0, 0.0],
+                    },
+                );
+                prev = nxt;
+            }
+
+            if with_conflict {
+                let c_conf = asm.add_part_component(
+                    "BodyConf",
+                    "CF",
+                    dummy.clone(),
+                    [100.0 + (chain_len as f64) * 10.0 + 40.0, 20.0, 0.0],
+                    [0.0; 3],
+                    false,
+                    [0.8; 3],
+                );
+                if !rev_order {
+                    asm.add_mate(
+                        "ConfD40",
+                        prev,
+                        c_conf,
+                        MateKind::Distance {
+                            axis: MateAxis::X,
+                            distance_mm: 40.0,
+                        },
+                    );
+                    asm.add_mate(
+                        "ConfD80",
+                        prev,
+                        c_conf,
+                        MateKind::Distance {
+                            axis: MateAxis::X,
+                            distance_mm: 80.0,
+                        },
+                    );
+                } else {
+                    asm.add_mate(
+                        "ConfD80",
+                        prev,
+                        c_conf,
+                        MateKind::Distance {
+                            axis: MateAxis::X,
+                            distance_mm: 80.0,
+                        },
+                    );
+                    asm.add_mate(
+                        "ConfD40",
+                        prev,
+                        c_conf,
+                        MateKind::Distance {
+                            axis: MateAxis::X,
+                            distance_mm: 40.0,
+                        },
+                    );
+                }
+            }
+
+            if rev_order {
+                asm.add_mate(
+                    "DupDist2",
+                    c3,
+                    c4,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+                asm.add_mate(
+                    "DupDist1",
+                    c3,
+                    c4,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+                asm.add_geometric_mate(
+                    "PerpX",
+                    c2,
+                    c3,
+                    MateKind::Perpendicular { axis: MateAxis::X },
+                    Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+                    Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+                );
+                asm.add_mate("ParY", c2, c3, MateKind::Parallel { axis: MateAxis::Y });
+                asm.add_mate("ConcY", c2, c3, MateKind::Concentric { axis: MateAxis::Y });
+                asm.add_mate(
+                    "Rigid",
+                    c1,
+                    c2,
+                    MateKind::Rigid {
+                        offset_mm: [30.0, 0.0, 0.0],
+                    },
+                );
+                asm.add_mate(
+                    "Dist",
+                    c1,
+                    c2,
+                    MateKind::Distance {
+                        axis: MateAxis::X,
+                        distance_mm: 30.0,
+                    },
+                );
+                asm.add_mate(
+                    "Rev",
+                    base,
+                    c1,
+                    MateKind::Revolute {
+                        axis: MateAxis::Y,
+                        axial_offset_mm: 20.0,
+                    },
+                );
+                asm.add_mate(
+                    "Coinc",
+                    base,
+                    c1,
+                    MateKind::Coincident {
+                        axis: MateAxis::Y,
+                        offset_mm: 20.0,
+                    },
+                );
+            }
+
+            asm
+        };
+
+    let diag_sig = |s: &AssemblyKinematicsSummary, name: &str| -> (MateStatus, usize, usize) {
+        let d = s
+            .mate_diagnostics
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("missing mate {name}"));
+        (
+            d.status,
+            d.independent_rank_contribution,
+            d.active_equation_count,
+        )
+    };
+
+    eprintln!("\n=== PART A SCALING & PERMUTATION BENCHMARK (SINGLE CLUSTER) ===");
+    for &n_mates in &[64usize, 68, 128, 256] {
+        for with_conflict in [false, true] {
+            let asm_fwd = build_single_cluster(n_mates, false, with_conflict);
+            let asm_rev = build_single_cluster(n_mates, true, with_conflict);
+            let rss0 = cache_stats().process_rss_bytes.unwrap_or(0);
+            let t0 = Instant::now();
+            let s_fwd = asm_fwd.solve_kinematics_summary();
+            let dt_fwd = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let s_rev = asm_rev.solve_kinematics_summary();
+            let dt_rev = t1.elapsed().as_secs_f64() * 1000.0;
+            let rss1 = cache_stats().process_rss_bytes.unwrap_or(0);
+
+            let keys = ["Coinc", "Rev", "Dist", "Rigid", "ConcY", "ParY", "PerpX"];
+            let fwd_sigs: Vec<_> = keys.iter().map(|k| (*k, diag_sig(&s_fwd, k))).collect();
+            let rev_sigs: Vec<_> = keys.iter().map(|k| (*k, diag_sig(&s_rev, k))).collect();
+            let invariant = fwd_sigs == rev_sigs;
+            let dup_fwd = (
+                diag_sig(&s_fwd, "DupDist1").0,
+                diag_sig(&s_fwd, "DupDist2").0,
+            );
+            let dup_rev = (
+                diag_sig(&s_rev, "DupDist2").0,
+                diag_sig(&s_rev, "DupDist1").0,
+            );
+
+            eprintln!(
+                "[SINGLE n={n_mates:3} conf={with_conflict:<5}] clusters={} sparse_qr={} fwd={dt_fwd:7.2}ms rev={dt_rev:7.2}ms invariant={invariant:<5} dof=({},{}) rss={:.1}MiB(+{:.1}MiB)\n  fwd={fwd_sigs:?}\n  rev={rev_sigs:?}\n  dup_first_second=({dup_fwd:?}, {dup_rev:?})",
+                s_fwd.cluster_count,
+                s_fwd.used_sparse_qr,
+                s_fwd.total_remaining_dof,
+                s_rev.total_remaining_dof,
+                rss1 as f64 / (1024.0 * 1024.0),
+                rss1.saturating_sub(rss0) as f64 / (1024.0 * 1024.0),
+            );
+
+            // Exact algebraic assertions for 64, 68, 128, and 256 mates in BOTH forward & reversed orders!
+            assert_eq!(s_fwd.cluster_count, 1);
+            assert_eq!(s_rev.cluster_count, 1);
+            assert!(s_fwd.used_sparse_qr && s_rev.used_sparse_qr);
+            assert!(
+                invariant,
+                "n={n_mates} conf={with_conflict}: left-nullspace diagnostics must be 100% permutation-invariant!\n  fwd={fwd_sigs:?}\n  rev={rev_sigs:?}"
+            );
+            assert_eq!(s_fwd.total_remaining_dof, s_rev.total_remaining_dof);
+            for s in [&s_fwd, &s_rev] {
+                assert_eq!(diag_sig(s, "Coinc"), (MateStatus::Redundant, 0, 3));
+                assert_eq!(diag_sig(s, "Rev"), (MateStatus::PartiallyRedundant, 2, 5));
+                assert_eq!(diag_sig(s, "Dist"), (MateStatus::Redundant, 0, 1));
+                assert_eq!(diag_sig(s, "Rigid"), (MateStatus::PartiallyRedundant, 5, 6));
+                assert_eq!(diag_sig(s, "ConcY"), (MateStatus::PartiallyRedundant, 2, 4));
+                assert_eq!(diag_sig(s, "ParY"), (MateStatus::Redundant, 0, 2));
+                assert_eq!(diag_sig(s, "PerpX"), (MateStatus::Satisfied, 1, 1));
+                // All chain links MUST be Satisfied (6/6)
+                for d in &s.mate_diagnostics {
+                    if d.name.starts_with("ChainRigid_") {
+                        assert_eq!(
+                            (
+                                d.status,
+                                d.independent_rank_contribution,
+                                d.active_equation_count
+                            ),
+                            (MateStatus::Satisfied, 6, 6),
+                            "chain link {} must stay Satisfied(6/6)",
+                            d.name
+                        );
+                    }
+                }
+                if with_conflict {
+                    assert_eq!(s.solve_status, AssemblySolveStatus::Inconsistent);
+                    assert_eq!(diag_sig(s, "ConfD40").0, MateStatus::Conflicting);
+                    assert_eq!(diag_sig(s, "ConfD80").0, MateStatus::Conflicting);
+                } else {
+                    assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
+                }
+            }
+            // Exact duplicate dedup contract preserved in BOTH orders: [first=Satisfied, second=Redundant]
+            assert_eq!(dup_fwd, (MateStatus::Satisfied, MateStatus::Redundant));
+            assert_eq!(dup_rev, (MateStatus::Satisfied, MateStatus::Redundant));
+        }
+    }
+
+    // Multi-cluster scaling: 4 independent clusters x 72 mates = 288 mates total
+    eprintln!("\n=== PART A SCALING BENCHMARK (MULTI-CLUSTER 4 x 72 = 288 MATES) ===");
+    for rev_order in [false, true] {
+        let mut asm = AssemblyDocument::empty("MultiCluster288");
+        for cl in 0..4usize {
+            let y_off = (cl as f64) * 500.0;
+            let base = asm.add_part_component(
+                format!("Base_{cl}"),
+                "B",
+                dummy.clone(),
+                [0.0, y_off, 0.0],
+                [0.0; 3],
+                true,
+                [0.6; 3],
+            );
+            let c1 = asm.add_part_component(
+                format!("C1_{cl}"),
+                "C1",
+                dummy.clone(),
+                [0.0, y_off + 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+            if !rev_order {
+                asm.add_mate(
+                    format!("Dist_{cl}"),
+                    base,
+                    c1,
+                    MateKind::Distance {
+                        axis: MateAxis::Y,
+                        distance_mm: 20.0,
+                    },
+                );
+                asm.add_mate(
+                    format!("Rigid_{cl}"),
+                    base,
+                    c1,
+                    MateKind::Rigid {
+                        offset_mm: [0.0, 20.0, 0.0],
+                    },
+                );
+            } else {
+                asm.add_mate(
+                    format!("Rigid_{cl}"),
+                    base,
+                    c1,
+                    MateKind::Rigid {
+                        offset_mm: [0.0, 20.0, 0.0],
+                    },
+                );
+                asm.add_mate(
+                    format!("Dist_{cl}"),
+                    base,
+                    c1,
+                    MateKind::Distance {
+                        axis: MateAxis::Y,
+                        distance_mm: 20.0,
+                    },
+                );
+            }
+            let mut prev = c1;
+            for k in 0..70usize {
+                let nxt = asm.add_part_component(
+                    format!("M_{cl}_{k}"),
+                    "M",
+                    dummy.clone(),
+                    [(k + 1) as f64 * 10.0, y_off + 20.0, 0.0],
+                    [0.0; 3],
+                    false,
+                    [0.7; 3],
+                );
+                asm.add_mate(
+                    format!("MR_{cl}_{k}"),
+                    prev,
+                    nxt,
+                    MateKind::Rigid {
+                        offset_mm: [10.0, 0.0, 0.0],
+                    },
+                );
+                prev = nxt;
+            }
+        }
+        let t0 = Instant::now();
+        let s = asm.solve_kinematics_summary();
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[MULTI 4x72=288 rev={rev_order}] clusters={} workers={} dt={dt:.2}ms Dist_0={:?} Rigid_0={:?}",
+            s.cluster_count,
+            s.worker_threads_used,
+            diag_sig(&s, "Dist_0"),
+            diag_sig(&s, "Rigid_0"),
+        );
+        assert_eq!(s.cluster_count, 4);
+        assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
+        assert_eq!(s.total_remaining_dof, 0);
+        for cl in 0..4usize {
+            assert_eq!(
+                diag_sig(&s, &format!("Dist_{cl}")),
+                (MateStatus::Redundant, 0, 1)
+            );
+            assert_eq!(
+                diag_sig(&s, &format!("Rigid_{cl}")),
+                (MateStatus::PartiallyRedundant, 5, 6)
+            );
+        }
+    }
+
+    // Closed kinematic loop (96-link rigid loop + 16-link open branch = 112 mates > 64):
+    // Every loop link is strictly symmetric (Redundant 0/6 because removing ANY 1 loop link preserves rank),
+    // while every open branch link is essential (Satisfied 6/6) in BOTH forward and reversed mate orders!
+    for rev_order in [false, true] {
+        let mut asm = AssemblyDocument::empty("ClosedLoop96PlusBranch16");
+        let n_loop = 96usize;
+        let mut loop_ids = Vec::with_capacity(n_loop);
+        for k in 0..n_loop {
+            loop_ids.push(asm.add_part_component(
+                format!("Loop_{k}"),
+                "LP",
+                dummy.clone(),
+                [(k as f64) * 10.0, 0.0, 0.0],
+                [0.0; 3],
+                k == 0,
+                [0.6; 3],
+            ));
+        }
+        let mut branch_ids = Vec::with_capacity(16);
+        for k in 0..16usize {
+            branch_ids.push(asm.add_part_component(
+                format!("Br_{k}"),
+                "BR",
+                dummy.clone(),
+                [480.0, ((k + 1) as f64) * 10.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.8; 3],
+            ));
+        }
+        let mut specs: Vec<(String, ComponentId, ComponentId, [f64; 3])> = Vec::new();
+        for k in 0..n_loop {
+            let a = loop_ids[k];
+            let b = loop_ids[(k + 1) % n_loop];
+            let off = if k + 1 < n_loop {
+                [10.0, 0.0, 0.0]
+            } else {
+                [-((n_loop - 1) as f64) * 10.0, 0.0, 0.0]
+            };
+            specs.push((format!("LoopMate_{k}"), a, b, off));
+        }
+        let mut prev = loop_ids[48];
+        for (k, &bid) in branch_ids.iter().enumerate() {
+            specs.push((format!("BranchMate_{k}"), prev, bid, [0.0, 10.0, 0.0]));
+            prev = bid;
+        }
+        if rev_order {
+            specs.reverse();
+        }
+        for (name, a, b, off) in specs {
+            asm.add_mate(name, a, b, MateKind::Rigid { offset_mm: off });
+        }
+        let t0 = Instant::now();
+        let s = asm.solve_kinematics_summary();
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        let loop_red = s
+            .mate_diagnostics
+            .iter()
+            .filter(|d| d.name.starts_with("LoopMate_") && d.status == MateStatus::Redundant)
+            .count();
+        let branch_sat = s
+            .mate_diagnostics
+            .iter()
+            .filter(|d| d.name.starts_with("BranchMate_") && d.status == MateStatus::Satisfied)
+            .count();
+        eprintln!(
+            "[CLOSED_LOOP_96+16 rev={rev_order}] dt={dt:.2}ms dof={} loop_redundant={loop_red}/{n_loop} branch_satisfied={branch_sat}/16",
+            s.total_remaining_dof
+        );
+        assert_eq!(s.total_remaining_dof, 0);
+        assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
+        assert_eq!(
+            loop_red, n_loop,
+            "all 96 symmetric loop links must be Redundant(0/6)"
+        );
+        assert_eq!(
+            branch_sat, 16,
+            "all 16 open branch links must be Satisfied(6/6)"
+        );
+    }
+
+    // Explicit Baseline (3743a17) sequential QR vs Candidate left-nullspace comparison on 68/128/256 mates
+    // using the exact sparse Jacobian structure of [Dist, Rigid] + chain links:
+    eprintln!(
+        "\n=== DIRECT VORHER (3743a17 Sequential QR) vs NACHHER (Left-Nullspace ker(J^T)) ==="
+    );
+    for &n_mates in &[68usize, 128, 256] {
+        let n_vars = (n_mates - 1) * 6;
+        // Build exact sparse Jacobian rows for [Dist(Y), Rigid(6)] on body 0 + (n_mates - 2) chain Rigid links
+        let mut mate_rows_fwd: Vec<Vec<Vec<(usize, f64)>>> = Vec::with_capacity(n_mates);
+        mate_rows_fwd.push(vec![vec![(1, 1.0)]]); // Dist(Y) on body 0
+        mate_rows_fwd.push((0..6).map(|d| vec![(d, 1.0)]).collect()); // Rigid on body 0
+        for link in 0..(n_mates - 2) {
+            let b0 = link * 6;
+            let b1 = (link + 1) * 6;
+            mate_rows_fwd.push(
+                (0..6)
+                    .map(|d| vec![(b0 + d, -1.0), (b1 + d, 1.0)])
+                    .collect(),
+            );
+        }
+        let mut mate_rows_rev = mate_rows_fwd.clone();
+        mate_rows_rev.swap(0, 1); // [Rigid, Dist, chain...]
+
+        // Baseline 3743a17 sequential QR (> 64 mates):
+        let run_baseline_seq = |mates: &[Vec<Vec<(usize, f64)>>]| -> (Vec<usize>, f64) {
+            let t0 = Instant::now();
+            let mut qr = SparseGivensQr::new(n_vars);
+            let mut gains = Vec::with_capacity(mates.len());
+            for m in mates {
+                let mut g = 0usize;
+                for r in m {
+                    if qr.insert_row(r.clone(), 1e-6) {
+                        g += 1;
+                    }
+                }
+                gains.push(g);
+            }
+            (gains, t0.elapsed().as_secs_f64() * 1000.0)
+        };
+        // Candidate exact left-nullspace ker(J^T):
+        let run_candidate_left_null = |mates: &[Vec<Vec<(usize, f64)>>]| -> (Vec<usize>, f64) {
+            let t0 = Instant::now();
+            let m_total: usize = mates.iter().map(Vec::len).sum();
+            let mut qr = SparseGivensQr::new_with_left_nullspace(n_vars, m_total);
+            let mut spans = Vec::with_capacity(mates.len());
+            let mut cur = 0usize;
+            for m in mates {
+                let st = cur;
+                for r in m {
+                    qr.insert_row(r.clone(), 1e-6);
+                    cur += 1;
+                }
+                spans.push((st, m.len()));
+            }
+            let (k_null, u_mat) = qr.extract_left_nullspace_matrix();
+            let mut sub_u = Vec::with_capacity(6 * k_null);
+            let mut gains = Vec::with_capacity(mates.len());
+            for &(st, p) in &spans {
+                sub_u.clear();
+                sub_u.extend_from_slice(&u_mat[st * k_null..(st + p) * k_null]);
+                let u_rk = left_nullspace_block_rank(&mut sub_u, p, k_null, 1e-6);
+                gains.push(p.saturating_sub(u_rk));
+            }
+            (gains, t0.elapsed().as_secs_f64() * 1000.0)
+        };
+
+        let (base_fwd, dt_bf) = run_baseline_seq(&mate_rows_fwd);
+        let (base_rev, dt_br) = run_baseline_seq(&mate_rows_rev);
+        let (cand_fwd, dt_cf) = run_candidate_left_null(&mate_rows_fwd);
+        let (cand_rev, dt_cr) = run_candidate_left_null(&mate_rows_rev);
+
+        // Baseline 3743a17 flips: Dist is 1/1 in fwd vs 0/1 in rev; Rigid is 5/6 in fwd vs 6/6 in rev!
+        assert_eq!((base_fwd[0], base_fwd[1]), (1, 5));
+        assert_eq!((base_rev[1], base_rev[0]), (0, 6));
+        // Candidate is 100% invariant: Dist is ALWAYS 0/1, Rigid is ALWAYS 5/6!
+        assert_eq!((cand_fwd[0], cand_fwd[1]), (0, 5));
+        assert_eq!((cand_rev[1], cand_rev[0]), (0, 5));
+        eprintln!(
+            "[DIRECT n={n_mates:3} vars={n_vars:4}] Vorher(3743a17 seq-QR): Dist=({}/1 vs {}/1 FLIP!), Rigid=({}/6 vs {}/6 FLIP!) [{:.3}/{:.3}ms] | Nachher(ker J^T): Dist=({}/1 vs {}/1 INVARIANT!), Rigid=({}/6 vs {}/6 INVARIANT!) [{:.3}/{:.3}ms]",
+            base_fwd[0], base_rev[1], base_fwd[1], base_rev[0], dt_bf, dt_br,
+            cand_fwd[0], cand_rev[1], cand_fwd[1], cand_rev[0], dt_cf, dt_cr,
+        );
+    }
 }

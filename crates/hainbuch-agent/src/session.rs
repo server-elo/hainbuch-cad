@@ -14,7 +14,11 @@ use hainbuch_core::drawing::{
     SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features;
-use hainbuch_core::fem::{run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus};
+use hainbuch_core::fem::{
+    BoundarySide, BucklingFemConfig, FemConfig, FemMesherKind, FemSolveSnapshot, FemStatus,
+    ModalFemConfig, MultiPhysicsReleaseClassification, MultiPhysicsSolverKind, ThermalFemConfig,
+    ThermoMechanicalFemConfig, MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE,
+};
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
@@ -4469,26 +4473,72 @@ impl AgentSession {
                     .get("conductivity_w_mk")
                     .and_then(|v| v.as_f64())
                     .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
-                return match hainbuch_core::fem::run_thermal_analysis_with_context(
-                    solid,
-                    &self.last_build.mesh,
-                    &self.last_build.mass_props,
-                    &cfg,
-                    hot_c,
-                    cold_c,
-                    k_cond,
-                    Some(&self.last_build.tnp_registry),
-                    &job_ctx,
-                ) {
-                    Ok(tres) => ToolResult::ok(json!({
-                        "ok": true,
-                        "analysis_type": "thermal",
-                        "dof_count": tres.dof_count,
-                        "min_temp_c": tres.min_temp_c,
-                        "max_temp_c": tres.max_temp_c,
-                        "max_heat_flux_w_m2": tres.max_heat_flux_w_m2,
-                        "relative_residual": tres.relative_residual,
-                    })),
+                let th_cfg = ThermalFemConfig::from_fem_config(cfg.clone(), hot_c, cold_c, k_cond);
+                let (bound_snapshot, solve_res) = if cfg.material == self.doc.material {
+                    match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                        Ok(snap) => {
+                            let res = hainbuch_core::fem::run_thermal_analysis_on_snapshot(
+                                &snap, &th_cfg, &job_ctx,
+                            );
+                            (Some(snap), res)
+                        }
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Thermal FEM pre-solve snapshot binding blocked: {e}"),
+                                json!({ "analysis_type": "thermal" }),
+                            );
+                        }
+                    }
+                } else {
+                    (
+                        None,
+                        hainbuch_core::fem::run_thermal_analysis_with_context(
+                            solid,
+                            &self.last_build.mesh,
+                            &self.last_build.mass_props,
+                            &cfg,
+                            hot_c,
+                            cold_c,
+                            k_cond,
+                            Some(&self.last_build.tnp_registry),
+                            &job_ctx,
+                        ),
+                    )
+                };
+                return match solve_res {
+                    Ok(tres) => {
+                        let integrity_verified = tres.verify_integrity();
+                        let model_binding_verified = bound_snapshot.as_ref().is_some_and(|s| {
+                            tres.verify_model_binding(
+                                s.binding(),
+                                &th_cfg,
+                                &self.last_build.mesh,
+                                &self.last_build.mass_props,
+                                Some(&self.last_build.tnp_registry),
+                            )
+                            .is_ok()
+                        });
+                        ToolResult::ok(json!({
+                            "ok": integrity_verified && tres.energy_balance_passed,
+                            "analysis_type": "thermal",
+                            "dof_count": tres.dof_count,
+                            "min_temp_c": tres.min_temp_c,
+                            "max_temp_c": tres.max_temp_c,
+                            "max_heat_flux_w_m2": tres.max_heat_flux_w_m2,
+                            "relative_residual": tres.relative_residual,
+                            "heat_balance_error_rel": tres.heat_balance_error_rel,
+                            "energy_balance_passed": tres.energy_balance_passed,
+                            "integrity_schema_version": tres.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+                            "integrity_verified": integrity_verified,
+                            "model_binding_verified": model_binding_verified,
+                            "release_binding_supported": true,
+                            "release_classification": MultiPhysicsReleaseClassification::ReleaseBindable,
+                            "externally_physically_validated": false,
+                            "model_hash": tres.integrity.as_ref().and_then(|c| c.model_hash.clone()),
+                            "physics_config_sha256": tres.integrity.as_ref().map(|c| c.physics_config_sha256.clone()),
+                            "result_payload_sha256": tres.integrity.as_ref().map(|c| c.result_payload_sha256.clone()),
+                        }))
+                    }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermal" })),
                 };
             }
@@ -4516,33 +4566,86 @@ impl AgentSession {
                 if args.get("force_n").is_none() {
                     cfg.force_n = [0.0, 0.0, 0.0];
                 }
-                return match hainbuch_core::fem::run_thermomechanical_analysis_with_context(
-                    solid,
-                    &self.last_build.mesh,
-                    &self.last_build.mass_props,
-                    &cfg,
+                let tm_cfg = ThermoMechanicalFemConfig::from_fem_config(
+                    cfg.clone(),
                     hot_c,
                     cold_c,
                     ref_c,
                     k_cond,
                     alpha,
-                    Some(&self.last_build.tnp_registry),
-                    &job_ctx,
-                ) {
-                    Ok(tm) => ToolResult::ok(json!({
-                        "ok": true,
-                        "analysis_type": "thermomechanical",
-                        "dof_count": tm.dof_count,
-                        "min_temp_c": tm.thermal.min_temp_c,
-                        "max_temp_c": tm.thermal.max_temp_c,
-                        "ref_temp_c": tm.ref_temp_c,
-                        "alpha_per_k": tm.alpha_per_k,
-                        "max_heat_flux_w_m2": tm.thermal.max_heat_flux_w_m2,
-                        "max_displacement_mm": tm.max_displacement_mm,
-                        "max_von_mises_mpa": tm.max_von_mises_mpa,
-                        "min_safety_factor": tm.min_safety_factor,
-                        "relative_residual": tm.relative_residual,
-                    })),
+                );
+                let (bound_snapshot, solve_res) = if cfg.material == self.doc.material {
+                    match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                        Ok(snap) => {
+                            let res = hainbuch_core::fem::run_thermomechanical_analysis_on_snapshot(
+                                &snap, &tm_cfg, &job_ctx,
+                            );
+                            (Some(snap), res)
+                        }
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!(
+                                    "Thermo-mechanical FEM pre-solve snapshot binding blocked: {e}"
+                                ),
+                                json!({ "analysis_type": "thermomechanical" }),
+                            );
+                        }
+                    }
+                } else {
+                    (
+                        None,
+                        hainbuch_core::fem::run_thermomechanical_analysis_with_context(
+                            solid,
+                            &self.last_build.mesh,
+                            &self.last_build.mass_props,
+                            &cfg,
+                            hot_c,
+                            cold_c,
+                            ref_c,
+                            k_cond,
+                            alpha,
+                            Some(&self.last_build.tnp_registry),
+                            &job_ctx,
+                        ),
+                    )
+                };
+                return match solve_res {
+                    Ok(tm) => {
+                        let integrity_verified = tm.verify_integrity();
+                        let model_binding_verified = bound_snapshot.as_ref().is_some_and(|s| {
+                            tm.verify_model_binding(
+                                s.binding(),
+                                &tm_cfg,
+                                &self.last_build.mesh,
+                                &self.last_build.mass_props,
+                                Some(&self.last_build.tnp_registry),
+                            )
+                            .is_ok()
+                        });
+                        ToolResult::ok(json!({
+                            "ok": integrity_verified && tm.verify_numerical_invariants().is_ok(),
+                            "analysis_type": "thermomechanical",
+                            "dof_count": tm.dof_count,
+                            "min_temp_c": tm.thermal.min_temp_c,
+                            "max_temp_c": tm.thermal.max_temp_c,
+                            "ref_temp_c": tm.ref_temp_c,
+                            "alpha_per_k": tm.alpha_per_k,
+                            "max_heat_flux_w_m2": tm.thermal.max_heat_flux_w_m2,
+                            "max_displacement_mm": tm.max_displacement_mm,
+                            "max_von_mises_mpa": tm.max_von_mises_mpa,
+                            "min_safety_factor": tm.min_safety_factor,
+                            "relative_residual": tm.relative_residual,
+                            "integrity_schema_version": tm.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+                            "integrity_verified": integrity_verified,
+                            "model_binding_verified": model_binding_verified,
+                            "release_binding_supported": true,
+                            "release_classification": MultiPhysicsReleaseClassification::ReleaseBindable,
+                            "externally_physically_validated": false,
+                            "model_hash": tm.integrity.as_ref().and_then(|c| c.model_hash.clone()),
+                            "physics_config_sha256": tm.integrity.as_ref().map(|c| c.physics_config_sha256.clone()),
+                            "result_payload_sha256": tm.integrity.as_ref().map(|c| c.result_payload_sha256.clone()),
+                        }))
+                    }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermomechanical" })),
                 };
             }
@@ -4568,17 +4671,47 @@ impl AgentSession {
                         return ToolResult::err(msg, json!({ "analysis_type": "elastoplastic" }));
                     }
                 };
-                return match hainbuch_core::fem::run_elastoplastic_analysis_with_context(
-                    solid,
-                    &self.last_build.mesh,
-                    &self.last_build.mass_props,
-                    &cfg,
-                    tangent_modulus_mpa,
-                    num_load_steps,
-                    Some(&self.last_build.tnp_registry),
-                    &job_ctx,
-                ) {
-                    Ok(ep) => {
+                let ep_wrapped = if cfg.material == self.doc.material {
+                    match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                        Ok(snap) => hainbuch_core::fem::run_elastoplastic_exploratory_on_snapshot(
+                            &snap,
+                            &cfg,
+                            tangent_modulus_mpa,
+                            num_load_steps,
+                            &job_ctx,
+                        ),
+                        Err(e) => Err(format!(
+                            "Elastoplastic FEM pre-solve snapshot check failed: {e}"
+                        )),
+                    }
+                } else {
+                    hainbuch_core::fem::run_elastoplastic_analysis_with_context(
+                        solid,
+                        &self.last_build.mesh,
+                        &self.last_build.mass_props,
+                        &cfg,
+                        tangent_modulus_mpa,
+                        num_load_steps,
+                        Some(&self.last_build.tnp_registry),
+                        &job_ctx,
+                    )
+                    .and_then(|ep| {
+                        let summary = format!(
+                            "mat={:?};et={tangent_modulus_mpa:.6};steps={num_load_steps};res={}",
+                            cfg.material, cfg.grid_resolution
+                        );
+                        hainbuch_core::fem::wrap_exploratory_multiphysics_result(
+                            MultiPhysicsSolverKind::Elastoplastic,
+                            "Conformal Tet4 Elastoplastic J2 (Exploratory)",
+                            ep,
+                            None,
+                            &summary,
+                        )
+                    })
+                };
+                return match ep_wrapped {
+                    Ok(wrapped) => {
+                        let ep = &wrapped.result;
                         let within_budget = ep.total_newton_iterations
                             <= num_load_steps.saturating_mul(max_newton_iters);
                         let converged = ep.converged && within_budget;
@@ -4597,6 +4730,13 @@ impl AgentSession {
                             "total_element_count": ep.total_element_count,
                             "total_newton_iterations": ep.total_newton_iterations,
                             "load_disp_curve": ep.load_disp_curve,
+                            "release_grade": false,
+                            "release_binding_supported": false,
+                            "release_classification": MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound,
+                            "release_block_reason": MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE,
+                            "externally_physically_validated": false,
+                            "integrity_certificate": wrapped.certificate,
+                            "diagnostics": wrapped.diagnostics,
                         }))
                     }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "elastoplastic" })),
@@ -4615,16 +4755,43 @@ impl AgentSession {
                         return ToolResult::err(msg, json!({ "analysis_type": "nlgeom" }));
                     }
                 };
-                return match hainbuch_core::fem::run_nlgeom_analysis_with_context(
-                    solid,
-                    &self.last_build.mesh,
-                    &self.last_build.mass_props,
-                    &cfg,
-                    num_load_steps,
-                    Some(&self.last_build.tnp_registry),
-                    &job_ctx,
-                ) {
-                    Ok(nl) => {
+                let nl_wrapped = if cfg.material == self.doc.material {
+                    match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                        Ok(snap) => hainbuch_core::fem::run_nlgeom_exploratory_on_snapshot(
+                            &snap,
+                            &cfg,
+                            num_load_steps,
+                            &job_ctx,
+                        ),
+                        Err(e) => Err(format!("NLGEOM FEM pre-solve snapshot check failed: {e}")),
+                    }
+                } else {
+                    hainbuch_core::fem::run_nlgeom_analysis_with_context(
+                        solid,
+                        &self.last_build.mesh,
+                        &self.last_build.mass_props,
+                        &cfg,
+                        num_load_steps,
+                        Some(&self.last_build.tnp_registry),
+                        &job_ctx,
+                    )
+                    .and_then(|nl| {
+                        let summary = format!(
+                            "mat={:?};steps={num_load_steps};res={}",
+                            cfg.material, cfg.grid_resolution
+                        );
+                        hainbuch_core::fem::wrap_exploratory_multiphysics_result(
+                            MultiPhysicsSolverKind::Nlgeom,
+                            "Conformal Tet4 NLGEOM Total-Lagrangian (Exploratory)",
+                            nl,
+                            None,
+                            &summary,
+                        )
+                    })
+                };
+                return match nl_wrapped {
+                    Ok(wrapped) => {
+                        let nl = &wrapped.result;
                         let within_budget = nl.total_newton_iterations
                             <= num_load_steps.saturating_mul(max_newton_iters);
                         let converged = nl.converged && within_budget;
@@ -4642,6 +4809,13 @@ impl AgentSession {
                             "max_cauchy_von_mises_mpa": nl.max_cauchy_von_mises_mpa,
                             "total_newton_iterations": nl.total_newton_iterations,
                             "load_disp_curve": nl.load_disp_curve,
+                            "release_grade": false,
+                            "release_binding_supported": false,
+                            "release_classification": MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound,
+                            "release_block_reason": MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE,
+                            "externally_physically_validated": false,
+                            "integrity_certificate": wrapped.certificate,
+                            "diagnostics": wrapped.diagnostics,
                         }))
                     }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "nlgeom" })),
@@ -4653,24 +4827,68 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(2)
                     .clamp(1, 12) as usize;
-                return match hainbuch_core::fem::run_buckling_analysis_with_context(
-                    solid,
-                    &self.last_build.mesh,
-                    &self.last_build.mass_props,
-                    &cfg,
-                    num_modes,
-                    Some(&self.last_build.tnp_registry),
-                    &job_ctx,
-                ) {
-                    Ok(bres) => ToolResult::ok(json!({
-                        "ok": true,
-                        "analysis_type": "buckling",
-                        "dof_count": bres.dof_count,
-                        "critical_load_factor": bres.critical_load_factor,
-                        "buckling_safe": bres.buckling_safe,
-                        "pre_buckling_max_disp_mm": bres.pre_buckling_max_disp_mm,
-                        "mode_load_factors": bres.modes.iter().map(|m| m.load_factor).collect::<Vec<_>>(),
-                    })),
+                let bk_cfg = BucklingFemConfig::from_fem_config(cfg.clone(), num_modes);
+                let (bound_snapshot, solve_res) = if cfg.material == self.doc.material {
+                    match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                        Ok(snap) => {
+                            let res = hainbuch_core::fem::run_buckling_analysis_on_snapshot(
+                                &snap, &bk_cfg, &job_ctx,
+                            );
+                            (Some(snap), res)
+                        }
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Buckling FEM pre-solve snapshot binding blocked: {e}"),
+                                json!({ "analysis_type": "buckling" }),
+                            );
+                        }
+                    }
+                } else {
+                    (
+                        None,
+                        hainbuch_core::fem::run_buckling_analysis_with_context(
+                            solid,
+                            &self.last_build.mesh,
+                            &self.last_build.mass_props,
+                            &cfg,
+                            num_modes,
+                            Some(&self.last_build.tnp_registry),
+                            &job_ctx,
+                        ),
+                    )
+                };
+                return match solve_res {
+                    Ok(bres) => {
+                        let integrity_verified = bres.verify_integrity();
+                        let model_binding_verified = bound_snapshot.as_ref().is_some_and(|s| {
+                            bres.verify_model_binding(
+                                s.binding(),
+                                &bk_cfg,
+                                &self.last_build.mesh,
+                                &self.last_build.mass_props,
+                                Some(&self.last_build.tnp_registry),
+                            )
+                            .is_ok()
+                        });
+                        ToolResult::ok(json!({
+                            "ok": integrity_verified && bres.verify_numerical_invariants().is_ok(),
+                            "analysis_type": "buckling",
+                            "dof_count": bres.dof_count,
+                            "critical_load_factor": bres.critical_load_factor,
+                            "buckling_safe": bres.buckling_safe,
+                            "pre_buckling_max_disp_mm": bres.pre_buckling_max_disp_mm,
+                            "mode_load_factors": bres.modes.iter().map(|m| m.load_factor).collect::<Vec<_>>(),
+                            "integrity_schema_version": bres.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+                            "integrity_verified": integrity_verified,
+                            "model_binding_verified": model_binding_verified,
+                            "release_binding_supported": true,
+                            "release_classification": MultiPhysicsReleaseClassification::ReleaseBindable,
+                            "externally_physically_validated": false,
+                            "model_hash": bres.integrity.as_ref().and_then(|c| c.model_hash.clone()),
+                            "physics_config_sha256": bres.integrity.as_ref().map(|c| c.physics_config_sha256.clone()),
+                            "result_payload_sha256": bres.integrity.as_ref().map(|c| c.result_payload_sha256.clone()),
+                        }))
+                    }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "buckling" })),
                 };
             }
@@ -6811,7 +7029,41 @@ impl AgentSession {
                 2.0,
                 pretension_n,
             ) {
-                Ok(nr) => serde_json::to_value(&nr).unwrap_or(Value::Null),
+                Ok(nr) => {
+                    let mut val = serde_json::to_value(&nr).unwrap_or(Value::Null);
+                    let cfg_summary = format!(
+                        "bodies={};fix={fix_i};load={load_i};mode={mode_str};pretension={pretension_n:.3};F={force_n:?}",
+                        build.component_parts.len()
+                    );
+                    if let (Some(obj), Ok(wrapped)) = (
+                        val.as_object_mut(),
+                        hainbuch_core::fem::wrap_exploratory_multiphysics_result(
+                            MultiPhysicsSolverKind::MultibodyContact,
+                            "Conformal Tet4 N-Body Contact (Exploratory)",
+                            nr,
+                            None,
+                            &cfg_summary,
+                        ),
+                    ) {
+                        obj.insert("release_grade".into(), json!(false));
+                        obj.insert("release_binding_supported".into(), json!(false));
+                        obj.insert(
+                            "release_classification".into(),
+                            json!(MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound),
+                        );
+                        obj.insert(
+                            "release_block_reason".into(),
+                            json!(MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE),
+                        );
+                        obj.insert("externally_physically_validated".into(), json!(false));
+                        obj.insert(
+                            "integrity_certificate".into(),
+                            serde_json::to_value(&wrapped.certificate).unwrap_or(Value::Null),
+                        );
+                        obj.insert("diagnostics".into(), json!(wrapped.diagnostics));
+                    }
+                    val
+                }
                 Err(e) => json!({ "error": e }),
             }
         } else {
@@ -8614,13 +8866,32 @@ impl AgentSession {
             }
         }
 
-        let res = run_modal_analysis(
-            solid,
-            &self.last_build.mesh,
-            &self.last_build.mass_props,
-            &cfg,
-            num_modes,
-        );
+        let modal_cfg = ModalFemConfig::from_fem_config(cfg.clone(), num_modes);
+        let snap = match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+            Ok(s) => s,
+            Err(e) => {
+                return ToolResult::err(
+                    format!("Modal FEM pre-solve snapshot binding blocked: {e}"),
+                    json!({}),
+                );
+            }
+        };
+        let job_ctx = hainbuch_core::job::JobContext::new();
+        let res =
+            match hainbuch_core::fem::run_modal_analysis_on_snapshot(&snap, &modal_cfg, &job_ctx) {
+                Ok(r) => r,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+        let integrity_verified = res.verify_integrity();
+        let model_binding_verified = res
+            .verify_model_binding(
+                snap.binding(),
+                &modal_cfg,
+                &self.last_build.mesh,
+                &self.last_build.mass_props,
+                Some(&self.last_build.tnp_registry),
+            )
+            .is_ok();
         let modes_json: Vec<Value> = res
             .modes
             .iter()
@@ -8634,7 +8905,7 @@ impl AgentSession {
             })
             .collect();
         let mut out = json!({
-            "ok": matches!(res.status, FemStatus::Valid) && !res.modes.is_empty(),
+            "ok": matches!(res.status, FemStatus::Valid) && !res.modes.is_empty() && integrity_verified,
             "status": format!("{:?}", res.status),
             "mesher_used": res.mesher_used,
             "num_elements": res.num_elements,
@@ -8644,6 +8915,15 @@ impl AgentSession {
             "modes": modes_json,
             "elapsed_ms": res.elapsed_ms,
             "warnings": res.warnings,
+            "integrity_schema_version": res.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+            "integrity_verified": integrity_verified,
+            "model_binding_verified": model_binding_verified,
+            "release_binding_supported": true,
+            "release_classification": MultiPhysicsReleaseClassification::ReleaseBindable,
+            "externally_physically_validated": false,
+            "model_hash": res.integrity.as_ref().and_then(|c| c.model_hash.clone()),
+            "physics_config_sha256": res.integrity.as_ref().map(|c| c.physics_config_sha256.clone()),
+            "result_payload_sha256": res.integrity.as_ref().map(|c| c.result_payload_sha256.clone()),
         });
         if let (Some(campbell), Some(obj)) = (campbell_report, out.as_object_mut()) {
             obj.insert(

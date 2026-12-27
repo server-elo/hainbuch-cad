@@ -791,6 +791,9 @@ impl AabbF64 {
         dir: [f64; 3],
         t_max: f64,
     ) -> Option<f64> {
+        if self.min[0] > self.max[0] || !self.min[0].is_finite() || !self.max[0].is_finite() {
+            return None;
+        }
         let mut t_enter = 0.0_f64;
         let mut t_exit = t_max;
         const PAD: f64 = 1e-6;
@@ -873,6 +876,71 @@ struct BlasKey {
     geom_sample_sig: u64,
 }
 
+/// Explicit monotone scene-state version token for O(1) warm cache-hit sync on [`AssemblyBvh`].
+///
+/// Captures workspace mutation epoch, document revision, solved-output generation, visibility-set
+/// version, exploded factor, and O(1) identity guards on `AssemblyBuildOutput` and `hidden_comp_ids`
+/// so warm picks/hovers execute in O(1) without scanning all components while remaining immune to
+/// stale transforms, visibility, reparenting, undo/redo, geometry, or TNP changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssemblyBvhSceneVersion {
+    pub scene_epoch: u64,
+    pub doc_revision: u64,
+    pub solved_generation: u64,
+    pub hidden_version: u64,
+    pub exploded_factor_bits: u64,
+    pub output_guard: u64,
+    pub hidden_guard: u64,
+}
+
+/// Computes an O(1) identity guard for `AssemblyBuildOutput` (pointer, component count, mass/CG/
+/// timing metadata, and boundary component descriptors) so even an unversioned replacement of
+/// `assembly_out` cannot produce a silent stale cache hit.
+pub fn compute_output_guard(out: &AssemblyBuildOutput) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut h, out.components.as_ptr() as usize as u64);
+    fnv_mix_u64(&mut h, out.components.len() as u64);
+    fnv_mix_f64(&mut h, out.total_mass_grams);
+    fnv_mix_f64(&mut h, out.center_of_gravity_mm[0]);
+    fnv_mix_f64(&mut h, out.center_of_gravity_mm[1]);
+    fnv_mix_f64(&mut h, out.center_of_gravity_mm[2]);
+    fnv_mix_f64(&mut h, out.elapsed_ms);
+    if let Some(first) = out.components.first() {
+        fnv_mix_u64(&mut h, u64::from(first.id));
+        fnv_mix_u64(&mut h, first.geometry_key);
+        fnv_mix_u64(&mut h, first.leaf_instances.len() as u64);
+    }
+    if let Some(last) = out.components.last() {
+        fnv_mix_u64(&mut h, u64::from(last.id));
+        fnv_mix_u64(&mut h, last.geometry_key);
+        fnv_mix_u64(&mut h, last.leaf_instances.len() as u64);
+    }
+    h
+}
+
+/// Computes an O(1)/bounded-cost guard for the hidden component set.
+/// Zero loop iterations when `hidden_comp_ids` is empty; exact order-independent digest when
+/// `<= 64` components are hidden so direct set swaps without version bumps are still caught.
+pub fn compute_hidden_guard(hidden_comp_ids: &HashSet<u32>, hidden_version: u64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut h, hidden_version);
+    fnv_mix_u64(&mut h, hidden_comp_ids.len() as u64);
+    if !hidden_comp_ids.is_empty() && hidden_comp_ids.len() <= 64 {
+        let mut xh = 0u64;
+        let mut sh = 0u64;
+        for &id in hidden_comp_ids {
+            let mixed = u64::from(id)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(17);
+            xh ^= mixed;
+            sh = sh.wrapping_add(mixed);
+        }
+        fnv_mix_u64(&mut h, xh);
+        fnv_mix_u64(&mut h, sh);
+    }
+    h
+}
+
 #[derive(Debug, Clone)]
 struct AssemblyTlasLeaf {
     comp_id: u32,
@@ -888,6 +956,7 @@ struct AssemblyTlasLeaf {
     face_id_offset: u32,
     mirrored: bool,
     is_ldr: bool,
+    hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -895,15 +964,16 @@ struct TlasNode {
     bounds: AabbF64,
     first: u32,
     count: u32,
+    parent: u32,
 }
 
 /// Two-level Assembly Acceleration Structure:
 /// - **BLAS cache**: reuses existing [`MeshBvh`] per unique local geometry (1 BLAS shared across
 ///   translated, rotated, nested, and mirrored instances of identical parts).
 /// - **TLAS**: exact `f64` AABB BVH over visible leaf instances with front-to-back traversal,
-///   cancellation-free `f64` world-to-local ray transforms, deterministic tie-breaking, and
-///   automatic O(N) TLAS refit / rebuild invalidation across pose, mirror, visibility, exploded,
-///   LDR, TNP, and geometry reload changes.
+///   cancellation-free `f64` world-to-local ray transforms, deterministic tie-breaking,
+///   O(1) versioned cache-hit sync (`sync_if_revision_unchanged`), O(K log N) incremental
+///   dirty-component sync (`sync_dirty_components`), and full-validation fallback (`sync`).
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyBvh {
     blas_cache: HashMap<BlasKey, Arc<MeshBvh>>,
@@ -911,7 +981,14 @@ pub struct AssemblyBvh {
     tlas_leaves: Vec<AssemblyTlasLeaf>,
     tlas_nodes: Vec<TlasNode>,
     leaf_order: Vec<u32>,
+    leaf_to_tlas_node: Vec<u32>,
+    comp_to_leaves: HashMap<u32, Vec<usize>>,
+    comp_to_out_idx: HashMap<u32, usize>,
+    visible_leaf_count: usize,
+    synced_component_count: usize,
     scene_signature: u64,
+    scene_signature_valid: bool,
+    synced_version: Option<AssemblyBvhSceneVersion>,
     has_built_once: bool,
     built_root_sa: f64,
     stats: AssemblyBvhStats,
@@ -1049,18 +1126,298 @@ impl AssemblyBvh {
         self.tlas_leaves.clear();
         self.tlas_nodes.clear();
         self.leaf_order.clear();
+        self.leaf_to_tlas_node.clear();
+        self.comp_to_leaves.clear();
+        self.comp_to_out_idx.clear();
+        self.visible_leaf_count = 0;
+        self.synced_component_count = 0;
         self.scene_signature = 0;
+        self.scene_signature_valid = false;
+        self.synced_version = None;
         self.has_built_once = false;
         self.built_root_sa = 0.0;
         self.stats = AssemblyBvhStats::default();
+    }
+
+    /// Invalidates the versioned fast-path token and full-scene signature while keeping the
+    /// per-geometry BLAS cache warm (e.g., on undo/redo or reparenting so identical part meshes
+    /// reuse 100% of their BLASes on the next sync).
+    pub fn invalidate_scene_version(&mut self) {
+        self.synced_version = None;
+        self.scene_signature_valid = false;
+    }
+
+    /// Records the explicit version token corresponding to the currently synced BVH state
+    /// (paired with full-validation [`Self::sync`]).
+    pub fn record_synced_version(&mut self, version: AssemblyBvhSceneVersion) {
+        if self.has_built_once {
+            self.synced_version = Some(version);
+        }
     }
 
     pub fn stats(&self) -> AssemblyBvhStats {
         self.stats
     }
 
-    /// Synchronizes the BLAS cache and `f64` TLAS against `out` and `hidden_comp_ids`:
-    /// - Identical state -> O(1) `CacheHit` (0 BLAS builds, 0 TLAS work).
+    /// O(1) versioned fast-path sync: when `version` matches the last synced
+    /// [`AssemblyBvhSceneVersion`] exactly, returns `CacheHit` immediately without scanning
+    /// `out.components`. On ANY version mismatch (epoch, revision, solved generation, visibility,
+    /// exploded factor, or output/hidden guard), runs full-validation [`Self::sync`] and caches
+    /// the new version token.
+    pub fn sync_if_revision_unchanged(
+        &mut self,
+        out: &AssemblyBuildOutput,
+        hidden_comp_ids: &HashSet<u32>,
+        version: AssemblyBvhSceneVersion,
+    ) -> AssemblyBvhStats {
+        let t0 = Instant::now();
+        if self.has_built_once && self.synced_version == Some(version) {
+            self.stats.blas_reused = self.stats.blas_count;
+            self.stats.blas_built = 0;
+            self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
+            self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return self.stats;
+        }
+        let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
+        self.synced_version = Some(version);
+        stats
+    }
+
+    /// Incremental O(K log N) dirty-component sync for small targeted visibility or pose updates
+    /// (`dirty_comp_ids.len() <= 32`) where component count, leaf topology, and per-mesh `BlasKey`
+    /// are unchanged. Automatically falls back to full-validation [`Self::sync`] whenever any
+    /// dirty component is absent from the TLAS or changed geometry/TNP/leaf structure.
+    pub fn sync_dirty_components(
+        &mut self,
+        out: &AssemblyBuildOutput,
+        hidden_comp_ids: &HashSet<u32>,
+        dirty_comp_ids: &[u32],
+        version: AssemblyBvhSceneVersion,
+    ) -> AssemblyBvhStats {
+        let t0 = Instant::now();
+        if self.has_built_once && self.synced_version == Some(version) {
+            self.stats.blas_reused = self.stats.blas_count;
+            self.stats.blas_built = 0;
+            self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
+            self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return self.stats;
+        }
+
+        let eligible = self.has_built_once
+            && !self.tlas_nodes.is_empty()
+            && !dirty_comp_ids.is_empty()
+            && dirty_comp_ids.len() <= 32
+            && out.components.len() == self.synced_component_count;
+        if !eligible {
+            let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
+            self.synced_version = Some(version);
+            return stats;
+        }
+
+        // Pre-validate every dirty component in a read-only pass before mutating any TLAS state.
+        enum DirtyUpdate {
+            Hide {
+                leaf_indices: Vec<usize>,
+            },
+            UpdateVisible {
+                updates: Vec<(usize, DMat4, DMat4, AabbF64)>,
+            },
+        }
+        let mut planned: Vec<DirtyUpdate> = Vec::with_capacity(dirty_comp_ids.len());
+        let mut can_incremental = true;
+
+        'validate: for &cid in dirty_comp_ids {
+            let Some(leaf_indices) = self.comp_to_leaves.get(&cid) else {
+                can_incremental = false;
+                break 'validate;
+            };
+            if hidden_comp_ids.contains(&cid) {
+                planned.push(DirtyUpdate::Hide {
+                    leaf_indices: leaf_indices.clone(),
+                });
+                continue;
+            }
+            let Some(&out_idx) = self.comp_to_out_idx.get(&cid) else {
+                can_incremental = false;
+                break 'validate;
+            };
+            let Some(comp) = out.components.get(out_idx).filter(|c| c.id == cid) else {
+                can_incremental = false;
+                break 'validate;
+            };
+
+            let mut updates: Vec<(usize, DMat4, DMat4, AabbF64)> =
+                Vec::with_capacity(leaf_indices.len());
+            if !comp.leaf_instances.is_empty() {
+                if comp.leaf_instances.len() != leaf_indices.len() {
+                    can_incremental = false;
+                    break 'validate;
+                }
+                for (&leaf_idx, leaf_in) in leaf_indices.iter().zip(comp.leaf_instances.iter()) {
+                    let Some(existing) = self.tlas_leaves.get(leaf_idx) else {
+                        can_incremental = false;
+                        break 'validate;
+                    };
+                    if existing.leaf_id != leaf_in.leaf_id
+                        || existing.face_id_offset != leaf_in.face_id_offset
+                        || existing.mirrored != leaf_in.mirrored
+                        || existing.is_ldr != leaf_in.is_ldr
+                    {
+                        can_incremental = false;
+                        break 'validate;
+                    }
+                    let same_arc = Arc::ptr_eq(&existing.local_mesh, &leaf_in.local_mesh)
+                        && existing.blas_key.geometry_key == leaf_in.geometry_key;
+                    if !same_arc {
+                        let bkey = compute_mesh_blas_key(leaf_in.geometry_key, &leaf_in.local_mesh);
+                        if bkey != existing.blas_key {
+                            can_incremental = false;
+                            break 'validate;
+                        }
+                    }
+                    let Some(blas) = self.active_blases.get(existing.blas_index) else {
+                        can_incremental = false;
+                        break 'validate;
+                    };
+                    let Some((lmin, lmax)) = blas.root_bounds_world_f64() else {
+                        can_incremental = false;
+                        break 'validate;
+                    };
+                    let world_m = DMat4::from_cols_array_2d(&leaf_in.world_transform_f64);
+                    let det = world_m.determinant();
+                    if !world_m.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                        can_incremental = false;
+                        break 'validate;
+                    }
+                    let inv_m = world_m.inverse();
+                    let world_aabb = transform_aabb_dmat4(lmin, lmax, &world_m);
+                    updates.push((leaf_idx, world_m, inv_m, world_aabb));
+                }
+            } else if let Some(ref lm) = comp.local_mesh {
+                if leaf_indices.len() != 1 {
+                    can_incremental = false;
+                    break 'validate;
+                }
+                let leaf_idx = leaf_indices[0];
+                let Some(existing) = self.tlas_leaves.get(leaf_idx) else {
+                    can_incremental = false;
+                    break 'validate;
+                };
+                let same_arc = Arc::ptr_eq(&existing.local_mesh, lm)
+                    && existing.blas_key.geometry_key == comp.geometry_key;
+                if !same_arc {
+                    let bkey = compute_mesh_blas_key(comp.geometry_key, lm);
+                    if bkey != existing.blas_key {
+                        can_incremental = false;
+                        break 'validate;
+                    }
+                }
+                let Some(blas) = self.active_blases.get(existing.blas_index) else {
+                    can_incremental = false;
+                    break 'validate;
+                };
+                let Some((lmin, lmax)) = blas.root_bounds_world_f64() else {
+                    can_incremental = false;
+                    break 'validate;
+                };
+                let world_m = DMat4::from_cols_array_2d(&mat4_from_pose_f64(
+                    comp.translation_mm,
+                    comp.rotation_deg,
+                ));
+                let det = world_m.determinant();
+                if !world_m.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                    can_incremental = false;
+                    break 'validate;
+                }
+                let inv_m = world_m.inverse();
+                let world_aabb = transform_aabb_dmat4(lmin, lmax, &world_m);
+                updates.push((leaf_idx, world_m, inv_m, world_aabb));
+            } else {
+                can_incremental = false;
+                break 'validate;
+            }
+            planned.push(DirtyUpdate::UpdateVisible { updates });
+        }
+
+        if !can_incremental {
+            let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
+            self.synced_version = Some(version);
+            return stats;
+        }
+
+        // Apply incremental updates & collect affected TLAS leaf nodes
+        let mut dirty_tlas_nodes: Vec<u32> = Vec::with_capacity(dirty_comp_ids.len() * 2);
+        for upd in planned {
+            match upd {
+                DirtyUpdate::Hide { leaf_indices } => {
+                    for leaf_idx in leaf_indices {
+                        if let Some(leaf) = self.tlas_leaves.get_mut(leaf_idx) {
+                            if !leaf.hidden {
+                                leaf.hidden = true;
+                                leaf.world_aabb_f64 = AabbF64::empty();
+                                self.visible_leaf_count = self.visible_leaf_count.saturating_sub(1);
+                                if let Some(&nid) = self.leaf_to_tlas_node.get(leaf_idx) {
+                                    if nid != u32::MAX {
+                                        dirty_tlas_nodes.push(nid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DirtyUpdate::UpdateVisible { updates } => {
+                    for (leaf_idx, world_m, inv_m, world_aabb) in updates {
+                        if let Some(leaf) = self.tlas_leaves.get_mut(leaf_idx) {
+                            if leaf.hidden {
+                                leaf.hidden = false;
+                                self.visible_leaf_count = self.visible_leaf_count.saturating_add(1);
+                            }
+                            leaf.world_transform_f64 = world_m;
+                            leaf.inv_world_transform_f64 = inv_m;
+                            leaf.world_aabb_f64 = world_aabb;
+                            if let Some(&nid) = self.leaf_to_tlas_node.get(leaf_idx) {
+                                if nid != u32::MAX {
+                                    dirty_tlas_nodes.push(nid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.refit_tlas_ancestors(&dirty_tlas_nodes);
+        let new_sa = self
+            .tlas_nodes
+            .first()
+            .map(|n| n.bounds.surface_area())
+            .unwrap_or(0.0);
+        let build_kind = if self.built_root_sa > 1e-6 && new_sa > self.built_root_sa * 2.5 {
+            self.rebuild_tlas_nodes();
+            AssemblyBvhBuildKind::TlasRebuild
+        } else {
+            AssemblyBvhBuildKind::TlasRefit
+        };
+
+        self.scene_signature_valid = false;
+        self.synced_version = Some(version);
+        self.stats = AssemblyBvhStats {
+            blas_count: self.active_blases.len(),
+            tlas_leaf_count: self.visible_leaf_count,
+            tlas_node_count: self.tlas_nodes.len(),
+            blas_reused: self.active_blases.len(),
+            blas_built: 0,
+            last_build_kind: build_kind,
+            last_sync_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.stats
+    }
+
+    /// Full-validation synchronization of the BLAS cache and `f64` TLAS against `out` and
+    /// `hidden_comp_ids` (always validates every visible leaf's geometry key, TNP signature, and
+    /// `f64` transform — safe even when external callers mutate `AssemblyBuildOutput` in-place
+    /// without bumping a version token):
+    /// - Identical state -> `CacheHit` (0 BLAS builds, 0 TLAS work).
     /// - Pose / exploded changes with identical leaf topology -> fast O(N) `TlasRefit` reusing 100% BLASes
     ///   (automatically upgrading to `TlasRebuild` if surface area degrades by > 2.5x).
     /// - Visibility / suppression / leaf-set changes -> `TlasRebuild` reusing cached BLASes.
@@ -1144,7 +1501,7 @@ impl AssemblyBvh {
             }
         }
 
-        if self.has_built_once && sig == self.scene_signature {
+        if self.has_built_once && self.scene_signature_valid && sig == self.scene_signature {
             self.stats.blas_reused = self.stats.blas_count;
             self.stats.blas_built = 0;
             self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
@@ -1178,8 +1535,13 @@ impl AssemblyBvh {
             (idx, blas)
         };
 
+        let mut hidden_geom_keys: HashSet<u64> = HashSet::new();
         for comp in &out.components {
             if hidden_comp_ids.contains(&comp.id) {
+                hidden_geom_keys.insert(comp.geometry_key);
+                for leaf in &comp.leaf_instances {
+                    hidden_geom_keys.insert(leaf.geometry_key);
+                }
                 continue;
             }
             if !comp.leaf_instances.is_empty() {
@@ -1213,6 +1575,7 @@ impl AssemblyBvh {
                         face_id_offset: leaf.face_id_offset,
                         mirrored: leaf.mirrored,
                         is_ldr: leaf.is_ldr,
+                        hidden: false,
                     });
                 }
             } else if let Some(ref lm) = comp.local_mesh {
@@ -1248,6 +1611,7 @@ impl AssemblyBvh {
                     face_id_offset: 0,
                     mirrored: false,
                     is_ldr: comp.mesh.positions.is_empty(),
+                    hidden: false,
                 });
             } else if !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty() {
                 let bkey = compute_mesh_blas_key(comp.geometry_key, &comp.mesh);
@@ -1274,13 +1638,17 @@ impl AssemblyBvh {
                     face_id_offset: 0,
                     mirrored: false,
                     is_ldr: false,
+                    hidden: false,
                 });
             }
         }
 
-        // Prune unused BLAS entries so reloads/edits never leak memory
-        self.blas_cache
-            .retain(|k, _| active_blas_map.contains_key(k));
+        // Prune unused BLAS entries so reloads/edits never leak memory, while retaining cached
+        // BLASes for temporarily hidden components still present in `out` so unhiding / undo-hide
+        // reuses 100% of BLASes with zero rebuilds.
+        self.blas_cache.retain(|k, _| {
+            active_blas_map.contains_key(k) || hidden_geom_keys.contains(&k.geometry_key)
+        });
 
         // Decide fast O(N) TLAS refit vs top-down TLAS rebuild
         let can_refit = self.has_built_once
@@ -1292,12 +1660,31 @@ impl AssemblyBvh {
                 .iter()
                 .zip(new_leaves.iter())
                 .all(|(a, b)| {
-                    a.comp_id == b.comp_id && a.leaf_id == b.leaf_id && a.blas_key == b.blas_key
+                    !a.hidden
+                        && a.comp_id == b.comp_id
+                        && a.leaf_id == b.leaf_id
+                        && a.blas_key == b.blas_key
                 });
 
         self.active_blases = active_blases;
         self.tlas_leaves = new_leaves;
+        self.visible_leaf_count = self.tlas_leaves.len();
+        self.synced_component_count = out.components.len();
+        self.comp_to_out_idx.clear();
+        self.comp_to_out_idx.reserve(out.components.len());
+        for (idx, comp) in out.components.iter().enumerate() {
+            self.comp_to_out_idx.insert(comp.id, idx);
+        }
+        self.comp_to_leaves.clear();
+        for (leaf_idx, leaf) in self.tlas_leaves.iter().enumerate() {
+            self.comp_to_leaves
+                .entry(leaf.comp_id)
+                .or_default()
+                .push(leaf_idx);
+        }
         self.scene_signature = sig;
+        self.scene_signature_valid = true;
+        self.synced_version = None;
         self.has_built_once = true;
 
         let build_kind = if can_refit {
@@ -1324,7 +1711,7 @@ impl AssemblyBvh {
 
         self.stats = AssemblyBvhStats {
             blas_count: self.active_blases.len(),
-            tlas_leaf_count: self.tlas_leaves.len(),
+            tlas_leaf_count: self.visible_leaf_count,
             tlas_node_count: self.tlas_nodes.len(),
             blas_reused,
             blas_built,
@@ -1332,6 +1719,62 @@ impl AssemblyBvh {
             last_sync_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };
         self.stats
+    }
+
+    fn refit_tlas_ancestors(&mut self, dirty_leaf_nodes: &[u32]) {
+        let mut frontier: Vec<usize> = Vec::with_capacity(dirty_leaf_nodes.len());
+        for &nid_u32 in dirty_leaf_nodes {
+            let nid = nid_u32 as usize;
+            let Some(node) = self.tlas_nodes.get(nid) else {
+                continue;
+            };
+            if node.count == 0 {
+                continue;
+            }
+            let first = node.first as usize;
+            let end = first
+                .saturating_add(node.count as usize)
+                .min(self.leaf_order.len());
+            let mut bounds = AabbF64::empty();
+            for &li in &self.leaf_order[first..end] {
+                if let Some(leaf) = self.tlas_leaves.get(li as usize) {
+                    if !leaf.hidden {
+                        bounds.grow_aabb(&leaf.world_aabb_f64);
+                    }
+                }
+            }
+            if let Some(n) = self.tlas_nodes.get_mut(nid) {
+                n.bounds = bounds;
+                if n.parent != u32::MAX {
+                    frontier.push(n.parent as usize);
+                }
+            }
+        }
+        while !frontier.is_empty() {
+            frontier.sort_unstable();
+            frontier.dedup();
+            let Some(nid) = frontier.pop() else {
+                break;
+            };
+            let Some(node) = self.tlas_nodes.get(nid) else {
+                continue;
+            };
+            let first = node.first as usize;
+            let parent = node.parent;
+            let mut bounds = AabbF64::empty();
+            if let Some(c0) = self.tlas_nodes.get(first) {
+                bounds.grow_aabb(&c0.bounds);
+            }
+            if let Some(c1) = self.tlas_nodes.get(first.saturating_add(1)) {
+                bounds.grow_aabb(&c1.bounds);
+            }
+            if let Some(n) = self.tlas_nodes.get_mut(nid) {
+                n.bounds = bounds;
+            }
+            if parent != u32::MAX {
+                frontier.push(parent as usize);
+            }
+        }
     }
 
     fn refit_tlas_nodes(&mut self) {
@@ -1344,7 +1787,9 @@ impl AssemblyBvh {
                 let end = first.saturating_add(count).min(self.leaf_order.len());
                 for &li in &self.leaf_order[first..end] {
                     if let Some(leaf) = self.tlas_leaves.get(li as usize) {
-                        bounds.grow_aabb(&leaf.world_aabb_f64);
+                        if !leaf.hidden {
+                            bounds.grow_aabb(&leaf.world_aabb_f64);
+                        }
                     }
                 }
                 self.tlas_nodes[idx].bounds = bounds;
@@ -1364,6 +1809,7 @@ impl AssemblyBvh {
     fn rebuild_tlas_nodes(&mut self) {
         self.tlas_nodes.clear();
         self.leaf_order.clear();
+        self.leaf_to_tlas_node.clear();
         let n = self.tlas_leaves.len();
         if n == 0 {
             self.built_root_sa = 0.0;
@@ -1380,6 +1826,7 @@ impl AssemblyBvh {
             bounds: AabbF64::empty(),
             first: 0,
             count: n as u32,
+            parent: u32::MAX,
         });
         Self::subdivide_tlas(
             0,
@@ -1389,6 +1836,20 @@ impl AssemblyBvh {
             &self.tlas_leaves,
             &centroids,
         );
+        self.leaf_to_tlas_node.resize(n, u32::MAX);
+        for (node_idx, node) in self.tlas_nodes.iter().enumerate() {
+            if node.count > 0 {
+                let start = node.first as usize;
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(self.leaf_order.len());
+                for &li in &self.leaf_order[start..end] {
+                    if let Some(slot) = self.leaf_to_tlas_node.get_mut(li as usize) {
+                        *slot = node_idx as u32;
+                    }
+                }
+            }
+        }
         self.built_root_sa = self
             .tlas_nodes
             .first()
@@ -1411,8 +1872,10 @@ impl AssemblyBvh {
         let mut cent_bounds = AabbF64::empty();
         for &li in &leaf_order[first..first + count] {
             let idx = li as usize;
-            bounds.grow_aabb(&leaves[idx].world_aabb_f64);
-            cent_bounds.grow_point(centroids[idx]);
+            if !leaves[idx].hidden {
+                bounds.grow_aabb(&leaves[idx].world_aabb_f64);
+                cent_bounds.grow_point(centroids[idx]);
+            }
         }
         nodes[node_idx].bounds = bounds;
 
@@ -1461,11 +1924,13 @@ impl AssemblyBvh {
             bounds: AabbF64::empty(),
             first: first as u32,
             count: left_count as u32,
+            parent: node_idx as u32,
         });
         nodes.push(TlasNode {
             bounds: AabbF64::empty(),
             first: (first + left_count) as u32,
             count: (count - left_count) as u32,
+            parent: node_idx as u32,
         });
         nodes[node_idx].first = left_child as u32;
         nodes[node_idx].count = 0;
@@ -1555,6 +2020,9 @@ impl AssemblyBvh {
                     let Some(leaf) = self.tlas_leaves.get(leaf_idx) else {
                         continue;
                     };
+                    if leaf.hidden {
+                        continue;
+                    }
                     if leaf
                         .world_aabb_f64
                         .intersect_ray_rel_f64(
