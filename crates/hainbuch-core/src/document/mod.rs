@@ -1870,6 +1870,30 @@ impl PartDocument {
         removed
     }
 
+    /// Verifies that all physical floating-point fields (`f64` and `f32`, including features,
+    /// sketches, saved camera views, signatures, and PMI) and resolvable global parameter
+    /// expressions are strictly finite (`!NaN`, `!±Infinity`, rejecting `f32` overflows like `3.5e38`).
+    pub fn validate_finite_fields(&self) -> Result<(), CoreError> {
+        crate::project::validate_finite_floats(self, ".hcad Dokument")?;
+        let (_, param_errors) = resolve_parameters(&self.parameters);
+        for (name, err) in param_errors {
+            if let crate::params::ParamError::NonFinite(expr) = err {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Globaler Parameter '{name}' ('{expr}') liefert einen nicht-finiten Wert (NaN/Infinity)."
+                )));
+            }
+        }
+        let (_, base_errors) = resolve_parameters(&self.config_baseline_parameters);
+        for (name, err) in base_errors {
+            if let crate::params::ParamError::NonFinite(expr) = err {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Basis-Parameter '{name}' ('{expr}') liefert einen nicht-finiten Wert (NaN/Infinity)."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
         self.save_to_file_with_evidence(path, None)
     }
@@ -1880,11 +1904,13 @@ impl PartDocument {
     ///
     /// Because `PartDocument` itself holds zero persisted evidence fields, `ContentHash::from_json(&doc)`
     /// and `RebuildCache` keys remain 100% bit-identical with or without persisted evidence
-    /// (zero self-invalidation cycle!). Fails closed if `envelope` fails cryptographic verification.
+    /// (zero self-invalidation cycle!). Fails closed if any float field is non-finite or if
+    /// `envelope` fails cryptographic verification.
     pub fn to_json_string_with_evidence(
         &self,
         envelope: Option<&crate::evidence::PersistedEvidenceEnvelope>,
     ) -> Result<String, CoreError> {
+        self.validate_finite_fields()?;
         let mut out = self.clone();
         out.schema_version = CURRENT_SCHEMA_VERSION;
         let doc_json = serde_json::to_string_pretty(&out)?;
@@ -1908,7 +1934,9 @@ impl PartDocument {
         ))
     }
 
-    /// Atomically saves this `PartDocument` to `path`, optionally embedding a sealed out-of-band
+    /// Atomically and durably saves this `PartDocument` to `path` using the shared `project.rs`
+    /// `dirfd`-pinned `create_new` + `fsync` + target-symlink-rejection + durable backup/rollback
+    /// pipeline, optionally embedding a sealed out-of-band
     /// [`crate::evidence::PersistedEvidenceEnvelope`] without altering `PartDocument`'s `ContentHash`.
     pub fn save_to_file_with_evidence(
         &self,
@@ -1916,44 +1944,71 @@ impl PartDocument {
         envelope: Option<&crate::evidence::PersistedEvidenceEnvelope>,
     ) -> Result<(), CoreError> {
         let json = self.to_json_string_with_evidence(envelope)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("part");
-        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, json)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(())
+        crate::project::save_file_atomic_durable(path, json.as_bytes(), ".hcad Dokument")
     }
 
+    /// Fault-injection seam for deterministic testing of `.hcad` atomic save, backup, and rollback
+    /// under simulated I/O failures. Production callers MUST use [`Self::save_to_file`] or
+    /// [`Self::save_to_file_with_evidence`].
+    #[doc(hidden)]
+    pub fn save_to_file_with_evidence_and_faults(
+        &self,
+        path: &Path,
+        envelope: Option<&crate::evidence::PersistedEvidenceEnvelope>,
+        faults: &crate::project::SaveIoFaultPlan,
+    ) -> Result<(), CoreError> {
+        let json = self.to_json_string_with_evidence(envelope)?;
+        crate::project::save_file_atomic_durable_with_faults(
+            path,
+            json.as_bytes(),
+            ".hcad Dokument",
+            Some(faults),
+        )
+    }
+
+    /// Loads a `.hcad` file through the bounded regular-file reader (rejecting symlinks, FIFOs,
+    /// directories, devices, oversized files, duplicate JSON keys, and non-finite floats).
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
-        let json = std::fs::read_to_string(path)?;
+        let json = crate::project::read_regular_text_bounded(
+            path,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            ".hcad Dokument",
+        )?;
         Self::from_json_str(&json)
     }
 
     /// Loads a `.hcad` file together with its optional out-of-band
-    /// [`crate::evidence::PersistedEvidenceEnvelope`]. Rejects corrupt or tampered envelopes
-    /// strictly fail-closed (`Err(CoreError::InvalidDocument)`).
+    /// [`crate::evidence::PersistedEvidenceEnvelope`] through the bounded regular-file reader.
+    /// Rejects symlinks, FIFOs, oversized files, duplicate JSON keys, non-finite floats, and
+    /// corrupt or tampered envelopes strictly fail-closed (`Err(CoreError::InvalidDocument)`).
     pub fn load_from_file_with_evidence(
         path: &Path,
     ) -> Result<(Self, Option<crate::evidence::PersistedEvidenceEnvelope>), CoreError> {
-        let json = std::fs::read_to_string(path)?;
+        let json = crate::project::read_regular_text_bounded(
+            path,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            ".hcad Dokument",
+        )?;
         Self::from_json_str_with_evidence(&json)
     }
 
     /// Parses a `.hcad` JSON string together with its optional out-of-band
-    /// [`crate::evidence::PersistedEvidenceEnvelope`], using 0-ULP bit-exact float parsing for the
-    /// evidence envelope and rejecting tampered/corrupt envelopes fail-closed.
+    /// [`crate::evidence::PersistedEvidenceEnvelope`], enforcing strict RFC 8259 + recursive
+    /// duplicate-key validation, direct 0-ULP `f64`/`f32` deserialization for v2 documents, and
+    /// fail-closed rejection of tampered/corrupt envelopes.
     pub fn from_json_str_with_evidence(
         s: &str,
     ) -> Result<(Self, Option<crate::evidence::PersistedEvidenceEnvelope>), CoreError> {
+        crate::evidence::validate_strict_json_str(
+            s,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            crate::evidence::MAX_STRICT_JSON_DEPTH,
+        )
+        .map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiges .hcad JSON (RFC 8259 / Duplikat- oder Strukturpruefung): {e}"
+            ))
+        })?;
         let (doc_json, raw_env) =
             crate::evidence::extract_hcad_evidence_envelope_json(s).map_err(|e| {
                 CoreError::InvalidDocument(format!(
@@ -1961,7 +2016,7 @@ impl PartDocument {
                     crate::evidence::HCAD_EVIDENCE_ENVELOPE_KEY
                 ))
             })?;
-        let doc = Self::from_json_str(&doc_json)?;
+        let doc = Self::from_validated_json_str(&doc_json)?;
         let envelope = match raw_env {
             None => None,
             Some(env_raw) => {
@@ -1984,15 +2039,40 @@ impl PartDocument {
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
-        Self::from_json_value(serde_json::from_str(s)?)
+        crate::evidence::validate_strict_json_str(
+            s,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            crate::evidence::MAX_STRICT_JSON_DEPTH,
+        )
+        .map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiges .hcad JSON (RFC 8259 / Duplikat- oder Strukturpruefung): {e}"
+            ))
+        })?;
+        Self::from_validated_json_str(s)
     }
 
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, CoreError> {
-        Self::from_json_value(serde_json::from_slice(bytes)?)
+        if bytes.len() > crate::project::MAX_DOCUMENT_JSON_BYTES {
+            return Err(CoreError::InvalidDocument(format!(
+                ".hcad Dokument ueberschreitet die zulaessige Dateigroesse ({} > {} Bytes)",
+                bytes.len(),
+                crate::project::MAX_DOCUMENT_JSON_BYTES
+            )));
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| CoreError::InvalidDocument(format!("Ungueltiges UTF-8 in .hcad: {e}")))?;
+        Self::from_json_str(s)
     }
 
-    fn from_json_value(mut val: serde_json::Value) -> Result<Self, CoreError> {
-        let version = match val.get("schema_version") {
+    fn from_validated_json_str(s: &str) -> Result<Self, CoreError> {
+        #[derive(Deserialize)]
+        struct SchemaVersionProbe {
+            #[serde(default)]
+            schema_version: Option<serde_json::Value>,
+        }
+        let probe: SchemaVersionProbe = serde_json::from_str(s)?;
+        let version = match probe.schema_version {
             None | Some(serde_json::Value::Null) => 1,
             Some(v) => v
                 .as_u64()
@@ -2006,9 +2086,18 @@ impl PartDocument {
                 supported: CURRENT_SCHEMA_VERSION,
             });
         }
-        Self::migrate_value(&mut val, version);
-        let mut doc: Self = serde_json::from_value(val)?;
+        let mut doc: Self = if version == CURRENT_SCHEMA_VERSION {
+            // Direct typed deserialization for v2 (NEVER routed through `serde_json::Value`),
+            // guaranteeing exact 0-ULP round-trip for BOTH `f64` and `f32` fields.
+            serde_json::from_str(s)?
+        } else {
+            // Legacy schema v1 migration only.
+            let mut val: serde_json::Value = serde_json::from_str(s)?;
+            Self::migrate_value(&mut val, version);
+            serde_json::from_value(val)?
+        };
         doc.repair_ids()?;
+        doc.validate_finite_fields()?;
         Ok(doc)
     }
 

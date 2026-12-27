@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_PACKAGE_VERSION: u32 = 1;
+/// Maximum JSON document size accepted when loading `.hcad` or `.hcasm` files (128 MiB).
+pub const MAX_DOCUMENT_JSON_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum total uncompressed payload allowed across all entries in a `.hcproj` ZIP archive (128 MiB).
 pub const MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum uncompressed size allowed for a single entry in a `.hcproj` ZIP archive (128 MiB).
@@ -131,12 +133,7 @@ impl ProjectPackage {
 
     /// Returns the deterministic sibling backup path used during crash-safe replacement of `path`.
     pub fn backup_path_for(path: &Path) -> PathBuf {
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("project");
-        path.with_file_name(format!(".{stem}.bak"))
+        backup_path_for_file(path)
     }
 
     /// Saves a self-contained portable `.hcproj` ZIP archive, embedding raw bytes of every
@@ -149,10 +146,17 @@ impl ProjectPackage {
     /// on Unix) so pre-planted `.tmp` symlinks cannot redirect writes and mid-write failures never
     /// corrupt an existing `.hcproj` archive.
     pub fn save_hcproj(&self, path: &Path) -> Result<ProjectManifest, CoreError> {
-        let stem = validate_hcproj_target_stem(path)?;
-        preflight_check_save_target_not_symlink(path, stem)?;
+        let stem = validate_target_stem(path, ".hcproj")?;
+        preflight_check_save_target_not_symlink_labeled(path, stem, ".hcproj")?;
         let (manifest, zip_bytes) = self.build_hcproj_zip_bytes()?;
-        atomic_write_hcproj_with_backup(path, stem, &zip_bytes)?;
+        atomic_write_file_with_backup_impl(
+            path,
+            stem,
+            &zip_bytes,
+            ".hcproj",
+            Some("wiederherstellbar mit ProjectPackage::recover_and_open_hcproj"),
+            None,
+        )?;
         Ok(manifest)
     }
 
@@ -165,10 +169,17 @@ impl ProjectPackage {
         path: &Path,
         faults: &SaveIoFaultPlan,
     ) -> Result<ProjectManifest, CoreError> {
-        let stem = validate_hcproj_target_stem(path)?;
-        preflight_check_save_target_not_symlink(path, stem)?;
+        let stem = validate_target_stem(path, ".hcproj")?;
+        preflight_check_save_target_not_symlink_labeled(path, stem, ".hcproj")?;
         let (manifest, zip_bytes) = self.build_hcproj_zip_bytes()?;
-        atomic_write_hcproj_with_backup_with_faults(path, stem, &zip_bytes, faults)?;
+        atomic_write_file_with_backup_impl(
+            path,
+            stem,
+            &zip_bytes,
+            ".hcproj",
+            Some("wiederherstellbar mit ProjectPackage::recover_and_open_hcproj"),
+            Some(faults),
+        )?;
         Ok(manifest)
     }
 
@@ -177,6 +188,8 @@ impl ProjectPackage {
         let mut inventory: BTreeMap<String, String> = BTreeMap::new();
 
         let mut portable_part = self.part.clone();
+        portable_part.schema_version = crate::CURRENT_SCHEMA_VERSION;
+        validate_finite_floats(&portable_part, ".hcproj Bauteil")?;
         let mut used_import_names: BTreeMap<String, usize> = BTreeMap::new();
 
         embed_part_steps(
@@ -204,6 +217,7 @@ impl ProjectPackage {
 
         let assembly_entry = if let Some(ref asm) = self.assembly {
             let mut portable_asm = asm.clone();
+            portable_asm.validate()?;
             embed_assembly_steps(
                 &mut portable_asm,
                 &mut used_import_names,
@@ -420,7 +434,7 @@ impl ProjectPackage {
         // Validate and extract into extract_dir before mutating primary path on disk.
         extract_hcproj_archive_safe(extract_dir, &validated.imports_to_extract)?;
 
-        let stem = validate_hcproj_target_stem(path)?;
+        let stem = validate_target_stem(path, ".hcproj")?;
         atomic_write_file_durable(path, stem, &backup_raw)?;
         let removed_stale_backup = remove_stale_backup_if_regular(path);
         let cleaned_temp_files = cleanup_stale_sibling_temps(path);
@@ -679,7 +693,7 @@ mod unix_dirfd {
     fn try_open_macos_root_system_prefix(
         root_fd: BorrowedFd<'_>,
         seg: &OsStr,
-    ) -> io::Result<Option<OwnedFd>> {
+    ) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
         let (expected_rel, expected_abs): (&[u8], &[u8]) = match seg.as_bytes() {
             b"tmp" => (b"private/tmp", b"/private/tmp"),
             b"var" => (b"private/var", b"/private/var"),
@@ -693,23 +707,32 @@ mod unix_dirfd {
         // Step through `private` and `<seg>` strictly with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
         let private_fd = open_subdir_nofollow_os(root_fd, OsStr::new("private"))?;
         let sub_fd = open_subdir_nofollow_os(private_fd.as_fd(), seg)?;
-        Ok(Some(sub_fd))
+        Ok(Some((private_fd, sub_fd)))
     }
 
-    fn collect_absolute_normal_segments(path: &Path) -> io::Result<Vec<OsString>> {
+    enum WalkComp {
+        Normal(OsString),
+        ParentDir,
+    }
+
+    fn collect_absolute_walk_components(
+        path: &Path,
+        allow_parent_dir: bool,
+    ) -> io::Result<Vec<WalkComp>> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
             std::env::current_dir()?.join(path)
         };
-        let mut segments = Vec::new();
+        let mut comps = Vec::new();
         for comp in abs.components() {
             match comp {
                 Component::RootDir | Component::CurDir => {}
                 Component::Normal(seg) => {
                     let _ = cstr_single_segment_os(seg)?;
-                    segments.push(seg.to_os_string());
+                    comps.push(WalkComp::Normal(seg.to_os_string()));
                 }
+                Component::ParentDir if allow_parent_dir => comps.push(WalkComp::ParentDir),
                 Component::ParentDir | Component::Prefix(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -721,21 +744,36 @@ mod unix_dirfd {
                 }
             }
         }
-        Ok(segments)
+        Ok(comps)
     }
 
-    fn step_existing_dir_component(
-        cur_fd: BorrowedFd<'_>,
-        seg: &OsStr,
-        depth: usize,
-    ) -> io::Result<OwnedFd> {
-        match open_subdir_nofollow_os(cur_fd, seg) {
-            Ok(next_fd) => Ok(next_fd),
+    fn step_existing_dir_stack(stack: &mut Vec<OwnedFd>, seg: &OsStr) -> io::Result<()> {
+        let depth = stack.len().saturating_sub(1);
+        let top_res = match stack.last() {
+            Some(fd) => open_subdir_nofollow_os(fd.as_fd(), seg),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty dirfd stack",
+                ));
+            }
+        };
+        match top_res {
+            Ok(next_fd) => {
+                stack.push(next_fd);
+                Ok(())
+            }
             Err(err) => {
                 #[cfg(target_os = "macos")]
                 if depth == 0 && is_eloop(&err) {
-                    if let Some(sys_fd) = try_open_macos_root_system_prefix(cur_fd, seg)? {
-                        return Ok(sys_fd);
+                    let macos_res = match stack.last() {
+                        Some(fd) => try_open_macos_root_system_prefix(fd.as_fd(), seg)?,
+                        None => None,
+                    };
+                    if let Some((private_fd, sub_fd)) = macos_res {
+                        stack.push(private_fd);
+                        stack.push(sub_fd);
+                        return Ok(());
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -748,32 +786,107 @@ mod unix_dirfd {
     /// Walks `path` component-by-component from `/` using
     /// `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
     /// Respects only exact verified macOS `/tmp -> private/tmp`, `/var -> private/var`,
-    /// `/etc -> private/etc` top-level symlinks and NEVER follows symlinks anywhere else.
+    /// `/etc -> private/etc` top-level symlinks, NEVER follows symlinks anywhere else, and
+    /// strictly rejects `..` (`ParentDir`) components.
     pub(super) fn open_dir_pinned_root(path: &Path) -> io::Result<OwnedFd> {
-        let segments = collect_absolute_normal_segments(path)?;
-        let mut cur_fd = open_fs_root()?;
-        for (depth, seg) in segments.iter().enumerate() {
-            cur_fd = step_existing_dir_component(cur_fd.as_fd(), seg.as_os_str(), depth)?;
+        open_dir_pinned_root_impl(path, false)
+    }
+
+    /// Variant of [`open_dir_pinned_root`] for caller-supplied document file paths (e.g.
+    /// `<crate>/../../examples/file.hcad`): still opens EVERY directory component before `..` with
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (so `symlink/../x` fails closed with
+    /// `ELOOP`) and pops `..` strictly from the verified non-symlink `dirfd` stack.
+    pub(super) fn open_dir_pinned_root_allow_parent(path: &Path) -> io::Result<OwnedFd> {
+        open_dir_pinned_root_impl(path, true)
+    }
+
+    fn open_dir_pinned_root_impl(path: &Path, allow_parent_dir: bool) -> io::Result<OwnedFd> {
+        let comps = collect_absolute_walk_components(path, allow_parent_dir)?;
+        let mut stack = vec![open_fs_root()?];
+        for comp in &comps {
+            match comp {
+                WalkComp::Normal(seg) => step_existing_dir_stack(&mut stack, seg.as_os_str())?,
+                WalkComp::ParentDir => {
+                    if stack.len() > 1 {
+                        let _ = stack.pop();
+                    }
+                }
+            }
         }
-        Ok(cur_fd)
+        stack.pop().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty dirfd stack after root walk",
+            )
+        })
     }
 
     /// Walks `path` component-by-component from `/` until either all segments are opened or the
     /// first `NotFound` component is reached, returning `(deepest_existing_fd, missing_segments)`.
-    /// Any symlink (`ELOOP`) or non-directory (`ENOTDIR`) encountered fails closed immediately
-    /// without mutating disk.
+    /// Strictly rejects symlinks (`ELOOP`), non-directories (`ENOTDIR`), and `..` components.
     pub(super) fn walk_existing_prefix_pinned(path: &Path) -> io::Result<(OwnedFd, Vec<OsString>)> {
-        let segments = collect_absolute_normal_segments(path)?;
-        let mut cur_fd = open_fs_root()?;
-        for (depth, seg) in segments.iter().enumerate() {
-            match step_existing_dir_component(cur_fd.as_fd(), seg.as_os_str(), depth) {
-                Ok(next_fd) => cur_fd = next_fd,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok((cur_fd, segments[depth..].to_vec()));
+        walk_existing_prefix_pinned_impl(path, false)
+    }
+
+    /// Caller-supplied document path variant of [`walk_existing_prefix_pinned`] allowing `..`
+    /// strictly over already-verified non-symlink directories (rejecting `symlink/../x` with
+    /// `ELOOP` and `nonexistent/../x` with `InvalidInput`).
+    pub(super) fn walk_existing_prefix_pinned_allow_parent(
+        path: &Path,
+    ) -> io::Result<(OwnedFd, Vec<OsString>)> {
+        walk_existing_prefix_pinned_impl(path, true)
+    }
+
+    fn walk_existing_prefix_pinned_impl(
+        path: &Path,
+        allow_parent_dir: bool,
+    ) -> io::Result<(OwnedFd, Vec<OsString>)> {
+        let comps = collect_absolute_walk_components(path, allow_parent_dir)?;
+        let mut stack = vec![open_fs_root()?];
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                WalkComp::Normal(seg) => match step_existing_dir_stack(&mut stack, seg.as_os_str())
+                {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let mut missing = Vec::with_capacity(comps.len().saturating_sub(idx));
+                        for rem in &comps[idx..] {
+                            match rem {
+                                WalkComp::Normal(s) => missing.push(s.clone()),
+                                WalkComp::ParentDir => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "parent '..' traversal over non-existent directory rejected: '{}'",
+                                            path.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let cur_fd = stack.pop().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "empty dirfd stack after prefix walk",
+                            )
+                        })?;
+                        return Ok((cur_fd, missing));
+                    }
+                    Err(e) => return Err(e),
+                },
+                WalkComp::ParentDir => {
+                    if stack.len() > 1 {
+                        let _ = stack.pop();
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
+        let cur_fd = stack.pop().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty dirfd stack after prefix walk",
+            )
+        })?;
         Ok((cur_fd, Vec::new()))
     }
 
@@ -946,13 +1059,38 @@ enum TargetPresence {
     RegularFile,
 }
 
-fn validate_hcproj_target_stem(path: &Path) -> Result<&str, CoreError> {
+/// Returns the deterministic sibling backup path (`.<filename>.bak`) used during crash-safe
+/// replacement of `path` (`.hcproj`, `.hcad`, `.hcasm`).
+pub fn backup_path_for_file(path: &Path) -> PathBuf {
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    path.with_file_name(format!(".{stem}.bak"))
+}
+
+/// Inspects whether a verified regular, non-symlink sibling recovery backup exists at
+/// [`backup_path_for_file(path)`] (for crash-recovery checks after an interrupted save).
+/// Rejects symlinks or non-regular files at the backup path fail-closed.
+pub fn inspect_preserved_backup_file(
+    path: &Path,
+    context_label: &str,
+) -> Result<Option<PathBuf>, CoreError> {
+    let bak = backup_path_for_file(path);
+    match inspect_existing_regular_target(&bak, &format!("{context_label} Sicherung"))? {
+        TargetPresence::Missing => Ok(None),
+        TargetPresence::RegularFile => Ok(Some(bak)),
+    }
+}
+
+fn validate_target_stem<'a>(path: &'a Path, context_label: &str) -> Result<&'a str, CoreError> {
     path.file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or_else(|| {
             CoreError::InvalidDocument(format!(
-                "Ungueltiger .hcproj Zielpfad ohne Dateinamen: '{}'",
+                "Ungueltiger {context_label} Zielpfad ohne Dateinamen: '{}'",
                 path.display()
             ))
         })
@@ -993,7 +1131,7 @@ fn sync_dir_fd_strict_io(dir_fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result
 fn ensure_dir_pinned_root(path: &Path, label: &str) -> Result<std::os::fd::OwnedFd, CoreError> {
     use std::os::fd::AsFd;
     let display = path.display().to_string();
-    let (mut cur_fd, missing) = unix_dirfd::walk_existing_prefix_pinned(path)
+    let (mut cur_fd, missing) = unix_dirfd::walk_existing_prefix_pinned_allow_parent(path)
         .map_err(|e| map_dirfd_err(e, label, &display))?;
     for seg in &missing {
         let seg_str = seg.to_string_lossy();
@@ -1028,14 +1166,19 @@ fn verify_target_not_symlink_in_dir(
     }
 }
 
-fn preflight_check_save_target_not_symlink(path: &Path, stem: &str) -> Result<(), CoreError> {
+fn preflight_check_save_target_not_symlink_labeled(
+    path: &Path,
+    stem: &str,
+    context_label: &str,
+) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
         let parent = parent_dir_for(path);
         let parent_display = parent.display().to_string();
-        let (parent_fd, missing) = unix_dirfd::walk_existing_prefix_pinned(parent)
-            .map_err(|e| map_dirfd_err(e, ".hcproj Zielverzeichnis", &parent_display))?;
+        let dir_label = format!("{context_label} Zielverzeichnis");
+        let (parent_fd, missing) = unix_dirfd::walk_existing_prefix_pinned_allow_parent(parent)
+            .map_err(|e| map_dirfd_err(e, &dir_label, &parent_display))?;
         if !missing.is_empty() {
             return Ok(());
         }
@@ -1043,13 +1186,13 @@ fn preflight_check_save_target_not_symlink(path: &Path, stem: &str) -> Result<()
             Ok((_, _, mode, _)) => {
                 if unix_dirfd::mode_is_symlink(mode) {
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
+                        "{context_label} Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
                         path.display()
                     )));
                 }
                 if !unix_dirfd::mode_is_reg(mode) {
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
+                        "{context_label} Speicherziel ist keine regulaere Datei: '{}'",
                         path.display()
                     )));
                 }
@@ -1066,13 +1209,13 @@ fn preflight_check_save_target_not_symlink(path: &Path, stem: &str) -> Result<()
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
+                        "{context_label} Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
                         path.display()
                     )));
                 }
                 if !meta.file_type().is_file() {
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
+                        "{context_label} Speicherziel ist keine regulaere Datei: '{}'",
                         path.display()
                     )));
                 }
@@ -1095,7 +1238,7 @@ fn inspect_existing_regular_target(path: &Path, label: &str) -> Result<TargetPre
             )));
         };
         let parent = parent_dir_for(path);
-        let parent_fd = match unix_dirfd::open_dir_pinned_root(parent) {
+        let parent_fd = match unix_dirfd::open_dir_pinned_root_allow_parent(parent) {
             Ok(fd) => fd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(TargetPresence::Missing)
@@ -1735,13 +1878,16 @@ fn replace_file_no_backup(src_tmp: &Path, dest: &Path, parent: &Path) -> Result<
 /// Commits `tmp_path` onto `dest` with optional pre-staged durable `backup_path`, enforcing the
 /// guaranteed preservation invariant: `backup_path` is removed ONLY after `dest` is either
 /// durably committed (`Committed`) or independently verified intact (`FailedPrimaryIntact`).
-fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
+fn finalize_file_replace_with_ops<O: FileReplaceOps>(
     tmp_path: &Path,
     dest: &Path,
     parent: &Path,
     backup_path: Option<&Path>,
+    context_label: &str,
+    recovery_hint: Option<&str>,
     ops: &mut O,
 ) -> Result<(), CoreError> {
+    let hint_suffix = recovery_hint.map_or_else(String::new, |h| format!(" ({h})"));
     match replace_file_with_ops(tmp_path, dest, parent, backup_path, ops) {
         ReplaceOutcome::Committed => {
             if let Some(bak) = backup_path {
@@ -1766,7 +1912,7 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
                         Ok(false) => {
                             let _ = ops.sync_dir(parent);
                             return Err(CoreError::InvalidDocument(format!(
-                                ".hcproj Ersetzung fehlgeschlagen ({err}); Zielzustand '{}' unverifiziert. Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
+                                "{context_label} Ersetzung fehlgeschlagen ({err}); Zielzustand '{}' unverifiziert. Unveraenderte Sicherung erhalten unter '{}'{hint_suffix}",
                                 dest.display(),
                                 bak.display()
                             )));
@@ -1774,7 +1920,7 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
                         Err(probe_err) => {
                             let _ = ops.sync_dir(parent);
                             return Err(CoreError::InvalidDocument(format!(
-                                ".hcproj Ersetzung fehlgeschlagen ({err}); Zielpruefung fuer '{}' fehlgeschlagen ({probe_err}). Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
+                                "{context_label} Ersetzung fehlgeschlagen ({err}); Zielpruefung fuer '{}' fehlgeschlagen ({probe_err}). Unveraenderte Sicherung erhalten unter '{}'{hint_suffix}",
                                 dest.display(),
                                 bak.display()
                             )));
@@ -1793,12 +1939,12 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
             let _ = ops.sync_dir(parent);
             match (preserved_bak, restore_err) {
                 (Some(bak), Some(r_err)) => Err(CoreError::InvalidDocument(format!(
-                    ".hcproj Ersetzung fehlgeschlagen ({primary_err}); Rueckrollung auf '{}' fehlgeschlagen ({r_err}). Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
+                    "{context_label} Ersetzung fehlgeschlagen ({primary_err}); Rueckrollung auf '{}' fehlgeschlagen ({r_err}). Unveraenderte Sicherung erhalten unter '{}'{hint_suffix}",
                     dest.display(),
                     bak.display()
                 ))),
                 (Some(bak), None) => Err(CoreError::InvalidDocument(format!(
-                    ".hcproj Ersetzung fehlgeschlagen ({primary_err}); Zielzustand '{}' unsicher/unverifiziert. Unveraenderte Sicherung erhalten unter '{}' (wiederherstellbar mit ProjectPackage::recover_and_open_hcproj)",
+                    "{context_label} Ersetzung fehlgeschlagen ({primary_err}); Zielzustand '{}' unsicher/unverifiziert. Unveraenderte Sicherung erhalten unter '{}'{hint_suffix}",
                     dest.display(),
                     bak.display()
                 ))),
@@ -1806,6 +1952,50 @@ fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn finalize_hcproj_replace_with_ops<O: FileReplaceOps>(
+    tmp_path: &Path,
+    dest: &Path,
+    parent: &Path,
+    backup_path: Option<&Path>,
+    ops: &mut O,
+) -> Result<(), CoreError> {
+    finalize_file_replace_with_ops(
+        tmp_path,
+        dest,
+        parent,
+        backup_path,
+        ".hcproj",
+        Some("wiederherstellbar mit ProjectPackage::recover_and_open_hcproj"),
+        ops,
+    )
+}
+
+#[cfg(unix)]
+type TargetSaveLockKey = (u64, u64, String);
+#[cfg(not(unix))]
+type TargetSaveLockKey = (PathBuf, String);
+
+/// Weak-referenced per-target commit mutex so concurrent parallel in-process saves to the same
+/// target file still stage exclusive `.tmp` files in parallel without racing on `.bak` creation,
+/// verification, or cleanup. Entries self-prune automatically once no save holds a strong ref.
+fn acquire_target_save_lock(key: TargetSaveLockKey) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<TargetSaveLockKey, Weak<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() >= 128 {
+        guard.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 fn atomic_write_file_durable(path: &Path, stem: &str, bytes: &[u8]) -> Result<(), CoreError> {
@@ -1847,16 +2037,17 @@ fn create_durable_backup_copy_in_dir(
     parent_fd: std::os::fd::BorrowedFd<'_>,
     stem: &str,
     bak_name: &str,
+    context_label: &str,
     faults: Option<&SaveIoFaultPlan>,
 ) -> Result<(), CoreError> {
     use std::os::fd::AsFd;
-    verify_target_not_symlink_in_dir(parent_fd, bak_name, ".hcproj Backup-Pfad")?;
+    let bak_path_label = format!("{context_label} Backup-Pfad");
+    let existing_label = format!("{context_label} Bestandsdatei");
+    let bak_archive_label = format!("{context_label} Backup-Datei");
+    verify_target_not_symlink_in_dir(parent_fd, bak_name, &bak_path_label)?;
 
-    let mut src_file = open_verified_regular_in_dir_os(
-        parent_fd,
-        std::ffi::OsStr::new(stem),
-        ".hcproj Bestandsdatei",
-    )?;
+    let mut src_file =
+        open_verified_regular_in_dir_os(parent_fd, std::ffi::OsStr::new(stem), &existing_label)?;
     let expected_len = src_file.metadata()?.len();
     let (bak_tmp, mut bak_file) = create_exclusive_sibling_in_dir(parent_fd, stem, "bak.tmp")?;
     let copy_res: Result<(), CoreError> = (|| {
@@ -1881,7 +2072,7 @@ fn create_durable_backup_copy_in_dir(
         let _ = unix_dirfd::unlink_in_dir(parent_fd, &bak_tmp);
         return Err(err);
     }
-    if let Err(err) = verify_target_not_symlink_in_dir(parent_fd, bak_name, ".hcproj Backup-Pfad") {
+    if let Err(err) = verify_target_not_symlink_in_dir(parent_fd, bak_name, &bak_path_label) {
         let _ = unix_dirfd::unlink_in_dir(parent_fd, &bak_tmp);
         return Err(err);
     }
@@ -1896,7 +2087,7 @@ fn create_durable_backup_copy_in_dir(
     let verified_bak = open_verified_regular_in_dir_os(
         parent_fd,
         std::ffi::OsStr::new(bak_name),
-        ".hcproj Backup-Archiv",
+        &bak_archive_label,
     )?;
     let verified_len = verified_bak.metadata()?.len();
     if verified_len != expected_len {
@@ -1913,11 +2104,15 @@ fn create_durable_backup_copy(
     backup_path: &Path,
     parent: &Path,
     stem: &str,
+    context_label: &str,
     faults: Option<&SaveIoFaultPlan>,
 ) -> Result<(), CoreError> {
-    verify_target_not_symlink_file(backup_path, ".hcproj Backup-Pfad")?;
+    let bak_path_label = format!("{context_label} Backup-Pfad");
+    let existing_label = format!("{context_label} Bestandsdatei");
+    let bak_archive_label = format!("{context_label} Backup-Datei");
+    verify_target_not_symlink_file(backup_path, &bak_path_label)?;
 
-    let mut src_file = open_verified_regular_file(existing_primary, ".hcproj Bestandsdatei")?;
+    let mut src_file = open_verified_regular_file(existing_primary, &existing_label)?;
     let expected_len = src_file.metadata()?.len();
     let (bak_tmp, mut bak_file) = create_exclusive_sibling_file(parent, stem, "bak.tmp")?;
     let copy_res: Result<(), CoreError> = (|| {
@@ -1942,12 +2137,12 @@ fn create_durable_backup_copy(
         let _ = std::fs::remove_file(&bak_tmp);
         return Err(err);
     }
-    if let Err(err) = verify_target_not_symlink_file(backup_path, ".hcproj Backup-Pfad") {
+    if let Err(err) = verify_target_not_symlink_file(backup_path, &bak_path_label) {
         let _ = std::fs::remove_file(&bak_tmp);
         return Err(err);
     }
     replace_file_no_backup(&bak_tmp, backup_path, parent)?;
-    let verified_bak = open_verified_regular_file(backup_path, ".hcproj Backup-Archiv")?;
+    let verified_bak = open_verified_regular_file(backup_path, &bak_archive_label)?;
     let verified_len = verified_bak.metadata()?.len();
     if verified_len != expected_len {
         return Err(CoreError::Io(std::io::Error::other(format!(
@@ -1957,51 +2152,82 @@ fn create_durable_backup_copy(
     Ok(())
 }
 
-fn atomic_write_hcproj_with_backup(
+/// Durably and atomically writes `bytes` to `path` for `.hcad`, `.hcasm`, or general CAD documents:
+/// - Rejects symlinks, directories, FIFOs, and non-regular targets fail-closed before staging.
+/// - Uses Unix `dirfd`-pinned `openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)` exclusive sibling
+///   staging with SplitMix64 nonces (immune to pre-planted `.tmp` collisions/symlinks).
+/// - Flushes and `fsync`s the staged file before touching the target.
+/// - Stages a verified durable sibling backup (`.<name>.bak`) whenever `path` already exists,
+///   replaces atomically via `renameat` + parent directory `fsync`, cleans up `.bak` ONLY after
+///   commit or independent primary verification, and preserves `.bak` on unrecoverable double
+///   failure or uncertain durability.
+pub fn save_file_atomic_durable(
     path: &Path,
-    stem: &str,
-    zip_bytes: &[u8],
+    bytes: &[u8],
+    context_label: &str,
 ) -> Result<(), CoreError> {
-    atomic_write_hcproj_with_backup_impl(path, stem, zip_bytes, None)
+    save_file_atomic_durable_with_faults(path, bytes, context_label, None)
 }
 
-fn atomic_write_hcproj_with_backup_with_faults(
+/// Fault-injection seam for deterministic testing of [`save_file_atomic_durable`] on `.hcad` and
+/// `.hcasm` documents (including simulated Windows delete-before-rename rollback on macOS/Linux).
+/// Production callers MUST use [`save_file_atomic_durable`].
+#[doc(hidden)]
+pub fn save_file_atomic_durable_with_faults(
     path: &Path,
-    stem: &str,
-    zip_bytes: &[u8],
-    faults: &SaveIoFaultPlan,
+    bytes: &[u8],
+    context_label: &str,
+    faults: Option<&SaveIoFaultPlan>,
 ) -> Result<(), CoreError> {
-    atomic_write_hcproj_with_backup_impl(path, stem, zip_bytes, Some(faults))
+    let stem = validate_target_stem(path, context_label)?;
+    preflight_check_save_target_not_symlink_labeled(path, stem, context_label)?;
+    atomic_write_file_with_backup_impl(
+        path,
+        stem,
+        bytes,
+        context_label,
+        Some("Sicherung zur manuellen Wiederherstellung erhalten"),
+        faults,
+    )
 }
 
-fn atomic_write_hcproj_with_backup_impl(
+fn atomic_write_file_with_backup_impl(
     path: &Path,
     stem: &str,
-    zip_bytes: &[u8],
+    payload_bytes: &[u8],
+    context_label: &str,
+    recovery_hint: Option<&str>,
     faults: Option<&SaveIoFaultPlan>,
 ) -> Result<(), CoreError> {
     let parent = parent_dir_for(path);
-    let backup_path = ProjectPackage::backup_path_for(path);
+    let backup_path = backup_path_for_file(path);
+    let dir_label = format!("{context_label} Zielverzeichnis");
 
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
         // Pin parent directory as a real OwnedFd on Unix so EVERY staging, backup, rename,
         // unlink, metadata check, and fsync syscall operates strictly on this directory inode.
-        let parent_fd = ensure_dir_pinned_root(parent, ".hcproj Zielverzeichnis")?;
+        let parent_fd = ensure_dir_pinned_root(parent, &dir_label)?;
         let (parent_dev, parent_ino, parent_mode) = unix_dirfd::fstat_fd(parent_fd.as_fd())?;
         if !unix_dirfd::mode_is_dir(parent_mode) {
             return Err(CoreError::InvalidDocument(format!(
-                ".hcproj Zielverzeichnis ist kein Verzeichnis: '{}'",
+                "{context_label} Zielverzeichnis ist kein Verzeichnis: '{}'",
                 parent.display()
             )));
         }
 
-        // 1. Write and durably fsync the new archive into an exclusive sibling temp file via dirfd.
+        // 1. Write and durably fsync the new file into an exclusive sibling temp file via dirfd
+        //    (runs outside the commit lock so parallel saves exercise concurrent O_EXCL staging).
         let tmp_name =
-            write_and_sync_exclusive_in_dir(parent_fd.as_fd(), stem, "tmp", zip_bytes, faults)?;
+            write_and_sync_exclusive_in_dir(parent_fd.as_fd(), stem, "tmp", payload_bytes, faults)?;
         let tmp_path = parent.join(&tmp_name);
         let bak_name = format!(".{stem}.bak");
+
+        // Serialize backup + atomic replace per `(parent_dev, parent_ino, stem)` in-process so
+        // concurrent parallel saves to the same file never race on `.bak` verification/cleanup.
+        let target_lock = acquire_target_save_lock((parent_dev, parent_ino, stem.to_string()));
+        let _commit_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // 2. If a primary file already exists in `parent_fd`, stage a durable verified backup.
         let created_backup = match unix_dirfd::fstatat_nofollow_in_dir(parent_fd.as_fd(), stem) {
@@ -2009,13 +2235,17 @@ fn atomic_write_hcproj_with_backup_impl(
                 if unix_dirfd::mode_is_symlink(mode) || !unix_dirfd::mode_is_reg(mode) {
                     let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
+                        "{context_label} Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
                         path.display()
                     )));
                 }
-                if let Err(err) =
-                    create_durable_backup_copy_in_dir(parent_fd.as_fd(), stem, &bak_name, faults)
-                {
+                if let Err(err) = create_durable_backup_copy_in_dir(
+                    parent_fd.as_fd(),
+                    stem,
+                    &bak_name,
+                    context_label,
+                    faults,
+                ) {
                     let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
                     return Err(err);
                 }
@@ -2029,9 +2259,9 @@ fn atomic_write_hcproj_with_backup_impl(
         };
 
         // Re-verify parent directory path still resolves to the pinned `(dev, ino)` before commit.
-        let cur_parent_fd = unix_dirfd::open_dir_pinned_root(parent).map_err(|e| {
+        let cur_parent_fd = unix_dirfd::open_dir_pinned_root_allow_parent(parent).map_err(|e| {
             let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
-            map_dirfd_err(e, ".hcproj Zielverzeichnis", &parent.display().to_string())
+            map_dirfd_err(e, &dir_label, &parent.display().to_string())
         })?;
         let (cur_dev, cur_ino, cur_mode) =
             unix_dirfd::fstat_fd(cur_parent_fd.as_fd()).map_err(|e| {
@@ -2041,7 +2271,7 @@ fn atomic_write_hcproj_with_backup_impl(
         if !unix_dirfd::mode_is_dir(cur_mode) || (cur_dev, cur_ino) != (parent_dev, parent_ino) {
             let _ = unix_dirfd::unlink_in_dir(parent_fd.as_fd(), &tmp_name);
             return Err(CoreError::InvalidDocument(format!(
-                ".hcproj Zielverzeichnis wurde waehrend des Speicherns ausgetauscht: '{}'",
+                "{context_label} Zielverzeichnis wurde waehrend des Speicherns ausgetauscht: '{}'",
                 parent.display()
             )));
         }
@@ -2054,31 +2284,56 @@ fn atomic_write_hcproj_with_backup_impl(
         };
         if let Some(plan) = faults {
             let mut fault_ops = FaultInjectedReplaceOps::new(dirfd_ops, path, plan);
-            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut fault_ops)
+            finalize_file_replace_with_ops(
+                &tmp_path,
+                path,
+                parent,
+                backup_ref,
+                context_label,
+                recovery_hint,
+                &mut fault_ops,
+            )
         } else {
             let mut ops = dirfd_ops;
-            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut ops)
+            finalize_file_replace_with_ops(
+                &tmp_path,
+                path,
+                parent,
+                backup_ref,
+                context_label,
+                recovery_hint,
+                &mut ops,
+            )
         }
     }
 
     #[cfg(not(unix))]
     {
+        let _ = &dir_label;
         if !parent.exists() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", zip_bytes, faults)?;
+        let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", payload_bytes, faults)?;
+        let lock_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let target_lock = acquire_target_save_lock((lock_parent, stem.to_string()));
+        let _commit_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
         let created_backup = match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(CoreError::InvalidDocument(format!(
-                        ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
+                        "{context_label} Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
                         path.display()
                     )));
                 }
-                if let Err(err) =
-                    create_durable_backup_copy(path, &backup_path, parent, stem, faults)
-                {
+                if let Err(err) = create_durable_backup_copy(
+                    path,
+                    &backup_path,
+                    parent,
+                    stem,
+                    context_label,
+                    faults,
+                ) {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(err);
                 }
@@ -2093,10 +2348,26 @@ fn atomic_write_hcproj_with_backup_impl(
         let backup_ref = created_backup.then_some(backup_path.as_path());
         if let Some(plan) = faults {
             let mut fault_ops = FaultInjectedReplaceOps::new(StdFileReplaceOps, path, plan);
-            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut fault_ops)
+            finalize_file_replace_with_ops(
+                &tmp_path,
+                path,
+                parent,
+                backup_ref,
+                context_label,
+                recovery_hint,
+                &mut fault_ops,
+            )
         } else {
             let mut ops = StdFileReplaceOps;
-            finalize_hcproj_replace_with_ops(&tmp_path, path, parent, backup_ref, &mut ops)
+            finalize_file_replace_with_ops(
+                &tmp_path,
+                path,
+                parent,
+                backup_ref,
+                context_label,
+                recovery_hint,
+                &mut ops,
+            )
         }
     }
 }
@@ -2147,7 +2418,7 @@ fn open_verified_regular_in_dir_os(
 ///   `fstatat(..., AT_SYMLINK_NOFOLLOW)`, opens with `openat(..., O_RDONLY | O_NOFOLLOW |
 ///   O_NONBLOCK | O_CLOEXEC)`, and confirms `fstat` `S_IFREG` + `(st_dev, st_ino)` match.
 /// - On non-Unix (Windows): uses `symlink_metadata`, `File::open`, and post-open metadata checks.
-fn open_verified_regular_file(
+pub fn open_verified_regular_file(
     path: &Path,
     context_label: &str,
 ) -> Result<std::fs::File, CoreError> {
@@ -2161,7 +2432,7 @@ fn open_verified_regular_file(
             )));
         };
         let parent = parent_dir_for(path);
-        let parent_fd = unix_dirfd::open_dir_pinned_root(parent)
+        let parent_fd = unix_dirfd::open_dir_pinned_root_allow_parent(parent)
             .map_err(|e| map_dirfd_err(e, context_label, &parent.display().to_string()))?;
         open_verified_regular_in_dir_os(parent_fd.as_fd(), fname, context_label)
     }
@@ -2192,6 +2463,34 @@ fn open_verified_regular_file(
     }
 }
 
+/// Reads an existing regular non-symlink file up to `max_bytes` strictly fail-closed.
+/// Rejects symlinks, Unix FIFOs (without blocking), directories, devices, and files exceeding
+/// `max_bytes` (checked both before allocation and during streaming read).
+pub fn read_regular_file_bounded_checked(
+    path: &Path,
+    max_bytes: usize,
+    context_label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    read_regular_file_bounded(path, max_bytes, context_label)
+}
+
+/// Reads an existing regular non-symlink UTF-8 text file up to `max_bytes` strictly fail-closed.
+/// Rejects symlinks, Unix FIFOs (without blocking), directories, devices, oversized files, and
+/// invalid UTF-8 sequences with actionable error messages.
+pub fn read_regular_text_bounded(
+    path: &Path,
+    max_bytes: usize,
+    context_label: &str,
+) -> Result<String, CoreError> {
+    let bytes = read_regular_file_bounded(path, max_bytes, context_label)?;
+    String::from_utf8(bytes).map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "{context_label} enthaelt ungueltiges UTF-8 ('{}'): {e}",
+            path.display()
+        ))
+    })
+}
+
 fn read_regular_file_bounded(
     path: &Path,
     max_bytes: usize,
@@ -2220,7 +2519,25 @@ fn read_regular_file_bounded(
     Ok(buf)
 }
 
-fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
+/// Exhaustively verifies that every reachable `f32` and `f64` field inside a serializable CAD
+/// document (`PartDocument`, `AssemblyDocument`, embedded sub-structures, sketches, PMI, camera
+/// views, signatures, mates, patterns, configurations) is strictly finite (`!NaN`, `!±Infinity`),
+/// catching `f32` overflows (such as `3.5e38`) as well as in-memory non-finite mutations with zero
+/// heap allocations on the valid path.
+pub(crate) fn validate_finite_floats<T: Serialize>(
+    value: &T,
+    context_label: &str,
+) -> Result<(), CoreError> {
+    crate::evidence::validate_all_floats_finite(value).map_err(|err| {
+        CoreError::InvalidDocument(format!(
+            "{context_label} enthaelt einen nicht-finiten Gleitkommawert ({err})"
+        ))
+    })
+}
+
+/// Removes orphaned regular sibling `.tmp` staging files matching `.<filename>.*.tmp` in `path`'s
+/// parent directory without ever following or removing symlinks.
+pub fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
     let mut cleaned = Vec::new();
     let Some(stem) = path
         .file_name()
@@ -2233,7 +2550,7 @@ fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
     let prefix = format!(".{stem}.");
 
     #[cfg(unix)]
-    let parent_fd = match unix_dirfd::open_dir_pinned_root(parent) {
+    let parent_fd = match unix_dirfd::open_dir_pinned_root_allow_parent(parent) {
         Ok(fd) => fd,
         Err(_) => return cleaned,
     };
@@ -2287,7 +2604,9 @@ fn remove_stale_backup_if_regular(path: &Path) -> bool {
         let Some(bak_name) = backup_path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        let Ok(parent_fd) = unix_dirfd::open_dir_pinned_root(parent_dir_for(&backup_path)) else {
+        let Ok(parent_fd) =
+            unix_dirfd::open_dir_pinned_root_allow_parent(parent_dir_for(&backup_path))
+        else {
             return false;
         };
         if let Ok((_, _, mode, _)) =
@@ -2351,7 +2670,20 @@ fn validate_hcproj_bytes_in_memory(
     let manifest_bytes = files
         .get("manifest.json")
         .ok_or_else(|| CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into()))?;
-    let manifest: ProjectManifest = serde_json::from_slice(manifest_bytes)?;
+    let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|e| {
+        CoreError::InvalidDocument(format!("Ungueltiges UTF-8 in manifest.json: {e}"))
+    })?;
+    crate::evidence::validate_strict_json_str(
+        manifest_str,
+        MAX_ENTRY_BYTES,
+        crate::evidence::MAX_STRICT_JSON_DEPTH,
+    )
+    .map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "Ungueltiges manifest.json (RFC 8259 / Duplikatpruefung): {e}"
+        ))
+    })?;
+    let manifest: ProjectManifest = serde_json::from_str(manifest_str)?;
     if manifest.schema_version == 0 {
         return Err(CoreError::InvalidDocument(
             "Ungueltige .hcproj schema_version 0 (erwartet >= 1)".into(),
@@ -2455,6 +2787,16 @@ fn validate_hcproj_bytes_in_memory(
         })?;
         let s = std::str::from_utf8(b)
             .map_err(|e| CoreError::InvalidDocument(format!("Drawing UTF-8: {e}")))?;
+        crate::evidence::validate_strict_json_str(
+            s,
+            MAX_ENTRY_BYTES,
+            crate::evidence::MAX_STRICT_JSON_DEPTH,
+        )
+        .map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiges Drawing JSON '{d_entry}' (RFC 8259 / Duplikatpruefung): {e}"
+            ))
+        })?;
         let drw = DrawingDocument::from_json_str(s)?;
         if drw.schema_version == 0 {
             return Err(CoreError::InvalidDocument(
@@ -2487,7 +2829,22 @@ fn validate_hcproj_bytes_in_memory(
 
     // Validate and parse optional revisions log strictly in memory.
     let revisions = if let Some(b) = files.get("history/revisions.json") {
-        serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).map_err(|e| {
+        let s = std::str::from_utf8(b).map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiges UTF-8 in 'history/revisions.json': {e}"
+            ))
+        })?;
+        crate::evidence::validate_strict_json_str(
+            s,
+            MAX_ENTRY_BYTES,
+            crate::evidence::MAX_STRICT_JSON_DEPTH,
+        )
+        .map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiger Revisionsverlauf 'history/revisions.json' (RFC 8259 / Duplikatpruefung): {e}"
+            ))
+        })?;
+        serde_json::from_str::<Vec<DrawingRevisionEntry>>(s).map_err(|e| {
             CoreError::InvalidDocument(format!(
                 "Ungueltiger Revisionsverlauf 'history/revisions.json': {e}"
             ))

@@ -39,72 +39,26 @@ fn f32_to_f64_v3(v: [f32; 3]) -> [f64; 3] {
     [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
 }
 
-/// Single `serde_json` serialize -> `Value` parse round-trip matching `PartDocument::save_to_file`
-/// and `PartDocument::load_from_file`.
-fn json_value_roundtrip_f64(v: f64) -> Option<f64> {
-    if !v.is_finite() {
-        return None;
-    }
-    let norm = if v == 0.0 { 0.0 } else { v };
-    let text = serde_json::to_string(&norm).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let parsed = val.as_f64()?;
-    if parsed.is_finite() {
-        Some(if parsed == 0.0 { 0.0 } else { parsed })
-    } else {
-        None
-    }
-}
-
-/// Canonicalizes a finite `f64` to an exact fixed point of `serde_json` (`Value` parse) with
-/// `-0.0` normalized to `+0.0`, guaranteeing bit-identical `.hcad` / `.hcproj` `ContentHash`
-/// round-trips even when `serde_json` is compiled without `float_roundtrip`.
+/// Normalizes IEEE-754 signed zero (`-0.0 -> +0.0`) without perturbing any non-zero finite `f64`.
 ///
-/// - If `v` is already a fixed point (`roundtrip(v).to_bits() == v.to_bits()`), returns `v`
-///   unchanged (`0` ULP drift).
-/// - Otherwise steps to the nearest `serde_json` fixed point (typically `1` ULP, `~1e-10 mm` at
-///   `750 m`). If a rare 2-cycle occurs under approximate decimal parsing, falls back to shorter
-///   decimal precision (14, then 10 significant digits) where `serde_json` parsing is exact.
-fn canonicalize_json_f64(v: f64) -> f64 {
-    if !v.is_finite() {
-        return v;
+/// With workspace `serde_json/float_roundtrip` enabled, every finite `f64` is natively an exact
+/// 0-ULP JSON round-trip fixed point (both direct `f64` and `serde_json::Value`), so no artificial
+/// coordinate rounding or precision-truncation fallback is applied to geometry coordinates.
+#[inline]
+fn normalize_json_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
     }
-    let mut cur = if v == 0.0 { 0.0 } else { v };
-    for _ in 0..4 {
-        let Some(next) = json_value_roundtrip_f64(cur) else {
-            return cur;
-        };
-        if next.to_bits() == cur.to_bits() {
-            return cur;
-        }
-        cur = next;
-    }
-    for formatted in [format!("{cur:.13e}"), format!("{cur:.9e}")] {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&formatted) {
-            if let Some(p) = val.as_f64().filter(|x| x.is_finite()) {
-                let p = if p == 0.0 { 0.0 } else { p };
-                if let Some(rt) = json_value_roundtrip_f64(p) {
-                    if rt.to_bits() == p.to_bits() {
-                        return p;
-                    }
-                    if let Some(rt2) = json_value_roundtrip_f64(rt) {
-                        if rt2.to_bits() == rt.to_bits() {
-                            return rt;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    cur
 }
 
 #[inline]
-fn canonicalize_json_v3(v: [f64; 3]) -> [f64; 3] {
+fn normalize_json_v3(v: [f64; 3]) -> [f64; 3] {
     [
-        canonicalize_json_f64(v[0]),
-        canonicalize_json_f64(v[1]),
-        canonicalize_json_f64(v[2]),
+        normalize_json_f64(v[0]),
+        normalize_json_f64(v[1]),
+        normalize_json_f64(v[2]),
     ]
 }
 
@@ -340,20 +294,20 @@ impl From<&EdgeInfo> for EdgeSignature {
     fn from(e: &EdgeInfo) -> Self {
         let exact_midpoint = e
             .has_exact_midpoint_f64()
-            .then(|| canonicalize_json_v3(e.midpoint_world_f64()));
+            .then(|| normalize_json_v3(e.midpoint_world_f64()));
         let exact_bmin = e
             .bbox_min_f64
             .filter(|b| is_finite_v3(*b))
-            .map(canonicalize_json_v3);
+            .map(normalize_json_v3);
         let exact_bmax = e
             .bbox_max_f64
             .filter(|b| is_finite_v3(*b))
-            .map(canonicalize_json_v3);
+            .map(normalize_json_v3);
         Self {
             midpoint: e.midpoint,
-            length_mm: canonicalize_json_f64(e.length_mm),
+            length_mm: normalize_json_f64(e.length_mm),
             is_circular: e.is_circular,
-            radius_mm: canonicalize_json_f64(e.radius_mm),
+            radius_mm: normalize_json_f64(e.radius_mm),
             curve_type: Some(e.curve_type),
             tangent: Some(e.tangent),
             bbox_min: Some(e.bbox_min),
@@ -544,25 +498,25 @@ impl From<&FaceInfo> for FaceSignature {
     fn from(f: &FaceInfo) -> Self {
         let exact_centroid = f
             .has_exact_centroid_f64()
-            .then(|| canonicalize_json_v3(f.centroid_world_f64()));
+            .then(|| normalize_json_v3(f.centroid_world_f64()));
         let exact_bmin = f
             .bbox_min_f64
             .filter(|b| is_finite_v3(*b))
-            .map(canonicalize_json_v3);
+            .map(normalize_json_v3);
         let exact_bmax = f
             .bbox_max_f64
             .filter(|b| is_finite_v3(*b))
-            .map(canonicalize_json_v3);
+            .map(normalize_json_v3);
         Self {
             centroid: f.centroid,
             normal: f.normal,
             is_planar: f.is_planar,
             is_cylindrical: f.is_cylindrical,
-            radius_mm: canonicalize_json_f64(f.radius_mm),
+            radius_mm: normalize_json_f64(f.radius_mm),
             surface_type: Some(f.surface_type),
             bbox_min: Some(f.bbox_min),
             bbox_max: Some(f.bbox_max),
-            area_mm2: Some(canonicalize_json_f64(f.area_mm2)),
+            area_mm2: Some(normalize_json_f64(f.area_mm2)),
             is_internal: Some(f.is_internal),
             adjacency_hash: f.adjacency_hash,
             centroid_world_f64: exact_centroid,
@@ -1209,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_json_f64_is_exact_serde_fixed_point_across_scales() {
+    fn exact_f64_is_native_0_ulp_serde_fixed_point_across_2010_probes_without_rounding() {
         let samples: Vec<f64> = [
             -0.0,
             0.0,
@@ -1233,9 +1187,10 @@ mod tests {
             }
         }))
         .collect();
+        assert_eq!(samples.len(), 2010);
 
         for x in samples {
-            let c = canonicalize_json_f64(x);
+            let c = normalize_json_f64(x);
             assert!(c.is_finite());
             if x == 0.0 {
                 assert_eq!(
@@ -1243,25 +1198,27 @@ mod tests {
                     0.0_f64.to_bits(),
                     "-0.0 must normalize to +0.0"
                 );
+            } else {
+                // ZERO geometry rounding: every non-zero finite f64 MUST keep its exact bit pattern!
+                assert_eq!(
+                    c.to_bits(),
+                    x.to_bits(),
+                    "normalize_json_f64 must never perturb non-zero geometry coordinate {x:?}"
+                );
             }
-            let rt = json_value_roundtrip_f64(c).expect("roundtrip");
+            let text = serde_json::to_string(&c).expect("ser");
+            let val: serde_json::Value = serde_json::from_str(&text).expect("de value");
+            let rt = val.as_f64().expect("as_f64");
             assert_eq!(
                 rt.to_bits(),
                 c.to_bits(),
-                "canonicalized f64 {c:?} (from {x:?}) is not a serde_json Value fixed point (got {rt:?})"
+                "f64 {c:?} is not a native 0-ULP serde_json Value fixed point (got {rt:?})"
             );
-            let direct: f64 =
-                serde_json::from_str(&serde_json::to_string(&c).expect("ser")).expect("de");
+            let direct: f64 = serde_json::from_str(&text).expect("de direct");
             assert_eq!(
                 direct.to_bits(),
                 c.to_bits(),
-                "canonicalized f64 {c:?} is not a direct serde_json f64 fixed point"
-            );
-            let tol = (x.abs() * 1e-12).max(1e-15);
-            assert!(
-                (c - x).abs() <= tol,
-                "canonicalize_json_f64 drifted too far: x={x:?} c={c:?} diff={}",
-                (c - x).abs()
+                "f64 {c:?} is not a native 0-ULP direct serde_json f64 fixed point"
             );
         }
     }

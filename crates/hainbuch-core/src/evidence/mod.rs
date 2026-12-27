@@ -74,6 +74,7 @@ impl EvidenceId {
 /// Identifies the exact solver/engine implementation, crate version, and OCCT kernel version
 /// that produced an evidence node (bound into cache reuse & node `input_hash` provenance).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SolverIdentity {
     pub name: String,
     pub engine_version: String,
@@ -103,6 +104,7 @@ impl SolverIdentity {
 /// immutable simulation/model uncertainty from calibrated physical test-rig measurement uncertainty
 /// while tracking the GUM (JCGM 100:2008) combined RSS uncertainty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UncertaintyBudget {
     /// Active expanded uncertainty (`model_uncertainty` while simulated; calibrated
     /// `measurement_uncertainty` once physically validated on the real part).
@@ -176,6 +178,7 @@ pub use policy::*;
 
 /// Explicit modeling assumption documented alongside an evidence record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelAssumption {
     pub id: String,
     pub description: String,
@@ -207,6 +210,7 @@ pub enum EvidenceStatus {
 
 /// Typed, provenance-carrying engineering evidence record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineeringEvidence<T> {
     pub id: EvidenceId,
     pub result: T,
@@ -225,6 +229,7 @@ pub struct EngineeringEvidence<T> {
 /// Cryptographic manifest entry binding one full stored computation artifact in
 /// [`EvidenceArtifactStore`] directly into `graph_certificate_sha256` and HMAC signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactManifestEntry {
     pub node_id: String,
     pub input_hash: ContentHash,
@@ -241,6 +246,7 @@ fn default_solver_verdict() -> VerificationVerdict {
 
 /// Serializable, type-erased summary of one node inside [`EngineeringEvidenceGraph`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceNodeRecord {
     pub id: EvidenceId,
     pub input_hash: ContentHash,
@@ -299,6 +305,7 @@ fn default_fem_ledger_capacity() -> usize {
 /// Revision-scoped composite key identifying one structural FEM solve by exact model revision
 /// (`model_hash`) and exact resolved boundary/load/material/mesher provenance (`bc_provenance_sha256`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructuralFemRevisionKey {
     pub model_hash: ContentHash,
     pub bc_provenance_sha256: String,
@@ -306,6 +313,7 @@ pub struct StructuralFemRevisionKey {
 
 /// One verified structural FEM revision archived inside [`StructuralFemRevisionLedger`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructuralFemLedgerEntry {
     pub model_hash: ContentHash,
     pub brep_solid_sha256: String,
@@ -350,10 +358,11 @@ pub struct StructuralFemRevisionStatus {
 /// Bounded LRU revision-keyed ledger preserving verified structural FEM results across parameter
 /// edits, Undo/Redo, and cold `.hcad`/`.hcproj` persistence without overwriting prior revisions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructuralFemRevisionLedger {
     #[serde(default = "default_fem_ledger_capacity")]
     pub max_entries: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_fem_ledger_entries")]
     pub entries: Vec<StructuralFemLedgerEntry>,
 }
 
@@ -579,12 +588,28 @@ pub struct StructuralFemTelemetrySummary {
 /// plus its bounded structural FEM revision ledger entries for `.hcad` (via
 /// [`HCAD_EVIDENCE_ENVELOPE_KEY`]) and `.hcproj` (via [`HCPROJ_EVIDENCE_ENTRY_PATH`]).
 ///
-/// Any 1-byte modification anywhere in the serialized envelope fails closed in [`Self::verify_integrity`].
+/// ## Integrity Model & Forward-Compatibility Policy
+/// - **Canonical semantic payload seal (`envelope_sha256`, `graph_certificate_sha256`, optional
+///   `certificate_hmac_sha256`):** Covers the canonicalized semantic Rust payload produced by
+///   `crate::cache::canonical_serde` (key-sorted JSON with explicit IEEE-754 `-0.0 -> +0.0`
+///   normalization). Any semantic modification to fields, metrics, hashes, or non-zero floats fails
+///   closed in [`Self::verify_integrity`], whereas pure JSON formatting differences (whitespace,
+///   object key ordering, or `-0.0` vs `0.0`) remain semantically equivalent.
+/// - **Raw-byte integrity (`.hcproj` vs `.hcad`):** Exact raw-byte immutability of persisted
+///   `evidence.json` (including whitespace and `-0.0` spelling) is enforced by `.hcproj`'s
+///   `manifest.json` `sha256_inventory`; standalone `.hcad` relies on canonical semantic sealing
+///   paired with strict RFC 8259 pre-validation ([`validate_strict_json_str`]) and recursive
+///   duplicate-key rejection.
+/// - **Zero silent smuggling / forward-compatibility:** All sealed envelope structs enforce
+///   `#[serde(deny_unknown_fields)]` within `schema_version == 1`. Introducing new fields in a
+///   future release requires bumping [`PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION`] rather than
+///   silently discarding unhashed unknown fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedEvidenceEnvelope {
     pub schema_version: u32,
     pub active_graph: EngineeringEvidenceGraph,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_fem_ledger_entries")]
     pub fem_ledger_entries: Vec<StructuralFemLedgerEntry>,
     pub envelope_sha256: String,
 }
@@ -645,9 +670,13 @@ impl PersistedEvidenceEnvelope {
         ContentHash::from_json(&payload).0
     }
 
-    /// Strictly verifies envelope schema version, canonical SHA-256 seal, inner graph certificate
-    /// integrity, ledger capacity & consistency, and every archived FEM entry's Schema v3 integrity.
+    /// Strictly verifies finite physical float values (`f32`/`f64`), envelope schema version,
+    /// canonical SHA-256 seal, inner graph certificate integrity, ledger capacity & consistency,
+    /// and every archived FEM entry's Schema v3 integrity.
     pub fn verify_integrity(&self) -> Result<(), String> {
+        validate_all_floats_finite(self).map_err(|e| {
+            format!("PersistedEvidenceEnvelope enthaelt nicht-endliche Gleitkommawerte: {e}")
+        })?;
         if self.schema_version != PERSISTED_EVIDENCE_ENVELOPE_SCHEMA_VERSION {
             return Err(format!(
                 "Nicht unterstuetzte PersistedEvidenceEnvelope schema_version {} (erwartet {}).",
@@ -748,111 +777,294 @@ impl PersistedEvidenceEnvelope {
         self.to_json_string().map(String::into_bytes)
     }
 
-    /// Parses a [`PersistedEvidenceEnvelope`] from JSON with **0-ULP bit-exact `f64`/`f32` parsing**
-    /// (via Rust `std` exact float parsing, immune to `serde_json` default-feature 1-ULP drift) and
-    /// immediately verifies cryptographic integrity fail-closed.
+    /// Parses a [`PersistedEvidenceEnvelope`] from JSON after strict RFC 8259 pre-validation
+    /// (bounded size, depth, collection caps, recursive duplicate-key rejection including
+    /// escaped-equivalent keys) using `serde_json` direct typed 0-ULP `f64`/`f32` deserialization
+    /// (via `serde_json/float_roundtrip`, NEVER routed through `serde_json::Value`), then verifies
+    /// finite floats and cryptographic integrity fail-closed.
     pub fn from_json_str(s: &str) -> Result<Self, String> {
-        let env: Self = exact_json::from_str(s)?;
+        validate_strict_json_str(s, MAX_ENVELOPE_JSON_BYTES, MAX_STRICT_JSON_DEPTH)?;
+        let env: Self = serde_json::from_str(s).map_err(|e| {
+            format!("Evidenz-Umschlag Deserialisierung fehlgeschlagen (fail-closed): {e}")
+        })?;
         env.verify_integrity()?;
         Ok(env)
     }
 
     /// UTF-8 byte-slice variant of [`Self::from_json_str`].
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_ENVELOPE_JSON_BYTES {
+            return Err(format!(
+                "Evidenz-Umschlag ueberschreitet Groessenlimit ({} > {MAX_ENVELOPE_JSON_BYTES} Bytes).",
+                bytes.len()
+            ));
+        }
         let s = std::str::from_utf8(bytes)
             .map_err(|e| format!("Ungueltiges UTF-8 im Evidenz-Umschlag: {e}"))?;
         Self::from_json_str(s)
     }
 }
 
-/// Extracts and strips the optional out-of-band [`HCAD_EVIDENCE_ENVELOPE_KEY`] top-level member
-/// from a `.hcad` JSON string WITHOUT parsing numeric values through `serde_json::Value` (so
-/// every `f64`/`f32` inside the envelope keeps 0-ULP exact decimal text for [`PersistedEvidenceEnvelope::from_json_str`]).
-pub(crate) fn extract_hcad_evidence_envelope_json(
-    json: &str,
-) -> Result<(String, Option<String>), String> {
-    exact_json::extract_top_level_object_field(json, HCAD_EVIDENCE_ENVELOPE_KEY)
+/// Maximum JSON container nesting depth enforced consistently by [`validate_strict_json_str`] and
+/// [`extract_hcad_evidence_envelope_json`].
+pub const MAX_STRICT_JSON_DEPTH: usize = 128;
+
+/// Maximum serialized UTF-8 byte size accepted for a single [`PersistedEvidenceEnvelope`]
+/// (`64 MiB`), generous for multi-revision Tet10 FEM/B-Rep payloads while bounding adversarial DoS
+/// before deserialization.
+pub const MAX_ENVELOPE_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum UTF-8 byte size accepted by [`extract_hcad_evidence_envelope_json`] for a `.hcad`
+/// document (`128 MiB`, matching `.hcproj` archive limits).
+pub const MAX_HCAD_JSON_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum member count allowed inside any single JSON object during strict validation (`262,144`),
+/// accommodating large CAD/TNP maps while capping adversarial `HashSet`/`BTreeMap` allocation DoS.
+pub const MAX_STRICT_JSON_OBJECT_MEMBERS: usize = 262_144;
+
+/// Maximum element count allowed inside any single JSON array during strict validation (`8,388,608`),
+/// accommodating dense multi-million-DOF FEM meshes/stress vectors while capping adversarial DoS.
+pub const MAX_STRICT_JSON_ARRAY_ELEMENTS: usize = 8_388_608;
+
+/// Maximum total JSON values/containers scanned across a single document (`16,777,216`).
+pub const MAX_STRICT_JSON_TOTAL_VALUES: usize = 16_777_216;
+
+/// Validates `input` as strict RFC 8259 JSON with bounded byte size (`<= max_bytes`), bounded
+/// container depth (`<= max_depth`), bounded collection/value counts, strict `\uXXXX` hex digits
+/// & UTF-16 surrogate validation, finite IEEE-754 `f64` number bounds, and **recursive duplicate
+/// object-key rejection at EVERY nesting level** (including escaped-equivalent keys such as `"a"`
+/// vs `"\u0061"`).
+pub fn validate_strict_json_str(
+    input: &str,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<(), String> {
+    validate_strict_json_str_with_limits(
+        input,
+        max_bytes,
+        max_depth,
+        MAX_STRICT_JSON_OBJECT_MEMBERS,
+        MAX_STRICT_JSON_ARRAY_ELEMENTS,
+        MAX_STRICT_JSON_TOTAL_VALUES,
+    )
 }
 
-/// Pure-Rust, zero-`unsafe`, RFC 8259 JSON `serde::Deserializer` using Rust `std`'s exact
-/// Eisel-Lemire `str::parse::<f64>()` / `str::parse::<f32>()` so cryptographic SHA-256 seals over
-/// `f64`/`f32` engineering payloads round-trip with 0-ULP bit-exact fidelity regardless of
-/// `serde_json`'s Cargo feature flags.
-mod exact_json {
-    use serde::de::{
-        self, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
-        Visitor,
+/// Configurable-cap variant of [`validate_strict_json_str`] allowing custom per-object member,
+/// per-array element, and total-value bounds.
+pub fn validate_strict_json_str_with_limits(
+    input: &str,
+    max_bytes: usize,
+    max_depth: usize,
+    max_object_members: usize,
+    max_array_elements: usize,
+    max_total_values: usize,
+) -> Result<(), String> {
+    strict_json::validate_strict(
+        input,
+        max_bytes,
+        max_depth,
+        max_object_members,
+        max_array_elements,
+        max_total_values,
+    )
+}
+
+/// Extracts and strips the optional out-of-band [`HCAD_EVIDENCE_ENVELOPE_KEY`] top-level member
+/// from a `.hcad` JSON object in a single strict RFC 8259 pass WITHOUT routing the envelope
+/// through `serde_json::Value` (preserving exact decimal text for 0-ULP `f64`/`f32` parsing).
+///
+/// Fails closed on oversized inputs (`> MAX_HCAD_JSON_BYTES`) or envelopes
+/// (`> MAX_ENVELOPE_JSON_BYTES`), leading BOM, non-RFC whitespace, trailing tokens (including
+/// after `{}`), nesting depth `> MAX_STRICT_JSON_DEPTH`, malformed escapes/surrogates/numbers,
+/// duplicate keys at ANY nesting level (including escaped-equivalent envelope keys), and
+/// non-object envelope values (such as `"hainbuch_evidence_envelope": null`).
+pub fn extract_hcad_evidence_envelope_json(
+    input: &str,
+) -> Result<(String, Option<String>), String> {
+    strict_json::extract_top_level_object_field(
+        input,
+        HCAD_EVIDENCE_ENVELOPE_KEY,
+        MAX_HCAD_JSON_BYTES,
+        MAX_ENVELOPE_JSON_BYTES,
+        MAX_STRICT_JSON_DEPTH,
+    )
+}
+
+/// Walks any `Serialize` value with zero heap allocation on the happy path and fails closed on
+/// the first non-finite `f32` or `f64` (`NaN`, `+inf`, `-inf`), catching e.g. `serde_json`
+/// narrowing large finite decimals (`3.5e38`) into `f32::INFINITY`.
+pub fn validate_all_floats_finite<T: Serialize>(value: &T) -> Result<(), String> {
+    finite_float_validator::validate(value)
+}
+
+fn deserialize_bounded_fem_ledger_entries<'de, D>(
+    deserializer: D,
+) -> Result<Vec<StructuralFemLedgerEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedLedgerVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedLedgerVisitor {
+        type Value = Vec<StructuralFemLedgerEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "Liste von hoechstens {STRUCTURAL_FEM_LEDGER_CAPACITY} StructuralFemLedgerEntry-Eintraegen"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let cap_hint = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(STRUCTURAL_FEM_LEDGER_CAPACITY);
+            let mut entries = Vec::with_capacity(cap_hint);
+            while entries.len() < STRUCTURAL_FEM_LEDGER_CAPACITY {
+                match seq.next_element::<StructuralFemLedgerEntry>()? {
+                    Some(entry) => entries.push(entry),
+                    None => return Ok(entries),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "StructuralFemRevisionLedger ueberschreitet Kapazitaetslimit ({STRUCTURAL_FEM_LEDGER_CAPACITY})."
+                )));
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedLedgerVisitor)
+}
+
+/// Zero-`unsafe`, zero-panic, single-pass RFC 8259 strict JSON scanner & top-level raw field
+/// extractor enforcing recursive duplicate-key rejection, strict 4-hex-digit `\uXXXX` / UTF-16
+/// surrogate validation, finite `f64` number bounds, depth limits, and collection DoS caps.
+mod strict_json {
+    use super::{
+        MAX_STRICT_JSON_ARRAY_ELEMENTS, MAX_STRICT_JSON_OBJECT_MEMBERS,
+        MAX_STRICT_JSON_TOTAL_VALUES,
     };
-    use std::fmt;
+    use std::borrow::Cow;
+    use std::collections::HashSet;
 
-    const MAX_JSON_DEPTH: usize = 128;
+    const HARD_MAX_RECURSION_DEPTH: usize = 512;
 
-    #[derive(Debug, Clone)]
-    pub(super) struct ExactJsonError(String);
-
-    impl fmt::Display for ExactJsonError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl std::error::Error for ExactJsonError {}
-
-    impl de::Error for ExactJsonError {
-        fn custom<T: fmt::Display>(msg: T) -> Self {
-            Self(msg.to_string())
-        }
-    }
-
-    pub(super) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, String> {
-        let mut de = ExactJsonDeserializer::new(input);
-        let value = T::deserialize(&mut de).map_err(|e| e.0)?;
-        de.skip_ws();
-        if de.pos != de.bytes.len() {
+    pub(super) fn validate_strict(
+        input: &str,
+        max_bytes: usize,
+        max_depth: usize,
+        max_object_members: usize,
+        max_array_elements: usize,
+        max_total_values: usize,
+    ) -> Result<(), String> {
+        let mut scanner = StrictJsonScanner::new(
+            input,
+            max_bytes,
+            max_depth,
+            max_object_members,
+            max_array_elements,
+            max_total_values,
+        )?;
+        scanner.scan_value()?;
+        scanner.skip_ws();
+        if scanner.pos != scanner.bytes.len() {
             return Err(format!(
                 "Unerwartete nachfolgende Zeichen im JSON an Byte-Offset {}.",
-                de.pos
+                scanner.pos
             ));
         }
-        Ok(value)
+        Ok(())
     }
 
     pub(super) fn extract_top_level_object_field(
         input: &str,
         target_key: &str,
+        max_input_bytes: usize,
+        max_extracted_bytes: usize,
+        max_depth: usize,
     ) -> Result<(String, Option<String>), String> {
-        let mut scanner = ExactJsonDeserializer::new(input);
+        let mut scanner = StrictJsonScanner::new(
+            input,
+            max_input_bytes,
+            max_depth,
+            MAX_STRICT_JSON_OBJECT_MEMBERS,
+            MAX_STRICT_JSON_ARRAY_ELEMENTS,
+            MAX_STRICT_JSON_TOTAL_VALUES,
+        )?;
         scanner.skip_ws();
         if scanner.peek() != Some(b'{') {
-            return Ok((input.to_string(), None));
+            return Err(scanner.err("Top-Level-JSON muss ein Objekt ('{...}') sein"));
         }
+        scanner.bump_total_values()?;
+        scanner.enter_depth()?;
         scanner.pos += 1;
         scanner.skip_ws();
         if scanner.peek() == Some(b'}') {
+            scanner.pos += 1;
+            scanner.leave_depth();
+            scanner.skip_ws();
+            if scanner.pos != scanner.bytes.len() {
+                return Err(format!(
+                    "Unerwartete nachfolgende Zeichen nach Top-Level-Objekt an Byte-Offset {}.",
+                    scanner.pos
+                ));
+            }
             return Ok((input.to_string(), None));
         }
 
+        let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
         let mut kept_entries: Vec<&str> = Vec::new();
-        let mut extracted_val: Option<String> = None;
+        let mut extracted_val: Option<&str> = None;
+        let mut member_count: usize = 0;
 
         loop {
+            member_count += 1;
+            if member_count > scanner.max_object_members {
+                scanner.leave_depth();
+                return Err(scanner.err(format!(
+                    "Maximale Anzahl JSON-Objektfelder ({}) ueberschritten",
+                    scanner.max_object_members
+                )));
+            }
             scanner.skip_ws();
             let entry_start = scanner.pos;
-            let key = scanner.parse_string_owned().map_err(|e| e.0)?;
+            let key = scanner.parse_key_cow()?;
+            if let Some(existing) = seen.get(&key) {
+                let msg = format!("Doppelter JSON-Objektschluessel '{existing}' abgelehnt");
+                scanner.leave_depth();
+                return Err(scanner.err(msg));
+            }
+            let is_target = key.as_ref() == target_key;
+            seen.insert(key);
             scanner.skip_ws();
-            scanner.expect_byte(b':').map_err(|e| e.0)?;
+            scanner.expect_byte(b':')?;
             scanner.skip_ws();
             let val_start = scanner.pos;
-            scanner.skip_value().map_err(|e| e.0)?;
+            scanner.scan_value()?;
             let val_end = scanner.pos;
 
-            if key == target_key {
-                if extracted_val.is_some() {
+            if is_target {
+                let raw_val = &input[val_start..val_end];
+                if !raw_val.starts_with('{') {
+                    scanner.leave_depth();
                     return Err(format!(
-                        "Doppelter Top-Level-Schluessel '{target_key}' im JSON abgelehnt."
+                        "Ungueltiger Evidenz-Umschlag ('{target_key}' muss ein JSON-Objekt sein)."
                     ));
                 }
-                extracted_val = Some(input[val_start..val_end].to_string());
+                if raw_val.len() > max_extracted_bytes {
+                    scanner.leave_depth();
+                    return Err(format!(
+                        "Evidenz-Umschlag ('{target_key}') ueberschreitet Groessenlimit ({} > {max_extracted_bytes} Bytes).",
+                        raw_val.len()
+                    ));
+                }
+                extracted_val = Some(raw_val);
             } else {
                 kept_entries.push(&input[entry_start..val_end]);
             }
@@ -864,13 +1076,12 @@ mod exact_json {
                 }
                 Some(b'}') => {
                     scanner.pos += 1;
+                    scanner.leave_depth();
                     break;
                 }
                 _ => {
-                    return Err(format!(
-                        "Ungueltige JSON-Objekt-Trennzeichen an Byte-Offset {}.",
-                        scanner.pos
-                    ));
+                    scanner.leave_depth();
+                    return Err(scanner.err("Ungueltiges JSON-Objekt-Trennzeichen"));
                 }
             }
         }
@@ -882,10 +1093,10 @@ mod exact_json {
             ));
         }
 
-        if extracted_val.is_none() {
+        let Some(raw_env) = extracted_val else {
             return Ok((input.to_string(), None));
-        }
-        let mut rebuilt = String::with_capacity(input.len());
+        };
+        let mut rebuilt = String::with_capacity(input.len().saturating_sub(raw_env.len()) + 2);
         rebuilt.push('{');
         for (idx, ent) in kept_entries.iter().enumerate() {
             if idx > 0 {
@@ -894,32 +1105,59 @@ mod exact_json {
             rebuilt.push_str(ent);
         }
         rebuilt.push('}');
-        Ok((rebuilt, extracted_val))
+        Ok((rebuilt, Some(raw_env.to_string())))
     }
 
-    struct ExactJsonDeserializer<'de> {
-        input: &'de str,
-        bytes: &'de [u8],
+    struct StrictJsonScanner<'a> {
+        input: &'a str,
+        bytes: &'a [u8],
         pos: usize,
         depth: usize,
+        max_depth: usize,
+        max_object_members: usize,
+        max_array_elements: usize,
+        max_total_values: usize,
+        total_values: usize,
     }
 
-    impl<'de> ExactJsonDeserializer<'de> {
-        fn new(input: &'de str) -> Self {
-            Self {
+    impl<'a> StrictJsonScanner<'a> {
+        fn new(
+            input: &'a str,
+            max_bytes: usize,
+            max_depth: usize,
+            max_object_members: usize,
+            max_array_elements: usize,
+            max_total_values: usize,
+        ) -> Result<Self, String> {
+            if input.len() > max_bytes {
+                return Err(format!(
+                    "JSON-Eingabe ueberschreitet Groessenlimit ({} > {max_bytes} Bytes).",
+                    input.len()
+                ));
+            }
+            if max_depth > HARD_MAX_RECURSION_DEPTH {
+                return Err(format!(
+                    "JSON max_depth ({max_depth}) ueberschreitet Sicherheitslimit ({HARD_MAX_RECURSION_DEPTH})."
+                ));
+            }
+            if input.starts_with('\u{FEFF}') {
+                return Err("Ungueltiges fuehrendes UTF-8 BOM (U+FEFF) im JSON abgelehnt.".into());
+            }
+            Ok(Self {
                 input,
                 bytes: input.as_bytes(),
                 pos: 0,
                 depth: 0,
-            }
+                max_depth,
+                max_object_members,
+                max_array_elements,
+                max_total_values,
+                total_values: 0,
+            })
         }
 
-        fn err(&self, msg: impl Into<String>) -> ExactJsonError {
-            ExactJsonError(format!(
-                "JSON-Fehler bei Offset {}: {}",
-                self.pos,
-                msg.into()
-            ))
+        fn err(&self, msg: impl Into<String>) -> String {
+            format!("JSON-Fehler bei Byte-Offset {}: {}", self.pos, msg.into())
         }
 
         #[inline]
@@ -937,7 +1175,7 @@ mod exact_json {
             }
         }
 
-        fn expect_byte(&mut self, expected: u8) -> Result<(), ExactJsonError> {
+        fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
             if self.peek() == Some(expected) {
                 self.pos += 1;
                 Ok(())
@@ -946,11 +1184,12 @@ mod exact_json {
             }
         }
 
-        fn enter_depth(&mut self) -> Result<(), ExactJsonError> {
+        fn enter_depth(&mut self) -> Result<(), String> {
             self.depth += 1;
-            if self.depth > MAX_JSON_DEPTH {
+            if self.depth > self.max_depth {
                 return Err(self.err(format!(
-                    "Maximale JSON-Verschachtelungstiefe ({MAX_JSON_DEPTH}) ueberschritten"
+                    "Maximale JSON-Verschachtelungstiefe ({}) ueberschritten",
+                    self.max_depth
                 )));
             }
             Ok(())
@@ -960,7 +1199,18 @@ mod exact_json {
             self.depth = self.depth.saturating_sub(1);
         }
 
-        fn consume_literal(&mut self, lit: &[u8]) -> Result<(), ExactJsonError> {
+        fn bump_total_values(&mut self) -> Result<(), String> {
+            self.total_values += 1;
+            if self.total_values > self.max_total_values {
+                return Err(self.err(format!(
+                    "Maximale Anzahl JSON-Werte ({}) ueberschritten",
+                    self.max_total_values
+                )));
+            }
+            Ok(())
+        }
+
+        fn consume_literal(&mut self, lit: &[u8]) -> Result<(), String> {
             if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
                 self.pos += lit.len();
                 Ok(())
@@ -969,21 +1219,74 @@ mod exact_json {
             }
         }
 
-        fn parse_hex4(&mut self) -> Result<u16, ExactJsonError> {
+        /// Strictly parses exactly 4 ASCII hexadecimal digits (`4HEXDIG`, RFC 8259 §7).
+        /// Explicitly rejects leading `+`/`-` signs (e.g. `\u+041`) and whitespace.
+        fn parse_hex4(&mut self) -> Result<u16, String> {
             let slice = self
                 .bytes
                 .get(self.pos..self.pos + 4)
                 .ok_or_else(|| self.err("abgeschnittene \\uXXXX Unicode-Escape-Sequenz"))?;
-            let s = std::str::from_utf8(slice)
-                .map_err(|_| self.err("ungueltige UTF-8-Bytes in \\uXXXX"))?;
-            let val = u16::from_str_radix(s, 16)
-                .map_err(|_| self.err("ungueltige Hex-Ziffern in \\uXXXX"))?;
+            let mut val: u16 = 0;
+            for &b in slice {
+                let digit = match b {
+                    b'0'..=b'9' => u16::from(b - b'0'),
+                    b'a'..=b'f' => u16::from(b - b'a' + 10),
+                    b'A'..=b'F' => u16::from(b - b'A' + 10),
+                    _ => {
+                        return Err(self
+                            .err("ungueltige Hex-Ziffer in \\uXXXX (nur 0-9, a-f, A-F erlaubt)"));
+                    }
+                };
+                val = (val << 4) | digit;
+            }
             self.pos += 4;
             Ok(val)
         }
 
-        /// Returns `Ok(Ok(borrowed))` if the string contains no escapes, or `Ok(Err(owned))` if decoded.
-        fn parse_string_cow(&mut self) -> Result<Result<&'de str, String>, ExactJsonError> {
+        fn parse_unicode_escape(&mut self) -> Result<char, String> {
+            let code = self.parse_hex4()?;
+            if (0xD800..=0xDBFF).contains(&code) {
+                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                    return Err(self.err("fehlender Low-Surrogate nach High-Surrogate"));
+                }
+                self.pos += 2;
+                let low = self.parse_hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(self.err("ungueltiger Low-Surrogate"));
+                }
+                let combined =
+                    0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                char::from_u32(combined).ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))
+            } else if (0xDC00..=0xDFFF).contains(&code) {
+                Err(self.err("isolierter Low-Surrogate abgelehnt"))
+            } else {
+                char::from_u32(u32::from(code))
+                    .ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))
+            }
+        }
+
+        fn parse_escape_char(&mut self) -> Result<char, String> {
+            let Some(esc) = self.peek() else {
+                return Err(self.err("abgeschnittene Escape-Sequenz"));
+            };
+            self.pos += 1;
+            match esc {
+                b'"' => Ok('"'),
+                b'\\' => Ok('\\'),
+                b'/' => Ok('/'),
+                b'b' => Ok('\u{0008}'),
+                b'f' => Ok('\u{000C}'),
+                b'n' => Ok('\n'),
+                b'r' => Ok('\r'),
+                b't' => Ok('\t'),
+                b'u' => self.parse_unicode_escape(),
+                _ => Err(self.err("ungueltige JSON-Escape-Sequenz")),
+            }
+        }
+
+        /// Parses a JSON object key into a zero-copy `Cow::Borrowed` when unescaped, or a decoded
+        /// `Cow::Owned` when escapes are present, so escaped-equivalent keys collide cleanly.
+        fn parse_key_cow(&mut self) -> Result<Cow<'a, str>, String> {
             self.skip_ws();
             self.expect_byte(b'"')?;
             let start = self.pos;
@@ -991,7 +1294,7 @@ mod exact_json {
                 if b == b'"' {
                     let s = &self.input[start..self.pos];
                     self.pos += 1;
-                    return Ok(Ok(s));
+                    return Ok(Cow::Borrowed(s));
                 }
                 if b == b'\\' {
                     break;
@@ -1001,93 +1304,81 @@ mod exact_json {
                 }
                 self.pos += 1;
             }
+            if self.peek().is_none() {
+                return Err(self.err("nicht geschlossener JSON-String"));
+            }
             let mut out = String::from(&self.input[start..self.pos]);
             loop {
-                let Some(b) = self.peek() else {
-                    return Err(self.err("nicht geschlossener JSON-String"));
-                };
-                match b {
-                    b'"' => {
+                match self.peek() {
+                    Some(b'"') => {
                         self.pos += 1;
-                        return Ok(Err(out));
+                        return Ok(Cow::Owned(out));
                     }
-                    b'\\' => {
+                    Some(b'\\') => {
                         self.pos += 1;
-                        let Some(esc) = self.peek() else {
-                            return Err(self.err("abgeschnittene Escape-Sequenz"));
-                        };
-                        self.pos += 1;
-                        match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'b' => out.push('\u{0008}'),
-                            b'f' => out.push('\u{000C}'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'u' => {
-                                let code = self.parse_hex4()?;
-                                if (0xD800..=0xDBFF).contains(&code) {
-                                    if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                        return Err(
-                                            self.err("fehlender Low-Surrogate nach High-Surrogate")
-                                        );
-                                    }
-                                    self.pos += 2;
-                                    let low = self.parse_hex4()?;
-                                    if !(0xDC00..=0xDFFF).contains(&low) {
-                                        return Err(self.err("ungueltiger Low-Surrogate"));
-                                    }
-                                    let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    let ch = char::from_u32(combined)
-                                        .ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))?;
-                                    out.push(ch);
-                                } else if (0xDC00..=0xDFFF).contains(&code) {
-                                    return Err(self.err("isolierter Low-Surrogate abgelehnt"));
-                                } else {
-                                    let ch = char::from_u32(code as u32)
-                                        .ok_or_else(|| self.err("ungueltiger Unicode-Codepoint"))?;
-                                    out.push(ch);
-                                }
-                            }
-                            _ => return Err(self.err("ungueltige JSON-Escape-Sequenz")),
-                        }
+                        let ch = self.parse_escape_char()?;
+                        out.push(ch);
                     }
-                    c if c < 0x20 => {
+                    Some(c) if c < 0x20 => {
                         return Err(self.err("unmaskiertes Steuerzeichen in JSON-String"));
                     }
-                    _ => {
-                        let rest = &self.input[self.pos..];
-                        let Some(ch) = rest.chars().next() else {
-                            return Err(self.err("ungueltiges UTF-8 im JSON-String"));
-                        };
-                        out.push(ch);
-                        self.pos += ch.len_utf8();
+                    Some(_) => {
+                        let chunk_start = self.pos;
+                        while let Some(b) = self.peek() {
+                            if b == b'"' || b == b'\\' {
+                                break;
+                            }
+                            if b < 0x20 {
+                                return Err(self.err("unmaskiertes Steuerzeichen in JSON-String"));
+                            }
+                            self.pos += 1;
+                        }
+                        out.push_str(&self.input[chunk_start..self.pos]);
                     }
+                    None => return Err(self.err("nicht geschlossener JSON-String")),
                 }
             }
         }
 
-        fn parse_string_owned(&mut self) -> Result<String, ExactJsonError> {
-            match self.parse_string_cow()? {
-                Ok(s) => Ok(s.to_string()),
-                Err(s) => Ok(s),
+        /// Validates a JSON string value in-place with zero heap allocation.
+        fn skip_string(&mut self) -> Result<(), String> {
+            self.expect_byte(b'"')?;
+            loop {
+                match self.peek() {
+                    Some(b'"') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    Some(b'\\') => {
+                        self.pos += 1;
+                        let _ = self.parse_escape_char()?;
+                    }
+                    Some(c) if c < 0x20 => {
+                        return Err(self.err("unmaskiertes Steuerzeichen in JSON-String"));
+                    }
+                    Some(_) => {
+                        self.pos += 1;
+                    }
+                    None => return Err(self.err("nicht geschlossener JSON-String")),
+                }
             }
         }
 
-        /// Scans a strict RFC 8259 JSON number token and returns `(slice, is_float)`.
-        fn scan_number_token(&mut self) -> Result<(&'de str, bool), ExactJsonError> {
-            self.skip_ws();
+        /// Scans a strict RFC 8259 §6 number token and rejects numbers that overflow finite `f64`
+        /// (e.g. `1e309`, `-1e309`, or 310-digit integers `"9".repeat(310)`).
+        fn scan_number(&mut self) -> Result<(), String> {
             let start = self.pos;
             let mut is_float = false;
             if self.peek() == Some(b'-') {
                 self.pos += 1;
             }
+            let int_start = self.pos;
             match self.peek() {
                 Some(b'0') => {
                     self.pos += 1;
+                    if matches!(self.peek(), Some(b'0'..=b'9')) {
+                        return Err(self.err("fuehrende Nullen in JSON-Zahl abgelehnt"));
+                    }
                 }
                 Some(b'1'..=b'9') => {
                     self.pos += 1;
@@ -1097,6 +1388,7 @@ mod exact_json {
                 }
                 _ => return Err(self.err("ungueltige JSON-Zahl")),
             }
+            let int_digits = self.pos - int_start;
             if self.peek() == Some(b'.') {
                 is_float = true;
                 self.pos += 1;
@@ -1120,23 +1412,29 @@ mod exact_json {
                     self.pos += 1;
                 }
             }
-            Ok((&self.input[start..self.pos], is_float))
+            if is_float || int_digits > 19 {
+                let tok = &self.input[start..self.pos];
+                match tok.parse::<f64>() {
+                    Ok(v) if v.is_finite() => {}
+                    _ => {
+                        return Err(self.err(format!(
+                            "nicht-endliche oder ueberlaufende JSON-Zahl '{tok}' abgelehnt"
+                        )));
+                    }
+                }
+            }
+            Ok(())
         }
 
-        fn skip_value(&mut self) -> Result<(), ExactJsonError> {
+        fn scan_value(&mut self) -> Result<(), String> {
             self.skip_ws();
+            self.bump_total_values()?;
             match self.peek() {
                 Some(b'n') => self.consume_literal(b"null"),
                 Some(b't') => self.consume_literal(b"true"),
                 Some(b'f') => self.consume_literal(b"false"),
-                Some(b'"') => {
-                    let _ = self.parse_string_cow()?;
-                    Ok(())
-                }
-                Some(b'-' | b'0'..=b'9') => {
-                    let _ = self.scan_number_token()?;
-                    Ok(())
-                }
+                Some(b'"') => self.skip_string(),
+                Some(b'-' | b'0'..=b'9') => self.scan_number(),
                 Some(b'[') => {
                     self.enter_depth()?;
                     self.pos += 1;
@@ -1146,8 +1444,20 @@ mod exact_json {
                         self.leave_depth();
                         return Ok(());
                     }
+                    let mut elem_count: usize = 0;
                     loop {
-                        self.skip_value()?;
+                        elem_count += 1;
+                        if elem_count > self.max_array_elements {
+                            self.leave_depth();
+                            return Err(self.err(format!(
+                                "Maximale Anzahl JSON-Array-Elemente ({}) ueberschritten",
+                                self.max_array_elements
+                            )));
+                        }
+                        if let Err(e) = self.scan_value() {
+                            self.leave_depth();
+                            return Err(e);
+                        }
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => self.pos += 1,
@@ -1156,7 +1466,10 @@ mod exact_json {
                                 self.leave_depth();
                                 return Ok(());
                             }
-                            _ => return Err(self.err("erwartet ',' oder ']' in JSON-Array")),
+                            _ => {
+                                self.leave_depth();
+                                return Err(self.err("erwartet ',' oder ']' in JSON-Array"));
+                            }
                         }
                     }
                 }
@@ -1169,11 +1482,40 @@ mod exact_json {
                         self.leave_depth();
                         return Ok(());
                     }
+                    let mut seen: HashSet<Cow<'a, str>> = HashSet::new();
+                    let mut member_count: usize = 0;
                     loop {
-                        let _ = self.parse_string_cow()?;
+                        member_count += 1;
+                        if member_count > self.max_object_members {
+                            self.leave_depth();
+                            return Err(self.err(format!(
+                                "Maximale Anzahl JSON-Objektfelder ({}) ueberschritten",
+                                self.max_object_members
+                            )));
+                        }
+                        let key = match self.parse_key_cow() {
+                            Ok(k) => k,
+                            Err(e) => {
+                                self.leave_depth();
+                                return Err(e);
+                            }
+                        };
+                        if let Some(existing) = seen.get(&key) {
+                            let msg =
+                                format!("Doppelter JSON-Objektschluessel '{existing}' abgelehnt");
+                            self.leave_depth();
+                            return Err(self.err(msg));
+                        }
+                        seen.insert(key);
                         self.skip_ws();
-                        self.expect_byte(b':')?;
-                        self.skip_value()?;
+                        if let Err(e) = self.expect_byte(b':') {
+                            self.leave_depth();
+                            return Err(e);
+                        }
+                        if let Err(e) = self.scan_value() {
+                            self.leave_depth();
+                            return Err(e);
+                        }
                         self.skip_ws();
                         match self.peek() {
                             Some(b',') => self.pos += 1,
@@ -1182,7 +1524,10 @@ mod exact_json {
                                 self.leave_depth();
                                 return Ok(());
                             }
-                            _ => return Err(self.err("erwartet ',' oder '}' in JSON-Objekt")),
+                            _ => {
+                                self.leave_depth();
+                                return Err(self.err("erwartet ',' oder '}' in JSON-Objekt"));
+                            }
                         }
                     }
                 }
@@ -1190,441 +1535,300 @@ mod exact_json {
             }
         }
     }
+}
 
-    macro_rules! impl_int_deser {
-        ($method:ident, $ty:ty, $visit:ident) => {
-            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-                let (tok, is_float) = self.scan_number_token()?;
-                if is_float {
-                    return Err(self.err(format!(
-                        "erwartet Ganzzahl {}, erhielt Float '{tok}'",
-                        stringify!($ty)
-                    )));
-                }
-                let val = tok.parse::<$ty>().map_err(|_| {
-                    self.err(format!("ungueltiger {}-Wert '{tok}'", stringify!($ty)))
-                })?;
-                visitor.$visit(val)
-            }
-        };
-    }
+/// Zero-allocation `serde::Serializer` verifying that EVERY `f32` and `f64` reachable from a
+/// serialized struct is finite (`!is_nan() && !is_infinite()`).
+mod finite_float_validator {
+    use serde::ser::{
+        self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+        SerializeTupleStruct, SerializeTupleVariant,
+    };
+    use serde::Serialize;
+    use std::fmt;
 
-    impl<'de> de::Deserializer<'de> for &mut ExactJsonDeserializer<'de> {
-        type Error = ExactJsonError;
+    #[derive(Debug, Clone)]
+    struct NonFiniteError(String);
 
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'n') => {
-                    self.consume_literal(b"null")?;
-                    visitor.visit_unit()
-                }
-                Some(b't') => {
-                    self.consume_literal(b"true")?;
-                    visitor.visit_bool(true)
-                }
-                Some(b'f') => {
-                    self.consume_literal(b"false")?;
-                    visitor.visit_bool(false)
-                }
-                Some(b'"') => self.deserialize_str(visitor),
-                Some(b'[') => self.deserialize_seq(visitor),
-                Some(b'{') => self.deserialize_map(visitor),
-                Some(b'-' | b'0'..=b'9') => {
-                    let (tok, is_float) = self.scan_number_token()?;
-                    if is_float {
-                        let v = tok
-                            .parse::<f64>()
-                            .map_err(|_| self.err(format!("ungueltiger f64-Wert '{tok}'")))?;
-                        if !v.is_finite() {
-                            return Err(self.err(format!("nicht-endlicher f64-Wert '{tok}'")));
-                        }
-                        visitor.visit_f64(v)
-                    } else if tok.starts_with('-') {
-                        if let Ok(v) = tok.parse::<i64>() {
-                            visitor.visit_i64(v)
-                        } else {
-                            let v = tok
-                                .parse::<f64>()
-                                .map_err(|_| self.err(format!("ungueltiger Zahlenwert '{tok}'")))?;
-                            visitor.visit_f64(v)
-                        }
-                    } else if let Ok(v) = tok.parse::<u64>() {
-                        visitor.visit_u64(v)
-                    } else {
-                        let v = tok
-                            .parse::<f64>()
-                            .map_err(|_| self.err(format!("ungueltiger Zahlenwert '{tok}'")))?;
-                        visitor.visit_f64(v)
-                    }
-                }
-                _ => Err(self.err("unerwartetes Token bei deserialize_any")),
-            }
-        }
-
-        fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            match self.peek() {
-                Some(b't') => {
-                    self.consume_literal(b"true")?;
-                    visitor.visit_bool(true)
-                }
-                Some(b'f') => {
-                    self.consume_literal(b"false")?;
-                    visitor.visit_bool(false)
-                }
-                _ => Err(self.err("erwartet Boolean")),
-            }
-        }
-
-        impl_int_deser!(deserialize_i8, i8, visit_i8);
-        impl_int_deser!(deserialize_i16, i16, visit_i16);
-        impl_int_deser!(deserialize_i32, i32, visit_i32);
-        impl_int_deser!(deserialize_i64, i64, visit_i64);
-        impl_int_deser!(deserialize_u8, u8, visit_u8);
-        impl_int_deser!(deserialize_u16, u16, visit_u16);
-        impl_int_deser!(deserialize_u32, u32, visit_u32);
-        impl_int_deser!(deserialize_u64, u64, visit_u64);
-
-        fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            let (tok, _) = self.scan_number_token()?;
-            let v = tok
-                .parse::<f32>()
-                .map_err(|_| self.err(format!("ungueltiger f32-Wert '{tok}'")))?;
-            if !v.is_finite() {
-                return Err(self.err(format!("nicht-endlicher f32-Wert '{tok}'")));
-            }
-            visitor.visit_f32(v)
-        }
-
-        fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            let (tok, _) = self.scan_number_token()?;
-            let v = tok
-                .parse::<f64>()
-                .map_err(|_| self.err(format!("ungueltiger f64-Wert '{tok}'")))?;
-            if !v.is_finite() {
-                return Err(self.err(format!("nicht-endlicher f64-Wert '{tok}'")));
-            }
-            visitor.visit_f64(v)
-        }
-
-        fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            let s = self.parse_string_owned()?;
-            let mut chars = s.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => visitor.visit_char(c),
-                _ => Err(self.err("erwartet genau ein Zeichen")),
-            }
-        }
-
-        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            match self.parse_string_cow()? {
-                Ok(s) => visitor.visit_borrowed_str(s),
-                Err(s) => visitor.visit_string(s),
-            }
-        }
-
-        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.deserialize_str(visitor)
-        }
-
-        fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.deserialize_seq(visitor)
-        }
-
-        fn deserialize_byte_buf<V: Visitor<'de>>(
-            self,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_seq(visitor)
-        }
-
-        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            if self.peek() == Some(b'n') {
-                self.consume_literal(b"null")?;
-                visitor.visit_none()
-            } else {
-                visitor.visit_some(self)
-            }
-        }
-
-        fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            self.consume_literal(b"null")?;
-            visitor.visit_unit()
-        }
-
-        fn deserialize_unit_struct<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_unit(visitor)
-        }
-
-        fn deserialize_newtype_struct<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            visitor.visit_newtype_struct(self)
-        }
-
-        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            self.expect_byte(b'[')?;
-            self.enter_depth()?;
-            let res = visitor.visit_seq(ExactSeqAccess {
-                de: self,
-                first: true,
-            });
-            self.leave_depth();
-            let val = res?;
-            self.skip_ws();
-            self.expect_byte(b']')?;
-            Ok(val)
-        }
-
-        fn deserialize_tuple<V: Visitor<'de>>(
-            self,
-            _len: usize,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_seq(visitor)
-        }
-
-        fn deserialize_tuple_struct<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            _len: usize,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_seq(visitor)
-        }
-
-        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            self.expect_byte(b'{')?;
-            self.enter_depth()?;
-            let res = visitor.visit_map(ExactMapAccess {
-                de: self,
-                first: true,
-            });
-            self.leave_depth();
-            let val = res?;
-            self.skip_ws();
-            self.expect_byte(b'}')?;
-            Ok(val)
-        }
-
-        fn deserialize_struct<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            _fields: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_map(visitor)
-        }
-
-        fn deserialize_enum<V: Visitor<'de>>(
-            self,
-            _name: &'static str,
-            _variants: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'"') => visitor.visit_enum(UnitEnumAccess { de: self }),
-                Some(b'{') => {
-                    self.pos += 1;
-                    self.enter_depth()?;
-                    let res = visitor.visit_enum(MapEnumAccess { de: self });
-                    self.leave_depth();
-                    let val = res?;
-                    self.skip_ws();
-                    self.expect_byte(b'}')?;
-                    Ok(val)
-                }
-                _ => Err(self.err("erwartet JSON-String oder -Objekt fuer Enum")),
-            }
-        }
-
-        fn deserialize_identifier<V: Visitor<'de>>(
-            self,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.deserialize_str(visitor)
-        }
-
-        fn deserialize_ignored_any<V: Visitor<'de>>(
-            self,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.skip_value()?;
-            visitor.visit_unit()
+    impl fmt::Display for NonFiniteError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
         }
     }
 
-    struct ExactSeqAccess<'a, 'de> {
-        de: &'a mut ExactJsonDeserializer<'de>,
-        first: bool,
-    }
+    impl std::error::Error for NonFiniteError {}
 
-    impl<'de> SeqAccess<'de> for ExactSeqAccess<'_, 'de> {
-        type Error = ExactJsonError;
-
-        fn next_element_seed<T: DeserializeSeed<'de>>(
-            &mut self,
-            seed: T,
-        ) -> Result<Option<T::Value>, Self::Error> {
-            self.de.skip_ws();
-            if self.de.peek() == Some(b']') {
-                return Ok(None);
-            }
-            if !self.first {
-                self.de.expect_byte(b',')?;
-                self.de.skip_ws();
-            }
-            self.first = false;
-            seed.deserialize(&mut *self.de).map(Some)
+    impl ser::Error for NonFiniteError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
         }
     }
 
-    struct ExactMapAccess<'a, 'de> {
-        de: &'a mut ExactJsonDeserializer<'de>,
-        first: bool,
+    pub(super) fn validate<T: Serialize>(value: &T) -> Result<(), String> {
+        value.serialize(FiniteFloatSerializer).map_err(|e| e.0)
     }
 
-    impl<'de> MapAccess<'de> for ExactMapAccess<'_, 'de> {
-        type Error = ExactJsonError;
+    #[derive(Clone, Copy)]
+    struct FiniteFloatSerializer;
 
-        fn next_key_seed<K: DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            self.de.skip_ws();
-            if self.de.peek() == Some(b'}') {
-                return Ok(None);
-            }
-            if !self.first {
-                self.de.expect_byte(b',')?;
-                self.de.skip_ws();
-            }
-            self.first = false;
-            seed.deserialize(&mut *self.de).map(Some)
-        }
+    struct CompoundCheck;
 
-        fn next_value_seed<V: DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.de.skip_ws();
-            self.de.expect_byte(b':')?;
-            seed.deserialize(&mut *self.de)
-        }
-    }
+    impl ser::Serializer for FiniteFloatSerializer {
+        type Ok = ();
+        type Error = NonFiniteError;
+        type SerializeSeq = CompoundCheck;
+        type SerializeTuple = CompoundCheck;
+        type SerializeTupleStruct = CompoundCheck;
+        type SerializeTupleVariant = CompoundCheck;
+        type SerializeMap = CompoundCheck;
+        type SerializeStruct = CompoundCheck;
+        type SerializeStructVariant = CompoundCheck;
 
-    struct UnitEnumAccess<'a, 'de> {
-        de: &'a mut ExactJsonDeserializer<'de>,
-    }
-
-    impl<'de> EnumAccess<'de> for UnitEnumAccess<'_, 'de> {
-        type Error = ExactJsonError;
-        type Variant = UnitVariantOnly;
-
-        fn variant_seed<V: DeserializeSeed<'de>>(
-            self,
-            seed: V,
-        ) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let val = seed.deserialize(&mut *self.de)?;
-            Ok((val, UnitVariantOnly))
-        }
-    }
-
-    struct UnitVariantOnly;
-
-    impl<'de> VariantAccess<'de> for UnitVariantOnly {
-        type Error = ExactJsonError;
-
-        fn unit_variant(self) -> Result<(), Self::Error> {
+        fn serialize_bool(self, _v: bool) -> Result<(), NonFiniteError> {
             Ok(())
         }
-
-        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
-            self,
-            _seed: T,
-        ) -> Result<T::Value, Self::Error> {
-            Err(ExactJsonError(
-                "erwartet Newtype-Variante als Objekt".into(),
-            ))
+        fn serialize_i8(self, _v: i8) -> Result<(), NonFiniteError> {
+            Ok(())
         }
-
-        fn tuple_variant<V: Visitor<'de>>(
+        fn serialize_i16(self, _v: i16) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_i32(self, _v: i32) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_i64(self, _v: i64) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_i128(self, _v: i128) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_u8(self, _v: u8) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_u16(self, _v: u16) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_u32(self, _v: u32) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_u64(self, _v: u64) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_u128(self, _v: u128) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_f32(self, v: f32) -> Result<(), NonFiniteError> {
+            if v.is_finite() {
+                Ok(())
+            } else {
+                Err(NonFiniteError(format!(
+                    "nicht-endlicher f32-Wert ({v}) abgelehnt"
+                )))
+            }
+        }
+        fn serialize_f64(self, v: f64) -> Result<(), NonFiniteError> {
+            if v.is_finite() {
+                Ok(())
+            } else {
+                Err(NonFiniteError(format!(
+                    "nicht-endlicher f64-Wert ({v}) abgelehnt"
+                )))
+            }
+        }
+        fn serialize_char(self, _v: char) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_str(self, _v: &str) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_bytes(self, _v: &[u8]) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_none(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), NonFiniteError> {
+            value.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_unit_variant(
             self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+        ) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            variant: &'static str,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value
+                .serialize(self)
+                .map_err(|e| NonFiniteError(format!("{variant}.{e}")))
+        }
+        fn serialize_seq(self, _len: Option<usize>) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
+        }
+        fn serialize_tuple(self, _len: usize) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
+        }
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
             _len: usize,
-            _visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            Err(ExactJsonError("erwartet Tuple-Variante als Objekt".into()))
+        ) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
         }
-
-        fn struct_variant<V: Visitor<'de>>(
+        fn serialize_tuple_variant(
             self,
-            _fields: &'static [&'static str],
-            _visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            Err(ExactJsonError("erwartet Struct-Variante als Objekt".into()))
-        }
-    }
-
-    struct MapEnumAccess<'a, 'de> {
-        de: &'a mut ExactJsonDeserializer<'de>,
-    }
-
-    impl<'de> EnumAccess<'de> for MapEnumAccess<'_, 'de> {
-        type Error = ExactJsonError;
-        type Variant = Self;
-
-        fn variant_seed<V: DeserializeSeed<'de>>(
-            self,
-            seed: V,
-        ) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let val = seed.deserialize(&mut *self.de)?;
-            self.de.skip_ws();
-            self.de.expect_byte(b':')?;
-            Ok((val, self))
-        }
-    }
-
-    impl<'de> VariantAccess<'de> for MapEnumAccess<'_, 'de> {
-        type Error = ExactJsonError;
-
-        fn unit_variant(self) -> Result<(), Self::Error> {
-            self.de.skip_ws();
-            self.de.consume_literal(b"null")
-        }
-
-        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
-            self,
-            seed: T,
-        ) -> Result<T::Value, Self::Error> {
-            seed.deserialize(&mut *self.de)
-        }
-
-        fn tuple_variant<V: Visitor<'de>>(
-            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
             _len: usize,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            de::Deserializer::deserialize_seq(&mut *self.de, visitor)
+        ) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
         }
-
-        fn struct_variant<V: Visitor<'de>>(
+        fn serialize_map(self, _len: Option<usize>) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
+        }
+        fn serialize_struct(
             self,
-            _fields: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            de::Deserializer::deserialize_map(&mut *self.de, visitor)
+            _name: &'static str,
+            _len: usize,
+        ) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
+        }
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<CompoundCheck, NonFiniteError> {
+            Ok(CompoundCheck)
+        }
+    }
+
+    impl SerializeSeq for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_element<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(FiniteFloatSerializer)
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTuple for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_element<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(FiniteFloatSerializer)
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTupleStruct for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(FiniteFloatSerializer)
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTupleVariant for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(FiniteFloatSerializer)
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeMap for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), NonFiniteError> {
+            key.serialize(FiniteFloatSerializer)
+        }
+        fn serialize_value<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value.serialize(FiniteFloatSerializer)
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeStruct for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value
+                .serialize(FiniteFloatSerializer)
+                .map_err(|e| NonFiniteError(format!("{key}.{e}")))
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
+        }
+    }
+
+    impl SerializeStructVariant for CompoundCheck {
+        type Ok = ();
+        type Error = NonFiniteError;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), NonFiniteError> {
+            value
+                .serialize(FiniteFloatSerializer)
+                .map_err(|e| NonFiniteError(format!("{key}.{e}")))
+        }
+        fn end(self) -> Result<(), NonFiniteError> {
+            Ok(())
         }
     }
 }
@@ -1632,6 +1836,7 @@ mod exact_json {
 /// Cached typed payloads held alongside the provenance DAG so incremental refreshes avoid
 /// redundant OCCT ray-casting, balancing, Campbell, clamping, or Monte-Carlo runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceArtifactStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_thickness: Option<EngineeringEvidence<WallThicknessReport>>,
@@ -1675,6 +1880,7 @@ pub struct EvidenceArtifactStore {
 /// Full Engineering Evidence Graph tracking root inputs, analysis nodes, transitive staleness,
 /// uncertainty budgets, documented limitations, and cryptographic release-gate provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineeringEvidenceGraph {
     pub part_name: String,
     pub model_hash: ContentHash,

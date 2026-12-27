@@ -3,6 +3,7 @@
 
 use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
+use crate::workspaces::fem::FemWorkspaceIdentity;
 use hainbuch_core::drawing::{
     generate_drawing_with_tnp, DrawingDocument, DrawingOutput, DrawingStateIdentity,
 };
@@ -150,6 +151,9 @@ pub enum BackgroundResult {
     FemAnalysis {
         doc_name: String,
         mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: FemWorkspaceIdentity,
+        job_cfg: FemConfig,
         result: Box<FemResult>,
     },
     FemConvergence {
@@ -407,6 +411,8 @@ impl BackgroundWorker {
         &mut self,
         doc_name: String,
         mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: FemWorkspaceIdentity,
         solid: &BrepSolid,
         mesh: Arc<RenderMesh>,
         mass_props: MassProperties,
@@ -477,6 +483,9 @@ impl BackgroundWorker {
             Some(BackgroundResult::FemAnalysis {
                 doc_name,
                 mesh_revision,
+                job_generation,
+                captured_identity,
+                job_cfg: cfg,
                 result: Box::new(result),
             })
         })
@@ -1140,6 +1149,22 @@ impl BackgroundWorker {
 mod tests {
     use super::*;
 
+    fn test_fem_identity(doc_name: &str, cfg: &FemConfig) -> FemWorkspaceIdentity {
+        FemWorkspaceIdentity {
+            doc_name: doc_name.to_string(),
+            doc_content_sha256: "test-doc-sha256".to_string(),
+            model_revision_sha256: "test-model-rev-sha256".to_string(),
+            brep_solid_sha256: "test-brep-sha256".to_string(),
+            geometry_sha256: "test-geom-sha256".to_string(),
+            material: cfg.material,
+            material_sha256: "test-mat-sha256".to_string(),
+            tnp_registry_sha256: "test-tnp-sha256".to_string(),
+            bc_and_mesh_config_sha256: format!("test-bc-{}-{:?}", cfg.grid_resolution, cfg.force_n),
+            load_bc_only_sha256: format!("test-load-{:?}", cfg.force_n),
+            mesh_config_only_sha256: format!("test-mesh-{}", cfg.grid_resolution),
+        }
+    }
+
     #[test]
     fn worker_generation_token_cancels_stale_jobs_and_completes_async_hlr_drawing() {
         let doc = PartDocument::sample_hainbuch_flange();
@@ -1235,6 +1260,8 @@ mod tests {
                 .submit_fem_analysis(
                     "CancelStressBar".into(),
                     cycle,
+                    cycle + 1,
+                    test_fem_identity("CancelStressBar", &cfg),
                     &bar,
                     Arc::clone(&mesh),
                     mp,
@@ -1352,6 +1379,8 @@ mod tests {
                 .submit_fem_analysis(
                     "BoundedCancelBar".into(),
                     cycle,
+                    cycle + 1,
+                    test_fem_identity("BoundedCancelBar", &cfg),
                     &bar,
                     Arc::clone(&mesh),
                     mp,
@@ -1939,5 +1968,73 @@ mod tests {
                 ),
             )
             .is_err());
+    }
+
+    #[test]
+    fn worker_stamps_fem_analysis_result_with_generation_identity_and_cfg() {
+        use hainbuch_core::fem::{BoundarySide, FemMesherKind, FemStatus};
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.45);
+        let solid = out.solid.as_ref().expect("solid");
+        let snap = FemSolveSnapshot::capture(&doc, &out).expect("capture fem snapshot");
+        let cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4500.0, -5500.0, 1500.0],
+            material: doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let captured_id =
+            FemWorkspaceIdentity::compute(&doc, snap.binding(), &cfg, &out.mesh, &out.tnp_registry)
+                .expect("compute fem workspace identity");
+        let mut worker = BackgroundWorker::default();
+        worker
+            .submit_fem_analysis(
+                doc.name.clone(),
+                7,
+                42,
+                captured_id.clone(),
+                solid,
+                Arc::new(out.mesh.clone()),
+                out.mass_props,
+                cfg.clone(),
+                Some(out.tnp_registry.clone()),
+                Some(snap),
+            )
+            .expect("submit stamped fem job");
+
+        let mut got = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        match got {
+            Some(BackgroundResult::FemAnalysis {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                job_cfg,
+                result,
+            }) => {
+                assert_eq!(doc_name, doc.name);
+                assert_eq!(mesh_revision, 7);
+                assert_eq!(job_generation, 42);
+                assert_eq!(captured_identity, captured_id);
+                assert_eq!(job_cfg.force_n, cfg.force_n);
+                assert_eq!(job_cfg.grid_resolution, cfg.grid_resolution);
+                assert_eq!(job_cfg.material, cfg.material);
+                assert_eq!(result.status, FemStatus::Valid);
+                assert!(result.verify_integrity());
+            }
+            _ => panic!("expected stamped BackgroundResult::FemAnalysis"),
+        }
     }
 }

@@ -2085,33 +2085,45 @@ impl AssemblyDocument {
         true
     }
 
+    /// Atomically and durably saves this `AssemblyDocument` to `path` using the shared `project.rs`
+    /// `dirfd`-pinned `create_new` + `fsync` + target-symlink-rejection + durable backup/rollback
+    /// pipeline.
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
         let mut out = self.clone();
         out.schema_version = ASSEMBLY_SCHEMA_VERSION;
         out.validate()?;
         let json = serde_json::to_string_pretty(&out)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("assembly");
-        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, json)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(())
+        crate::project::save_file_atomic_durable(path, json.as_bytes(), ".hcasm Baugruppe")
     }
 
+    /// Fault-injection seam for deterministic testing of `.hcasm` atomic save, backup, and rollback
+    /// under simulated I/O failures. Production callers MUST use [`Self::save_to_file`].
+    #[doc(hidden)]
+    pub fn save_to_file_with_faults(
+        &self,
+        path: &Path,
+        faults: &crate::project::SaveIoFaultPlan,
+    ) -> Result<(), CoreError> {
+        let mut out = self.clone();
+        out.schema_version = ASSEMBLY_SCHEMA_VERSION;
+        out.validate()?;
+        let json = serde_json::to_string_pretty(&out)?;
+        crate::project::save_file_atomic_durable_with_faults(
+            path,
+            json.as_bytes(),
+            ".hcasm Baugruppe",
+            Some(faults),
+        )
+    }
+
+    /// Loads an `.hcasm` file through the bounded regular-file reader (rejecting symlinks, FIFOs,
+    /// directories, devices, oversized files, duplicate JSON keys, and non-finite floats).
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
-        let json = std::fs::read_to_string(path)?;
+        let json = crate::project::read_regular_text_bounded(
+            path,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            ".hcasm Baugruppe",
+        )?;
         Self::from_json_str(&json)
     }
 
@@ -2176,6 +2188,7 @@ impl AssemblyDocument {
                             c.name
                         )));
                     }
+                    part.validate_finite_fields()?;
                 }
                 ComponentSource::StepFile { .. } => {}
             }
@@ -2402,6 +2415,25 @@ impl AssemblyDocument {
                 }
             }
         }
+        for cfg in &self.configurations {
+            if let Some(exp) = cfg.exploded_factor {
+                if !exp.is_finite() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Baugruppen-Konfiguration '{}' besitzt nicht-finiten Explosionsfaktor.",
+                        cfg.name
+                    )));
+                }
+            }
+            for (&mate_id, &val) in &cfg.mate_value_overrides {
+                if !val.is_finite() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Baugruppen-Konfiguration '{}' besitzt nicht-finiten Verknuepfungswert fuer Mate #{mate_id}.",
+                        cfg.name
+                    )));
+                }
+            }
+        }
+        crate::project::validate_finite_floats(self, ".hcasm Baugruppe")?;
         Ok(())
     }
 
@@ -2448,7 +2480,22 @@ impl AssemblyDocument {
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
+        crate::evidence::validate_strict_json_str(
+            s,
+            crate::project::MAX_DOCUMENT_JSON_BYTES,
+            crate::evidence::MAX_STRICT_JSON_DEPTH,
+        )
+        .map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiges .hcasm JSON (RFC 8259 / Duplikat- oder Strukturpruefung): {e}"
+            ))
+        })?;
         let mut doc: Self = serde_json::from_str(s)?;
+        if doc.schema_version == 0 {
+            return Err(CoreError::InvalidDocument(
+                "Ungueltige .hcasm schema_version 0 (erwartet >= 1)".into(),
+            ));
+        }
         if doc.schema_version > ASSEMBLY_SCHEMA_VERSION {
             return Err(CoreError::UnsupportedVersion {
                 found: doc.schema_version,

@@ -102,6 +102,7 @@ pub struct HainbuchCadApp {
     worker: BackgroundWorker,
     fem_job_generation: u64,
     in_flight_fem_job: Option<InFlightFemJob>,
+    last_fem_identity_key: Option<FemWorkspaceIdentity>,
     cached_fem_binding: Option<CachedFemBinding>,
     last_fem_sync_watermark: (u64, hainbuch_core::MaterialKind, bool),
     drawing_job_generation: u64,
@@ -141,6 +142,56 @@ struct InFlightFemJob {
     generation: u64,
     identity: FemWorkspaceIdentity,
     cfg: hainbuch_core::fem::FemConfig,
+}
+
+fn fem_configs_equivalent(
+    a: &hainbuch_core::fem::FemConfig,
+    b: &hainbuch_core::fem::FemConfig,
+) -> bool {
+    if a.grid_resolution != b.grid_resolution
+        || a.fixed_side != b.fixed_side
+        || a.load_side != b.load_side
+        || a.material != b.material
+        || a.mesher != b.mesher
+    {
+        return false;
+    }
+    let mut a_fixed = a.fixed_face_ids.clone();
+    a_fixed.sort_unstable();
+    a_fixed.dedup();
+    let mut b_fixed = b.fixed_face_ids.clone();
+    b_fixed.sort_unstable();
+    b_fixed.dedup();
+    if a_fixed != b_fixed {
+        return false;
+    }
+    let mut a_load = a.load_face_ids.clone();
+    a_load.sort_unstable();
+    a_load.dedup();
+    let mut b_load = b.load_face_ids.clone();
+    b_load.sort_unstable();
+    b_load.dedup();
+    if a_load != b_load {
+        return false;
+    }
+    if hainbuch_core::evidence::ContentHash::from_json(&a.fixed_refs)
+        != hainbuch_core::evidence::ContentHash::from_json(&b.fixed_refs)
+        || hainbuch_core::evidence::ContentHash::from_json(&a.load_refs)
+            != hainbuch_core::evidence::ContentHash::from_json(&b.load_refs)
+    {
+        return false;
+    }
+    for (fa, fb) in a.force_n.iter().zip(b.force_n.iter()) {
+        if !fa.is_finite() || !fb.is_finite() {
+            return false;
+        }
+        let na = if *fa == 0.0 { 0.0_f64 } else { *fa };
+        let nb = if *fb == 0.0 { 0.0_f64 } else { *fb };
+        if na.to_bits() != nb.to_bits() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +476,7 @@ impl HainbuchCadApp {
             worker: BackgroundWorker::default(),
             fem_job_generation: 0,
             in_flight_fem_job: None,
+            last_fem_identity_key: None,
             cached_fem_binding: None,
             last_fem_sync_watermark: (
                 last_published_mesh_rev,
@@ -533,6 +585,7 @@ impl HainbuchCadApp {
             worker: BackgroundWorker::default(),
             fem_job_generation: 0,
             in_flight_fem_job: None,
+            last_fem_identity_key: None,
             cached_fem_binding: None,
             last_fem_sync_watermark: (
                 last_published_mesh_rev,
@@ -630,6 +683,7 @@ impl HainbuchCadApp {
     fn clear_analysis_overlays_keep_temp_dir(&mut self) {
         self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
         self.in_flight_fem_job = None;
+        self.last_fem_identity_key = None;
         self.cached_fem_binding = None;
         self.drawing_job_generation = self.drawing_job_generation.wrapping_add(1).max(1);
         self.in_flight_drawing_job = None;
@@ -895,14 +949,22 @@ impl HainbuchCadApp {
         let live_binding = live_pair.as_ref().map(|(b, _)| b.clone());
         let live_identity = live_pair.as_ref().map(|(_, id)| id.clone());
 
-        // Supersede & cancel any in-flight static FEM job whose captured identity drifted!
-        if let Some(ref job) = self.in_flight_fem_job {
-            if live_identity.as_ref() != Some(&job.identity) {
-                self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
-                self.in_flight_fem_job = None;
+        // Supersede & cancel any in-flight static FEM job whenever live composite identity drifted!
+        let drifted_from_watermark = self
+            .last_fem_identity_key
+            .as_ref()
+            .is_some_and(|prev| live_identity.as_ref() != Some(prev));
+        let drifted_from_in_flight = self
+            .in_flight_fem_job
+            .as_ref()
+            .is_some_and(|job| live_identity.as_ref() != Some(&job.identity));
+        if drifted_from_watermark || drifted_from_in_flight {
+            self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
+            if self.in_flight_fem_job.take().is_some() {
                 self.worker.cancel_current();
             }
         }
+        self.last_fem_identity_key = live_identity.clone();
 
         self.workspaces.fem.evaluate_freshness(
             live_identity.as_ref(),
@@ -1019,8 +1081,135 @@ impl HainbuchCadApp {
         }
     }
 
-    /// Fail-closed delivery gate for completed static FEM jobs (3 gates: job generation,
-    /// live composite identity, and full Schema v3 cryptographic integrity & model/BC binding).
+    /// Submits a background static 3D FEM job stamped with a monotonic `fem_job_generation`,
+    /// immutable composite [`FemWorkspaceIdentity`], and captured [`FemConfig`]. Fails closed
+    /// without spawning a worker if no valid current 3D solid or live identity exists.
+    fn submit_async_fem_analysis(&mut self) -> Result<u64, String> {
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            let msg = "Kein gueltiger aktueller 3D-Koerper fuer 3D-FEM vorhanden".to_string();
+            self.status_toast = format!("FEM-Startfehler: {msg}");
+            return Err(msg);
+        }
+        self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+        let Some((_, captured_id)) = self.live_fem_identity() else {
+            let msg = "Live-FEM-Identitaet konnte nicht berechnet werden".to_string();
+            self.status_toast = format!("FEM-Startfehler: {msg}");
+            return Err(msg);
+        };
+        let bound_snapshot = self.ctrl.capture_fem_snapshot();
+        let job_cfg = self.workspaces.fem.fem_cfg.clone();
+        let Some(ref solid) = self.ctrl.solid else {
+            let msg = "Kein gueltiger 3D-Koerper fuer 3D-FEM vorhanden".to_string();
+            self.status_toast = format!("FEM-Startfehler: {msg}");
+            return Err(msg);
+        };
+        let next_gen = self.fem_job_generation.wrapping_add(1).max(1);
+        match self.worker.submit_fem_analysis(
+            self.ctrl.doc.name.clone(),
+            self.ctrl.mesh_revision,
+            next_gen,
+            captured_id.clone(),
+            solid,
+            std::sync::Arc::clone(&self.ctrl.mesh),
+            self.ctrl.mass_props,
+            job_cfg.clone(),
+            Some(self.ctrl.tnp_registry.clone()),
+            bound_snapshot,
+        ) {
+            Ok(()) => {
+                self.workspaces.fem.last_job_cancelled = false;
+                self.fem_job_generation = next_gen;
+                self.last_fem_identity_key = Some(captured_id.clone());
+                self.in_flight_fem_job = Some(InFlightFemJob {
+                    generation: next_gen,
+                    identity: captured_id,
+                    cfg: job_cfg,
+                });
+                self.status_toast =
+                    format!("3D-FEM-Analyse (Gen #{next_gen}) im Hintergrund gestartet...");
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.status_toast = format!("FEM-Startfehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Gate 3 independent verifier: validates that `job_cfg` matches the LIVE workspace
+    /// `self.workspaces.fem.fem_cfg` (with live material), `res.verify_integrity()` passes, AND
+    /// `res.verify_model_binding(...)` binds cleanly against the LIVE `live_bind` + LIVE config
+    /// (never trusting a stale `job_cfg`!).
+    fn verify_fem_result_against_live_config(
+        &self,
+        live_bind: &hainbuch_core::fem::FemModelBindingContext,
+        job_cfg: &hainbuch_core::fem::FemConfig,
+        res: &hainbuch_core::fem::FemResult,
+    ) -> bool {
+        let mut live_effective_cfg = self.workspaces.fem.fem_cfg.clone();
+        live_effective_cfg.material = self.ctrl.doc.material;
+        if !fem_configs_equivalent(job_cfg, &live_effective_cfg) {
+            return false;
+        }
+        if !res.verify_integrity() {
+            return false;
+        }
+        res.verify_model_binding(
+            live_bind,
+            &live_effective_cfg,
+            &self.ctrl.mesh,
+            Some(&self.ctrl.tnp_registry),
+        )
+        .is_ok()
+    }
+
+    /// Polled-result entry point for stamped [`BackgroundResult::FemAnalysis`] messages.
+    /// Protects any active newer `in_flight_fem_job`: ONLY clears `self.in_flight_fem_job` when
+    /// the arriving `job_generation` matches the tracked in-flight job's generation!
+    fn handle_polled_fem_analysis_result(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: FemWorkspaceIdentity,
+        job_cfg: hainbuch_core::fem::FemConfig,
+        res: hainbuch_core::fem::FemResult,
+    ) -> bool {
+        if self
+            .in_flight_fem_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            if let Some(tracked) = self.in_flight_fem_job.take() {
+                if tracked.identity != captured_identity
+                    || !fem_configs_equivalent(&tracked.cfg, &job_cfg)
+                {
+                    let notice =
+                        "Veraltetes FEM-Ergebnis verworfen (In-Flight-Job-Identitaet/Lastfall-Mismatch)."
+                            .to_string();
+                    self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+            }
+        }
+        if doc_name != self.ctrl.doc.name || mesh_revision != self.ctrl.mesh_revision {
+            let notice = format!(
+                "Veraltetes FEM-Ergebnis (Job-Gen #{job_generation}, '{doc_name}' rev {mesh_revision} != '{}' rev {}) verworfen (Bauteil zwischenzeitlich geaendert).",
+                self.ctrl.doc.name, self.ctrl.mesh_revision
+            );
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        self.deliver_fem_analysis_result(job_generation, Some(captured_identity), job_cfg, res)
+    }
+
+    /// Fail-closed delivery gate for completed static FEM jobs (3 independent fail-closed gates:
+    /// 1. monotonic job generation,
+    /// 2. mandatory non-`None` live composite `FemWorkspaceIdentity` match,
+    /// 3. full Schema v3 cryptographic integrity + LIVE `fem_cfg` / model / BC binding).
+    ///
     /// Returns `true` ONLY if accepted and installed as current.
     fn deliver_fem_analysis_result(
         &mut self,
@@ -1029,6 +1218,7 @@ impl HainbuchCadApp {
         job_cfg: hainbuch_core::fem::FemConfig,
         res: hainbuch_core::fem::FemResult,
     ) -> bool {
+        // Gate 1: Monotonic job generation (fail-closed)
         if job_generation != self.fem_job_generation {
             let notice = format!(
                 "Veraltetes FEM-Ergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
@@ -1046,7 +1236,16 @@ impl HainbuchCadApp {
             self.status_toast = notice;
             return false;
         };
-        if job_identity.as_ref().is_some_and(|jid| *jid != live_id) {
+        // Gate 2: Mandatory captured composite identity match (NO `None` fail-open!)
+        let Some(jid) = job_identity else {
+            let notice =
+                "Veraltetes FEM-Ergebnis verworfen (fehlende Job-Identitaet / Fail-Closed)."
+                    .to_string();
+            self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        };
+        if jid != live_id {
             let notice =
                 "Veraltetes FEM-Ergebnis verworfen (Modell, Werkstoff, Lastfall oder Netzkonfiguration zwischenzeitlich geaendert)."
                     .to_string();
@@ -1054,29 +1253,22 @@ impl HainbuchCadApp {
             self.status_toast = notice;
             return false;
         }
-        let mut effective_cfg = job_cfg;
-        effective_cfg.material = self.ctrl.doc.material;
-        if !res.verify_integrity()
-            || res
-                .verify_model_binding(
-                    &live_bind,
-                    &effective_cfg,
-                    &self.ctrl.mesh,
-                    Some(&self.ctrl.tnp_registry),
-                )
-                .is_err()
-        {
+        // Gate 3: Independent LIVE config + Schema v3 cryptographic integrity & model/BC binding
+        if !self.verify_fem_result_against_live_config(&live_bind, &job_cfg, &res) {
             let notice =
-                "FEM-Ergebnis verworfen (Integritaets- oder Modell-/Lastfall-Bindungs-Mismatch)."
+                "FEM-Ergebnis verworfen (Integritaets- oder Live-Modell-/Lastfall-Bindungs-Mismatch)."
                     .to_string();
             self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
             self.status_toast = notice;
             return false;
         }
+        let mut live_effective_cfg = self.workspaces.fem.fem_cfg.clone();
+        live_effective_cfg.material = self.ctrl.doc.material;
         let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
+        self.last_fem_identity_key = Some(live_id.clone());
         self.workspaces
             .fem
-            .apply_verified_result(res, live_id, effective_cfg);
+            .apply_verified_result(res, live_id, live_effective_cfg);
         if ok {
             self.attach_active_fem_to_evidence_graph();
         }
@@ -1563,7 +1755,6 @@ impl HainbuchCadApp {
     }
 
     fn save_hcad_to_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        self.ctrl.commit_transaction();
         let envelope = self.active_evidence_envelope();
         match self
             .ctrl
@@ -1571,14 +1762,26 @@ impl HainbuchCadApp {
             .save_to_file_with_evidence(path, envelope.as_ref())
         {
             Ok(()) => {
+                self.ctrl.commit_transaction();
                 self.ctrl.current_file = Some(path.to_path_buf());
                 self.ctrl.dirty = false;
                 autosave::clear_autosave();
+                self.project_open_notice = None;
                 self.status_toast = format!("Gespeichert: {}", path.display());
                 Ok(())
             }
             Err(e) => {
                 let msg = format!("Speicherfehler: {e}");
+                self.project_open_notice = Some(ProjectOpenNotice {
+                    kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                    title: "Speichern fehlgeschlagen (.hcad)".into(),
+                    detail: format!(
+                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unveraendert): {e}",
+                        path.display()
+                    ),
+                    recovered_from: None,
+                    cleaned_temp_count: 0,
+                });
                 self.status_toast = msg.clone();
                 Err(msg)
             }
@@ -1589,20 +1792,24 @@ impl HainbuchCadApp {
         &mut self,
         path: &std::path::Path,
     ) -> Result<hainbuch_core::project::ProjectManifest, String> {
-        self.ctrl.commit_transaction();
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let mut drawing_cfg = self.workspaces.drawing.drawing_cfg.clone();
+        drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
         let pkg = ProjectPackage::from_part_with_evidence(
             self.ctrl.doc.clone(),
-            Some(self.workspaces.drawing.drawing_cfg.clone()),
+            Some(drawing_cfg.clone()),
             Some(self.workspaces.assembly.assembly.clone()),
             self.active_evidence_envelope(),
         );
         match pkg.save_hcproj(path) {
             Ok(manifest) => {
+                self.workspaces.drawing.drawing_cfg.datum_tags = drawing_cfg.datum_tags;
+                self.workspaces.drawing.drawing_cfg.gdt_callouts = drawing_cfg.gdt_callouts;
+                self.ctrl.commit_transaction();
                 self.ctrl.current_project_file = Some(path.to_path_buf());
                 self.ctrl.dirty = false;
                 autosave::clear_autosave();
+                self.project_open_notice = None;
                 self.status_toast = format!(
                     "Projektpaket gespeichert ({} SHA-256 Eintraege): {}",
                     manifest.sha256_inventory.len(),
@@ -1612,6 +1819,16 @@ impl HainbuchCadApp {
             }
             Err(e) => {
                 let msg = format!("Projektpaket-Fehler: {e}");
+                self.project_open_notice = Some(ProjectOpenNotice {
+                    kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                    title: "Projektpaket speichern fehlgeschlagen (.hcproj)".into(),
+                    detail: format!(
+                        "'{}' konnte nicht sicher gespeichert werden (aktuelles Dokument bleibt unveraendert): {e}",
+                        path.display()
+                    ),
+                    recovered_from: None,
+                    cleaned_temp_count: 0,
+                });
                 self.status_toast = msg.clone();
                 Err(msg)
             }
@@ -1703,39 +1920,7 @@ impl HainbuchCadApp {
         match fem_act {
             FemAction::None => {}
             FemAction::RunAnalysis => {
-                if self.ctrl.solid.is_some() {
-                    self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
-                    self.workspaces.fem.last_job_cancelled = false;
-                    let captured_id = self.live_fem_identity().map(|(_, id)| id);
-                    let bound_snapshot = self.ctrl.capture_fem_snapshot();
-                    let job_cfg = self.workspaces.fem.fem_cfg.clone();
-                    if let Some(ref solid) = self.ctrl.solid {
-                        match self.worker.submit_fem_analysis(
-                            self.ctrl.doc.name.clone(),
-                            self.ctrl.mesh_revision,
-                            solid,
-                            self.ctrl.mesh.clone(),
-                            self.ctrl.mass_props,
-                            job_cfg.clone(),
-                            Some(self.ctrl.tnp_registry.clone()),
-                            bound_snapshot,
-                        ) {
-                            Ok(()) => {
-                                self.fem_job_generation =
-                                    self.fem_job_generation.wrapping_add(1).max(1);
-                                self.in_flight_fem_job =
-                                    captured_id.map(|identity| InFlightFemJob {
-                                        generation: self.fem_job_generation,
-                                        identity,
-                                        cfg: job_cfg,
-                                    });
-                                self.status_toast =
-                                    "3D-FEM-Analyse im Hintergrund gestartet...".into();
-                            }
-                            Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
-                        }
-                    }
-                }
+                let _ = self.submit_async_fem_analysis();
             }
             FemAction::RunConvergence => {
                 if let Some(ref solid) = self.ctrl.solid {
@@ -3462,7 +3647,19 @@ impl HainbuchCadApp {
                         self.restore_persisted_evidence_envelope(env);
                     }
                 }
-                Err(e) => self.status_toast = format!("Oeffnen fehlgeschlagen: {e}"),
+                Err(e) => {
+                    self.project_open_notice = Some(ProjectOpenNotice {
+                        kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                        title: "Bauteil-Datei abgelehnt (Integritaets-/Dateifehler)".into(),
+                        detail: format!(
+                            "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen (aktuelles Dokument bleibt unveraendert): {e}",
+                            path.display()
+                        ),
+                        recovered_from: None,
+                        cleaned_temp_count: 0,
+                    });
+                    self.status_toast = format!("Oeffnen fehlgeschlagen: {e}");
+                }
             },
             StartupFileKind::Assembly => {
                 match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
@@ -3486,6 +3683,16 @@ impl HainbuchCadApp {
                         );
                     }
                     Err(e) => {
+                        self.project_open_notice = Some(ProjectOpenNotice {
+                            kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                            title: "Baugruppe abgelehnt (Integritaets-/Dateifehler)".into(),
+                            detail: format!(
+                                "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen (aktuelles Dokument bleibt unveraendert): {e}",
+                                path.display()
+                            ),
+                            recovered_from: None,
+                            cleaned_temp_count: 0,
+                        });
                         self.status_toast = format!("Baugruppe oeffnen fehlgeschlagen: {e}");
                     }
                 }
@@ -4103,7 +4310,6 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::SaveHcad => {
-                self.ctrl.commit_transaction();
                 let target = self.ctrl.current_file.clone().or_else(|| {
                     rfd::FileDialog::new()
                         .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
@@ -4115,7 +4321,6 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::SaveAsHcad => {
-                self.ctrl.commit_transaction();
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
                     .add_filter("Hainbuch CAD", &["hcad"])
@@ -4142,7 +4347,6 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::SaveProjectPackage => {
-                self.ctrl.commit_transaction();
                 let default_name = format!("{}.hcproj", self.ctrl.doc.name);
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(default_name)
@@ -8427,6 +8631,69 @@ impl HainbuchCadApp {
             };
         }
     }
+    fn show_status_bar(&mut self, ctx: &egui::Context) {
+        let selected_plane_label = self.selected_plane.map(|pt| self.plane_display_name(pt));
+        let worker_threads = self.worker.active_thread_count();
+        let worker_status_owned: Option<String> = match self.worker.active_label() {
+            Some(lbl) => Some(format!("{lbl} ({worker_threads}T)")),
+            None if worker_threads > 0 => Some(format!("Abbruch ({worker_threads}T)...")),
+            None => None,
+        };
+        draw_status_bar(
+            ctx,
+            &self.ctrl,
+            &mut self.panels,
+            self.pending_cmd.as_ref(),
+            self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some(),
+            worker_status_owned.as_deref(),
+            self.tool,
+            &self.selection,
+            self.selected_plane,
+            selected_plane_label.as_deref(),
+            self.cursor_world_pos,
+            &self.bvh,
+            &self.status_toast,
+            &self.gpu_backend_name,
+            self.live_sync.sync_count,
+        );
+    }
+
+    fn show_project_open_notice_banner(&mut self, ctx: &egui::Context) {
+        if let Some(notice) = self.project_open_notice.clone() {
+            let mut dismiss = false;
+            let (accent, bg) = match notice.kind {
+                ProjectOpenNoticeKind::RecoveredFromBackup => {
+                    (CAD_AMBER, Color32::from_rgb(255, 248, 225))
+                }
+                ProjectOpenNoticeKind::IntegrityOrOpenError => {
+                    (HAINBUCH_RED, Color32::from_rgb(254, 236, 236))
+                }
+            };
+            let banner_frame = egui::Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.5_f32, accent))
+                .inner_margin(egui::Margin::symmetric(10, 6));
+            egui::TopBottomPanel::top("hcproj_recovery_notice_banner_v1")
+                .frame(banner_frame)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("[{}] {}", notice.title, notice.detail))
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Schliessen").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.project_open_notice = None;
+            }
+        }
+    }
 }
 
 impl eframe::App for HainbuchCadApp {
@@ -8480,26 +8747,19 @@ impl eframe::App for HainbuchCadApp {
                 BackgroundResult::FemAnalysis {
                     doc_name,
                     mesh_revision,
+                    job_generation,
+                    captured_identity,
+                    job_cfg,
                     result: res,
                 } => {
-                    let in_flight = self.in_flight_fem_job.take();
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        let (job_gen, job_id, job_cfg) = match in_flight {
-                            Some(job) => (job.generation, Some(job.identity), job.cfg),
-                            None => (
-                                self.fem_job_generation.wrapping_sub(1),
-                                None,
-                                self.workspaces.fem.fem_cfg.clone(),
-                            ),
-                        };
-                        let _ = self.deliver_fem_analysis_result(job_gen, job_id, job_cfg, *res);
-                    } else {
-                        let notice =
-                            "Veraltetes FEM-Ergebnis verworfen (Bauteil zwischenzeitlich geaendert)"
-                                .to_string();
-                        self.workspaces.fem.last_discarded_stale_job_notice = Some(notice.clone());
-                        self.status_toast = notice;
-                    }
+                    let _ = self.handle_polled_fem_analysis_result(
+                        doc_name,
+                        mesh_revision,
+                        job_generation,
+                        captured_identity,
+                        job_cfg,
+                        *res,
+                    );
                 }
                 BackgroundResult::FemConvergence {
                     doc_name,
@@ -8785,66 +9045,10 @@ impl eframe::App for HainbuchCadApp {
         }
 
         // 2. Bottom Hainbuch CAD Status Bar
-        let selected_plane_label = self.selected_plane.map(|pt| self.plane_display_name(pt));
-        let worker_threads = self.worker.active_thread_count();
-        let worker_status_owned: Option<String> = match self.worker.active_label() {
-            Some(lbl) => Some(format!("{lbl} ({worker_threads}T)")),
-            None if worker_threads > 0 => Some(format!("Abbruch ({worker_threads}T)...")),
-            None => None,
-        };
-        draw_status_bar(
-            ctx,
-            &self.ctrl,
-            &mut self.panels,
-            self.pending_cmd.as_ref(),
-            self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some(),
-            worker_status_owned.as_deref(),
-            self.tool,
-            &self.selection,
-            self.selected_plane,
-            selected_plane_label.as_deref(),
-            self.cursor_world_pos,
-            &self.bvh,
-            &self.status_toast,
-            &self.gpu_backend_name,
-            self.live_sync.sync_count,
-        );
+        self.show_status_bar(ctx);
 
-        // 2b. Visible .hcproj crash-recovery / integrity-rejection banner (never silently hidden)
-        if let Some(notice) = self.project_open_notice.clone() {
-            let mut dismiss = false;
-            let (accent, bg) = match notice.kind {
-                ProjectOpenNoticeKind::RecoveredFromBackup => {
-                    (CAD_AMBER, Color32::from_rgb(255, 248, 225))
-                }
-                ProjectOpenNoticeKind::IntegrityOrOpenError => {
-                    (HAINBUCH_RED, Color32::from_rgb(254, 236, 236))
-                }
-            };
-            let banner_frame = egui::Frame::NONE
-                .fill(bg)
-                .stroke(Stroke::new(1.5_f32, accent))
-                .inner_margin(egui::Margin::symmetric(10, 6));
-            egui::TopBottomPanel::top("hcproj_recovery_notice_banner_v1")
-                .frame(banner_frame)
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("[{}] {}", notice.title, notice.detail))
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Schliessen").clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    });
-                });
-            if dismiss {
-                self.project_open_notice = None;
-            }
-        }
+        // 2b. Visible file/project crash-recovery / integrity-rejection banner (never silently hidden)
+        self.show_project_open_notice_banner(ctx);
 
         // Auto-switch unified left Manager tab when pending_cmd transitions None <-> Some
         let pending_now = self.pending_cmd.is_some();
@@ -9047,7 +9251,6 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             TaskPaneAction::PdmSaveRevision { message, tag } => {
-                self.ctrl.commit_transaction();
                 if let Some(path) = self.ctrl.current_file.clone() {
                     let envelope = self.active_evidence_envelope();
                     if let Err(e) = self
@@ -9057,6 +9260,7 @@ impl eframe::App for HainbuchCadApp {
                     {
                         self.status_toast = format!("Speichern fehlgeschlagen: {e}");
                     } else {
+                        self.ctrl.commit_transaction();
                         self.ctrl.dirty = false;
                         let tag_opt = if tag.trim().is_empty() {
                             None
@@ -13815,6 +14019,1191 @@ mod tests {
             extract_svg_text_elements(&std::fs::read_to_string(&hcad_svg).expect("read hcad svg"));
         assert!(hcad_svg_texts.iter().any(|t| t == "(48.0) (REF)"));
         assert!(hcad_svg_texts.iter().any(|t| t.contains("0.015")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c13_p3_fem_file_switch_same_geometry_different_load_case_defense_in_depth_voxel() {
+        use crate::workspaces::fem::FemDriftCause;
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::evidence::{EvidenceStatus, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle13_p3_fem_switch_voxel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let case_a_path = tmp.join("case_a.hcad");
+        let case_b_path = tmp.join("case_b.hcad");
+
+        let cfg_a = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let cfg_b = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [9000.0, -3000.0, 1000.0],
+            material: hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+
+        // 1. Stage two .hcad files with bit-identical geometry/mesh and distinct sealed load cases A vs B
+        let base_doc = PartDocument::sample_hainbuch_flange();
+
+        let mut app_stage_a = HainbuchCadApp::new_headless_for_test(base_doc.clone());
+        app_stage_a.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app_stage_a.workspaces.fem.fem_cfg = cfg_a.clone();
+        app_stage_a.fem_job_generation = 1;
+        let (_, id_a_stage) = app_stage_a.live_fem_identity().expect("stage id A");
+        let snap_a = app_stage_a.ctrl.capture_fem_snapshot().expect("snap A");
+        let fem_a = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_a,
+            &cfg_a,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("solve voxel A");
+        assert_eq!(fem_a.status, FemStatus::Valid);
+        let cert_a = fem_a
+            .integrity
+            .as_ref()
+            .expect("cert A")
+            .certificate_sha256
+            .clone();
+        assert!(app_stage_a.deliver_fem_analysis_result(
+            1,
+            Some(id_a_stage),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        app_stage_a
+            .save_hcad_to_path(&case_a_path)
+            .expect("save case_a.hcad");
+
+        let mut app_stage_b = HainbuchCadApp::new_headless_for_test(base_doc);
+        app_stage_b.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app_stage_b.workspaces.fem.fem_cfg = cfg_b.clone();
+        app_stage_b.fem_job_generation = 1;
+        let (_, id_b_stage) = app_stage_b.live_fem_identity().expect("stage id B");
+        let snap_b = app_stage_b.ctrl.capture_fem_snapshot().expect("snap B");
+        let fem_b = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_b,
+            &cfg_b,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("solve voxel B");
+        assert_eq!(fem_b.status, FemStatus::Valid);
+        let cert_b = fem_b
+            .integrity
+            .as_ref()
+            .expect("cert B")
+            .certificate_sha256
+            .clone();
+        assert_ne!(
+            cert_a, cert_b,
+            "Load Cases A and B must have distinct certs"
+        );
+        assert!(app_stage_b.deliver_fem_analysis_result(
+            1,
+            Some(id_b_stage),
+            cfg_b.clone(),
+            fem_b.clone()
+        ));
+        app_stage_b
+            .save_hcad_to_path(&case_b_path)
+            .expect("save case_b.hcad");
+
+        // 2. Open File A, record identity & generation, then switch to File B via open_part_or_project_path
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.open_part_or_project_path(&case_a_path);
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(app.workspaces.fem.fem_cfg.force_n, cfg_a.force_n);
+        let gen_a = app.fem_job_generation;
+        let (_, id_a) = app.live_fem_identity().expect("live id A");
+
+        app.open_part_or_project_path(&case_b_path);
+        let gen_b = app.fem_job_generation;
+        assert!(
+            gen_b > gen_a,
+            "file switch A -> B must strictly bump fem_job_generation ({gen_b} > {gen_a})"
+        );
+        assert!(app.in_flight_fem_job.is_none());
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        let stress_b_before: Vec<f32> = app
+            .workspaces
+            .fem
+            .cached_vertex_stress
+            .as_ref()
+            .expect("cached vertex stress B")
+            .to_vec();
+        assert!(!stress_b_before.is_empty());
+
+        let (bind_b, id_b) = app.live_fem_identity().expect("live id B");
+        assert_eq!(
+            id_b.model_revision_sha256, id_a.model_revision_sha256,
+            "bit-identical geometry must share model_revision_sha256"
+        );
+        assert_eq!(
+            id_b.brep_solid_sha256, id_a.brep_solid_sha256,
+            "bit-identical geometry must share brep_solid_sha256"
+        );
+        assert_eq!(
+            id_b.geometry_sha256, id_a.geometry_sha256,
+            "bit-identical geometry must share geometry_sha256"
+        );
+        assert_ne!(
+            id_b.load_bc_only_sha256, id_a.load_bc_only_sha256,
+            "distinct load cases must differ in load_bc_only_sha256"
+        );
+        assert_ne!(
+            id_b.bc_and_mesh_config_sha256, id_a.bc_and_mesh_config_sha256,
+            "distinct load cases must differ in bc_and_mesh_config_sha256"
+        );
+
+        let assert_state_b_intact = |a: &HainbuchCadApp, context: &str| {
+            assert_eq!(
+                a.workspaces
+                    .fem
+                    .fem_out
+                    .as_ref()
+                    .and_then(|r| r.integrity.as_ref())
+                    .map(|c| c.certificate_sha256.as_str()),
+                Some(cert_b.as_str()),
+                "{context}: fem_out must remain cert_b"
+            );
+            assert!(
+                a.workspaces.fem.freshness.is_current_verified(),
+                "{context}: freshness must remain CurrentVerified"
+            );
+            assert!(
+                a.workspaces.fem.show_3d_heatmap,
+                "{context}: 3D stress heatmap must remain active"
+            );
+            assert_eq!(
+                a.workspaces
+                    .fem
+                    .cached_vertex_stress
+                    .as_ref()
+                    .map(|v| v.as_slice()),
+                Some(stress_b_before.as_slice()),
+                "{context}: cached_vertex_stress must remain exact Result B"
+            );
+            assert_eq!(
+                a.workspaces.fem.solved_cfg.as_ref().map(|c| c.force_n),
+                Some(cfg_b.force_n),
+                "{context}: solved_cfg must remain Load Case B"
+            );
+            let eg = a
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("evidence graph B intact");
+            assert_eq!(
+                eg.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+                Some(EvidenceStatus::Valid),
+                "{context}: NODE_STRUCTURAL_FEM must remain Valid"
+            );
+            assert!(
+                eg.verify_certificate_integrity(),
+                "{context}: evidence graph certificate integrity must remain valid"
+            );
+            assert_eq!(
+                eg.structural_fem_ledger_statuses()
+                    .into_iter()
+                    .find(|r| r.is_active)
+                    .map(|r| r.certificate_sha256),
+                Some(cert_b.clone()),
+                "{context}: evidence graph active ledger cert must remain cert_b"
+            );
+        };
+        assert_state_b_intact(&app, "initial file B open");
+
+        // 3a. Gate 1: Old generation post-switch
+        assert!(!app.deliver_fem_analysis_result(
+            gen_a,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(app
+            .workspaces
+            .fem
+            .last_discarded_stale_job_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("Job-Gen") && m.contains("verworfen")));
+        assert_state_b_intact(&app, "after Gate 1 rejection");
+
+        // 3b. Gate 2a: Same geometry + same generation + mismatched Some(id_a)
+        assert!(!app.deliver_fem_analysis_result(
+            gen_b,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(app
+            .workspaces
+            .fem
+            .last_discarded_stale_job_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("verworfen")));
+        assert_state_b_intact(&app, "after Gate 2a Some(id_a) rejection");
+
+        // 3c. Gate 2b: Same geometry + same generation + job_identity: None + mismatched cfg_a (NO fail-open!)
+        assert!(!app.deliver_fem_analysis_result(gen_b, None, cfg_a.clone(), fem_a.clone()));
+        assert!(app
+            .workspaces
+            .fem
+            .last_discarded_stale_job_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("fehlende Job-Identitaet")));
+        assert_state_b_intact(&app, "after Gate 2b None fail-closed rejection");
+
+        // 3d. Gate 3 independent LIVE config bind (even if Gate 2 were bypassed with live id_b!)
+        assert!(
+            !app.verify_fem_result_against_live_config(&bind_b, &cfg_a, &fem_a),
+            "Gate 3 helper must independently reject stale cfg_a/fem_a against live cfg_b"
+        );
+        assert!(
+            !app.deliver_fem_analysis_result(
+                gen_b,
+                Some(id_b.clone()),
+                cfg_a.clone(),
+                fem_a.clone()
+            ),
+            "Gate 3 must block mismatched job_cfg + fem_a even when Gate 2 matches id_b"
+        );
+        assert_state_b_intact(&app, "after Gate 3 (cfg_a, fem_a) rejection");
+
+        assert!(
+            !app.deliver_fem_analysis_result(
+                gen_b,
+                Some(id_b.clone()),
+                cfg_b.clone(),
+                fem_a.clone()
+            ),
+            "Gate 3 must block fem_a certificate against live cfg_b even when job_cfg == cfg_b"
+        );
+        assert_state_b_intact(&app, "after Gate 3 (cfg_b, fem_a) rejection");
+
+        assert!(
+            !app.deliver_fem_analysis_result(
+                gen_b,
+                Some(id_b.clone()),
+                cfg_a.clone(),
+                fem_b.clone()
+            ),
+            "Gate 3 must block job_cfg mismatch (cfg_a != live cfg_b) even with fem_b"
+        );
+        assert_state_b_intact(&app, "after Gate 3 (cfg_a, fem_b) rejection");
+
+        // 4. Late stamped BackgroundResult::FemAnalysis for Job A while real async Job B is in-flight
+        //    MUST NOT consume or clear `in_flight_fem_job` for Job B!
+        let gen_inflight_b = app
+            .submit_async_fem_analysis()
+            .expect("submit real async Job B");
+        assert!(gen_inflight_b > gen_b);
+        assert_eq!(
+            app.in_flight_fem_job.as_ref().map(|j| j.generation),
+            Some(gen_inflight_b)
+        );
+        let live_doc_name = app.ctrl.doc.name.clone();
+        let live_mesh_rev = app.ctrl.mesh_revision;
+
+        // Deliver late stamped Result A while Job B is still running on BackgroundWorker!
+        assert!(
+            !app.handle_polled_fem_analysis_result(
+                live_doc_name.clone(),
+                live_mesh_rev,
+                gen_a,
+                id_a.clone(),
+                cfg_a.clone(),
+                fem_a.clone(),
+            ),
+            "late stamped Result A must be rejected while Job B is in-flight"
+        );
+        assert_eq!(
+            app.in_flight_fem_job.as_ref().map(|j| j.generation),
+            Some(gen_inflight_b),
+            "late Result A MUST NEVER consume or clear active newer in_flight_fem_job for Job B!"
+        );
+        assert_state_b_intact(&app, "while Job B in-flight after late Result A");
+
+        // Now wait for real stamped Job B to complete on BackgroundWorker and verify clean acceptance
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut polled_b = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = app.worker.poll_result() {
+                polled_b = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        match polled_b {
+            Some(BackgroundResult::FemAnalysis {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                job_cfg,
+                result,
+            }) => {
+                assert_eq!(job_generation, gen_inflight_b);
+                assert_eq!(captured_identity, id_b);
+                assert!(fem_configs_equivalent(&job_cfg, &cfg_b));
+                assert!(app.handle_polled_fem_analysis_result(
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity,
+                    job_cfg,
+                    *result,
+                ));
+            }
+            _ => panic!("expected stamped BackgroundResult::FemAnalysis for active Job B"),
+        }
+        assert!(
+            app.in_flight_fem_job.is_none(),
+            "accepting matching Job B must clear in_flight_fem_job"
+        );
+        assert_state_b_intact(&app, "after real async Job B completion");
+
+        // 5. Cancel transition: submit & cancel, prove Stale(Cancelled) and late cancelled result rejected
+        let gen_cancel = app
+            .submit_async_fem_analysis()
+            .expect("submit cancellable Job B");
+        app.fem_job_generation = app.fem_job_generation.wrapping_add(1).max(1);
+        app.in_flight_fem_job = None;
+        app.worker.cancel_current();
+        app.workspaces.fem.mark_cancelled();
+        app.sync_fem_and_evidence_freshness();
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::Cancelled));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(app.workspaces.fem.cached_vertex_stress.is_none());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale)
+        );
+        assert!(!app.handle_polled_fem_analysis_result(
+            live_doc_name.clone(),
+            live_mesh_rev,
+            gen_cancel,
+            id_b.clone(),
+            cfg_b.clone(),
+            fem_b.clone(),
+        ));
+        assert!(app
+            .workspaces
+            .fem
+            .freshness
+            .has_cause(FemDriftCause::Cancelled));
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+
+        // 6. Undo/Redo transitions: reopen File B, edit Flansch_H 18 -> 20, Undo back to 18 (ledger
+        //    restores cert_b CurrentVerified!), deliver late Result A -> cert_b stays 100% untouched!
+        app.open_part_or_project_path(&case_b_path);
+        assert_state_b_intact(&app, "reopened File B before Undo/Redo test");
+        let gen_before_edit = app.fem_job_generation;
+        app.center_mode = CenterMode::Parameters;
+        let _ = drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert!(app.workspaces.fem.freshness.is_stale());
+        assert!(app.fem_job_generation > gen_before_edit);
+
+        // Undo 20 -> 18 restores Result B (cert_b) cleanly from ledger
+        let gen_at_20 = app.fem_job_generation;
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+        assert!(app.fem_job_generation > gen_at_20);
+        assert_state_b_intact(&app, "after Undo 20 -> 18");
+
+        let gen_after_undo = app.fem_job_generation;
+        assert!(!app.deliver_fem_analysis_result(
+            gen_a,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(
+            gen_after_undo,
+            None,
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(
+            gen_after_undo,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.handle_polled_fem_analysis_result(
+            app.ctrl.doc.name.clone(),
+            app.ctrl.mesh_revision,
+            gen_before_edit,
+            id_a.clone(),
+            cfg_a.clone(),
+            fem_a.clone(),
+        ));
+        assert_state_b_intact(&app, "after rejecting all late Result A modes post-Undo");
+
+        // Redo 18 -> 20: stale 20 mm state rejects both late Result A and late 18 mm Result B
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert!(app.workspaces.fem.freshness.is_stale());
+        assert!(!app.deliver_fem_analysis_result(app.fem_job_generation, Some(id_a), cfg_a, fem_a));
+        assert!(!app.deliver_fem_analysis_result(
+            app.fem_job_generation,
+            Some(id_b),
+            cfg_b.clone(),
+            fem_b
+        ));
+        assert!(app.workspaces.fem.freshness.is_stale());
+
+        // Final Undo back to 18 mm confirms Result B remains 100% untouched
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_state_b_intact(&app, "after Redo -> Undo back to 18 mm");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c13_p3_fem_file_switch_same_geometry_different_load_case_live_tet10() {
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::evidence::{EvidenceStatus, ValidationLevel, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle13_p3_fem_switch_tet10_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let case_a_path = tmp.join("case_a_tet10.hcad");
+        let case_b_path = tmp.join("case_b_tet10.hcad");
+
+        let cfg_a = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet10Gmsh,
+            ..Default::default()
+        };
+        let cfg_b = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [9000.0, -3000.0, 1000.0],
+            material: hainbuch_core::MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet10Gmsh,
+            ..Default::default()
+        };
+
+        let base_doc = PartDocument::sample_hainbuch_flange();
+
+        let mut stage_a = HainbuchCadApp::new_headless_for_test(base_doc.clone());
+        stage_a.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        stage_a.workspaces.fem.fem_cfg = cfg_a.clone();
+        stage_a.fem_job_generation = 1;
+        let (_, id_a_stage) = stage_a.live_fem_identity().expect("tet10 stage id A");
+        let snap_a = stage_a.ctrl.capture_fem_snapshot().expect("tet10 snap A");
+        let fem_a = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_a,
+            &cfg_a,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("live Tet10 FEM A");
+        assert_eq!(fem_a.status, FemStatus::Valid);
+        let cert_a_obj = fem_a.integrity.as_ref().expect("tet10 cert A");
+        let bern_a = cert_a_obj
+            .tet10_jacobian_cert
+            .as_ref()
+            .expect("tet10 bernstein A");
+        assert!(bern_a.all_certified_positive());
+        assert_eq!(bern_a.certified_inverted_elements, 0);
+        assert_eq!(bern_a.inconclusive_elements, 0);
+        let cert_a = cert_a_obj.certificate_sha256.clone();
+        assert!(stage_a.deliver_fem_analysis_result(
+            1,
+            Some(id_a_stage),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        stage_a
+            .save_hcad_to_path(&case_a_path)
+            .expect("save tet10 case A");
+
+        let mut stage_b = HainbuchCadApp::new_headless_for_test(base_doc);
+        stage_b.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        stage_b.workspaces.fem.fem_cfg = cfg_b.clone();
+        stage_b.fem_job_generation = 1;
+        let (_, id_b_stage) = stage_b.live_fem_identity().expect("tet10 stage id B");
+        let snap_b = stage_b.ctrl.capture_fem_snapshot().expect("tet10 snap B");
+        let fem_b = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_b,
+            &cfg_b,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("live Tet10 FEM B");
+        assert_eq!(fem_b.status, FemStatus::Valid);
+        let cert_b_obj = fem_b.integrity.as_ref().expect("tet10 cert B");
+        let bern_b = cert_b_obj
+            .tet10_jacobian_cert
+            .as_ref()
+            .expect("tet10 bernstein B");
+        assert!(bern_b.all_certified_positive());
+        assert_eq!(bern_b.certified_inverted_elements, 0);
+        assert_eq!(bern_b.inconclusive_elements, 0);
+        let cert_b = cert_b_obj.certificate_sha256.clone();
+        assert_ne!(cert_a, cert_b);
+        assert!(stage_b.deliver_fem_analysis_result(
+            1,
+            Some(id_b_stage),
+            cfg_b.clone(),
+            fem_b.clone()
+        ));
+        stage_b
+            .save_hcad_to_path(&case_b_path)
+            .expect("save tet10 case B");
+
+        // Open File A -> switch to File B via open_part_or_project_path
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.open_part_or_project_path(&case_a_path);
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        let gen_a = app.fem_job_generation;
+        let (_, id_a) = app.live_fem_identity().expect("tet10 live id A");
+
+        app.open_part_or_project_path(&case_b_path);
+        let gen_b = app.fem_job_generation;
+        assert!(gen_b > gen_a);
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        let (bind_b, id_b) = app.live_fem_identity().expect("tet10 live id B");
+        assert_eq!(id_b.model_revision_sha256, id_a.model_revision_sha256);
+        assert_eq!(id_b.brep_solid_sha256, id_a.brep_solid_sha256);
+        assert_eq!(id_b.geometry_sha256, id_a.geometry_sha256);
+        assert_ne!(id_b.load_bc_only_sha256, id_a.load_bc_only_sha256);
+        assert_ne!(
+            id_b.bc_and_mesh_config_sha256,
+            id_a.bc_and_mesh_config_sha256
+        );
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| (n.status, n.validation)),
+            Some((EvidenceStatus::Valid, ValidationLevel::NumericalSimulation))
+        );
+
+        // Verify ALL 3 fail-closed gates + in-flight Job B protection on live Tet10 results!
+        assert!(!app.deliver_fem_analysis_result(
+            gen_a,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(
+            gen_b,
+            Some(id_a.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(gen_b, None, cfg_a.clone(), fem_a.clone()));
+        assert!(!app.verify_fem_result_against_live_config(&bind_b, &cfg_a, &fem_a));
+        assert!(!app.deliver_fem_analysis_result(
+            gen_b,
+            Some(id_b.clone()),
+            cfg_a.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(
+            gen_b,
+            Some(id_b.clone()),
+            cfg_b.clone(),
+            fem_a.clone()
+        ));
+        assert!(!app.deliver_fem_analysis_result(gen_b, Some(id_b.clone()), cfg_a.clone(), fem_b));
+
+        // Simulate active newer in-flight Tet10 Job B & prove late stamped Result A never clears it!
+        let newer_gen = gen_b + 5;
+        app.fem_job_generation = newer_gen;
+        app.in_flight_fem_job = Some(InFlightFemJob {
+            generation: newer_gen,
+            identity: id_b,
+            cfg: cfg_b.clone(),
+        });
+        assert!(!app.handle_polled_fem_analysis_result(
+            app.ctrl.doc.name.clone(),
+            app.ctrl.mesh_revision,
+            gen_a,
+            id_a,
+            cfg_a,
+            fem_a,
+        ));
+        assert_eq!(
+            app.in_flight_fem_job.as_ref().map(|j| j.generation),
+            Some(newer_gen),
+            "late Tet10 Result A must NEVER clear newer in_flight_fem_job"
+        );
+        assert_eq!(
+            app.workspaces
+                .fem
+                .fem_out
+                .as_ref()
+                .and_then(|r| r.integrity.as_ref())
+                .map(|c| c.certificate_sha256.as_str()),
+            Some(cert_b.as_str())
+        );
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g
+                    .structural_fem_ledger_statuses()
+                    .into_iter()
+                    .find(|r| r.is_active)
+                    .map(|r| r.certificate_sha256)),
+            Some(cert_b)
+        );
+        assert_eq!(
+            app.workspaces.fem.solved_cfg.as_ref().map(|c| c.force_n),
+            Some(cfg_b.force_n)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c13_p5_multiframe_desktop_save_open_edit_undo_redo_and_error_resilience() {
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::assembly::AssemblyDocument;
+        use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
+        use hainbuch_core::evidence::{ContentHash, EvidenceStatus, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle13_p5_desktop_ux_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // 1. Load sample flange via Desktop Ribbon, attach non-power-of-two exact floats + sealed FEM Evidence
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        let exact_x_mm: f64 = 85.10000000000001;
+        let exact_tol_mm: f64 = 0.015000000000000003;
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "A".into(),
+            x_mm: exact_x_mm,
+            y_mm: 55.20000000000001,
+            ..Default::default()
+        });
+        app.ctrl.doc.pmi_gdt.push(GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: exact_tol_mm,
+            datum: "A".into(),
+            note: "Auflage".into(),
+            ..Default::default()
+        });
+        app.sync_pmi_from_part_to_drawing();
+
+        let fem_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = fem_cfg.clone();
+        app.fem_job_generation = 1;
+        let (_, id_18) = app.live_fem_identity().expect("live id 18");
+        let snap_18 = app.ctrl.capture_fem_snapshot().expect("snap 18");
+        let fem_18 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_18,
+            &fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("fem 18");
+        assert_eq!(fem_18.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(1, Some(id_18), fem_cfg.clone(), fem_18));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+
+        // Add an assembly with tricky f64 translation + tricky f32 color witness (7.038531e-26)
+        let exact_asm_tx: [f64; 3] = [12.345678901234567, -0.10000000000000002, 1.0000000000000002];
+        let tricky_f32_witness: f32 = 7.038531e-26_f32;
+        let mut asm = AssemblyDocument::empty("C13_TestBaugruppe");
+        asm.add_part_component(
+            "Flansch_K1",
+            "HB-C13-01",
+            app.ctrl.doc.clone(),
+            exact_asm_tx,
+            [0.0, 0.0, 0.0],
+            true,
+            [tricky_f32_witness, 0.76, 0.80],
+        );
+        app.workspaces.assembly.load_assembly(asm.clone());
+
+        // 2. Real multi-frame egui manual edit Flansch_H: 18 -> 20 -> Undo (18) -> Redo (20)
+        app.center_mode = CenterMode::Parameters;
+        let (during_typing, _) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert_eq!(during_typing, vec!["18".to_string(), "18".to_string()]);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 48.0).abs()
+                < 1e-3
+        );
+        assert!(app.workspaces.fem.freshness.is_stale());
+
+        // Undo 20 -> 18 restores 46.0 mm bbox & verified 18 mm FEM Evidence from ledger!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 46.0).abs()
+                < 1e-3
+        );
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+
+        // Redo 18 -> 20 restores 48.0 mm bbox, then solve 20 mm FEM & verify CurrentVerified
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 48.0).abs()
+                < 1e-3
+        );
+        let gen_20 = app.fem_job_generation.wrapping_add(1).max(1);
+        app.fem_job_generation = gen_20;
+        let (_, id_20) = app.live_fem_identity().expect("live id 20");
+        let snap_20 = app.ctrl.capture_fem_snapshot().expect("snap 20");
+        let fem_20 = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap_20,
+            &fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("fem 20");
+        let cert_20 = fem_20
+            .integrity
+            .as_ref()
+            .expect("cert 20")
+            .certificate_sha256
+            .clone();
+        assert!(app.deliver_fem_analysis_result(gen_20, Some(id_20), fem_cfg, fem_20));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+
+        let hash_20 = ContentHash::from_json(&app.ctrl.doc);
+        let vol_20 = app.ctrl.mass_props.volume_mm3;
+
+        // 3. Save .hcad, .hcproj, and .hcasm -> Cold Reopen verifying exact ContentHash, bit-exact floats, B-Rep & Evidence!
+        let hcad_path = tmp.join("c13_dn110_20mm.hcad");
+        let hcproj_path = tmp.join("c13_dn110_20mm.hcproj");
+        let hcasm_path = tmp.join("c13_baugruppe.hcasm");
+        app.save_hcad_to_path(&hcad_path).expect("save .hcad");
+        app.save_hcproj_to_path(&hcproj_path).expect("save .hcproj");
+        asm.save_to_file(&hcasm_path).expect("save .hcasm");
+        assert!(app.project_open_notice.is_none());
+
+        // Cold reopen .hcad
+        let mut app_hcad = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+        app_hcad.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app_hcad.open_part_or_project_path(&hcad_path);
+        assert_eq!(ContentHash::from_json(&app_hcad.ctrl.doc), hash_20);
+        assert_eq!(
+            app_hcad.ctrl.doc.pmi_datums[0].x_mm.to_bits(),
+            exact_x_mm.to_bits(),
+            ".hcad reopen must preserve exact f64 bit pattern"
+        );
+        assert_eq!(
+            app_hcad.ctrl.doc.pmi_gdt[0].tolerance_mm.to_bits(),
+            exact_tol_mm.to_bits(),
+            ".hcad reopen must preserve exact GD&T f64 bit pattern"
+        );
+        assert!((app_hcad.ctrl.mass_props.volume_mm3 - vol_20).abs() < 1e-3);
+        assert!(app_hcad.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app_hcad
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        let out_fem_ok = ctx.run(egui::RawInput::default(), |ctx| {
+            app_hcad.show_status_bar(ctx);
+            app_hcad.show_project_open_notice_banner(ctx);
+            app_hcad.show_fem_panel(ctx);
+        });
+        let texts_fem_ok: Vec<String> = collect_painted_texts(&out_fem_ok)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(texts_fem_ok
+            .iter()
+            .any(|t| t.contains("AKTUELL & VERIFIZIERT")));
+
+        // Cold reopen .hcproj
+        let mut app_proj = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+        app_proj.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app_proj.open_part_or_project_path(&hcproj_path);
+        assert_eq!(ContentHash::from_json(&app_proj.ctrl.doc), hash_20);
+        assert_eq!(
+            app_proj.ctrl.doc.pmi_datums[0].x_mm.to_bits(),
+            exact_x_mm.to_bits()
+        );
+        assert!(app_proj.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app_proj.workspaces.assembly.assembly.components[0]
+                .translation_mm
+                .map(f64::to_bits),
+            exact_asm_tx.map(f64::to_bits)
+        );
+        assert_eq!(
+            app_proj.workspaces.assembly.assembly.components[0].color[0].to_bits(),
+            tricky_f32_witness.to_bits()
+        );
+
+        // Cold reopen .hcasm
+        let mut app_asm = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+        app_asm.open_part_or_project_path(&hcasm_path);
+        assert_eq!(app_asm.center_mode, CenterMode::Assembly);
+        assert_eq!(
+            app_asm.workspaces.assembly.assembly.name,
+            "C13_TestBaugruppe"
+        );
+        assert_eq!(
+            app_asm.workspaces.assembly.assembly.components[0]
+                .translation_mm
+                .map(f64::to_bits),
+            exact_asm_tx.map(f64::to_bits),
+            ".hcasm reopen must preserve exact f64 translation bit patterns"
+        );
+        assert_eq!(
+            app_asm.workspaces.assembly.assembly.components[0].color[0].to_bits(),
+            tricky_f32_witness.to_bits(),
+            ".hcasm reopen must preserve exact tricky f32 witness without double-rounding"
+        );
+
+        // 4. Manual SAVE Error Resilience (invalid / directory / symlink / read-only) with live
+        //    Undo/Redo stack AND active transaction -> ZERO state or disk corruption!
+        // Create an extra undo+redo entry AND an open transaction to verify zero history corruption on save error!
+        app.ctrl.begin_transaction("Offene Transaktion", Some(2));
+        app.ctrl.mark_tx_modified_metadata();
+        let sentinel_target = tmp.join("sentinel_existing.hcad");
+        let sentinel_bytes = b"SENTINEL_UNTOUCHED_DISK_BYTES_V13".to_vec();
+        std::fs::write(&sentinel_target, &sentinel_bytes).expect("write sentinel");
+
+        let dir_target = tmp.join("directory_target.hcad");
+        std::fs::create_dir_all(&dir_target).expect("create dir target");
+        let invalid_parent_target = sentinel_target.join("out.hcad");
+        let invalid_parent_proj = sentinel_target.join("out.hcproj");
+
+        let expected_undo_labels = app.ctrl.undo_labels.clone();
+        let expected_redo_labels = app.ctrl.redo_labels.clone();
+        let expected_current_file = app.ctrl.current_file.clone();
+        let expected_mesh_rev = app.ctrl.mesh_revision;
+        let expected_dirty = app.ctrl.dirty;
+
+        let assert_open_doc_and_evidence_intact =
+            |a: &HainbuchCadApp, expected_rev: u64, label: &str| {
+                assert_eq!(
+                    ContentHash::from_json(&a.ctrl.doc),
+                    hash_20,
+                    "{label}: open doc ContentHash must remain untouched"
+                );
+                assert_eq!(
+                    a.ctrl.undo_labels, expected_undo_labels,
+                    "{label}: undo_labels must remain untouched"
+                );
+                assert_eq!(
+                    a.ctrl.redo_labels, expected_redo_labels,
+                    "{label}: redo_labels must remain untouched"
+                );
+                assert_eq!(
+                    a.ctrl.current_file, expected_current_file,
+                    "{label}: current_file must remain untouched"
+                );
+                assert_eq!(
+                    a.ctrl.mesh_revision, expected_rev,
+                    "{label}: mesh_revision must remain untouched"
+                );
+                assert_eq!(
+                    a.ctrl.dirty, expected_dirty,
+                    "{label}: dirty flag must remain untouched"
+                );
+                assert!(a.ctrl.solid.is_some(), "{label}: active solid must remain");
+                assert!(
+                    a.workspaces.fem.freshness.is_current_verified(),
+                    "{label}: FEM freshness must remain CurrentVerified"
+                );
+                assert_eq!(
+                    a.workspaces
+                        .fem
+                        .fem_out
+                        .as_ref()
+                        .and_then(|r| r.integrity.as_ref())
+                        .map(|c| c.certificate_sha256.as_str()),
+                    Some(cert_20.as_str()),
+                    "{label}: active FEM cert must remain cert_20"
+                );
+                assert_eq!(
+                    a.workspaces
+                        .optimize
+                        .evidence_graph
+                        .as_ref()
+                        .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                        .map(|n| n.status),
+                    Some(EvidenceStatus::Valid),
+                    "{label}: Evidence Graph must remain Valid"
+                );
+            };
+
+        assert!(app.save_hcad_to_path(&dir_target).is_err());
+        assert!(
+            app.ctrl.in_transaction(),
+            "failed save must NOT commit open tx"
+        );
+        assert_open_doc_and_evidence_intact(&app, expected_mesh_rev, "save .hcad to directory");
+
+        assert!(app.save_hcad_to_path(&invalid_parent_target).is_err());
+        assert!(app.ctrl.in_transaction());
+        assert_eq!(
+            std::fs::read(&sentinel_target).expect("read sentinel after invalid parent save"),
+            sentinel_bytes
+        );
+        assert_open_doc_and_evidence_intact(
+            &app,
+            expected_mesh_rev,
+            "save .hcad to file-as-parent path",
+        );
+
+        assert!(app.save_hcproj_to_path(&invalid_parent_proj).is_err());
+        assert!(app.ctrl.in_transaction());
+        assert_eq!(
+            std::fs::read(&sentinel_target).expect("read sentinel after hcproj invalid parent"),
+            sentinel_bytes
+        );
+        assert_open_doc_and_evidence_intact(
+            &app,
+            expected_mesh_rev,
+            "save .hcproj to file-as-parent path",
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let symlink_save_hcad = tmp.join("symlink_target.hcad");
+            symlink(&sentinel_target, &symlink_save_hcad).expect("create symlink hcad");
+            assert!(
+                app.save_hcad_to_path(&symlink_save_hcad).is_err(),
+                "saving .hcad to Unix symlink target must fail closed"
+            );
+            assert_eq!(
+                std::fs::read(&sentinel_target).expect("read sentinel after symlink save"),
+                sentinel_bytes,
+                "existing disk file behind symlink must remain byte-identical!"
+            );
+            assert!(app.ctrl.in_transaction());
+            assert_open_doc_and_evidence_intact(&app, expected_mesh_rev, "save .hcad to symlink");
+
+            let symlink_save_hcproj = tmp.join("symlink_target.hcproj");
+            symlink(&sentinel_target, &symlink_save_hcproj).expect("create symlink hcproj");
+            assert!(
+                app.save_hcproj_to_path(&symlink_save_hcproj).is_err(),
+                "saving .hcproj to Unix symlink target must fail closed"
+            );
+            assert_eq!(
+                std::fs::read(&sentinel_target).expect("read sentinel after hcproj symlink save"),
+                sentinel_bytes
+            );
+            assert!(app.ctrl.in_transaction());
+            assert_open_doc_and_evidence_intact(&app, expected_mesh_rev, "save .hcproj to symlink");
+
+            let ro_dir = tmp.join("readonly_dir");
+            std::fs::create_dir_all(&ro_dir).expect("create ro_dir");
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 0o555");
+            let ro_enforced = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(ro_dir.join(".probe_nonroot"))
+                .is_err();
+            if !ro_enforced {
+                let _ = std::fs::remove_file(ro_dir.join(".probe_nonroot"));
+            }
+            let ro_file = ro_dir.join("blocked.hcad");
+            let ro_res = app.save_hcad_to_path(&ro_file);
+            // Restore permissions immediately so cleanup always succeeds
+            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+            if ro_enforced {
+                assert!(
+                    ro_res.is_err(),
+                    "saving .hcad into read-only directory must fail closed"
+                );
+                assert!(!ro_file.exists());
+                assert_open_doc_and_evidence_intact(
+                    &app,
+                    expected_mesh_rev,
+                    "save .hcad to read-only dir",
+                );
+            }
+        }
+
+        // Verify visible red error banner + status bar toast in multi-frame egui AND click "Schliessen"
+        let out_save_err = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_status_bar(ctx);
+            app.show_project_open_notice_banner(ctx);
+        });
+        let save_err_texts: Vec<String> = collect_painted_texts(&out_save_err)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            save_err_texts
+                .iter()
+                .any(|t| t.contains("fehlgeschlagen") && t.contains("unveraendert")),
+            "failed save must paint prominent human-readable error banner, got: {save_err_texts:?}"
+        );
+        let close_btn = find_button_rect(&out_save_err, "Schliessen");
+        let _ = ctx.run(click_raw_input(close_btn.center()), |ctx| {
+            app.show_status_bar(ctx);
+            app.show_project_open_notice_banner(ctx);
+        });
+        assert!(
+            app.project_open_notice.is_none(),
+            "clicking 'Schliessen' must dismiss error banner cleanly"
+        );
+
+        // Roll back test tx cleanly before testing open-error resilience
+        app.ctrl.rollback_transaction();
+        let expected_mesh_rev_open = app.ctrl.mesh_revision;
+
+        // 5. Manual OPEN Error Resilience (.hcad, .hcproj, .hcasm):
+        //    corrupt JSON, duplicate keys, non-finite float, symlink, directory, oversize ->
+        //    clear UX error in banner + status toast, currently open model & history 100% intact!
+        let corrupt_hcad = tmp.join("corrupt.hcad");
+        std::fs::write(&corrupt_hcad, "{not valid json").expect("write corrupt hcad");
+
+        let dup_key_hcad = tmp.join("dup_key.hcad");
+        std::fs::write(
+            &dup_key_hcad,
+            r#"{"schema_version":2,"name":"A","na\u006de":"B","material":"AlloySteel42CrMo4","features":[]}"#,
+        )
+        .expect("write dup_key hcad");
+
+        let nonfinite_hcad = tmp.join("nonfinite.hcad");
+        std::fs::write(
+            &nonfinite_hcad,
+            r#"{"schema_version":2,"name":"Inf","material":"AlloySteel42CrMo4","features":[],"pmi_datums":[{"letter":"A","x_mm":1e309,"y_mm":0.0}]}"#,
+        )
+        .expect("write nonfinite hcad");
+
+        let corrupt_hcasm = tmp.join("corrupt.hcasm");
+        std::fs::write(&corrupt_hcasm, "{broken assembly").expect("write corrupt hcasm");
+
+        let dup_key_hcasm = tmp.join("dup_key.hcasm");
+        std::fs::write(
+            &dup_key_hcasm,
+            r#"{"name":"Asm1","name":"Asm2","components":[],"mates":[]}"#,
+        )
+        .expect("write dup_key hcasm");
+
+        let corrupt_hcproj = tmp.join("corrupt.hcproj");
+        std::fs::write(&corrupt_hcproj, b"NOT_A_VALID_ZIP_ARCHIVE").expect("write corrupt hcproj");
+
+        // Sparse oversize > 128 MiB file (instant <1ms, zero real disk bloat)
+        let oversize_hcad = tmp.join("oversize.hcad");
+        let ov_file = std::fs::File::create(&oversize_hcad).expect("create sparse oversize");
+        ov_file
+            .set_len(129 * 1024 * 1024)
+            .expect("set sparse 129 MiB len");
+        drop(ov_file);
+
+        let mut bad_open_paths: Vec<(&str, std::path::PathBuf)> = vec![
+            ("corrupt .hcad", corrupt_hcad),
+            ("duplicate-key .hcad", dup_key_hcad),
+            ("non-finite .hcad", nonfinite_hcad),
+            ("directory .hcad", dir_target),
+            ("oversize .hcad", oversize_hcad),
+            ("corrupt .hcasm", corrupt_hcasm),
+            ("duplicate-key .hcasm", dup_key_hcasm),
+            ("corrupt .hcproj", corrupt_hcproj),
+        ];
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_open_hcad = tmp.join("symlink_open.hcad");
+            symlink(&hcad_path, &sym_open_hcad).expect("symlink open hcad");
+            let sym_open_hcasm = tmp.join("symlink_open.hcasm");
+            symlink(&hcasm_path, &sym_open_hcasm).expect("symlink open hcasm");
+            let sym_open_hcproj = tmp.join("symlink_open.hcproj");
+            symlink(&hcproj_path, &sym_open_hcproj).expect("symlink open hcproj");
+            bad_open_paths.push(("symlink .hcad", sym_open_hcad));
+            bad_open_paths.push(("symlink .hcasm", sym_open_hcasm));
+            bad_open_paths.push(("symlink .hcproj", sym_open_hcproj));
+        }
+
+        for (label, bad_path) in &bad_open_paths {
+            app.project_open_notice = None;
+            app.open_part_or_project_path(bad_path);
+            assert_eq!(
+                app.project_open_notice.as_ref().map(|n| n.kind),
+                Some(ProjectOpenNoticeKind::IntegrityOrOpenError),
+                "{label}: must raise visible IntegrityOrOpenError banner (toast={})",
+                app.status_toast
+            );
+            let out_open_err = ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_status_bar(ctx);
+                app.show_project_open_notice_banner(ctx);
+            });
+            let painted_err: Vec<String> = collect_painted_texts(&out_open_err)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(
+                painted_err.iter().any(|t| t.contains("abgelehnt")),
+                "{label}: red rejection banner must be painted in egui frame, got: {painted_err:?}"
+            );
+            assert_open_doc_and_evidence_intact(&app, expected_mesh_rev_open, label);
+            assert_eq!(
+                app.workspaces.assembly.assembly.name, "C13_TestBaugruppe",
+                "{label}: active assembly must remain intact on failed open"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
