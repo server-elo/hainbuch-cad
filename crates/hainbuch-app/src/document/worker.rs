@@ -6,16 +6,17 @@ use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
     run_adaptive_mesh_convergence, run_buckling_analysis_on_snapshot,
-    run_buckling_analysis_with_context, run_elastoplastic_analysis_with_context,
-    run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, run_mesh_convergence_with_context,
-    run_modal_analysis_on_snapshot, run_modal_analysis_with_context,
+    run_buckling_analysis_with_context, run_elastoplastic_analysis_on_snapshot,
+    run_elastoplastic_analysis_with_context, run_fem_analysis_on_snapshot,
+    run_fem_analysis_with_tnp, run_mesh_convergence_with_context, run_modal_analysis_on_snapshot,
+    run_modal_analysis_with_context, run_nlgeom_analysis_on_snapshot,
     run_nlgeom_analysis_with_context, run_thermal_analysis_on_snapshot,
     run_thermal_analysis_with_context, run_thermomechanical_analysis_on_snapshot,
     run_thermomechanical_analysis_with_context, AdaptiveConvergenceConfig,
-    AdaptiveConvergenceReport, BucklingFemConfig, FemConfig, FemResult, FemSolveSnapshot,
-    MeshConvergenceReport, MeshConvergenceTolerance, ModalAnalysisResult, ModalFemConfig,
-    MultiPhysicsReleaseClassification, MultiPhysicsSolverKind, ThermalFemConfig,
-    ThermoMechanicalFemConfig,
+    AdaptiveConvergenceReport, BucklingFemConfig, ElastoplasticFemConfig, FemConfig, FemResult,
+    FemSolveSnapshot, MeshConvergenceReport, MeshConvergenceTolerance, ModalAnalysisResult,
+    ModalFemConfig, MultiPhysicsReleaseClassification, MultiPhysicsSolverKind, NlgeomFemConfig,
+    ThermalFemConfig, ThermoMechanicalFemConfig,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
@@ -849,6 +850,40 @@ impl BackgroundWorker {
         )
     }
 
+    /// Snapshot-bound 3D Total-Lagrangian NLGEOM FEM submission sealing a document-bound Schema v3
+    /// `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_nlgeom_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: NlgeomFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor NLGEOM-FEM-Solve: NlgeomFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        let num_load_steps = cfg.num_load_steps;
+        self.spawn_job(
+            format!("NLGEOM ({num_load_steps} Schritte, modellgebunden v3)"),
+            move |job_ctx| {
+                let result = run_nlgeom_analysis_on_snapshot(&snapshot, &cfg, job_ctx);
+                Some(BackgroundResult::FemNlgeom {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                })
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fem_nlgeom(
         &mut self,
@@ -867,7 +902,7 @@ impl BackgroundWorker {
         let cls = Self::multiphysics_release_classification(MultiPhysicsSolverKind::Nlgeom);
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         self.spawn_job(
-            format!("NLGEOM ({num_load_steps} Schritte, {cls:?}, release_grade=false)"),
+            format!("NLGEOM ({num_load_steps} Schritte, {cls:?}, unbound)"),
             move |job_ctx| {
                 let result = run_nlgeom_analysis_with_context(
                     &solid_copy,
@@ -879,6 +914,40 @@ impl BackgroundWorker {
                     job_ctx,
                 );
                 Some(BackgroundResult::FemNlgeom {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                })
+            },
+        )
+    }
+
+    /// Snapshot-bound 3D J2 elastoplastic FEM submission sealing a document-bound Schema v3
+    /// `MultiPhysicsIntegrityCertificate` (fails closed synchronously on material mismatch).
+    #[allow(dead_code)]
+    pub fn submit_fem_elastoplastic_on_snapshot(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        snapshot: FemSolveSnapshot,
+        cfg: ElastoplasticFemConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        if cfg.base.material != snapshot.material() {
+            return Err(format!(
+                "Werkstoff-Mismatch vor Elastoplastic-FEM-Solve: ElastoplasticFemConfig.base.material={:?} vs. Snapshot.material={:?}",
+                cfg.base.material,
+                snapshot.material()
+            ));
+        }
+        let num_load_steps = cfg.num_load_steps;
+        self.spawn_job(
+            format!("Elastoplastizitaet J2 ({num_load_steps} Lastschritte, modellgebunden v3)"),
+            move |job_ctx| {
+                let result = run_elastoplastic_analysis_on_snapshot(&snapshot, &cfg, job_ctx);
+                Some(BackgroundResult::FemElastoplastic {
                     doc_name,
                     mesh_revision,
                     result,
@@ -906,9 +975,7 @@ impl BackgroundWorker {
         let cls = Self::multiphysics_release_classification(MultiPhysicsSolverKind::Elastoplastic);
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         self.spawn_job(
-            format!(
-                "Elastoplastizitaet J2 ({num_load_steps} Lastschritte, {cls:?}, release_grade=false)"
-            ),
+            format!("Elastoplastizitaet J2 ({num_load_steps} Lastschritte, {cls:?}, unbound)"),
             move |job_ctx| {
                 let result = run_elastoplastic_analysis_with_context(
                     &solid_copy,
@@ -1673,15 +1740,21 @@ mod tests {
             BackgroundWorker::multiphysics_release_classification(
                 MultiPhysicsSolverKind::Elastoplastic
             ),
-            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+            MultiPhysicsReleaseClassification::ReleaseBindable
         );
         assert_eq!(
             BackgroundWorker::multiphysics_release_classification(MultiPhysicsSolverKind::Nlgeom),
-            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+            MultiPhysicsReleaseClassification::ReleaseBindable
         );
         assert_eq!(
             BackgroundWorker::multiphysics_release_classification(
                 MultiPhysicsSolverKind::MultibodyContact
+            ),
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        );
+        assert_eq!(
+            BackgroundWorker::multiphysics_release_classification(
+                MultiPhysicsSolverKind::ExploratoryScreening
             ),
             MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
         );

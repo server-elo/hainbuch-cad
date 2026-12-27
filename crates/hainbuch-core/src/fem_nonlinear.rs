@@ -508,6 +508,200 @@ pub struct ElastoplasticResult {
     /// Incremental `(load_factor, max_displacement_mm)` equilibrium curve.
     pub load_disp_curve: Vec<(f64, f64)>,
     pub dof_count: usize,
+    /// Relative final Newton-Raphson internal/external force equilibrium residual.
+    #[serde(default)]
+    pub equilibrium_error_rel: f64,
+    /// Recoverable elastic strain energy at the final committed state (mJ = N*mm).
+    #[serde(default)]
+    pub elastic_strain_energy_mj: f64,
+    /// Cumulative non-negative plastic energy dissipation across all committed steps (mJ = N*mm).
+    #[serde(default)]
+    pub plastic_dissipation_mj: f64,
+    /// Cumulative external incremental mechanical work across all committed load steps (mJ = N*mm).
+    #[serde(default)]
+    pub incremental_work_mj: f64,
+    /// Per-step final relative equilibrium residual history.
+    #[serde(default)]
+    pub max_residual_history: Vec<f64>,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate (boxed
+    /// to keep `BackgroundResult` enum variants compact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
+}
+
+impl ElastoplasticResult {
+    /// Pillar 1 verification: checks Schema v3 cryptographic seal, solver kind (`Elastoplastic`),
+    /// non-forged validation level, discrete volume/BC digests, and live result-payload SHA-256.
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_elastoplastic_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 1b verification: verifies cryptographic integrity AND exact pre-solve binding
+    /// against `(expected_binding, expected_config, expected_mesh, expected_mass_props, expected_registry)`.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &crate::fem::FemModelBindingContext,
+        expected_config: &crate::fem::ElastoplasticFemConfig,
+        expected_mesh: &hainbuch_kernel::RenderMesh,
+        expected_mass_props: &hainbuch_kernel::MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_elastoplastic_result_model_binding(
+            self,
+            expected_binding,
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        )
+    }
+
+    /// Pillar 2 verification: strict nonlinear convergence, equilibrium residual (`<= 1e-3`),
+    /// non-negative elastic & plastic energies, positive incremental work on nonzero monotonic load,
+    /// and internal vector/scalar consistency.
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.converged {
+            errs.push(
+                "Elastoplastic Newton-Raphson did not converge across all load steps.".into(),
+            );
+        }
+        if self.dof_count == 0 || self.total_element_count == 0 {
+            errs.push("Elastoplastic mesh has zero DOFs or zero elements.".into());
+        }
+        if self.displacements_mm.len() * 3 != self.dof_count {
+            errs.push(format!(
+                "Elastoplastic displacement vector length ({}*3) != dof_count ({}).",
+                self.displacements_mm.len(),
+                self.dof_count
+            ));
+        }
+        if self.element_von_mises_mpa.len() != self.total_element_count
+            || self.element_equiv_plastic_strain.len() != self.total_element_count
+        {
+            errs.push(
+                "Elastoplastic element stress / plastic-strain vector lengths disagree with total_element_count."
+                    .into(),
+            );
+        }
+        if !self.equilibrium_error_rel.is_finite()
+            || self.equilibrium_error_rel < 0.0
+            || self.equilibrium_error_rel > 1e-3
+        {
+            errs.push(format!(
+                "Elastoplastic equilibrium residual gate failed: equilibrium_error_rel={} (limit <= 1e-3).",
+                self.equilibrium_error_rel
+            ));
+        }
+        if !self.elastic_strain_energy_mj.is_finite() || self.elastic_strain_energy_mj < 0.0 {
+            errs.push(format!(
+                "Invalid elastic_strain_energy_mj={} (must be finite and >= 0).",
+                self.elastic_strain_energy_mj
+            ));
+        }
+        if !self.plastic_dissipation_mj.is_finite() || self.plastic_dissipation_mj < 0.0 {
+            errs.push(format!(
+                "Invalid plastic_dissipation_mj={} (must be finite and >= 0; 2nd-Law violation).",
+                self.plastic_dissipation_mj
+            ));
+        }
+        if !self.incremental_work_mj.is_finite() {
+            errs.push(format!(
+                "Non-finite incremental_work_mj={}.",
+                self.incremental_work_mj
+            ));
+        }
+        let final_lam = self.load_disp_curve.last().map_or(0.0, |&(l, _)| l);
+        let peak_lam = self
+            .load_disp_curve
+            .iter()
+            .map(|&(l, _)| l.abs())
+            .fold(0.0_f64, f64::max);
+        if peak_lam > 1e-9 && self.incremental_work_mj <= 0.0 {
+            errs.push(format!(
+                "Non-positive incremental mechanical work ({:.6e} mJ) under nonzero peak load factor ({:.3}).",
+                self.incremental_work_mj, peak_lam
+            ));
+        }
+        if final_lam.abs() > 1e-9
+            && (self.elastic_strain_energy_mj + self.plastic_dissipation_mj) <= 0.0
+        {
+            errs.push(
+                "Total elastoplastic stored + dissipated energy must be strictly positive under nonzero final load."
+                    .into(),
+            );
+        }
+        if !self.max_displacement_mm.is_finite()
+            || self.max_displacement_mm < 0.0
+            || !self.max_von_mises_mpa.is_finite()
+            || self.max_von_mises_mpa < 0.0
+            || !self.max_equiv_plastic_strain.is_finite()
+            || self.max_equiv_plastic_strain < 0.0
+        {
+            errs.push("Non-finite or negative elastoplastic scalar summary metric.".into());
+        }
+        let mut live_max_vm = 0.0_f64;
+        for &vm in &self.element_von_mises_mpa {
+            if !vm.is_finite() || vm < 0.0 {
+                errs.push("Non-finite or negative element von Mises stress.".into());
+                break;
+            }
+            live_max_vm = live_max_vm.max(vm);
+        }
+        let mut live_max_ep = 0.0_f64;
+        let mut live_yielded = 0usize;
+        for &ep in &self.element_equiv_plastic_strain {
+            if !ep.is_finite() || ep < 0.0 {
+                errs.push("Non-finite or negative element equivalent plastic strain.".into());
+                break;
+            }
+            live_max_ep = live_max_ep.max(ep);
+            if ep > 1e-8 {
+                live_yielded += 1;
+            }
+        }
+        if (self.max_von_mises_mpa - live_max_vm).abs() > 1e-6 * live_max_vm.max(1.0) {
+            errs.push(format!(
+                "max_von_mises_mpa ({:.6}) disagrees with element_von_mises_mpa peak ({:.6}).",
+                self.max_von_mises_mpa, live_max_vm
+            ));
+        }
+        if (self.max_equiv_plastic_strain - live_max_ep).abs() > 1e-9 * live_max_ep.max(1.0) {
+            errs.push(format!(
+                "max_equiv_plastic_strain ({:.8}) disagrees with element_equiv_plastic_strain peak ({:.8}).",
+                self.max_equiv_plastic_strain, live_max_ep
+            ));
+        }
+        if self.yielded_element_count != live_yielded {
+            errs.push(format!(
+                "yielded_element_count ({}) disagrees with element_equiv_plastic_strain count ({}).",
+                self.yielded_element_count, live_yielded
+            ));
+        }
+        let mut live_max_u = 0.0_f64;
+        for u in &self.displacements_mm {
+            if !u.iter().all(|v| v.is_finite()) {
+                errs.push("Non-finite elastoplastic nodal displacement.".into());
+                break;
+            }
+            live_max_u = live_max_u.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        }
+        if (self.max_displacement_mm - live_max_u).abs() > 1e-6 * live_max_u.max(1.0) {
+            errs.push(format!(
+                "max_displacement_mm ({:.6}) disagrees with displacements_mm peak ({:.6}).",
+                self.max_displacement_mm, live_max_u
+            ));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 /// Exact J2 von Mises radial-return mapping with isotropic linear hardening `H = E_t * E / (E - E_t)`
@@ -624,6 +818,30 @@ fn j2_radial_return(
 /// Solves 3D nonlinear elastoplastic FEM using incremental load stepping and Newton-Raphson
 /// iterations with exact J2 radial-return mapping and Sparse $LDL^T$ tangent solves.
 pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<ElastoplasticResult, String> {
+    let n_steps = input.num_load_steps.clamp(1, 20);
+    let schedule: Vec<f64> = (1..=n_steps)
+        .map(|s| (s as f64) / (n_steps as f64))
+        .collect();
+    solve_elastoplastic_fem_with_schedule(input, &schedule, 1e-7)
+}
+
+/// Solves 3D nonlinear J2 von Mises elastoplastic FEM along an explicit load-factor schedule
+/// (supporting monotonic loading, elastic unloading to `lam = 0.0`, and cyclic reloading hysteresis)
+/// with strict `tet4_vol_and_grads_strict` validation, equilibrium tracking, and energy auditing.
+pub fn solve_elastoplastic_fem_with_schedule(
+    input: &ElastoplasticInput,
+    load_factors: &[f64],
+    rel_tol: f64,
+) -> Result<ElastoplasticResult, String> {
+    if load_factors.is_empty() || load_factors.len() > 64 {
+        return Err("Elastoplastic load_factors schedule must contain 1..=64 finite steps".into());
+    }
+    if load_factors.iter().any(|&l| !l.is_finite()) {
+        return Err("Elastoplastic load_factors schedule contains non-finite values".into());
+    }
+    if !rel_tol.is_finite() || rel_tol <= 0.0 || rel_tol > 1e-2 {
+        return Err("Elastoplastic convergence rel_tol must be finite and in (0, 1e-2]".into());
+    }
     let n_nodes = input.nodes_mm.len();
     let n_dof = n_nodes * 3;
     if n_nodes < 4 || input.tets.is_empty() {
@@ -708,7 +926,8 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
     for &v in &f_ext_full {
         f_norm_sq += v * v;
     }
-    if !f_norm_sq.is_finite() || f_norm_sq < 1e-24 {
+    let f_full_norm = f_norm_sq.sqrt();
+    if !f_full_norm.is_finite() || f_full_norm < 1e-12 {
         return Err("Elastoplastic FEM requires finite non-zero free nodal forces".into());
     }
 
@@ -730,12 +949,12 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
             input.nodes_mm[tet[2]],
             input.nodes_mm[tet[3]],
         ];
-        let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            return Err(format!(
-                "Degenerate Tet4 element {:?} in elastoplastic FEM",
+        let (vol, grads) = tet4_vol_and_grads_strict(pts).map_err(|reason| {
+            format!(
+                "Invalid Tet4 element {:?} in elastoplastic FEM: {reason}",
                 tet
-            ));
-        };
+            )
+        })?;
         let b = tet4_b_matrix(&grads);
         let dofs = [
             3 * tet[0],
@@ -764,7 +983,7 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
     }
 
     // Pre-compute elastic stiffness matrix + RCM-permuted Sparse LDL^T factor once so all
-    // purely elastic steps/iterations solve in O(nnz) without re-factorization.
+    // purely elastic loading/unloading iterations solve in O(nnz) without re-factorization.
     let mut k_el_triplets: Vec<(usize, usize, f64)> =
         Vec::with_capacity(elems.len() * 78 + fixed_dof_set.len());
     for el in &elems {
@@ -808,24 +1027,30 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
         );
     }
 
-    let n_steps = input.num_load_steps.clamp(1, 20);
     let mut u_vec = vec![0.0_f64; n_dof];
-    let mut load_disp_curve = Vec::with_capacity(n_steps);
+    let mut load_disp_curve = Vec::with_capacity(load_factors.len());
+    let mut max_residual_history = Vec::with_capacity(load_factors.len());
     let mut total_iters = 0usize;
     let mut all_converged = true;
-
+    let mut prev_lam = 0.0_f64;
+    let mut incremental_work_mj = 0.0_f64;
+    let mut plastic_dissipation_mj = 0.0_f64;
+    let mut final_eq_err = 0.0_f64;
+    let mut final_elastic_energy_mj = 0.0_f64;
     let mut final_vm = vec![0.0_f64; elems.len()];
 
-    for step in 1..=n_steps {
-        let lam = (step as f64) / (n_steps as f64);
-        let f_step_norm = (f_norm_sq.sqrt() * lam).max(1e-12);
+    for &lam in load_factors {
+        let f_step_norm = (f_full_norm * lam.abs()).max(f_full_norm * 1e-3).max(1e-12);
         let u_step_start = u_vec.clone();
         let mut step_eps_p = vec![[0.0_f64; 6]; elems.len()];
         let mut step_eq_p = vec![0.0_f64; elems.len()];
         let mut step_vm = vec![0.0_f64; elems.len()];
+        let mut step_sig = vec![[0.0_f64; 6]; elems.len()];
+        let mut step_eps_tot = vec![[0.0_f64; 6]; elems.len()];
         let mut step_converged = false;
+        let mut step_rel_err = f64::INFINITY;
 
-        for nr in 0..16 {
+        for nr in 0..24 {
             let mut f_int = vec![0.0_f64; n_dof];
             let mut any_plastic_this_iter = false;
             let mut elem_d_alg: Vec<Option<[[f64; 6]; 6]>> = vec![None; elems.len()];
@@ -856,6 +1081,8 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
                 step_eps_p[ei] = ep_new;
                 step_eq_p[ei] = eq_new;
                 step_vm[ei] = vm;
+                step_sig[ei] = sig;
+                step_eps_tot[ei] = eps;
 
                 // Internal nodal force f_int += V * B^T * sig
                 for j in 0..12 {
@@ -879,13 +1106,13 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
                     res_sq += r * r;
                 }
             }
-            let rel_err = res_sq.sqrt() / f_step_norm;
-            if rel_err.is_finite() && rel_err < 1e-5 {
+            step_rel_err = res_sq.sqrt() / f_step_norm;
+            if step_rel_err.is_finite() && step_rel_err <= rel_tol {
                 step_converged = true;
                 break;
             }
             // Do not update u_vec on the final evaluation pass so step_vm/eps_p always match u_vec
-            if nr == 15 {
+            if nr == 23 {
                 break;
             }
             total_iters += 1;
@@ -951,16 +1178,42 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
             }
         }
 
+        max_residual_history.push(step_rel_err);
         if step_converged {
-            // Commit converged plastic internal variables and stresses
+            // Trapezoidal external incremental mechanical work: 0.5 * (lam_prev + lam) * f^T * (u - u_prev)
+            let mut dw = 0.0_f64;
+            for d in 0..n_dof {
+                if !fixed_dof_set.contains(&d) {
+                    dw += 0.5 * (prev_lam + lam) * f_ext_full[d] * (u_vec[d] - u_step_start[d]);
+                }
+            }
+            incremental_work_mj += dw;
+            // Commit converged plastic internal variables, stresses, and thermodynamic energies
+            let mut elastic_e = 0.0_f64;
             for (ei, el) in elems.iter_mut().enumerate() {
+                let d_eq_p = (step_eq_p[ei] - el.eq_p).max(0.0);
+                if d_eq_p > 0.0 {
+                    let sy_mid =
+                        input.yield_strength_mpa + 0.5 * h_hard * (el.eq_p + step_eq_p[ei]);
+                    plastic_dissipation_mj += el.vol * sy_mid * d_eq_p;
+                }
                 el.eps_p = step_eps_p[ei];
                 el.eq_p = step_eq_p[ei];
+                let mut e_dot_s = 0.0_f64;
+                for i in 0..6 {
+                    let eps_e_i = step_eps_tot[ei][i] - el.eps_p[i];
+                    e_dot_s += eps_e_i * step_sig[ei][i];
+                }
+                elastic_e += 0.5 * el.vol * e_dot_s;
             }
+            final_elastic_energy_mj = elastic_e;
             final_vm = step_vm;
+            final_eq_err = step_rel_err;
+            prev_lam = lam;
         } else {
             // Never commit unconverged plastic history into subsequent load steps
             u_vec = u_step_start;
+            final_eq_err = step_rel_err;
             all_converged = false;
             break;
         }
@@ -1001,6 +1254,12 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
         total_newton_iterations: total_iters,
         load_disp_curve,
         dof_count: n_dof,
+        equilibrium_error_rel: final_eq_err,
+        elastic_strain_energy_mj: final_elastic_energy_mj,
+        plastic_dissipation_mj,
+        incremental_work_mj,
+        max_residual_history,
+        integrity: None,
     })
 }
 
@@ -1070,7 +1329,7 @@ pub struct MultiBodyContactResult {
     /// Total tangential friction/shear force transmitted across the contact interface (N, >= 0).
     #[serde(default)]
     pub transmitted_tangential_force_n: f64,
-    /// Number of active contact pairs currently in Coulomb slip (`|f_t| == mu * f_n`).
+    /// Number of active contact pairs currently in Coulomb slip (`|f_t| >= 0.89 * mu * f_n`).
     #[serde(default)]
     pub sliding_contact_pairs: usize,
     /// Mean contact pressure across the interface (MPa).
@@ -1078,13 +1337,175 @@ pub struct MultiBodyContactResult {
     pub max_displacement_mm: f64,
     pub max_von_mises_mpa: f64,
     pub dof_count: usize,
+    /// Number of candidate contact pairs currently open/separated (`g >= 0`).
+    #[serde(default)]
+    pub open_contact_pairs: usize,
+    /// Peak nodal contact pressure across active interface nodes (MPa).
+    #[serde(default)]
+    pub max_contact_pressure_mpa: f64,
+    /// Physical static equilibrium residual excluding artificial `k_stab` stabilization springs.
+    #[serde(default)]
+    pub equilibrium_error_rel: f64,
+    /// Full nonlinear solver residual including `k_stab`.
+    #[serde(default)]
+    pub solver_residual_rel: f64,
+    /// Maximum Coulomb friction cone excess `max_i max(0, ||f_t,i|| - mu * f_n,i)` (N; must be ~0).
+    #[serde(default)]
+    pub max_coulomb_violation_n: f64,
+    /// Maximum artificial tensile contact force across unilateral compression-only pairs (N; must be 0).
+    #[serde(default)]
+    pub max_tension_contact_force_n: f64,
+    /// Elastic bulk strain energy across all participating bodies (mJ = N*mm).
+    #[serde(default)]
+    pub strain_energy_mj: f64,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
+}
+
+impl MultiBodyContactResult {
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_multibody_contact_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    pub fn verify_model_binding(
+        &self,
+        expected_snapshot: &crate::fem::MultiBodyContactSnapshot,
+        expected_config: &crate::fem::MultiBodyContactFemConfig,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_multibody_contact_result_model_binding(
+            self,
+            expected_snapshot,
+            expected_config,
+        )
+    }
+
+    /// Pillar 2 verification: strict convergence, physical static equilibrium (`<= 1%`, rejecting
+    /// unconstrained runaway slip/separation), no-tension unilateral contact, Coulomb cone bound
+    /// (`|Ft| <= mu * Fn`), and non-negative elastic strain energy.
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.converged {
+            errs.push("Multi-body contact solver did not converge.".into());
+        }
+        if self.dof_count == 0 || self.total_candidate_pairs == 0 {
+            errs.push("Multi-body contact result has zero DOFs or zero candidate pairs.".into());
+        }
+        if self.active_contact_pairs + self.open_contact_pairs != self.total_candidate_pairs {
+            errs.push(format!(
+                "Inconsistent contact pair counts: active ({}) + open ({}) != total ({}).",
+                self.active_contact_pairs, self.open_contact_pairs, self.total_candidate_pairs
+            ));
+        }
+        if self.sliding_contact_pairs > self.active_contact_pairs {
+            errs.push(format!(
+                "sliding_contact_pairs ({}) > active_contact_pairs ({}).",
+                self.sliding_contact_pairs, self.active_contact_pairs
+            ));
+        }
+        if !self.equilibrium_error_rel.is_finite()
+            || self.equilibrium_error_rel < 0.0
+            || self.equilibrium_error_rel > 1e-2
+        {
+            errs.push(format!(
+                "Multi-body contact static equilibrium gate failed: equilibrium_error_rel={} (limit <= 1e-2; rejects unconstrained rigid-body slip or floating separation).",
+                self.equilibrium_error_rel
+            ));
+        }
+        if !self.solver_residual_rel.is_finite()
+            || self.solver_residual_rel < 0.0
+            || self.solver_residual_rel > 1e-3
+        {
+            errs.push(format!(
+                "Multi-body contact nonlinear solver residual gate failed: solver_residual_rel={} (limit <= 1e-3).",
+                self.solver_residual_rel
+            ));
+        }
+        if !self.max_tension_contact_force_n.is_finite() || self.max_tension_contact_force_n > 1e-9
+        {
+            errs.push(format!(
+                "Unilateral no-tension contact gate violated: max_tension_contact_force_n={:.6e} N > 0.",
+                self.max_tension_contact_force_n
+            ));
+        }
+        let coulomb_tol = 1e-4 * self.transmitted_normal_force_n.max(1.0);
+        if !self.max_coulomb_violation_n.is_finite()
+            || self.max_coulomb_violation_n < 0.0
+            || self.max_coulomb_violation_n > coulomb_tol
+        {
+            errs.push(format!(
+                "Coulomb slip cone gate violated: max_coulomb_violation_n={:.6e} N > {:.6e} N.",
+                self.max_coulomb_violation_n, coulomb_tol
+            ));
+        }
+        if !self.strain_energy_mj.is_finite() || self.strain_energy_mj < 0.0 {
+            errs.push(format!(
+                "Invalid contact elastic strain energy: strain_energy_mj={}.",
+                self.strain_energy_mj
+            ));
+        }
+        if !self.transmitted_normal_force_n.is_finite()
+            || self.transmitted_normal_force_n < 0.0
+            || !self.transmitted_tangential_force_n.is_finite()
+            || self.transmitted_tangential_force_n < 0.0
+            || !self.mean_contact_pressure_mpa.is_finite()
+            || self.mean_contact_pressure_mpa < 0.0
+            || !self.max_contact_pressure_mpa.is_finite()
+            || self.max_contact_pressure_mpa < 0.0
+            || !self.max_displacement_mm.is_finite()
+            || self.max_displacement_mm < 0.0
+            || !self.max_von_mises_mpa.is_finite()
+            || self.max_von_mises_mpa < 0.0
+        {
+            errs.push("Non-finite or negative multi-body contact output metric.".into());
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+}
+
+/// Helper computing area-lumped tributary interface area (mm^2) of a slave surface node facing
+/// `-n_pair` so local nodal contact pressure `p_i = f_n,i / A_trib,i` is physically consistent.
+fn slave_node_tributary_area_mm2(
+    surf: &BodyExteriorSurface,
+    slave_node: usize,
+    n_pair: [f64; 3],
+) -> f64 {
+    let mut area = 0.0_f64;
+    if let Some(facets) = surf.incident_facets.get(slave_node) {
+        for &(nf, tri_area) in facets {
+            if nf[0] * n_pair[0] + nf[1] * n_pair[1] + nf[2] * n_pair[2] < -0.35 {
+                area += tri_area / 3.0;
+            }
+        }
+    }
+    area
 }
 
 /// Solves multi-body contact FEM (`Body A <-> Body B`) using penalty interface springs and
-/// active-set compression-only iterations with Direct Sparse $LDL^T$.
+/// Signorini active-set + regularized Coulomb Newton-Raphson iterations with Direct Sparse $LDL^T$.
 pub fn solve_multibody_contact_fem(
     input: &MultiBodyContactInput,
 ) -> Result<MultiBodyContactResult, String> {
+    solve_multibody_contact_fem_with_penalty_scale(input, 200.0)
+}
+
+/// Solves 2-body contact FEM with an explicit dimensionless penalty stiffness multiplier
+/// `penalty_scale` (default `200.0`, must be finite and in `[10.0, 1e6]`).
+pub fn solve_multibody_contact_fem_with_penalty_scale(
+    input: &MultiBodyContactInput,
+    penalty_scale: f64,
+) -> Result<MultiBodyContactResult, String> {
+    if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
+        return Err("Contact penalty_scale must be finite and in [10.0, 1e6]".into());
+    }
     let na = input.body_a.nodes_mm.len();
     let nb = input.body_b.nodes_mm.len();
     if na < 4 || nb < 4 || input.body_a.tets.is_empty() || input.body_b.tets.is_empty() {
@@ -1359,192 +1780,276 @@ pub fn solve_multibody_contact_fem(
         )?;
     }
 
-    // Penalty contact stiffness scaled cleanly relative to elastic diagonal stiffness (avoids ill-conditioning)
-    let k_pen = (max_diag_k * 200.0).max(1e6);
-    let k_stab = (max_diag_k * 1e-6).max(1e-2);
-    let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
-    let mut active: Vec<bool> = pairs
-        .iter()
-        .map(|pair| is_bonded || pair.g0 <= 1e-9)
-        .collect();
-    let mut kt_pair = vec![
-        match input.contact_mode {
-            ContactMode::Bonded => k_pen,
-            ContactMode::FrictionlessCompressionOnly => k_stab,
-            ContactMode::FrictionalCompressionOnly { friction_mu } => {
-                if friction_mu > 0.0 {
-                    k_pen * 0.5
-                } else {
-                    k_stab
-                }
-            }
-        };
-        pairs.len()
-    ];
-    let mut sliding = vec![false; pairs.len()];
-    let max_as_iters = match input.contact_mode {
-        ContactMode::Bonded => 1,
-        ContactMode::FrictionlessCompressionOnly => 16,
-        ContactMode::FrictionalCompressionOnly { .. } => 48,
-    };
+    let k_elastic = SparseSymCsc::try_from_triplets(n_dof, &base_triplets)?;
 
+    // Penalty contact stiffness scaled cleanly relative to elastic diagonal stiffness (avoids ill-conditioning)
+    let k_pen = (max_diag_k * penalty_scale).max(1e6);
+    let k_stab = (max_diag_k * 1e-6).max(1e-2);
+    const EPS_T_MM: f64 = 1e-4;
+    let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
+    let mu = match input.contact_mode {
+        ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
+        _ => 0.0,
+    };
+    let mut active = vec![false; pairs.len()];
+    let mut sliding = vec![false; pairs.len()];
     let mut u_vec = vec![0.0_f64; n_dof];
     let mut as_iters = 0usize;
     let mut converged = false;
 
-    for _it in 0..max_as_iters {
-        as_iters += 1;
+    if is_bonded {
+        as_iters = 1;
         let mut triplets = base_triplets.clone();
-        let mut rhs = f_vec.clone();
-        for (pi, pair) in pairs.iter().enumerate() {
-            let kn = if active[pi] { k_pen } else { k_stab };
-            let kt = match input.contact_mode {
-                ContactMode::Bonded => k_pen,
-                ContactMode::FrictionlessCompressionOnly => k_stab,
-                ContactMode::FrictionalCompressionOnly { .. } => {
-                    if active[pi] {
-                        kt_pair[pi].max(k_stab)
-                    } else {
-                        k_stab
-                    }
-                }
-            };
-            // Symmetric 3x3 spring matrix K_c = kn * (n o n) + kt * (I - n o n)
-            let mut kc = [[0.0_f64; 3]; 3];
-            for r in 0..3 {
-                for c in 0..3 {
-                    let nn = nc[r] * nc[c];
-                    let delta = if r == c { 1.0 } else { 0.0 };
-                    kc[r][c] = kn * nn + kt * (delta - nn);
-                }
-            }
-            push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
-            if !is_bonded && active[pi] && pair.g0.abs() > 0.0 {
-                scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
-            }
+        let c_bonded = [[k_pen, 0.0, 0.0], [0.0, k_pen, 0.0], [0.0, 0.0, k_pen]];
+        for pair in &pairs {
+            push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &c_bonded);
         }
-
         let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
-        let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+        let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
         u_vec = u_sol;
-
-        if is_bonded {
-            converged = true;
-            break;
-        }
-        // Snapshot the state used for this solve so post-processing stays consistent if loop hits max_as_iters
-        let solved_active = active.clone();
-        let solved_kt = kt_pair.clone();
-        let solved_sliding = sliding.clone();
-
-        // Update compression-only active set + Coulomb stick/slip tangential secant stiffness
-        let mut changed = false;
-        let mu = match input.contact_mode {
-            ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
-            _ => 0.0,
-        };
+        active.fill(true);
+        converged = true;
+    } else {
+        // Stage 1: Signorini unilateral stick predictor honoring initial signed gap g0.
+        let mut max_press_fit_force = 0.0_f64;
         for (pi, pair) in pairs.iter().enumerate() {
-            let du = nts_pair_du(pair, 0, na, &u_vec);
-            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-            let g = pair.g0 + du_n;
-            // Strict compression-only Signorini condition: no artificial tension adhesion (g < 0)
-            let should_be_active = g < 0.0;
-            if should_be_active != active[pi] {
-                active[pi] = should_be_active;
-                changed = true;
+            if pair.g0 < 0.0 {
+                active[pi] = true;
+                max_press_fit_force = max_press_fit_force.max(-k_pen * pair.g0);
             }
-            if matches!(
-                input.contact_mode,
-                ContactMode::FrictionalCompressionOnly { .. }
-            ) {
-                if !should_be_active || mu <= 1e-9 {
-                    if sliding[pi] {
-                        sliding[pi] = false;
-                        changed = true;
-                    }
-                    kt_pair[pi] = k_stab;
+        }
+        for _pred_it in 0..8 {
+            let mut triplets = base_triplets.clone();
+            let mut rhs = f_vec.clone();
+            for (pi, pair) in pairs.iter().enumerate() {
+                let (kn, kt) = if active[pi] {
+                    let kt_s = if mu > 0.0 { k_pen * 0.5 } else { k_stab };
+                    (k_pen, kt_s)
                 } else {
+                    (k_stab, k_stab)
+                };
+                let mut kc = [[0.0_f64; 3]; 3];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let nn = nc[r] * nc[c];
+                        let delta = if r == c { 1.0 } else { 0.0 };
+                        kc[r][c] = kn * nn + kt * (delta - nn);
+                    }
+                }
+                push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
+                if active[pi] && pair.g0.abs() > 0.0 {
+                    scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
+                }
+            }
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+            let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+            u_vec = u_sol;
+            let mut changed = false;
+            for (pi, pair) in pairs.iter().enumerate() {
+                let du = nts_pair_du(pair, 0, na, &u_vec);
+                let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                let now_active = (pair.g0 + du_n) < 0.0;
+                if now_active != active[pi] {
+                    active[pi] = now_active;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Stage 2: Exact Full Newton-Raphson with unilateral Signorini normal penalty
+        // p_n = max(0, -k_pen * g) and smooth regularized Coulomb tangential traction
+        //   t_f = mu * p_n * u_t / sqrt(||u_t||^2 + eps_t^2)
+        // strictly guaranteeing ||t_f|| <= mu * p_n everywhere and zero tension across open gaps.
+        let eval_contact_residual = |u: &[f64]| -> (Vec<f64>, f64, Vec<bool>) {
+            let mut f_int = k_elastic.matvec(u);
+            let mut act_flags = Vec::with_capacity(pairs.len());
+            for pair in &pairs {
+                let du = nts_pair_du(pair, 0, na, u);
+                let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                let g = pair.g0 + du_n;
+                let is_act = g < 0.0;
+                act_flags.push(is_act);
+
+                let mut fc_on_b = [k_stab * du[0], k_stab * du[1], k_stab * du[2]];
+                if is_act {
+                    let pn = -k_pen * g;
+                    for axis in 0..3 {
+                        fc_on_b[axis] -= pn * nc[axis];
+                    }
+                    if mu > 0.0 {
+                        let ut = [
+                            du[0] - du_n * nc[0],
+                            du[1] - du_n * nc[1],
+                            du[2] - du_n * nc[2],
+                        ];
+                        let r_reg =
+                            (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2] + EPS_T_MM * EPS_T_MM)
+                                .sqrt();
+                        let scale = (mu * pn) / r_reg;
+                        for axis in 0..3 {
+                            fc_on_b[axis] += scale * ut[axis];
+                        }
+                    }
+                }
+                let db = 3 * (na + pair.slave_node);
+                for (axis, &fc) in fc_on_b.iter().enumerate() {
+                    f_int[db + axis] += fc;
+                    for k in 0..3 {
+                        let w = pair.master_weights[k];
+                        if w > 0.0 {
+                            let da = 3 * pair.master_nodes[k];
+                            f_int[da + axis] -= w * fc;
+                        }
+                    }
+                }
+            }
+            let mut res = vec![0.0_f64; n_dof];
+            let mut norm_sq = 0.0_f64;
+            for d in 0..n_dof {
+                if !fixed_dof_set.contains(&d) {
+                    let r = f_vec[d] - f_int[d];
+                    res[d] = r;
+                    norm_sq += r * r;
+                }
+            }
+            (res, norm_sq.sqrt(), act_flags)
+        };
+
+        let f_ext_norm = f_vec
+            .iter()
+            .enumerate()
+            .filter(|(d, _)| !fixed_dof_set.contains(d))
+            .map(|(_, v)| v * v)
+            .sum::<f64>()
+            .sqrt();
+        let f_ref = f_ext_norm.max(max_press_fit_force).max(1.0);
+        let max_nr_iters = if mu > 0.0 { 36 } else { 16 };
+
+        for _it in 0..max_nr_iters {
+            as_iters += 1;
+            let (rhs, r0, act_cur) = eval_contact_residual(&u_vec);
+            active.clone_from(&act_cur);
+            if r0 <= 1e-6 * f_ref {
+                converged = true;
+                break;
+            }
+
+            let mut triplets = base_triplets.clone();
+            for pair in &pairs {
+                let du = nts_pair_du(pair, 0, na, &u_vec);
+                let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                let g = pair.g0 + du_n;
+
+                let mut c_blk = [[k_stab, 0.0, 0.0], [0.0, k_stab, 0.0], [0.0, 0.0, k_stab]];
+                if g < 0.0 {
+                    let pn = -k_pen * g;
                     let ut = [
                         du[0] - du_n * nc[0],
                         du[1] - du_n * nc[1],
                         du[2] - du_n * nc[2],
                     ];
-                    let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
-                    let fn_comp = (-k_pen * g).max(0.0);
-                    let ft_limit = mu * fn_comp;
-                    let kt_stick = k_pen * 0.5;
-                    let ft_trial = kt_stick * ut_mag;
-                    let (raw_kt, is_slip) = if ut_mag > 1e-12 && ft_trial > ft_limit {
-                        ((ft_limit / ut_mag).clamp(k_stab, kt_stick), true)
-                    } else {
-                        (kt_stick, false)
-                    };
-                    let new_kt = if is_slip && sliding[pi] {
-                        (0.75 * raw_kt + 0.25 * kt_pair[pi]).clamp(k_stab, kt_stick)
-                    } else {
-                        raw_kt
-                    };
-                    let rel_diff = (new_kt - kt_pair[pi]).abs() / kt_pair[pi].max(1.0);
-                    if is_slip != sliding[pi] || rel_diff > 0.03 {
-                        changed = true;
+                    let r_reg =
+                        (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2] + EPS_T_MM * EPS_T_MM)
+                            .sqrt();
+                    let inv_r = 1.0 / r_reg;
+                    let inv_r3 = inv_r * inv_r * inv_r;
+                    for (r, row) in c_blk.iter_mut().enumerate() {
+                        for (c, cell) in row.iter_mut().enumerate() {
+                            let nn = nc[r] * nc[c];
+                            *cell += k_pen * nn;
+                            if mu > 0.0 {
+                                let p_t = (if r == c { 1.0 } else { 0.0 }) - nn;
+                                *cell += mu * pn * (p_t * inv_r - ut[r] * ut[c] * inv_r3);
+                            }
+                        }
                     }
-                    sliding[pi] = is_slip;
-                    kt_pair[pi] = new_kt;
+                }
+                push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &c_blk);
+            }
+
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+            let (du, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+            let max_du = du
+                .iter()
+                .enumerate()
+                .filter(|(d, _)| !fixed_dof_set.contains(d))
+                .map(|(_, v)| v.abs())
+                .fold(0.0_f64, f64::max);
+            if max_du <= 1e-11 && r0 <= 1e-4 * f_ref {
+                converged = true;
+                break;
+            }
+
+            let mut alpha = 1.0_f64;
+            let mut best_u: Option<(f64, Vec<f64>, Vec<bool>)> = None;
+            let mut accepted = false;
+            for _ls in 0..10 {
+                let mut u_try = u_vec.clone();
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        u_try[d] += alpha * du[d];
+                    }
+                }
+                let (_, r_try, act_try) = eval_contact_residual(&u_try);
+                if r_try.is_finite() {
+                    if r_try <= (1.0 - 1e-4 * alpha) * r0 || r_try <= 1e-6 * f_ref {
+                        u_vec = u_try;
+                        active = act_try;
+                        if r_try <= 1e-6 * f_ref {
+                            converged = true;
+                        }
+                        accepted = true;
+                        break;
+                    }
+                    if best_u.as_ref().is_none_or(|(b, _, _)| r_try < *b) {
+                        best_u = Some((r_try, u_try, act_try));
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if converged {
+                break;
+            }
+            if !accepted {
+                if let Some((_, u_best, act_best)) = best_u {
+                    u_vec = u_best;
+                    active = act_best;
                 }
             }
         }
-        if !changed {
-            converged = true;
-            break;
-        }
-        if _it + 1 == max_as_iters {
-            // Keep state consistent with u_vec when active set didn't converge
-            active = solved_active;
-            kt_pair = solved_kt;
-            sliding = solved_sliding;
-        }
-    }
 
-    // 4. Compute transmitted compressive normal & true 3D vector resultant shear force ||sum(f_t,i)||
-    let mut transmitted_normal_force_n = 0.0_f64;
-    let mut ft_vec_sum = [0.0_f64; 3];
-    let mut active_pairs = 0usize;
-    let mut sliding_pairs = 0usize;
-    for (pi, pair) in pairs.iter().enumerate() {
-        let du = nts_pair_du(pair, 0, na, &u_vec);
-        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-        let g = if is_bonded { du_n } else { pair.g0 + du_n };
-        if active[pi] {
-            active_pairs += 1;
-            let fn_comp = (-k_pen * g).max(0.0);
-            transmitted_normal_force_n += fn_comp;
-            let ut = [
-                du[0] - du_n * nc[0],
-                du[1] - du_n * nc[1],
-                du[2] - du_n * nc[2],
-            ];
-            let kt_eff = match input.contact_mode {
-                ContactMode::Bonded => k_pen,
-                ContactMode::FrictionlessCompressionOnly => 0.0,
-                ContactMode::FrictionalCompressionOnly { .. } => kt_pair[pi],
-            };
-            for axis in 0..3 {
-                ft_vec_sum[axis] += kt_eff * ut[axis];
-            }
-            if sliding[pi] {
-                sliding_pairs += 1;
+        // Populate final active & sliding flags consistently at converged displacement state
+        for (pi, pair) in pairs.iter().enumerate() {
+            let du = nts_pair_du(pair, 0, na, &u_vec);
+            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+            let g = pair.g0 + du_n;
+            active[pi] = g < 0.0;
+            if active[pi] && mu > 0.0 {
+                let ut = [
+                    du[0] - du_n * nc[0],
+                    du[1] - du_n * nc[1],
+                    du[2] - du_n * nc[2],
+                ];
+                let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+                let coulomb_saturation = ut_mag / (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
+                // Physical Coulomb yield-cone saturation: classify as sliding only when tangential
+                // traction reaches >= 97.5% of the local Coulomb limit `mu * pn` (not at 89.4%).
+                sliding[pi] = coulomb_saturation >= 0.975;
+            } else {
+                sliding[pi] = false;
             }
         }
     }
-    let transmitted_tangential_force_n = (ft_vec_sum[0] * ft_vec_sum[0]
-        + ft_vec_sum[1] * ft_vec_sum[1]
-        + ft_vec_sum[2] * ft_vec_sum[2])
-        .sqrt();
 
+    // 4. Compute transmitted compressive normal, true 3D vector resultant shear force,
+    //    local peak pressure, physical equilibrium (excluding k_stab), Coulomb cone bound,
+    //    no-tension invariant, and elastic bulk strain energy.
     let area_est = if input.contact_area_mm2 > 1e-6 {
         input.contact_area_mm2
     } else {
-        // Estimate projected contact patch bounding area
         let mut umin = f64::INFINITY;
         let mut umax = f64::NEG_INFINITY;
         let mut vmin = f64::INFINITY;
@@ -1561,6 +2066,129 @@ pub fn solve_multibody_contact_fem(
         }
         ((umax - umin) * (vmax - vmin)).max(1.0)
     };
+    let min_trib_floor = (area_est / (pairs.len().max(1) as f64)) * 0.1;
+
+    let mut f_int_phys = k_elastic.matvec(&u_vec);
+    let mut f_int_full = f_int_phys.clone();
+    let mut transmitted_normal_force_n = 0.0_f64;
+    let mut ft_vec_sum = [0.0_f64; 3];
+    let mut active_pairs = 0usize;
+    let mut sliding_pairs = 0usize;
+    let mut max_contact_pressure_mpa = 0.0_f64;
+    let mut max_coulomb_violation_n = 0.0_f64;
+    let max_tension_contact_force_n = 0.0_f64;
+    let mut max_press_fit_ref = 0.0_f64;
+
+    for (pi, pair) in pairs.iter().enumerate() {
+        let du = nts_pair_du(pair, 0, na, &u_vec);
+        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+        let ut = [
+            du[0] - du_n * nc[0],
+            du[1] - du_n * nc[1],
+            du[2] - du_n * nc[2],
+        ];
+        let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+        let mut fc_phys_b = [0.0_f64; 3];
+        let mut fc_stab_b = [0.0_f64; 3];
+        if is_bonded {
+            active_pairs += 1;
+            let fn_comp = (-k_pen * du_n).max(0.0);
+            transmitted_normal_force_n += fn_comp;
+            let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
+                .max(min_trib_floor)
+                .max(1e-6);
+            max_contact_pressure_mpa = max_contact_pressure_mpa.max(fn_comp / a_trib);
+            for axis in 0..3 {
+                fc_phys_b[axis] = k_pen * du[axis];
+                ft_vec_sum[axis] += k_pen * ut[axis];
+            }
+        } else {
+            if pair.g0 < 0.0 {
+                max_press_fit_ref = max_press_fit_ref.max(-k_pen * pair.g0);
+            }
+            for axis in 0..3 {
+                fc_stab_b[axis] = k_stab * du[axis];
+            }
+            let g = pair.g0 + du_n;
+            if g < 0.0 {
+                active_pairs += 1;
+                let pn = -k_pen * g;
+                transmitted_normal_force_n += pn;
+                let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
+                    .max(min_trib_floor)
+                    .max(1e-6);
+                max_contact_pressure_mpa = max_contact_pressure_mpa.max(pn / a_trib);
+                for axis in 0..3 {
+                    fc_phys_b[axis] -= pn * nc[axis];
+                }
+                if mu > 0.0 {
+                    let r_reg = (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
+                    let scale = (mu * pn) / r_reg;
+                    let ft_pair_mag = scale * ut_mag;
+                    max_coulomb_violation_n = max_coulomb_violation_n.max(ft_pair_mag - mu * pn);
+                    for axis in 0..3 {
+                        let ft_c = scale * ut[axis];
+                        fc_phys_b[axis] += ft_c;
+                        ft_vec_sum[axis] += ft_c;
+                    }
+                    if sliding[pi] {
+                        sliding_pairs += 1;
+                    }
+                }
+            }
+        }
+        let db = 3 * (na + pair.slave_node);
+        for axis in 0..3 {
+            let fp = fc_phys_b[axis];
+            let ff = fp + fc_stab_b[axis];
+            f_int_phys[db + axis] += fp;
+            f_int_full[db + axis] += ff;
+            for k in 0..3 {
+                let w = pair.master_weights[k];
+                if w > 0.0 {
+                    let da = 3 * pair.master_nodes[k];
+                    f_int_phys[da + axis] -= w * fp;
+                    f_int_full[da + axis] -= w * ff;
+                }
+            }
+        }
+    }
+    let transmitted_tangential_force_n = (ft_vec_sum[0] * ft_vec_sum[0]
+        + ft_vec_sum[1] * ft_vec_sum[1]
+        + ft_vec_sum[2] * ft_vec_sum[2])
+        .sqrt();
+    let open_contact_pairs = pairs.len().saturating_sub(active_pairs);
+
+    let f_ext_norm_final = f_vec
+        .iter()
+        .enumerate()
+        .filter(|(d, _)| !fixed_dof_set.contains(d))
+        .map(|(_, v)| v * v)
+        .sum::<f64>()
+        .sqrt();
+    let f_ref_final = f_ext_norm_final.max(max_press_fit_ref).max(1.0);
+    let mut res_phys_sq = 0.0_f64;
+    let mut res_full_sq = 0.0_f64;
+    for d in 0..n_dof {
+        if !fixed_dof_set.contains(&d) {
+            let rp = f_vec[d] - f_int_phys[d];
+            let rf = f_vec[d] - f_int_full[d];
+            res_phys_sq += rp * rp;
+            res_full_sq += rf * rf;
+        }
+    }
+    let equilibrium_error_rel = res_phys_sq.sqrt() / f_ref_final;
+    let solver_residual_rel = res_full_sq.sqrt() / f_ref_final;
+    let ku_el = k_elastic.matvec(&u_vec);
+    let mut strain_energy_mj = 0.0_f64;
+    for d in 0..n_dof {
+        if !fixed_dof_set.contains(&d) {
+            strain_energy_mj += 0.5 * u_vec[d] * ku_el[d];
+        }
+    }
+    if strain_energy_mj < 0.0 && strain_energy_mj > -1e-12 {
+        strain_energy_mj = 0.0;
+    }
 
     let mut max_disp = 0.0_f64;
     for i in 0..total_nodes {
@@ -1610,6 +2238,14 @@ pub fn solve_multibody_contact_fem(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         dof_count: n_dof,
+        open_contact_pairs,
+        max_contact_pressure_mpa,
+        equilibrium_error_rel,
+        solver_residual_rel,
+        max_coulomb_violation_n,
+        max_tension_contact_force_n,
+        strain_energy_mj,
+        integrity: None,
     })
 }
 
@@ -1670,6 +2306,166 @@ pub struct NBodyContactResult {
     pub active_set_iterations: usize,
     pub converged: bool,
     pub dof_count: usize,
+    /// Total discovered candidate contact pairs across all interfaces.
+    #[serde(default)]
+    pub total_candidate_pairs: usize,
+    /// Total currently open/separated contact pairs across all interfaces.
+    #[serde(default)]
+    pub total_open_pairs: usize,
+    /// Peak nodal contact pressure across all active interface pairs (MPa).
+    #[serde(default)]
+    pub max_contact_pressure_mpa: f64,
+    /// Physical static equilibrium residual excluding artificial `k_stab` stabilization springs.
+    #[serde(default)]
+    pub equilibrium_error_rel: f64,
+    /// Full nonlinear solver residual including `k_stab`.
+    #[serde(default)]
+    pub solver_residual_rel: f64,
+    /// Maximum Coulomb friction cone excess across all active pairs (N; must be ~0).
+    #[serde(default)]
+    pub max_coulomb_violation_n: f64,
+    /// Maximum artificial tensile normal contact force across compression-only pairs (N; must be 0).
+    #[serde(default)]
+    pub max_tension_contact_force_n: f64,
+    /// Elastic bulk strain energy across all participating assembly bodies (mJ = N*mm).
+    #[serde(default)]
+    pub strain_energy_mj: f64,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
+}
+
+impl NBodyContactResult {
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_nbody_contact_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    pub fn verify_model_binding(
+        &self,
+        expected_snapshot: &crate::fem::MultiBodyContactSnapshot,
+        expected_config: &crate::fem::MultiBodyContactFemConfig,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_nbody_contact_result_model_binding(
+            self,
+            expected_snapshot,
+            expected_config,
+        )
+    }
+
+    /// Pillar 2 verification: strict convergence, physical static equilibrium (`<= 1%`),
+    /// no-tension unilateral contact, Coulomb cone bound (`|Ft| <= mu * Fn`), interface-sum
+    /// consistency, and non-negative elastic strain energy.
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.converged {
+            errs.push("N-body contact solver did not converge.".into());
+        }
+        if self.body_count < 2 || self.interface_count == 0 || self.dof_count == 0 {
+            errs.push("N-body contact result has insufficient bodies, interfaces, or DOFs.".into());
+        }
+        if self.interfaces.len() != self.interface_count {
+            errs.push(format!(
+                "interfaces.len() ({}) != interface_count ({}).",
+                self.interfaces.len(),
+                self.interface_count
+            ));
+        }
+        if self.total_active_pairs + self.total_open_pairs != self.total_candidate_pairs {
+            errs.push(format!(
+                "Inconsistent N-body contact pair counts: active ({}) + open ({}) != candidate ({}).",
+                self.total_active_pairs, self.total_open_pairs, self.total_candidate_pairs
+            ));
+        }
+        if self.total_sliding_pairs > self.total_active_pairs {
+            errs.push(format!(
+                "total_sliding_pairs ({}) > total_active_pairs ({}).",
+                self.total_sliding_pairs, self.total_active_pairs
+            ));
+        }
+        let sum_cand: usize = self.interfaces.iter().map(|i| i.candidate_pairs).sum();
+        let sum_act: usize = self.interfaces.iter().map(|i| i.active_pairs).sum();
+        let sum_slp: usize = self.interfaces.iter().map(|i| i.sliding_pairs).sum();
+        let sum_fn: f64 = self.interfaces.iter().map(|i| i.normal_force_n).sum();
+        let sum_ft: f64 = self.interfaces.iter().map(|i| i.tangential_force_n).sum();
+        if sum_cand != self.total_candidate_pairs
+            || sum_act != self.total_active_pairs
+            || sum_slp != self.total_sliding_pairs
+        {
+            errs.push(
+                "N-body contact interface pair totals disagree with per-interface sums.".into(),
+            );
+        }
+        if (sum_fn - self.total_transmitted_normal_force_n).abs()
+            > 1e-4 * self.total_transmitted_normal_force_n.max(1.0)
+            || (sum_ft - self.total_transmitted_tangential_force_n).abs()
+                > 1e-4 * self.total_transmitted_tangential_force_n.max(1.0)
+        {
+            errs.push("N-body contact total forces disagree with per-interface force sums.".into());
+        }
+        if !self.equilibrium_error_rel.is_finite()
+            || self.equilibrium_error_rel < 0.0
+            || self.equilibrium_error_rel > 1e-2
+        {
+            errs.push(format!(
+                "N-body contact static equilibrium gate failed: equilibrium_error_rel={} (limit <= 1e-2).",
+                self.equilibrium_error_rel
+            ));
+        }
+        if !self.solver_residual_rel.is_finite()
+            || self.solver_residual_rel < 0.0
+            || self.solver_residual_rel > 1e-3
+        {
+            errs.push(format!(
+                "N-body contact solver residual gate failed: solver_residual_rel={} (limit <= 1e-3).",
+                self.solver_residual_rel
+            ));
+        }
+        if !self.max_tension_contact_force_n.is_finite() || self.max_tension_contact_force_n > 1e-9
+        {
+            errs.push(format!(
+                "N-body no-tension contact gate violated: max_tension_contact_force_n={:.6e} N.",
+                self.max_tension_contact_force_n
+            ));
+        }
+        let coulomb_tol = 1e-4 * self.total_transmitted_normal_force_n.max(1.0);
+        if !self.max_coulomb_violation_n.is_finite()
+            || self.max_coulomb_violation_n < 0.0
+            || self.max_coulomb_violation_n > coulomb_tol
+        {
+            errs.push(format!(
+                "N-body Coulomb slip cone gate violated: max_coulomb_violation_n={:.6e} N > {:.6e} N.",
+                self.max_coulomb_violation_n, coulomb_tol
+            ));
+        }
+        if !self.strain_energy_mj.is_finite() || self.strain_energy_mj < 0.0 {
+            errs.push(format!(
+                "Invalid N-body contact elastic strain energy: strain_energy_mj={}.",
+                self.strain_energy_mj
+            ));
+        }
+        if !self.total_transmitted_normal_force_n.is_finite()
+            || self.total_transmitted_normal_force_n < 0.0
+            || !self.total_transmitted_tangential_force_n.is_finite()
+            || self.total_transmitted_tangential_force_n < 0.0
+            || !self.max_contact_pressure_mpa.is_finite()
+            || self.max_contact_pressure_mpa < 0.0
+            || !self.max_displacement_mm.is_finite()
+            || self.max_displacement_mm < 0.0
+            || !self.max_von_mises_mpa.is_finite()
+            || self.max_von_mises_mpa < 0.0
+        {
+            errs.push("Non-finite or negative N-body contact output metric.".into());
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 /// Explicit per-interface bolt pretension specification targeting one specific mating pair
@@ -1894,7 +2690,7 @@ fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) 
 /// unique collinear stack path between `fixed_body_index` and `loaded_body_index`) and applied
 /// across outer bearing faces — NEVER blindly applied to unrelated interfaces.
 pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContactResult, String> {
-    solve_nbody_contact_fem_impl(input, None)
+    solve_nbody_contact_fem_impl(input, None, 200.0)
 }
 
 /// Solves N-body assembly contact FEM with explicit per-interface bolt pretension targets.
@@ -1906,13 +2702,27 @@ pub fn solve_nbody_contact_fem_with_pretensions(
     input: &NBodyContactInput,
     interface_pretensions: &[InterfaceBoltPretension],
 ) -> Result<NBodyContactResult, String> {
-    solve_nbody_contact_fem_impl(input, Some(interface_pretensions))
+    solve_nbody_contact_fem_impl(input, Some(interface_pretensions), 200.0)
+}
+
+/// Solves N-body assembly contact FEM with optional explicit per-interface pretensions and
+/// dimensionless penalty stiffness multiplier `penalty_scale` (default `200.0`).
+pub fn solve_nbody_contact_fem_with_options(
+    input: &NBodyContactInput,
+    explicit_pretensions: Option<&[InterfaceBoltPretension]>,
+    penalty_scale: f64,
+) -> Result<NBodyContactResult, String> {
+    solve_nbody_contact_fem_impl(input, explicit_pretensions, penalty_scale)
 }
 
 fn solve_nbody_contact_fem_impl(
     input: &NBodyContactInput,
     explicit_pretensions: Option<&[InterfaceBoltPretension]>,
+    penalty_scale: f64,
 ) -> Result<NBodyContactResult, String> {
+    if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
+        return Err("N-body contact penalty_scale must be finite and in [10.0, 1e6]".into());
+    }
     let n_bodies = input.bodies.len();
     if n_bodies < 2 {
         return Err("N-body assembly contact FEM requires at least 2 bodies".into());
@@ -2435,9 +3245,9 @@ fn solve_nbody_contact_fem_impl(
         }
     }
 
-    let k_pen = (max_diag_k * 200.0).max(1e6);
+    let k_pen = (max_diag_k * penalty_scale).max(1e6);
     let k_stab = (max_diag_k * 1e-6).max(1e-2);
-    const EPS_T_MM: f64 = 1e-3;
+    const EPS_T_MM: f64 = 1e-4;
     let total_pair_count: usize = interfaces_raw.iter().map(|it| it.pairs.len()).sum();
     let mut active = vec![false; total_pair_count];
     let mut sliding = vec![false; total_pair_count];
@@ -2613,13 +3423,13 @@ fn solve_nbody_contact_fem_impl(
             .sum::<f64>()
             .sqrt();
         let f_ref = f_ext_norm.max(max_press_fit_force).max(1.0);
-        let max_nr_iters = if mu > 0.0 { 28 } else { 12 };
+        let max_nr_iters = if mu > 0.0 { 36 } else { 16 };
 
         for _it in 0..max_nr_iters {
             as_iters += 1;
             let (rhs, r0, act_cur) = eval_contact_residual(&u_vec);
             active.clone_from(&act_cur);
-            if r0 <= 1e-5 * f_ref {
+            if r0 <= 1e-6 * f_ref {
                 converged = true;
                 break;
             }
@@ -2731,7 +3541,11 @@ fn solve_nbody_contact_fem_impl(
                         du[2] - du_n * nc[2],
                     ];
                     let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
-                    sliding[gp] = ut_mag > 2.0 * EPS_T_MM;
+                    let coulomb_saturation =
+                        ut_mag / (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
+                    // Physical Coulomb yield-cone saturation: classify as sliding only when
+                    // tangential traction reaches >= 97.5% of the local Coulomb limit `mu * pn`.
+                    sliding[gp] = coulomb_saturation >= 0.975;
                 } else {
                     sliding[gp] = false;
                 }
@@ -2744,15 +3558,22 @@ fn solve_nbody_contact_fem_impl(
         ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
         _ => 0.0,
     };
+    let mut f_int_phys = k_elastic.matvec(&u_vec);
+    let mut f_int_full = f_int_phys.clone();
     let mut summaries = Vec::with_capacity(interfaces_raw.len());
     let mut total_active = 0usize;
     let mut total_sliding = 0usize;
     let mut total_fn = 0.0_f64;
     let mut total_ft = 0.0_f64;
+    let mut max_contact_pressure_mpa = 0.0_f64;
+    let mut max_coulomb_violation_n = 0.0_f64;
+    let max_tension_contact_force_n = 0.0_f64;
+    let mut max_press_fit_ref = 0.0_f64;
     let mut gp = 0usize;
     for iface in &interfaces_raw {
         let off_i = node_offsets[iface.bi];
         let off_j = node_offsets[iface.bj];
+        let surf_j = &body_surfaces[iface.bj];
         let mut act = 0usize;
         let mut slp = 0usize;
         let mut fn_sum = 0.0_f64;
@@ -2768,31 +3589,70 @@ fn solve_nbody_contact_fem_impl(
                 du[2] - du_n * nc[2],
             ];
             let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+            let mut fc_phys_j = [0.0_f64; 3];
+            let mut fc_stab_j = [0.0_f64; 3];
             match input.contact_mode {
                 ContactMode::Bonded => {
                     act += 1;
-                    fn_sum += (-k_pen * du_n).max(0.0);
+                    let fn_c = (-k_pen * du_n).max(0.0);
+                    fn_sum += fn_c;
+                    let a_trib =
+                        slave_node_tributary_area_mm2(surf_j, pair.slave_node, nc).max(1e-2);
+                    max_contact_pressure_mpa = max_contact_pressure_mpa.max(fn_c / a_trib);
                     for axis in 0..3 {
+                        fc_phys_j[axis] = k_pen * du[axis];
                         ft_vec_sum[axis] += k_pen * ut[axis];
                     }
                 }
                 ContactMode::FrictionlessCompressionOnly
                 | ContactMode::FrictionalCompressionOnly { .. } => {
+                    if g0 < 0.0 {
+                        max_press_fit_ref = max_press_fit_ref.max(-k_pen * g0);
+                    }
+                    for axis in 0..3 {
+                        fc_stab_j[axis] = k_stab * du[axis];
+                    }
                     let g = g0 + du_n;
                     if g < 0.0 {
                         act += 1;
                         let pn = -k_pen * g;
                         fn_sum += pn;
+                        let a_trib =
+                            slave_node_tributary_area_mm2(surf_j, pair.slave_node, nc).max(1e-2);
+                        max_contact_pressure_mpa = max_contact_pressure_mpa.max(pn / a_trib);
+                        for axis in 0..3 {
+                            fc_phys_j[axis] -= pn * nc[axis];
+                        }
                         if mu_report > 0.0 {
                             let r_reg = (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
                             let scale = (mu_report * pn) / r_reg;
+                            let ft_pair_mag = scale * ut_mag;
+                            max_coulomb_violation_n =
+                                max_coulomb_violation_n.max(ft_pair_mag - mu_report * pn);
                             for axis in 0..3 {
-                                ft_vec_sum[axis] += scale * ut[axis];
+                                let ft_c = scale * ut[axis];
+                                fc_phys_j[axis] += ft_c;
+                                ft_vec_sum[axis] += ft_c;
                             }
                         }
                         if sliding[gp] {
                             slp += 1;
                         }
+                    }
+                }
+            }
+            let db = 3 * (off_j + pair.slave_node);
+            for axis in 0..3 {
+                let fp = fc_phys_j[axis];
+                let ff = fp + fc_stab_j[axis];
+                f_int_phys[db + axis] += fp;
+                f_int_full[db + axis] += ff;
+                for k in 0..3 {
+                    let w = pair.master_weights[k];
+                    if w > 0.0 {
+                        let da = 3 * (off_i + pair.master_nodes[k]);
+                        f_int_phys[da + axis] -= w * fp;
+                        f_int_full[da + axis] -= w * ff;
                     }
                 }
             }
@@ -2818,6 +3678,37 @@ fn solve_nbody_contact_fem_impl(
             normal_force_n: fn_sum,
             tangential_force_n: ft_sum,
         });
+    }
+    let total_open_pairs = total_pair_count.saturating_sub(total_active);
+    let f_ext_norm_final = f_vec
+        .iter()
+        .enumerate()
+        .filter(|(d, _)| !fixed_dof_set.contains(d))
+        .map(|(_, v)| v * v)
+        .sum::<f64>()
+        .sqrt();
+    let f_ref_final = f_ext_norm_final.max(max_press_fit_ref).max(1.0);
+    let mut res_phys_sq = 0.0_f64;
+    let mut res_full_sq = 0.0_f64;
+    for d in 0..n_dof {
+        if !fixed_dof_set.contains(&d) {
+            let rp = f_vec[d] - f_int_phys[d];
+            let rf = f_vec[d] - f_int_full[d];
+            res_phys_sq += rp * rp;
+            res_full_sq += rf * rf;
+        }
+    }
+    let equilibrium_error_rel = res_phys_sq.sqrt() / f_ref_final;
+    let solver_residual_rel = res_full_sq.sqrt() / f_ref_final;
+    let ku_el = k_elastic.matvec(&u_vec);
+    let mut strain_energy_mj = 0.0_f64;
+    for d in 0..n_dof {
+        if !fixed_dof_set.contains(&d) {
+            strain_energy_mj += 0.5 * u_vec[d] * ku_el[d];
+        }
+    }
+    if strain_energy_mj < 0.0 && strain_energy_mj > -1e-12 {
+        strain_energy_mj = 0.0;
     }
 
     let mut max_disp = 0.0_f64;
@@ -2869,6 +3760,15 @@ fn solve_nbody_contact_fem_impl(
         active_set_iterations: as_iters,
         converged,
         dof_count: n_dof,
+        total_candidate_pairs: total_pair_count,
+        total_open_pairs,
+        max_contact_pressure_mpa,
+        equilibrium_error_rel,
+        solver_residual_rel,
+        max_coulomb_violation_n,
+        max_tension_contact_force_n,
+        strain_energy_mj,
+        integrity: None,
     })
 }
 
@@ -2914,6 +3814,144 @@ pub struct NlgeomResult {
     pub total_newton_iterations: usize,
     pub load_disp_curve: Vec<(f64, f64)>,
     pub dof_count: usize,
+    /// Final relative Total-Lagrangian force equilibrium residual `||f_ext - f_int(u)|| / ||f_ext||`.
+    #[serde(default)]
+    pub equilibrium_error_rel: f64,
+    /// Total St. Venant-Kirchhoff elastic strain energy `sum_e V0 * 0.5 * E : S` (mJ = N*mm).
+    #[serde(default)]
+    pub strain_energy_mj: f64,
+    /// Minimum deformation-gradient Jacobian determinant `min_e det(F_e)` across all elements.
+    #[serde(default)]
+    pub min_det_f: f64,
+    /// Maximum Green-Lagrange strain Frobenius norm `max_e ||E_e||_F` across all elements.
+    #[serde(default)]
+    pub max_green_lagrange_strain: f64,
+    /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
+}
+
+impl NlgeomResult {
+    pub fn verify_integrity_detailed(&self) -> crate::fem::MultiPhysicsIntegrityReport {
+        crate::fem::verify_nlgeom_result_integrity_detailed(self)
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &crate::fem::FemModelBindingContext,
+        expected_config: &crate::fem::NlgeomFemConfig,
+        expected_mesh: &hainbuch_kernel::RenderMesh,
+        expected_mass_props: &hainbuch_kernel::MassProperties,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Result<(), Vec<String>> {
+        crate::fem::verify_nlgeom_result_model_binding(
+            self,
+            expected_binding,
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        )
+    }
+
+    /// Pillar 2 verification: strict Newton convergence, Total-Lagrangian equilibrium (`<= 1e-3`),
+    /// strictly positive elastic strain energy, St. Venant-Kirchhoff stability floor (`min_det_f >= 0.25`),
+    /// and internal vector/scalar consistency.
+    pub fn verify_numerical_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.converged {
+            errs.push("NLGEOM Total-Lagrangian Newton-Raphson did not converge.".into());
+        }
+        if self.dof_count == 0 || self.element_cauchy_von_mises_mpa.is_empty() {
+            errs.push("NLGEOM result has zero DOFs or zero elements.".into());
+        }
+        if self.displacements_mm.len() * 3 != self.dof_count {
+            errs.push(format!(
+                "NLGEOM displacement count ({}*3) != dof_count ({}).",
+                self.displacements_mm.len(),
+                self.dof_count
+            ));
+        }
+        if !self.equilibrium_error_rel.is_finite()
+            || self.equilibrium_error_rel < 0.0
+            || self.equilibrium_error_rel > 1e-3
+        {
+            errs.push(format!(
+                "NLGEOM equilibrium residual gate failed: equilibrium_error_rel={} (limit <= 1e-3).",
+                self.equilibrium_error_rel
+            ));
+        }
+        if !self.strain_energy_mj.is_finite() || self.strain_energy_mj <= 0.0 {
+            errs.push(format!(
+                "NLGEOM positive strain energy gate failed: strain_energy_mj={}.",
+                self.strain_energy_mj
+            ));
+        }
+        if !self.min_det_f.is_finite() || self.min_det_f < 0.25 {
+            errs.push(format!(
+                "NLGEOM Jacobian / St. Venant-Kirchhoff stability gate failed: min_det_f={:.4} < 0.25.",
+                self.min_det_f
+            ));
+        }
+        if !self.max_green_lagrange_strain.is_finite() || self.max_green_lagrange_strain < 0.0 {
+            errs.push(format!(
+                "Invalid max_green_lagrange_strain={}.",
+                self.max_green_lagrange_strain
+            ));
+        }
+        if !self.geometric_stiffening_ratio.is_finite() || self.geometric_stiffening_ratio <= 0.0 {
+            errs.push(format!(
+                "Invalid geometric_stiffening_ratio={} (must be finite and > 0).",
+                self.geometric_stiffening_ratio
+            ));
+        }
+        if !self.max_displacement_mm.is_finite()
+            || self.max_displacement_mm <= 0.0
+            || !self.linear_max_displacement_mm.is_finite()
+            || self.linear_max_displacement_mm <= 0.0
+            || !self.max_cauchy_von_mises_mpa.is_finite()
+            || self.max_cauchy_von_mises_mpa < 0.0
+        {
+            errs.push("Non-finite or non-positive NLGEOM displacement/stress summary.".into());
+        }
+        let mut live_vm = 0.0_f64;
+        for &vm in &self.element_cauchy_von_mises_mpa {
+            if !vm.is_finite() || vm < 0.0 {
+                errs.push("Non-finite or negative NLGEOM Cauchy von Mises stress.".into());
+                break;
+            }
+            live_vm = live_vm.max(vm);
+        }
+        if (self.max_cauchy_von_mises_mpa - live_vm).abs() > 1e-6 * live_vm.max(1.0) {
+            errs.push(format!(
+                "max_cauchy_von_mises_mpa ({:.6}) disagrees with element peak ({:.6}).",
+                self.max_cauchy_von_mises_mpa, live_vm
+            ));
+        }
+        let mut live_u = 0.0_f64;
+        for u in &self.displacements_mm {
+            if !u.iter().all(|v| v.is_finite()) {
+                errs.push("Non-finite NLGEOM nodal displacement.".into());
+                break;
+            }
+            live_u = live_u.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        }
+        if (self.max_displacement_mm - live_u).abs() > 1e-6 * live_u.max(1.0) {
+            errs.push(format!(
+                "max_displacement_mm ({:.6}) disagrees with displacements_mm peak ({:.6}).",
+                self.max_displacement_mm, live_u
+            ));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
 }
 
 /// Builds the Total-Lagrangian nonlinear strain-displacement matrix `B_L(F)` (`6 x 12`)
@@ -2946,6 +3984,18 @@ fn tet4_total_lagrangian_bl(f: &[[f64; 3]; 3], grads: &[[f64; 3]; 4]) -> [[f64; 
 /// Solves 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM via incremental Newton-Raphson
 /// with full material + geometric stress-stiffening tangent $K_T = K_{\text{mat}} + K_{\text{geo}}$.
 pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
+    solve_nlgeom_fem_with_tol(input, 1e-7)
+}
+
+/// Solves 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM with an explicit relative
+/// Newton-Raphson equilibrium tolerance `rel_tol` (default `1e-7`, must be in `(0, 1e-2]`).
+pub fn solve_nlgeom_fem_with_tol(
+    input: &NlgeomInput,
+    rel_tol: f64,
+) -> Result<NlgeomResult, String> {
+    if !rel_tol.is_finite() || rel_tol <= 0.0 || rel_tol > 1e-2 {
+        return Err("NLGEOM convergence rel_tol must be finite and in (0, 1e-2]".into());
+    }
     let n_nodes = input.nodes_mm.len();
     if n_nodes < 4 || input.tets.is_empty() {
         return Err("NLGEOM FEM requires at least 4 nodes and 1 Tet4 element".into());
@@ -3028,9 +4078,8 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             input.nodes_mm[tet[2]],
             input.nodes_mm[tet[3]],
         ];
-        let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            return Err(format!("Degenerate Tet4 element {:?} in NLGEOM FEM", tet));
-        };
+        let (vol, grads) = tet4_vol_and_grads_strict(pts)
+            .map_err(|reason| format!("Invalid Tet4 element {:?} in NLGEOM FEM: {reason}", tet))?;
         let dofs = [
             3 * tet[0],
             3 * tet[0] + 1,
@@ -3051,198 +4100,226 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
         return Err("All Tet4 elements in NLGEOM mesh are degenerate".into());
     }
 
-    // Helper: assemble internal force vector & full Total-Lagrangian tangent K_T = K_mat + K_geo,
-    // strictly guarding against element inversion (det(F) <= 1e-4 or non-finite).
-    let assemble_tl =
-        |u: &[f64], diag_reg: f64| -> Result<(Vec<f64>, SparseSymCsc, Vec<f64>), String> {
-            if u.iter().any(|v| !v.is_finite()) {
-                return Err("Non-finite displacement vector encountered in NLGEOM FEM".into());
+    // Helper: assemble internal force vector, full Total-Lagrangian tangent K_T = K_mat + K_geo,
+    // Cauchy von Mises stresses, St. Venant-Kirchhoff elastic strain energy, min det(F), and
+    // max Green-Lagrange strain norm, strictly guarding against element inversion.
+    struct TlAssemblyOut {
+        f_int: Vec<f64>,
+        k_t: SparseSymCsc,
+        cauchy_vm: Vec<f64>,
+        strain_energy_mj: f64,
+        min_det_f: f64,
+        max_gl_strain: f64,
+    }
+    let assemble_tl = |u: &[f64], diag_reg: f64| -> Result<TlAssemblyOut, String> {
+        if u.iter().any(|v| !v.is_finite()) {
+            return Err("Non-finite displacement vector encountered in NLGEOM FEM".into());
+        }
+        let mut f_int = vec![0.0_f64; n_dof];
+        let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(elems.len() * 78);
+        let mut cauchy_vm = Vec::with_capacity(elems.len());
+        let mut strain_energy_mj = 0.0_f64;
+        let mut min_det_f = f64::INFINITY;
+        let mut max_gl_strain = 0.0_f64;
+
+        for (e_idx, el) in elems.iter().enumerate() {
+            // Deformation gradient F = I + sum_a u_a (x) grad_N_a
+            let mut f = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            for a in 0..4 {
+                let ua = [
+                    u[el.dofs[3 * a]],
+                    u[el.dofs[3 * a + 1]],
+                    u[el.dofs[3 * a + 2]],
+                ];
+                let ga = el.grads[a];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        f[i][j] += ua[i] * ga[j];
+                    }
+                }
             }
-            let mut f_int = vec![0.0_f64; n_dof];
-            let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(elems.len() * 78);
-            let mut cauchy_vm = Vec::with_capacity(elems.len());
+            let det_f = f[0][0] * (f[1][1] * f[2][2] - f[1][2] * f[2][1])
+                - f[0][1] * (f[1][0] * f[2][2] - f[1][2] * f[2][0])
+                + f[0][2] * (f[1][0] * f[2][1] - f[1][1] * f[2][0]);
+            if !det_f.is_finite() || det_f <= 1e-4 {
+                return Err(format!(
+                    "NLGEOM element #{e_idx} inversion detected: det(F) = {det_f:.6e} <= 1e-4"
+                ));
+            }
+            min_det_f = min_det_f.min(det_f);
 
-            for (e_idx, el) in elems.iter().enumerate() {
-                // Deformation gradient F = I + sum_a u_a (x) grad_N_a
-                let mut f = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                for a in 0..4 {
-                    let ua = [
-                        u[el.dofs[3 * a]],
-                        u[el.dofs[3 * a + 1]],
-                        u[el.dofs[3 * a + 2]],
-                    ];
-                    let ga = el.grads[a];
-                    for i in 0..3 {
-                        for j in 0..3 {
-                            f[i][j] += ua[i] * ga[j];
-                        }
-                    }
+            // Right Cauchy-Green C = F^T F and Green-Lagrange strain E = 0.5 (C - I)
+            let mut c = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    c[i][j] = f[0][i] * f[0][j] + f[1][i] * f[1][j] + f[2][i] * f[2][j];
                 }
-                let det_f = f[0][0] * (f[1][1] * f[2][2] - f[1][2] * f[2][1])
-                    - f[0][1] * (f[1][0] * f[2][2] - f[1][2] * f[2][0])
-                    + f[0][2] * (f[1][0] * f[2][1] - f[1][1] * f[2][0]);
-                if !det_f.is_finite() || det_f <= 1e-4 {
-                    return Err(format!(
-                        "NLGEOM element #{e_idx} inversion detected: det(F) = {det_f:.6e} <= 1e-4"
-                    ));
-                }
-
-                // Right Cauchy-Green C = F^T F and Green-Lagrange strain E = 0.5 (C - I)
-                let mut c = [[0.0_f64; 3]; 3];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        c[i][j] = f[0][i] * f[0][j] + f[1][i] * f[1][j] + f[2][i] * f[2][j];
-                    }
-                }
-                let e_voigt = [
-                    0.5 * (c[0][0] - 1.0),
-                    0.5 * (c[1][1] - 1.0),
-                    0.5 * (c[2][2] - 1.0),
-                    c[0][1], // 2 * E_XY
-                    c[1][2], // 2 * E_YZ
-                    c[0][2], // 2 * E_XZ
-                ];
-                // 2nd Piola-Kirchhoff stress S = D : E
-                let mut s_voigt = [0.0_f64; 6];
-                for i in 0..6 {
-                    let mut sum = 0.0;
-                    for j in 0..6 {
-                        sum += d_mat[i][j] * e_voigt[j];
-                    }
-                    s_voigt[i] = sum;
-                }
-                let s_mat = [
-                    [s_voigt[0], s_voigt[3], s_voigt[5]],
-                    [s_voigt[3], s_voigt[1], s_voigt[4]],
-                    [s_voigt[5], s_voigt[4], s_voigt[2]],
-                ];
-
-                // Cauchy stress sigma = (1 / J) * F * S * F^T for physical von Mises stress
-                let inv_j = 1.0 / det_f;
-                let mut fs = [[0.0_f64; 3]; 3];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        fs[i][j] =
-                            f[i][0] * s_mat[0][j] + f[i][1] * s_mat[1][j] + f[i][2] * s_mat[2][j];
-                    }
-                }
-                let mut sig = [[0.0_f64; 3]; 3];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        sig[i][j] =
-                            inv_j * (fs[i][0] * f[j][0] + fs[i][1] * f[j][1] + fs[i][2] * f[j][2]);
-                    }
-                }
-                let d01 = sig[0][0] - sig[1][1];
-                let d12 = sig[1][1] - sig[2][2];
-                let d20 = sig[2][2] - sig[0][0];
-                let vm = (0.5
-                    * (d01 * d01
-                        + d12 * d12
-                        + d20 * d20
-                        + 6.0 * (sig[0][1].powi(2) + sig[1][2].powi(2) + sig[0][2].powi(2))))
+            }
+            let e_voigt = [
+                0.5 * (c[0][0] - 1.0),
+                0.5 * (c[1][1] - 1.0),
+                0.5 * (c[2][2] - 1.0),
+                c[0][1], // 2 * E_XY
+                c[1][2], // 2 * E_YZ
+                c[0][2], // 2 * E_XZ
+            ];
+            let gl_norm = (e_voigt[0] * e_voigt[0]
+                + e_voigt[1] * e_voigt[1]
+                + e_voigt[2] * e_voigt[2]
+                + 0.5
+                    * (e_voigt[3] * e_voigt[3]
+                        + e_voigt[4] * e_voigt[4]
+                        + e_voigt[5] * e_voigt[5]))
                 .sqrt();
-                cauchy_vm.push(vm);
+            max_gl_strain = max_gl_strain.max(gl_norm);
 
-                let bl = tet4_total_lagrangian_bl(&f, &el.grads);
-                // Internal force f_int = V0 * B_L^T * S
+            // 2nd Piola-Kirchhoff stress S = D : E
+            let mut s_voigt = [0.0_f64; 6];
+            let mut e_dot_s = 0.0_f64;
+            for i in 0..6 {
+                let mut sum = 0.0;
+                for j in 0..6 {
+                    sum += d_mat[i][j] * e_voigt[j];
+                }
+                s_voigt[i] = sum;
+                e_dot_s += e_voigt[i] * sum;
+            }
+            strain_energy_mj += 0.5 * el.vol * e_dot_s;
+            let s_mat = [
+                [s_voigt[0], s_voigt[3], s_voigt[5]],
+                [s_voigt[3], s_voigt[1], s_voigt[4]],
+                [s_voigt[5], s_voigt[4], s_voigt[2]],
+            ];
+
+            // Cauchy stress sigma = (1 / J) * F * S * F^T for physical von Mises stress
+            let inv_j = 1.0 / det_f;
+            let mut fs = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    fs[i][j] =
+                        f[i][0] * s_mat[0][j] + f[i][1] * s_mat[1][j] + f[i][2] * s_mat[2][j];
+                }
+            }
+            let mut sig = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    sig[i][j] =
+                        inv_j * (fs[i][0] * f[j][0] + fs[i][1] * f[j][1] + fs[i][2] * f[j][2]);
+                }
+            }
+            let d01 = sig[0][0] - sig[1][1];
+            let d12 = sig[1][1] - sig[2][2];
+            let d20 = sig[2][2] - sig[0][0];
+            let vm = (0.5
+                * (d01 * d01
+                    + d12 * d12
+                    + d20 * d20
+                    + 6.0 * (sig[0][1].powi(2) + sig[1][2].powi(2) + sig[0][2].powi(2))))
+            .sqrt();
+            cauchy_vm.push(vm);
+
+            let bl = tet4_total_lagrangian_bl(&f, &el.grads);
+            // Internal force f_int = V0 * B_L^T * S
+            for j in 0..12 {
+                let dj = el.dofs[j];
+                if !fixed_dof_set.contains(&dj) {
+                    let mut fi = 0.0;
+                    for m in 0..6 {
+                        fi += bl[m][j] * s_voigt[m];
+                    }
+                    f_int[dj] += el.vol * fi;
+                }
+            }
+
+            // Material tangent K_mat = V0 * B_L^T * D * B_L
+            let mut d_bl = [[0.0_f64; 12]; 6];
+            for i in 0..6 {
                 for j in 0..12 {
+                    let mut sum = 0.0;
+                    for m in 0..6 {
+                        sum += d_mat[i][m] * bl[m][j];
+                    }
+                    d_bl[i][j] = sum;
+                }
+            }
+            // Geometric stress-stiffening scalars g_ab = V0 * (grad_a^T * S * grad_b)
+            let mut g_ab = [[0.0_f64; 4]; 4];
+            for a in 0..4 {
+                let ga = el.grads[a];
+                let s_ga = [
+                    s_mat[0][0] * ga[0] + s_mat[0][1] * ga[1] + s_mat[0][2] * ga[2],
+                    s_mat[1][0] * ga[0] + s_mat[1][1] * ga[1] + s_mat[1][2] * ga[2],
+                    s_mat[2][0] * ga[0] + s_mat[2][1] * ga[1] + s_mat[2][2] * ga[2],
+                ];
+                for b in a..4 {
+                    let gb = el.grads[b];
+                    let val = el.vol * (gb[0] * s_ga[0] + gb[1] * s_ga[1] + gb[2] * s_ga[2]);
+                    g_ab[a][b] = val;
+                    g_ab[b][a] = val;
+                }
+            }
+
+            for i in 0..12 {
+                let di = el.dofs[i];
+                if fixed_dof_set.contains(&di) {
+                    continue;
+                }
+                let a = i / 3;
+                let ci = i % 3;
+                for j in i..12 {
                     let dj = el.dofs[j];
-                    if !fixed_dof_set.contains(&dj) {
-                        let mut fi = 0.0;
-                        for m in 0..6 {
-                            fi += bl[m][j] * s_voigt[m];
-                        }
-                        f_int[dj] += el.vol * fi;
-                    }
-                }
-
-                // Material tangent K_mat = V0 * B_L^T * D * B_L
-                let mut d_bl = [[0.0_f64; 12]; 6];
-                for i in 0..6 {
-                    for j in 0..12 {
-                        let mut sum = 0.0;
-                        for m in 0..6 {
-                            sum += d_mat[i][m] * bl[m][j];
-                        }
-                        d_bl[i][j] = sum;
-                    }
-                }
-                // Geometric stress-stiffening scalars g_ab = V0 * (grad_a^T * S * grad_b)
-                let mut g_ab = [[0.0_f64; 4]; 4];
-                for a in 0..4 {
-                    let ga = el.grads[a];
-                    let s_ga = [
-                        s_mat[0][0] * ga[0] + s_mat[0][1] * ga[1] + s_mat[0][2] * ga[2],
-                        s_mat[1][0] * ga[0] + s_mat[1][1] * ga[1] + s_mat[1][2] * ga[2],
-                        s_mat[2][0] * ga[0] + s_mat[2][1] * ga[1] + s_mat[2][2] * ga[2],
-                    ];
-                    for b in a..4 {
-                        let gb = el.grads[b];
-                        let val = el.vol * (gb[0] * s_ga[0] + gb[1] * s_ga[1] + gb[2] * s_ga[2]);
-                        g_ab[a][b] = val;
-                        g_ab[b][a] = val;
-                    }
-                }
-
-                for i in 0..12 {
-                    let di = el.dofs[i];
-                    if fixed_dof_set.contains(&di) {
+                    if fixed_dof_set.contains(&dj) {
                         continue;
                     }
-                    let a = i / 3;
-                    let ci = i % 3;
-                    for j in i..12 {
-                        let dj = el.dofs[j];
-                        if fixed_dof_set.contains(&dj) {
-                            continue;
-                        }
-                        let mut ke = 0.0;
-                        for m in 0..6 {
-                            ke += bl[m][i] * d_bl[m][j];
-                        }
-                        ke *= el.vol;
-                        let b = j / 3;
-                        let cj = j % 3;
-                        if ci == cj {
-                            ke += g_ab[a][b];
-                        }
-                        if ke.abs() > 0.0 {
-                            let (lo, hi) = if di <= dj { (di, dj) } else { (dj, di) };
-                            triplets.push((lo, hi, ke));
-                        }
+                    let mut ke = 0.0;
+                    for m in 0..6 {
+                        ke += bl[m][i] * d_bl[m][j];
+                    }
+                    ke *= el.vol;
+                    let b = j / 3;
+                    let cj = j % 3;
+                    if ci == cj {
+                        ke += g_ab[a][b];
+                    }
+                    if ke.abs() > 0.0 {
+                        let (lo, hi) = if di <= dj { (di, dj) } else { (dj, di) };
+                        triplets.push((lo, hi, ke));
                     }
                 }
             }
-            // Apply optional diagonal regularization ONCE per free DOF scaled by max assembled diagonal
-            if diag_reg > 0.0 {
-                let mut max_d = 0.0_f64;
-                for &(r, c, v) in &triplets {
-                    if r == c {
-                        max_d = max_d.max(v.abs());
-                    }
-                }
-                let scaled_reg = (diag_reg * max_d).max(1e-6);
-                for d in 0..n_dof {
-                    if !fixed_dof_set.contains(&d) {
-                        triplets.push((d, d, scaled_reg));
-                    }
+        }
+        // Apply optional diagonal regularization ONCE per free DOF scaled by max assembled diagonal
+        if diag_reg > 0.0 {
+            let mut max_d = 0.0_f64;
+            for &(r, c, v) in &triplets {
+                if r == c {
+                    max_d = max_d.max(v.abs());
                 }
             }
-            for &fd in &fixed_dof_set {
-                triplets.push((fd, fd, 1.0));
+            let scaled_reg = (diag_reg * max_d).max(1e-6);
+            for d in 0..n_dof {
+                if !fixed_dof_set.contains(&d) {
+                    triplets.push((d, d, scaled_reg));
+                }
             }
-            Ok((
-                f_int,
-                SparseSymCsc::try_from_triplets(n_dof, &triplets)?,
-                cauchy_vm,
-            ))
-        };
+        }
+        for &fd in &fixed_dof_set {
+            triplets.push((fd, fd, 1.0));
+        }
+        Ok(TlAssemblyOut {
+            f_int,
+            k_t: SparseSymCsc::try_from_triplets(n_dof, &triplets)?,
+            cauchy_vm,
+            strain_energy_mj,
+            min_det_f,
+            max_gl_strain,
+        })
+    };
 
     // 1. Solve linear small-strain baseline at u = 0 for direct geometric stiffening comparison
     let u_zero = vec![0.0_f64; n_dof];
-    let (_, k0, _) = assemble_tl(&u_zero, 0.0)?;
-    let (u_lin, _, _) = solve_sparse_ldlt_spd(&k0, &f_ext_full)?;
+    let lin_asm = assemble_tl(&u_zero, 0.0)?;
+    let (u_lin, _, _) = solve_sparse_ldlt_spd(&lin_asm.k_t, &f_ext_full)?;
     let mut linear_max_disp = 0.0_f64;
     for i in 0..n_nodes {
         let m = (u_lin[3 * i].powi(2) + u_lin[3 * i + 1].powi(2) + u_lin[3 * i + 2].powi(2)).sqrt();
@@ -3257,6 +4334,10 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
     let mut total_iters = 0usize;
     let mut load_disp_curve = Vec::with_capacity(steps);
     let mut final_vm = vec![0.0_f64; elems.len()];
+    let mut final_strain_energy = 0.0_f64;
+    let mut final_min_det_f = 1.0_f64;
+    let mut final_max_gl = 0.0_f64;
+    let mut final_eq_err = f64::INFINITY;
     let mut lam_cur = 0.0_f64;
 
     for step in 1..=steps {
@@ -3270,38 +4351,44 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             let target_norm = (f_full_norm * lam).max(1e-6);
             let mut u_sub = u.clone();
             let mut vm_sub = final_vm.clone();
+            let mut se_sub = final_strain_energy;
+            let mut det_sub = final_min_det_f;
+            let mut gl_sub = final_max_gl;
+            let mut eq_sub = f64::INFINITY;
             let mut step_conv = false;
             let mut inversion_blocked = false;
             let mut last_inv_err: Option<String> = None;
 
-            for iter in 0..19 {
-                let (f_int, k_t, vm) = assemble_tl(&u_sub, 0.0)?;
-                vm_sub = vm;
+            for iter in 0..24 {
+                let asm = assemble_tl(&u_sub, 0.0)?;
+                vm_sub = asm.cauchy_vm;
+                se_sub = asm.strain_energy_mj;
+                det_sub = asm.min_det_f;
+                gl_sub = asm.max_gl_strain;
                 let mut rhs = vec![0.0_f64; n_dof];
                 let mut r_norm_sq = 0.0_f64;
                 for d in 0..n_dof {
                     if !fixed_dof_set.contains(&d) {
-                        let r = lam * f_ext_full[d] - f_int[d];
+                        let r = lam * f_ext_full[d] - asm.f_int[d];
                         rhs[d] = r;
                         r_norm_sq += r * r;
                     }
                 }
                 let r0 = r_norm_sq.sqrt();
-                if r0.is_finite() && r0 <= 1e-4 * target_norm {
+                eq_sub = r0 / target_norm;
+                if r0.is_finite() && r0 <= rel_tol * target_norm {
                     step_conv = true;
                     break;
                 }
-                if iter == 18 {
+                if iter == 23 {
                     break;
                 }
                 total_iters += 1;
-                let du = match solve_sparse_ldlt_spd(&k_t, &rhs) {
+                let du = match solve_sparse_ldlt_spd(&asm.k_t, &rhs) {
                     Ok((sol, _, _)) => sol,
                     Err(_) => {
-                        // Scale-relative diagonal Levenberg-Marquardt regularization; on persistent indefiniteness
-                        // break out to trigger adaptive load sub-stepping instead of aborting immediately.
-                        let (_, k_reg, _) = assemble_tl(&u_sub, 1e-3)?;
-                        match solve_sparse_ldlt_spd(&k_reg, &rhs) {
+                        let asm_reg = assemble_tl(&u_sub, 1e-3)?;
+                        match solve_sparse_ldlt_spd(&asm_reg.k_t, &rhs) {
                             Ok((sol, _, _)) => sol,
                             Err(e) => {
                                 last_inv_err = Some(e);
@@ -3321,21 +4408,25 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                         }
                     }
                     match assemble_tl(&u_try, 0.0) {
-                        Ok((fi_try, _, vm_try)) => {
+                        Ok(asm_try) => {
                             let mut r_try_sq = 0.0_f64;
                             for d in 0..n_dof {
                                 if !fixed_dof_set.contains(&d) {
-                                    let r = lam * f_ext_full[d] - fi_try[d];
+                                    let r = lam * f_ext_full[d] - asm_try.f_int[d];
                                     r_try_sq += r * r;
                                 }
                             }
                             let r_try = r_try_sq.sqrt();
                             if r_try.is_finite()
                                 && (r_try <= (1.0 - 1e-4 * alpha) * r0
-                                    || r_try <= 1e-4 * target_norm)
+                                    || r_try <= rel_tol * target_norm)
                             {
                                 u_sub = u_try;
-                                vm_sub = vm_try;
+                                vm_sub = asm_try.cauchy_vm;
+                                se_sub = asm_try.strain_energy_mj;
+                                det_sub = asm_try.min_det_f;
+                                gl_sub = asm_try.max_gl_strain;
+                                eq_sub = r_try / target_norm;
                                 accepted = true;
                                 break;
                             }
@@ -3357,6 +4448,10 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             if step_conv {
                 u = u_sub;
                 final_vm = vm_sub;
+                final_strain_energy = se_sub;
+                final_min_det_f = det_sub;
+                final_max_gl = gl_sub;
+                final_eq_err = eq_sub;
                 lam_cur = lam;
                 d_lam = (d_lam * 1.5).min(lam_goal - lam_cur);
             } else if d_lam > min_d_lam * 1.01 {
@@ -3367,6 +4462,7 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                 }));
             } else {
                 // Do not silently advance with unconverged displacement state; stop sub-stepping honestly
+                final_eq_err = eq_sub;
                 all_converged = false;
                 break;
             }
@@ -3409,6 +4505,11 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
         total_newton_iterations: total_iters,
         load_disp_curve,
         dof_count: n_dof,
+        equilibrium_error_rel: final_eq_err,
+        strain_energy_mj: final_strain_energy,
+        min_det_f: final_min_det_f,
+        max_green_lagrange_strain: final_max_gl,
+        integrity: None,
     })
 }
 

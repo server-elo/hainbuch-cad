@@ -2141,3 +2141,827 @@ pub(super) fn build_buckling_fem_evidence(
     };
     Ok((rec, art))
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_elastoplastic_fem_evidence(
+    res: &crate::fem_physics::ElastoplasticResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    yield_strength_mpa: f64,
+    max_allowed_equiv_plastic_strain: Option<f64>,
+    min_required_sf: Option<f64>,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::ElastoplasticResult>,
+    ),
+    String,
+> {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 {
+        return Err("yield_strength_mpa muss endlich und > 0 sein.".into());
+    }
+    if let Some(lim) = max_allowed_equiv_plastic_strain {
+        if !lim.is_finite() || lim < 0.0 {
+            return Err("max_allowed_equiv_plastic_strain muss endlich und >= 0 sein.".into());
+        }
+    }
+    if let Some(sf) = min_required_sf {
+        if !sf.is_finite() || sf <= 0.0 {
+            return Err("min_required_sf muss endlich und > 0 sein.".into());
+        }
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_deref(),
+        crate::fem::MultiPhysicsSolverKind::Elastoplastic,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische Elastoplastic-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let num_elems = res.total_element_count;
+    let base_rel = 0.20_f64;
+    let coarse_rel = if num_elems == 0 {
+        0.35
+    } else if (num_elems as f64) < 1_500.0 {
+        (0.08 * ((1_500.0 / (num_elems as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.35)
+    } else {
+        0.0
+    };
+    let eq_rel = 2.0 * res.equilibrium_error_rel.max(0.0);
+    let total_rel = base_rel + coarse_rel + eq_rel;
+    let stress_u_mpa = res.max_von_mises_mpa * total_rel;
+    let sigma_upper_mpa = res.max_von_mises_mpa + stress_u_mpa;
+    let eps_p_u = res.max_equiv_plastic_strain * total_rel;
+    let eps_p_upper = res.max_equiv_plastic_strain + eps_p_u;
+    let guard_banded_sf = if sigma_upper_mpa.is_finite() && sigma_upper_mpa > 1e-9 {
+        (yield_strength_mpa / sigma_upper_mpa).min(999.0)
+    } else {
+        999.0
+    };
+
+    let eps_ok = max_allowed_equiv_plastic_strain.is_none_or(|lim| eps_p_upper <= lim);
+    let sf_ok = min_required_sf.is_none_or(|sf| guard_banded_sf >= sf);
+    let verdict = if res.converged && eps_ok && sf_ok {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_elastoplastic_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Hardening/Result Binding + J2 Radial-Return Newton Equilibrium & Energy Gates (no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(stress_u_mpa),
+        "MPa",
+        2.0,
+        vec![
+            format!(
+                "Tet4 J2 elastoplastic discretization floor ({:.1}%, {} elems)",
+                base_rel * 100.0,
+                num_elems
+            ),
+            format!("Coarse-mesh penalty ({:.2}%)", coarse_rel * 100.0),
+            format!(
+                "Newton-Raphson equilibrium residual k=2 ({:.4}%)",
+                eq_rel * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-EP-J2-ISOTROPIC".into(),
+            description: "Kleine Dehnungen, J2-von-Mises-Fliessflaeche mit bilinearer isotroper Verfestigung (Radial-Return + konsistente Tangente) ohne Bauschinger-kinematische Verfestigung oder Schaedigung.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-EP-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet, Newton-Konvergenz & Energiedissipation ersetzen KEINE physische Zug-/Bauteilpruefung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let mut metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("max_displacement_mm".into(), res.max_displacement_mm),
+        ("max_von_mises_mpa".into(), res.max_von_mises_mpa),
+        ("stress_uncertainty_mpa".into(), stress_u_mpa),
+        ("sigma_upper_bound_mpa".into(), sigma_upper_mpa),
+        (
+            "max_equiv_plastic_strain".into(),
+            res.max_equiv_plastic_strain,
+        ),
+        ("eps_p_upper_bound".into(), eps_p_upper),
+        ("guard_banded_safety_factor".into(), guard_banded_sf),
+        (
+            "yielded_element_count".into(),
+            res.yielded_element_count as f64,
+        ),
+        ("total_element_count".into(), res.total_element_count as f64),
+        ("equilibrium_error_rel".into(), res.equilibrium_error_rel),
+        (
+            "elastic_strain_energy_mj".into(),
+            res.elastic_strain_energy_mj,
+        ),
+        ("plastic_dissipation_mj".into(), res.plastic_dissipation_mj),
+        ("incremental_work_mj".into(), res.incremental_work_mj),
+        (
+            "total_newton_iterations".into(),
+            res.total_newton_iterations as f64,
+        ),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    if let Some(lim) = max_allowed_equiv_plastic_strain {
+        metrics.insert("max_allowed_equiv_plastic_strain".into(), lim);
+    }
+    if let Some(sf) = min_required_sf {
+        metrics.insert("min_required_sf".into(), sf);
+    }
+    let summary_de = format!(
+        "{:?}: Elastoplastic-J2 {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (max_vm={:.2} +/- {:.2} MPa, eps_p={:.5} [upper {:.5}], yielded={}/{}, eq={:.2e})",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.max_von_mises_mpa,
+        stress_u_mpa,
+        res.max_equiv_plastic_strain,
+        eps_p_upper,
+        res.yielded_element_count,
+        res.total_element_count,
+        res.equilibrium_error_rel,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_ELASTOPLASTIC_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_ELASTOPLASTIC_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_multibody_contact_fem_evidence(
+    res: &crate::fem_physics::MultiBodyContactResult,
+    binding: &crate::fem::FemModelBindingContext,
+    contact_snapshot: &crate::fem::MultiBodyContactSnapshot,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    yield_strength_mpa: f64,
+    max_allowed_contact_pressure_mpa: Option<f64>,
+    min_required_sf: Option<f64>,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::MultiBodyContactResult>,
+    ),
+    String,
+> {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 {
+        return Err("yield_strength_mpa muss endlich und > 0 sein.".into());
+    }
+    if let Some(lim) = max_allowed_contact_pressure_mpa {
+        if !lim.is_finite() || lim <= 0.0 {
+            return Err("max_allowed_contact_pressure_mpa muss endlich und > 0 sein.".into());
+        }
+    }
+    if let Some(sf) = min_required_sf {
+        if !sf.is_finite() || sf <= 0.0 {
+            return Err("min_required_sf muss endlich und > 0 sein.".into());
+        }
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_deref(),
+        crate::fem::MultiPhysicsSolverKind::MultibodyContact,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if cert.provenance_trust != Some(contact_snapshot.aggregate_provenance_trust()) {
+        return Err(format!(
+            "Contact-Provenienz-Vertrauensstufe-Mismatch zwischen Zertifikat ({:?}) und MultiBodyContactSnapshot ({:?}).",
+            cert.provenance_trust,
+            contact_snapshot.aggregate_provenance_trust()
+        ));
+    }
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische Contact-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let base_rel = 0.20_f64;
+    let coarse_rel = if (res.dof_count as f64) < 1_500.0 {
+        (0.08 * ((1_500.0 / (res.dof_count.max(12) as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.30)
+    } else {
+        0.0
+    };
+    let eq_rel = 2.0 * res.equilibrium_error_rel.max(0.0);
+    let total_rel = base_rel + coarse_rel + eq_rel;
+    let stress_u_mpa = res.max_von_mises_mpa * total_rel;
+    let sigma_upper_mpa = res.max_von_mises_mpa + stress_u_mpa;
+    let peak_p_upper_mpa = res.max_contact_pressure_mpa * (1.0 + total_rel);
+    let guard_banded_sf = if sigma_upper_mpa.is_finite() && sigma_upper_mpa > 1e-9 {
+        (yield_strength_mpa / sigma_upper_mpa).min(999.0)
+    } else {
+        999.0
+    };
+
+    let p_ok = max_allowed_contact_pressure_mpa.is_none_or(|lim| peak_p_upper_mpa <= lim);
+    let sf_ok = min_required_sf.is_none_or(|sf| guard_banded_sf >= sf);
+    let verdict = if res.converged && p_ok && sf_ok {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_multibody_contact_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} MultiBodyContactSnapshot (all B-Reps/poses/trust) + Signorini/Coulomb Newton Equilibrium Gates (no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(stress_u_mpa),
+        "MPa",
+        2.0,
+        vec![
+            format!(
+                "Tet4 NTS penalty contact discretization floor ({:.1}%, {} DOFs, {} bodies)",
+                base_rel * 100.0,
+                res.dof_count,
+                contact_snapshot.body_count()
+            ),
+            format!("Coarse-DOF penalty ({:.2}%)", coarse_rel * 100.0),
+            format!(
+                "Physical static equilibrium residual k=2 ({:.4}%)",
+                eq_rel * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-CONTACT-NTS-COULOMB".into(),
+            description: "Node-to-Surface (NTS) Penalty-Kontakt mit Signorini-Druckbedingung (kein Zug ueber offenen Spalt) und regularisierter Coulomb-Reibung |Ft| <= mu*Fn; kleine Verschiebungen an der Kontaktflaeche.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-CONTACT-THREE-PILLARS".into(),
+            description: "Kryptografische Mehrkoerper-Modellbindung & Gleichgewichtspruefung ersetzen KEINE physische Spannkraft-/Pressungspruefung am Pruefstand (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let mut metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("body_count".into(), contact_snapshot.body_count() as f64),
+        (
+            "total_candidate_pairs".into(),
+            res.total_candidate_pairs as f64,
+        ),
+        (
+            "active_contact_pairs".into(),
+            res.active_contact_pairs as f64,
+        ),
+        ("open_contact_pairs".into(), res.open_contact_pairs as f64),
+        (
+            "sliding_contact_pairs".into(),
+            res.sliding_contact_pairs as f64,
+        ),
+        (
+            "transmitted_normal_force_n".into(),
+            res.transmitted_normal_force_n,
+        ),
+        (
+            "transmitted_tangential_force_n".into(),
+            res.transmitted_tangential_force_n,
+        ),
+        (
+            "mean_contact_pressure_mpa".into(),
+            res.mean_contact_pressure_mpa,
+        ),
+        (
+            "max_contact_pressure_mpa".into(),
+            res.max_contact_pressure_mpa,
+        ),
+        ("peak_contact_pressure_upper_mpa".into(), peak_p_upper_mpa),
+        ("max_displacement_mm".into(), res.max_displacement_mm),
+        ("max_von_mises_mpa".into(), res.max_von_mises_mpa),
+        ("stress_uncertainty_mpa".into(), stress_u_mpa),
+        ("sigma_upper_bound_mpa".into(), sigma_upper_mpa),
+        ("guard_banded_safety_factor".into(), guard_banded_sf),
+        ("equilibrium_error_rel".into(), res.equilibrium_error_rel),
+        ("solver_residual_rel".into(), res.solver_residual_rel),
+        (
+            "max_coulomb_violation_n".into(),
+            res.max_coulomb_violation_n,
+        ),
+        (
+            "max_tension_contact_force_n".into(),
+            res.max_tension_contact_force_n,
+        ),
+        ("strain_energy_mj".into(), res.strain_energy_mj),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    if let Some(lim) = max_allowed_contact_pressure_mpa {
+        metrics.insert("max_allowed_contact_pressure_mpa".into(), lim);
+    }
+    if let Some(sf) = min_required_sf {
+        metrics.insert("min_required_sf".into(), sf);
+    }
+    let summary_de = format!(
+        "{:?}: Contact-FEM {} [v{} mehrkoerpergebunden, numerisch geprueft, nicht physisch validiert] (Fn={:.1} N, Ft={:.1} N, p_mean={:.2}/p_max={:.2} MPa, act/slp/open={}/{}/{}, eq={:.2e})",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.transmitted_normal_force_n,
+        res.transmitted_tangential_force_n,
+        res.mean_contact_pressure_mpa,
+        res.max_contact_pressure_mpa,
+        res.active_contact_pairs,
+        res.sliding_contact_pairs,
+        res.open_contact_pairs,
+        res.equilibrium_error_rel,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_CONTACT_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_CONTACT_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_nbody_contact_fem_evidence(
+    res: &crate::fem_physics::NBodyContactResult,
+    binding: &crate::fem::FemModelBindingContext,
+    contact_snapshot: &crate::fem::MultiBodyContactSnapshot,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    yield_strength_mpa: f64,
+    min_required_sf: Option<f64>,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::NBodyContactResult>,
+    ),
+    String,
+> {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 {
+        return Err("yield_strength_mpa muss endlich und > 0 sein.".into());
+    }
+    if let Some(sf) = min_required_sf {
+        if !sf.is_finite() || sf <= 0.0 {
+            return Err("min_required_sf muss endlich und > 0 sein.".into());
+        }
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_deref(),
+        crate::fem::MultiPhysicsSolverKind::MultibodyContact,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if cert.provenance_trust != Some(contact_snapshot.aggregate_provenance_trust()) {
+        return Err(format!(
+            "N-Body-Contact-Provenienz-Vertrauensstufe-Mismatch: Zertifikat={:?}, Snapshot={:?}.",
+            cert.provenance_trust,
+            contact_snapshot.aggregate_provenance_trust()
+        ));
+    }
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische N-Body-Contact-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let base_rel = 0.20_f64;
+    let coarse_rel = if (res.dof_count as f64) < 1_500.0 {
+        (0.08 * ((1_500.0 / (res.dof_count.max(12) as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.30)
+    } else {
+        0.0
+    };
+    let eq_rel = 2.0 * res.equilibrium_error_rel.max(0.0);
+    let total_rel = base_rel + coarse_rel + eq_rel;
+    let stress_u_mpa = res.max_von_mises_mpa * total_rel;
+    let sigma_upper_mpa = res.max_von_mises_mpa + stress_u_mpa;
+    let guard_banded_sf = if sigma_upper_mpa.is_finite() && sigma_upper_mpa > 1e-9 {
+        (yield_strength_mpa / sigma_upper_mpa).min(999.0)
+    } else {
+        999.0
+    };
+    let sf_ok = min_required_sf.is_none_or(|sf| guard_banded_sf >= sf);
+    let verdict = if res.converged && sf_ok {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_nbody_contact_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} MultiBodyContactSnapshot ({} bodies, all B-Reps/poses/trust) + Signorini/Coulomb Newton Equilibrium Gates (no external physical validation)",
+            cert.mesher_used, cert.schema_version, res.body_count
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(stress_u_mpa),
+        "MPa",
+        2.0,
+        vec![
+            format!(
+                "Tet4 N-body NTS contact discretization floor ({:.1}%, {} bodies, {} interfaces)",
+                base_rel * 100.0,
+                res.body_count,
+                res.interface_count
+            ),
+            format!("Coarse-DOF penalty ({:.2}%)", coarse_rel * 100.0),
+            format!(
+                "Physical static equilibrium residual k=2 ({:.4}%)",
+                eq_rel * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-CONTACT-NBODY-COULOMB".into(),
+            description: "Automatische N-Koerper-NTS-Kontaktfindung mit Signorini-Druckbedingung (kein Zug) und regularisierter Coulomb-Reibung |Ft| <= mu*Fn.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-CONTACT-THREE-PILLARS".into(),
+            description: "Kryptografische Mehrkoerper-Modellbindung & Gleichgewichtspruefung ersetzen KEINE physische Pruefstand-Validierung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let mut metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("body_count".into(), res.body_count as f64),
+        ("interface_count".into(), res.interface_count as f64),
+        (
+            "total_candidate_pairs".into(),
+            res.total_candidate_pairs as f64,
+        ),
+        ("total_active_pairs".into(), res.total_active_pairs as f64),
+        ("total_open_pairs".into(), res.total_open_pairs as f64),
+        ("total_sliding_pairs".into(), res.total_sliding_pairs as f64),
+        (
+            "total_transmitted_normal_force_n".into(),
+            res.total_transmitted_normal_force_n,
+        ),
+        (
+            "total_transmitted_tangential_force_n".into(),
+            res.total_transmitted_tangential_force_n,
+        ),
+        (
+            "max_contact_pressure_mpa".into(),
+            res.max_contact_pressure_mpa,
+        ),
+        ("max_displacement_mm".into(), res.max_displacement_mm),
+        ("max_von_mises_mpa".into(), res.max_von_mises_mpa),
+        ("stress_uncertainty_mpa".into(), stress_u_mpa),
+        ("sigma_upper_bound_mpa".into(), sigma_upper_mpa),
+        ("guard_banded_safety_factor".into(), guard_banded_sf),
+        ("equilibrium_error_rel".into(), res.equilibrium_error_rel),
+        ("solver_residual_rel".into(), res.solver_residual_rel),
+        (
+            "max_coulomb_violation_n".into(),
+            res.max_coulomb_violation_n,
+        ),
+        (
+            "max_tension_contact_force_n".into(),
+            res.max_tension_contact_force_n,
+        ),
+        ("strain_energy_mj".into(), res.strain_energy_mj),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    if let Some(sf) = min_required_sf {
+        metrics.insert("min_required_sf".into(), sf);
+    }
+    let summary_de = format!(
+        "{:?}: N-Body-Contact-FEM ({} Koerper, {} Interfaces) [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (Fn={:.1} N, Ft={:.1} N, p_max={:.2} MPa, eq={:.2e})",
+        verdict,
+        res.body_count,
+        res.interface_count,
+        cert.schema_version,
+        res.total_transmitted_normal_force_n,
+        res.total_transmitted_tangential_force_n,
+        res.max_contact_pressure_mpa,
+        res.equilibrium_error_rel,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_CONTACT_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_CONTACT_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}
+
+pub(super) fn build_nlgeom_fem_evidence(
+    res: &crate::fem_physics::NlgeomResult,
+    binding: &crate::fem::FemModelBindingContext,
+    expected_config_sha256: &str,
+    model_hash: &ContentHash,
+    yield_strength_mpa: f64,
+    min_required_sf: f64,
+) -> Result<
+    (
+        EvidenceNodeRecord,
+        EngineeringEvidence<crate::fem_physics::NlgeomResult>,
+    ),
+    String,
+> {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 {
+        return Err("yield_strength_mpa muss endlich und > 0 sein.".into());
+    }
+    if !min_required_sf.is_finite() || min_required_sf <= 0.0 {
+        return Err("min_required_sf muss endlich und > 0 sein.".into());
+    }
+    let integ = res.verify_integrity_detailed();
+    let cert = validate_multiphysics_cert_for_attach(
+        res.integrity.as_deref(),
+        crate::fem::MultiPhysicsSolverKind::Nlgeom,
+        &integ,
+        binding,
+        expected_config_sha256,
+        model_hash,
+    )?;
+    if let Err(errs) = res.verify_numerical_invariants() {
+        return Err(format!(
+            "Interne numerische NLGEOM-FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            errs.join(" | ")
+        ));
+    }
+
+    let num_elems = res.element_cauchy_von_mises_mpa.len();
+    let base_rel = 0.22_f64;
+    let coarse_rel = if num_elems == 0 {
+        0.35
+    } else if (num_elems as f64) < 1_500.0 {
+        (0.08 * ((1_500.0 / (num_elems as f64)).powf(1.0 / 3.0) - 1.0)).clamp(0.0, 0.35)
+    } else {
+        0.0
+    };
+    let eq_rel = 2.0 * res.equilibrium_error_rel.max(0.0);
+    let total_rel = base_rel + coarse_rel + eq_rel;
+    let stress_u_mpa = res.max_cauchy_von_mises_mpa * total_rel;
+    let sigma_upper_mpa = res.max_cauchy_von_mises_mpa + stress_u_mpa;
+    let guard_banded_sf = if sigma_upper_mpa.is_finite() && sigma_upper_mpa > 1e-9 {
+        (yield_strength_mpa / sigma_upper_mpa).min(999.0)
+    } else {
+        999.0
+    };
+    let verdict = if res.converged && guard_banded_sf >= min_required_sf {
+        VerificationVerdict::Pass
+    } else {
+        VerificationVerdict::Fail
+    };
+    let status = verdict_to_status(verdict);
+
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::fem::run_nlgeom_analysis_on_snapshot".into(),
+        engine_version: cert.engine_version.clone(),
+        kernel_version: Some(cert.occt_version.clone()),
+        method: format!(
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/Config/Result Binding + Total-Lagrangian Green-Lagrange SVK (live-CCX *STATIC,NLGEOM verified, no external physical validation)",
+            cert.mesher_used, cert.schema_version
+        ),
+    };
+    let input_hash = multiphysics_input_hash(cert, binding, &solver);
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(stress_u_mpa),
+        "MPa",
+        2.0,
+        vec![
+            format!(
+                "Tet4 Total-Lagrangian SVK discretization floor ({:.1}%, {} elems)",
+                base_rel * 100.0,
+                num_elems
+            ),
+            format!("Coarse-mesh penalty ({:.2}%)", coarse_rel * 100.0),
+            format!(
+                "Total-Lagrangian equilibrium residual k=2 ({:.4}%)",
+                eq_rel * 100.0
+            ),
+        ],
+    );
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-NLGEOM-SVK-DEADLOAD".into(),
+            description: "Total-Lagrange-Formulierung mit Green-Lagrange-Dehnung E=0.5(F^T F - I) und St.-Venant-Kirchhoff-Gesetz S=D:E (identisch zu CalculiX *STATIC,NLGEOM + *ELASTIC; gueltig fuer grosse Rotationen und kleine/moderate elastische Dehnungen unter konservativen Knotenkraeften, keine Hyperelastizitaet/Folgelasten).".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-NLGEOM-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet, Gleichgewicht & min(det F) >= 0.25 ersetzen KEINE physische Bauteilpruefung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
+    let metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
+        ("max_displacement_mm".into(), res.max_displacement_mm),
+        (
+            "linear_max_displacement_mm".into(),
+            res.linear_max_displacement_mm,
+        ),
+        (
+            "geometric_stiffening_ratio".into(),
+            res.geometric_stiffening_ratio,
+        ),
+        (
+            "max_cauchy_von_mises_mpa".into(),
+            res.max_cauchy_von_mises_mpa,
+        ),
+        ("stress_uncertainty_mpa".into(), stress_u_mpa),
+        ("sigma_upper_bound_mpa".into(), sigma_upper_mpa),
+        ("guard_banded_safety_factor".into(), guard_banded_sf),
+        ("min_required_sf".into(), min_required_sf),
+        ("equilibrium_error_rel".into(), res.equilibrium_error_rel),
+        ("strain_energy_mj".into(), res.strain_energy_mj),
+        ("min_det_f".into(), res.min_det_f),
+        (
+            "max_green_lagrange_strain".into(),
+            res.max_green_lagrange_strain,
+        ),
+        ("dof_count".into(), res.dof_count as f64),
+    ]);
+    let summary_de = format!(
+        "{:?}: NLGEOM-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (u_NL={:.4} vs u_lin={:.4} mm [{:.3}x], Cauchy_vm={:.2} +/- {:.2} MPa, SF_guard={:.2}, min_detF={:.3}, eq={:.2e})",
+        verdict,
+        cert.mesher_used,
+        cert.schema_version,
+        res.max_displacement_mm,
+        res.linear_max_displacement_mm,
+        res.geometric_stiffening_ratio,
+        res.max_cauchy_von_mises_mpa,
+        stress_u_mpa,
+        guard_banded_sf,
+        res.min_det_f,
+        res.equilibrium_error_rel,
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_NLGEOM_FEM),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        solver_verdict: verdict,
+        verdict,
+        key_metrics: metrics,
+        physical_validation: None,
+        physical_validation_history: Vec::new(),
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_NLGEOM_FEM),
+        result: res.clone(),
+        input_hash,
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::NumericalSimulation,
+        status,
+        verdict,
+        summary_de,
+    };
+    Ok((rec, art))
+}

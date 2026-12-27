@@ -4951,3 +4951,543 @@ fn v19_11_large_assembly_order_invariant_rank_and_scaling_64_128_256() {
         );
     }
 }
+
+#[test]
+fn assembly_v19_12_left_nullspace_block_rank_vs_leave_one_out_audit() {
+    // Exact Baseline `ee82eff` fixed-tolerance (1e-6) two-pass MGS block rank preserved ONLY
+    // inside `#[cfg(test)]` for direct Vorher vs. Nachher comparison against an independent full
+    // leave-one-out rank reference (`rank(J_all) - rank(J_{without i})`) at consistent `rank_tol`.
+    fn baseline_ee82eff_mgs_block_rank(sub: &mut [f64], p: usize, k: usize, tol: f64) -> usize {
+        if p == 0 || k == 0 || sub.len() < p.saturating_mul(k) {
+            return 0;
+        }
+        let tol_sq = tol * tol;
+        let mut rank = 0usize;
+        let limit = p.min(k);
+        for step in 0..limit {
+            let mut best_r = step;
+            let mut best_n2 = 0.0_f64;
+            for r in step..p {
+                let row = &sub[r * k..(r + 1) * k];
+                let n2: f64 = row.iter().map(|&v| v * v).sum();
+                if n2 > best_n2 {
+                    best_n2 = n2;
+                    best_r = r;
+                }
+            }
+            if !best_n2.is_finite() || best_n2 <= tol_sq {
+                break;
+            }
+            if best_r != step {
+                for c in 0..k {
+                    sub.swap(step * k + c, best_r * k + c);
+                }
+            }
+            let inv_norm = 1.0 / best_n2.sqrt();
+            for c in 0..k {
+                sub[step * k + c] *= inv_norm;
+            }
+            for r in (step + 1)..p {
+                for _pass in 0..2 {
+                    let mut dot = 0.0_f64;
+                    for c in 0..k {
+                        dot += sub[r * k + c] * sub[step * k + c];
+                    }
+                    if dot.abs() > 1e-18 {
+                        for c in 0..k {
+                            sub[r * k + c] -= dot * sub[step * k + c];
+                        }
+                    }
+                }
+            }
+            rank += 1;
+        }
+        rank
+    }
+
+    struct AuditSummary {
+        base_mismatches: usize,
+        cand_mismatches: usize,
+        loo_escalations: usize,
+        cand_gains: Vec<usize>,
+        loo_gains: Vec<usize>,
+    }
+
+    fn audit_case(
+        label: &str,
+        n_vars: usize,
+        mate_rows: &[Vec<Vec<(usize, f64)>>],
+    ) -> AuditSummary {
+        let mut jac_inf_norm = 0.0_f64;
+        let mut jac_sparse: Vec<SparseJacRow> = Vec::new();
+        let mut row_slices: Vec<Vec<usize>> = Vec::with_capacity(mate_rows.len());
+        for m in mate_rows {
+            let mut idxs = Vec::with_capacity(m.len());
+            for r in m {
+                let l1: f64 = r.iter().map(|&(_, v)| v.abs()).sum();
+                jac_inf_norm = jac_inf_norm.max(l1);
+                let mut cols = r.clone();
+                cols.sort_unstable_by_key(|&(c, _)| c);
+                idxs.push(jac_sparse.len());
+                jac_sparse.push(SparseJacRow { cols });
+            }
+            row_slices.push(idxs);
+        }
+        let jac_scale = jac_inf_norm.max(1.0);
+        let rank_tol = 1e-6 * jac_scale;
+        let m_total = jac_sparse.len();
+        let use_sparse_qr = n_vars > 120;
+
+        // Independent authoritative leave-one-out reference matching assembly solver's rank engine
+        let ref_rank_without = |skip_mate: Option<usize>| -> usize {
+            if !use_sparse_qr {
+                let nr: usize = row_slices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(mi, _)| Some(mi) != skip_mate)
+                    .map(|(_, rows)| rows.len())
+                    .sum();
+                let mut mat = vec![0.0_f64; nr * n_vars];
+                let mut dst = 0usize;
+                for (mi, rows) in row_slices.iter().enumerate() {
+                    if Some(mi) == skip_mate {
+                        continue;
+                    }
+                    for &r in rows {
+                        for &(c, v) in &jac_sparse[r].cols {
+                            mat[dst * n_vars + c] = v;
+                        }
+                        dst += 1;
+                    }
+                }
+                dense_rank(mat, nr, n_vars, rank_tol)
+            } else {
+                let mut qr = SparseGivensQr::new(n_vars);
+                for (mi, rows) in row_slices.iter().enumerate() {
+                    if Some(mi) == skip_mate {
+                        continue;
+                    }
+                    for &r in rows {
+                        qr.insert_row(jac_sparse[r].cols.clone(), rank_tol);
+                    }
+                }
+                qr.rank
+            }
+        };
+
+        let rk_all_ref = ref_rank_without(None);
+        let mut loo_gains = Vec::with_capacity(mate_rows.len());
+        for (mi, rows) in row_slices.iter().enumerate() {
+            let rk_wo = ref_rank_without(Some(mi));
+            loo_gains.push(rk_all_ref.saturating_sub(rk_wo).min(rows.len()));
+        }
+
+        // Baseline ee82eff: SparseGivensQr + fixed tol=1e-6 MGS block rank (no LOO escalation)
+        let mut qr_base = SparseGivensQr::new_with_left_nullspace(n_vars, m_total);
+        let mut spans = Vec::with_capacity(mate_rows.len());
+        let mut cursor = 0usize;
+        for rows in &row_slices {
+            let st = cursor;
+            for &r in rows {
+                qr_base.insert_row(jac_sparse[r].cols.clone(), rank_tol);
+                cursor += 1;
+            }
+            spans.push((st, rows.len()));
+        }
+        let (k_null, u_mat) = qr_base.extract_left_nullspace_matrix();
+        let mut base_gains = Vec::with_capacity(mate_rows.len());
+        let mut sub_u = Vec::with_capacity(6 * k_null);
+        for &(st, p) in &spans {
+            if k_null > 0 {
+                sub_u.clear();
+                sub_u.extend_from_slice(&u_mat[st * k_null..(st + p) * k_null]);
+                let u_rk = baseline_ee82eff_mgs_block_rank(&mut sub_u, p, k_null, 1e-6);
+                base_gains.push(p.saturating_sub(u_rk));
+            } else {
+                base_gains.push(p);
+            }
+        }
+
+        // Candidate v19.12: Householder LQ + scale-consistent LOO disambiguation
+        let kept_refs: Vec<&[usize]> = row_slices.iter().map(Vec::as_slice).collect();
+        let (cand_gains, loo_escalations) = classify_kept_mates_left_nullspace_with_loo(
+            &jac_sparse,
+            &kept_refs,
+            n_vars,
+            rk_all_ref,
+            rank_tol,
+            use_sparse_qr,
+        );
+
+        let base_mismatches = base_gains
+            .iter()
+            .zip(loo_gains.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let cand_mismatches = cand_gains
+            .iter()
+            .zip(loo_gains.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+
+        eprintln!(
+            "[RANK_AUDIT {label:<38}] mates={:3} vars={:3} scale={jac_scale:8.2e} tol={rank_tol:8.2e} rk={rk_all_ref:3} k_null={k_null:2} | Base_err={base_mismatches:2} | Cand_err={cand_mismatches:2} | LOO_esc={loo_escalations:2}",
+            mate_rows.len(),
+            n_vars,
+        );
+        assert_eq!(
+            cand_mismatches, 0,
+            "[{label}] Candidate MUST agree 100% with independent LOO reference! cand={cand_gains:?} loo={loo_gains:?}"
+        );
+        AuditSummary {
+            base_mismatches,
+            cand_mismatches,
+            loo_escalations,
+            cand_gains,
+            loo_gains,
+        }
+    }
+
+    eprintln!("\n=== PART B: left_nullspace_block_rank Baseline (ee82eff) vs. Candidate (v19.12) vs. LOO Reference ===");
+
+    // C1a/C1b/C1c: Mixed-scale 1e4 mm lever + near-parallel 5e-4 rad across 3 mate orderings!
+    let theta = 5e-4_f64;
+    let m_lever = vec![vec![(0, 1e4), (3, 1.0)]];
+    let m_a = vec![vec![(6, 1.0)]];
+    let m_b = vec![vec![(6, theta.cos()), (7, theta.sin())]];
+    let m_c = vec![vec![(7, 1.0)]];
+    let r1a = audit_case(
+        "C1a_Mixed1e4_NearPar5e-4_ABC",
+        12,
+        &[m_lever.clone(), m_a.clone(), m_b.clone(), m_c.clone()],
+    );
+    let r1b = audit_case(
+        "C1b_Mixed1e4_NearPar5e-4_ACB",
+        12,
+        &[m_lever.clone(), m_a.clone(), m_c.clone(), m_b.clone()],
+    );
+    let r1c = audit_case(
+        "C1c_Mixed1e4_NearPar5e-4_CBA",
+        12,
+        &[m_lever.clone(), m_c.clone(), m_b.clone(), m_a.clone()],
+    );
+    assert!(r1b.base_mismatches >= 1 && r1c.base_mismatches >= 1);
+    // Order-invariant: Mate C is ALWAYS essential (1/1), A & B ALWAYS redundant (0/1)!
+    assert_eq!(
+        (r1a.cand_gains[1], r1a.cand_gains[2], r1a.cand_gains[3]),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (r1b.cand_gains[1], r1b.cand_gains[3], r1b.cand_gains[2]),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (r1c.cand_gains[3], r1c.cand_gains[2], r1c.cand_gains[1]),
+        (0, 0, 1)
+    );
+
+    // C2: Direction-2 False Satisfied on Baseline: 1e4 big row redundant with small 1.1e-2 coupling
+    //     (|u_0| = 7.78e-7 < 1e-6 so Baseline says 1/1 Satisfied, while LOO says 0/1 Redundant!)
+    let r2 = audit_case(
+        "C2_Mixed1e4_vs_1.1e-2_FalseSat",
+        6,
+        &[
+            vec![vec![(0, 1e4)]],
+            vec![vec![(0, 1.1e-2), (1, 1.0)]],
+            vec![vec![(1, 1.0)]],
+        ],
+    );
+    assert_eq!(
+        r2.base_mismatches, 1,
+        "Baseline must reproduce Direction-2 False Satisfied"
+    );
+    assert_eq!(r2.cand_gains, vec![0, 0, 0]);
+
+    // C3: Large cluster (> 64 mates = 80 mates, n_vars = 468 > 120 -> SparseGivensQr path!)
+    let mut c3_mates: Vec<Vec<Vec<(usize, f64)>>> = vec![
+        vec![vec![(0, 1e4), (1, 1.0)]],
+        vec![vec![(6, 1.0)]],
+        vec![vec![(7, 1.0)]],
+        vec![vec![(6, theta.cos()), (7, theta.sin())]],
+    ];
+    for k in 2..78usize {
+        let c0 = (k - 1) * 6;
+        let c1 = k * 6;
+        c3_mates.push(
+            (0..6)
+                .map(|d| vec![(c0 + d, -1.0), (c1 + d, 1.0)])
+                .collect(),
+        );
+    }
+    let r3 = audit_case("C3_Large80Mates_Mixed1e4_NearPar", 78 * 6, &c3_mates);
+    assert_eq!(r3.base_mismatches, 1);
+    assert_eq!(
+        r3.loo_escalations, 1,
+        "only the 1 ambiguous mate among 80 should trigger LOO"
+    );
+    assert_eq!(r3.cand_gains[2], 1);
+
+    // C4: Multi-stage ratio-2 gear chain (19 stages, 71 mates > 64): closing lock placed before chain
+    //     gives |u_lock| = 1.65e-6 > 1e-6 while rank_tol = 3e-6 causes LOO rank to drop -> Baseline fails!
+    let stages = 19usize;
+    let mut c4_mates: Vec<Vec<Vec<(usize, f64)>>> =
+        vec![vec![vec![(0, 1.0)]], vec![vec![(stages, 1.0)]]];
+    for s in 0..stages {
+        c4_mates.push(vec![vec![(s, 2.0), (s + 1, 1.0)]]);
+    }
+    for extra in (stages + 1)..70 {
+        c4_mates.push(vec![vec![(extra, 1.0)]]);
+    }
+    let r4 = audit_case("C4_GearChainRatio2x19_71Mates", 70, &c4_mates);
+    assert!(
+        r4.base_mismatches >= 1,
+        "Baseline must fail on 19-stage ratio-2 gear chain"
+    );
+    assert_eq!(r4.cand_mismatches, 0);
+
+    // C5: Multi-row mate block (p = 3 partial redundancy at mixed scale 1e4 + near-parallel 5e-4 rad)
+    //     Mate 2 has 3 rows (cols 7, 8, 9): col 8 is redundant with Mate 4, col 9 is unique, and
+    //     col 7 is essential because Mate 1 (col 6) & Mate 3 (5e-4 rad tilt) collapse at tol=1e-2!
+    //     LOO(Mate 2) = 2/3, whereas Baseline sees |u_col7| = 3.536e-4 > 1e-6 and misclassifies as 1/3!
+    let r5 = audit_case(
+        "C5_MultiRow3_PartialRedund_NearPar",
+        12,
+        &[
+            vec![vec![(0, 1e4)]],
+            vec![vec![(6, 1.0)]],
+            vec![vec![(7, 1.0)], vec![(8, 1.0)], vec![(9, 1.0)]], // 3-row mate (e.g. Coincident)
+            vec![vec![(6, theta.cos()), (7, theta.sin())]],       // near-parallel to Mate 1
+            vec![vec![(8, 1.0)]],                                 // duplicate of Mate 2's row 1
+        ],
+    );
+    assert!(
+        r5.base_mismatches >= 1,
+        "Baseline must misclassify multi-row partial redundancy"
+    );
+    assert_eq!(r5.cand_gains[2], 2);
+    assert_eq!(r5.loo_gains[2], 2);
+
+    // C6: Brutal near-rank_tol counterexample (|u_2| = 0.5008 > 0.5 while LOO = 1!)
+    let r6 = audit_case(
+        "C6_NearRankTol_Pivot0.50_vs_LOO1",
+        6,
+        &[
+            vec![vec![(0, 1e4)]],
+            vec![vec![(1, 2e-2)]],
+            vec![vec![(2, 1.1e-2)]],
+            vec![vec![(1, 2e-2), (2, 0.9e-2)]],
+        ],
+    );
+    assert_eq!(r6.base_mismatches, 1);
+    assert_eq!(r6.cand_gains[2], 1);
+
+    // C7: L_inf vs L_2 boundary mismatch ([1, 0.9e-2, 0.9e-2, 0.9e-2] -> dense_rank sees L_inf = 0.9e-2 <= 1e-2
+    //     while Givens QR sees L2 residual = sqrt(3/2)*0.9e-2 = 1.102e-2 > 1e-2, giving k_null = 0!)
+    let r7 = audit_case(
+        "C7_Linf_vs_L2_Boundary_kNull0",
+        6,
+        &[
+            vec![vec![(0, 1e4)]], // jac_scale = 1e4, rank_tol = 1e-2
+            vec![vec![(1, 1.0)]],
+            vec![vec![(1, 1.0), (2, 0.9e-2), (3, 0.9e-2), (4, 0.9e-2)]],
+        ],
+    );
+    assert!(
+        r7.base_mismatches >= 1,
+        "Baseline k_null==0 path must miss L_inf redundancy"
+    );
+    assert_eq!(r7.cand_mismatches, 0);
+
+    // C8: Clean 96-link closed loop + 16 open branches (112 mates > 64, n_vars > 120):
+    //     MUST have 0 mismatches AND 0 LOO escalations (zero performance overhead on clean clusters!).
+    let n_loop = 96usize;
+    let n_branch = 16usize;
+    let n_bodies = n_loop + n_branch;
+    let mut c8_mates: Vec<Vec<Vec<(usize, f64)>>> = Vec::with_capacity(n_loop + n_branch);
+    // Body 0 fixed -> loop links 0..95 connect fixed..b0..b94..fixed (96 links on 95 free bodies)
+    c8_mates.push((0..6).map(|d| vec![(d, 1.0)]).collect());
+    for i in 0..(n_loop - 2) {
+        let b0 = i * 6;
+        let b1 = (i + 1) * 6;
+        c8_mates.push(
+            (0..6)
+                .map(|d| vec![(b0 + d, -1.0), (b1 + d, 1.0)])
+                .collect(),
+        );
+    }
+    c8_mates.push((0..6).map(|d| vec![((n_loop - 2) * 6 + d, 1.0)]).collect());
+    for b in 0..n_branch {
+        let parent = (b % (n_loop - 1)) * 6;
+        let child = (n_loop - 1 + b) * 6;
+        c8_mates.push(
+            (0..6)
+                .map(|d| vec![(parent + d, -1.0), (child + d, 1.0)])
+                .collect(),
+        );
+    }
+    let r8 = audit_case(
+        "C8_CleanClosedLoop96+16Branches",
+        (n_bodies - 1) * 6,
+        &c8_mates,
+    );
+    assert_eq!(
+        r8.loo_escalations, 0,
+        "clean well-conditioned loop+branches must incur 0 LOO escalations!"
+    );
+    assert_eq!(
+        r8.cand_gains[..n_loop].iter().filter(|&&g| g == 0).count(),
+        n_loop
+    );
+    assert_eq!(
+        r8.cand_gains[n_loop..].iter().filter(|&&g| g == 6).count(),
+        n_branch
+    );
+
+    // C9: Full real AssemblyDocument::solve_and_build with 500 m lever + Coincident (3 rows) +
+    //     near-parallel Distance (2e-4 rad, NOT caught by dup_buckets!) + orthogonal Distance across reversed orderings!
+    let make_real_doc = |swap_order: bool| -> AssemblyDocument {
+        let mut asm = AssemblyDocument::empty("AuditRealNearPar");
+        let part = make_test_box_part("Box", 10.0, 10.0, 10.0);
+        let c0 = asm.add_part_component(
+            "Base",
+            "B0",
+            part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.5; 3],
+        );
+        let c1 = asm.add_part_component(
+            "Lever",
+            "L1",
+            part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            [0.6; 3],
+        );
+        let c2 = asm.add_part_component("Target", "T2", part, [0.0; 3], [0.0; 3], false, [0.7; 3]);
+        // Distant anchor at X = 500_000 mm raises jac_scale to ~500 -> rank_tol ~ 5e-4
+        asm.add_geometric_mate(
+            "BigLever",
+            c0,
+            c1,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 0.0,
+            },
+            Some(MateAnchor::new([500_000.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+            Some(MateAnchor::new([500_000.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+        );
+        // Light bridge so c1 and c2 belong to the same kinematic cluster
+        asm.add_geometric_mate(
+            "BridgeZ",
+            c1,
+            c2,
+            MateKind::Distance {
+                axis: MateAxis::Z,
+                distance_mm: 0.0,
+            },
+            Some(MateAnchor::new([0.0; 3], [0.0, 0.0, 1.0])),
+            Some(MateAnchor::new([0.0; 3], [0.0, 0.0, 1.0])),
+        );
+        // Coincident (3 rows: Y translation + Rx/Rz) + DistNearY (1 row, 2e-4 rad tilt) + DistX (1 row)
+        // Different row counts (3 vs 1) mean dup_buckets does NOT remove DistNearY, exercising left-nullspace + LOO!
+        let th = 2e-4_f64;
+        let add_coinc = |doc: &mut AssemblyDocument| {
+            doc.add_geometric_mate(
+                "CoincY",
+                c0,
+                c2,
+                MateKind::Coincident {
+                    axis: MateAxis::Y,
+                    offset_mm: 0.0,
+                },
+                Some(MateAnchor::new([0.0; 3], [0.0, 1.0, 0.0])),
+                Some(MateAnchor::new([0.0; 3], [0.0, 1.0, 0.0])),
+            );
+        };
+        let add_near = |doc: &mut AssemblyDocument| {
+            doc.add_geometric_mate(
+                "DistNearY",
+                c0,
+                c2,
+                MateKind::Distance {
+                    axis: MateAxis::Y,
+                    distance_mm: 0.0,
+                },
+                Some(MateAnchor::new([0.0; 3], [th.sin(), th.cos(), 0.0])),
+                Some(MateAnchor::new([0.0; 3], [th.sin(), th.cos(), 0.0])),
+            );
+        };
+        let add_x = |doc: &mut AssemblyDocument| {
+            doc.add_geometric_mate(
+                "DistX",
+                c0,
+                c2,
+                MateKind::Distance {
+                    axis: MateAxis::X,
+                    distance_mm: 0.0,
+                },
+                Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+                Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+            );
+        };
+        if swap_order {
+            add_coinc(&mut asm);
+            add_x(&mut asm);
+            add_near(&mut asm);
+        } else {
+            add_coinc(&mut asm);
+            add_near(&mut asm);
+            add_x(&mut asm);
+        }
+        asm
+    };
+    let s_fwd = make_real_doc(false).solve_and_build(0.5);
+    let s_rev = make_real_doc(true).solve_and_build(0.5);
+    let status_by_name = |out: &AssemblyBuildOutput, name: &str| -> MateStatus {
+        out.mate_diagnostics
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.status)
+            .expect("mate diagnostic present")
+    };
+    eprintln!(
+        "[C9_RealAssembly_500mLever_NearPar2e-4rad] fwd: CoincY={:?}, DistNearY={:?}, DistX={:?} | rev: CoincY={:?}, DistNearY={:?}, DistX={:?}",
+        status_by_name(&s_fwd, "CoincY"),
+        status_by_name(&s_fwd, "DistNearY"),
+        status_by_name(&s_fwd, "DistX"),
+        status_by_name(&s_rev, "CoincY"),
+        status_by_name(&s_rev, "DistNearY"),
+        status_by_name(&s_rev, "DistX"),
+    );
+    // DistX MUST stay Satisfied in BOTH orderings (Baseline ee82eff flipped DistX to Redundant in `rev`!)
+    assert_eq!(status_by_name(&s_fwd, "DistX"), MateStatus::Satisfied);
+    assert_eq!(status_by_name(&s_rev, "DistX"), MateStatus::Satisfied);
+    assert_eq!(
+        status_by_name(&s_fwd, "CoincY"),
+        status_by_name(&s_rev, "CoincY")
+    );
+    assert_eq!(
+        status_by_name(&s_fwd, "DistNearY"),
+        status_by_name(&s_rev, "DistNearY")
+    );
+
+    // C10: Micro-to-macro 1e-3 mm to 1e4 mm scale span with near-coplanar 1e-3 rad tilt!
+    //      Verifies consistent classification across 7 orders of magnitude of physical length scale.
+    let th_1mrad = 1e-3_f64;
+    let r10 = audit_case(
+        "C10_Micro1e-3_to_Macro1e4_1mrad",
+        12,
+        &[
+            vec![vec![(0, 1e4), (3, 1e-3)]], // 1e4 mm macro lever + 1e-3 mm micro coupling
+            vec![vec![(6, 1.0)]],
+            vec![vec![(7, 1.0)]],
+            vec![vec![(6, th_1mrad.cos()), (7, th_1mrad.sin())]], // 1e-3 rad < rank_tol (1e-2)
+        ],
+    );
+    assert_eq!(r10.base_mismatches, 1);
+    assert_eq!(r10.cand_mismatches, 0);
+    assert_eq!(r10.cand_gains[2], 1);
+}

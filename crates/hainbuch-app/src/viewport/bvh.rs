@@ -6,7 +6,7 @@ use glam::{DMat4, DVec3, Vec3};
 use hainbuch_core::assembly::{mat4_from_pose_f64, AssemblyBuildOutput};
 use hainbuch_kernel::RenderMesh;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -876,69 +876,60 @@ struct BlasKey {
     geom_sample_sig: u64,
 }
 
-/// Explicit monotone scene-state version token for O(1) warm cache-hit sync on [`AssemblyBvh`].
+/// Crate-private monotone version stamp paired with an immutable `Arc<AssemblyBuildOutput>`
+/// pointer identity for O(1) warm cache-hit checks without atomic refcount traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AssemblyBvhVersionStamp {
+    pub(crate) workspace_id: u64,
+    pub(crate) scene_epoch: u64,
+    pub(crate) doc_revision: u64,
+    pub(crate) solved_generation: u64,
+    pub(crate) hidden_version: u64,
+    pub(crate) hidden_len: usize,
+}
+
+/// Crate-private immutable scene token binding [`AssemblyBvh`]'s O(1) warm cache-hit fast path
+/// exclusively to an immutable `Arc<AssemblyBuildOutput>` snapshot and private monotone counters
+/// minted by [`crate::workspaces::assembly::AssemblyWorkspaceState`].
 ///
-/// Captures workspace mutation epoch, document revision, solved-output generation, visibility-set
-/// version, exploded factor, and O(1) identity guards on `AssemblyBuildOutput` and `hidden_comp_ids`
-/// so warm picks/hovers execute in O(1) without scanning all components while remaining immune to
-/// stale transforms, visibility, reparenting, undo/redo, geometry, or TNP changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AssemblyBvhSceneVersion {
-    pub scene_epoch: u64,
-    pub doc_revision: u64,
-    pub solved_generation: u64,
-    pub hidden_version: u64,
-    pub exploded_factor_bits: u64,
-    pub output_guard: u64,
-    pub hidden_guard: u64,
+/// Holding a non-owning `Weak<AssemblyBuildOutput>`:
+/// 1. Prevents `Arc::get_mut` in-place mutation of the published output snapshot at runtime.
+/// 2. Keeps the `ArcInner` control-block address reserved (making `Weak::as_ptr == Arc::as_ptr`
+///    strictly ABA-immune while held) while letting the heavy `AssemblyBuildOutput` payload drop
+///    immediately as soon as the workspace publishes a replacement snapshot.
+///
+/// Any external caller without a workspace-minted token must invoke [`AssemblyBvh::sync`], which
+/// unconditionally performs full O(N) validation across every component, mesh, and hidden ID.
+#[derive(Debug, Clone)]
+pub(crate) struct AssemblyBvhSceneToken {
+    output_weak: Weak<AssemblyBuildOutput>,
+    stamp: AssemblyBvhVersionStamp,
 }
 
-/// Computes an O(1) identity guard for `AssemblyBuildOutput` (pointer, component count, mass/CG/
-/// timing metadata, and boundary component descriptors) so even an unversioned replacement of
-/// `assembly_out` cannot produce a silent stale cache hit.
-pub fn compute_output_guard(out: &AssemblyBuildOutput) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    fnv_mix_u64(&mut h, out.components.as_ptr() as usize as u64);
-    fnv_mix_u64(&mut h, out.components.len() as u64);
-    fnv_mix_f64(&mut h, out.total_mass_grams);
-    fnv_mix_f64(&mut h, out.center_of_gravity_mm[0]);
-    fnv_mix_f64(&mut h, out.center_of_gravity_mm[1]);
-    fnv_mix_f64(&mut h, out.center_of_gravity_mm[2]);
-    fnv_mix_f64(&mut h, out.elapsed_ms);
-    if let Some(first) = out.components.first() {
-        fnv_mix_u64(&mut h, u64::from(first.id));
-        fnv_mix_u64(&mut h, first.geometry_key);
-        fnv_mix_u64(&mut h, first.leaf_instances.len() as u64);
-    }
-    if let Some(last) = out.components.last() {
-        fnv_mix_u64(&mut h, u64::from(last.id));
-        fnv_mix_u64(&mut h, last.geometry_key);
-        fnv_mix_u64(&mut h, last.leaf_instances.len() as u64);
-    }
-    h
-}
-
-/// Computes an O(1)/bounded-cost guard for the hidden component set.
-/// Zero loop iterations when `hidden_comp_ids` is empty; exact order-independent digest when
-/// `<= 64` components are hidden so direct set swaps without version bumps are still caught.
-pub fn compute_hidden_guard(hidden_comp_ids: &HashSet<u32>, hidden_version: u64) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    fnv_mix_u64(&mut h, hidden_version);
-    fnv_mix_u64(&mut h, hidden_comp_ids.len() as u64);
-    if !hidden_comp_ids.is_empty() && hidden_comp_ids.len() <= 64 {
-        let mut xh = 0u64;
-        let mut sh = 0u64;
-        for &id in hidden_comp_ids {
-            let mixed = u64::from(id)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .rotate_left(17);
-            xh ^= mixed;
-            sh = sh.wrapping_add(mixed);
+impl AssemblyBvhSceneToken {
+    pub(crate) fn mint(output: &Arc<AssemblyBuildOutput>, stamp: AssemblyBvhVersionStamp) -> Self {
+        Self {
+            output_weak: Arc::downgrade(output),
+            stamp,
         }
-        fnv_mix_u64(&mut h, xh);
-        fnv_mix_u64(&mut h, sh);
     }
-    h
+
+    #[inline]
+    pub(crate) fn matches_live(
+        &self,
+        output: &Arc<AssemblyBuildOutput>,
+        stamp: &AssemblyBvhVersionStamp,
+    ) -> bool {
+        self.stamp == *stamp
+            && self.output_weak.strong_count() > 0
+            && std::ptr::eq(Weak::as_ptr(&self.output_weak), Arc::as_ptr(output))
+    }
+
+    #[inline]
+    pub(crate) fn same_live_output(&self, output: &Arc<AssemblyBuildOutput>) -> bool {
+        self.output_weak.strong_count() > 0
+            && std::ptr::eq(Weak::as_ptr(&self.output_weak), Arc::as_ptr(output))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -972,8 +963,8 @@ struct TlasNode {
 ///   translated, rotated, nested, and mirrored instances of identical parts).
 /// - **TLAS**: exact `f64` AABB BVH over visible leaf instances with front-to-back traversal,
 ///   cancellation-free `f64` world-to-local ray transforms, deterministic tie-breaking,
-///   O(1) versioned cache-hit sync (`sync_if_revision_unchanged`), O(K log N) incremental
-///   dirty-component sync (`sync_dirty_components`), and full-validation fallback (`sync`).
+///   crate-private immutable-token O(1) cache-hit sync (`sync_with_token`), O(K log N) incremental
+///   dirty-component sync (`sync_dirty_components_with_token`), and full O(N) public sync (`sync`).
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyBvh {
     blas_cache: HashMap<BlasKey, Arc<MeshBvh>>,
@@ -988,7 +979,7 @@ pub struct AssemblyBvh {
     synced_component_count: usize,
     scene_signature: u64,
     scene_signature_valid: bool,
-    synced_version: Option<AssemblyBvhSceneVersion>,
+    synced_token: Option<AssemblyBvhSceneToken>,
     has_built_once: bool,
     built_root_sa: f64,
     stats: AssemblyBvhStats,
@@ -1009,6 +1000,20 @@ fn fnv_mix_f64(h: &mut u64, v: f64) {
     fnv_mix_u64(h, norm.to_bits());
 }
 
+#[inline]
+fn fast_mix_u64(h: &mut u64, v: u64) {
+    *h = (*h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+}
+
+#[inline]
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 fn compute_mesh_blas_key(geometry_key: u64, mesh: &RenderMesh) -> BlasKey {
     let has_local = mesh.has_floating_origin_local();
     let origin = if has_local {
@@ -1022,66 +1027,45 @@ fn compute_mesh_blas_key(geometry_key: u64, mesh: &RenderMesh) -> BlasKey {
         (if origin[2] == 0.0 { 0.0 } else { origin[2] }).to_bits(),
     ];
 
-    // Fast deterministic face-ID / TNP fingerprint (catches TNP face renumbering & face metadata shifts)
+    // Full exact face-ID / TNP fingerprint across every face descriptor and every vertex face ID
+    // (zero partial-sampling blind spots; cached once per unique Arc<RenderMesh> per full sync).
     let mut face_id_sig = 0xcbf2_9ce4_8422_2325_u64;
-    fnv_mix_u64(&mut face_id_sig, mesh.faces.len() as u64);
+    fast_mix_u64(&mut face_id_sig, mesh.faces.len() as u64);
     for f in &mesh.faces {
-        fnv_mix_u64(&mut face_id_sig, u64::from(f.id));
-        fnv_mix_u64(&mut face_id_sig, u64::from(f.is_cylindrical));
+        fast_mix_u64(&mut face_id_sig, u64::from(f.id));
+        fast_mix_u64(&mut face_id_sig, u64::from(f.is_cylindrical));
         fnv_mix_f64(&mut face_id_sig, f.radius_mm);
         let c = f.centroid_world_f64();
         fnv_mix_f64(&mut face_id_sig, c[0]);
         fnv_mix_f64(&mut face_id_sig, c[1]);
         fnv_mix_f64(&mut face_id_sig, c[2]);
     }
-    fnv_mix_u64(&mut face_id_sig, mesh.vert_face_ids.len() as u64);
-    if !mesh.vert_face_ids.is_empty() {
-        let step = (mesh.vert_face_ids.len() / 16).max(1);
-        let mut idx = 0;
-        while idx < mesh.vert_face_ids.len() {
-            fnv_mix_u64(&mut face_id_sig, u64::from(mesh.vert_face_ids[idx]));
-            idx += step;
-        }
-        if let Some(&last) = mesh.vert_face_ids.last() {
-            fnv_mix_u64(&mut face_id_sig, u64::from(last));
-        }
+    fast_mix_u64(&mut face_id_sig, mesh.vert_face_ids.len() as u64);
+    for &fid in &mesh.vert_face_ids {
+        fast_mix_u64(&mut face_id_sig, u64::from(fid));
     }
 
-    // Fast geometry content sample fingerprint (prevents ABA pointer reuse and catches in-place edits)
+    // Full exact geometry content fingerprint over every vertex and triangle index (zero sampling).
     let verts = if has_local {
         &mesh.local_positions
     } else {
         &mesh.positions
     };
     let mut geom_sample_sig = 0xcbf2_9ce4_8422_2325_u64;
-    fnv_mix_u64(&mut geom_sample_sig, verts.len() as u64);
-    fnv_mix_u64(&mut geom_sample_sig, mesh.indices.len() as u64);
-    if !verts.is_empty() {
-        let step = (verts.len() / 24).max(1);
-        let mut idx = 0;
-        while idx < verts.len() {
-            let p = verts[idx];
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[0]));
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[1]));
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[2]));
-            idx += step;
-        }
-        if let Some(&last) = verts.last() {
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[0]));
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[1]));
-            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[2]));
-        }
+    fast_mix_u64(&mut geom_sample_sig, verts.len() as u64);
+    fast_mix_u64(&mut geom_sample_sig, mesh.indices.len() as u64);
+    for &p in verts {
+        let lo = u64::from(norm_f32_bits(p[0])) | (u64::from(norm_f32_bits(p[1])) << 32);
+        fast_mix_u64(&mut geom_sample_sig, lo);
+        fast_mix_u64(&mut geom_sample_sig, u64::from(norm_f32_bits(p[2])));
     }
-    if !mesh.indices.is_empty() {
-        let step = (mesh.indices.len() / 24).max(1);
-        let mut idx = 0;
-        while idx < mesh.indices.len() {
-            fnv_mix_u64(&mut geom_sample_sig, u64::from(mesh.indices[idx]));
-            idx += step;
-        }
-        if let Some(&last) = mesh.indices.last() {
-            fnv_mix_u64(&mut geom_sample_sig, u64::from(last));
-        }
+    for pair in mesh.indices.chunks(2) {
+        let packed = if pair.len() == 2 {
+            u64::from(pair[0]) | (u64::from(pair[1]) << 32)
+        } else {
+            u64::from(pair[0])
+        };
+        fast_mix_u64(&mut geom_sample_sig, packed);
     }
 
     BlasKey {
@@ -1133,25 +1117,29 @@ impl AssemblyBvh {
         self.synced_component_count = 0;
         self.scene_signature = 0;
         self.scene_signature_valid = false;
-        self.synced_version = None;
+        self.synced_token = None;
         self.has_built_once = false;
         self.built_root_sa = 0.0;
         self.stats = AssemblyBvhStats::default();
     }
 
-    /// Invalidates the versioned fast-path token and full-scene signature while keeping the
-    /// per-geometry BLAS cache warm (e.g., on undo/redo or reparenting so identical part meshes
-    /// reuse 100% of their BLASes on the next sync).
-    pub fn invalidate_scene_version(&mut self) {
-        self.synced_version = None;
+    /// Invalidates the crate-private scene token and full-scene signature while keeping the
+    /// per-geometry BLAS cache warm (e.g., on undo/redo, batch visibility changes, or reparenting
+    /// so identical part meshes reuse 100% of their BLASes on the next sync).
+    pub(crate) fn invalidate_scene_token(&mut self) {
+        self.synced_token = None;
         self.scene_signature_valid = false;
     }
 
-    /// Records the explicit version token corresponding to the currently synced BVH state
+    /// Records the immutable workspace scene token corresponding to the currently synced BVH state
     /// (paired with full-validation [`Self::sync`]).
-    pub fn record_synced_version(&mut self, version: AssemblyBvhSceneVersion) {
+    pub(crate) fn record_synced_token(
+        &mut self,
+        out: &Arc<AssemblyBuildOutput>,
+        stamp: AssemblyBvhVersionStamp,
+    ) {
         if self.has_built_once {
-            self.synced_version = Some(version);
+            self.synced_token = Some(AssemblyBvhSceneToken::mint(out, stamp));
         }
     }
 
@@ -1159,58 +1147,71 @@ impl AssemblyBvh {
         self.stats
     }
 
-    /// O(1) versioned fast-path sync: when `version` matches the last synced
-    /// [`AssemblyBvhSceneVersion`] exactly, returns `CacheHit` immediately without scanning
-    /// `out.components`. On ANY version mismatch (epoch, revision, solved generation, visibility,
-    /// exploded factor, or output/hidden guard), runs full-validation [`Self::sync`] and caches
-    /// the new version token.
-    pub fn sync_if_revision_unchanged(
+    /// Crate-private O(1) immutable-token fast-path sync: returns `CacheHit` immediately ONLY when
+    /// `self.synced_token` proves both the exact live `Arc<AssemblyBuildOutput>` identity
+    /// (`Weak::as_ptr == Arc::as_ptr`, strictly ABA-free and immutable) AND all private workspace
+    /// version counters (`workspace_id`, `scene_epoch`, `doc_revision`, `solved_generation`,
+    /// `hidden_version`, `hidden_len`) match. Any mismatch runs full O(N) [`Self::sync`].
+    pub(crate) fn sync_with_token(
         &mut self,
-        out: &AssemblyBuildOutput,
+        out: &Arc<AssemblyBuildOutput>,
         hidden_comp_ids: &HashSet<u32>,
-        version: AssemblyBvhSceneVersion,
+        stamp: AssemblyBvhVersionStamp,
     ) -> AssemblyBvhStats {
         let t0 = Instant::now();
-        if self.has_built_once && self.synced_version == Some(version) {
-            self.stats.blas_reused = self.stats.blas_count;
-            self.stats.blas_built = 0;
-            self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
-            self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return self.stats;
+        if self.has_built_once {
+            if let Some(ref cached) = self.synced_token {
+                if cached.matches_live(out, &stamp) {
+                    self.stats.blas_reused = self.stats.blas_count;
+                    self.stats.blas_built = 0;
+                    self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
+                    self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return self.stats;
+                }
+            }
         }
-        let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
-        self.synced_version = Some(version);
+        let stats = self.sync(out.as_ref(), hidden_comp_ids, stamp.doc_revision);
+        self.synced_token = Some(AssemblyBvhSceneToken::mint(out, stamp));
         stats
     }
 
-    /// Incremental O(K log N) dirty-component sync for small targeted visibility or pose updates
-    /// (`dirty_comp_ids.len() <= 32`) where component count, leaf topology, and per-mesh `BlasKey`
-    /// are unchanged. Automatically falls back to full-validation [`Self::sync`] whenever any
-    /// dirty component is absent from the TLAS or changed geometry/TNP/leaf structure.
-    pub fn sync_dirty_components(
+    /// Crate-private incremental O(K log N) dirty-component sync for small targeted visibility
+    /// updates (`dirty_comp_ids.len() <= 32`) on the EXACT SAME immutable `Arc<AssemblyBuildOutput>`
+    /// snapshot (`same_live_output(out)`). Automatically falls back to full O(N) [`Self::sync`]
+    /// whenever the output snapshot changed or any dirty component is absent from the TLAS.
+    pub(crate) fn sync_dirty_components_with_token(
         &mut self,
-        out: &AssemblyBuildOutput,
+        out: &Arc<AssemblyBuildOutput>,
         hidden_comp_ids: &HashSet<u32>,
         dirty_comp_ids: &[u32],
-        version: AssemblyBvhSceneVersion,
+        stamp: AssemblyBvhVersionStamp,
     ) -> AssemblyBvhStats {
         let t0 = Instant::now();
-        if self.has_built_once && self.synced_version == Some(version) {
-            self.stats.blas_reused = self.stats.blas_count;
-            self.stats.blas_built = 0;
-            self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
-            self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return self.stats;
+        if self.has_built_once {
+            if let Some(ref cached) = self.synced_token {
+                if cached.matches_live(out, &stamp) {
+                    self.stats.blas_reused = self.stats.blas_count;
+                    self.stats.blas_built = 0;
+                    self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
+                    self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return self.stats;
+                }
+            }
         }
 
+        let same_output_arc = self
+            .synced_token
+            .as_ref()
+            .is_some_and(|prev| prev.same_live_output(out));
         let eligible = self.has_built_once
+            && same_output_arc
             && !self.tlas_nodes.is_empty()
             && !dirty_comp_ids.is_empty()
             && dirty_comp_ids.len() <= 32
             && out.components.len() == self.synced_component_count;
         if !eligible {
-            let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
-            self.synced_version = Some(version);
+            let stats = self.sync(out.as_ref(), hidden_comp_ids, stamp.doc_revision);
+            self.synced_token = Some(AssemblyBvhSceneToken::mint(out, stamp));
             return stats;
         }
 
@@ -1340,8 +1341,8 @@ impl AssemblyBvh {
         }
 
         if !can_incremental {
-            let stats = self.sync(out, hidden_comp_ids, version.doc_revision);
-            self.synced_version = Some(version);
+            let stats = self.sync(out.as_ref(), hidden_comp_ids, stamp.doc_revision);
+            self.synced_token = Some(AssemblyBvhSceneToken::mint(out, stamp));
             return stats;
         }
 
@@ -1400,7 +1401,7 @@ impl AssemblyBvh {
         };
 
         self.scene_signature_valid = false;
-        self.synced_version = Some(version);
+        self.synced_token = Some(AssemblyBvhSceneToken::mint(out, stamp));
         self.stats = AssemblyBvhStats {
             blas_count: self.active_blases.len(),
             tlas_leaf_count: self.visible_leaf_count,
@@ -1429,15 +1430,20 @@ impl AssemblyBvh {
         revision: u64,
     ) -> AssemblyBvhStats {
         let t0 = Instant::now();
+        // Any direct external call to `sync` detaches any previously recorded workspace token so
+        // an unversioned external sync can never be mistaken for a workspace-owned token match.
+        self.synced_token = None;
 
-        // Compute fast scene fingerprint (caching per-Arc BlasKey once per unique Arc pointer!)
+        // Compute full O(N) scene fingerprint across EVERY hidden ID, EVERY visible component,
+        // EVERY leaf transform/path, and EVERY unique mesh's full content digest (cached once per
+        // unique `Arc<RenderMesh>` pointer within this sync call — zero partial sampling!).
         let mut ptr_key_cache: HashMap<usize, BlasKey> = HashMap::new();
         let mut sig = 0xcbf2_9ce4_8422_2325_u64;
         fnv_mix_u64(&mut sig, revision);
         fnv_mix_u64(&mut sig, out.components.len() as u64);
         fnv_mix_u64(&mut sig, hidden_comp_ids.len() as u64);
 
-        // Sort hidden IDs deterministically for signature stability
+        // Sort hidden IDs deterministically for signature stability (covers ALL hidden IDs, incl. > 64)
         if !hidden_comp_ids.is_empty() {
             let mut hids: Vec<u32> = hidden_comp_ids.iter().copied().collect();
             hids.sort_unstable();
@@ -1453,6 +1459,10 @@ impl AssemblyBvh {
             }
             fnv_mix_u64(&mut sig, u64::from(comp.id));
             fnv_mix_u64(&mut sig, comp.geometry_key);
+            fnv_mix_u64(&mut sig, comp.name.len() as u64);
+            for &b in comp.name.as_bytes() {
+                fast_mix_u64(&mut sig, u64::from(b));
+            }
             if !comp.leaf_instances.is_empty() {
                 visible_leaf_cap += comp.leaf_instances.len();
                 fnv_mix_u64(&mut sig, comp.leaf_instances.len() as u64);
@@ -1462,6 +1472,10 @@ impl AssemblyBvh {
                         compute_mesh_blas_key(leaf.geometry_key, &leaf.local_mesh)
                     });
                     fnv_mix_u64(&mut sig, leaf.leaf_id);
+                    fnv_mix_u64(&mut sig, leaf.component_path.len() as u64);
+                    for &pid in &leaf.component_path {
+                        fast_mix_u64(&mut sig, u64::from(pid));
+                    }
                     fnv_mix_u64(&mut sig, bkey.geometry_key);
                     fnv_mix_u64(&mut sig, bkey.face_id_sig);
                     fnv_mix_u64(&mut sig, bkey.geom_sample_sig);
@@ -1486,6 +1500,7 @@ impl AssemblyBvh {
                 fnv_mix_u64(&mut sig, bkey.geometry_key);
                 fnv_mix_u64(&mut sig, bkey.face_id_sig);
                 fnv_mix_u64(&mut sig, bkey.geom_sample_sig);
+                fnv_mix_u64(&mut sig, u64::from(comp.mesh.positions.is_empty()));
                 for &v in &comp.translation_mm {
                     fnv_mix_f64(&mut sig, v);
                 }
@@ -1684,7 +1699,7 @@ impl AssemblyBvh {
         }
         self.scene_signature = sig;
         self.scene_signature_valid = true;
-        self.synced_version = None;
+        self.synced_token = None;
         self.has_built_once = true;
 
         let build_kind = if can_refit {

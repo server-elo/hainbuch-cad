@@ -3310,33 +3310,20 @@ impl AssemblyDocument {
 
                     let m_kept: usize = kept.iter().map(|&mi| mate_pre[mi].active_rows.len()).sum();
                     if m_kept > rk {
-                        let mut qr_left = SparseGivensQr::new_with_left_nullspace(n_vars, m_kept);
-                        let mut kept_spans: Vec<(usize, usize, usize)> =
-                            Vec::with_capacity(kept.len());
-                        let mut row_cursor = 0usize;
-                        for &mi in &kept {
-                            let rows_i = &mate_pre[mi].active_rows;
-                            let start = row_cursor;
-                            for &r in rows_i {
-                                qr_left.insert_row(jac_sparse[r].cols.clone(), rank_tol);
-                                row_cursor += 1;
-                            }
-                            kept_spans.push((mi, start, rows_i.len()));
-                        }
-                        let (k_null, u_mat) = qr_left.extract_left_nullspace_matrix();
-                        if k_null > 0 {
-                            let mut sub_u: Vec<f64> = Vec::with_capacity(6 * k_null);
-                            for &(mi, start, p) in &kept_spans {
-                                sub_u.clear();
-                                let slice_start = start * k_null;
-                                let slice_end = (start + p) * k_null;
-                                if let Some(u_slice) = u_mat.get(slice_start..slice_end) {
-                                    sub_u.extend_from_slice(u_slice);
-                                    let u_rk =
-                                        left_nullspace_block_rank(&mut sub_u, p, k_null, 1e-6);
-                                    per_mate_indep[mi] = p.saturating_sub(u_rk);
-                                }
-                            }
+                        let kept_rows: Vec<&[usize]> = kept
+                            .iter()
+                            .map(|&mi| mate_pre[mi].active_rows.as_slice())
+                            .collect();
+                        let (kept_indep, _) = classify_kept_mates_left_nullspace_with_loo(
+                            &jac_sparse,
+                            &kept_rows,
+                            n_vars,
+                            rk,
+                            rank_tol,
+                            use_sparse_qr,
+                        );
+                        for (&mi, indep_i) in kept.iter().zip(kept_indep) {
+                            per_mate_indep[mi] = indep_i;
                         }
                     }
                 }
@@ -9264,54 +9251,240 @@ fn sparse_small_subset_rank(jac_sparse: &[SparseJacRow], rows: &[usize], tol: f6
     dense_rank(dense, nr, nc, tol)
 }
 
-/// Exact numerical rank of a small `p x k` submatrix (`p <= 6`) extracted from an orthonormal
-/// left-nullspace basis `U` (`U^T U = I_k`) using row-pivoted two-pass Modified Gram-Schmidt.
-fn left_nullspace_block_rank(sub: &mut [f64], p: usize, k: usize, tol: f64) -> usize {
+#[derive(Debug, Clone, Copy)]
+struct LeftNullspaceBlockAnalysis {
+    rank: usize,
+    ambiguous: bool,
+}
+
+/// Row-pivoted Householder LQ decomposition of a small `p x k` submatrix (`p <= 6`) extracted from
+/// an orthonormal left-nullspace basis `U` (`U^T U = I_k`).
+///
+/// Uses cancellation-free Householder reflections (unconditionally backward-orthogonal to machine
+/// precision even on nearly collinear blocks) and flags `ambiguous = true` whenever:
+/// - any accepted pivot falls at or below `hi_band` (near-singular or scale-mismatched risk of
+///   false redundancy relative to the cluster's `rank_tol`), or
+/// - any rejected pivot exceeds `lo_band` (`1/sqrt(m)` or mixed lever-ratio attenuated nullspace
+///   component risk of false independence).
+fn analyze_left_nullspace_block(
+    sub: &mut [f64],
+    p: usize,
+    k: usize,
+    tol: f64,
+    lo_band: f64,
+    hi_band: f64,
+) -> LeftNullspaceBlockAnalysis {
     if p == 0 || k == 0 || sub.len() < p.saturating_mul(k) {
-        return 0;
+        return LeftNullspaceBlockAnalysis {
+            rank: 0,
+            ambiguous: false,
+        };
     }
-    let tol_sq = tol * tol;
     let mut rank = 0usize;
+    let mut ambiguous = false;
     let limit = p.min(k);
     for step in 0..limit {
         let mut best_r = step;
         let mut best_n2 = 0.0_f64;
         for r in step..p {
-            let row = &sub[r * k..(r + 1) * k];
-            let n2: f64 = row.iter().map(|&v| v * v).sum();
+            let row_tail = &sub[r * k + step..(r + 1) * k];
+            let n2: f64 = row_tail.iter().map(|&v| v * v).sum();
             if n2 > best_n2 {
                 best_n2 = n2;
                 best_r = r;
             }
         }
-        if !best_n2.is_finite() || best_n2 <= tol_sq {
+        if !best_n2.is_finite() {
+            ambiguous = true;
             break;
         }
+        let pivot = best_n2.sqrt();
+        if pivot <= tol {
+            if pivot > lo_band {
+                ambiguous = true;
+            }
+            break;
+        }
+        if pivot <= hi_band {
+            ambiguous = true;
+        }
         if best_r != step {
-            for c in 0..k {
+            for c in step..k {
                 sub.swap(step * k + c, best_r * k + c);
             }
         }
-        let inv_norm = 1.0 / best_n2.sqrt();
-        for c in 0..k {
-            sub[step * k + c] *= inv_norm;
-        }
-        for r in (step + 1)..p {
-            for _pass in 0..2 {
-                let mut dot = 0.0_f64;
-                for c in 0..k {
-                    dot += sub[r * k + c] * sub[step * k + c];
-                }
-                if dot.abs() > 1e-18 {
-                    for c in 0..k {
-                        sub[r * k + c] -= dot * sub[step * k + c];
+        if step + 1 < p {
+            let mut tail_n2 = 0.0_f64;
+            for c in (step + 1)..k {
+                let vc = sub[step * k + c];
+                tail_n2 += vc * vc;
+            }
+            if tail_n2 > 0.0 {
+                let x0 = sub[step * k + step];
+                let alpha = if x0 >= 0.0 { -pivot } else { pivot };
+                let v0 = x0 - alpha;
+                let v_n2 = v0 * v0 + tail_n2;
+                if v_n2 > 0.0 && v_n2.is_finite() {
+                    sub[step * k + step] = v0;
+                    let beta = 2.0 / v_n2;
+                    for r in (step + 1)..p {
+                        let mut dot = 0.0_f64;
+                        for c in step..k {
+                            dot += sub[r * k + c] * sub[step * k + c];
+                        }
+                        let factor = beta * dot;
+                        if factor.abs() > 1e-18 {
+                            for c in step..k {
+                                sub[r * k + c] -= factor * sub[step * k + c];
+                            }
+                        }
                     }
                 }
             }
         }
         rank += 1;
     }
-    rank
+    LeftNullspaceBlockAnalysis { rank, ambiguous }
+}
+
+/// Exact numerical rank of a small `p x k` submatrix (`p <= 6`) extracted from an orthonormal
+/// left-nullspace basis `U` (`U^T U = I_k`) using row-pivoted Householder LQ decomposition.
+#[cfg_attr(not(test), allow(dead_code))]
+fn left_nullspace_block_rank(sub: &mut [f64], p: usize, k: usize, tol: f64) -> usize {
+    analyze_left_nullspace_block(sub, p, k, tol, 0.0, 0.0).rank
+}
+
+/// Classifies per-mate independent rank contributions `rank(J_kept) - rank(J_{kept \ {i}})` via
+/// one sparse Givens QR left-nullspace extraction + Householder LQ block analysis, escalating ONLY
+/// ambiguous / mixed-scale / near-singular mate blocks (or `L_inf` vs `L_2` cluster rank
+/// mismatches) to exact leave-one-out disambiguation under the cluster's authoritative rank engine
+/// and consistent `rank_tol`.
+///
+/// Returns `(per_kept_mate_indep_ranks, loo_disambiguation_count)`.
+fn classify_kept_mates_left_nullspace_with_loo(
+    jac_sparse: &[SparseJacRow],
+    kept_rows: &[&[usize]],
+    n_vars: usize,
+    rk_authoritative: usize,
+    rank_tol: f64,
+    use_sparse_qr: bool,
+) -> (Vec<usize>, usize) {
+    let mut indep: Vec<usize> = kept_rows.iter().map(|rows| rows.len()).collect();
+    let m_kept: usize = kept_rows.iter().map(|rows| rows.len()).sum();
+    if m_kept <= rk_authoritative || kept_rows.is_empty() || n_vars == 0 {
+        return (indep, 0);
+    }
+
+    let mut qr_left = SparseGivensQr::new_with_left_nullspace(n_vars, m_kept);
+    let mut kept_spans: Vec<(usize, usize, f64)> = Vec::with_capacity(kept_rows.len());
+    let mut row_cursor = 0usize;
+    for &rows_i in kept_rows {
+        let start = row_cursor;
+        let mut r_min_norm = f64::INFINITY;
+        for &r in rows_i {
+            if let Some(jrow) = jac_sparse.get(r) {
+                let rn2: f64 = jrow.cols.iter().map(|&(_, v)| v * v).sum();
+                if rn2.is_finite() {
+                    r_min_norm = r_min_norm.min(rn2.sqrt());
+                }
+                qr_left.insert_row(jrow.cols.clone(), rank_tol);
+                row_cursor += 1;
+            }
+        }
+        let p = row_cursor.saturating_sub(start);
+        if !r_min_norm.is_finite() {
+            r_min_norm = rank_tol;
+        }
+        kept_spans.push((start, p, r_min_norm));
+    }
+
+    let (k_null, u_mat) = qr_left.extract_left_nullspace_matrix();
+    let cluster_rank_mismatch = k_null == 0 || qr_left.rank != rk_authoritative;
+
+    let auth_rank_without = |skip_idx: Option<usize>| -> usize {
+        if !use_sparse_qr {
+            let nr: usize = kept_rows
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| Some(idx) != skip_idx)
+                .map(|(_, rows)| rows.len())
+                .sum();
+            if nr == 0 {
+                return 0;
+            }
+            let mut dense = vec![0.0_f64; nr * n_vars];
+            let mut dst = 0usize;
+            for (idx, rows) in kept_rows.iter().enumerate() {
+                if Some(idx) == skip_idx {
+                    continue;
+                }
+                for &r in *rows {
+                    if let Some(jrow) = jac_sparse.get(r) {
+                        for &(c, v) in &jrow.cols {
+                            if c < n_vars {
+                                dense[dst * n_vars + c] = v;
+                            }
+                        }
+                    }
+                    dst += 1;
+                }
+            }
+            dense_rank(dense, nr, n_vars, rank_tol)
+        } else {
+            let mut qr = SparseGivensQr::new(n_vars);
+            for (idx, rows) in kept_rows.iter().enumerate() {
+                if Some(idx) == skip_idx {
+                    continue;
+                }
+                for &r in *rows {
+                    if let Some(jrow) = jac_sparse.get(r) {
+                        qr.insert_row(jrow.cols.clone(), rank_tol);
+                    }
+                }
+            }
+            qr.rank
+        }
+    };
+
+    let mut sub_u: Vec<f64> = Vec::with_capacity(6 * k_null);
+    let mut rk_kept_auth_cached: Option<usize> = None;
+    let mut loo_count = 0usize;
+    const LO_AMBIG_BAND: f64 = 1e-12;
+    const BLOCK_TOL: f64 = 1e-6;
+
+    for (idx, &(start, p, r_min_norm)) in kept_spans.iter().enumerate() {
+        if p == 0 {
+            indep[idx] = 0;
+            continue;
+        }
+        if !cluster_rank_mismatch {
+            sub_u.clear();
+            let slice_start = start * k_null;
+            let slice_end = (start + p) * k_null;
+            if let Some(u_slice) = u_mat.get(slice_start..slice_end) {
+                sub_u.extend_from_slice(u_slice);
+                let hi_band = (16.0 * rank_tol / r_min_norm.max(rank_tol)).max(1e-3);
+                let analysis = analyze_left_nullspace_block(
+                    &mut sub_u,
+                    p,
+                    k_null,
+                    BLOCK_TOL,
+                    LO_AMBIG_BAND,
+                    hi_band,
+                );
+                if !analysis.ambiguous {
+                    indep[idx] = p.saturating_sub(analysis.rank);
+                    continue;
+                }
+            }
+        }
+        let rk_all = *rk_kept_auth_cached.get_or_insert_with(|| auth_rank_without(None));
+        let rk_wo = auth_rank_without(Some(idx));
+        indep[idx] = rk_all.saturating_sub(rk_wo).min(p);
+        loo_count += 1;
+    }
+
+    (indep, loo_count)
 }
 
 /// Computes exact minimum Euclidean distance and closest boundary points between two AABBs.

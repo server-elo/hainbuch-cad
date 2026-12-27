@@ -1493,6 +1493,8 @@ pub enum MultiPhysicsSolverKind {
     Elastoplastic,
     Nlgeom,
     MultibodyContact,
+    /// Explicit non-release-grade exploratory screening tag (NEVER release-bindable).
+    ExploratoryScreening,
 }
 
 /// Explicit release-governance eligibility tier for multi-physics FEM solvers.
@@ -1505,13 +1507,19 @@ pub enum MultiPhysicsReleaseClassification {
 }
 
 impl MultiPhysicsSolverKind {
-    /// Returns `true` ONLY for the fully hardened, snapshot-bound, evidence-gated solvers
-    /// (`Thermal`, `ThermoMechanical`, `Modal`, `Buckling`). Explicitly `false` for non-release-grade
-    /// exploratory solvers (`Elastoplastic`, `Nlgeom`, `MultibodyContact`).
+    /// Returns `true` ONLY for hardened, snapshot-bound, same-mesh live-CalculiX-verified,
+    /// evidence-gated solvers (`Thermal`, `ThermoMechanical`, `Modal`, `Buckling`, `Elastoplastic`,
+    /// `Nlgeom`, `MultibodyContact`). Explicitly `false` for `ExploratoryScreening`.
     pub const fn release_binding_supported(self) -> bool {
         matches!(
             self,
-            Self::Thermal | Self::ThermoMechanical | Self::Modal | Self::Buckling
+            Self::Thermal
+                | Self::ThermoMechanical
+                | Self::Modal
+                | Self::Buckling
+                | Self::Elastoplastic
+                | Self::Nlgeom
+                | Self::MultibodyContact
         )
     }
 
@@ -1532,6 +1540,7 @@ impl MultiPhysicsSolverKind {
             Self::Elastoplastic => "Elastoplastic",
             Self::Nlgeom => "Nlgeom",
             Self::MultibodyContact => "MultibodyContact",
+            Self::ExploratoryScreening => "ExploratoryScreening",
         }
     }
 }
@@ -1621,6 +1630,564 @@ pub struct BucklingFemConfig {
 impl BucklingFemConfig {
     pub fn from_fem_config(base: FemConfig, num_modes: usize) -> Self {
         Self { base, num_modes }
+    }
+}
+
+fn default_nonlinear_rel_tol() -> f64 {
+    1e-7
+}
+
+fn default_contact_loaded_body_index() -> usize {
+    1
+}
+
+fn default_contact_penalty_scale() -> f64 {
+    200.0
+}
+
+/// Typed configuration for snapshot-bound 3D J2 von Mises bilinear isotropic hardening
+/// elastoplastic FEM (`NODE_ELASTOPLASTIC_FEM`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElastoplasticFemConfig {
+    pub base: FemConfig,
+    /// Post-yield bilinear tangent modulus `E_t` in MPa (`0 <= E_t < 0.99 * E`).
+    pub tangent_modulus_mpa: f64,
+    /// Optional explicit initial yield stress `sigma_y0` in MPa (defaults to `base.material.yield_strength_mpa()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_stress_override_mpa: Option<f64>,
+    /// Number of uniform incremental load steps (`1..=20`) when `load_factor_schedule` is empty.
+    pub num_load_steps: usize,
+    /// Newton-Raphson relative equilibrium tolerance (default `1e-7`).
+    #[serde(default = "default_nonlinear_rel_tol")]
+    pub convergence_rel_tol: f64,
+    /// Optional explicit load-factor schedule (e.g. `[0.5, 1.0, 0.5, 0.0]` for loading + elastic unloading).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub load_factor_schedule: Vec<f64>,
+}
+
+impl ElastoplasticFemConfig {
+    pub fn from_fem_config(
+        base: FemConfig,
+        tangent_modulus_mpa: f64,
+        num_load_steps: usize,
+    ) -> Self {
+        Self {
+            base,
+            tangent_modulus_mpa,
+            yield_stress_override_mpa: None,
+            num_load_steps,
+            convergence_rel_tol: default_nonlinear_rel_tol(),
+            load_factor_schedule: Vec::new(),
+        }
+    }
+
+    pub fn effective_yield_stress_mpa(&self) -> f64 {
+        self.yield_stress_override_mpa
+            .unwrap_or_else(|| self.base.material.yield_strength_mpa())
+    }
+
+    /// Isotropic linear hardening modulus `H = E_t * E / (E - E_t)` in MPa.
+    pub fn hardening_modulus_mpa(&self) -> f64 {
+        let e = self.base.material.youngs_modulus_mpa();
+        let et = if self.tangent_modulus_mpa == 0.0 {
+            1e-4 * e
+        } else {
+            self.tangent_modulus_mpa
+        };
+        (et * e) / (e - et)
+    }
+
+    pub fn effective_load_schedule(&self) -> Vec<f64> {
+        if !self.load_factor_schedule.is_empty() {
+            return self.load_factor_schedule.clone();
+        }
+        let n = self.num_load_steps.clamp(1, 20);
+        (1..=n).map(|s| (s as f64) / (n as f64)).collect()
+    }
+}
+
+/// Typed configuration for snapshot-bound 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlgeomFemConfig {
+    pub base: FemConfig,
+    /// Number of incremental load steps (`1..=24`).
+    pub num_load_steps: usize,
+    /// Newton-Raphson relative equilibrium tolerance (default `1e-7`).
+    #[serde(default = "default_nonlinear_rel_tol")]
+    pub convergence_rel_tol: f64,
+}
+
+impl NlgeomFemConfig {
+    pub fn from_fem_config(base: FemConfig, num_load_steps: usize) -> Self {
+        Self {
+            base,
+            num_load_steps,
+            convergence_rel_tol: default_nonlinear_rel_tol(),
+        }
+    }
+}
+
+/// Typed configuration for snapshot-bound 2-body and N-body frictional contact + bolt-preload FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiBodyContactFemConfig {
+    pub base: FemConfig,
+    pub contact_mode: crate::fem_physics::ContactMode,
+    /// Unit contact normal pointing from Body A into Body B (used for 2-body solves).
+    pub contact_normal_a_to_b: [f64; 3],
+    pub contact_tolerance_mm: f64,
+    /// Optional contact interface area (mm^2) for 2-body mean pressure (`<= 0` = auto-estimate).
+    #[serde(default)]
+    pub contact_area_mm2: f64,
+    /// Global axial bolt pretension force (N).
+    #[serde(default)]
+    pub bolt_pretension_n: f64,
+    /// Optional explicit per-interface bolt pretensions for N-body contact solves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_pretensions: Vec<crate::fem_physics::InterfaceBoltPretension>,
+    /// Grounded/clamped body index (default `0`).
+    #[serde(default)]
+    pub fixed_body_index: usize,
+    /// Externally loaded body index (default `1`).
+    #[serde(default = "default_contact_loaded_body_index")]
+    pub loaded_body_index: usize,
+    /// Dimensionless contact penalty stiffness scale relative to max elastic diagonal (`default 200.0`).
+    #[serde(default = "default_contact_penalty_scale")]
+    pub penalty_scale: f64,
+}
+
+impl MultiBodyContactFemConfig {
+    pub fn from_fem_config(
+        base: FemConfig,
+        contact_mode: crate::fem_physics::ContactMode,
+        contact_normal_a_to_b: [f64; 3],
+        contact_tolerance_mm: f64,
+        bolt_pretension_n: f64,
+    ) -> Self {
+        Self {
+            base,
+            contact_mode,
+            contact_normal_a_to_b,
+            contact_tolerance_mm,
+            contact_area_mm2: 0.0,
+            bolt_pretension_n,
+            interface_pretensions: Vec::new(),
+            fixed_body_index: 0,
+            loaded_body_index: 1,
+            penalty_scale: default_contact_penalty_scale(),
+        }
+    }
+}
+
+/// Returns the exact 4x4 row-major `f64` identity transform.
+pub const fn identity_transform_4x4() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Returns a pure 3D `f64` translation transform `[[1,0,0,tx],[0,1,0,ty],[0,0,1,tz],[0,0,0,1]]`.
+pub const fn translation_transform_4x4(t_mm: [f64; 3]) -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, t_mm[0]],
+        [0.0, 1.0, 0.0, t_mm[1]],
+        [0.0, 0.0, 1.0, t_mm[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn validate_transform_4x4(tf: &[[f64; 4]; 4], label: &str) -> Result<(), String> {
+    for row in tf {
+        for &v in row {
+            if !v.is_finite() {
+                return Err(format!("Non-finite entry in 4x4 transform for '{label}'."));
+            }
+        }
+    }
+    if (tf[3][0]).abs() > 1e-12
+        || (tf[3][1]).abs() > 1e-12
+        || (tf[3][2]).abs() > 1e-12
+        || (tf[3][3] - 1.0).abs() > 1e-12
+    {
+        return Err(format!(
+            "Bottom row of affine 4x4 transform for '{label}' must be [0, 0, 0, 1]."
+        ));
+    }
+    let det = tf[0][0] * (tf[1][1] * tf[2][2] - tf[1][2] * tf[2][1])
+        - tf[0][1] * (tf[1][0] * tf[2][2] - tf[1][2] * tf[2][0])
+        + tf[0][2] * (tf[1][0] * tf[2][1] - tf[1][1] * tf[2][0]);
+    if !det.is_finite() || det <= 1e-6 {
+        return Err(format!(
+            "Transform for '{label}' must be orientation-preserving with det(3x3) > 1e-6 (got {det:.6e})."
+        ));
+    }
+    Ok(())
+}
+
+fn is_identity_transform_4x4(tf: &[[f64; 4]; 4]) -> bool {
+    let id = identity_transform_4x4();
+    for r in 0..4 {
+        for c in 0..4 {
+            if (tf[r][c] - id[r][c]).abs() > 1e-14 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn apply_transform_4x4_to_point(p: [f64; 3], tf: &[[f64; 4]; 4]) -> [f64; 3] {
+    [
+        tf[0][0] * p[0] + tf[0][1] * p[1] + tf[0][2] * p[2] + tf[0][3],
+        tf[1][0] * p[0] + tf[1][1] * p[1] + tf[1][2] * p[2] + tf[1][3],
+        tf[2][0] * p[0] + tf[2][1] * p[1] + tf[2][2] * p[2] + tf[2][3],
+    ]
+}
+
+/// Borrowed input descriptor for capturing one participating CAD body into a
+/// [`MultiBodyContactSnapshot`].
+pub struct ContactBodyInput<'a> {
+    pub name: &'a str,
+    pub solid: &'a BrepSolid,
+    pub mesh: &'a RenderMesh,
+    pub mass_props: &'a MassProperties,
+    pub material: MaterialKind,
+    pub world_transform_4x4: [[f64; 4]; 4],
+    pub explicit_provenance: Option<&'a hainbuch_kernel::TessellationProvenance>,
+}
+
+/// Immutable cryptographic binding summary for one participating body in a
+/// [`MultiBodyContactSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactBodyBindingSummary {
+    pub name: String,
+    pub world_transform_4x4: [[f64; 4]; 4],
+    pub material: MaterialKind,
+    pub brep_solid_sha256: String,
+    pub geometry_mesh_sha256: String,
+    pub material_sha256: String,
+    pub provenance_trust: MeshProvenanceTrust,
+}
+
+struct ContactBodySnapshotEntry {
+    solid: BrepSolid,
+    mesh: Arc<RenderMesh>,
+    mass_props: MassProperties,
+    summary: ContactBodyBindingSummary,
+    tessellation_provenance: Option<Box<hainbuch_kernel::TessellationProvenance>>,
+}
+
+/// Coupled immutable pre-solve multi-body contact snapshot owning deep-copied [`BrepSolid`]s,
+/// exact `f64` world poses/transforms, verified [`RenderMesh`]es, [`MassProperties`], materials,
+/// and per-body [`MeshProvenanceTrust`] for ALL `N >= 2` participating bodies.
+///
+/// Release-grade trust (`AuthoritativeCoupled`) is granted ONLY when EVERY participating body
+/// holds a kernel-verified authoritative coupled tessellation seal.
+pub struct MultiBodyContactSnapshot {
+    snapshot_name: String,
+    anchor_binding: Option<FemModelBindingContext>,
+    anchor_tnp_registry: Option<crate::tnp::TnpRegistry>,
+    bodies: Vec<ContactBodySnapshotEntry>,
+    composite_model_hash: String,
+    composite_brep_sha256: String,
+    composite_geometry_sha256: String,
+    composite_material_sha256: String,
+    composite_tnp_sha256: String,
+    aggregate_provenance_trust: MeshProvenanceTrust,
+}
+
+impl MultiBodyContactSnapshot {
+    fn finalize(
+        snapshot_name: impl Into<String>,
+        anchor_binding: Option<FemModelBindingContext>,
+        anchor_tnp_registry: Option<crate::tnp::TnpRegistry>,
+        entries: Vec<ContactBodySnapshotEntry>,
+    ) -> Result<Self, String> {
+        if entries.len() < 2 {
+            return Err("MultiBodyContactSnapshot erfordert mindestens 2 Koerper.".into());
+        }
+        let snapshot_name = snapshot_name.into();
+        let mut brep_buf = Vec::with_capacity(entries.len() * 256);
+        brep_buf.extend_from_slice(b"hainbuch-multibody-brep-pose-v3\0");
+        let mut geom_buf = Vec::with_capacity(entries.len() * 128);
+        geom_buf.extend_from_slice(b"hainbuch-multibody-geom-v3\0");
+        let mut mat_buf = Vec::with_capacity(entries.len() * 128);
+        mat_buf.extend_from_slice(b"hainbuch-multibody-mat-v3\0");
+        let mut model_buf = Vec::with_capacity(entries.len() * 320);
+        model_buf.extend_from_slice(b"hainbuch-multibody-model-v3\0");
+        push_len_prefixed_bytes(&mut model_buf, snapshot_name.as_bytes());
+        if let Some(ref ab) = anchor_binding {
+            model_buf.push(1);
+            push_len_prefixed_bytes(&mut model_buf, ab.model_hash().as_bytes());
+        } else {
+            model_buf.push(0);
+        }
+
+        let mut all_authoritative = true;
+        for (idx, entry) in entries.iter().enumerate() {
+            let s = &entry.summary;
+            if s.provenance_trust != MeshProvenanceTrust::AuthoritativeCoupled {
+                all_authoritative = false;
+            }
+            brep_buf.extend_from_slice(&(idx as u64).to_le_bytes());
+            push_len_prefixed_bytes(&mut brep_buf, s.name.as_bytes());
+            push_len_prefixed_bytes(&mut brep_buf, s.brep_solid_sha256.as_bytes());
+            for row in &s.world_transform_4x4 {
+                for &v in row {
+                    push_f64_canonical(&mut brep_buf, v, "contact.world_transform_4x4")?;
+                }
+            }
+            geom_buf.extend_from_slice(&(idx as u64).to_le_bytes());
+            push_len_prefixed_bytes(&mut geom_buf, s.geometry_mesh_sha256.as_bytes());
+            mat_buf.extend_from_slice(&(idx as u64).to_le_bytes());
+            push_len_prefixed_bytes(&mut mat_buf, s.material_sha256.as_bytes());
+
+            model_buf.extend_from_slice(&(idx as u64).to_le_bytes());
+            push_len_prefixed_bytes(&mut model_buf, s.name.as_bytes());
+            push_len_prefixed_bytes(&mut model_buf, s.brep_solid_sha256.as_bytes());
+            push_len_prefixed_bytes(&mut model_buf, s.geometry_mesh_sha256.as_bytes());
+            push_len_prefixed_bytes(&mut model_buf, s.material_sha256.as_bytes());
+            for row in &s.world_transform_4x4 {
+                for &v in row {
+                    push_f64_canonical(&mut model_buf, v, "contact.model.world_transform_4x4")?;
+                }
+            }
+            model_buf.push(match s.provenance_trust {
+                MeshProvenanceTrust::AuthoritativeCoupled => 1,
+                MeshProvenanceTrust::ColdExternalHeuristic => 2,
+            });
+        }
+
+        let composite_brep_sha256 = crate::drawing::sha256_hex(&brep_buf);
+        let composite_geometry_sha256 = crate::drawing::sha256_hex(&geom_buf);
+        let composite_material_sha256 = crate::drawing::sha256_hex(&mat_buf);
+        let composite_model_hash = crate::drawing::sha256_hex(&model_buf);
+        let composite_tnp_sha256 = match &anchor_binding {
+            Some(ab) => ab.tnp_registry_sha256().to_string(),
+            None => compute_fem_tnp_registry_fingerprint_v2(None)?,
+        };
+        let aggregate_provenance_trust = if all_authoritative {
+            MeshProvenanceTrust::AuthoritativeCoupled
+        } else {
+            MeshProvenanceTrust::ColdExternalHeuristic
+        };
+        Ok(Self {
+            snapshot_name,
+            anchor_binding,
+            anchor_tnp_registry,
+            bodies: entries,
+            composite_model_hash,
+            composite_brep_sha256,
+            composite_geometry_sha256,
+            composite_material_sha256,
+            composite_tnp_sha256,
+            aggregate_provenance_trust,
+        })
+    }
+
+    fn capture_single_body(
+        input: &ContactBodyInput<'_>,
+    ) -> Result<ContactBodySnapshotEntry, String> {
+        validate_transform_4x4(&input.world_transform_4x4, input.name)?;
+        let (actual_mp, provenance_trust) = verify_solid_matches_mesh_and_mass_props_with_trust(
+            input.solid,
+            input.mesh,
+            input.mass_props,
+            input.explicit_provenance,
+        )?;
+        let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(input.solid, &actual_mp)?;
+        let geometry_mesh_sha256 =
+            compute_fem_geometry_fingerprint_v2(input.mesh, input.mass_props)?;
+        let material_sha256 = compute_fem_material_fingerprint_v2(input.material)?;
+        let tessellation_provenance = input
+            .explicit_provenance
+            .cloned()
+            .or_else(|| {
+                input
+                    .solid
+                    .lookup_authoritative_tessellation_provenance(input.mesh)
+            })
+            .map(Box::new);
+        let solid_copy = input.solid.deep_copy().map_err(|e| {
+            format!(
+                "Contact-Snapshot Deep-Copy fuer '{}' fehlgeschlagen: {e}",
+                input.name
+            )
+        })?;
+        let copy_hash = compute_brep_solid_fingerprint_v3(&solid_copy)?;
+        if copy_hash != brep_solid_sha256 {
+            return Err(format!(
+                "Contact-Snapshot Integritaetsfehler fuer '{}': Deep-Copy B-Rep-Fingerprint weicht ab.",
+                input.name
+            ));
+        }
+        if let Some(ref prov) = tessellation_provenance {
+            prov.verify_against(&solid_copy, input.mesh)?;
+        }
+        Ok(ContactBodySnapshotEntry {
+            solid: solid_copy,
+            mesh: Arc::new(input.mesh.clone()),
+            mass_props: *input.mass_props,
+            summary: ContactBodyBindingSummary {
+                name: input.name.to_string(),
+                world_transform_4x4: input.world_transform_4x4,
+                material: input.material,
+                brep_solid_sha256,
+                geometry_mesh_sha256,
+                material_sha256,
+                provenance_trust,
+            },
+            tessellation_provenance,
+        })
+    }
+
+    /// Captures a standalone immutable multi-body contact snapshot across `N >= 2` CAD bodies.
+    pub fn capture(
+        snapshot_name: impl Into<String>,
+        bodies: &[ContactBodyInput<'_>],
+    ) -> Result<Self, String> {
+        if bodies.len() < 2 {
+            return Err("MultiBodyContactSnapshot::capture erfordert mindestens 2 Koerper.".into());
+        }
+        let mut entries = Vec::with_capacity(bodies.len());
+        for b in bodies {
+            entries.push(Self::capture_single_body(b)?);
+        }
+        Self::finalize(snapshot_name, None, None, entries)
+    }
+
+    /// Captures an immutable multi-body contact snapshot anchored to primary `(doc, rebuild)` as
+    /// Body 0 (bound to `doc`'s `EngineeringEvidenceGraph`) plus one or more mating CAD bodies.
+    pub fn capture_for_document_and_mates(
+        doc: &crate::document::PartDocument,
+        rebuild: &crate::eval::RebuildOutput,
+        anchor_world_transform_4x4: [[f64; 4]; 4],
+        mates: &[ContactBodyInput<'_>],
+    ) -> Result<Self, String> {
+        if mates.is_empty() {
+            return Err(
+                "MultiBodyContactSnapshot::capture_for_document_and_mates erfordert mindestens 1 Gegenkoerper."
+                    .into(),
+            );
+        }
+        let anchor_binding = capture_fem_model_binding(doc, rebuild)?;
+        let Some(ref anchor_solid) = rebuild.solid else {
+            return Err("Kein gueltiger 3D-B-Rep-Solid im Anker-RebuildOutput vorhanden.".into());
+        };
+        let mut entries = Vec::with_capacity(1 + mates.len());
+        entries.push(Self::capture_single_body(&ContactBodyInput {
+            name: &doc.name,
+            solid: anchor_solid,
+            mesh: &rebuild.mesh,
+            mass_props: &rebuild.mass_props,
+            material: doc.material,
+            world_transform_4x4: anchor_world_transform_4x4,
+            explicit_provenance: None,
+        })?);
+        for m in mates {
+            entries.push(Self::capture_single_body(m)?);
+        }
+        Self::finalize(
+            doc.name.clone(),
+            Some(anchor_binding),
+            Some(rebuild.tnp_registry.clone()),
+            entries,
+        )
+    }
+
+    /// Captures an immutable multi-body contact snapshot directly from a solved
+    /// [`crate::assembly::AssemblyBuildOutput`], authoritatively tessellating every built world
+    /// solid so all valid assembly bodies receive `MeshProvenanceTrust::AuthoritativeCoupled`.
+    pub fn capture_from_assembly(
+        assembly_name: impl Into<String>,
+        assembly_out: &crate::assembly::AssemblyBuildOutput,
+        materials: &[MaterialKind],
+    ) -> Result<Self, String> {
+        if assembly_out.has_blocking_errors() {
+            return Err(
+                "AssemblyBuildOutput hat blockierende Fehler (missing_components oder Inconsistent) — kein Contact-Snapshot moeglich."
+                    .into(),
+            );
+        }
+        if assembly_out.component_parts.len() < 2 {
+            return Err(
+                "MultiBodyContactSnapshot::capture_from_assembly erfordert mindestens 2 gebaute Baugruppen-Koerper."
+                    .into(),
+            );
+        }
+        let mut entries = Vec::with_capacity(assembly_out.component_parts.len());
+        for (idx, part) in assembly_out.component_parts.iter().enumerate() {
+            let mp = part.solid.mass_properties();
+            let auth = part
+                .solid
+                .tessellate_authoritative(0.5, 0.35)
+                .map_err(|e| {
+                    format!(
+                        "Autoritative Tessellierung fuer '{}' fehlgeschlagen: {e}",
+                        part.name
+                    )
+                })?;
+            let mat = materials
+                .get(idx)
+                .copied()
+                .unwrap_or(MaterialKind::AlloySteel42CrMo4);
+            entries.push(Self::capture_single_body(&ContactBodyInput {
+                name: &part.name,
+                solid: &part.solid,
+                mesh: auth.mesh(),
+                mass_props: &mp,
+                material: mat,
+                world_transform_4x4: identity_transform_4x4(),
+                explicit_provenance: Some(auth.provenance()),
+            })?);
+        }
+        Self::finalize(assembly_name, None, None, entries)
+    }
+
+    pub fn snapshot_name(&self) -> &str {
+        &self.snapshot_name
+    }
+
+    pub fn anchor_binding(&self) -> Option<&FemModelBindingContext> {
+        self.anchor_binding.as_ref()
+    }
+
+    pub fn anchor_tnp_registry(&self) -> Option<&crate::tnp::TnpRegistry> {
+        self.anchor_tnp_registry.as_ref()
+    }
+
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn body_bindings(&self) -> Vec<ContactBodyBindingSummary> {
+        self.bodies.iter().map(|b| b.summary.clone()).collect()
+    }
+
+    pub fn composite_model_hash(&self) -> &str {
+        &self.composite_model_hash
+    }
+
+    pub fn composite_brep_sha256(&self) -> &str {
+        &self.composite_brep_sha256
+    }
+
+    pub fn composite_geometry_sha256(&self) -> &str {
+        &self.composite_geometry_sha256
+    }
+
+    pub fn composite_material_sha256(&self) -> &str {
+        &self.composite_material_sha256
+    }
+
+    pub fn composite_tnp_sha256(&self) -> &str {
+        &self.composite_tnp_sha256
+    }
+
+    pub fn aggregate_provenance_trust(&self) -> MeshProvenanceTrust {
+        self.aggregate_provenance_trust
     }
 }
 
@@ -2290,8 +2857,664 @@ pub fn compute_buckling_result_payload_sha256(
     Ok(crate::drawing::sha256_hex(&buf))
 }
 
-/// Computes a deterministic SHA-256 payload digest over an exploratory solver output (`Elastoplastic`,
-/// `Nlgeom`, `MultibodyContact`, `NBodyContact`).
+/// Computes a deterministic Schema v3 SHA-256 digest binding ALL J2 elastoplastic solver
+/// parameters (`E`, `nu`, `sigma_y0`, `E_t`, `H`, `num_load_steps`, `convergence_rel_tol`,
+/// `load_factor_schedule`, BCs, `force_n`, `grid_resolution`, `mesh_resolution_mm`, `mesher`).
+pub fn compute_elastoplastic_physics_config_fingerprint_v3(
+    config: &ElastoplasticFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    let e_mpa = config.base.material.youngs_modulus_mpa();
+    let sy0 = config.effective_yield_stress_mpa();
+    if !sy0.is_finite()
+        || sy0 <= 0.0
+        || !config.tangent_modulus_mpa.is_finite()
+        || config.tangent_modulus_mpa < 0.0
+        || config.tangent_modulus_mpa >= 0.99 * e_mpa
+        || !config.convergence_rel_tol.is_finite()
+        || config.convergence_rel_tol <= 0.0
+        || config.convergence_rel_tol > 1e-2
+    {
+        return Err(
+            "Ungueltige ElastoplasticFemConfig-Parameter (sigma_y0, tangent_modulus_mpa, convergence_rel_tol)."
+                .into(),
+        );
+    }
+    if config.num_load_steps == 0 && config.load_factor_schedule.is_empty() {
+        return Err("ElastoplasticFemConfig.num_load_steps muss >= 1 sein.".into());
+    }
+    let schedule = config.effective_load_schedule();
+    if schedule.is_empty() || schedule.len() > 64 || schedule.iter().any(|&l| !l.is_finite()) {
+        return Err("Ungueltiger ElastoplasticFemConfig.load_factor_schedule.".into());
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in ElastoplasticFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        youngs_modulus_mpa: f64,
+        poissons_ratio: f64,
+        yield_stress_mpa: f64,
+        tangent_modulus_mpa: f64,
+        hardening_modulus_mpa: f64,
+        num_load_steps: usize,
+        convergence_rel_tol: f64,
+        load_factor_schedule: Vec<f64>,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::Elastoplastic,
+        base_bc_sha256: &bc_sha,
+        youngs_modulus_mpa: norm_f64_zero(e_mpa),
+        poissons_ratio: norm_f64_zero(config.base.material.poissons_ratio()),
+        yield_stress_mpa: norm_f64_zero(sy0),
+        tangent_modulus_mpa: norm_f64_zero(config.tangent_modulus_mpa),
+        hardening_modulus_mpa: norm_f64_zero(config.hardening_modulus_mpa()),
+        num_load_steps: config.num_load_steps,
+        convergence_rel_tol: norm_f64_zero(config.convergence_rel_tol),
+        load_factor_schedule: schedule.into_iter().map(norm_f64_zero).collect(),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(512);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Elastoplastic-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding ALL `NLGEOM` solver parameters
+/// (`num_load_steps`, `convergence_rel_tol`, BCs, `force_n`, `grid_resolution`, `mesh_resolution_mm`).
+pub fn compute_nlgeom_physics_config_fingerprint_v3(
+    config: &NlgeomFemConfig,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    if config.num_load_steps == 0
+        || !config.convergence_rel_tol.is_finite()
+        || config.convergence_rel_tol <= 0.0
+        || config.convergence_rel_tol > 1e-2
+    {
+        return Err(
+            "Ungueltige NlgeomFemConfig-Parameter (num_load_steps >= 1, convergence_rel_tol in (0, 1e-2])."
+                .into(),
+        );
+    }
+    let bc_sha = compute_fem_bc_provenance_fingerprint_v2(&config.base, mesh, registry)?;
+    let mesh_res_mm = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.base.grid_resolution,
+    );
+    if !mesh_res_mm.is_finite() {
+        return Err("Nicht-endliche mesh_resolution_mm in NlgeomFemConfig.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        base_bc_sha256: &'a str,
+        num_load_steps: usize,
+        effective_load_steps: usize,
+        convergence_rel_tol: f64,
+        mesh_resolution_mm: f64,
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-config-v3",
+        solver_kind: MultiPhysicsSolverKind::Nlgeom,
+        base_bc_sha256: &bc_sha,
+        num_load_steps: config.num_load_steps,
+        effective_load_steps: config.num_load_steps.clamp(1, 24),
+        convergence_rel_tol: norm_f64_zero(config.convergence_rel_tol),
+        mesh_resolution_mm: norm_f64_zero(mesh_res_mm),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+    };
+    let mut out = String::with_capacity(384);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("NLGEOM-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 digest binding ALL multi-body contact parameters
+/// (`contact_mode` incl. `friction_mu`, `contact_normal_a_to_b`, `contact_tolerance_mm`,
+/// `contact_area_mm2`, `bolt_pretension_n`, `interface_pretensions`, `penalty_scale`, `force_n`,
+/// `fixed_body_index`, `loaded_body_index`, BCs) AND every participating body's `(B-Rep, mesh,
+/// material, world_transform_4x4, provenance_trust)` from `snapshot`.
+pub fn compute_contact_physics_config_fingerprint_v3(
+    config: &MultiBodyContactFemConfig,
+    snapshot: &MultiBodyContactSnapshot,
+) -> Result<String, String> {
+    if !config.contact_tolerance_mm.is_finite() || config.contact_tolerance_mm <= 0.0 {
+        return Err(
+            "MultiBodyContactFemConfig.contact_tolerance_mm muss endlich und > 0 sein.".into(),
+        );
+    }
+    if !config.contact_area_mm2.is_finite() || config.contact_area_mm2 < 0.0 {
+        return Err(
+            "MultiBodyContactFemConfig.contact_area_mm2 muss endlich und >= 0 sein.".into(),
+        );
+    }
+    if !config.bolt_pretension_n.is_finite() || config.bolt_pretension_n < 0.0 {
+        return Err(
+            "MultiBodyContactFemConfig.bolt_pretension_n muss endlich und >= 0 sein.".into(),
+        );
+    }
+    if !config.penalty_scale.is_finite() || !(10.0..=1e6).contains(&config.penalty_scale) {
+        return Err("MultiBodyContactFemConfig.penalty_scale muss in [10, 1e6] liegen.".into());
+    }
+    if !config.contact_normal_a_to_b.iter().all(|v| v.is_finite()) {
+        return Err(
+            "MultiBodyContactFemConfig.contact_normal_a_to_b enthaelt nicht-endliche Werte.".into(),
+        );
+    }
+    if let crate::fem_physics::ContactMode::FrictionalCompressionOnly { friction_mu } =
+        config.contact_mode
+    {
+        if !friction_mu.is_finite() || friction_mu < 0.0 {
+            return Err("MultiBodyContactFemConfig friction_mu muss endlich und >= 0 sein.".into());
+        }
+    }
+    if !config.base.force_n.iter().all(|v| v.is_finite()) {
+        return Err("MultiBodyContactFemConfig.base.force_n enthaelt nicht-endliche Werte.".into());
+    }
+    if config.fixed_body_index >= snapshot.body_count()
+        || config.loaded_body_index >= snapshot.body_count()
+    {
+        return Err("MultiBodyContactFemConfig fixed/loaded body index out of bounds.".into());
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        schema: &'static str,
+        solver_kind: MultiPhysicsSolverKind,
+        composite_model_hash: &'a str,
+        composite_brep_sha256: &'a str,
+        composite_geometry_sha256: &'a str,
+        composite_material_sha256: &'a str,
+        aggregate_provenance_trust: MeshProvenanceTrust,
+        bodies: Vec<ContactBodyBindingSummary>,
+        fixed_side: BoundarySide,
+        load_side: BoundarySide,
+        fixed_face_ids: &'a [u32],
+        load_face_ids: &'a [u32],
+        force_n: [f64; 3],
+        grid_resolution: usize,
+        mesher: FemMesherKind,
+        contact_mode: crate::fem_physics::ContactMode,
+        contact_normal_a_to_b: [f64; 3],
+        contact_tolerance_mm: f64,
+        contact_area_mm2: f64,
+        bolt_pretension_n: f64,
+        interface_pretensions: &'a [crate::fem_physics::InterfaceBoltPretension],
+        fixed_body_index: usize,
+        loaded_body_index: usize,
+        penalty_scale: f64,
+    }
+    let payload = Payload {
+        schema: "hainbuch-multiphysics-contact-config-v3",
+        solver_kind: MultiPhysicsSolverKind::MultibodyContact,
+        composite_model_hash: snapshot.composite_model_hash(),
+        composite_brep_sha256: snapshot.composite_brep_sha256(),
+        composite_geometry_sha256: snapshot.composite_geometry_sha256(),
+        composite_material_sha256: snapshot.composite_material_sha256(),
+        aggregate_provenance_trust: snapshot.aggregate_provenance_trust(),
+        bodies: snapshot.body_bindings(),
+        fixed_side: config.base.fixed_side,
+        load_side: config.base.load_side,
+        fixed_face_ids: &config.base.fixed_face_ids,
+        load_face_ids: &config.base.load_face_ids,
+        force_n: config.base.force_n.map(norm_f64_zero),
+        grid_resolution: config.base.grid_resolution,
+        mesher: config.base.mesher,
+        contact_mode: config.contact_mode,
+        contact_normal_a_to_b: config.contact_normal_a_to_b.map(norm_f64_zero),
+        contact_tolerance_mm: norm_f64_zero(config.contact_tolerance_mm),
+        contact_area_mm2: norm_f64_zero(config.contact_area_mm2),
+        bolt_pretension_n: norm_f64_zero(config.bolt_pretension_n),
+        interface_pretensions: &config.interface_pretensions,
+        fixed_body_index: config.fixed_body_index,
+        loaded_body_index: config.loaded_body_index,
+        penalty_scale: norm_f64_zero(config.penalty_scale),
+    };
+    let mut out = String::with_capacity(1024);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Contact-Config-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete J2 elastoplastic BCs, hardening curve,
+/// load schedule, and tolerances right before assembly/solve.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_elastoplastic_discrete_bc_fingerprint_v3(
+    n_dof: usize,
+    fixed_nodes: &[usize],
+    fixed_dofs: &[(usize, usize)],
+    nodal_forces_n: &[(usize, [f64; 3])],
+    e_mpa: f64,
+    nu: f64,
+    yield_stress_mpa: f64,
+    tangent_modulus_mpa: f64,
+    load_schedule: &[f64],
+    rel_tol: f64,
+) -> Result<String, String> {
+    let mut fixed_mask = vec![false; n_dof];
+    for &nid in fixed_nodes {
+        if 3 * nid + 2 < n_dof {
+            fixed_mask[3 * nid] = true;
+            fixed_mask[3 * nid + 1] = true;
+            fixed_mask[3 * nid + 2] = true;
+        }
+    }
+    for &(nid, axis) in fixed_dofs {
+        if axis < 3 && 3 * nid + axis < n_dof {
+            fixed_mask[3 * nid + axis] = true;
+        }
+    }
+    let mut rhs = vec![0.0_f64; n_dof];
+    for &(nid, f) in nodal_forces_n {
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err("Nicht-endliche Elastoplastic-Knotenkraft.".into());
+            }
+            if 3 * nid + c < n_dof && !fixed_mask[3 * nid + c] {
+                rhs[3 * nid + c] += fc;
+            }
+        }
+    }
+    let mech_bc_sha = compute_discrete_bc_fingerprint_v3(&fixed_mask, &rhs)?;
+    let mut buf = Vec::with_capacity(256 + load_schedule.len() * 8);
+    buf.extend_from_slice(b"hainbuch-elastoplastic-discrete-bc-v3\0");
+    push_len_prefixed_bytes(&mut buf, mech_bc_sha.as_bytes());
+    push_f64_canonical(&mut buf, e_mpa, "ep.e_mpa")?;
+    push_f64_canonical(&mut buf, nu, "ep.nu")?;
+    push_f64_canonical(&mut buf, yield_stress_mpa, "ep.yield_stress_mpa")?;
+    push_f64_canonical(&mut buf, tangent_modulus_mpa, "ep.tangent_modulus_mpa")?;
+    push_f64_canonical(&mut buf, rel_tol, "ep.rel_tol")?;
+    buf.extend_from_slice(&(load_schedule.len() as u64).to_le_bytes());
+    for &lam in load_schedule {
+        push_f64_canonical(&mut buf, lam, "ep.load_schedule")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete `NLGEOM` BCs, elastic constants, and load steps.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_nlgeom_discrete_bc_fingerprint_v3(
+    n_dof: usize,
+    fixed_nodes: &[usize],
+    fixed_dofs: &[(usize, usize)],
+    nodal_forces_n: &[(usize, [f64; 3])],
+    e_mpa: f64,
+    nu: f64,
+    num_load_steps: usize,
+    rel_tol: f64,
+) -> Result<String, String> {
+    let mut fixed_mask = vec![false; n_dof];
+    for &nid in fixed_nodes {
+        if 3 * nid + 2 < n_dof {
+            fixed_mask[3 * nid] = true;
+            fixed_mask[3 * nid + 1] = true;
+            fixed_mask[3 * nid + 2] = true;
+        }
+    }
+    for &(nid, axis) in fixed_dofs {
+        if axis < 3 && 3 * nid + axis < n_dof {
+            fixed_mask[3 * nid + axis] = true;
+        }
+    }
+    let mut rhs = vec![0.0_f64; n_dof];
+    for &(nid, f) in nodal_forces_n {
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err("Nicht-endliche NLGEOM-Knotenkraft.".into());
+            }
+            if 3 * nid + c < n_dof && !fixed_mask[3 * nid + c] {
+                rhs[3 * nid + c] += fc;
+            }
+        }
+    }
+    let mech_bc_sha = compute_discrete_bc_fingerprint_v3(&fixed_mask, &rhs)?;
+    let mut buf = Vec::with_capacity(192);
+    buf.extend_from_slice(b"hainbuch-nlgeom-discrete-bc-v3\0");
+    push_len_prefixed_bytes(&mut buf, mech_bc_sha.as_bytes());
+    push_f64_canonical(&mut buf, e_mpa, "nlgeom.e_mpa")?;
+    push_f64_canonical(&mut buf, nu, "nlgeom.nu")?;
+    buf.extend_from_slice(&(num_load_steps as u64).to_le_bytes());
+    push_f64_canonical(&mut buf, rel_tol, "nlgeom.rel_tol")?;
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint across ALL bodies' discrete Tet4 volume meshes.
+pub fn compute_multibody_volume_mesh_fingerprint_v3(
+    tag: &str,
+    bodies: &[crate::fem_physics::ContactBodyMesh],
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(bodies.len() * 128);
+    buf.extend_from_slice(b"hainbuch-multibody-volume-mesh-v3\0");
+    push_len_prefixed_bytes(&mut buf, tag.as_bytes());
+    buf.extend_from_slice(&(bodies.len() as u64).to_le_bytes());
+    for (idx, body) in bodies.iter().enumerate() {
+        let body_sha = compute_volume_mesh_fingerprint_v3(
+            &format!("{tag}-body-{idx}-{}", body.name),
+            &body.nodes_mm,
+            &body.tets,
+        )?;
+        push_len_prefixed_bytes(&mut buf, body.name.as_bytes());
+        push_len_prefixed_bytes(&mut buf, body_sha.as_bytes());
+        push_f64_canonical(&mut buf, body.youngs_modulus_mpa, "contact.body.e_mpa")?;
+        push_f64_canonical(&mut buf, body.poissons_ratio, "contact.body.nu")?;
+        push_f64_canonical(&mut buf, body.yield_strength_mpa, "contact.body.sy_mpa")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Deterministic Schema v3 SHA-256 fingerprint of discrete multi-body contact BCs, loads, friction,
+/// tolerance, bolt pretensions, and penalty stiffness scale.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multibody_contact_discrete_bc_fingerprint_v3(
+    contact_mode: crate::fem_physics::ContactMode,
+    contact_normal_a_to_b: [f64; 3],
+    contact_tolerance_mm: f64,
+    contact_area_mm2: f64,
+    bolt_pretension_n: f64,
+    interface_pretensions: &[crate::fem_physics::InterfaceBoltPretension],
+    penalty_scale: f64,
+    fixed_body_index: usize,
+    loaded_body_index: usize,
+    fixed_nodes: &[usize],
+    nodal_forces_n: &[(usize, [f64; 3])],
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512 + fixed_nodes.len() * 8 + nodal_forces_n.len() * 32);
+    buf.extend_from_slice(b"hainbuch-multibody-contact-discrete-bc-v3\0");
+    match contact_mode {
+        crate::fem_physics::ContactMode::Bonded => buf.push(1),
+        crate::fem_physics::ContactMode::FrictionlessCompressionOnly => buf.push(2),
+        crate::fem_physics::ContactMode::FrictionalCompressionOnly { friction_mu } => {
+            buf.push(3);
+            push_f64_canonical(&mut buf, friction_mu, "contact.friction_mu")?;
+        }
+    }
+    for &c in &contact_normal_a_to_b {
+        push_f64_canonical(&mut buf, c, "contact.normal")?;
+    }
+    push_f64_canonical(&mut buf, contact_tolerance_mm, "contact.tolerance_mm")?;
+    push_f64_canonical(&mut buf, contact_area_mm2, "contact.area_mm2")?;
+    push_f64_canonical(&mut buf, bolt_pretension_n, "contact.bolt_pretension_n")?;
+    push_f64_canonical(&mut buf, penalty_scale, "contact.penalty_scale")?;
+    buf.extend_from_slice(&(interface_pretensions.len() as u64).to_le_bytes());
+    for ip in interface_pretensions {
+        buf.extend_from_slice(&(ip.body_a_index as u64).to_le_bytes());
+        buf.extend_from_slice(&(ip.body_b_index as u64).to_le_bytes());
+        push_f64_canonical(&mut buf, ip.pretension_n, "contact.iface_pretension_n")?;
+    }
+    buf.extend_from_slice(&(fixed_body_index as u64).to_le_bytes());
+    buf.extend_from_slice(&(loaded_body_index as u64).to_le_bytes());
+    let mut fix_sorted = fixed_nodes.to_vec();
+    fix_sorted.sort_unstable();
+    fix_sorted.dedup();
+    buf.extend_from_slice(&(fix_sorted.len() as u64).to_le_bytes());
+    for nid in fix_sorted {
+        buf.extend_from_slice(&(nid as u64).to_le_bytes());
+    }
+    buf.extend_from_slice(&(nodal_forces_n.len() as u64).to_le_bytes());
+    for &(nid, f) in nodal_forces_n {
+        buf.extend_from_slice(&(nid as u64).to_le_bytes());
+        for &fc in &f {
+            push_f64_canonical(&mut buf, fc, "contact.nodal_force")?;
+        }
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of an
+/// [`crate::fem_physics::ElastoplasticResult`].
+pub fn compute_elastoplastic_result_payload_sha256(
+    res: &crate::fem_physics::ElastoplasticResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(
+        (256 + res.displacements_mm.len() * 24 + res.element_von_mises_mpa.len() * 16)
+            .min(16 * 1024 * 1024),
+    );
+    buf.extend_from_slice(b"hainbuch-elastoplastic-result-payload-v3\0");
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    buf.push(u8::from(res.converged));
+    buf.extend_from_slice(&(res.total_newton_iterations as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.yielded_element_count as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_element_count as u64).to_le_bytes());
+    push_f64_canonical(&mut buf, res.max_displacement_mm, "ep.max_displacement_mm")?;
+    push_f64_canonical(&mut buf, res.max_von_mises_mpa, "ep.max_von_mises_mpa")?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_equiv_plastic_strain,
+        "ep.max_equiv_plastic_strain",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.equilibrium_error_rel,
+        "ep.equilibrium_error_rel",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.elastic_strain_energy_mj,
+        "ep.elastic_strain_energy_mj",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.plastic_dissipation_mj,
+        "ep.plastic_dissipation_mj",
+    )?;
+    push_f64_canonical(&mut buf, res.incremental_work_mj, "ep.incremental_work_mj")?;
+    buf.extend_from_slice(&(res.load_disp_curve.len() as u64).to_le_bytes());
+    for &(lam, d) in &res.load_disp_curve {
+        push_f64_canonical(&mut buf, lam, "ep.curve.lam")?;
+        push_f64_canonical(&mut buf, d, "ep.curve.disp")?;
+    }
+    buf.extend_from_slice(&(res.max_residual_history.len() as u64).to_le_bytes());
+    for &r in &res.max_residual_history {
+        push_f64_canonical(&mut buf, r, "ep.res_hist")?;
+    }
+    buf.extend_from_slice(&(res.displacements_mm.len() as u64).to_le_bytes());
+    for u in &res.displacements_mm {
+        for &c in u {
+            push_f64_canonical(&mut buf, c, "ep.displacements_mm")?;
+        }
+    }
+    buf.extend_from_slice(&(res.element_von_mises_mpa.len() as u64).to_le_bytes());
+    for &vm in &res.element_von_mises_mpa {
+        push_f64_canonical(&mut buf, vm, "ep.element_von_mises_mpa")?;
+    }
+    buf.extend_from_slice(&(res.element_equiv_plastic_strain.len() as u64).to_le_bytes());
+    for &ep in &res.element_equiv_plastic_strain {
+        push_f64_canonical(&mut buf, ep, "ep.element_equiv_plastic_strain")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of a
+/// [`crate::fem_physics::MultiBodyContactResult`].
+pub fn compute_multibody_contact_result_payload_sha256(
+    res: &crate::fem_physics::MultiBodyContactResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"hainbuch-contact2-result-payload-v3\0");
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_candidate_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.active_contact_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.open_contact_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.sliding_contact_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.active_set_iterations as u64).to_le_bytes());
+    buf.push(u8::from(res.converged));
+    push_f64_canonical(
+        &mut buf,
+        res.transmitted_normal_force_n,
+        "contact.transmitted_normal_force_n",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.transmitted_tangential_force_n,
+        "contact.transmitted_tangential_force_n",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.mean_contact_pressure_mpa,
+        "contact.mean_contact_pressure_mpa",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_contact_pressure_mpa,
+        "contact.max_contact_pressure_mpa",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_displacement_mm,
+        "contact.max_displacement_mm",
+    )?;
+    push_f64_canonical(&mut buf, res.max_von_mises_mpa, "contact.max_von_mises_mpa")?;
+    push_f64_canonical(
+        &mut buf,
+        res.equilibrium_error_rel,
+        "contact.equilibrium_error_rel",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.solver_residual_rel,
+        "contact.solver_residual_rel",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_coulomb_violation_n,
+        "contact.max_coulomb_violation_n",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_tension_contact_force_n,
+        "contact.max_tension_contact_force_n",
+    )?;
+    push_f64_canonical(&mut buf, res.strain_energy_mj, "contact.strain_energy_mj")?;
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of an
+/// [`crate::fem_physics::NBodyContactResult`].
+pub fn compute_nbody_contact_result_payload_sha256(
+    res: &crate::fem_physics::NBodyContactResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(384 + res.interfaces.len() * 128);
+    buf.extend_from_slice(b"hainbuch-contactn-result-payload-v3\0");
+    buf.extend_from_slice(&(res.body_count as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.interface_count as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_candidate_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_active_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_open_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.total_sliding_pairs as u64).to_le_bytes());
+    buf.extend_from_slice(&(res.active_set_iterations as u64).to_le_bytes());
+    buf.push(u8::from(res.converged));
+    push_f64_canonical(
+        &mut buf,
+        res.total_transmitted_normal_force_n,
+        "ncontact.total_fn",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        res.total_transmitted_tangential_force_n,
+        "ncontact.total_ft",
+    )?;
+    push_f64_canonical(&mut buf, res.max_contact_pressure_mpa, "ncontact.max_p")?;
+    push_f64_canonical(&mut buf, res.max_displacement_mm, "ncontact.max_u")?;
+    push_f64_canonical(&mut buf, res.max_von_mises_mpa, "ncontact.max_vm")?;
+    push_f64_canonical(&mut buf, res.equilibrium_error_rel, "ncontact.eq_err")?;
+    push_f64_canonical(&mut buf, res.solver_residual_rel, "ncontact.sol_res")?;
+    push_f64_canonical(&mut buf, res.max_coulomb_violation_n, "ncontact.coulomb_v")?;
+    push_f64_canonical(
+        &mut buf,
+        res.max_tension_contact_force_n,
+        "ncontact.tension_v",
+    )?;
+    push_f64_canonical(&mut buf, res.strain_energy_mj, "ncontact.strain_e")?;
+    buf.extend_from_slice(&(res.interfaces.len() as u64).to_le_bytes());
+    for iface in &res.interfaces {
+        buf.extend_from_slice(&(iface.body_a_index as u64).to_le_bytes());
+        buf.extend_from_slice(&(iface.body_b_index as u64).to_le_bytes());
+        push_len_prefixed_bytes(&mut buf, iface.body_a_name.as_bytes());
+        push_len_prefixed_bytes(&mut buf, iface.body_b_name.as_bytes());
+        for &c in &iface.normal_a_to_b {
+            push_f64_canonical(&mut buf, c, "ncontact.iface.normal")?;
+        }
+        buf.extend_from_slice(&(iface.candidate_pairs as u64).to_le_bytes());
+        buf.extend_from_slice(&(iface.active_pairs as u64).to_le_bytes());
+        buf.extend_from_slice(&(iface.sliding_pairs as u64).to_le_bytes());
+        push_f64_canonical(&mut buf, iface.normal_force_n, "ncontact.iface.fn")?;
+        push_f64_canonical(&mut buf, iface.tangential_force_n, "ncontact.iface.ft")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes the tamper-evident SHA-256 payload digest over ALL solved outputs of an
+/// [`crate::fem_physics::NlgeomResult`].
+pub fn compute_nlgeom_result_payload_sha256(
+    res: &crate::fem_physics::NlgeomResult,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(
+        (256 + res.displacements_mm.len() * 24 + res.element_cauchy_von_mises_mpa.len() * 8)
+            .min(16 * 1024 * 1024),
+    );
+    buf.extend_from_slice(b"hainbuch-nlgeom-result-payload-v3\0");
+    buf.extend_from_slice(&(res.dof_count as u64).to_le_bytes());
+    buf.push(u8::from(res.converged));
+    buf.extend_from_slice(&(res.total_newton_iterations as u64).to_le_bytes());
+    push_f64_canonical(&mut buf, res.max_displacement_mm, "nlgeom.max_u")?;
+    push_f64_canonical(&mut buf, res.linear_max_displacement_mm, "nlgeom.lin_max_u")?;
+    if res.geometric_stiffening_ratio.is_nan() {
+        buf.push(0);
+    } else {
+        buf.push(1);
+        push_f64_canonical(&mut buf, res.geometric_stiffening_ratio, "nlgeom.stiff")?;
+    }
+    push_f64_canonical(&mut buf, res.max_cauchy_von_mises_mpa, "nlgeom.max_vm")?;
+    push_f64_canonical(&mut buf, res.equilibrium_error_rel, "nlgeom.eq_err")?;
+    push_f64_canonical(&mut buf, res.strain_energy_mj, "nlgeom.strain_e")?;
+    push_f64_canonical(&mut buf, res.min_det_f, "nlgeom.min_det_f")?;
+    push_f64_canonical(&mut buf, res.max_green_lagrange_strain, "nlgeom.max_gl")?;
+    buf.extend_from_slice(&(res.load_disp_curve.len() as u64).to_le_bytes());
+    for &(lam, d) in &res.load_disp_curve {
+        push_f64_canonical(&mut buf, lam, "nlgeom.curve.lam")?;
+        push_f64_canonical(&mut buf, d, "nlgeom.curve.disp")?;
+    }
+    buf.extend_from_slice(&(res.displacements_mm.len() as u64).to_le_bytes());
+    for u in &res.displacements_mm {
+        for &c in u {
+            push_f64_canonical(&mut buf, c, "nlgeom.displacements_mm")?;
+        }
+    }
+    buf.extend_from_slice(&(res.element_cauchy_von_mises_mpa.len() as u64).to_le_bytes());
+    for &vm in &res.element_cauchy_von_mises_mpa {
+        push_f64_canonical(&mut buf, vm, "nlgeom.element_cauchy_vm")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic SHA-256 payload digest over an exploratory solver output.
 pub fn compute_exploratory_result_payload_sha256<T: Serialize>(
     solver_kind: MultiPhysicsSolverKind,
     result: &T,
@@ -2880,6 +4103,214 @@ pub fn verify_buckling_result_model_binding(
             expected_mass_props,
             expected_registry,
         ),
+    )
+}
+
+pub fn verify_elastoplastic_result_integrity_detailed(
+    res: &crate::fem_physics::ElastoplasticResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::Elastoplastic,
+        compute_elastoplastic_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_elastoplastic_result_model_binding(
+    res: &crate::fem_physics::ElastoplasticResult,
+    expected_binding: &FemModelBindingContext,
+    expected_config: &ElastoplasticFemConfig,
+    expected_mesh: &RenderMesh,
+    expected_mass_props: &MassProperties,
+    expected_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<(), Vec<String>> {
+    verify_multiphysics_certificate_against_binding(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::Elastoplastic,
+        compute_elastoplastic_result_payload_sha256(res),
+        true,
+        expected_binding,
+        compute_elastoplastic_physics_config_fingerprint_v3(
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        ),
+    )
+}
+
+pub fn verify_nlgeom_result_integrity_detailed(
+    res: &crate::fem_physics::NlgeomResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::Nlgeom,
+        compute_nlgeom_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_nlgeom_result_model_binding(
+    res: &crate::fem_physics::NlgeomResult,
+    expected_binding: &FemModelBindingContext,
+    expected_config: &NlgeomFemConfig,
+    expected_mesh: &RenderMesh,
+    expected_mass_props: &MassProperties,
+    expected_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<(), Vec<String>> {
+    verify_multiphysics_certificate_against_binding(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::Nlgeom,
+        compute_nlgeom_result_payload_sha256(res),
+        true,
+        expected_binding,
+        compute_nlgeom_physics_config_fingerprint_v3(
+            expected_config,
+            expected_mesh,
+            expected_mass_props,
+            expected_registry,
+        ),
+    )
+}
+
+fn verify_contact_cert_against_snapshot(
+    cert_opt: Option<&MultiPhysicsIntegrityCertificate>,
+    live_payload_sha: Result<String, String>,
+    expected_snapshot: &MultiBodyContactSnapshot,
+    expected_config: &MultiBodyContactFemConfig,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    let report = verify_multiphysics_certificate_core(
+        cert_opt,
+        MultiPhysicsSolverKind::MultibodyContact,
+        live_payload_sha,
+        true,
+    );
+    if !report.valid {
+        errs.extend(report.errors);
+    }
+    let Some(cert) = cert_opt else {
+        return Err(errs);
+    };
+    let (exp_model, exp_brep, exp_geom, exp_mat, exp_tnp) =
+        if let Some(ab) = expected_snapshot.anchor_binding() {
+            (
+                ab.model_hash(),
+                ab.brep_solid_sha256(),
+                ab.geometry_sha256(),
+                ab.material_sha256(),
+                ab.tnp_registry_sha256(),
+            )
+        } else {
+            (
+                expected_snapshot.composite_model_hash(),
+                expected_snapshot.composite_brep_sha256(),
+                expected_snapshot.composite_geometry_sha256(),
+                expected_snapshot.composite_material_sha256(),
+                expected_snapshot.composite_tnp_sha256(),
+            )
+        };
+    if cert.model_hash.as_deref() != Some(exp_model) {
+        errs.push(
+            "Contact-Modellbindung verletzt: model_hash stimmt nicht mit dem MultiBodyContactSnapshot ueberein."
+                .into(),
+        );
+    }
+    if cert.brep_solid_sha256 != exp_brep {
+        errs.push(
+            "Contact-B-Rep-Bindung verletzt: brep_solid_sha256 stimmt nicht ueberein.".into(),
+        );
+    }
+    if cert.geometry_mesh_sha256 != exp_geom {
+        errs.push(
+            "Contact-Geometrie-Bindung verletzt: geometry_mesh_sha256 stimmt nicht ueberein."
+                .into(),
+        );
+    }
+    if cert.material_fingerprint_sha256 != exp_mat {
+        errs.push(
+            "Contact-Werkstoff-Bindung verletzt: material_fingerprint_sha256 stimmt nicht ueberein."
+                .into(),
+        );
+    }
+    if cert.tnp_registry_sha256 != exp_tnp {
+        errs.push(
+            "Contact-TNP-Bindung verletzt: tnp_registry_sha256 stimmt nicht ueberein.".into(),
+        );
+    }
+    if cert.provenance_trust != Some(expected_snapshot.aggregate_provenance_trust()) {
+        errs.push(format!(
+            "Contact-Provenienz-Vertrauensstufe-Mismatch: Zertifikat={:?}, Snapshot={:?}.",
+            cert.provenance_trust,
+            expected_snapshot.aggregate_provenance_trust()
+        ));
+    }
+    match compute_contact_physics_config_fingerprint_v3(expected_config, expected_snapshot) {
+        Ok(exp_cfg) => {
+            if cert.physics_config_sha256 != exp_cfg {
+                errs.push(
+                    "Contact-Konfigurations-/Mehrkoerper-Pose-Bindung verletzt: physics_config_sha256 stimmt nicht mit Snapshot (alle B-Reps/Transforms/Materialien) & Contact-Konfiguration ueberein."
+                        .into(),
+                );
+            }
+        }
+        Err(e) => errs.push(format!(
+            "Erwartete MultiBodyContactFemConfig konnte nicht gehasht werden: {e}"
+        )),
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+pub fn verify_multibody_contact_result_integrity_detailed(
+    res: &crate::fem_physics::MultiBodyContactResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::MultibodyContact,
+        compute_multibody_contact_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_multibody_contact_result_model_binding(
+    res: &crate::fem_physics::MultiBodyContactResult,
+    expected_snapshot: &MultiBodyContactSnapshot,
+    expected_config: &MultiBodyContactFemConfig,
+) -> Result<(), Vec<String>> {
+    verify_contact_cert_against_snapshot(
+        res.integrity.as_deref(),
+        compute_multibody_contact_result_payload_sha256(res),
+        expected_snapshot,
+        expected_config,
+    )
+}
+
+pub fn verify_nbody_contact_result_integrity_detailed(
+    res: &crate::fem_physics::NBodyContactResult,
+) -> MultiPhysicsIntegrityReport {
+    verify_multiphysics_certificate_core(
+        res.integrity.as_deref(),
+        MultiPhysicsSolverKind::MultibodyContact,
+        compute_nbody_contact_result_payload_sha256(res),
+        true,
+    )
+}
+
+pub fn verify_nbody_contact_result_model_binding(
+    res: &crate::fem_physics::NBodyContactResult,
+    expected_snapshot: &MultiBodyContactSnapshot,
+    expected_config: &MultiBodyContactFemConfig,
+) -> Result<(), Vec<String>> {
+    verify_contact_cert_against_snapshot(
+        res.integrity.as_deref(),
+        compute_nbody_contact_result_payload_sha256(res),
+        expected_snapshot,
+        expected_config,
     )
 }
 
@@ -14817,7 +16248,7 @@ fn run_thermomechanical_analysis_internal_bound(
 
 /// Runs live 3D nonlinear elastoplastic FEM (`J2 von Mises` radial-return plasticity with bilinear
 /// isotropic hardening and incremental Newton-Raphson + Sparse $LDL^T$ tangent solves) on a B-Rep
-/// solid using Gmsh conformal `Tet4` meshing.
+/// solid using Gmsh conformal `Tet4` meshing (unbound exploratory call: `model_hash = None`).
 pub fn run_elastoplastic_analysis(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -14838,6 +16269,52 @@ pub fn run_elastoplastic_analysis(
     )
 }
 
+/// Authoritative snapshot-bound 3D J2 elastoplastic FEM entry point sealing a Schema v3
+/// [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_elastoplastic_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &ElastoplasticFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Elastoplastic-FEM-Solve: ElastoplasticFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    run_elastoplastic_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        ctx,
+    )
+}
+
+/// Authoritative document-bound 3D J2 elastoplastic FEM entry point capturing an immutable
+/// [`FemSolveSnapshot`] directly from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_elastoplastic_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &ElastoplasticFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor Elastoplastic-FEM-Solve: ElastoplasticFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_elastoplastic_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_elastoplastic_analysis_with_context(
     solid: &BrepSolid,
@@ -14849,9 +16326,41 @@ pub fn run_elastoplastic_analysis_with_context(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    let ep_cfg = ElastoplasticFemConfig::from_fem_config(
+        config.clone(),
+        tangent_modulus_mpa,
+        num_load_steps.clamp(1, 20),
+    );
+    run_elastoplastic_analysis_internal_bound(
+        solid, mesh, mass_props, &ep_cfg, registry, None, None, ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_elastoplastic_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    ep_cfg: &ElastoplasticFemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ElastoplasticResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
-    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
-    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let physics_cfg_sha =
+        compute_elastoplastic_physics_config_fingerprint_v3(ep_cfg, mesh, mass_props, registry)?;
+    let presolve = capture_presolve_multiphysics_proof(
+        solid,
+        mesh,
+        mass_props,
+        ep_cfg.base.material,
+        registry,
+        physics_cfg_sha,
+        binding,
+        explicit_provenance,
+    )?;
+    let resolved_cfg = resolve_fem_boundaries(&ep_cfg.base, mesh, registry)?;
     let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Elastoplastic force_n components must all be finite".into());
@@ -14864,12 +16373,20 @@ pub fn run_elastoplastic_analysis_with_context(
             "Elastoplastic force_n magnitude must be finite, non-zero, and <= 1e12 N".into(),
         );
     }
+    let e_mpa = config.material.youngs_modulus_mpa();
+    let nu = config.material.poissons_ratio();
+    let sy0 = ep_cfg.effective_yield_stress_mpa();
+    let tangent_modulus_mpa = ep_cfg.tangent_modulus_mpa;
+    if !sy0.is_finite() || sy0 <= 0.0 {
+        return Err("yield_stress_mpa must be finite and > 0".into());
+    }
     if !tangent_modulus_mpa.is_finite()
         || tangent_modulus_mpa < 0.0
-        || tangent_modulus_mpa >= 0.99 * config.material.youngs_modulus_mpa()
+        || tangent_modulus_mpa >= 0.99 * e_mpa
     {
         return Err("tangent_modulus_mpa must be finite and in [0, 0.99 * E)".into());
     }
+    let schedule = ep_cfg.effective_load_schedule();
 
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
@@ -14913,24 +16430,436 @@ pub fn run_elastoplastic_analysis_with_context(
             )
         })
         .collect();
-
-    crate::fem_physics::solve_elastoplastic_fem(&crate::fem_physics::ElastoplasticInput {
-        nodes_mm: nodes,
-        tets,
-        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
-        poissons_ratio: config.material.poissons_ratio(),
-        yield_strength_mpa: config.material.yield_strength_mpa(),
+    let volume_mesh_sha256 =
+        compute_volume_mesh_fingerprint_v3("Tet4-Elastoplastic", &nodes, &tets)?;
+    let discrete_bc_sha256 = compute_elastoplastic_discrete_bc_fingerprint_v3(
+        nodes.len() * 3,
+        &fixed_nodes,
+        &[],
+        &nodal_forces_n,
+        e_mpa,
+        nu,
+        sy0,
         tangent_modulus_mpa,
-        fixed_nodes,
-        fixed_dofs: vec![],
-        nodal_forces_n,
-        num_load_steps: num_load_steps.clamp(1, 20),
-    })
+        &schedule,
+        ep_cfg.convergence_rel_tol,
+    )?;
+
+    let mut res = crate::fem_physics::solve_elastoplastic_fem_with_schedule(
+        &crate::fem_physics::ElastoplasticInput {
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            yield_strength_mpa: sy0,
+            tangent_modulus_mpa,
+            fixed_nodes,
+            fixed_dofs: vec![],
+            nodal_forces_n,
+            num_load_steps: ep_cfg.num_load_steps.clamp(1, 20),
+        },
+        &schedule,
+        ep_cfg.convergence_rel_tol,
+    )?;
+    let payload_sha = compute_elastoplastic_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::Elastoplastic,
+        format!("Conformal Tet4 Elastoplastic J2 (Gmsh, clmax={clmax:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(Box::new(cert));
+    Ok(res)
 }
 
-/// Runs live 3D multi-body assembly contact FEM (`Bonded` or active-set `FrictionlessCompressionOnly`
-/// with optional bolt pretension clamping force) across two mating B-Rep solids (`solid_a` clamped
-/// on `config.fixed_side`, `solid_b` loaded on `config.load_side`).
+/// Authoritative snapshot-bound 2-body contact FEM entry point binding BOTH participating CAD
+/// `BrepSolid`s, their `f64` world poses/transforms, per-body `MeshProvenanceTrust`, materials,
+/// contact interface parameters (`friction_mu`, `bolt_pretension_n`, `contact_tolerance_mm`,
+/// `penalty_scale`), discrete multi-body volume meshes & contact BCs, and solved outputs.
+pub fn run_multibody_contact_on_snapshot(
+    snapshot: &MultiBodyContactSnapshot,
+    config: &MultiBodyContactFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::MultiBodyContactResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    if snapshot.body_count() != 2 {
+        return Err(format!(
+            "run_multibody_contact_on_snapshot erfordert exakt 2 Koerper (Snapshot hat {}).",
+            snapshot.body_count()
+        ));
+    }
+    let physics_cfg_sha = compute_contact_physics_config_fingerprint_v3(config, snapshot)?;
+    let entry_a = &snapshot.bodies[0];
+    let entry_b = &snapshot.bodies[1];
+    if let Some(ref prov) = entry_a.tessellation_provenance {
+        prov.verify_against(&entry_a.solid, &entry_a.mesh)?;
+    }
+    if let Some(ref prov) = entry_b.tessellation_provenance {
+        prov.verify_against(&entry_b.solid, &entry_b.mesh)?;
+    }
+    let force_mag = config.base.force_n[0]
+        .hypot(config.base.force_n[1])
+        .hypot(config.base.force_n[2]);
+    if !force_mag.is_finite() || force_mag > 1e12 {
+        return Err("Multi-body contact force_n magnitude must be finite and <= 1e12 N".into());
+    }
+
+    let (mut nodes_a, tets_a, clmax_a) = build_conformal_tet4_for_multiphysics_ctx(
+        &entry_a.solid,
+        &entry_a.mass_props,
+        config.base.grid_resolution,
+        ctx,
+    )?;
+    let (mut nodes_b, tets_b, clmax_b) = build_conformal_tet4_for_multiphysics_ctx(
+        &entry_b.solid,
+        &entry_b.mass_props,
+        config.base.grid_resolution,
+        ctx,
+    )?;
+    // Select explicit face-ID BCs in local solid coordinates before transforming into world pose,
+    // or select bounding-side BCs directly in world pose so rotated/translated bodies match world sides.
+    let fixed_nodes_a = if !config.base.fixed_face_ids.is_empty() {
+        let sel = select_multiphysics_bc_nodes(
+            &nodes_a,
+            &entry_a.mesh,
+            &config.base.fixed_face_ids,
+            config.base.fixed_side,
+            clmax_a,
+        );
+        if !is_identity_transform_4x4(&entry_a.summary.world_transform_4x4) {
+            for p in &mut nodes_a {
+                *p = apply_transform_4x4_to_point(*p, &entry_a.summary.world_transform_4x4);
+            }
+        }
+        sel
+    } else {
+        if !is_identity_transform_4x4(&entry_a.summary.world_transform_4x4) {
+            for p in &mut nodes_a {
+                *p = apply_transform_4x4_to_point(*p, &entry_a.summary.world_transform_4x4);
+            }
+        }
+        select_multiphysics_bc_nodes(
+            &nodes_a,
+            &entry_a.mesh,
+            &[],
+            config.base.fixed_side,
+            clmax_a,
+        )
+    };
+    let load_nodes_b = if !config.base.load_face_ids.is_empty() {
+        let sel = select_multiphysics_bc_nodes(
+            &nodes_b,
+            &entry_b.mesh,
+            &config.base.load_face_ids,
+            config.base.load_side,
+            clmax_b,
+        );
+        if !is_identity_transform_4x4(&entry_b.summary.world_transform_4x4) {
+            for p in &mut nodes_b {
+                *p = apply_transform_4x4_to_point(*p, &entry_b.summary.world_transform_4x4);
+            }
+        }
+        sel
+    } else {
+        if !is_identity_transform_4x4(&entry_b.summary.world_transform_4x4) {
+            for p in &mut nodes_b {
+                *p = apply_transform_4x4_to_point(*p, &entry_b.summary.world_transform_4x4);
+            }
+        }
+        select_multiphysics_bc_nodes(&nodes_b, &entry_b.mesh, &[], config.base.load_side, clmax_b)
+    };
+    if fixed_nodes_a.is_empty() || load_nodes_b.is_empty() {
+        return Err("Multi-body contact fixed or load boundary has no mesh nodes".into());
+    }
+    let inv_n = 1.0 / (load_nodes_b.len() as f64);
+    let nodal_forces_b_n: Vec<(usize, [f64; 3])> = load_nodes_b
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.base.force_n[0] * inv_n,
+                    config.base.force_n[1] * inv_n,
+                    config.base.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    let body_a = crate::fem_physics::ContactBodyMesh {
+        name: entry_a.summary.name.clone(),
+        nodes_mm: nodes_a,
+        tets: tets_a,
+        youngs_modulus_mpa: entry_a.summary.material.youngs_modulus_mpa(),
+        poissons_ratio: entry_a.summary.material.poissons_ratio(),
+        yield_strength_mpa: entry_a.summary.material.yield_strength_mpa(),
+    };
+    let body_b = crate::fem_physics::ContactBodyMesh {
+        name: entry_b.summary.name.clone(),
+        nodes_mm: nodes_b,
+        tets: tets_b,
+        youngs_modulus_mpa: entry_b.summary.material.youngs_modulus_mpa(),
+        poissons_ratio: entry_b.summary.material.poissons_ratio(),
+        yield_strength_mpa: entry_b.summary.material.yield_strength_mpa(),
+    };
+    let volume_mesh_sha256 = compute_multibody_volume_mesh_fingerprint_v3(
+        "Tet4-Contact2",
+        &[body_a.clone(), body_b.clone()],
+    )?;
+    let discrete_bc_sha256 = compute_multibody_contact_discrete_bc_fingerprint_v3(
+        config.contact_mode,
+        config.contact_normal_a_to_b,
+        config.contact_tolerance_mm,
+        config.contact_area_mm2,
+        config.bolt_pretension_n,
+        &config.interface_pretensions,
+        config.penalty_scale,
+        0,
+        1,
+        &fixed_nodes_a,
+        &nodal_forces_b_n,
+    )?;
+
+    let mut res = crate::fem_physics::solve_multibody_contact_fem_with_penalty_scale(
+        &crate::fem_physics::MultiBodyContactInput {
+            body_a,
+            body_b,
+            contact_mode: config.contact_mode,
+            contact_normal_a_to_b: config.contact_normal_a_to_b,
+            contact_tolerance_mm: config.contact_tolerance_mm,
+            contact_area_mm2: config.contact_area_mm2,
+            bolt_pretension_n: config.bolt_pretension_n,
+            fixed_nodes_a,
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n,
+        },
+        config.penalty_scale,
+    )?;
+    let presolve = if let Some(ab) = snapshot.anchor_binding() {
+        PreSolveMultiPhysicsProof {
+            model_hash: Some(ab.model_hash().to_string()),
+            brep_solid_sha256: ab.brep_solid_sha256().to_string(),
+            geometry_mesh_sha256: ab.geometry_sha256().to_string(),
+            material_fingerprint_sha256: ab.material_sha256().to_string(),
+            tnp_registry_sha256: ab.tnp_registry_sha256().to_string(),
+            physics_config_sha256: physics_cfg_sha,
+            provenance_trust: Some(snapshot.aggregate_provenance_trust()),
+        }
+    } else {
+        PreSolveMultiPhysicsProof {
+            model_hash: Some(snapshot.composite_model_hash().to_string()),
+            brep_solid_sha256: snapshot.composite_brep_sha256().to_string(),
+            geometry_mesh_sha256: snapshot.composite_geometry_sha256().to_string(),
+            material_fingerprint_sha256: snapshot.composite_material_sha256().to_string(),
+            tnp_registry_sha256: snapshot.composite_tnp_sha256().to_string(),
+            physics_config_sha256: physics_cfg_sha,
+            provenance_trust: Some(snapshot.aggregate_provenance_trust()),
+        }
+    };
+    let payload_sha = compute_multibody_contact_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::MultibodyContact,
+        format!("Conformal Tet4 2-Body Contact (Gmsh, clmax={clmax_a:.1}/{clmax_b:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(Box::new(cert));
+    Ok(res)
+}
+
+/// Authoritative snapshot-bound N-body assembly contact FEM entry point binding ALL `N >= 2`
+/// participating CAD `BrepSolid`s, world poses/transforms, per-body `MeshProvenanceTrust`,
+/// materials, contact mode/friction/preload, discrete volume meshes & BCs, and solved outputs.
+pub fn run_nbody_contact_on_snapshot(
+    snapshot: &MultiBodyContactSnapshot,
+    config: &MultiBodyContactFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::NBodyContactResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let physics_cfg_sha = compute_contact_physics_config_fingerprint_v3(config, snapshot)?;
+    let force_mag = config.base.force_n[0]
+        .hypot(config.base.force_n[1])
+        .hypot(config.base.force_n[2]);
+    if !force_mag.is_finite() || force_mag > 1e12 {
+        return Err("N-body contact force_n magnitude must be finite and <= 1e12 N".into());
+    }
+
+    let mut bodies = Vec::with_capacity(snapshot.body_count());
+    let mut fixed_nodes = Vec::new();
+    let mut load_nodes = Vec::new();
+    let mut max_clmax = 0.0_f64;
+
+    for (idx, entry) in snapshot.bodies.iter().enumerate() {
+        if let Some(ref prov) = entry.tessellation_provenance {
+            prov.verify_against(&entry.solid, &entry.mesh)?;
+        }
+        let (mut nodes, tets, clmax) = build_conformal_tet4_for_multiphysics_ctx(
+            &entry.solid,
+            &entry.mass_props,
+            config.base.grid_resolution,
+            ctx,
+        )?;
+        max_clmax = max_clmax.max(clmax);
+        let apply_tf = !is_identity_transform_4x4(&entry.summary.world_transform_4x4);
+        if idx == config.fixed_body_index && !config.base.fixed_face_ids.is_empty() {
+            fixed_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &config.base.fixed_face_ids,
+                config.base.fixed_side,
+                clmax,
+            );
+        }
+        if idx == config.loaded_body_index && !config.base.load_face_ids.is_empty() {
+            load_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &config.base.load_face_ids,
+                config.base.load_side,
+                clmax,
+            );
+        }
+        if apply_tf {
+            for p in &mut nodes {
+                *p = apply_transform_4x4_to_point(*p, &entry.summary.world_transform_4x4);
+            }
+        }
+        if idx == config.fixed_body_index && config.base.fixed_face_ids.is_empty() {
+            fixed_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &[],
+                config.base.fixed_side,
+                clmax,
+            );
+        }
+        if idx == config.loaded_body_index && config.base.load_face_ids.is_empty() {
+            load_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &[],
+                config.base.load_side,
+                clmax,
+            );
+        }
+        let mat = entry.summary.material;
+        bodies.push(crate::fem_physics::ContactBodyMesh {
+            name: entry.summary.name.clone(),
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: mat.youngs_modulus_mpa(),
+            poissons_ratio: mat.poissons_ratio(),
+            yield_strength_mpa: mat.yield_strength_mpa(),
+        });
+    }
+    if config.fixed_body_index == config.loaded_body_index {
+        let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+        load_nodes.retain(|nid| !fixed_set.contains(nid));
+    }
+    if fixed_nodes.is_empty() || load_nodes.is_empty() {
+        return Err("N-body contact fixed or load boundary has no mesh nodes".into());
+    }
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.base.force_n[0] * inv_n,
+                    config.base.force_n[1] * inv_n,
+                    config.base.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    let volume_mesh_sha256 =
+        compute_multibody_volume_mesh_fingerprint_v3("Tet4-ContactN", &bodies)?;
+    let discrete_bc_sha256 = compute_multibody_contact_discrete_bc_fingerprint_v3(
+        config.contact_mode,
+        config.contact_normal_a_to_b,
+        config.contact_tolerance_mm,
+        config.contact_area_mm2,
+        config.bolt_pretension_n,
+        &config.interface_pretensions,
+        config.penalty_scale,
+        config.fixed_body_index,
+        config.loaded_body_index,
+        &fixed_nodes,
+        &nodal_forces_n,
+    )?;
+    let explicit_pret = if config.interface_pretensions.is_empty() {
+        None
+    } else {
+        Some(config.interface_pretensions.as_slice())
+    };
+    let mut res = crate::fem_physics::solve_nbody_contact_fem_with_options(
+        &crate::fem_physics::NBodyContactInput {
+            bodies,
+            contact_mode: config.contact_mode,
+            contact_tolerance_mm: config.contact_tolerance_mm,
+            fixed_body_index: config.fixed_body_index,
+            fixed_nodes,
+            fixed_dofs: vec![],
+            loaded_body_index: config.loaded_body_index,
+            nodal_forces_n,
+            bolt_pretension_n: config.bolt_pretension_n,
+        },
+        explicit_pret,
+        config.penalty_scale,
+    )?;
+    let presolve = if let Some(ab) = snapshot.anchor_binding() {
+        PreSolveMultiPhysicsProof {
+            model_hash: Some(ab.model_hash().to_string()),
+            brep_solid_sha256: ab.brep_solid_sha256().to_string(),
+            geometry_mesh_sha256: ab.geometry_sha256().to_string(),
+            material_fingerprint_sha256: ab.material_sha256().to_string(),
+            tnp_registry_sha256: ab.tnp_registry_sha256().to_string(),
+            physics_config_sha256: physics_cfg_sha,
+            provenance_trust: Some(snapshot.aggregate_provenance_trust()),
+        }
+    } else {
+        PreSolveMultiPhysicsProof {
+            model_hash: Some(snapshot.composite_model_hash().to_string()),
+            brep_solid_sha256: snapshot.composite_brep_sha256().to_string(),
+            geometry_mesh_sha256: snapshot.composite_geometry_sha256().to_string(),
+            material_fingerprint_sha256: snapshot.composite_material_sha256().to_string(),
+            tnp_registry_sha256: snapshot.composite_tnp_sha256().to_string(),
+            physics_config_sha256: physics_cfg_sha,
+            provenance_trust: Some(snapshot.aggregate_provenance_trust()),
+        }
+    };
+    let payload_sha = compute_nbody_contact_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::MultibodyContact,
+        format!(
+            "Conformal Tet4 N-Body Contact ({} bodies, Gmsh, clmax<={max_clmax:.1} mm)",
+            snapshot.body_count()
+        ),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(Box::new(cert));
+    Ok(res)
+}
+
+/// Runs live 3D multi-body assembly contact FEM (`Bonded`, `FrictionlessCompressionOnly`, or
+/// `FrictionalCompressionOnly` with optional bolt pretension clamping force) across two mating
+/// B-Rep solids (`solid_a` clamped on `config.fixed_side`, `solid_b` loaded on `config.load_side`).
+/// Unbound legacy entry point (`model_hash = None` — use [`run_multibody_contact_on_snapshot`]
+/// for snapshot-bound release evidence).
 #[allow(clippy::too_many_arguments)]
 pub fn run_multibody_contact_analysis(
     solid_a: &BrepSolid,
@@ -15028,8 +16957,55 @@ pub fn run_multibody_contact_analysis(
     })
 }
 
+/// Authoritative snapshot-bound 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM entry point
+/// sealing a Schema v3 [`MultiPhysicsIntegrityCertificate`] bound to `snapshot` and `config`.
+pub fn run_nlgeom_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &NlgeomFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::NlgeomResult, String> {
+    if config.base.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor NLGEOM-FEM-Solve: NlgeomFemConfig.base.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.base.material, snapshot.material
+        ));
+    }
+    if let Some(ref prov) = snapshot.tessellation_provenance {
+        prov.verify_against(&snapshot.solid, &snapshot.mesh)?;
+    }
+    run_nlgeom_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        snapshot.tessellation_provenance.as_deref(),
+        ctx,
+    )
+}
+
+/// Authoritative document-bound 3D `NLGEOM` FEM entry point capturing an immutable
+/// [`FemSolveSnapshot`] directly from `(doc, rebuild)` BEFORE meshing or solving.
+pub fn run_nlgeom_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &NlgeomFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::NlgeomResult, String> {
+    if config.base.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor NLGEOM-FEM-Solve: NlgeomFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.base.material, doc.material
+        ));
+    }
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_nlgeom_analysis_on_snapshot(&snapshot, config, ctx)
+}
+
 /// Runs live 3D large-deformation geometrically nonlinear (`NLGEOM`, Total-Lagrangian Green-Lagrange
-/// finite strain + stress-stiffening tangent) FEM on a B-Rep solid using Gmsh conformal `Tet4` meshing.
+/// finite strain + stress-stiffening tangent) FEM on a B-Rep solid using Gmsh conformal `Tet4` meshing
+/// (unbound call: `model_hash = None` — use [`run_nlgeom_analysis_on_snapshot`] for release evidence).
 pub fn run_nlgeom_analysis_with_context(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -15039,9 +17015,35 @@ pub fn run_nlgeom_analysis_with_context(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::NlgeomResult, String> {
+    let nl_cfg = NlgeomFemConfig::from_fem_config(config.clone(), num_load_steps.clamp(1, 24));
+    run_nlgeom_analysis_internal_bound(solid, mesh, mass_props, &nl_cfg, registry, None, None, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_nlgeom_analysis_internal_bound(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    nl_cfg: &NlgeomFemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::NlgeomResult, String> {
     ctx.check().map_err(|e| e.to_string())?;
-    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
-    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let physics_cfg_sha =
+        compute_nlgeom_physics_config_fingerprint_v3(nl_cfg, mesh, mass_props, registry)?;
+    let presolve = capture_presolve_multiphysics_proof(
+        solid,
+        mesh,
+        mass_props,
+        nl_cfg.base.material,
+        registry,
+        physics_cfg_sha,
+        binding,
+        explicit_provenance,
+    )?;
+    let resolved_cfg = resolve_fem_boundaries(&nl_cfg.base, mesh, registry)?;
     let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("NLGEOM force_n components must all be finite".into());
@@ -15093,16 +17095,46 @@ pub fn run_nlgeom_analysis_with_context(
             )
         })
         .collect();
-    crate::fem_physics::solve_nlgeom_fem(&crate::fem_physics::NlgeomInput {
-        nodes_mm: nodes,
-        tets,
-        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
-        poissons_ratio: config.material.poissons_ratio(),
-        fixed_nodes,
-        fixed_dofs: vec![],
-        nodal_forces_n,
-        num_load_steps: num_load_steps.clamp(1, 24),
-    })
+    let e_mpa = config.material.youngs_modulus_mpa();
+    let nu = config.material.poissons_ratio();
+    let eff_steps = nl_cfg.num_load_steps.clamp(1, 24);
+    let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("Tet4-NLGEOM", &nodes, &tets)?;
+    let discrete_bc_sha256 = compute_nlgeom_discrete_bc_fingerprint_v3(
+        nodes.len() * 3,
+        &fixed_nodes,
+        &[],
+        &nodal_forces_n,
+        e_mpa,
+        nu,
+        eff_steps,
+        nl_cfg.convergence_rel_tol,
+    )?;
+    let mut res = crate::fem_physics::solve_nlgeom_fem_with_tol(
+        &crate::fem_physics::NlgeomInput {
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            fixed_nodes,
+            fixed_dofs: vec![],
+            nodal_forces_n,
+            num_load_steps: eff_steps,
+        },
+        nl_cfg.convergence_rel_tol,
+    )?;
+    let payload_sha = compute_nlgeom_result_payload_sha256(&res)?;
+    let cert = seal_multiphysics_certificate(
+        MultiPhysicsSolverKind::Nlgeom,
+        format!("Conformal Tet4 NLGEOM Total-Lagrangian (Gmsh, clmax={clmax:.1} mm)"),
+        presolve,
+        Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        }),
+        payload_sha,
+    )?;
+    res.integrity = Some(Box::new(cert));
+    Ok(res)
 }
 
 /// Runs live automatic N-body assembly contact FEM across all built parts of an
@@ -15291,8 +17323,9 @@ pub fn wrap_exploratory_multiphysics_result<T: Serialize>(
     })
 }
 
-/// Runs J2 elastoplastic FEM on a [`FemSolveSnapshot`] and returns an explicitly non-release-grade
-/// [`ExploratoryMultiPhysicsResult`] (`release_grade = false`, `ExploratoryNotReleaseBound`).
+/// Runs J2 elastoplastic FEM on a [`FemSolveSnapshot`] in explicit non-release-grade exploratory
+/// screening mode (`release_grade = false`, `ExploratoryNotReleaseBound`). Prefer
+/// [`run_elastoplastic_analysis_on_snapshot`] for release-bindable Schema v3 evidence.
 pub fn run_elastoplastic_exploratory_on_snapshot(
     snapshot: &FemSolveSnapshot,
     config: &FemConfig,
@@ -15321,7 +17354,7 @@ pub fn run_elastoplastic_exploratory_on_snapshot(
         config.material, config.grid_resolution, config.force_n
     );
     wrap_exploratory_multiphysics_result(
-        MultiPhysicsSolverKind::Elastoplastic,
+        MultiPhysicsSolverKind::ExploratoryScreening,
         "Conformal Tet4 Elastoplastic J2 (Exploratory)",
         res,
         Some(&snapshot.binding),
@@ -15329,8 +17362,9 @@ pub fn run_elastoplastic_exploratory_on_snapshot(
     )
 }
 
-/// Runs geometrically nonlinear `NLGEOM` FEM on a [`FemSolveSnapshot`] and returns an explicitly
-/// non-release-grade [`ExploratoryMultiPhysicsResult`] (`release_grade = false`, `ExploratoryNotReleaseBound`).
+/// Runs geometrically nonlinear `NLGEOM` FEM on a [`FemSolveSnapshot`] in explicit non-release-grade
+/// exploratory screening mode (`release_grade = false`, `ExploratoryNotReleaseBound`). Prefer
+/// [`run_nlgeom_analysis_on_snapshot`] for release-bindable Schema v3 evidence.
 pub fn run_nlgeom_exploratory_on_snapshot(
     snapshot: &FemSolveSnapshot,
     config: &FemConfig,
@@ -15357,7 +17391,7 @@ pub fn run_nlgeom_exploratory_on_snapshot(
         config.material, config.grid_resolution, config.force_n
     );
     wrap_exploratory_multiphysics_result(
-        MultiPhysicsSolverKind::Nlgeom,
+        MultiPhysicsSolverKind::ExploratoryScreening,
         "Conformal Tet4 NLGEOM Total-Lagrangian (Exploratory)",
         res,
         Some(&snapshot.binding),

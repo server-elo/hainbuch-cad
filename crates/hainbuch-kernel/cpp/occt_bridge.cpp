@@ -904,6 +904,182 @@ static void apply_shape_fix_budget(const Handle(FixTool)& tool, const ShapeFixBu
     tool->SetMaxTolerance(b.max_tol_mm);
 }
 
+static gp_Pnt shape_bbox_center_safe(const TopoDS_Shape& s) {
+    if (s.IsNull()) {
+        return gp_Pnt(0.0, 0.0, 0.0);
+    }
+    Bnd_Box bb;
+    BRepBndLib::Add(s, bb, Standard_False);
+    if (!bb.IsVoid()) {
+        double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+        bb.Get(x0, y0, z0, x1, y1, z1);
+        const double cx = 0.5 * (x0 + x1);
+        const double cy = 0.5 * (y0 + y1);
+        const double cz = 0.5 * (z0 + z1);
+        if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+            return gp_Pnt(cx, cy, cz);
+        }
+    }
+    return gp_Pnt(0.0, 0.0, 0.0);
+}
+
+// Computes an integer-snapped floating-origin shift vector `out_shift` (mm) whenever the
+// combined bounding box sits far from the world origin (`> 1000 mm` and `> 2 * diagonal`),
+// preventing IEEE-754 O(||P||^2) cancellation inside OCCT's quadratic surface intersector
+// (`IntPatch` / `IntAna_IntQuadQuad` / `BOPAlgo_PaveFiller`) at large world coordinates.
+static bool compute_floating_origin_shift(
+    const TopoDS_Shape& a,
+    const TopoDS_Shape* b_single,
+    const TopTools_ListOfShape* b_list,
+    gp_Vec& out_shift) {
+    Bnd_Box bb;
+    if (!a.IsNull()) {
+        BRepBndLib::Add(a, bb, Standard_False);
+    }
+    if (b_single != nullptr && !b_single->IsNull()) {
+        BRepBndLib::Add(*b_single, bb, Standard_False);
+    }
+    if (b_list != nullptr) {
+        for (TopTools_ListOfShape::Iterator it(*b_list); it.More(); it.Next()) {
+            if (!it.Value().IsNull()) {
+                BRepBndLib::Add(it.Value(), bb, Standard_False);
+            }
+        }
+    }
+    if (bb.IsVoid()) {
+        return false;
+    }
+    double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+    bb.Get(x0, y0, z0, x1, y1, z1);
+    if (!std::isfinite(x0) || !std::isfinite(x1) ||
+        !std::isfinite(y0) || !std::isfinite(y1) ||
+        !std::isfinite(z0) || !std::isfinite(z1)) {
+        return false;
+    }
+    const double cx = 0.5 * (x0 + x1);
+    const double cy = 0.5 * (y0 + y1);
+    const double cz = 0.5 * (z0 + z1);
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    const double dz = z1 - z0;
+    const double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const double dist = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (!std::isfinite(dist) || !std::isfinite(diag)) {
+        return false;
+    }
+    if (dist <= 1000.0 || dist <= 2.0 * std::max(diag, 1.0)) {
+        return false;
+    }
+    // Snap to exact integer mm so `-shift` followed by `+shift` is exact in IEEE-754 f64.
+    out_shift = gp_Vec(std::round(cx), std::round(cy), std::round(cz));
+    return out_shift.Magnitude() > 1000.0;
+}
+
+static TopoDS_Shape translate_shape_exact(
+    const TopoDS_Shape& src,
+    const gp_Vec& delta,
+    std::vector<uint32_t>* out_src_to_dst_face_ids = nullptr) {
+    gp_Trsf tr;
+    tr.SetTranslation(delta);
+    BRepBuilderAPI_Transform xform(src, tr, Standard_True);
+    if (!xform.IsDone() || xform.Shape().IsNull()) {
+        throw std::runtime_error("E_OPERATION_FAILED|Floating-origin BRepBuilderAPI_Transform failed");
+    }
+    TopoDS_Shape out = xform.Shape();
+    if (out_src_to_dst_face_ids != nullptr) {
+        TopTools_IndexedMapOfShape in_faces, out_faces;
+        TopExp::MapShapes(src, TopAbs_FACE, in_faces);
+        TopExp::MapShapes(out, TopAbs_FACE, out_faces);
+        out_src_to_dst_face_ids->assign(static_cast<size_t>(in_faces.Extent()) + 1, 0);
+        for (int i = 1; i <= in_faces.Extent(); ++i) {
+            const TopTools_ListOfShape& mods = xform.Modified(in_faces(i));
+            int oid = 0;
+            for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                int idx = out_faces.FindIndex(it.Value());
+                if (idx >= 1) {
+                    oid = idx;
+                    break;
+                }
+            }
+            if (oid == 0) {
+                oid = out_faces.FindIndex(in_faces(i));
+            }
+            if (oid == 0 && in_faces.Extent() == out_faces.Extent()) {
+                oid = i;
+            }
+            (*out_src_to_dst_face_ids)[static_cast<size_t>(i)] = static_cast<uint32_t>(oid);
+        }
+    }
+    return out;
+}
+
+static std::vector<uint32_t> invert_face_id_map(
+    const std::vector<uint32_t>& src_to_dst,
+    size_t dst_face_count) {
+    std::vector<uint32_t> inv(dst_face_count + 1, 0);
+    for (size_t src_id = 1; src_id < src_to_dst.size(); ++src_id) {
+        const uint32_t dst_id = src_to_dst[src_id];
+        if (dst_id >= 1 && dst_id <= dst_face_count) {
+            inv[dst_id] = static_cast<uint32_t>(src_id);
+        }
+    }
+    return inv;
+}
+
+static void remap_handle_after_floating_origin(
+    ShapeHandle& res,
+    const TopoDS_Shape& world_shape,
+    const std::vector<uint32_t>& res_to_world,
+    const std::vector<uint32_t>& local_a_to_orig_a,
+    const std::vector<uint32_t>& local_b_to_orig_b) {
+    res.shape = world_shape;
+    std::vector<FaceHistoryRecordCpp> remapped_hist;
+    remapped_hist.reserve(res.face_history.size());
+    for (const auto& entry : res.face_history) {
+        if (entry.out_face_id == 0 || entry.out_face_id >= res_to_world.size()) {
+            continue;
+        }
+        const uint32_t w_out = res_to_world[entry.out_face_id];
+        if (w_out == 0) {
+            continue;
+        }
+        uint32_t orig_src = entry.source_id;
+        if (entry.role == 7) {
+            if (entry.source_id == 0 || entry.source_id >= local_a_to_orig_a.size() ||
+                local_a_to_orig_a[entry.source_id] == 0) {
+                continue;
+            }
+            orig_src = local_a_to_orig_a[entry.source_id];
+        } else if (entry.role == 8) {
+            if (entry.source_id == 0 || entry.source_id >= local_b_to_orig_b.size() ||
+                local_b_to_orig_b[entry.source_id] == 0) {
+                continue;
+            }
+            orig_src = local_b_to_orig_b[entry.source_id];
+        }
+        remapped_hist.push_back({w_out, entry.role, orig_src, entry.split_index});
+    }
+    res.face_history = std::move(remapped_hist);
+
+    std::vector<uint32_t> remapped_del_a;
+    remapped_del_a.reserve(res.deleted_a_faces.size());
+    for (uint32_t lid : res.deleted_a_faces) {
+        if (lid >= 1 && lid < local_a_to_orig_a.size() && local_a_to_orig_a[lid] != 0) {
+            remapped_del_a.push_back(local_a_to_orig_a[lid]);
+        }
+    }
+    res.deleted_a_faces = std::move(remapped_del_a);
+
+    std::vector<uint32_t> remapped_del_b;
+    remapped_del_b.reserve(res.deleted_b_faces.size());
+    for (uint32_t lid : res.deleted_b_faces) {
+        if (lid >= 1 && lid < local_b_to_orig_b.size() && local_b_to_orig_b[lid] != 0) {
+            remapped_del_b.push_back(local_b_to_orig_b[lid]);
+        }
+    }
+    res.deleted_b_faces = std::move(remapped_del_b);
+}
+
 struct ShapePreservationSnapshotCpp {
     int solid_count = 0;
     bool all_solids_positive = true;
@@ -926,9 +1102,10 @@ static ShapePreservationSnapshotCpp capture_preservation_snapshot(
         snap.all_solids_positive = false;
         return snap;
     }
+    const gp_Pnt ref_pt = shape_bbox_center_safe(shape);
     for (TopExp_Explorer exp(shape, TopAbs_SOLID); exp.More(); exp.Next()) {
         snap.solid_count++;
-        GProp_GProps sp;
+        GProp_GProps sp(ref_pt);
         BRepGProp::VolumeProperties(exp.Current(), sp);
         const double sv = sp.Mass();
         if (!std::isfinite(sv)) {
@@ -1115,11 +1292,12 @@ static std::unique_ptr<ShapeHandle> finalize_solid(
             }
         }
 
+        const gp_Pnt vol_ref = shape_bbox_center_safe(s);
         int num_solids = 0;
         int neg_solids = 0;
         for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
             num_solids++;
-            GProp_GProps sp;
+            GProp_GProps sp(vol_ref);
             BRepGProp::VolumeProperties(exp.Current(), sp);
             if (std::isfinite(sp.Mass()) && sp.Mass() < -1e-6) {
                 neg_solids++;
@@ -1129,7 +1307,7 @@ static std::unique_ptr<ShapeHandle> finalize_solid(
             throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": kein Volumenkörper");
         }
 
-        GProp_GProps vprops;
+        GProp_GProps vprops(vol_ref);
         BRepGProp::VolumeProperties(s, vprops);
         if (neg_solids > 0) {
             const ShapeFixBudgetCpp orient_budget = compute_shape_fix_budget_for_shape(s);
@@ -3327,10 +3505,37 @@ template <typename Op>
 static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     const TopoDS_Shape& a,
     const TopoDS_Shape& b,
-    const char* op_name) {
+    const char* op_name,
+    bool allow_floating_origin = true) {
     occt_throw_if_cancelled(op_name);
     if (a.IsNull() || b.IsNull()) {
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
+    }
+
+    gp_Vec fo_shift;
+    if (allow_floating_origin && compute_floating_origin_shift(a, &b, nullptr, fo_shift)) {
+        std::vector<uint32_t> a_to_local, b_to_local;
+        TopoDS_Shape local_a = translate_shape_exact(a, -fo_shift, &a_to_local);
+        TopoDS_Shape local_b = translate_shape_exact(b, -fo_shift, &b_to_local);
+        TopTools_IndexedMapOfShape la_faces, lb_faces;
+        TopExp::MapShapes(local_a, TopAbs_FACE, la_faces);
+        TopExp::MapShapes(local_b, TopAbs_FACE, lb_faces);
+        std::vector<uint32_t> local_a_to_orig =
+            invert_face_id_map(a_to_local, static_cast<size_t>(la_faces.Extent()));
+        std::vector<uint32_t> local_b_to_orig =
+            invert_face_id_map(b_to_local, static_cast<size_t>(lb_faces.Extent()));
+
+        auto local_res = run_boolean_with_healing<Op>(local_a, local_b, op_name, false);
+        std::vector<uint32_t> res_to_world;
+        TopoDS_Shape world_shape = translate_shape_exact(local_res->shape, fo_shift, &res_to_world);
+        if (!BRepCheck_Analyzer(world_shape).IsValid()) {
+            throw std::runtime_error(
+                std::string("E_INVALID_SHAPE|") + op_name +
+                ": Rücktransformation aus lokalem Floating-Origin-Koordinatensystem ergab ungültige B-Rep");
+        }
+        remap_handle_after_floating_origin(
+            *local_res, world_shape, res_to_world, local_a_to_orig, local_b_to_orig);
+        return local_res;
     }
 
     const GeometryTolerancePolicyCpp policy = compute_geometry_tolerance_policy(a, &b, nullptr);
@@ -3448,7 +3653,8 @@ template <typename Op>
 static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
     const TopoDS_Shape& base,
     const TopTools_ListOfShape& tool_list,
-    const char* op_name) {
+    const char* op_name,
+    bool allow_floating_origin = true) {
     occt_throw_if_cancelled(op_name);
     if (base.IsNull()) {
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
@@ -3457,6 +3663,71 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         auto res = finalize_solid(base, op_name);
         attach_identity_history(*res);
         return res;
+    }
+
+    gp_Vec fo_shift;
+    if (allow_floating_origin && compute_floating_origin_shift(base, nullptr, &tool_list, fo_shift)) {
+        std::vector<uint32_t> base_to_local;
+        TopoDS_Shape local_base = translate_shape_exact(base, -fo_shift, &base_to_local);
+        TopTools_IndexedMapOfShape lb_faces;
+        TopExp::MapShapes(local_base, TopAbs_FACE, lb_faces);
+        std::vector<uint32_t> local_base_to_orig =
+            invert_face_id_map(base_to_local, static_cast<size_t>(lb_faces.Extent()));
+
+        TopTools_ListOfShape local_tools;
+        TopoDS_Compound orig_b_comp, local_b_comp;
+        BRep_Builder bb;
+        bb.MakeCompound(orig_b_comp);
+        bb.MakeCompound(local_b_comp);
+        std::vector<std::tuple<TopoDS_Shape, TopoDS_Shape, std::vector<uint32_t>>> tool_maps;
+        for (TopTools_ListOfShape::Iterator it(tool_list); it.More(); it.Next()) {
+            if (!it.Value().IsNull()) {
+                std::vector<uint32_t> t_to_local;
+                TopoDS_Shape lt = translate_shape_exact(it.Value(), -fo_shift, &t_to_local);
+                local_tools.Append(lt);
+                bb.Add(orig_b_comp, it.Value());
+                bb.Add(local_b_comp, lt);
+                tool_maps.emplace_back(it.Value(), lt, std::move(t_to_local));
+            }
+        }
+        TopTools_IndexedMapOfShape orig_b_faces, local_b_faces;
+        TopExp::MapShapes(orig_b_comp, TopAbs_FACE, orig_b_faces);
+        TopExp::MapShapes(local_b_comp, TopAbs_FACE, local_b_faces);
+        std::vector<uint32_t> local_b_to_orig(static_cast<size_t>(local_b_faces.Extent()) + 1, 0);
+        for (const auto& entry : tool_maps) {
+            const TopoDS_Shape& ot = std::get<0>(entry);
+            const TopoDS_Shape& lt = std::get<1>(entry);
+            const std::vector<uint32_t>& t_to_local = std::get<2>(entry);
+            TopTools_IndexedMapOfShape ot_faces, lt_faces;
+            TopExp::MapShapes(ot, TopAbs_FACE, ot_faces);
+            TopExp::MapShapes(lt, TopAbs_FACE, lt_faces);
+            for (int fi = 1; fi <= ot_faces.Extent(); ++fi) {
+                const uint32_t l_idx = (static_cast<size_t>(fi) < t_to_local.size())
+                    ? t_to_local[static_cast<size_t>(fi)]
+                    : 0;
+                if (l_idx >= 1 && static_cast<int>(l_idx) <= lt_faces.Extent()) {
+                    const int comp_orig_id = orig_b_faces.FindIndex(ot_faces(fi));
+                    const int comp_local_id = local_b_faces.FindIndex(lt_faces(static_cast<int>(l_idx)));
+                    if (comp_orig_id >= 1 && comp_local_id >= 1 &&
+                        static_cast<size_t>(comp_local_id) < local_b_to_orig.size()) {
+                        local_b_to_orig[static_cast<size_t>(comp_local_id)] =
+                            static_cast<uint32_t>(comp_orig_id);
+                    }
+                }
+            }
+        }
+
+        auto local_res = run_batch_boolean_with_healing<Op>(local_base, local_tools, op_name, false);
+        std::vector<uint32_t> res_to_world;
+        TopoDS_Shape world_shape = translate_shape_exact(local_res->shape, fo_shift, &res_to_world);
+        if (!BRepCheck_Analyzer(world_shape).IsValid()) {
+            throw std::runtime_error(
+                std::string("E_INVALID_SHAPE|") + op_name +
+                ": Rücktransformation aus lokalem Floating-Origin-Koordinatensystem ergab ungültige B-Rep");
+        }
+        remap_handle_after_floating_origin(
+            *local_res, world_shape, res_to_world, local_base_to_orig, local_b_to_orig);
+        return local_res;
     }
 
     const GeometryTolerancePolicyCpp policy = compute_geometry_tolerance_policy(base, nullptr, &tool_list);
@@ -3714,7 +3985,7 @@ static bool has_any_solid(const TopoDS_Shape& s) {
 
 static double shape_volume(const TopoDS_Shape& s) {
     if (s.IsNull()) return 0.0;
-    GProp_GProps props;
+    GProp_GProps props(shape_bbox_center_safe(s));
     BRepGProp::VolumeProperties(s, props);
     return std::isfinite(props.Mass()) ? props.Mass() : 0.0;
 }
@@ -11341,20 +11612,41 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
     }
 }
 
+// Clears purely transient OCCT runtime TShape flags (`Checked` and `Modified`) on a
+// standalone deep-copied shape before canonical ASCII B-Rep serialization so `export_brep_ascii`
+// and `canonical_brep_sha256` remain strictly invariant to read-only `tessellate()`,
+// `BRepTools::Clean()`, `BRepCheck_Analyzer`, and incremental `RebuildCache` reuse.
+static void canonicalize_transient_tshape_flags(TopoDS_Shape& s) {
+    if (s.IsNull()) {
+        return;
+    }
+    const Handle(TopoDS_TShape)& ts = s.TShape();
+    if (!ts.IsNull()) {
+        ts->Checked(Standard_False);
+        ts->Modified(Standard_False);
+    }
+    for (TopoDS_Iterator it(s, Standard_False, Standard_False); it.More(); it.Next()) {
+        TopoDS_Shape child = it.Value();
+        canonicalize_transient_tshape_flags(child);
+    }
+}
+
 rust::String export_brep_ascii(const ShapeHandle& shape) {
     OcctScopedLock lock(g_occt_kernel_mutex, "ExportBREPAscii");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
     }
     try {
-        // Deep-copy & strip transient display triangulations so the analytical B-Rep serialization
-        // depends strictly on exact geometry & topology, independent of tessellation deflection.
+        // Deep-copy & strip transient display triangulations and transient runtime TShape flags
+        // so the analytical B-Rep serialization depends strictly on exact geometry & topology,
+        // independent of tessellation deflection, read-only audits, or cache reuse history.
         BRepBuilderAPI_Copy copier(shape.shape, true, false);
         if (!copier.IsDone() || copier.Shape().IsNull()) {
             throw std::runtime_error("E_IO|OCCT BREP ASCII copy failed");
         }
         TopoDS_Shape clean = copier.Shape();
         BRepTools::Clean(clean);
+        canonicalize_transient_tshape_flags(clean);
         std::ostringstream oss;
         oss.imbue(std::locale::classic());
         BRepTools::Write(clean, oss);
@@ -11477,19 +11769,27 @@ CollisionResult check_collision(
             return res;
         }
         try {
-            BRepExtrema_DistShapeShape dist(a.shape, b.shape);
+            gp_Vec fo_shift(0.0, 0.0, 0.0);
+            const bool use_fo = compute_floating_origin_shift(a.shape, &b.shape, nullptr, fo_shift);
+            const TopoDS_Shape work_a = use_fo ? translate_shape_exact(a.shape, -fo_shift) : a.shape;
+            const TopoDS_Shape work_b = use_fo ? translate_shape_exact(b.shape, -fo_shift) : b.shape;
+            const double sx = use_fo ? fo_shift.X() : 0.0;
+            const double sy = use_fo ? fo_shift.Y() : 0.0;
+            const double sz = use_fo ? fo_shift.Z() : 0.0;
+
+            BRepExtrema_DistShapeShape dist(work_a, work_b);
             if (dist.IsDone() && dist.NbSolution() > 0) {
                 res.min_distance_mm = dist.Value();
                 gp_Pnt pa = dist.PointOnShape1(1);
                 gp_Pnt pb = dist.PointOnShape2(1);
-                res.pa_x = pa.X(); res.pa_y = pa.Y(); res.pa_z = pa.Z();
-                res.pb_x = pb.X(); res.pb_y = pb.Y(); res.pb_z = pb.Z();
+                res.pa_x = pa.X() + sx; res.pa_y = pa.Y() + sy; res.pa_z = pa.Z() + sz;
+                res.pb_x = pb.X() + sx; res.pb_y = pb.Y() + sy; res.pb_z = pb.Z() + sz;
             }
             if (res.min_distance_mm < 1e-2) {
                 TopoDS_Shape common_shape;
                 if (run_single_boolean_nondestructive<BRepAlgoAPI_Common>(
-                        a.shape, b.shape, 1e-5, common_shape)) {
-                    GProp_GProps vprops;
+                        work_a, work_b, 1e-5, common_shape)) {
+                    GProp_GProps vprops(shape_bbox_center_safe(common_shape));
                     BRepGProp::VolumeProperties(common_shape, vprops);
                     double vol = std::isfinite(vprops.Mass()) ? std::abs(vprops.Mass()) : 0.0;
                     if (vol > 1e-2) {
@@ -11497,8 +11797,8 @@ CollisionResult check_collision(
                         res.interference_volume_mm3 = vol;
                         res.min_distance_mm = 0.0;
                         gp_Pnt com = vprops.CentreOfMass();
-                        res.pa_x = com.X(); res.pa_y = com.Y(); res.pa_z = com.Z();
-                        res.pb_x = com.X(); res.pb_y = com.Y(); res.pb_z = com.Z();
+                        res.pa_x = com.X() + sx; res.pa_y = com.Y() + sy; res.pa_z = com.Z() + sz;
+                        res.pb_x = com.X() + sx; res.pb_y = com.Y() + sy; res.pb_z = com.Z() + sz;
                     }
                 }
             }

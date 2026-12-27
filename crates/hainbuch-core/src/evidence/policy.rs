@@ -62,6 +62,15 @@ pub struct ValidationPolicy {
     /// Require an attached, integrity-verified `NODE_BUCKLING_FEM` node (`MultiPhysicsIntegrityCertificate`).
     #[serde(default)]
     pub require_verified_buckling_fem: bool,
+    /// Require an attached, integrity-verified `NODE_ELASTOPLASTIC_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_elastoplastic_fem: bool,
+    /// Require an attached, integrity-verified `NODE_CONTACT_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_contact_fem: bool,
+    /// Require an attached, integrity-verified `NODE_NLGEOM_FEM` node (`MultiPhysicsIntegrityCertificate`).
+    #[serde(default)]
+    pub require_verified_nlgeom_fem: bool,
 }
 
 impl ValidationPolicy {
@@ -87,6 +96,9 @@ impl ValidationPolicy {
             require_verified_thermomechanical_fem: false,
             require_verified_modal_fem: false,
             require_verified_buckling_fem: false,
+            require_verified_elastoplastic_fem: false,
+            require_verified_contact_fem: false,
+            require_verified_nlgeom_fem: false,
         }
     }
 
@@ -112,6 +124,9 @@ impl ValidationPolicy {
             require_verified_thermomechanical_fem: false,
             require_verified_modal_fem: false,
             require_verified_buckling_fem: false,
+            require_verified_elastoplastic_fem: false,
+            require_verified_contact_fem: false,
+            require_verified_nlgeom_fem: false,
         }
     }
 
@@ -147,6 +162,9 @@ impl ValidationPolicy {
             require_verified_thermomechanical_fem: false,
             require_verified_modal_fem: false,
             require_verified_buckling_fem: false,
+            require_verified_elastoplastic_fem: false,
+            require_verified_contact_fem: false,
+            require_verified_nlgeom_fem: false,
         }
     }
 
@@ -183,6 +201,9 @@ impl ValidationPolicy {
             require_verified_thermomechanical_fem: false,
             require_verified_modal_fem: false,
             require_verified_buckling_fem: false,
+            require_verified_elastoplastic_fem: false,
+            require_verified_contact_fem: false,
+            require_verified_nlgeom_fem: false,
         }
     }
 
@@ -219,6 +240,9 @@ impl ValidationPolicy {
             require_verified_thermomechanical_fem: false,
             require_verified_modal_fem: false,
             require_verified_buckling_fem: false,
+            require_verified_elastoplastic_fem: false,
+            require_verified_contact_fem: false,
+            require_verified_nlgeom_fem: false,
         }
     }
 }

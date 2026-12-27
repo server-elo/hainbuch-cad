@@ -822,7 +822,27 @@ fn multiphysics_v3_negative_gates_fail_closed_across_solve_attach_and_release() 
         "Lab-signed Pillar-3 calibrated physical test SHOULD satisfy PhysicallyValidated policy"
     );
 
-    // --- NEGATIVE 9: Exploratory-only solvers (`Elastoplastic`, `Nlgeom`, `MultibodyContact`) ---
+    // --- NEGATIVE 9: Exploratory-only wrapper & `ExploratoryScreening` classification ---
+    // Note: `Elastoplastic`, `Nlgeom`, and `MultibodyContact` now have full Schema v3 snapshot &
+    // evidence-graph binding (`ReleaseBindable`); explicit exploratory wrappers (`run_*_exploratory_*`
+    // / `MultiPhysicsSolverKind::ExploratoryScreening`) MUST still be fail-closed rejected!
+    assert_eq!(
+        MultiPhysicsSolverKind::Elastoplastic.release_classification(),
+        MultiPhysicsReleaseClassification::ReleaseBindable
+    );
+    assert_eq!(
+        MultiPhysicsSolverKind::Nlgeom.release_classification(),
+        MultiPhysicsReleaseClassification::ReleaseBindable
+    );
+    assert_eq!(
+        MultiPhysicsSolverKind::MultibodyContact.release_classification(),
+        MultiPhysicsReleaseClassification::ReleaseBindable
+    );
+    assert_eq!(
+        MultiPhysicsSolverKind::ExploratoryScreening.release_classification(),
+        MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+    );
+
     let ep_wrapped = run_elastoplastic_exploratory_on_snapshot(
         &snap_a,
         &base_cfg,
@@ -855,18 +875,26 @@ fn multiphysics_v3_negative_gates_fail_closed_across_solve_attach_and_release() 
     let dummy_contact = MultiBodyContactResult {
         total_candidate_pairs: 4,
         active_contact_pairs: 4,
+        open_contact_pairs: 0,
         active_set_iterations: 1,
         converged: true,
         transmitted_normal_force_n: 1_000.0,
         transmitted_tangential_force_n: 0.0,
         sliding_contact_pairs: 0,
         mean_contact_pressure_mpa: 10.0,
+        max_contact_pressure_mpa: 10.0,
         max_displacement_mm: 0.001,
         max_von_mises_mpa: 15.0,
         dof_count: 120,
+        equilibrium_error_rel: 1e-8,
+        solver_residual_rel: 1e-8,
+        max_coulomb_violation_n: 0.0,
+        max_tension_contact_force_n: 0.0,
+        strain_energy_mj: 0.5,
+        integrity: None,
     };
     let contact_wrapped = wrap_exploratory_multiphysics_result(
-        MultiPhysicsSolverKind::MultibodyContact,
+        MultiPhysicsSolverKind::ExploratoryScreening,
         "Conformal Tet4 Contact (Exploratory)",
         dummy_contact,
         Some(&binding_a),

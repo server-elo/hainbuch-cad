@@ -7777,7 +7777,7 @@ impl eframe::App for HainbuchCadApp {
                 if asm_act == AssemblyUiAction::OpenCalculixLabFromAssembly {
                     self.workspaces.calculix_lab.infer_from_assembly(
                         &self.workspaces.assembly.assembly,
-                        self.workspaces.assembly.assembly_out.as_ref(),
+                        self.workspaces.assembly.assembly_out(),
                     );
                     self.center_mode = CenterMode::CalculixLab;
                     self.ribbon_tab = RibbonTab::Engineering;
@@ -8176,7 +8176,7 @@ impl eframe::App for HainbuchCadApp {
                 let asm_ctx =
                     (!self.workspaces.assembly.assembly.components.is_empty()).then_some((
                         &self.workspaces.assembly.assembly,
-                        self.workspaces.assembly.assembly_out.as_ref(),
+                        self.workspaces.assembly.assembly_out(),
                     ));
                 let mut ccx_act = CalculixLabAction::None;
                 egui::CentralPanel::default().show(ctx, |ui| {

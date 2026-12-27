@@ -164,12 +164,13 @@ pub mod policy;
 
 pub use calibration::*;
 use compute::{
-    balancing_solver_identity, build_buckling_fem_evidence, build_modal_fem_evidence,
-    build_structural_fem_evidence, build_thermal_fem_evidence, build_thermomechanical_fem_evidence,
-    clamping_solver_identity, compute_balancing_evidence, compute_clamping_evidence,
-    compute_monte_carlo_evidence, compute_rotordynamics_evidence, compute_wall_thickness_evidence,
-    monte_carlo_solver_identity, release_gate_solver_identity, rotordynamics_solver_identity,
-    wall_thickness_solver_identity,
+    balancing_solver_identity, build_buckling_fem_evidence, build_elastoplastic_fem_evidence,
+    build_modal_fem_evidence, build_multibody_contact_fem_evidence,
+    build_nbody_contact_fem_evidence, build_nlgeom_fem_evidence, build_structural_fem_evidence,
+    build_thermal_fem_evidence, build_thermomechanical_fem_evidence, clamping_solver_identity,
+    compute_balancing_evidence, compute_clamping_evidence, compute_monte_carlo_evidence,
+    compute_rotordynamics_evidence, compute_wall_thickness_evidence, monte_carlo_solver_identity,
+    release_gate_solver_identity, rotordynamics_solver_identity, wall_thickness_solver_identity,
 };
 pub use policy::*;
 
@@ -302,6 +303,14 @@ pub struct EvidenceArtifactStore {
     pub modal_fem: Option<EngineeringEvidence<crate::fem::ModalAnalysisResult>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckling_fem: Option<EngineeringEvidence<crate::fem_physics::BucklingAnalysisResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastoplastic_fem: Option<EngineeringEvidence<crate::fem_physics::ElastoplasticResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_fem: Option<EngineeringEvidence<crate::fem_physics::MultiBodyContactResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbody_contact_fem: Option<EngineeringEvidence<crate::fem_physics::NBodyContactResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nlgeom_fem: Option<EngineeringEvidence<crate::fem_physics::NlgeomResult>>,
     /// Diagnostic-only slot: any presence ALWAYS triggers fail-closed `MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploratory_multiphysics_fem:
@@ -375,6 +384,22 @@ pub struct EngineeringEvidenceGraph {
     pub expected_buckling_fem_config: Option<crate::fem::BucklingFemConfig>,
     #[serde(default)]
     pub expected_buckling_fem_config_sha256: String,
+    /// Authoritative expected 3D J2 elastoplastic FEM configuration and its Schema v3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_elastoplastic_fem_config: Option<crate::fem::ElastoplasticFemConfig>,
+    #[serde(default)]
+    pub expected_elastoplastic_fem_config_sha256: String,
+    /// Authoritative expected 2-/N-body frictional contact FEM configuration and its Schema v3 digest
+    /// (binding ALL participating CAD B-Reps, world poses, materials, provenance trust & contact params).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_contact_fem_config: Option<crate::fem::MultiBodyContactFemConfig>,
+    #[serde(default)]
+    pub expected_contact_fem_config_sha256: String,
+    /// Authoritative expected 3D Total-Lagrangian NLGEOM FEM configuration and its Schema v3 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_nlgeom_fem_config: Option<crate::fem::NlgeomFemConfig>,
+    #[serde(default)]
+    pub expected_nlgeom_fem_config_sha256: String,
     pub artifacts: EvidenceArtifactStore,
 }
 
@@ -395,6 +420,9 @@ pub const NODE_THERMAL_FEM: &str = "analysis.thermal_fem";
 pub const NODE_THERMOMECHANICAL_FEM: &str = "analysis.thermomechanical_fem";
 pub const NODE_MODAL_FEM: &str = "analysis.modal_fem";
 pub const NODE_BUCKLING_FEM: &str = "analysis.buckling_fem";
+pub const NODE_ELASTOPLASTIC_FEM: &str = "analysis.elastoplastic_fem";
+pub const NODE_CONTACT_FEM: &str = "analysis.contact_fem";
+pub const NODE_NLGEOM_FEM: &str = "analysis.nlgeom_fem";
 pub const NODE_EXPLORATORY_MULTIPHYSICS_FEM: &str = "analysis.exploratory_multiphysics_fem";
 pub const NODE_RELEASE_GATE: &str = "gate.workholding_release";
 
@@ -833,6 +861,23 @@ fn compute_live_artifact_manifest(
     if let Some(ref a) = artifacts.buckling_fem {
         insert_entry(&mut manifest, NODE_BUCKLING_FEM, a);
     }
+    if let Some(ref a) = artifacts.elastoplastic_fem {
+        insert_entry(&mut manifest, NODE_ELASTOPLASTIC_FEM, a);
+    }
+    if let Some(ref a) = artifacts.contact_fem {
+        insert_entry(&mut manifest, NODE_CONTACT_FEM, a);
+    }
+    if let Some(ref a) = artifacts.nbody_contact_fem {
+        let key = if artifacts.contact_fem.is_some() {
+            "analysis.contact_fem.nbody_conflict"
+        } else {
+            NODE_CONTACT_FEM
+        };
+        insert_entry(&mut manifest, key, a);
+    }
+    if let Some(ref a) = artifacts.nlgeom_fem {
+        insert_entry(&mut manifest, NODE_NLGEOM_FEM, a);
+    }
     if let Some(ref a) = artifacts.exploratory_multiphysics_fem {
         insert_entry(&mut manifest, NODE_EXPLORATORY_MULTIPHYSICS_FEM, a);
     }
@@ -875,6 +920,12 @@ impl EngineeringEvidenceGraph {
             expected_modal_fem_config_sha256: String::new(),
             expected_buckling_fem_config: None,
             expected_buckling_fem_config_sha256: String::new(),
+            expected_elastoplastic_fem_config: None,
+            expected_elastoplastic_fem_config_sha256: String::new(),
+            expected_contact_fem_config: None,
+            expected_contact_fem_config_sha256: String::new(),
+            expected_nlgeom_fem_config: None,
+            expected_nlgeom_fem_config_sha256: String::new(),
             artifacts: EvidenceArtifactStore::default(),
         };
         let _ = graph.refresh_incremental(doc, build, scenario);
@@ -1052,6 +1103,42 @@ impl EngineeringEvidenceGraph {
                 }
             } else {
                 self.expected_buckling_fem_config_sha256.clear();
+            }
+        }
+        if let Some(ref cfg) = self.expected_elastoplastic_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_elastoplastic_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_elastoplastic_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_elastoplastic_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_ELASTOPLASTIC_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_elastoplastic_fem_config_sha256.clear();
+            }
+        }
+        if let Some(ref cfg) = self.expected_nlgeom_fem_config {
+            if cfg.base.material == doc.material {
+                match crate::fem::compute_nlgeom_physics_config_fingerprint_v3(
+                    cfg,
+                    &build.mesh,
+                    &build.mass_props,
+                    Some(&build.tnp_registry),
+                ) {
+                    Ok(h) => self.expected_nlgeom_fem_config_sha256 = h,
+                    Err(err) => {
+                        self.expected_nlgeom_fem_config_sha256.clear();
+                        mp_cfg_fingerprint_errors.push((NODE_NLGEOM_FEM, err));
+                    }
+                }
+            } else {
+                self.expected_nlgeom_fem_config_sha256.clear();
             }
         }
 
@@ -1428,8 +1515,56 @@ impl EngineeringEvidenceGraph {
                 n.status = EvidenceStatus::Stale;
             }
         }
+        if self.artifacts.elastoplastic_fem.as_ref().is_some_and(|a| {
+            mp_cert_stale(
+                a.result.integrity.as_deref(),
+                crate::fem::MultiPhysicsSolverKind::Elastoplastic,
+                self.expected_elastoplastic_fem_config.is_some(),
+                &self.expected_elastoplastic_fem_config_sha256,
+            )
+        }) {
+            if let Some(n) = self.nodes.get_mut(NODE_ELASTOPLASTIC_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+        let contact_cert_stale = match (
+            self.artifacts.contact_fem.as_ref(),
+            self.artifacts.nbody_contact_fem.as_ref(),
+        ) {
+            (Some(_), Some(_)) => true,
+            (Some(a), None) => mp_cert_stale(
+                a.result.integrity.as_deref(),
+                crate::fem::MultiPhysicsSolverKind::MultibodyContact,
+                self.expected_contact_fem_config.is_some(),
+                &self.expected_contact_fem_config_sha256,
+            ),
+            (None, Some(a)) => mp_cert_stale(
+                a.result.integrity.as_deref(),
+                crate::fem::MultiPhysicsSolverKind::MultibodyContact,
+                self.expected_contact_fem_config.is_some(),
+                &self.expected_contact_fem_config_sha256,
+            ),
+            (None, None) => false,
+        };
+        if contact_cert_stale {
+            if let Some(n) = self.nodes.get_mut(NODE_CONTACT_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
+        if self.artifacts.nlgeom_fem.as_ref().is_some_and(|a| {
+            mp_cert_stale(
+                a.result.integrity.as_deref(),
+                crate::fem::MultiPhysicsSolverKind::Nlgeom,
+                self.expected_nlgeom_fem_config.is_some(),
+                &self.expected_nlgeom_fem_config_sha256,
+            )
+        }) {
+            if let Some(n) = self.nodes.get_mut(NODE_NLGEOM_FEM) {
+                n.status = EvidenceStatus::Stale;
+            }
+        }
 
-        let mp_specs: [(&str, bool); 4] = [
+        let mp_specs: [(&str, bool); 7] = [
             (NODE_THERMAL_FEM, self.expected_thermal_fem_config.is_some()),
             (
                 NODE_THERMOMECHANICAL_FEM,
@@ -1440,6 +1575,12 @@ impl EngineeringEvidenceGraph {
                 NODE_BUCKLING_FEM,
                 self.expected_buckling_fem_config.is_some(),
             ),
+            (
+                NODE_ELASTOPLASTIC_FEM,
+                self.expected_elastoplastic_fem_config.is_some(),
+            ),
+            (NODE_CONTACT_FEM, self.expected_contact_fem_config.is_some()),
+            (NODE_NLGEOM_FEM, self.expected_nlgeom_fem_config.is_some()),
         ];
         let mp_blocks_gate = !mp_cfg_fingerprint_errors.is_empty()
             || self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
@@ -1731,6 +1872,12 @@ impl EngineeringEvidenceGraph {
             expected_modal_fem_config_sha256: &'a str,
             expected_buckling_fem_config: &'a Option<crate::fem::BucklingFemConfig>,
             expected_buckling_fem_config_sha256: &'a str,
+            expected_elastoplastic_fem_config: &'a Option<crate::fem::ElastoplasticFemConfig>,
+            expected_elastoplastic_fem_config_sha256: &'a str,
+            expected_contact_fem_config: &'a Option<crate::fem::MultiBodyContactFemConfig>,
+            expected_contact_fem_config_sha256: &'a str,
+            expected_nlgeom_fem_config: &'a Option<crate::fem::NlgeomFemConfig>,
+            expected_nlgeom_fem_config_sha256: &'a str,
             nodes: Vec<CanonicalNodePayload<'a>>,
         }
 
@@ -1783,6 +1930,13 @@ impl EngineeringEvidenceGraph {
             expected_modal_fem_config_sha256: &self.expected_modal_fem_config_sha256,
             expected_buckling_fem_config: &self.expected_buckling_fem_config,
             expected_buckling_fem_config_sha256: &self.expected_buckling_fem_config_sha256,
+            expected_elastoplastic_fem_config: &self.expected_elastoplastic_fem_config,
+            expected_elastoplastic_fem_config_sha256: &self
+                .expected_elastoplastic_fem_config_sha256,
+            expected_contact_fem_config: &self.expected_contact_fem_config,
+            expected_contact_fem_config_sha256: &self.expected_contact_fem_config_sha256,
+            expected_nlgeom_fem_config: &self.expected_nlgeom_fem_config,
+            expected_nlgeom_fem_config_sha256: &self.expected_nlgeom_fem_config_sha256,
             nodes,
         };
         let mut out = String::with_capacity(2048);
@@ -2189,6 +2343,25 @@ impl EngineeringEvidenceGraph {
             || self.expected_buckling_fem_config.is_some()
         {
             analysis_ids.push(NODE_BUCKLING_FEM);
+        }
+        if self.nodes.contains_key(NODE_ELASTOPLASTIC_FEM)
+            || self.artifacts.elastoplastic_fem.is_some()
+            || self.expected_elastoplastic_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_ELASTOPLASTIC_FEM);
+        }
+        if self.nodes.contains_key(NODE_CONTACT_FEM)
+            || self.artifacts.contact_fem.is_some()
+            || self.artifacts.nbody_contact_fem.is_some()
+            || self.expected_contact_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_CONTACT_FEM);
+        }
+        if self.nodes.contains_key(NODE_NLGEOM_FEM)
+            || self.artifacts.nlgeom_fem.is_some()
+            || self.expected_nlgeom_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_NLGEOM_FEM);
         }
         let mut limiting = Vec::new();
         let mut verdicts = Vec::new();
@@ -2607,6 +2780,25 @@ impl EngineeringEvidenceGraph {
             || self.expected_buckling_fem_config.is_some()
         {
             analysis_ids.push(NODE_BUCKLING_FEM);
+        }
+        if self.nodes.contains_key(NODE_ELASTOPLASTIC_FEM)
+            || self.artifacts.elastoplastic_fem.is_some()
+            || self.expected_elastoplastic_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_ELASTOPLASTIC_FEM);
+        }
+        if self.nodes.contains_key(NODE_CONTACT_FEM)
+            || self.artifacts.contact_fem.is_some()
+            || self.artifacts.nbody_contact_fem.is_some()
+            || self.expected_contact_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_CONTACT_FEM);
+        }
+        if self.nodes.contains_key(NODE_NLGEOM_FEM)
+            || self.artifacts.nlgeom_fem.is_some()
+            || self.expected_nlgeom_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_NLGEOM_FEM);
         }
         let all_roots_fresh = root_ids.iter().all(|rid| {
             self.nodes
@@ -3116,6 +3308,408 @@ impl EngineeringEvidenceGraph {
         Ok(())
     }
 
+    /// Sets or updates the authoritative expected 3D J2 elastoplastic FEM configuration.
+    pub fn set_expected_elastoplastic_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::ElastoplasticFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "ElastoplasticFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_elastoplastic_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_elastoplastic_fem_config = Some(config.clone());
+        self.expected_elastoplastic_fem_config_sha256 = cfg_sha;
+        let mismatch = self.artifacts.elastoplastic_fem.as_ref().is_none_or(|a| {
+            a.result.integrity.as_deref().is_none_or(|c| {
+                c.physics_config_sha256 != self.expected_elastoplastic_fem_config_sha256
+            })
+        });
+        self.mark_multiphysics_config_changed(NODE_ELASTOPLASTIC_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Sets or updates the authoritative expected 2-/N-body contact FEM configuration bound to
+    /// `contact_snapshot` (covering ALL participating B-Reps, world poses, materials, provenance,
+    /// friction, bolt pretension, and contact tolerance).
+    pub fn set_expected_contact_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        contact_snapshot: &crate::fem::MultiBodyContactSnapshot,
+        config: &crate::fem::MultiBodyContactFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        let Some(anchor) = contact_snapshot.anchor_binding() else {
+            return Err(
+                "MultiBodyContactSnapshot ist nicht an ein Anker-PartDocument gebunden (capture_for_document_and_mates erforderlich)."
+                    .into(),
+            );
+        };
+        if anchor.model_hash() != live_binding.model_hash()
+            || anchor.brep_solid_sha256() != live_binding.brep_solid_sha256()
+            || anchor.geometry_sha256() != live_binding.geometry_sha256()
+            || anchor.material_sha256() != live_binding.material_sha256()
+            || anchor.tnp_registry_sha256() != live_binding.tnp_registry_sha256()
+        {
+            return Err(
+                "MultiBodyContactSnapshot-Ankerbindung stimmt nicht mit (PartDocument, RebuildOutput) ueberein."
+                    .into(),
+            );
+        }
+        let cfg_sha =
+            crate::fem::compute_contact_physics_config_fingerprint_v3(config, contact_snapshot)?;
+        self.expected_contact_fem_config = Some(config.clone());
+        self.expected_contact_fem_config_sha256 = cfg_sha;
+        let mismatch =
+            match (
+                self.artifacts.contact_fem.as_ref(),
+                self.artifacts.nbody_contact_fem.as_ref(),
+            ) {
+                (Some(a), None) => a.result.integrity.as_deref().is_none_or(|c| {
+                    c.physics_config_sha256 != self.expected_contact_fem_config_sha256
+                }),
+                (None, Some(a)) => a.result.integrity.as_deref().is_none_or(|c| {
+                    c.physics_config_sha256 != self.expected_contact_fem_config_sha256
+                }),
+                _ => true,
+            };
+        self.mark_multiphysics_config_changed(NODE_CONTACT_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Sets or updates the authoritative expected 3D Total-Lagrangian NLGEOM FEM configuration.
+    pub fn set_expected_nlgeom_fem_config(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        config: &crate::fem::NlgeomFemConfig,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if config.base.material != doc.material {
+            return Err(format!(
+                "NlgeomFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.base.material, doc.material
+            ));
+        }
+        let cfg_sha = crate::fem::compute_nlgeom_physics_config_fingerprint_v3(
+            config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_nlgeom_fem_config = Some(config.clone());
+        self.expected_nlgeom_fem_config_sha256 = cfg_sha;
+        let mismatch = self.artifacts.nlgeom_fem.as_ref().is_none_or(|a| {
+            a.result
+                .integrity
+                .as_deref()
+                .is_none_or(|c| c.physics_config_sha256 != self.expected_nlgeom_fem_config_sha256)
+        });
+        self.mark_multiphysics_config_changed(NODE_NLGEOM_FEM, mismatch);
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound 3D J2 elastoplastic FEM result as
+    /// [`NODE_ELASTOPLASTIC_FEM`]. Fails closed on any binding, hardening-curve, load-schedule,
+    /// convergence, equilibrium, energy, or result-payload tampering violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_elastoplastic_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem_physics::ElastoplasticResult,
+        expected_config: &crate::fem::ElastoplasticFemConfig,
+        max_allowed_equiv_plastic_strain: Option<f64>,
+        min_required_sf: Option<f64>,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "ElastoplasticFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_elastoplastic_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_elastoplastic_fem_config.is_some()
+            && self.expected_elastoplastic_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene ElastoplasticFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_elastoplastic_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "Elastoplastic-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_elastoplastic_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            expected_config.effective_yield_stress_mpa(),
+            max_allowed_equiv_plastic_strain,
+            min_required_sf,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_deref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_ELASTOPLASTIC_FEM, &mut rec);
+        self.expected_elastoplastic_fem_config = Some(expected_config.clone());
+        self.expected_elastoplastic_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_ELASTOPLASTIC_FEM.to_string(), rec);
+        self.artifacts.elastoplastic_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, multi-body snapshot-bound 2-body frictional contact
+    /// FEM result as [`NODE_CONTACT_FEM`]. Fails closed on ANY mismatch in Body A/B B-Rep, world
+    /// transforms, materials, provenance trust, friction/preload/tolerance, equilibrium, no-tension
+    /// Signorini contact, Coulomb bound, or result-payload tampering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_multibody_contact_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        contact_snapshot: &crate::fem::MultiBodyContactSnapshot,
+        res: &crate::fem_physics::MultiBodyContactResult,
+        expected_config: &crate::fem::MultiBodyContactFemConfig,
+        max_allowed_contact_pressure_mpa: Option<f64>,
+        min_required_sf: Option<f64>,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        let Some(anchor) = contact_snapshot.anchor_binding() else {
+            return Err(
+                "MultiBodyContactSnapshot ist nicht an ein Anker-PartDocument gebunden (capture_for_document_and_mates erforderlich)."
+                    .into(),
+            );
+        };
+        if anchor.model_hash() != live_binding.model_hash()
+            || anchor.brep_solid_sha256() != live_binding.brep_solid_sha256()
+            || anchor.geometry_sha256() != live_binding.geometry_sha256()
+            || anchor.material_sha256() != live_binding.material_sha256()
+            || anchor.tnp_registry_sha256() != live_binding.tnp_registry_sha256()
+        {
+            return Err(
+                "MultiBodyContactSnapshot-Ankerbindung stimmt nicht mit (PartDocument, RebuildOutput) ueberein."
+                    .into(),
+            );
+        }
+        let expected_cfg_sha = crate::fem::compute_contact_physics_config_fingerprint_v3(
+            expected_config,
+            contact_snapshot,
+        )?;
+        if self.expected_contact_fem_config.is_some()
+            && self.expected_contact_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene MultiBodyContactFemConfig / Snapshot stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_contact_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(contact_snapshot, expected_config) {
+            return Err(format!(
+                "Contact-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_multibody_contact_fem_evidence(
+            res,
+            &live_binding,
+            contact_snapshot,
+            &expected_cfg_sha,
+            &self.model_hash,
+            doc.material.yield_strength_mpa(),
+            max_allowed_contact_pressure_mpa,
+            min_required_sf,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_deref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_CONTACT_FEM, &mut rec);
+        self.expected_contact_fem_config = Some(expected_config.clone());
+        self.expected_contact_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_CONTACT_FEM.to_string(), rec);
+        self.artifacts.contact_fem = Some(art);
+        self.artifacts.nbody_contact_fem = None;
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, multi-body snapshot-bound N-body frictional contact
+    /// FEM result as [`NODE_CONTACT_FEM`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_nbody_contact_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        contact_snapshot: &crate::fem::MultiBodyContactSnapshot,
+        res: &crate::fem_physics::NBodyContactResult,
+        expected_config: &crate::fem::MultiBodyContactFemConfig,
+        min_required_sf: Option<f64>,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        let Some(anchor) = contact_snapshot.anchor_binding() else {
+            return Err(
+                "MultiBodyContactSnapshot ist nicht an ein Anker-PartDocument gebunden (capture_for_document_and_mates erforderlich)."
+                    .into(),
+            );
+        };
+        if anchor.model_hash() != live_binding.model_hash()
+            || anchor.brep_solid_sha256() != live_binding.brep_solid_sha256()
+            || anchor.geometry_sha256() != live_binding.geometry_sha256()
+            || anchor.material_sha256() != live_binding.material_sha256()
+            || anchor.tnp_registry_sha256() != live_binding.tnp_registry_sha256()
+        {
+            return Err(
+                "MultiBodyContactSnapshot-Ankerbindung stimmt nicht mit (PartDocument, RebuildOutput) ueberein."
+                    .into(),
+            );
+        }
+        let expected_cfg_sha = crate::fem::compute_contact_physics_config_fingerprint_v3(
+            expected_config,
+            contact_snapshot,
+        )?;
+        if self.expected_contact_fem_config.is_some()
+            && self.expected_contact_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene MultiBodyContactFemConfig / Snapshot stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_contact_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(contact_snapshot, expected_config) {
+            return Err(format!(
+                "N-Body-Contact-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_nbody_contact_fem_evidence(
+            res,
+            &live_binding,
+            contact_snapshot,
+            &expected_cfg_sha,
+            &self.model_hash,
+            doc.material.yield_strength_mpa(),
+            min_required_sf,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_deref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_CONTACT_FEM, &mut rec);
+        self.expected_contact_fem_config = Some(expected_config.clone());
+        self.expected_contact_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_CONTACT_FEM.to_string(), rec);
+        self.artifacts.nbody_contact_fem = Some(art);
+        self.artifacts.contact_fem = None;
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
+    /// Attaches a Schema v3 integrity-sealed, snapshot-bound 3D Total-Lagrangian NLGEOM FEM result
+    /// as [`NODE_NLGEOM_FEM`]. Fails closed on any binding, config, convergence, equilibrium,
+    /// `min(det F) < 0.25`, or result-payload tampering violation.
+    pub fn attach_nlgeom_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        res: &crate::fem_physics::NlgeomResult,
+        expected_config: &crate::fem::NlgeomFemConfig,
+        min_required_sf: f64,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        self.verify_graph_synced_with_binding(&live_binding)?;
+        if expected_config.base.material != doc.material {
+            return Err(format!(
+                "NlgeomFemConfig.base.material ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.base.material, doc.material
+            ));
+        }
+        let expected_cfg_sha = crate::fem::compute_nlgeom_physics_config_fingerprint_v3(
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_nlgeom_fem_config.is_some()
+            && self.expected_nlgeom_fem_config_sha256 != expected_cfg_sha
+        {
+            return Err(
+                "Uebergebene NlgeomFemConfig stimmt nicht mit der erwarteten Konfiguration im Evidence Graph ueberein (zuerst set_expected_nlgeom_fem_config() aktualisieren)."
+                    .into(),
+            );
+        }
+        if let Err(errs) = res.verify_model_binding(
+            &live_binding,
+            expected_config,
+            &build.mesh,
+            &build.mass_props,
+            Some(&build.tnp_registry),
+        ) {
+            return Err(format!(
+                "NLGEOM-FEM-Bindung/Integritaet abgelehnt (fail-closed): {}",
+                errs.join(" | ")
+            ));
+        }
+        let (mut rec, mut art) = build_nlgeom_fem_evidence(
+            res,
+            &live_binding,
+            &expected_cfg_sha,
+            &self.model_hash,
+            doc.material.yield_strength_mpa(),
+            min_required_sf,
+        )?;
+        Self::annotate_fem_provenance_trust(
+            &mut rec,
+            &mut art,
+            res.integrity.as_deref().and_then(|c| c.provenance_trust),
+        );
+        self.preserve_physical_history_for_node(NODE_NLGEOM_FEM, &mut rec);
+        self.expected_nlgeom_fem_config = Some(expected_config.clone());
+        self.expected_nlgeom_fem_config_sha256 = expected_cfg_sha;
+        self.nodes.insert(NODE_NLGEOM_FEM.to_string(), rec);
+        self.artifacts.nlgeom_fem = Some(art);
+        self.recompute_aggregate_release_gate();
+        Ok(())
+    }
+
     /// Strictly rejects any attempt to promote/attach an unbound exploratory multi-physics solver
     /// (`Elastoplastic`, `Nlgeom`, `MultibodyContact`) as release-eligible evidence in the graph.
     /// Always fails closed with explicit reason code `MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND`.
@@ -3402,6 +3996,34 @@ impl EngineeringEvidenceGraph {
         );
         let include_buckling = has_buckling_node || has_buckling_art || buckling_required;
 
+        let has_ep_node = self.nodes.contains_key(NODE_ELASTOPLASTIC_FEM);
+        let has_ep_art = self.artifacts.elastoplastic_fem.is_some();
+        let ep_required = mp_node_required(
+            NODE_ELASTOPLASTIC_FEM,
+            policy.require_verified_elastoplastic_fem,
+            self.expected_elastoplastic_fem_config.is_some(),
+        );
+        let include_ep = has_ep_node || has_ep_art || ep_required;
+
+        let has_contact_node = self.nodes.contains_key(NODE_CONTACT_FEM);
+        let has_contact_art =
+            self.artifacts.contact_fem.is_some() || self.artifacts.nbody_contact_fem.is_some();
+        let contact_required = mp_node_required(
+            NODE_CONTACT_FEM,
+            policy.require_verified_contact_fem,
+            self.expected_contact_fem_config.is_some(),
+        );
+        let include_contact = has_contact_node || has_contact_art || contact_required;
+
+        let has_nlgeom_node = self.nodes.contains_key(NODE_NLGEOM_FEM);
+        let has_nlgeom_art = self.artifacts.nlgeom_fem.is_some();
+        let nlgeom_required = mp_node_required(
+            NODE_NLGEOM_FEM,
+            policy.require_verified_nlgeom_fem,
+            self.expected_nlgeom_fem_config.is_some(),
+        );
+        let include_nlgeom = has_nlgeom_node || has_nlgeom_art || nlgeom_required;
+
         let mut analysis_ids: Vec<&str> = vec![
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
@@ -3424,6 +4046,15 @@ impl EngineeringEvidenceGraph {
         if include_buckling {
             analysis_ids.push(NODE_BUCKLING_FEM);
         }
+        if include_ep {
+            analysis_ids.push(NODE_ELASTOPLASTIC_FEM);
+        }
+        if include_contact {
+            analysis_ids.push(NODE_CONTACT_FEM);
+        }
+        if include_nlgeom {
+            analysis_ids.push(NODE_NLGEOM_FEM);
+        }
         let mut lowest_level = ValidationLevel::PhysicallyValidated;
 
         for aid in &analysis_ids {
@@ -3444,6 +4075,9 @@ impl EngineeringEvidenceGraph {
                         | NODE_THERMOMECHANICAL_FEM
                         | NODE_MODAL_FEM
                         | NODE_BUCKLING_FEM
+                        | NODE_ELASTOPLASTIC_FEM
+                        | NODE_CONTACT_FEM
+                        | NODE_NLGEOM_FEM
                 ) {
                     violations.push(PolicyViolation {
                         node_id: (*aid).to_string(),
@@ -4050,6 +4684,9 @@ impl EngineeringEvidenceGraph {
                                 || policy.require_verified_thermomechanical_fem
                                 || policy.require_verified_modal_fem
                                 || policy.require_verified_buckling_fem
+                                || policy.require_verified_elastoplastic_fem
+                                || policy.require_verified_contact_fem
+                                || policy.require_verified_nlgeom_fem
                                 || policy.require_signed_certificate
                                 || policy.require_calibrated_physical_certificates
                                 || policy.require_lab_signed_certificates
@@ -4129,31 +4766,35 @@ impl EngineeringEvidenceGraph {
             }
         }
 
-        // Explicitly reject ANY exploratory-only multi-physics solver (`Elastoplastic`, `Nlgeom`,
-        // `MultibodyContact`) present in the graph or artifact store!
+        // Explicitly reject ANY exploratory-only multi-physics solver present in the graph or artifact store!
         if self.nodes.contains_key(NODE_EXPLORATORY_MULTIPHYSICS_FEM)
             || self.artifacts.exploratory_multiphysics_fem.is_some()
         {
             violations.push(PolicyViolation {
                 node_id: NODE_EXPLORATORY_MULTIPHYSICS_FEM.into(),
                 code: crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.into(),
-                message_de: "Explorativer MultiPhysics-Solver (Elastoplastic / NLGEOM / Contact) ist nicht freigabefaehig und blockiert die Freigabe fail-closed.".into(),
+                message_de: "Explorativer MultiPhysics-Solver ist nicht freigabefaehig und blockiert die Freigabe fail-closed.".into(),
             });
         }
         for (nid, node) in &self.nodes {
             let sname = node.solver.name.to_ascii_lowercase();
-            if nid != NODE_EXPLORATORY_MULTIPHYSICS_FEM
-                && (nid.starts_with("analysis.exploratory_")
-                    || sname.contains("elastoplastic")
-                    || sname.contains("nlgeom")
-                    || sname.contains("multibody_contact")
-                    || sname.contains("nbody_contact"))
-            {
+            let is_canonical_bound_node = matches!(
+                nid.as_str(),
+                NODE_ELASTOPLASTIC_FEM | NODE_CONTACT_FEM | NODE_NLGEOM_FEM
+            );
+            let is_exploratory_or_unbound = nid.starts_with("analysis.exploratory_")
+                || sname.contains("exploratory")
+                || (!is_canonical_bound_node
+                    && (sname.contains("elastoplastic")
+                        || sname.contains("nlgeom")
+                        || sname.contains("multibody_contact")
+                        || sname.contains("nbody_contact")));
+            if nid != NODE_EXPLORATORY_MULTIPHYSICS_FEM && is_exploratory_or_unbound {
                 violations.push(PolicyViolation {
                     node_id: nid.clone(),
                     code: crate::fem::MULTIPHYSICS_SOLVER_NOT_RELEASE_BOUND_CODE.into(),
                     message_de: format!(
-                        "Knoten '{nid}' nutzt einen explorativen, nicht freigabefaehigen MultiPhysics-Solver ('{}').",
+                        "Knoten '{nid}' nutzt einen explorativen oder nicht modellgebundenen MultiPhysics-Solver ('{}').",
                         node.solver.name
                     ),
                 });
@@ -4369,6 +5010,9 @@ impl EngineeringEvidenceGraph {
                         || policy.require_verified_thermomechanical_fem
                         || policy.require_verified_modal_fem
                         || policy.require_verified_buckling_fem
+                        || policy.require_verified_elastoplastic_fem
+                        || policy.require_verified_contact_fem
+                        || policy.require_verified_nlgeom_fem
                         || policy.require_signed_certificate
                         || policy.require_calibrated_physical_certificates
                         || policy.require_lab_signed_certificates
@@ -4527,6 +5171,103 @@ impl EngineeringEvidenceGraph {
                 .map(|a| a.result.verify_numerical_invariants()),
             self.expected_buckling_fem_config.is_some(),
             &self.expected_buckling_fem_config_sha256,
+            None,
+            &mut violations,
+        );
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_ELASTOPLASTIC_FEM,
+            crate::fem::MultiPhysicsSolverKind::Elastoplastic,
+            has_ep_node,
+            has_ep_art,
+            ep_required,
+            self.artifacts
+                .elastoplastic_fem
+                .as_ref()
+                .map(|a| &a.model_hash),
+            self.artifacts
+                .elastoplastic_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_deref()),
+            self.artifacts
+                .elastoplastic_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .elastoplastic_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_elastoplastic_fem_config.is_some(),
+            &self.expected_elastoplastic_fem_config_sha256,
+            None,
+            &mut violations,
+        );
+        if self.artifacts.contact_fem.is_some() && self.artifacts.nbody_contact_fem.is_some() {
+            violations.push(PolicyViolation {
+                node_id: NODE_CONTACT_FEM.into(),
+                code: "MULTIPHYSICS_INTEGRITY_INVALID".into(),
+                message_de: "Mehrdeutiger Contact-Artefaktzustand: contact_fem und nbody_contact_fem duerfen nicht gleichzeitig belegt sein.".into(),
+            });
+        }
+        let (contact_art_mh, contact_cert, contact_integ, contact_num) =
+            if let Some(ref a) = self.artifacts.contact_fem {
+                (
+                    Some(&a.model_hash),
+                    a.result.integrity.as_deref(),
+                    Some(a.result.verify_integrity_detailed()),
+                    Some(a.result.verify_numerical_invariants()),
+                )
+            } else if let Some(ref a) = self.artifacts.nbody_contact_fem {
+                (
+                    Some(&a.model_hash),
+                    a.result.integrity.as_deref(),
+                    Some(a.result.verify_integrity_detailed()),
+                    Some(a.result.verify_numerical_invariants()),
+                )
+            } else {
+                (None, None, None, None)
+            };
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_CONTACT_FEM,
+            crate::fem::MultiPhysicsSolverKind::MultibodyContact,
+            has_contact_node,
+            has_contact_art,
+            contact_required,
+            contact_art_mh,
+            contact_cert,
+            contact_integ,
+            contact_num,
+            self.expected_contact_fem_config.is_some(),
+            &self.expected_contact_fem_config_sha256,
+            None,
+            &mut violations,
+        );
+        audit_multiphysics_artifact(
+            self,
+            policy,
+            NODE_NLGEOM_FEM,
+            crate::fem::MultiPhysicsSolverKind::Nlgeom,
+            has_nlgeom_node,
+            has_nlgeom_art,
+            nlgeom_required,
+            self.artifacts.nlgeom_fem.as_ref().map(|a| &a.model_hash),
+            self.artifacts
+                .nlgeom_fem
+                .as_ref()
+                .and_then(|a| a.result.integrity.as_deref()),
+            self.artifacts
+                .nlgeom_fem
+                .as_ref()
+                .map(|a| a.result.verify_integrity_detailed()),
+            self.artifacts
+                .nlgeom_fem
+                .as_ref()
+                .map(|a| a.result.verify_numerical_invariants()),
+            self.expected_nlgeom_fem_config.is_some(),
+            &self.expected_nlgeom_fem_config_sha256,
             None,
             &mut violations,
         );

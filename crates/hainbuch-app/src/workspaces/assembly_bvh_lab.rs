@@ -767,7 +767,7 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
 
     let mut ws = AssemblyWorkspaceState::default();
     ws.load_assembly(asm);
-    ws.assembly_out = Some(ws.assembly.solve_and_build(0.05));
+    ws.apply_solved_output(ws.assembly.solve_and_build(0.05));
     ws.rebuild_gpu_mesh();
 
     let probe_x = offset[0] - 3.25;
@@ -794,7 +794,7 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
 
     // 2. Hide FrontDistractor -> TLAS rebuild reuses 100% BLASes, ray now hits MidPlate (Y=20.0)
     ws.set_component_visibility(id_front, false);
-    let st_vis = ws.assembly_bvh.stats();
+    let st_vis = ws.assembly_bvh().stats();
     assert_eq!(st_vis.blas_built, 0);
     assert_eq!(st_vis.tlas_leaf_count, 2);
     let hit2 = ws
@@ -819,7 +819,7 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
 
     // 4. Pose/Exploded change -> TLAS refit (or rebuild on large SA growth), 0 BLAS rebuilds!
     ws.assembly.exploded_factor = 1.0;
-    ws.assembly_out = Some(ws.assembly.solve_and_build(0.05));
+    ws.apply_solved_output(ws.assembly.solve_and_build(0.05));
     ws.revision += 1;
     let st_exp = ws.sync_assembly_bvh().expect("exploded sync");
     assert_eq!(st_exp.blas_built, 0, "exploded view must reuse 100% BLASes");
@@ -841,16 +841,16 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
     // 5. Suppression -> suppressed component disappears from solved output & BVH
     ws.assembly.components[2].suppressed = true;
     ws.assembly.components[1].suppressed = true;
-    ws.assembly_out = Some(ws.assembly.solve_and_build(0.05));
+    ws.apply_solved_output(ws.assembly.solve_and_build(0.05));
     ws.revision += 1;
     let hit_sup = ws.pick_assembly_face_at(0.5, 0.5, 1.5).expect("suppressed");
     assert_eq!(hit_sup.comp_id, id_rear);
-    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 1);
+    assert_eq!(ws.assembly_bvh().stats().tlas_leaf_count, 1);
 
     // 6. Geometry edit (base height 10.0 -> 14.0 mm) -> BLAS rebuilt & hit moves to Y=14.001!
     ws.assembly.components[0].source =
         ComponentSource::EmbeddedPart(Box::new(make_asym_1um_step_part_with_height(14.0, 1.0)));
-    ws.assembly_out = Some(ws.assembly.solve_and_build(0.05));
+    ws.apply_solved_output(ws.assembly.solve_and_build(0.05));
     ws.revision += 1;
     let st_edit = ws.sync_assembly_bvh().expect("edit sync");
     assert_eq!(st_edit.last_build_kind, AssemblyBvhBuildKind::FullRebuild);
@@ -862,10 +862,11 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
         hit_edit.hit_point_mm_f64[1]
     );
 
-    // 7. TNP face-ID mutation on mesh -> BLAS key invalidates and returns shifted face ID!
+    // 7. TNP face-ID mutation on new immutable snapshot -> BLAS key invalidates and returns shifted face ID!
     let orig_fid = hit_edit.face_id;
-    if let Some(ref mut out) = ws.assembly_out {
-        let comp = &mut out.components[0];
+    let mut tnp_out = ws.assembly.solve_and_build(0.05);
+    {
+        let comp = &mut tnp_out.components[0];
         let mut mutated_lm = (*comp.leaf_instances[0].local_mesh).clone();
         for fid in &mut mutated_lm.vert_face_ids {
             *fid = fid.saturating_add(100);
@@ -875,19 +876,19 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
         }
         comp.leaf_instances[0].local_mesh = Arc::new(mutated_lm);
     }
-    ws.revision += 1;
+    ws.apply_solved_output(tnp_out);
     let st_tnp = ws.sync_assembly_bvh().expect("tnp sync");
     assert_eq!(st_tnp.last_build_kind, AssemblyBvhBuildKind::FullRebuild);
     let hit_tnp = ws.pick_assembly_face_at(0.5, 0.5, 1.5).expect("tnp hit");
     assert_eq!(hit_tnp.face_id, orig_fid + 100);
 
     // 8. Reload via load_assembly -> clears stale hidden_components, last_pick, and BVH
-    ws.hidden_components.insert(999);
+    ws.set_component_visibility(999, false);
     ws.last_pick = Some(hit_tnp);
     ws.load_assembly(AssemblyDocument::empty("ReloadedEmpty"));
-    assert!(ws.hidden_components.is_empty());
+    assert!(ws.hidden_components().is_empty());
     assert!(ws.last_pick.is_none());
-    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 0);
+    assert_eq!(ws.assembly_bvh().stats().tlas_leaf_count, 0);
 
     // 9. Duplicate geometric instances (100 identical parts) -> exactly 1 shared BLAS!
     let lm = Arc::new(asym_part.rebuild(0.1).mesh);
@@ -1595,12 +1596,12 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
             .unwrap_or_else(|| panic!("E2E pick missed comp #{exp_cid}"));
         let dt_ms = ts.elapsed().as_secs_f64() * 1000.0;
         e2e_times_ms.push(dt_ms);
-        e2e_sync_times_ms.push(ws.assembly_bvh.stats().last_sync_ms);
+        e2e_sync_times_ms.push(ws.assembly_bvh().stats().last_sync_ms);
         assert_eq!(hit.comp_id, exp_cid);
         assert_eq!(hit.face_id, exp_fid);
         assert!(dist3_f64(hit.hit_point_mm_f64, exp_pt) * 1000.0 < 1.0);
         assert_eq!(
-            ws.assembly_bvh.stats().last_build_kind,
+            ws.assembly_bvh().stats().last_build_kind,
             AssemblyBvhBuildKind::CacheHit
         );
     }
@@ -1611,10 +1612,10 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
     let target_hide_cid = queries[0].0;
     let th0 = Instant::now();
     ws.set_component_visibility(target_hide_cid, false);
-    let inc_hide_ms = ws.assembly_bvh.stats().last_sync_ms;
+    let inc_hide_ms = ws.assembly_bvh().stats().last_sync_ms;
     let inc_hide_total_ms = th0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
-    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 1999);
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
+    assert_eq!(ws.assembly_bvh().stats().tlas_leaf_count, 1999);
     ws.preview_camera = queries[0].3.clone();
     if let Some(after_hide) = ws.pick_assembly_face_at(0.5, 0.5, aspect) {
         assert_ne!(
@@ -1623,9 +1624,9 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
         );
     }
     ws.set_component_visibility(target_hide_cid, true);
-    let inc_show_ms = ws.assembly_bvh.stats().last_sync_ms;
-    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
-    assert_eq!(ws.assembly_bvh.stats().tlas_leaf_count, 2000);
+    let inc_show_ms = ws.assembly_bvh().stats().last_sync_ms;
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
+    assert_eq!(ws.assembly_bvh().stats().tlas_leaf_count, 2000);
     let after_show = ws
         .pick_assembly_face_at(0.5, 0.5, aspect)
         .expect("unhidden component must immediately pick again");
@@ -1961,7 +1962,7 @@ fn assembly_bvh_v19_11_dynamic_hide_reparent_undo_redo_and_direct_mutation_contr
 
     // Undo hide -> back to State 0 (FrontCover visible again -> hits Y = 34.0, 0 BLAS rebuilds!)
     assert!(ws.undo());
-    assert_eq!(ws.assembly_bvh.stats().blas_built, 0);
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
     let hu0 = ws
         .pick_assembly_face_at(0.5, 0.5, 1.5)
         .expect("undo to state 0");
@@ -1988,38 +1989,396 @@ fn assembly_bvh_v19_11_dynamic_hide_reparent_undo_redo_and_direct_mutation_contr
     assert_eq!(hr3.comp_id, id_sub);
     assert!(dist3_f64(hr3.hit_point_mm_f64, exp_rep_pt) * 1000.0 < 1.0);
 
-    // 3. Direct in-place mutation safety contract (`sync_assembly_bvh_full_validate` & raw `AssemblyBvh::sync`)
-    //    Mutate TNP face IDs directly inside `ws.assembly_out` WITHOUT bumping `ws.revision`!
+    // 3. Immutable-snapshot TNP update contract (`apply_solved_output` WITHOUT bumping `ws.revision`!)
     let orig_fid = hr3.face_id;
-    if let Some(ref mut out) = ws.assembly_out {
-        for comp in &mut out.components {
-            if comp.id == id_sub {
-                for leaf in &mut comp.leaf_instances {
-                    let mut mutated = (*leaf.local_mesh).clone();
-                    for fid in &mut mutated.vert_face_ids {
-                        *fid = fid.saturating_add(250);
-                    }
-                    for fm in &mut mutated.faces {
-                        fm.id = fm.id.saturating_add(250);
-                    }
-                    leaf.local_mesh = Arc::new(mutated);
+    let mut tnp_out = ws.assembly.solve_and_build(0.05);
+    for comp in &mut tnp_out.components {
+        if comp.id == id_sub {
+            for leaf in &mut comp.leaf_instances {
+                let mut mutated = (*leaf.local_mesh).clone();
+                for fid in &mut mutated.vert_face_ids {
+                    *fid = fid.saturating_add(250);
                 }
+                for fm in &mut mutated.faces {
+                    fm.id = fm.id.saturating_add(250);
+                }
+                leaf.local_mesh = Arc::new(mutated);
             }
         }
     }
-    // Full-validation sync catches direct unversioned in-place TNP mutation immediately!
+    let rev_before = ws.revision;
+    ws.apply_solved_output(tnp_out);
+    assert_eq!(ws.revision, rev_before);
+    // Warm workspace sync detects new Arc + solved_generation immediately without needing `ws.revision` bump!
+    let st_tnp = ws.sync_assembly_bvh().expect("tnp sync");
+    assert_eq!(st_tnp.last_build_kind, AssemblyBvhBuildKind::FullRebuild);
+    let hit_after_tnp = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("hit after TNP snapshot replacement");
+    assert_eq!(hit_after_tnp.face_id, orig_fid + 250);
+
+    // Explicit full-validation sync also re-binds the workspace token cleanly
     let st_full = ws
         .sync_assembly_bvh_full_validate()
         .expect("full validation sync");
-    assert_eq!(st_full.last_build_kind, AssemblyBvhBuildKind::FullRebuild);
-    let hit_after_tnp = ws
-        .pick_assembly_face_at(0.5, 0.5, 1.5)
-        .expect("hit after direct TNP full validate");
-    assert_eq!(hit_after_tnp.face_id, orig_fid + 250);
+    assert_eq!(st_full.last_build_kind, AssemblyBvhBuildKind::CacheHit);
 
     // Exploded view via workspace helper + undo restores cleanly
     ws.set_exploded_factor(1.2);
     assert!(ws.assembly.exploded_factor > 1.0);
     assert!(ws.undo());
     assert!(ws.assembly.exploded_factor.abs() < 1e-9);
+}
+
+#[test]
+fn assembly_bvh_v19_12_immutable_snapshot_and_private_version_invariants() {
+    // Verifies by construction that BOTH Baseline `ee82eff` sampling-guard loopholes are closed:
+    //   1. `> 64` hidden-set equal-size swap (via private `hidden_components` + `set_hidden_components`
+    //      AND via raw external `AssemblyBvh::sync` full O(N) validation).
+    //   2. Middle-component transform / leaf / single-vertex / TNP mutation (impossible in-place on
+    //      workspace-owned `Arc<AssemblyBuildOutput>`, caught immediately on `apply_solved_output_arc`
+    //      async swap AND on raw external `AssemblyBvh::sync` even with identical Vec pointer/aggregates!).
+    let plate_mesh = Arc::new(make_plate_part(14.0, 12.0, 2.0).rebuild(0.05).mesh);
+    let asym_mesh = Arc::new(make_asym_1um_step_part().rebuild(0.05).mesh);
+
+    let make_comp = |id: u32,
+                     name: &str,
+                     t: [f64; 3],
+                     gkey: u64,
+                     lm: &Arc<RenderMesh>,
+                     h_y: f64|
+     -> ComponentRenderData {
+        let m = mat4_from_pose_f64(t, [0.0; 3]);
+        ComponentRenderData {
+            id,
+            name: name.into(),
+            part_number: format!("P-{id}"),
+            color: [0.7; 3],
+            translation_mm: t,
+            rotation_deg: [0.0; 3],
+            mass_grams: 10.0,
+            volume_mm3: 336.0,
+            interferes: false,
+            geometry_key: gkey,
+            local_mesh: Some(Arc::clone(lm)),
+            leaf_instances: vec![AssemblyLeafRenderData {
+                leaf_id: u64::from(id),
+                component_path: vec![id],
+                geometry_key: gkey,
+                local_mesh: Arc::clone(lm),
+                world_transform_f64: m,
+                face_id_offset: 0,
+                edge_id_offset: 0,
+                mirrored: false,
+                exploded_offset_mm: [0.0; 3],
+                is_ldr: true,
+                world_bbox_min_f64: [t[0] - 7.0, t[1], t[2] - 6.0],
+                world_bbox_max_f64: [t[0] + 7.0, t[1] + h_y, t[2] + 6.0],
+            }],
+            mesh: RenderMesh::default(),
+        }
+    };
+
+    let make_out = |comps: Vec<ComponentRenderData>| -> AssemblyBuildOutput {
+        AssemblyBuildOutput {
+            components: comps,
+            collisions: Vec::new(),
+            bom: Vec::new(),
+            total_mass_grams: 670.0,
+            center_of_gravity_mm: [0.0, 10.0, 0.0],
+            min_clearance_mm: None,
+            solve_status: AssemblySolveStatus::FullyConstrained,
+            total_remaining_dof: 0,
+            dof_status: HashMap::new(),
+            mate_diagnostics: Vec::new(),
+            mate_residual_mm: 0.0,
+            mate_angular_residual_deg: 0.0,
+            compound_solid: None,
+            exploded_compound_solid: None,
+            component_parts: Vec::new(),
+            in_context_resolved: Vec::new(),
+            diagnostics: Vec::new(),
+            missing_components: Vec::new(),
+            material_warnings: Vec::new(),
+            elapsed_ms: 1.0,
+        }
+    };
+
+    // ===== 1. > 64 hidden-set equal-size swap at 250 m (workspace API + Undo/Redo + raw BVH::sync) =====
+    let far = [250_000.0_f64, 0.0, 0.0];
+    let mut comps_67 = Vec::with_capacity(67);
+    for id in 1..=65u32 {
+        comps_67.push(make_comp(
+            id,
+            &format!("Bg_{id}"),
+            [far[0] + 500.0 + (id as f64) * 30.0, 0.0, 0.0],
+            0xBEEF_0001,
+            &plate_mesh,
+            2.0,
+        ));
+    }
+    let id_front = 66u32;
+    let id_rear = 67u32;
+    comps_67.push(make_comp(
+        id_front,
+        "FrontPlate250m",
+        [far[0], 32.0, 0.0],
+        0xBEEF_0001,
+        &plate_mesh,
+        2.0,
+    ));
+    comps_67.push(make_comp(
+        id_rear,
+        "RearStep250m",
+        far,
+        0xBEEF_0002,
+        &asym_mesh,
+        10.001,
+    ));
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let out_67_arc = Arc::new(make_out(comps_67));
+    let mut ws = AssemblyWorkspaceState::default();
+    ws.load_assembly(AssemblyDocument::empty("V19_12_HiddenSwap65_250m"));
+    ws.apply_solved_output_arc(Arc::clone(&out_67_arc));
+
+    // Verify Arc immutability guarantee: while workspace + BVH hold references, Arc::get_mut is None!
+    let mut held_arc = ws.assembly_out_arc().expect("arc snapshot");
+    assert!(
+        Arc::get_mut(&mut held_arc).is_none(),
+        "published AssemblyBuildOutput Arc must be strictly immutable"
+    );
+
+    let hidden_a: HashSet<u32> = (1..=65u32).collect();
+    ws.set_hidden_components(hidden_a.clone());
+    assert_eq!(ws.hidden_components().len(), 65);
+    assert!(ws.is_component_hidden(1));
+    assert!(!ws.is_component_hidden(id_front));
+
+    let probe_x = far[0] - 3.25;
+    let probe_z = 1.75_f64;
+    ws.preview_camera = camera_looking_at(
+        [probe_x, 10.001, probe_z],
+        0.0,
+        1.56,
+        75.0,
+        ProjectionMode::Orthographic,
+    );
+    let h_before = ws
+        .pick_assembly_face_at(0.5, 0.5, 1.5)
+        .expect("before swap");
+    assert_eq!(h_before.comp_id, id_front);
+    assert!((h_before.hit_point_mm_f64[1] - 34.0).abs() < 1e-3);
+    assert_eq!(
+        ws.assembly_bvh().stats().last_build_kind,
+        AssemblyBvhBuildKind::CacheHit
+    );
+
+    // Equal-size > 64 hidden swap: unhide #1, hide frontmost #66 (len stays 65!)
+    let mut hidden_b = hidden_a.clone();
+    assert!(hidden_b.remove(&1));
+    assert!(hidden_b.insert(id_front));
+    assert_eq!(hidden_b.len(), 65);
+    let h_ver_before = ws.hidden_version();
+    let epoch_before = ws.bvh_scene_epoch();
+    ws.set_hidden_components(hidden_b.clone());
+    assert_eq!(ws.hidden_components().len(), 65);
+    assert!(ws.hidden_version() > h_ver_before);
+    assert!(ws.bvh_scene_epoch() > epoch_before);
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
+
+    let h_after = ws.pick_assembly_face_at(0.5, 0.5, 1.5).expect("after swap");
+    assert_eq!(
+        h_after.comp_id, id_rear,
+        "equal-size >64 hidden swap must NEVER return stale hit on hidden comp #66!"
+    );
+    assert!(!ws.is_component_hidden(h_after.comp_id));
+    assert!(
+        (h_after.hit_point_mm_f64[1] - 10.001).abs() < 1e-3,
+        "250 m rear 1 um step hit must stay sub-micron accurate (got {:.6})",
+        h_after.hit_point_mm_f64[1]
+    );
+
+    // Undo/Redo across batch >64 hidden swap + clear_hidden_components (0 BLAS rebuilds!)
+    assert!(ws.undo());
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
+    assert_eq!(
+        ws.pick_assembly_face_at(0.5, 0.5, 1.5)
+            .expect("undo swap")
+            .comp_id,
+        id_front
+    );
+    assert!(ws.redo());
+    assert_eq!(ws.assembly_bvh().stats().blas_built, 0);
+    assert_eq!(
+        ws.pick_assembly_face_at(0.5, 0.5, 1.5)
+            .expect("redo swap")
+            .comp_id,
+        id_rear
+    );
+    ws.clear_hidden_components();
+    assert!(ws.hidden_components().is_empty());
+    assert_eq!(
+        ws.pick_assembly_face_at(0.5, 0.5, 1.5)
+            .expect("after clear")
+            .comp_id,
+        id_front
+    );
+
+    // Raw external AssemblyBvh::sync must ALSO catch > 64 equal-size hidden swap at IDENTICAL revision!
+    let mut raw_bvh = AssemblyBvh::new();
+    let _ = raw_bvh.sync(&out_67_arc, &hidden_a, 1);
+    let raw_before = raw_bvh
+        .raycast_camera_f64(&ws.preview_camera, 0.5, 0.5, 1.5)
+        .expect("raw before");
+    assert_eq!(raw_before.comp_id, id_front);
+    let raw_st = raw_bvh.sync(&out_67_arc, &hidden_b, 1);
+    assert_eq!(raw_st.last_build_kind, AssemblyBvhBuildKind::TlasRebuild);
+    assert_eq!(raw_st.blas_built, 0);
+    let raw_after = raw_bvh
+        .raycast_camera_f64(&ws.preview_camera, 0.5, 0.5, 1.5)
+        .expect("raw after");
+    assert_eq!(
+        raw_after.comp_id, id_rear,
+        "raw AssemblyBvh::sync must NEVER return stale hit on >64 equal-size hidden swap"
+    );
+
+    // ===== 2. Middle-component transform/leaf/mesh mutation (Async Arc swap + Raw BVH::sync) =====
+    let comps_3 = vec![
+        make_comp(
+            1,
+            "First",
+            [-150.0, 0.0, 0.0],
+            0xBEEF_0001,
+            &plate_mesh,
+            2.0,
+        ),
+        make_comp(2, "Middle", [0.0, 10.0, 0.0], 0xBEEF_0001, &plate_mesh, 2.0),
+        make_comp(3, "Last", [150.0, 0.0, 0.0], 0xBEEF_0001, &plate_mesh, 2.0),
+    ];
+    let mut raw_out = make_out(comps_3.clone());
+    let mut ws2 = AssemblyWorkspaceState::default();
+    ws2.load_assembly(AssemblyDocument::empty("V19_12_MiddleSwap"));
+    ws2.apply_solved_output(make_out(comps_3));
+    ws2.preview_camera = camera_looking_at(
+        [0.0, 12.0, 0.0],
+        0.0,
+        1.56,
+        55.0,
+        ProjectionMode::Orthographic,
+    );
+
+    let w2_pre = ws2.pick_assembly_face_at(0.5, 0.5, 1.5).expect("w2 pre");
+    assert_eq!(w2_pre.comp_id, 2);
+    assert!((w2_pre.hit_point_mm_f64[1] - 12.0).abs() < 1e-3);
+    let orig_mid_fid = w2_pre.face_id;
+
+    // Publish an async-style Arc replacement with IDENTICAL len/aggregates/first/last and ONLY
+    // middle component #2 shifted +500 mm in X, +25 mm in Y, and a single middle TNP face ID mutated
+    // — WITHOUT bumping `ws2.revision`!
+    let mut next_out = make_out(vec![
+        make_comp(
+            1,
+            "First",
+            [-150.0, 0.0, 0.0],
+            0xBEEF_0001,
+            &plate_mesh,
+            2.0,
+        ),
+        make_comp(
+            2,
+            "Middle",
+            [500.0, 35.0, 0.0],
+            0xBEEF_0001,
+            &plate_mesh,
+            2.0,
+        ),
+        make_comp(3, "Last", [150.0, 0.0, 0.0], 0xBEEF_0001, &plate_mesh, 2.0),
+    ]);
+    let mut shifted_lm = (*plate_mesh).clone();
+    for fid in &mut shifted_lm.vert_face_ids {
+        *fid = fid.saturating_add(500);
+    }
+    for fm in &mut shifted_lm.faces {
+        fm.id = fm.id.saturating_add(500);
+    }
+    let shifted_arc = Arc::new(shifted_lm);
+    next_out.components[1].local_mesh = Some(Arc::clone(&shifted_arc));
+    next_out.components[1].leaf_instances[0].local_mesh = shifted_arc;
+
+    let rev_keep = ws2.revision;
+    let sg_before = ws2.solved_generation();
+    #[allow(clippy::arc_with_non_send_sync)]
+    ws2.apply_solved_output_arc(Arc::new(next_out));
+    assert_eq!(ws2.revision, rev_keep);
+    assert!(ws2.solved_generation() > sg_before);
+
+    // Pre-mutation coords MUST immediately miss (zero stale hit!)
+    assert!(
+        ws2.pick_assembly_face_at(0.5, 0.5, 1.5).is_none(),
+        "old middle coords must immediately miss after immutable Arc replacement"
+    );
+    // Post-mutation coords MUST hit comp #2 at Y = 37.0 with shifted face ID!
+    ws2.preview_camera = camera_looking_at(
+        [500.0, 37.0, 0.0],
+        0.0,
+        1.56,
+        55.0,
+        ProjectionMode::Orthographic,
+    );
+    let w2_post = ws2.pick_assembly_face_at(0.5, 0.5, 1.5).expect("w2 post");
+    assert_eq!(w2_post.comp_id, 2);
+    assert!((w2_post.hit_point_mm_f64[1] - 37.0).abs() < 1e-3);
+    assert_eq!(w2_post.face_id, orig_mid_fid + 500);
+
+    // Clear solved output -> picking cleanly returns None
+    ws2.clear_solved_output();
+    assert!(!ws2.has_solved_output());
+    assert!(ws2.pick_assembly_face_at(0.5, 0.5, 1.5).is_none());
+
+    // Raw external AssemblyBvh::sync ALSO catches in-place middle component mutation with IDENTICAL
+    // Vec pointer, len, mass/CoG/elapsed, first/last descriptors, and revision == 1!
+    let mut raw_bvh2 = AssemblyBvh::new();
+    let empty_h = HashSet::new();
+    let _ = raw_bvh2.sync(&raw_out, &empty_h, 1);
+    let cam_old_mid = camera_looking_at(
+        [0.0, 12.0, 0.0],
+        0.0,
+        1.56,
+        55.0,
+        ProjectionMode::Orthographic,
+    );
+    let raw2_pre = raw_bvh2
+        .raycast_camera_f64(&cam_old_mid, 0.5, 0.5, 1.5)
+        .expect("raw2 pre");
+    assert_eq!(raw2_pre.comp_id, 2);
+
+    let ptr_before = raw_out.components.as_ptr() as usize;
+    raw_out.components[1].translation_mm = [500.0, 35.0, 0.0];
+    raw_out.components[1].leaf_instances[0].world_transform_f64 =
+        mat4_from_pose_f64([500.0, 35.0, 0.0], [0.0; 3]);
+    raw_out.components[1].leaf_instances[0].world_bbox_min_f64 = [493.0, 35.0, -6.0];
+    raw_out.components[1].leaf_instances[0].world_bbox_max_f64 = [507.0, 37.0, 6.0];
+    assert_eq!(raw_out.components.as_ptr() as usize, ptr_before);
+
+    let st_raw_move = raw_bvh2.sync(&raw_out, &empty_h, 1);
+    assert_ne!(st_raw_move.last_build_kind, AssemblyBvhBuildKind::CacheHit);
+    assert!(
+        raw_bvh2
+            .raycast_camera_f64(&cam_old_mid, 0.5, 0.5, 1.5)
+            .is_none(),
+        "raw AssemblyBvh::sync must catch in-place middle transform mutation at same Vec ptr & rev"
+    );
+
+    // Raw AssemblyBvh::sync ALSO catches a single non-boundary vertex/face_id mutation inside a mesh!
+    let mut single_mut = (*raw_out.components[1].leaf_instances[0].local_mesh).clone();
+    let mid_v = single_mut.vert_face_ids.len() / 2 + 1;
+    single_mut.vert_face_ids[mid_v] = single_mut.vert_face_ids[mid_v].saturating_add(777);
+    raw_out.components[1].leaf_instances[0].local_mesh = Arc::new(single_mut);
+    let st_raw_single = raw_bvh2.sync(&raw_out, &empty_h, 1);
+    assert_eq!(
+        st_raw_single.last_build_kind,
+        AssemblyBvhBuildKind::FullRebuild,
+        "full-mesh BlasKey must catch even a single interior vert_face_ids mutation (zero sampling!)"
+    );
 }

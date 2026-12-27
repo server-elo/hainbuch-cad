@@ -648,6 +648,45 @@ fn atomic_write_hcproj_with_backup(
     Ok(())
 }
 
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // POSIX/BSD O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100)
+        0x0004 | 0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        // Linux x86/x86_64 O_NONBLOCK (0o4000) | O_NOFOLLOW (0o400000)
+        0x0800 | 0x20000
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // Linux ARM/AArch64 O_NONBLOCK (0o4000) | O_NOFOLLOW (0o100000)
+        0x0800 | 0x10000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")),
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm"))
+    )))]
+    {
+        0
+    }
+}
+
 fn open_verified_regular_file(
     path: &Path,
     context_label: &str,
@@ -665,6 +704,28 @@ fn open_verified_regular_file(
             path.display()
         )));
     }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = unix_nofollow_nonblock_flags();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        opts.open(path).map_err(|e| {
+            // ELOOP on O_NOFOLLOW signals a symlink swapped in between lstat and open(2).
+            if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
+                CoreError::InvalidDocument(format!(
+                    "{context_label}: Symlink-Austausch (O_NOFOLLOW TOCTOU) beim Oeffnen abgelehnt: '{}'",
+                    path.display()
+                ))
+            } else {
+                CoreError::Io(e)
+            }
+        })?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
     let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
@@ -999,15 +1060,82 @@ fn verify_target_not_symlink_file(path: &Path, label: &str) -> Result<(), CoreEr
     }
 }
 
+fn is_os_root_system_symlink(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(p.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// Checks that neither the immediate parent directory nor the deepest existing ancestor of
+/// `extract_dir` (excluding macOS root system symlinks `/tmp`, `/var`, `/etc`) is a symlink,
+/// preventing `create_dir_all` or nested extraction from escaping through a symlinked parent dir.
+fn verify_extract_parent_not_symlink(extract_dir: &Path) -> Result<(), CoreError> {
+    if let Some(parent) = extract_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !is_os_root_system_symlink(parent) {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Uebergeordnetes Extraktionsverzeichnis ist ein Symlink und wird abgelehnt: '{}'",
+                            parent.display()
+                        )));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Uebergeordnetes Extraktionsverzeichnis ist kein Verzeichnis: '{}'",
+                            parent.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Walk upward to the deepest existing ancestor that `create_dir_all` would
+                    // traverse, rejecting a symlinked parent component before creating any dir.
+                    let mut cur = parent.parent();
+                    while let Some(anc) = cur {
+                        if anc.as_os_str().is_empty() {
+                            break;
+                        }
+                        match std::fs::symlink_metadata(anc) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() && !is_os_root_system_symlink(anc)
+                                {
+                                    return Err(CoreError::InvalidDocument(format!(
+                                        "Vorhandenes uebergeordnetes Extraktionsverzeichnis ist ein Symlink und wird abgelehnt: '{}'",
+                                        anc.display()
+                                    )));
+                                }
+                                break;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                cur = anc.parent();
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extracts pre-validated embedded imports into `extract_dir/imports/` without ever following
-/// symlinks at `extract_dir`, `extract_dir/imports`, or any target filename. Performs a full
-/// pre-flight check before creating any directory or writing any byte, and stages writes via
-/// exclusive `create_new` temp files + `sync_all()` + atomic rename.
+/// symlinks at `extract_dir`, its immediate/deepest existing parent, `extract_dir/imports`, or
+/// any target filename. Performs a full pre-flight check before creating any directory or writing
+/// any byte, and stages writes via exclusive `create_new` temp files + `sync_all()` + atomic rename.
 fn extract_verified_imports_safely(
     extract_dir: &Path,
     imports: &[(String, Vec<u8>)],
 ) -> Result<(), CoreError> {
-    // 1. Pre-flight check on extract_dir, extract_dir/imports, and EVERY target file BEFORE writing.
+    // 1. Pre-flight check on parent, extract_dir, extract_dir/imports, and EVERY target file BEFORE writing.
+    verify_extract_parent_not_symlink(extract_dir)?;
     let extract_existed = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
     let imp_dir = extract_dir.join("imports");
     let imp_dir_existed = if !imports.is_empty() && extract_existed {
@@ -1022,22 +1150,42 @@ fn extract_verified_imports_safely(
         false
     };
 
-    // 2. Create extract_dir (if needed) and re-verify it is not a symlink.
+    // 2. Create extract_dir (if needed) and pin its directory identity on Unix.
     if !extract_existed {
         std::fs::create_dir_all(extract_dir)?;
     }
     let _ = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
+    #[cfg(unix)]
+    let extract_dir_id = {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(extract_dir)?;
+        (m.dev(), m.ino())
+    };
 
     if imports.is_empty() {
         return Ok(());
     }
 
-    // 3. Create extract_dir/imports (if needed) and re-verify it is not a symlink.
+    // 3. Create extract_dir/imports (if needed) and re-verify neither extract_dir nor imp_dir was swapped.
     if !imp_dir_existed {
         match std::fs::create_dir(&imp_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let cur_ext = std::fs::symlink_metadata(extract_dir)?;
+        if cur_ext.file_type().is_symlink()
+            || !cur_ext.file_type().is_dir()
+            || (cur_ext.dev(), cur_ext.ino()) != extract_dir_id
+        {
+            return Err(CoreError::InvalidDocument(format!(
+                "Extraktionsverzeichnis wurde waehrend der Vorbereitung ausgetauscht: '{}'",
+                extract_dir.display()
+            )));
         }
     }
     let _ = verify_path_not_symlink_dir(&imp_dir, "Import-Extraktionsverzeichnis")?;
@@ -1069,12 +1217,16 @@ fn extract_verified_imports_safely(
         }
     }
 
-    // 5. Re-verify directory identity & targets, then commit staged files atomically.
+    // 5. Re-verify BOTH extract_dir and imp_dir identities & targets, then commit staged files atomically.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let cur_ext = std::fs::symlink_metadata(extract_dir)?;
         let cur = std::fs::symlink_metadata(&imp_dir)?;
-        if cur.file_type().is_symlink()
+        if cur_ext.file_type().is_symlink()
+            || !cur_ext.file_type().is_dir()
+            || (cur_ext.dev(), cur_ext.ino()) != extract_dir_id
+            || cur.file_type().is_symlink()
             || !cur.file_type().is_dir()
             || (cur.dev(), cur.ino()) != imp_dir_id
         {
@@ -3224,5 +3376,74 @@ mod tests {
             canonical_collision_key("\u{304B}\u{3099}"),
             "Hiragana voiced GA must decompose to KA + dakuten"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v19_12_hcproj_rejects_symlinked_parent_extract_dir_and_uses_nofollow_open() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "hainbuch_hcproj_parent_symlink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let victim = root.join("victim");
+        let existing_sub_in_victim = victim.join("already_there");
+        std::fs::create_dir_all(&existing_sub_in_victim).unwrap();
+
+        let step_src = root.join("part.step");
+        std::fs::write(&step_src, b"ISO-10303-21;\nEND-ISO-10303-21;\n").unwrap();
+        let mut part = PartDocument::empty("ParentSymlinkTest");
+        part.push_feature(
+            "Imported",
+            FeatureKind::ImportedStep {
+                path: step_src.clone(),
+            },
+        );
+        let archive = root.join("test.hcproj");
+        ProjectPackage::from_part(part, None, None)
+            .save_hcproj(&archive)
+            .expect("save valid .hcproj");
+
+        // Plant a symlinked parent directory pointing to `victim`
+        let link_parent = root.join("link_parent");
+        symlink(&victim, &link_parent).unwrap();
+
+        // Case 1: Non-existent nested extract_dir under symlinked parent (`link_parent/nested/out`)
+        let nested_out = link_parent.join("nested").join("out");
+        let err1 = ProjectPackage::open_hcproj(&archive, &nested_out)
+            .expect_err("extracting under symlinked ancestor MUST fail closed");
+        assert!(
+            format!("{err1}").contains("Symlink"),
+            "expected symlink error, got: {err1}"
+        );
+        assert!(
+            !victim.join("nested").exists(),
+            "victim directory MUST remain 100% untouched on rejected symlinked ancestor"
+        );
+
+        // Case 2: Existing real subdirectory inside symlinked parent (`link_parent/already_there`)
+        let existing_via_link = link_parent.join("already_there");
+        let err2 = ProjectPackage::open_hcproj(&archive, &existing_via_link)
+            .expect_err("extracting into real dir inside symlinked parent MUST fail closed");
+        assert!(
+            format!("{err2}").contains("Symlink"),
+            "expected symlink error, got: {err2}"
+        );
+        assert!(
+            !existing_sub_in_victim.join("imports").exists(),
+            "victim/already_there MUST remain 100% untouched"
+        );
+
+        // Case 3: Direct O_NOFOLLOW verification on symlink archive path
+        let link_archive = root.join("link.hcproj");
+        symlink(&archive, &link_archive).unwrap();
+        assert!(
+            open_verified_regular_file(&link_archive, "test").is_err(),
+            "open_verified_regular_file MUST reject symlink atomically"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
