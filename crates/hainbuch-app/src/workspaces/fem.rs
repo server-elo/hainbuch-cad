@@ -6,12 +6,16 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::viewport::SelectionEngine;
+use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::evidence::{ContentHash, EngineeringEvidenceGraph, ReleaseDecision};
+#[cfg(test)]
+use hainbuch_core::fem::probe_gmsh_binary_at;
 use hainbuch_core::fem::{
-    compute_fem_bc_provenance_fingerprint_v2, find_gmsh_binary, AdaptiveConvergenceReport,
-    BoundaryReference, BoundarySide, ConvergenceVerdict, FemConfig, FemMesherKind,
-    FemModelBindingContext, FemResult, FemStatus, MeshConvergenceReport, ModalAnalysisResult,
+    compute_fem_bc_provenance_fingerprint_v2, probe_gmsh_solver, refresh_gmsh_probe,
+    verify_gmsh_minimal_mesh, AdaptiveConvergenceReport, BoundaryReference, BoundarySide,
+    ConvergenceVerdict, FemConfig, FemMesherKind, FemModelBindingContext, FemResult, FemStatus,
+    MeshConvergenceReport, ModalAnalysisResult, SolverProbeReport, SolverProbeStatus,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
@@ -21,7 +25,9 @@ use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::{MaterialKind, PartDocument};
 use hainbuch_kernel::RenderMesh;
 use serde::Serialize;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Authoritative immutable composite identity tying a FEM solve or live workspace state to:
 /// - Document content & pre-solve model revision (`doc_content_sha256`, `model_revision_sha256`),
@@ -250,6 +256,86 @@ pub enum FemAction {
     OpenCalculixLab,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GmshEnvSnapshot {
+    env_override: Option<String>,
+    path_env: Option<String>,
+    probed_path_stat: Option<(PathBuf, u64, u128, u32)>,
+}
+
+#[derive(Debug, Default)]
+struct AsyncGmshProbeSlot {
+    generation: u64,
+    in_flight: bool,
+    verifying_minimal: bool,
+    latest_report: Option<SolverProbeReport>,
+    latest_env: Option<GmshEnvSnapshot>,
+}
+
+fn lock_gmsh_slot(
+    mutex: &Mutex<AsyncGmshProbeSlot>,
+) -> std::sync::MutexGuard<'_, AsyncGmshProbeSlot> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn stat_gmsh_path(path: &Path) -> Option<(PathBuf, u64, u128, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let mode = 0u32;
+    Some((path.to_path_buf(), meta.len(), mtime_ns, mode))
+}
+
+fn capture_gmsh_env_snapshot(
+    probed_path: Option<&Path>,
+    override_path: Option<&Path>,
+) -> GmshEnvSnapshot {
+    let env_override = match override_path {
+        Some(p) => Some(p.to_string_lossy().to_string()),
+        None => std::env::var("GMSH_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    let path_env = if override_path.is_some() {
+        None
+    } else {
+        std::env::var("PATH").ok()
+    };
+    let target_path = override_path
+        .map(Path::to_path_buf)
+        .or_else(|| env_override.as_deref().map(PathBuf::from))
+        .or_else(|| probed_path.map(Path::to_path_buf));
+    let probed_path_stat = target_path.as_deref().and_then(stat_gmsh_path);
+    GmshEnvSnapshot {
+        env_override,
+        path_env,
+        probed_path_stat,
+    }
+}
+
+fn gmsh_status_path(status: &SolverProbeStatus) -> Option<&Path> {
+    match status {
+        SolverProbeStatus::NotFound => None,
+        SolverProbeStatus::LocatedNotRunnable { path, .. }
+        | SolverProbeStatus::RunnableVersionCompatible { path, .. }
+        | SolverProbeStatus::VerifiedMinimalExecution { path, .. } => Some(path.as_path()),
+    }
+}
+
 pub struct FemWorkspaceState {
     pub physics_mode: FemPhysicsMode,
     pub fem_cfg: FemConfig,
@@ -280,7 +366,11 @@ pub struct FemWorkspaceState {
     pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
     pub cached_overlay_max: f32,
     pub overlay_revision: u64,
-    gmsh_cached: Option<bool>,
+    gmsh_probe_report: Option<SolverProbeReport>,
+    gmsh_probe_env: Option<GmshEnvSnapshot>,
+    gmsh_probe_slot: Arc<(Mutex<AsyncGmshProbeSlot>, Condvar)>,
+    #[cfg(test)]
+    test_probe_override: Option<(PathBuf, Duration)>,
 }
 
 impl Default for FemWorkspaceState {
@@ -315,16 +405,253 @@ impl Default for FemWorkspaceState {
             cached_vertex_stress: None,
             cached_overlay_max: 1.0,
             overlay_revision: 0,
-            gmsh_cached: None,
+            gmsh_probe_report: None,
+            gmsh_probe_env: None,
+            gmsh_probe_slot: Arc::new((Mutex::new(AsyncGmshProbeSlot::default()), Condvar::new())),
+            #[cfg(test)]
+            test_probe_override: None,
         }
     }
 }
 
 impl FemWorkspaceState {
-    pub fn gmsh_available(&mut self) -> bool {
-        *self
-            .gmsh_cached
-            .get_or_insert_with(|| find_gmsh_binary().is_some())
+    pub fn is_gmsh_probe_verifying_minimal(&self) -> bool {
+        let slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
+        slot.in_flight && slot.verifying_minimal
+    }
+
+    #[cfg(test)]
+    pub fn is_gmsh_probe_in_flight(&self) -> bool {
+        lock_gmsh_slot(&self.gmsh_probe_slot.0).in_flight
+    }
+
+    #[cfg(test)]
+    pub fn gmsh_probe_report(&self) -> Option<&SolverProbeReport> {
+        self.gmsh_probe_report.as_ref()
+    }
+
+    /// Configures an instance-local Gmsh binary + timeout override for parallel-safe tests
+    /// without touching process-global `GMSH_BIN`. Passing `None` restores normal discovery.
+    #[cfg(test)]
+    pub fn set_test_gmsh_probe_override(&mut self, override_spec: Option<(PathBuf, Duration)>) {
+        self.test_probe_override = override_spec;
+        self.gmsh_probe_report = None;
+        self.gmsh_probe_env = None;
+        let mut slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        slot.latest_report = None;
+        slot.latest_env = None;
+        slot.in_flight = false;
+        slot.verifying_minimal = false;
+    }
+
+    fn current_test_override_path(&self) -> Option<&Path> {
+        #[cfg(test)]
+        {
+            self.test_probe_override.as_ref().map(|(p, _)| p.as_path())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    /// Polls the background Gmsh probe thread without blocking the UI thread.
+    /// Automatically triggers the initial probe on first call AND automatically invalidates and
+    /// re-probes whenever `GMSH_BIN`, `PATH`, or the target binary's size/mtime/mode changes.
+    /// Returns `true` while a background probe is still running.
+    pub fn poll_gmsh_probe(&mut self) -> bool {
+        let mut need_initial_probe = false;
+        let mut need_refresh_probe = false;
+        let override_path = self.current_test_override_path().map(Path::to_path_buf);
+        let in_flight = {
+            let mut slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
+            if let Some(rep) = slot.latest_report.take() {
+                self.gmsh_probe_report = Some(rep);
+                self.gmsh_probe_env = slot.latest_env.take();
+            }
+            if !slot.in_flight {
+                if self.gmsh_probe_report.is_none() {
+                    need_initial_probe = true;
+                } else {
+                    let current_path = self
+                        .gmsh_probe_report
+                        .as_ref()
+                        .and_then(|r| gmsh_status_path(&r.status));
+                    let live_env =
+                        capture_gmsh_env_snapshot(current_path, override_path.as_deref());
+                    if self.gmsh_probe_env.as_ref() != Some(&live_env) {
+                        self.gmsh_probe_report = None;
+                        self.gmsh_probe_env = None;
+                        need_refresh_probe = true;
+                    }
+                }
+            }
+            slot.in_flight
+        };
+
+        if need_refresh_probe {
+            self.spawn_gmsh_probe(true);
+            return true;
+        }
+        if need_initial_probe {
+            self.spawn_gmsh_probe(false);
+            return true;
+        }
+        in_flight
+    }
+
+    /// Explicitly clears cached Gmsh probe state and spawns a fresh bounded background probe.
+    pub fn refresh_gmsh_probe_async(&mut self) {
+        self.gmsh_probe_report = None;
+        self.gmsh_probe_env = None;
+        self.spawn_gmsh_probe(true);
+    }
+
+    /// Spawns a bounded background minimal Gmsh box-mesh verification run on the currently located
+    /// runnable binary so `VerifiedMinimalExecution` (green) is backed by real mesh output.
+    pub fn verify_gmsh_minimal_mesh_async(&mut self) {
+        let Some(path) = self
+            .gmsh_probe_report
+            .as_ref()
+            .and_then(|r| r.executable_path().map(Path::to_path_buf))
+        else {
+            self.refresh_gmsh_probe_async();
+            return;
+        };
+        let slot_arc = Arc::clone(&self.gmsh_probe_slot);
+        let override_path = self.current_test_override_path().map(Path::to_path_buf);
+        let gen = {
+            let mut slot = lock_gmsh_slot(&slot_arc.0);
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.in_flight = true;
+            slot.verifying_minimal = true;
+            slot.generation
+        };
+        let base_candidates = self
+            .gmsh_probe_report
+            .as_ref()
+            .map(|r| r.candidate_paths_checked.clone())
+            .unwrap_or_else(|| vec![path.clone()]);
+        let _ = std::thread::Builder::new()
+            .name("hainbuch-gmsh-verify".into())
+            .spawn(move || {
+                let status = verify_gmsh_minimal_mesh(&path, Duration::from_secs(15));
+                let env_snap =
+                    capture_gmsh_env_snapshot(gmsh_status_path(&status), override_path.as_deref());
+                let diag = match &status {
+                    SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
+                    | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
+                        vec![diagnostic.clone()]
+                    }
+                    SolverProbeStatus::LocatedNotRunnable { reason, .. } => vec![reason.clone()],
+                    SolverProbeStatus::NotFound => vec!["gmsh nicht gefunden".into()],
+                };
+                let report = SolverProbeReport {
+                    solver_name: "gmsh".into(),
+                    status,
+                    candidate_paths_checked: base_candidates,
+                    diagnostics: diag,
+                };
+                let mut slot = lock_gmsh_slot(&slot_arc.0);
+                if slot.generation == gen {
+                    slot.latest_report = Some(report);
+                    slot.latest_env = Some(env_snap);
+                    slot.in_flight = false;
+                    slot.verifying_minimal = false;
+                }
+                slot_arc.1.notify_all();
+            });
+    }
+
+    fn spawn_gmsh_probe(&mut self, force_refresh: bool) {
+        let slot_arc = Arc::clone(&self.gmsh_probe_slot);
+        #[cfg(test)]
+        let test_override = self.test_probe_override.clone();
+        let gen = {
+            let mut slot = lock_gmsh_slot(&slot_arc.0);
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.in_flight = true;
+            slot.verifying_minimal = false;
+            slot.generation
+        };
+        let _ = std::thread::Builder::new()
+            .name("hainbuch-gmsh-probe".into())
+            .spawn(move || {
+                #[cfg(test)]
+                let (report, env_snap) = if let Some((override_path, timeout)) = test_override {
+                    let status = probe_gmsh_binary_at(&override_path, timeout);
+                    let diag = match &status {
+                        SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
+                        | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
+                            vec![diagnostic.clone()]
+                        }
+                        SolverProbeStatus::LocatedNotRunnable { reason, .. } => {
+                            vec![reason.clone()]
+                        }
+                        SolverProbeStatus::NotFound => vec!["gmsh nicht gefunden".into()],
+                    };
+                    let env = capture_gmsh_env_snapshot(
+                        gmsh_status_path(&status),
+                        Some(override_path.as_path()),
+                    );
+                    (
+                        SolverProbeReport {
+                            solver_name: "gmsh".into(),
+                            status,
+                            candidate_paths_checked: vec![override_path],
+                            diagnostics: diag,
+                        },
+                        env,
+                    )
+                } else {
+                    let rep = if force_refresh {
+                        refresh_gmsh_probe()
+                    } else {
+                        probe_gmsh_solver()
+                    };
+                    let env = capture_gmsh_env_snapshot(gmsh_status_path(&rep.status), None);
+                    (rep, env)
+                };
+                #[cfg(not(test))]
+                let (report, env_snap) = {
+                    let rep = if force_refresh {
+                        refresh_gmsh_probe()
+                    } else {
+                        probe_gmsh_solver()
+                    };
+                    let env = capture_gmsh_env_snapshot(gmsh_status_path(&rep.status), None);
+                    (rep, env)
+                };
+                let mut slot = lock_gmsh_slot(&slot_arc.0);
+                if slot.generation == gen {
+                    slot.latest_report = Some(report);
+                    slot.latest_env = Some(env_snap);
+                    slot.in_flight = false;
+                    slot.verifying_minimal = false;
+                }
+                slot_arc.1.notify_all();
+            });
+    }
+
+    #[cfg(test)]
+    pub fn wait_gmsh_probe_settled(&mut self, timeout: Duration) -> Option<SolverProbeReport> {
+        let _ = self.poll_gmsh_probe();
+        let deadline = std::time::Instant::now() + timeout;
+        {
+            let mut slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
+            while slot.in_flight {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                slot = match self.gmsh_probe_slot.1.wait_timeout(slot, rem) {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        }
+        let _ = self.poll_gmsh_probe();
+        self.gmsh_probe_report.clone()
     }
 
     /// Immediately hides and clears the 3D stress/modal overlay so stale stresses can NEVER render
@@ -686,7 +1013,118 @@ pub fn ui_fem(
         .small(),
     );
     state.fem_cfg.material = doc.material;
-    let gmsh_found = state.gmsh_available();
+    let gmsh_probe_busy = state.poll_gmsh_probe();
+    let gmsh_verifying_minimal = state.is_gmsh_probe_verifying_minimal();
+    if gmsh_probe_busy {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    let gmsh_status = state.gmsh_probe_report.as_ref().map(|r| r.status.clone());
+
+    // Honest 4-tier Gmsh solver probe banner (non-blocking, NEVER green for LocatedNotRunnable!)
+    let (g_bg, g_stroke, g_col, g_txt, g_detail) = if gmsh_verifying_minimal {
+        (
+            Color32::from_rgb(236, 243, 254),
+            CAD_BLUE,
+            CAD_BLUE,
+            "Gmsh: Minimaler Mesh-Test laeuft im Hintergrund...".to_string(),
+            None,
+        )
+    } else {
+        match gmsh_status.as_ref() {
+            None => (
+                Color32::from_rgb(236, 243, 254),
+                CAD_BLUE,
+                CAD_BLUE,
+                "Gmsh: Solver-Pruefung laeuft im Hintergrund...".to_string(),
+                None,
+            ),
+            Some(SolverProbeStatus::NotFound) => (
+                Color32::from_rgb(245, 247, 250),
+                SW_BORDER,
+                CAD_MUTED,
+                "Gmsh: Nicht gefunden (Voxel-Hex8-Fallback aktiv)".to_string(),
+                None,
+            ),
+            Some(SolverProbeStatus::LocatedNotRunnable { path, reason }) => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                HAINBUCH_RED,
+                format!("Gmsh: Gefunden, aber nicht lauffaehig ({})", path.display()),
+                Some(format!("Ursache: {}", sanitize_ui_text(reason))),
+            ),
+            Some(SolverProbeStatus::RunnableVersionCompatible {
+                path,
+                version_string,
+                ..
+            }) => (
+                Color32::from_rgb(236, 243, 254),
+                CAD_BLUE,
+                CAD_BLUE,
+                format!(
+                    "Gmsh: Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Mesh verifiziert",
+                    sanitize_ui_text(version_string)
+                ),
+                Some(format!("Pfad: {}", path.display())),
+            ),
+            Some(SolverProbeStatus::VerifiedMinimalExecution {
+                path,
+                version_string,
+                minimal_check_ms,
+                ..
+            }) => (
+                Color32::from_rgb(235, 249, 240),
+                CAD_GREEN,
+                CAD_GREEN,
+                format!(
+                    "Gmsh: Minimaler Mesh-Test verifiziert (Version {}, {} ms)",
+                    sanitize_ui_text(version_string),
+                    minimal_check_ms
+                ),
+                Some(format!("Pfad: {}", path.display())),
+            ),
+        }
+    };
+    Frame::NONE
+        .fill(g_bg)
+        .stroke(Stroke::new(1.2_f32, g_stroke))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.colored_label(g_col, RichText::new(g_txt).strong().small());
+                    if let Some(detail) = g_detail {
+                        ui.label(RichText::new(detail).small().color(CAD_NAVY));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !gmsh_probe_busy,
+                            egui::Button::new("Solver neu pruefen").small(),
+                        )
+                        .clicked()
+                    {
+                        state.refresh_gmsh_probe_async();
+                        *status_toast = "Gmsh Solver-Pruefung im Hintergrund gestartet...".into();
+                    }
+                    if matches!(
+                        gmsh_status,
+                        Some(SolverProbeStatus::RunnableVersionCompatible { .. })
+                    ) && ui
+                        .add_enabled(
+                            !gmsh_probe_busy,
+                            egui::Button::new("Minimal-Mesh verifizieren").small(),
+                        )
+                        .clicked()
+                    {
+                        state.verify_gmsh_minimal_mesh_async();
+                        *status_toast =
+                            "Minimaler Gmsh-Mesh-Test im Hintergrund gestartet...".into();
+                    }
+                });
+            });
+        });
 
     // Direct 3D-Viewport B-Rep Face Selection binding (supports exact fixed_face_ids / load_face_ids!)
     let sel_faces: Vec<u32> = selection.selected_faces.clone();
@@ -811,11 +1249,6 @@ pub fn ui_fem(
                     "Voxel Hex8 (Naeherung)",
                 );
             });
-        if gmsh_found {
-            ui.colored_label(CAD_GREEN, "OK: Gmsh erkannt");
-        } else {
-            ui.colored_label(CAD_AMBER, "Gmsh nicht gefunden (Voxel-Fallback)");
-        }
         ui.separator();
         ui.label("Netzfeinheit:");
         ui.add(egui::Slider::new(

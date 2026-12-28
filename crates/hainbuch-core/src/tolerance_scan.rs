@@ -6,7 +6,12 @@
 //! segments while static overconstraint ("Doppelpassung"), cone angle mismatch, and bolted-joint
 //! lift-off ("Klaffen") govern real workpiece runout (`TIR`) and wear.
 
-use crate::assembly::{AssemblyBuildOutput, AssemblyDocument, ComponentSource};
+use crate::assembly::{AssemblyBuildOutput, AssemblyDocument, ComponentSource, MateKind};
+use crate::drawing::GdtSymbol;
+pub use crate::fem::{
+    SolverBinaryFingerprint, SolverProbeReport, SolverProbeStatus,
+    DEFAULT_SOLVER_PROBE_TIMEOUT_SECS,
+};
 use crate::{CoreError, FeatureKind, MaterialKind, PartDocument};
 use hainbuch_kernel::{BrepSolid, MassProperties, SurfaceKind};
 use serde::{Deserialize, Serialize};
@@ -1661,8 +1666,189 @@ impl Default for ScanLoadCase {
     }
 }
 
+/// Diagnostic code emitted when a tolerance scan relies on exploratory chuck template defaults
+/// rather than CAD-bound PMI / ISO 286 / assembly constraints.
+pub const TOLERANCE_SPEC_EXPLORATORY_DEFAULT_CODE: &str = "TOLERANCE_SPEC_EXPLORATORY_DEFAULT";
+
+/// Diagnostic code emitted when a tolerance specification lacks a concrete CAD target binding
+/// (`UnknownUnbound`) or its target binding cannot be resolved uniquely.
+pub const TOLERANCE_SPEC_UNBOUND_CODE: &str = "TOLERANCE_SPEC_UNBOUND";
+
+/// Diagnostic code emitted when multiple tolerance specs share conflicting/duplicate `spec_id`
+/// or bind ambiguously to overlapping CAD targets.
+pub const TOLERANCE_SPEC_AMBIGUOUS_BINDING_CODE: &str = "TOLERANCE_SPEC_AMBIGUOUS_BINDING";
+
+/// Diagnostic code emitted when a tolerance spec uses an unsupported, missing, or physically
+/// incompatible engineering unit.
+pub const TOLERANCE_SPEC_UNIT_INVALID_CODE: &str = "TOLERANCE_SPEC_UNIT_INVALID";
+
+/// Diagnostic code emitted when a tolerance spec is an explicit manual override (kept verbatim
+/// during scans, but distinct from CAD-bound PMI/ISO 286/assembly provenance).
+pub const TOLERANCE_SPEC_MANUAL_OVERRIDE_CODE: &str = "TOLERANCE_SPEC_MANUAL_OVERRIDE";
+
+/// Stable, unambiguous CAD target binding for a manufacturing tolerance specification.
+/// Replaces fragile display-name substring heuristics across parts, assemblies, and optimizer runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToleranceBindingTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi_dimension_entity_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi_gdt_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_mate_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso286_designation: Option<String>,
+}
+
+impl ToleranceBindingTarget {
+    /// Returns `true` ONLY when at least one concrete CAD geometry/PMI/assembly entity reference
+    /// is populated (never relying on display names alone).
+    pub fn has_concrete_cad_target(&self) -> bool {
+        let has_geom =
+            self.face_id.is_some() || self.tnp_face_key.is_some() || self.feature_id.is_some();
+        let has_pmi_with_geom =
+            (self.pmi_dimension_entity_id.is_some() || self.pmi_gdt_index.is_some()) && has_geom;
+        has_pmi_with_geom || self.assembly_mate_id.is_some() || has_geom
+    }
+
+    /// Deterministic human-readable target summary for diagnostics and audit trails.
+    pub fn canonical_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref p) = self.part_id {
+            parts.push(format!("part={p}"));
+        }
+        if let Some(cid) = self.component_id {
+            parts.push(format!("comp=#{cid}"));
+        }
+        if let Some(fid) = self.feature_id {
+            parts.push(format!("feat=F{fid}"));
+        }
+        if let Some(face) = self.face_id {
+            parts.push(format!("face=#{face}"));
+        }
+        if self.tnp_face_key.is_some() {
+            parts.push("tnp=bound".to_string());
+        }
+        if let Some(eid) = self.pmi_dimension_entity_id {
+            parts.push(format!("pmi_dim=#{eid}"));
+        }
+        if let Some(gi) = self.pmi_gdt_index {
+            parts.push(format!("pmi_gdt=[{gi}]"));
+        }
+        if let Some(mid) = self.assembly_mate_id {
+            parts.push(format!("mate=#{mid}"));
+        }
+        if let Some(ref iso) = self.iso286_designation {
+            parts.push(format!("iso286={iso}"));
+        }
+        if parts.is_empty() {
+            "<unbound>".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+}
+
+/// Explicit provenance distinguishing CAD-bound tolerances from manual overrides, exploratory
+/// chuck templates, and unbound/ambiguous inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ToleranceSpecProvenance {
+    BoundPmiDimension,
+    BoundPmiGdt,
+    BoundIso286Fit,
+    BoundAssemblyConstraint,
+    ExplicitManualOverride,
+    ExploratoryTemplateDefault,
+    #[default]
+    UnknownUnbound,
+}
+
+impl ToleranceSpecProvenance {
+    /// Returns `true` ONLY for real CAD-bound PMI / ISO 286 / assembly tolerance sources.
+    pub fn is_cad_bound(self) -> bool {
+        matches!(
+            self,
+            Self::BoundPmiDimension
+                | Self::BoundPmiGdt
+                | Self::BoundIso286Fit
+                | Self::BoundAssemblyConstraint
+        )
+    }
+
+    /// Returns `true` for CAD-bound tolerances OR explicit user-supplied manual overrides.
+    pub fn is_explicit_or_bound(self) -> bool {
+        self.is_cad_bound() || matches!(self, Self::ExplicitManualOverride)
+    }
+
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::BoundPmiDimension => "Gebundene PMI-Masstoleranz",
+            Self::BoundPmiGdt => "Gebundene PMI-Form-/Lagetoleranz (GD&T)",
+            Self::BoundIso286Fit => "Gebundene ISO-286-Passung",
+            Self::BoundAssemblyConstraint => "Gebundene Baugruppen-Bedingung",
+            Self::ExplicitManualOverride => "Expliziter manueller Override",
+            Self::ExploratoryTemplateDefault => "Explorative Standard-Vorlage (NICHT gebunden)",
+            Self::UnknownUnbound => "Unbekannt / Ungebunden",
+        }
+    }
+}
+
+/// Persistent typed tolerance-binding record stored alongside `PartDocument::pmi_dimensions` and
+/// `PartDocument::pmi_gdt` in `.hcad` / `.hcproj` files (`#[serde(default)]` backwards-compatible).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PmiToleranceBinding {
+    pub spec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    pub display_name: String,
+    pub category: ToleranceCategory,
+    pub unit: String,
+    #[serde(default)]
+    pub provenance: ToleranceSpecProvenance,
+    #[serde(default)]
+    pub binding_target: ToleranceBindingTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_wider_tol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_saving_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provenance_note: String,
+}
+
+/// Content-addressed identity digest binding a [`ToleranceScanReport`] to the exact geometry
+/// B-Rep SHA, tolerance specs, load case, sample count, Halton seed, active configuration, and
+/// document revision so stale scans are detected immediately after any edit or reopen.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToleranceScanIdentity {
+    pub scope: String,
+    pub target_name: String,
+    pub geometry_brep_sha256: String,
+    pub tolerance_specs_sha256: String,
+    pub load_case_sha256: String,
+    pub sample_count: usize,
+    pub halton_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_configuration: Option<String>,
+    pub revision_sha256: String,
+    pub combined_identity_sha256: String,
+}
+
 /// Candidate manufacturing tolerance evaluated by the "Angst-Toleranzen" scanner.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToleranceParameterSpec {
     pub name: String,
     pub category: ToleranceCategory,
@@ -1672,6 +1858,33 @@ pub struct ToleranceParameterSpec {
     pub current_machining_process: String,
     pub candidate_machining_process: String,
     pub estimated_cost_saving_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default)]
+    pub provenance: ToleranceSpecProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_target: Option<ToleranceBindingTarget>,
+}
+
+impl Default for ToleranceParameterSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            category: ToleranceCategory::NonFunctionalPocket,
+            unit: "mm".into(),
+            current_tol: 0.01,
+            candidate_wider_tol: 0.02,
+            current_machining_process: String::new(),
+            candidate_machining_process: String::new(),
+            estimated_cost_saving_pct: 0.0,
+            spec_id: None,
+            case_id: None,
+            provenance: ToleranceSpecProvenance::UnknownUnbound,
+            binding_target: None,
+        }
+    }
 }
 
 /// Actionable engineering traffic-light classification for a tolerance widening candidate.
@@ -1705,6 +1918,14 @@ pub struct ToleranceSensitivityItem {
     pub estimated_cost_saving_pct: f64,
     pub recommendation_de: String,
     pub engineering_reason_de: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default)]
+    pub provenance: ToleranceSpecProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_target: Option<ToleranceBindingTarget>,
 }
 
 /// Complete 360° elastic vs. rigid assembly tolerance sensitivity report.
@@ -1741,9 +1962,30 @@ pub struct ToleranceScanReport {
     /// Shared typed requested-vs-effective load contract audit for the 1D analytical solver.
     #[serde(default)]
     pub load_contract: LoadContractAudit,
+    /// Deterministic Halton quasi-Monte-Carlo index seed offset (`0` = canonical base sequence).
+    #[serde(default)]
+    pub halton_seed: u64,
+    /// Content-addressed identity digest of the exact geometry/B-Rep, tolerance specs, load case,
+    /// sample count/seed, and configuration/revision evaluated in this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_identity: Option<ToleranceScanIdentity>,
+    /// `true` ONLY when every evaluated tolerance spec is authentically CAD-bound (PMI dimension,
+    /// PMI GD&T, ISO 286 fit, or assembly constraint) with unambiguous target & valid explicit unit.
+    #[serde(default)]
+    pub all_tolerances_bound: bool,
+    /// `true` ONLY when BOTH `all_tolerances_bound` AND `release_grade_fastener_verified` hold
+    /// with zero tolerance-binding diagnostics. Always `false` for exploratory template defaults!
+    #[serde(default)]
+    pub release_grade_tolerance_verified: bool,
+    /// Structured provenance & target-binding diagnostics for all evaluated tolerance specs.
+    #[serde(default)]
+    pub tolerance_binding_diagnostics: Vec<String>,
 }
 
-/// Returns the 6 industrial clamping-chuck tolerance parameters audited by the Angst-Toleranzen scanner.
+/// Returns the 6 industrial clamping-chuck exploratory template tolerance parameters audited by the
+/// Angst-Toleranzen scanner when no real CAD-bound PMI/ISO 286/assembly tolerances are present.
+/// Every item is explicitly marked [`ToleranceSpecProvenance::ExploratoryTemplateDefault`] so
+/// exploratory defaults are NEVER confused with release-grade CAD-bound tolerances.
 pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
     vec![
         ToleranceParameterSpec {
@@ -1755,6 +1997,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "CNC-Kegelschleifen (±1')".into(),
             candidate_machining_process: "Hartdrehen (±4')".into(),
             estimated_cost_saving_pct: 14.0,
+            spec_id: Some("template:cone_angle_pairing".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
         ToleranceParameterSpec {
             name: "Plananschlag / Spindel-Auflage".into(),
@@ -1765,6 +2011,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "Feinschleifen / Läppen (5 µm)".into(),
             candidate_machining_process: "Schlichtdrehen (25 µm)".into(),
             estimated_cost_saving_pct: 9.0,
+            spec_id: Some("template:endstop_flatness".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
         ToleranceParameterSpec {
             name: "Führungsspiel Zugkolben (Hinterführung)".into(),
@@ -1775,6 +2025,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "Koordinatenschleifen H6/g5 (8 µm)".into(),
             candidate_machining_process: "CNC-Drehen H8/f7 schwimmend (45 µm)".into(),
             estimated_cost_saving_pct: 16.0,
+            spec_id: Some("template:piston_guide_clearance".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
         ToleranceParameterSpec {
             name: "360°-Segment-Wanddickenstreuung".into(),
@@ -1785,6 +2039,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "Paarungsschleifen (±5 µm)".into(),
             candidate_machining_process: "Einzel-CNC-Schleifen (±12 µm)".into(),
             estimated_cost_saving_pct: 11.0,
+            spec_id: Some("template:segment_wall_thickness".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
         ToleranceParameterSpec {
             name: "Schlitzbreite / Elastomer-Steg".into(),
@@ -1795,6 +2053,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "Drahterodieren / Feinfräsen (±0,05 mm)".into(),
             candidate_machining_process: "Standard-Fräsen ISO 2768-m (±0,30 mm)".into(),
             estimated_cost_saving_pct: 12.0,
+            spec_id: Some("template:elastomer_slot_width".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
         ToleranceParameterSpec {
             name: "Freistiche / Rückseiten-Taschen".into(),
@@ -1805,6 +2067,10 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
             current_machining_process: "Schlichtfräsen (±0,05 mm)".into(),
             candidate_machining_process: "Schruppen ISO 2768-c (±0,50 mm)".into(),
             estimated_cost_saving_pct: 15.0,
+            spec_id: Some("template:non_functional_pocket".into()),
+            case_id: Some("template_chuck_default".into()),
+            provenance: ToleranceSpecProvenance::ExploratoryTemplateDefault,
+            binding_target: None,
         },
     ]
 }
@@ -3063,18 +3329,441 @@ fn apply_inferred_hole_pattern_unverified(
     }
 }
 
-/// Derives exploratory `ScanLoadCase` geometry parameters from a single [`PartDocument`].
+/// Extracts an explicit ISO 286 designation token (e.g. `H7`, `g6`, `f7`, `js6`) if present as
+/// a standalone token in `text`. Never invents a fit when no valid ISO 286 code exists.
+fn detect_iso286_token(text: &str) -> Option<String> {
+    for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let tok = raw_tok.trim();
+        if tok.len() < 2 || tok.len() > 4 {
+            continue;
+        }
+        if let Ok(code) = crate::iso286::Iso286Code::parse(tok) {
+            if matches!(
+                code.letter.to_ascii_uppercase().as_str(),
+                "D" | "E" | "F" | "G" | "H" | "JS" | "K" | "M" | "N" | "P" | "R" | "S"
+            ) && (5..=12).contains(&code.grade)
+            {
+                return Some(code.canonical());
+            }
+        }
+    }
+    None
+}
+
+fn infer_category_from_pmi_dimension(
+    dim: &crate::step_validation::HydratedStepDimension,
+) -> ToleranceCategory {
+    if dim.is_angular {
+        return ToleranceCategory::ConeAnglePairing;
+    }
+    let name_l = dim.name.trim().to_ascii_lowercase();
+    let fmt_l = dim.formatted_si.to_ascii_lowercase();
+    if name_l.contains("cone") || name_l.contains("kegel") || name_l.contains("angle") {
+        ToleranceCategory::ConeAnglePairing
+    } else if name_l.contains("flat") || name_l.contains("plan") || name_l.contains("endstop") {
+        ToleranceCategory::EndstopFlatness
+    } else if name_l.contains("pocket") || name_l.contains("tasche") || name_l.contains("relief") {
+        ToleranceCategory::NonFunctionalPocket
+    } else if name_l.contains("slot") || name_l.contains("schlitz") || name_l.contains("nut") {
+        ToleranceCategory::ElastomerSlotWidth
+    } else if name_l.contains("wall") || name_l.contains("wand") || name_l.contains("thickness") {
+        ToleranceCategory::SegmentWallThickness
+    } else if name_l == "diameter"
+        || name_l == "radius"
+        || name_l.contains("bore")
+        || name_l.contains("guide")
+        || name_l.contains("fuehr")
+        || fmt_l.contains('ø')
+    {
+        ToleranceCategory::PistonGuideClearance
+    } else if dim.kind == crate::step_validation::StepPmiDimensionKind::Location {
+        ToleranceCategory::ElastomerSlotWidth
+    } else {
+        ToleranceCategory::SegmentWallThickness
+    }
+}
+
+fn infer_category_from_gdt_symbol(symbol: GdtSymbol) -> ToleranceCategory {
+    match symbol {
+        GdtSymbol::Angularity => ToleranceCategory::ConeAnglePairing,
+        GdtSymbol::Flatness
+        | GdtSymbol::Straightness
+        | GdtSymbol::Parallelism
+        | GdtSymbol::Perpendicularity => ToleranceCategory::EndstopFlatness,
+        GdtSymbol::Cylindricity
+        | GdtSymbol::Circularity
+        | GdtSymbol::Concentricity
+        | GdtSymbol::Runout => ToleranceCategory::PistonGuideClearance,
+        GdtSymbol::ProfileSurface | GdtSymbol::ProfileLine | GdtSymbol::Position => {
+            ToleranceCategory::NonFunctionalPocket
+        }
+    }
+}
+
+fn extract_pmi_dimension_band_si(
+    dim: &crate::step_validation::HydratedStepDimension,
+) -> Option<(f64, &'static str)> {
+    let unit = if dim.is_angular { "rad" } else { "mm" };
+    if let (Some(lo), Some(hi)) = (dim.lower_tol_si, dim.upper_tol_si) {
+        if lo.is_finite() && hi.is_finite() && hi >= lo {
+            let band = (hi - lo).abs();
+            if band > 1e-12 {
+                return Some((band, unit));
+            }
+        }
+    }
+    if let (Some(lo), Some(hi)) = (dim.lower_limit_si, dim.upper_limit_si) {
+        if lo.is_finite() && hi.is_finite() && hi >= lo {
+            let band = (hi - lo).abs();
+            if band > 1e-12 {
+                return Some((band, unit));
+            }
+        }
+    }
+    if let Some(hi) = dim.upper_tol_si {
+        if hi.is_finite() && hi.abs() > 1e-12 {
+            return Some((hi.abs(), unit));
+        }
+    }
+    if let Some(lo) = dim.lower_tol_si {
+        if lo.is_finite() && lo.abs() > 1e-12 {
+            return Some((lo.abs(), unit));
+        }
+    }
+    None
+}
+
+/// Extracts real CAD-bound PMI dimensional tolerances (`part.pmi_dimensions`), PMI GD&T
+/// callouts (`part.pmi_gdt`), and typed `part.pmi_tolerance_bindings` from a [`PartDocument`].
 ///
-/// Plain unthreaded `CircularHolePattern` features (e.g. `F24` `Ø8.5 mm` on `LK Ø104.8 mm`) are
-/// NEVER silently promoted to `"M8 12.9"` or any other release-grade preload: they are classified
-/// explicitly as [`FastenerSpecProvenance::UnknownExploratory`] with all DIN 336 / ISO 273
-/// candidate interpretations so [`validate_tolerance_scan_release_readiness`] blocks release
-/// approval fail-closed until explicit thread + strength class + interface metadata are supplied.
+/// Unbound PMI entries (missing face/TNP/feature binding) are emitted explicitly as
+/// [`ToleranceSpecProvenance::UnknownUnbound`] rather than silently promoted to bound specs.
+pub fn extract_bound_tolerances_from_part(
+    part: &PartDocument,
+    component_id: Option<u32>,
+) -> Vec<ToleranceParameterSpec> {
+    let mut specs: Vec<ToleranceParameterSpec> = Vec::new();
+    let comp_prefix = component_id
+        .map(|cid| format!("comp{cid}:"))
+        .unwrap_or_default();
+
+    // 1. Hydrated PMI dimensional & ISO 286 tolerances (`part.pmi_dimensions`)
+    for dim in &part.pmi_dimensions {
+        let Some((band_si, si_unit)) = extract_pmi_dimension_band_si(dim) else {
+            continue;
+        };
+        let explicit_binding = part
+            .pmi_tolerance_bindings
+            .iter()
+            .find(|b| b.binding_target.pmi_dimension_entity_id == Some(dim.step_entity_id));
+
+        let face_id = dim
+            .target_face_id
+            .or_else(|| dim.target_faces.iter().find_map(|fb| fb.target_face_id))
+            .or_else(|| explicit_binding.and_then(|b| b.binding_target.face_id));
+        let tnp_face_key = dim
+            .tnp_face_key
+            .clone()
+            .or_else(|| {
+                dim.target_faces
+                    .iter()
+                    .find_map(|fb| fb.tnp_face_key.clone())
+            })
+            .or_else(|| explicit_binding.and_then(|b| b.binding_target.tnp_face_key.clone()));
+        let feature_id = explicit_binding.and_then(|b| b.binding_target.feature_id);
+        let has_geom_binding =
+            (face_id.is_some() || tnp_face_key.is_some() || feature_id.is_some())
+                && !dim.has_partial_member_loss();
+
+        let iso286_designation = explicit_binding
+            .and_then(|b| b.binding_target.iso286_designation.clone())
+            .or_else(|| detect_iso286_token(&dim.formatted_si))
+            .or_else(|| detect_iso286_token(&dim.name));
+
+        let category = explicit_binding
+            .map(|b| b.category)
+            .unwrap_or_else(|| infer_category_from_pmi_dimension(dim));
+
+        let (current_tol, unit_str) = if dim.is_angular {
+            // Convert SI radians to arcmin for ConeAnglePairing consistency when angular
+            ((band_si.to_degrees() * 60.0), "arcmin".to_string())
+        } else {
+            (band_si, si_unit.to_string())
+        };
+
+        let candidate_wider_tol = explicit_binding
+            .and_then(|b| b.candidate_wider_tol)
+            .filter(|v| v.is_finite() && *v > current_tol)
+            .unwrap_or_else(|| (current_tol * 2.0).max(current_tol + 0.005));
+
+        let spec_id = explicit_binding
+            .map(|b| {
+                if comp_prefix.is_empty() {
+                    b.spec_id.clone()
+                } else {
+                    format!("{comp_prefix}{}", b.spec_id)
+                }
+            })
+            .unwrap_or_else(|| {
+                format!("{comp_prefix}pmi_dim:{}:#{}", part.name, dim.step_entity_id)
+            });
+        let case_id = explicit_binding.and_then(|b| b.case_id.clone());
+
+        let provenance = if !has_geom_binding {
+            ToleranceSpecProvenance::UnknownUnbound
+        } else if iso286_designation.is_some() {
+            ToleranceSpecProvenance::BoundIso286Fit
+        } else {
+            ToleranceSpecProvenance::BoundPmiDimension
+        };
+
+        let display_name = explicit_binding
+            .map(|b| b.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if dim.formatted_si.trim().is_empty() {
+                    format!("PMI #{} ({})", dim.step_entity_id, dim.name)
+                } else {
+                    format!("PMI #{} {}", dim.step_entity_id, dim.formatted_si)
+                }
+            });
+
+        let target = ToleranceBindingTarget {
+            spec_id: Some(spec_id.clone()),
+            case_id: case_id.clone(),
+            part_id: Some(part.name.clone()),
+            component_id,
+            feature_id,
+            face_id,
+            tnp_face_key,
+            pmi_dimension_entity_id: Some(dim.step_entity_id),
+            pmi_gdt_index: None,
+            assembly_mate_id: None,
+            iso286_designation,
+        };
+
+        let est_saving = explicit_binding
+            .and_then(|b| b.estimated_cost_saving_pct)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(10.0);
+
+        specs.push(ToleranceParameterSpec {
+            name: display_name,
+            category,
+            unit: unit_str.clone(),
+            current_tol,
+            candidate_wider_tol,
+            current_machining_process: format!(
+                "Gebundene PMI-Masstoleranz ({current_tol:.4} {unit_str})"
+            ),
+            candidate_machining_process: format!(
+                "Aufgeweiteter Kandidat ({candidate_wider_tol:.4} {unit_str})"
+            ),
+            estimated_cost_saving_pct: est_saving,
+            spec_id: Some(spec_id),
+            case_id,
+            provenance,
+            binding_target: Some(target),
+        });
+    }
+
+    // 2. PMI GD&T feature control frames (`part.pmi_gdt`)
+    for (g_idx, g) in part.pmi_gdt.iter().enumerate() {
+        if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
+            continue;
+        }
+        let explicit_binding = part
+            .pmi_tolerance_bindings
+            .iter()
+            .find(|b| b.binding_target.pmi_gdt_index == Some(g_idx));
+
+        let face_id = g
+            .target_face_id
+            .or_else(|| explicit_binding.and_then(|b| b.binding_target.face_id));
+        let tnp_face_key = g
+            .tnp_face_key
+            .clone()
+            .or_else(|| explicit_binding.and_then(|b| b.binding_target.tnp_face_key.clone()));
+        let feature_id = explicit_binding.and_then(|b| b.binding_target.feature_id);
+        let has_geom_binding = face_id.is_some() || tnp_face_key.is_some() || feature_id.is_some();
+
+        let category = explicit_binding
+            .map(|b| b.category)
+            .unwrap_or_else(|| infer_category_from_gdt_symbol(g.symbol));
+
+        let current_tol = g.tolerance_mm;
+        let candidate_wider_tol = explicit_binding
+            .and_then(|b| b.candidate_wider_tol)
+            .filter(|v| v.is_finite() && *v > current_tol)
+            .unwrap_or_else(|| (current_tol * 2.0).max(current_tol + 0.005));
+
+        let spec_id = explicit_binding
+            .map(|b| {
+                if comp_prefix.is_empty() {
+                    b.spec_id.clone()
+                } else {
+                    format!("{comp_prefix}{}", b.spec_id)
+                }
+            })
+            .unwrap_or_else(|| format!("{comp_prefix}pmi_gdt:{}:#{g_idx}", part.name));
+        let case_id = explicit_binding.and_then(|b| b.case_id.clone());
+
+        let provenance = if has_geom_binding {
+            ToleranceSpecProvenance::BoundPmiGdt
+        } else {
+            ToleranceSpecProvenance::UnknownUnbound
+        };
+
+        let display_name = explicit_binding
+            .map(|b| b.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if g.note.trim().is_empty() {
+                    format!("GD&T {} #{g_idx}", g.symbol.label_de())
+                } else {
+                    g.note.clone()
+                }
+            });
+
+        let target = ToleranceBindingTarget {
+            spec_id: Some(spec_id.clone()),
+            case_id: case_id.clone(),
+            part_id: Some(part.name.clone()),
+            component_id,
+            feature_id,
+            face_id,
+            tnp_face_key,
+            pmi_dimension_entity_id: None,
+            pmi_gdt_index: Some(g_idx),
+            assembly_mate_id: None,
+            iso286_designation: explicit_binding
+                .and_then(|b| b.binding_target.iso286_designation.clone()),
+        };
+
+        let est_saving = explicit_binding
+            .and_then(|b| b.estimated_cost_saving_pct)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(10.0);
+
+        specs.push(ToleranceParameterSpec {
+            name: display_name,
+            category,
+            unit: "mm".into(),
+            current_tol,
+            candidate_wider_tol,
+            current_machining_process: format!(
+                "PMI-GD&T {} ({current_tol:.4} mm)",
+                g.symbol.label_de()
+            ),
+            candidate_machining_process: format!(
+                "Aufgeweiteter GD&T-Kandidat ({candidate_wider_tol:.4} mm)"
+            ),
+            estimated_cost_saving_pct: est_saving,
+            spec_id: Some(spec_id),
+            case_id,
+            provenance,
+            binding_target: Some(target),
+        });
+    }
+
+    specs
+}
+
+/// Recursively extracts bound tolerances from embedded assembly components AND assembly-level
+/// tolerance-bearing mates (`MateKind::LimitDistance`).
+pub fn extract_bound_tolerances_from_assembly(
+    asm: &AssemblyDocument,
+) -> Vec<ToleranceParameterSpec> {
+    let mut specs: Vec<ToleranceParameterSpec> = Vec::new();
+    for comp in &asm.components {
+        if comp.suppressed {
+            continue;
+        }
+        match &comp.source {
+            ComponentSource::EmbeddedPart(part) => {
+                specs.extend(extract_bound_tolerances_from_part(part, Some(comp.id)));
+            }
+            ComponentSource::SubAssembly(sub) => {
+                specs.extend(extract_bound_tolerances_from_assembly(sub));
+            }
+            ComponentSource::StepFile { .. } => {}
+        }
+    }
+
+    for mate in &asm.mates {
+        if mate.suppressed {
+            continue;
+        }
+        if let MateKind::LimitDistance { min_mm, max_mm, .. } = mate.kind {
+            let valid = min_mm.is_finite() && max_mm.is_finite() && max_mm > min_mm;
+            let band_mm = if valid { max_mm - min_mm } else { 0.0 };
+            let spec_id = format!("asm_mate:{}:#{}", asm.name, mate.id);
+            let candidate_wider_tol = if valid {
+                (band_mm * 2.0).max(band_mm + 0.005)
+            } else {
+                0.0
+            };
+            specs.push(ToleranceParameterSpec {
+                name: format!("Mate #{} ({})", mate.id, mate.name),
+                category: ToleranceCategory::PistonGuideClearance,
+                unit: "mm".into(),
+                current_tol: band_mm,
+                candidate_wider_tol,
+                current_machining_process: format!(
+                    "Baugruppen-LimitDistance [{min_mm:.4}, {max_mm:.4}] mm (Band {band_mm:.4} mm)"
+                ),
+                candidate_machining_process: format!(
+                    "Aufgeweitetes Spiel ({candidate_wider_tol:.4} mm)"
+                ),
+                estimated_cost_saving_pct: 12.0,
+                spec_id: Some(spec_id.clone()),
+                case_id: asm.active_configuration.clone(),
+                provenance: if valid {
+                    ToleranceSpecProvenance::BoundAssemblyConstraint
+                } else {
+                    ToleranceSpecProvenance::UnknownUnbound
+                },
+                binding_target: Some(ToleranceBindingTarget {
+                    spec_id: Some(spec_id),
+                    case_id: asm.active_configuration.clone(),
+                    part_id: Some(asm.name.clone()),
+                    component_id: Some(mate.comp_a),
+                    feature_id: None,
+                    face_id: None,
+                    tnp_face_key: None,
+                    pmi_dimension_entity_id: None,
+                    pmi_gdt_index: None,
+                    assembly_mate_id: Some(mate.id),
+                    iso286_designation: None,
+                }),
+            });
+        }
+    }
+
+    specs
+}
+
+/// Derives `ScanLoadCase` and bound tolerance specifications from a single [`PartDocument`].
+///
+/// - Real CAD-bound PMI dimensional tolerances (`doc.pmi_dimensions`), PMI GD&T (`doc.pmi_gdt`),
+///   and typed `doc.pmi_tolerance_bindings` are extracted with exact values, explicit units,
+///   stable target bindings, and authentic provenance (`BoundPmiDimension`, `BoundIso286Fit`,
+///   `BoundPmiGdt`, or `UnknownUnbound` when face binding is missing).
+/// - ONLY when the part carries zero PMI tolerances does it fall back to
+///   [`default_chuck_tolerance_specs`], whose entries are explicitly tagged
+///   [`ToleranceSpecProvenance::ExploratoryTemplateDefault`] (blocking release verification).
+/// - Plain unthreaded `CircularHolePattern` features are NEVER silently promoted to release-grade
+///   fastener preloads (`FastenerSpecProvenance::UnknownExploratory`).
 pub fn infer_scan_params_from_part(
     part: &PartDocument,
 ) -> (ScanLoadCase, Vec<ToleranceParameterSpec>) {
     let mut lc = ScanLoadCase::default();
-    let specs = default_chuck_tolerance_specs();
+    let extracted = extract_bound_tolerances_from_part(part, None);
+    let specs = if extracted.is_empty() {
+        default_chuck_tolerance_specs()
+    } else {
+        extracted
+    };
     if let Some(cand) = find_largest_circular_hole_pattern_in_part(part) {
         apply_inferred_hole_pattern_unverified(&mut lc, &cand);
     } else if let Some(b0) = lc.bolts.first_mut() {
@@ -3094,18 +3783,24 @@ pub fn infer_scan_params_from_part(
     (lc, specs)
 }
 
-/// Derives exploratory `ScanLoadCase` geometry parameters (jaw/segment mass, CG radius, workpiece bore,
-/// cone length, bolt ring diameter & count) from an `AssemblyDocument` and optional rebuilt output.
+/// Derives `ScanLoadCase` geometry parameters and real bound tolerance specifications from an
+/// [`AssemblyDocument`] and optional rebuilt output.
 ///
-/// Plain `CircularHolePattern` bores are strictly classified as
-/// [`FastenerSpecProvenance::UnknownExploratory`] and NEVER promoted to release-grade fastener
-/// sizes or preloads from nominal hole diameter alone.
+/// Extracts bound PMI dimensional/GD&T tolerances from unsuppressed embedded parts AND
+/// tolerance-bearing assembly mates (`LimitDistance`), falling back to explicitly tagged
+/// [`ToleranceSpecProvenance::ExploratoryTemplateDefault`] specs ONLY when zero assembly/part
+/// tolerances exist.
 pub fn infer_scan_params_from_assembly(
     asm: &AssemblyDocument,
     build: Option<&AssemblyBuildOutput>,
 ) -> (ScanLoadCase, Vec<ToleranceParameterSpec>) {
     let mut lc = ScanLoadCase::default();
-    let specs = default_chuck_tolerance_specs();
+    let extracted = extract_bound_tolerances_from_assembly(asm);
+    let specs = if extracted.is_empty() {
+        default_chuck_tolerance_specs()
+    } else {
+        extracted
+    };
 
     // 1. Inspect parametric feature trees inside embedded components for bolt circles & bores
     let mut best_bolt_circle: Option<InferredHoleCircleCandidate> = None;
@@ -3242,6 +3937,331 @@ pub fn infer_scan_params_from_assembly(
     (lc, specs)
 }
 
+/// Converts an explicit tolerance value with engineering `unit` into the canonical physical unit
+/// consumed by the 360° analytical solver for `category`:
+/// - `ConeAnglePairing` -> `arcmin` (accepts `arcmin`, `deg`, `rad`, `arcsec`, or linear `mm`/`µm` chord on `cone_contact_length_mm`)
+/// - `EndstopFlatness | PistonGuideClearance | SegmentWallThickness` -> `µm` (`mm`, `µm`/`um`, `m`)
+/// - `ElastomerSlotWidth | NonFunctionalPocket` -> `mm` (`mm`, `µm`/`um`, `m`)
+///
+/// Rejects empty, unknown, non-finite, negative, or dimensionally incompatible units fail-closed.
+pub fn convert_tolerance_to_category_unit(
+    category: ToleranceCategory,
+    value: f64,
+    unit: &str,
+    cone_contact_length_mm: f64,
+) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!(
+            "{TOLERANCE_SPEC_UNIT_INVALID_CODE}: Toleranzwert ({value}) ist nicht endlich oder negativ"
+        ));
+    }
+    let u = unit.trim().to_ascii_lowercase();
+    if u.is_empty() {
+        return Err(format!(
+            "{TOLERANCE_SPEC_UNIT_INVALID_CODE}: Explizite Einheit fehlt fuer Kategorie {category:?}"
+        ));
+    }
+    match category {
+        ToleranceCategory::ConeAnglePairing => match u.as_str() {
+            "arcmin" | "'" | "min" => Ok(value),
+            "deg" | "°" => Ok(value * 60.0),
+            "rad" => Ok(value.to_degrees() * 60.0),
+            "arcsec" | "\"" => Ok(value / 60.0),
+            "mm" => {
+                let len = if cone_contact_length_mm.is_finite() && cone_contact_length_mm > 1.0 {
+                    cone_contact_length_mm
+                } else {
+                    40.0
+                };
+                Ok((value / len).atan().to_degrees() * 60.0)
+            }
+            "µm" | "um" | "micrometer" | "micrometers" => {
+                let len = if cone_contact_length_mm.is_finite() && cone_contact_length_mm > 1.0 {
+                    cone_contact_length_mm
+                } else {
+                    40.0
+                };
+                Ok(((value * 1.0e-3) / len).atan().to_degrees() * 60.0)
+            }
+            _ => Err(format!(
+                "{TOLERANCE_SPEC_UNIT_INVALID_CODE}: Ungueltige Winkeleinheit '{unit}' fuer ConeAnglePairing"
+            )),
+        },
+        ToleranceCategory::EndstopFlatness
+        | ToleranceCategory::PistonGuideClearance
+        | ToleranceCategory::SegmentWallThickness => match u.as_str() {
+            "µm" | "um" | "micrometer" | "micrometers" => Ok(value),
+            "mm" => Ok(value * 1_000.0),
+            "m" => Ok(value * 1_000_000.0),
+            _ => Err(format!(
+                "{TOLERANCE_SPEC_UNIT_INVALID_CODE}: Ungueltige lineare Einheit '{unit}' fuer {category:?} (erwartet 'mm' oder 'µm')"
+            )),
+        },
+        ToleranceCategory::ElastomerSlotWidth | ToleranceCategory::NonFunctionalPocket => {
+            match u.as_str() {
+                "mm" => Ok(value),
+                "µm" | "um" | "micrometer" | "micrometers" => Ok(value * 1.0e-3),
+                "m" => Ok(value * 1_000.0),
+                _ => Err(format!(
+                    "{TOLERANCE_SPEC_UNIT_INVALID_CODE}: Ungueltige lineare Einheit '{unit}' fuer {category:?} (erwartet 'mm' oder 'µm')"
+                )),
+            }
+        }
+    }
+}
+
+/// Validates provenance, target binding uniqueness, explicit units, and finite values across all
+/// tolerance specs. Returns `(all_tolerances_bound, diagnostics)`.
+///
+/// Fails closed (`all_tolerances_bound = false`) on empty specs, `ExploratoryTemplateDefault`,
+/// `UnknownUnbound`, `ExplicitManualOverride` without CAD binding, duplicate `spec_id`, invalid
+/// units, or missing concrete CAD target references.
+pub fn audit_tolerance_specs_binding(
+    specs: &[ToleranceParameterSpec],
+    cone_contact_length_mm: f64,
+) -> (bool, Vec<String>) {
+    let mut diags: Vec<String> = Vec::new();
+    if specs.is_empty() {
+        diags.push(format!(
+            "{TOLERANCE_SPEC_EXPLORATORY_DEFAULT_CODE}: Keine Toleranzspezifikationen uebergeben — Fallback auf explorative Standard-Vorlagen (NICHT freigabefaehig)."
+        ));
+        return (false, diags);
+    }
+
+    let mut all_bound = true;
+    let mut seen_spec_ids: HashSet<String> = HashSet::new();
+
+    for (idx, spec) in specs.iter().enumerate() {
+        if let Some(ref sid) = spec.spec_id {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() && !seen_spec_ids.insert(trimmed.to_string()) {
+                all_bound = false;
+                diags.push(format!(
+                    "{TOLERANCE_SPEC_AMBIGUOUS_BINDING_CODE}: Doppelte spec_id '{trimmed}' bei Toleranz #{idx} ('{}') — mehrdeutige Bindung blockiert.",
+                    spec.name
+                ));
+            }
+        }
+
+        if let Err(u_err) = convert_tolerance_to_category_unit(
+            spec.category,
+            spec.current_tol,
+            &spec.unit,
+            cone_contact_length_mm,
+        ) {
+            all_bound = false;
+            diags.push(format!("Toleranz #{idx} ('{}'): {u_err}", spec.name));
+        }
+
+        match spec.provenance {
+            ToleranceSpecProvenance::ExploratoryTemplateDefault => {
+                all_bound = false;
+                diags.push(format!(
+                    "{TOLERANCE_SPEC_EXPLORATORY_DEFAULT_CODE}: Toleranz #{idx} ('{}') stammt aus explorativer Standard-Vorlage (keine echte CAD/PMI-Bindung).",
+                    spec.name
+                ));
+            }
+            ToleranceSpecProvenance::UnknownUnbound => {
+                all_bound = false;
+                diags.push(format!(
+                    "{TOLERANCE_SPEC_UNBOUND_CODE}: Toleranz #{idx} ('{}') ist ungebunden oder mehrdeutig (UnknownUnbound — keine Fertigungsfreigabe).",
+                    spec.name
+                ));
+            }
+            ToleranceSpecProvenance::ExplicitManualOverride => {
+                all_bound = false;
+                diags.push(format!(
+                    "{TOLERANCE_SPEC_MANUAL_OVERRIDE_CODE}: Toleranz #{idx} ('{}') ist ein manueller Override (nicht direkt an CAD-PMI/Baugruppe gebunden).",
+                    spec.name
+                ));
+            }
+            ToleranceSpecProvenance::BoundPmiDimension
+            | ToleranceSpecProvenance::BoundPmiGdt
+            | ToleranceSpecProvenance::BoundIso286Fit
+            | ToleranceSpecProvenance::BoundAssemblyConstraint => {
+                let has_target = spec
+                    .binding_target
+                    .as_ref()
+                    .is_some_and(ToleranceBindingTarget::has_concrete_cad_target);
+                if !has_target {
+                    all_bound = false;
+                    diags.push(format!(
+                        "{TOLERANCE_SPEC_UNBOUND_CODE}: Toleranz #{idx} ('{}') deklariert {:?}, aber binding_target enthaelt keine konkrete CAD-Zielreferenz (Face/TNP/Feature/PMI/Mate).",
+                        spec.name, spec.provenance
+                    ));
+                }
+            }
+        }
+    }
+
+    (all_bound, diags)
+}
+
+/// Fail-closed gate verifying that EVERY tolerance spec is authentically CAD-bound with valid
+/// units and zero ambiguity.
+pub fn validate_tolerance_specs_binding(
+    specs: &[ToleranceParameterSpec],
+) -> Result<(), Vec<String>> {
+    let (all_bound, diags) = audit_tolerance_specs_binding(specs, 42.0);
+    if all_bound && diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+fn canonical_sha256_of_serializable<T: Serialize>(value: &T, tag: &str) -> String {
+    let mut canonical = String::with_capacity(512);
+    match crate::cache::canonical_serde::to_canonical_value(value) {
+        Ok(v) => crate::cache::write_canonical_json(&v, &mut canonical),
+        Err(e) => {
+            let _ = write!(canonical, "__serde_err:{tag}:{e}");
+        }
+    }
+    crate::drawing::sha256_hex(canonical.as_bytes())
+}
+
+fn finalize_tolerance_scan_identity(mut id: ToleranceScanIdentity) -> ToleranceScanIdentity {
+    let payload = format!(
+        "tol_scan_id_v1|scope:{}|target:{}|brep:{}|specs:{}|lc:{}|n:{}|seed:{}|cfg:{:?}|rev:{}",
+        id.scope,
+        id.target_name,
+        id.geometry_brep_sha256,
+        id.tolerance_specs_sha256,
+        id.load_case_sha256,
+        id.sample_count,
+        id.halton_seed,
+        id.active_configuration,
+        id.revision_sha256
+    );
+    id.combined_identity_sha256 = crate::drawing::sha256_hex(payload.as_bytes());
+    id
+}
+
+/// Computes the deterministic content-addressed [`ToleranceScanIdentity`] for a [`PartDocument`],
+/// binding geometry/B-Rep SHA, tolerance specs, load case, sample count, Halton seed, active
+/// configuration, and complete document revision so any edit or reopen invalidates stale scans.
+pub fn compute_tolerance_scan_identity_part(
+    part: &PartDocument,
+    solid: Option<&BrepSolid>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanIdentity {
+    let geometry_brep_sha256 = match solid {
+        Some(s) => s
+            .canonical_brep_sha256()
+            .unwrap_or_else(|_| "BREP_SHA_ERROR".to_string()),
+        None => canonical_sha256_of_serializable(
+            &(
+                &part.features,
+                &part.parameters,
+                &part.parameter_bindings,
+                part.rollback_count,
+                &part.active_configuration,
+            ),
+            "part_geom_fallback",
+        ),
+    };
+    let active_specs: Vec<ToleranceParameterSpec> = if specs.is_empty() {
+        default_chuck_tolerance_specs()
+    } else {
+        specs.to_vec()
+    };
+    let tolerance_specs_sha256 = canonical_sha256_of_serializable(&active_specs, "tol_specs");
+    let load_case_sha256 = canonical_sha256_of_serializable(load_case, "load_case");
+    let revision_sha256 = canonical_sha256_of_serializable(part, "part_doc");
+    finalize_tolerance_scan_identity(ToleranceScanIdentity {
+        scope: "part".into(),
+        target_name: part.name.clone(),
+        geometry_brep_sha256,
+        tolerance_specs_sha256,
+        load_case_sha256,
+        sample_count: sample_count.clamp(32, 512),
+        halton_seed,
+        active_configuration: part.active_configuration.clone(),
+        revision_sha256,
+        combined_identity_sha256: String::new(),
+    })
+}
+
+/// Computes the deterministic content-addressed [`ToleranceScanIdentity`] for an [`AssemblyDocument`]
+/// and optional rebuilt output, invalidating immediately on any component geometry, mate,
+/// tolerance, load case, configuration, seed, or reopen change.
+pub fn compute_tolerance_scan_identity_assembly(
+    asm: &AssemblyDocument,
+    build: Option<&AssemblyBuildOutput>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanIdentity {
+    let geometry_brep_sha256 = if let Some(out) = build {
+        let mut geom_payload = String::with_capacity(512);
+        let _ = write!(
+            geom_payload,
+            "asm_build:{}|mass:{:.6}|comps:{}",
+            asm.name,
+            out.total_mass_grams,
+            out.components.len()
+        );
+        for c in &out.components {
+            let _ = write!(
+                geom_payload,
+                "|c{}:{}:{:.6},{:.6},{:.6}:{:.6},{:.6},{:.6}:{:.6}:f{}:v{}",
+                c.id,
+                c.name,
+                c.translation_mm[0],
+                c.translation_mm[1],
+                c.translation_mm[2],
+                c.rotation_deg[0],
+                c.rotation_deg[1],
+                c.rotation_deg[2],
+                c.mass_grams,
+                c.mesh.faces.len(),
+                c.mesh.positions.len()
+            );
+        }
+        crate::drawing::sha256_hex(geom_payload.as_bytes())
+    } else {
+        canonical_sha256_of_serializable(&(&asm.components, &asm.mates, &asm.patterns), "asm_geom")
+    };
+    let active_specs: Vec<ToleranceParameterSpec> = if specs.is_empty() {
+        default_chuck_tolerance_specs()
+    } else {
+        specs.to_vec()
+    };
+    let tolerance_specs_sha256 = canonical_sha256_of_serializable(&active_specs, "tol_specs");
+    let load_case_sha256 = canonical_sha256_of_serializable(load_case, "load_case");
+    let revision_sha256 = canonical_sha256_of_serializable(asm, "asm_doc");
+    finalize_tolerance_scan_identity(ToleranceScanIdentity {
+        scope: "assembly".into(),
+        target_name: asm.name.clone(),
+        geometry_brep_sha256,
+        tolerance_specs_sha256,
+        load_case_sha256,
+        sample_count: sample_count.clamp(32, 512),
+        halton_seed,
+        active_configuration: asm.active_configuration.clone(),
+        revision_sha256,
+        combined_identity_sha256: String::new(),
+    })
+}
+
+/// Returns `true` ONLY when `report.scan_identity` matches `current_identity` cryptographically
+/// (`combined_identity_sha256` exact match and non-empty). Any geometry, tolerance, load,
+/// configuration, seed, or reopen change returns `false` (stale).
+pub fn is_scan_fresh_for_identity(
+    report: &ToleranceScanReport,
+    current_identity: &ToleranceScanIdentity,
+) -> bool {
+    report.scan_identity.as_ref().is_some_and(|id| {
+        !id.combined_identity_sha256.is_empty()
+            && id.combined_identity_sha256 == current_identity.combined_identity_sha256
+    })
+}
+
 /// Runs a release-grade 360° tolerance scan, **failing closed** if any bolt specification fails
 /// [`validate_tolerance_scan_release_readiness`] (e.g. unverified / ambiguous nominal hole bore).
 pub fn run_release_grade_tolerance_scan(
@@ -3259,6 +4279,92 @@ pub fn run_release_grade_tolerance_scan(
     ))
 }
 
+/// Strict release-grade 360° tolerance scan failing closed unless BOTH fastener/load-contract
+/// validation AND CAD tolerance-binding validation ([`validate_tolerance_specs_binding`]) pass!
+pub fn run_release_grade_bound_tolerance_scan(
+    assembly_name: &str,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+    scan_identity: Option<ToleranceScanIdentity>,
+) -> Result<ToleranceScanReport, Vec<String>> {
+    let mut errs = Vec::new();
+    if let Err(lc_errs) = validate_tolerance_scan_release_readiness(load_case) {
+        errs.extend(lc_errs);
+    }
+    if let Err(tol_errs) = validate_tolerance_specs_binding(specs) {
+        errs.extend(tol_errs);
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    Ok(run_assembly_tolerance_scan_with_options(
+        assembly_name,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+        scan_identity,
+    ))
+}
+
+/// Runs a tolerance scan bound directly to a [`PartDocument`] (computing and attaching its
+/// [`ToleranceScanIdentity`] automatically).
+pub fn run_part_tolerance_scan(
+    part: &PartDocument,
+    solid: Option<&BrepSolid>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanReport {
+    let id = compute_tolerance_scan_identity_part(
+        part,
+        solid,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    );
+    run_assembly_tolerance_scan_with_options(
+        &part.name,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+        Some(id),
+    )
+}
+
+/// Runs a tolerance scan bound directly to an [`AssemblyDocument`] (computing and attaching its
+/// [`ToleranceScanIdentity`] automatically).
+pub fn run_assembly_tolerance_scan_bound(
+    asm: &AssemblyDocument,
+    build: Option<&AssemblyBuildOutput>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanReport {
+    let id = compute_tolerance_scan_identity_assembly(
+        asm,
+        build,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    );
+    run_assembly_tolerance_scan_with_options(
+        &asm.name,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+        Some(id),
+    )
+}
+
 /// Runs a deterministic Halton quasi-Monte-Carlo 360° elastic vs. rigid tolerance sensitivity scan,
 /// evaluating elastic averaging under draw force, cone bearing & wear work, bolted-joint lift-off
 /// (`Klaffen`), and static overconstraint ("Doppelpassung") relief for every tolerance parameter.
@@ -3268,8 +4374,22 @@ pub fn run_assembly_tolerance_scan(
     specs: &[ToleranceParameterSpec],
     sample_count: usize,
 ) -> ToleranceScanReport {
+    run_assembly_tolerance_scan_with_options(assembly_name, load_case, specs, sample_count, 0, None)
+}
+
+/// Full-control deterministic 360° tolerance sensitivity scan with explicit `halton_seed` and
+/// optional [`ToleranceScanIdentity`].
+pub fn run_assembly_tolerance_scan_with_options(
+    assembly_name: &str,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+    scan_identity: Option<ToleranceScanIdentity>,
+) -> ToleranceScanReport {
     let n_samples = sample_count.clamp(32, 512);
-    let active_specs: Vec<ToleranceParameterSpec> = if specs.is_empty() {
+    let fell_back_to_defaults = specs.is_empty();
+    let active_specs: Vec<ToleranceParameterSpec> = if fell_back_to_defaults {
         default_chuck_tolerance_specs()
     } else {
         specs.to_vec()
@@ -3308,16 +4428,36 @@ pub fn run_assembly_tolerance_scan(
     } else {
         0.0
     };
+    let cone_len_safe =
+        if load_case.cone_contact_length_mm.is_finite() && load_case.cone_contact_length_mm > 1.0 {
+            load_case.cone_contact_length_mm
+        } else {
+            42.0
+        };
     let f_rad_nom = draw_force / (alpha_rad + rho_f_rad).tan();
     let omega = 2.0 * PI * rpm_clean / 60.0;
     let n_seg = load_case.segment_count.clamp(3, 6);
     let centrifugal_loss_n = (n_seg as f64) * seg_mass * (seg_cg_r * 1e-3) * omega * omega;
     let effective_radial_clamping_force_n = (f_rad_nom - centrifugal_loss_n).max(0.0);
 
-    // 1b. Evaluate shared typed 1D load contract BEFORE building recommendations
+    // 1b. Evaluate shared typed 1D load contract & tolerance binding provenance BEFORE recommendations
     let load_contract = audit_1d_load_contract(load_case);
     let release_grade_fastener_verified = load_contract.is_release_grade_ready();
     let fastener_spec_diagnostics = load_contract.blocking_messages();
+
+    let (all_tolerances_bound, mut tolerance_binding_diagnostics) =
+        audit_tolerance_specs_binding(&active_specs, cone_len_safe);
+    if fell_back_to_defaults {
+        tolerance_binding_diagnostics.insert(
+            0,
+            format!(
+                "{TOLERANCE_SPEC_EXPLORATORY_DEFAULT_CODE}: Leere Toleranzliste uebergeben — 6 explorative Standard-Vorlagen verwendet."
+            ),
+        );
+    }
+    let release_grade_tolerance_verified = all_tolerances_bound
+        && tolerance_binding_diagnostics.is_empty()
+        && release_grade_fastener_verified;
 
     // 2. Bolted joint 1D VDI 2230 pre-tension & gap opening ("Klaffen")
     let (bolt_lift_off_safety_factor, max_joint_gap_opening_um) =
@@ -3326,13 +4466,14 @@ pub fn run_assembly_tolerance_scan(
         max_joint_gap_opening_um > load_case.max_allowed_gap_um.max(0.0);
 
     // 3. Baseline rigid worst-case & 360° elastic quasi-Monte-Carlo simulation
-    let base_params = extract_tol_params(&active_specs);
+    let base_params = extract_tol_params(&active_specs, cone_len_safe);
     let rigid_worst_case_runout_um = compute_rigid_worst_case_runout_um(load_case, &base_params);
     let base_sim = simulate_360_elastic_ensemble(
         load_case,
         &base_params,
         effective_radial_clamping_force_n,
         n_samples,
+        halton_seed,
     );
 
     let elastic_averaging_gain_pct = if rigid_worst_case_runout_um.is_finite()
@@ -3363,11 +4504,31 @@ pub fn run_assembly_tolerance_scan(
         } else {
             1.0e5
         };
-        let candidate_valid = spec.candidate_wider_tol.is_finite()
-            && spec.candidate_wider_tol >= 0.0
-            && spec.candidate_wider_tol <= max_valid_cand;
+        let converted_current = convert_tolerance_to_category_unit(
+            spec.category,
+            spec.current_tol,
+            &spec.unit,
+            cone_len_safe,
+        );
+        let converted_cand = convert_tolerance_to_category_unit(
+            spec.category,
+            spec.candidate_wider_tol,
+            &spec.unit,
+            cone_len_safe,
+        );
+        let candidate_valid = matches!(
+            (&converted_current, &converted_cand),
+            (Ok(cur), Ok(cand)) if cur.is_finite() && *cur >= 0.0 && *cur <= max_valid_cand && cand.is_finite() && *cand >= 0.0 && *cand <= max_valid_cand
+        );
 
         if !candidate_valid {
+            let reason_detail = match (converted_current, converted_cand) {
+                (Err(e), _) | (_, Err(e)) => e,
+                _ => format!(
+                    "Kandidaten-Toleranzwert ({}) ist nicht endlich oder außerhalb des gültigen physikalischen Bereichs [0, {:.0}] {} — Fail-Closed auf ROT gesetzt.",
+                    spec.candidate_wider_tol, max_valid_cand, spec.unit
+                ),
+            };
             items.push(ToleranceSensitivityItem {
                 name: spec.name.clone(),
                 category: spec.category,
@@ -3382,29 +4543,45 @@ pub fn run_assembly_tolerance_scan(
                 widened_wear_work_mj: base_sim.mean_wear_work_mj,
                 overconstrained_relief_um: 0.0,
                 estimated_cost_saving_pct: 0.0,
-                recommendation_de: "ROT (Ungültiger Toleranzkandidat — Aufweitung blockiert)".into(),
-                engineering_reason_de: format!(
-                    "Kandidaten-Toleranzwert ({}) ist nicht endlich oder außerhalb des gültigen physikalischen Bereichs [0, {:.0}] {} — Fail-Closed auf ROT gesetzt.",
-                    spec.candidate_wider_tol, max_valid_cand, spec.unit
-                ),
+                recommendation_de: "ROT (Ungültiger Toleranzkandidat — Aufweitung blockiert)"
+                    .into(),
+                engineering_reason_de: reason_detail,
+                spec_id: spec.spec_id.clone(),
+                case_id: spec.case_id.clone(),
+                provenance: spec.provenance,
+                binding_target: spec.binding_target.clone(),
             });
             continue;
         }
 
-        // Apply the single-item override directly to `base_params` so duplicate categories
-        // never silently overwrite an earlier spec entry during sensitivity evaluation.
-        let mut widened_params = base_params;
-        apply_tol_param(&mut widened_params, spec.category, spec.candidate_wider_tol);
+        let cur_phys = converted_current.unwrap_or(0.0);
+        let cand_phys = converted_cand.unwrap_or(0.0);
+
+        // Evaluate spec-local baseline and widened ensemble using unit-converted physical values
+        // so multiple specs in the same category never silently overwrite each other.
+        let mut spec_base_params = base_params;
+        apply_tol_param(&mut spec_base_params, spec.category, cur_phys);
+        let spec_base_sim = simulate_360_elastic_ensemble(
+            load_case,
+            &spec_base_params,
+            effective_radial_clamping_force_n,
+            n_samples,
+            halton_seed,
+        );
+        let mut widened_params = spec_base_params;
+        apply_tol_param(&mut widened_params, spec.category, cand_phys);
         let wide_sim = simulate_360_elastic_ensemble(
             load_case,
             &widened_params,
             effective_radial_clamping_force_n,
             n_samples,
+            halton_seed,
         );
 
-        let delta_runout_um = wide_sim.p99_runout_um - base_sim.p99_runout_um;
-        let overconstrained_relief_um = (base_sim.p99_runout_um - wide_sim.p99_runout_um).max(0.0);
-        let delta_bearing_pct = wide_sim.mean_bearing_pct - base_sim.mean_bearing_pct;
+        let delta_runout_um = wide_sim.p99_runout_um - spec_base_sim.p99_runout_um;
+        let overconstrained_relief_um =
+            (spec_base_sim.p99_runout_um - wide_sim.p99_runout_um).max(0.0);
+        let delta_bearing_pct = wide_sim.mean_bearing_pct - spec_base_sim.mean_bearing_pct;
 
         if overconstrained_relief_um > 0.5 {
             overconstraint_detected = true;
@@ -3426,7 +4603,7 @@ pub fn run_assembly_tolerance_scan(
         let (raw_recommendation_de, engineering_reason_de) = build_german_guidance(
             spec,
             traffic_light,
-            base_sim.p99_runout_um,
+            spec_base_sim.p99_runout_um,
             wide_sim.p99_runout_um,
             delta_runout_um,
             overconstrained_relief_um,
@@ -3434,12 +4611,17 @@ pub fn run_assembly_tolerance_scan(
             wide_sim.mean_wear_work_mj,
             effective_radial_clamping_force_n,
         );
-        let recommendation_de = if release_grade_fastener_verified {
-            raw_recommendation_de
-        } else {
+        let recommendation_de = if !release_grade_fastener_verified {
             format!(
                 "[EXPLORATORY / NICHT FREIGABEFÄHIG — unbestätigte oder synthetische Lastannahme] {raw_recommendation_de}"
             )
+        } else if !spec.provenance.is_cad_bound() {
+            format!(
+                "[VORLAGE / NICHT CAD-GEBUNDEN — {}] {raw_recommendation_de}",
+                spec.provenance.label_de()
+            )
+        } else {
+            raw_recommendation_de
         };
 
         items.push(ToleranceSensitivityItem {
@@ -3449,7 +4631,7 @@ pub fn run_assembly_tolerance_scan(
             current_tol: spec.current_tol,
             candidate_wider_tol: spec.candidate_wider_tol,
             traffic_light,
-            baseline_elastic_p99_runout_um: base_sim.p99_runout_um,
+            baseline_elastic_p99_runout_um: spec_base_sim.p99_runout_um,
             widened_elastic_p99_runout_um: wide_sim.p99_runout_um,
             delta_runout_um,
             widened_cone_bearing_pct: wide_sim.mean_bearing_pct,
@@ -3458,6 +4640,10 @@ pub fn run_assembly_tolerance_scan(
             estimated_cost_saving_pct: clean_cost_saving,
             recommendation_de,
             engineering_reason_de,
+            spec_id: spec.spec_id.clone(),
+            case_id: spec.case_id.clone(),
+            provenance: spec.provenance,
+            binding_target: spec.binding_target.clone(),
         });
     }
 
@@ -3478,6 +4664,7 @@ pub fn run_assembly_tolerance_scan(
                     .total_cmp(&a.estimated_cost_saving_pct)
             })
             .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.spec_id.cmp(&b.spec_id))
     });
 
     let total_safe_cost_saving_pct: f64 = items
@@ -3513,6 +4700,11 @@ pub fn run_assembly_tolerance_scan(
         release_grade_fastener_verified,
         fastener_spec_diagnostics,
         load_contract,
+        halton_seed,
+        scan_identity,
+        all_tolerances_bound,
+        release_grade_tolerance_verified,
+        tolerance_binding_diagnostics,
     }
 }
 
@@ -3538,7 +4730,10 @@ fn apply_tol_param(b: &mut TolParamBundle, category: ToleranceCategory, value: f
     }
 }
 
-fn extract_tol_params(specs: &[ToleranceParameterSpec]) -> TolParamBundle {
+fn extract_tol_params(
+    specs: &[ToleranceParameterSpec],
+    cone_contact_length_mm: f64,
+) -> TolParamBundle {
     let mut b = TolParamBundle {
         cone_angle_arcmin: 1.0,
         endstop_flatness_um: 5.0,
@@ -3548,10 +4743,18 @@ fn extract_tol_params(specs: &[ToleranceParameterSpec]) -> TolParamBundle {
         non_func_pocket_mm: 0.05,
     };
     for s in specs {
-        if !s.current_tol.is_finite() || s.current_tol.abs() > 1.0e5 {
+        let Ok(phys_val) = convert_tolerance_to_category_unit(
+            s.category,
+            s.current_tol,
+            &s.unit,
+            cone_contact_length_mm,
+        ) else {
+            continue;
+        };
+        if !phys_val.is_finite() || phys_val.abs() > 1.0e5 {
             continue;
         }
-        apply_tol_param(&mut b, s.category, s.current_tol);
+        apply_tol_param(&mut b, s.category, phys_val);
     }
     b
 }
@@ -3597,6 +4800,7 @@ fn simulate_360_elastic_ensemble(
     p: &TolParamBundle,
     f_eff_n: f64,
     n_samples: usize,
+    halton_seed: u64,
 ) -> ElasticEnsembleResult {
     const PRIMES: [u32; 18] = [
         2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61,
@@ -3658,12 +4862,13 @@ fn simulate_360_elastic_ensemble(
     let mut wear_sum = 0.0_f64;
 
     for s_idx in 1..=n_samples {
+        let h_idx = (s_idx as u64).saturating_add(halton_seed);
         // Halton low-discrepancy standard-normal draws (clipped to [-3, 3], normalized by 3)
         let z = |dim: usize| -> f64 {
-            let u = halton_value(s_idx as u32, PRIMES[dim]);
+            let u = halton_value(h_idx, PRIMES[dim]);
             (inv_norm_cdf(u) / 3.0).clamp(-1.0, 1.0)
         };
-        let angle = |dim: usize| -> f64 { 2.0 * PI * halton_value(s_idx as u32, PRIMES[dim]) };
+        let angle = |dim: usize| -> f64 { 2.0 * PI * halton_value(h_idx, PRIMES[dim]) };
 
         // 1. 360° Segment Wall Thickness + Elastomer Slot Width elastic 2D equilibrium
         let mut k_xx = 0.0_f64;
@@ -3999,14 +5204,15 @@ fn build_german_guidance(
 }
 
 /// Deterministic Halton quasi-random sequence in `(0, 1)`.
-fn halton_value(mut index: u32, base: u32) -> f64 {
+fn halton_value(mut index: u64, base: u32) -> f64 {
     let mut f = 1.0_f64;
     let mut r = 0.0_f64;
+    let b_u64 = u64::from(base);
     let b = f64::from(base);
     while index > 0 {
         f /= b;
-        r += f * f64::from(index % base);
-        index /= base;
+        r += f * ((index % b_u64) as f64);
+        index /= b_u64;
     }
     r.clamp(1e-6, 1.0 - 1e-6)
 }
@@ -9458,6 +10664,7 @@ fn is_windows_calculix_executable_path(path: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
 fn select_best_calculix_candidate(mut matches: Vec<PathBuf>) -> Option<PathBuf> {
     // Prefer native `.exe` ahead of `.cmd`/`.bat` shims, then highest version descending
     // (e.g. ccx_2.23 > ccx_2.22 > ccx_2.21).
@@ -9526,40 +10733,494 @@ pub fn resolve_calculix_for_test(test_name: &str) -> Result<Option<PathBuf>, Str
     res
 }
 
-/// Locates an installed or bundled CalculiX (`ccx`) solver binary by checking:
-/// 1. `HAINBUCH_CCX_BIN` environment variable (fail-closed when set to a non-blank path)
-/// 2. Sibling directories next to `current_exe()` (e.g. `Hainbuch CAD.app/Contents/MacOS/ccx`,
-///    Windows `<install_dir>\ccx.exe`, Linux `<prefix>/bin/ccx`)
-/// 3. `PATH` (`ccx`, `ccx_MT`, `ccx_2.23`, `ccx_2.22`, `ccx_2.21`, Windows `.exe`/`.cmd`/`.bat` shims,
-///    and any `ccx*` candidate in native-first / descending version order)
-/// 4. Standard Homebrew / Unix install directories (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`).
-pub fn find_calculix_binary() -> Option<PathBuf> {
-    let is_exec_file = |p: &Path| -> bool {
-        if !p.is_file() {
-            return false;
+/// Minimum supported CalculiX (`ccx`) version (`2.15`) required for `*PRETENSION SECTION`
+/// and nonlinear surface-to-surface contact.
+pub const MIN_SUPPORTED_CALCULIX_VERSION: (u32, u32) = (2, 15);
+
+/// Strictly parses CalculiX (`ccx -v`) version output and rejects empty/impostor/stub banners.
+///
+/// Authentic CalculiX binaries print `"This is Version X.Y"` (commonly with exit code `201` on
+/// `2.17..=2.23`, or `0` on some wrappers) or `"CalculiX ... Version X.Y"`. Any stub or impostor
+/// lacking a valid CalculiX signature and parseable version `>= 2.15` is rejected fail-closed.
+pub fn parse_calculix_version_output(
+    stdout: &str,
+    stderr: &str,
+) -> Result<(String, u32, u32), String> {
+    let parse_ver_token = |raw_tok: &str| -> Option<(String, u32, u32)> {
+        let tok = raw_tok
+            .trim()
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | ':' | '\'' | '"'));
+        if tok.is_empty() || tok.len() > 32 {
+            return None;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(p)
-                .map(|m| (m.permissions().mode() & 0o111) != 0)
-                .unwrap_or(false)
+        if !tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return None;
         }
-        #[cfg(windows)]
+        if !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
         {
-            is_windows_calculix_executable_path(p)
+            return None;
         }
-        #[cfg(all(not(unix), not(windows)))]
+        let core = tok.split(['-', '+']).next().unwrap_or("");
+        let mut parts = core.split('.');
+        let maj_str = parts.next()?;
+        let min_str = parts.next()?;
+        if maj_str.is_empty()
+            || min_str.is_empty()
+            || !maj_str.bytes().all(|b| b.is_ascii_digit())
+            || !min_str.bytes().all(|b| b.is_ascii_digit())
         {
-            true
+            return None;
+        }
+        for extra in parts {
+            if extra.is_empty() || !extra.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let major: u32 = maj_str.parse().ok()?;
+        let minor: u32 = min_str.parse().ok()?;
+        if major == 0 || major > 99 || minor > 999 {
+            return None;
+        }
+        Some((tok.to_string(), major, minor))
+    };
+
+    let mut non_empty: Vec<&str> = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let t = line.trim();
+        if !t.is_empty() {
+            non_empty.push(t);
+        }
+    }
+    if non_empty.is_empty() {
+        return Err("Leere Ausgabe von `ccx -v` (Stub oder defektes Binary)".into());
+    }
+
+    for &line in &non_empty {
+        let low = line.to_ascii_lowercase();
+        let rest_opt = if let Some(idx) = low.find("this is version ") {
+            Some(&line[idx + "this is version ".len()..])
+        } else if low.contains("calculix") {
+            low.find("version ")
+                .map(|idx| &line[idx + "version ".len()..])
+        } else {
+            None
+        };
+        if let Some(rest) = rest_opt {
+            if let Some(first_tok) = rest.split_whitespace().next() {
+                if let Some((ver_str, major, minor)) = parse_ver_token(first_tok) {
+                    if (major, minor) < MIN_SUPPORTED_CALCULIX_VERSION {
+                        return Err(format!(
+                            "CalculiX-Version '{ver_str}' ({major}.{minor}) ist veraltet (mindestens {}.{} erforderlich)",
+                            MIN_SUPPORTED_CALCULIX_VERSION.0, MIN_SUPPORTED_CALCULIX_VERSION.1
+                        ));
+                    }
+                    return Ok((ver_str, major, minor));
+                }
+            }
+        }
+    }
+
+    let sample = non_empty
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(format!(
+        "Ungueltige oder nicht authentische CalculiX-Signatur von `ccx -v`: '{sample}'"
+    ))
+}
+
+fn run_ccx_probe_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("CalculiX-Probe-Subprozess konnte nicht gestartet werden: {e}"))?;
+    let child_pid = child.id();
+    const MAX_PROBE_PIPE_BYTES: u64 = 256 * 1024;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_PROBE_PIPE_BYTES)
+                .read_to_end(&mut buf);
+            let mut sink = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_PROBE_PIPE_BYTES)
+                .read_to_end(&mut buf);
+            let mut sink = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(100));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "CalculiX-Probe-Timeout nach {:.2}s (Subprozess beendet)",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(Duration::from_millis(15)));
+            }
+            Err(e) => {
+                crate::job::terminate_child_process_tree(&mut child, child_pid);
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Fehler beim Warten auf CalculiX-Probe: {e}"));
+            }
         }
     };
 
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Probes a specific CalculiX (`ccx`) executable path via bounded `path -v` execution.
+///
+/// Accepts exit code `0` OR `201` (standard CalculiX `2.17..=2.23` `-v` exit code) ONLY when a
+/// genuine CalculiX version signature (`This is Version X.Y` / `CalculiX ... Version X.Y`,
+/// `>= 2.15`) is present and the process was not killed by a signal. Rejects missing exec bit,
+/// corrupt/wrong-arch binaries, stubs, impostors, and timeouts as `LocatedNotRunnable`.
+pub fn probe_calculix_binary_at(path: &Path, timeout: Duration) -> SolverProbeStatus {
+    probe_calculix_binary_at_with_env(path, timeout, None)
+}
+
+fn probe_calculix_binary_at_with_env(
+    path: &Path,
+    timeout: Duration,
+    env_override: Option<String>,
+) -> SolverProbeStatus {
+    if !path.exists() {
+        return SolverProbeStatus::NotFound;
+    }
+    if let Err(reason) = crate::fem::check_solver_file_executable(path) {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason,
+        };
+    }
+    let Some(fp) = crate::fem::compute_solver_binary_fingerprint(path, env_override) else {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: "Dateimetadaten fuer CalculiX-Fingerprint konnten nicht gelesen werden".into(),
+        };
+    };
+
+    let mut cmd = Command::new(path);
+    cmd.arg("-v")
+        .env("OMP_NUM_THREADS", "1")
+        .env("CCX_NPROC_EQUATION_SOLVER", "1");
+    let output = match run_ccx_probe_command_with_timeout(cmd, timeout) {
+        Ok(out) => out,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason,
+            };
+        }
+    };
+
+    let Some(exit_code) = output.status.code() else {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: "`ccx -v` durch Betriebssystem-Signal abgebrochen".into(),
+        };
+    };
+    let stdout_s = String::from_utf8_lossy(&output.stdout);
+    let stderr_s = String::from_utf8_lossy(&output.stderr);
+    if exit_code != 0 && exit_code != 201 {
+        let diag = tail_lines(
+            if stderr_s.trim().is_empty() {
+                &stdout_s
+            } else {
+                &stderr_s
+            },
+            4,
+        );
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "`ccx -v` fehlgeschlagen mit unerwartetem Exit-Code {exit_code} (erwartet 0 oder 201): {diag}"
+            ),
+        };
+    }
+
+    match parse_calculix_version_output(&stdout_s, &stderr_s) {
+        Ok((version_string, version_major, version_minor)) => {
+            SolverProbeStatus::RunnableVersionCompatible {
+                path: path.to_path_buf(),
+                diagnostic: format!(
+                    "CalculiX {version_string} ({}, `ccx -v` exit={exit_code}) ausfuehrbar und kompatibel (>= {}.{})",
+                    fp.canonical_path,
+                    MIN_SUPPORTED_CALCULIX_VERSION.0,
+                    MIN_SUPPORTED_CALCULIX_VERSION.1
+                ),
+                version_string,
+                version_major,
+                version_minor,
+                fingerprint: fp,
+            }
+        }
+        Err(reason) => SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason,
+        },
+    }
+}
+
+struct CcxProbeTempDir {
+    path: PathBuf,
+}
+
+impl CcxProbeTempDir {
+    fn new() -> Result<Self, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = base.join(format!("hainbuch_ccx_probe_{pid}_{seq}"));
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Temp-Verzeichnis fuer CCX-Probe fehlgeschlagen: {e}"
+                    ))
+                }
+            }
+        }
+        Err("Konnte kein eindeutiges CCX-Probe-Temp-Verzeichnis anlegen".into())
+    }
+}
+
+impl Drop for CcxProbeTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Runs a real minimal 1-element `C3D4` linear elastic CalculiX solve on `path`, promoting a
+/// `RunnableVersionCompatible` CalculiX binary to [`SolverProbeStatus::VerifiedMinimalExecution`]
+/// ONLY when `ccx` exits `0`, prints `Job finished`, emits zero `*ERROR`s, and produces finite
+/// non-zero nodal displacements in `.frd`.
+pub fn verify_calculix_minimal_solve(path: &Path, timeout: Duration) -> SolverProbeStatus {
+    let base = probe_calculix_binary_at(path, timeout);
+    let (version_string, fingerprint) = match base {
+        SolverProbeStatus::RunnableVersionCompatible {
+            version_string,
+            fingerprint,
+            ..
+        } => (version_string, fingerprint),
+        other => return other,
+    };
+
+    let tmp_dir = match CcxProbeTempDir::new() {
+        Ok(d) => d,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason,
+            };
+        }
+    };
+    let inp_path = tmp_dir.path.join("minimal_probe.inp");
+    let deck = "\
+*HEADING
+Hainbuch minimal CalculiX solver probe (1-element C3D4)
+*NODE, NSET=NALL
+1, 0.0, 0.0, 0.0
+2, 10.0, 0.0, 0.0
+3, 0.0, 10.0, 0.0
+4, 0.0, 0.0, 10.0
+*ELEMENT, TYPE=C3D4, ELSET=EALL
+1, 1, 2, 3, 4
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210000.0, 0.3
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+*BOUNDARY
+1, 1, 3
+2, 2, 3
+3, 3, 3
+*STEP
+*STATIC
+*CLOAD
+4, 3, 1000.0
+*NODE FILE, NSET=NALL
+U
+*END STEP
+";
+    if let Err(e) = std::fs::write(&inp_path, deck) {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!("CCX Minimal-Solve .inp Schreibfehler: {e}"),
+        };
+    }
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new(path);
+    cmd.arg("-i")
+        .arg("minimal_probe")
+        .current_dir(&tmp_dir.path)
+        .env("OMP_NUM_THREADS", "1")
+        .env("CCX_NPROC_EQUATION_SOLVER", "1");
+    let output = match run_ccx_probe_command_with_timeout(cmd, timeout.max(Duration::from_secs(3)))
+    {
+        Ok(out) => out,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!("CalculiX Minimal-Solve fehlgeschlagen: {reason}"),
+            };
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let stdout_s = String::from_utf8_lossy(&output.stdout);
+    let stderr_s = String::from_utf8_lossy(&output.stderr);
+    let stdout_low = stdout_s.to_ascii_lowercase();
+    let stderr_low = stderr_s.to_ascii_lowercase();
+    let frd_path = tmp_dir.path.join("minimal_probe.frd");
+    let has_error = stdout_low.contains("*error") || stderr_low.contains("*error");
+    if output.status.code() != Some(0)
+        || has_error
+        || !stdout_low.contains("job finished")
+        || !frd_path.is_file()
+    {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "CalculiX Minimal-Solve nicht konvergiert (exit={:?}, frd={}, dt={}ms): {}",
+                output.status.code(),
+                frd_path.is_file(),
+                elapsed_ms,
+                tail_lines(
+                    if stderr_s.trim().is_empty() {
+                        &stdout_s
+                    } else {
+                        &stderr_s
+                    },
+                    6
+                )
+            ),
+        };
+    }
+
+    let frd_txt = match std::fs::read_to_string(&frd_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!("CalculiX Minimal-Solve .frd Lesefehler: {e}"),
+            };
+        }
+    };
+    let summary = parse_calculix_frd(&frd_txt);
+    if !summary.max_displacement_mm.is_finite() || summary.max_displacement_mm <= 0.0 {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "CalculiX Minimal-Solve lieferte ungueltige Verschiebung ({} mm)",
+                summary.max_displacement_mm
+            ),
+        };
+    }
+
+    SolverProbeStatus::VerifiedMinimalExecution {
+        path: path.to_path_buf(),
+        diagnostic: format!(
+            "CalculiX {version_string} Minimal-Solve bestanden (u_max={:.6} mm in {elapsed_ms} ms)",
+            summary.max_displacement_mm
+        ),
+        version_string,
+        fingerprint,
+        minimal_check_ms: elapsed_ms,
+    }
+}
+
+struct CachedCalculixProbe {
+    env_override: Option<String>,
+    candidate_fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)>,
+    report: SolverProbeReport,
+}
+
+fn calculix_probe_cache() -> &'static std::sync::Mutex<Option<CachedCalculixProbe>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedCalculixProbe>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn collect_calculix_candidates() -> (Option<String>, Vec<PathBuf>) {
     if let Some(env_bin) = std::env::var_os("HAINBUCH_CCX_BIN") {
-        let is_blank = env_bin.to_str().is_some_and(|s| s.trim().is_empty());
-        if !env_bin.is_empty() && !is_blank {
-            let p = PathBuf::from(env_bin);
-            return is_exec_file(&p).then_some(p);
+        let trimmed = env_bin.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return (Some(trimmed.clone()), vec![PathBuf::from(trimmed)]);
         }
     }
 
@@ -9578,32 +11239,43 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
     #[cfg(not(windows))]
     const CANDIDATE_NAMES: [&str; 5] = ["ccx", "ccx_MT", "ccx_2.23", "ccx_2.22", "ccx_2.21"];
 
-    let scan_dir = |dir: &Path| -> Option<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    let mut scan_dir = |dir: &Path| {
         for name in CANDIDATE_NAMES {
             let p = dir.join(name);
-            if is_exec_file(&p) {
-                return Some(p);
+            if p.is_file() {
+                push_unique(p);
             }
         }
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let matches: Vec<PathBuf> = rd
+            let mut matches: Vec<PathBuf> = rd
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
                 .filter(|p| {
-                    is_exec_file(p)
+                    p.is_file()
                         && p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(is_calculix_candidate_name)
                 })
                 .collect();
-            if let Some(found) = select_best_calculix_candidate(matches) {
-                return Some(found);
+            matches.sort_by(|a, b| {
+                calculix_candidate_priority(a)
+                    .cmp(&calculix_candidate_priority(b))
+                    .then_with(|| b.file_name().cmp(&a.file_name()))
+            });
+            for m in matches {
+                push_unique(m);
             }
         }
-        None
     };
 
-    // Prefer a CalculiX binary bundled directly alongside the running Hainbuch CAD executable.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             for rel in [
@@ -9611,28 +11283,150 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
                 exe_dir.join("bin"),
                 exe_dir.join("..").join("bin"),
             ] {
-                if let Some(found) = scan_dir(&rel) {
-                    return Some(found);
-                }
+                scan_dir(&rel);
             }
         }
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            if let Some(found) = scan_dir(&dir) {
-                return Some(found);
-            }
+            scan_dir(&dir);
         }
     }
 
     for dir_str in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        if let Some(found) = scan_dir(Path::new(dir_str)) {
-            return Some(found);
+        scan_dir(Path::new(dir_str));
+    }
+
+    (None, out)
+}
+
+fn probe_calculix_solver_uncached() -> (CachedCalculixProbe, SolverProbeReport) {
+    let (env_override, candidates) = collect_calculix_candidates();
+    let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS);
+    let mut checked: Vec<PathBuf> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = Vec::new();
+    let mut first_located_err: Option<(PathBuf, String)> = None;
+
+    for cand in &candidates {
+        checked.push(cand.clone());
+        let fp = crate::fem::compute_solver_binary_fingerprint(cand, env_override.clone());
+        fingerprints.push((cand.clone(), fp));
+        let status = probe_calculix_binary_at_with_env(cand, timeout, env_override.clone());
+        match status {
+            SolverProbeStatus::RunnableVersionCompatible { ref diagnostic, .. }
+            | SolverProbeStatus::VerifiedMinimalExecution { ref diagnostic, .. } => {
+                diagnostics.push(diagnostic.clone());
+                let report = SolverProbeReport {
+                    solver_name: "calculix".into(),
+                    status,
+                    candidate_paths_checked: checked,
+                    diagnostics,
+                };
+                let cache_entry = CachedCalculixProbe {
+                    env_override,
+                    candidate_fingerprints: fingerprints,
+                    report: report.clone(),
+                };
+                return (cache_entry, report);
+            }
+            SolverProbeStatus::LocatedNotRunnable { path, reason } => {
+                diagnostics.push(format!("{}: {reason}", path.display()));
+                if first_located_err.is_none() {
+                    first_located_err = Some((path, reason));
+                }
+            }
+            SolverProbeStatus::NotFound => {
+                diagnostics.push(format!("{}: Datei nicht gefunden", cand.display()));
+            }
         }
     }
 
-    None
+    let status = match first_located_err {
+        Some((path, reason)) => SolverProbeStatus::LocatedNotRunnable { path, reason },
+        None => {
+            if let Some(ref ov) = env_override {
+                diagnostics.push(format!(
+                    "HAINBUCH_CCX_BIN='{ov}' existiert nicht (Fail-Closed: kein stilles Ausweichen auf PATH)"
+                ));
+            }
+            SolverProbeStatus::NotFound
+        }
+    };
+    let report = SolverProbeReport {
+        solver_name: "calculix".into(),
+        status,
+        candidate_paths_checked: checked,
+        diagnostics,
+    };
+    let cache_entry = CachedCalculixProbe {
+        env_override,
+        candidate_fingerprints: fingerprints,
+        report: report.clone(),
+    };
+    (cache_entry, report)
+}
+
+/// Probes the active CalculiX (`ccx`) solver binary with automatic fingerprint-based cache
+/// invalidation (`HAINBUCH_CCX_BIN`, canonical path, file length, mtime).
+pub fn probe_calculix_solver() -> SolverProbeReport {
+    let (env_override, candidates) = collect_calculix_candidates();
+    let live_fps: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.clone(),
+                crate::fem::compute_solver_binary_fingerprint(c, env_override.clone()),
+            )
+        })
+        .collect();
+
+    if let Ok(guard) = calculix_probe_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.env_override == env_override {
+                let prefix_matches = cached.candidate_fingerprints.len() <= live_fps.len()
+                    && cached
+                        .candidate_fingerprints
+                        .iter()
+                        .zip(live_fps.iter())
+                        .all(|(a, b)| a == b)
+                    && (cached.report.is_runnable()
+                        || cached.candidate_fingerprints.len() == live_fps.len());
+                if prefix_matches {
+                    return cached.report.clone();
+                }
+            }
+        }
+    }
+
+    let (cache_entry, report) = probe_calculix_solver_uncached();
+    if let Ok(mut guard) = calculix_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Explicitly clears the CalculiX probe cache and performs a fresh bounded subprocess probe.
+pub fn refresh_calculix_probe() -> SolverProbeReport {
+    if let Ok(mut guard) = calculix_probe_cache().lock() {
+        *guard = None;
+    }
+    let (cache_entry, report) = probe_calculix_solver_uncached();
+    if let Ok(mut guard) = calculix_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Locates a genuinely runnable, version-compatible (`>= 2.15`) CalculiX (`ccx`) solver binary
+/// via [`probe_calculix_solver`] with automatic fingerprint-based cache invalidation.
+/// Fails closed (`None`) for non-executable files, stubs, impostors, corrupt binaries, or timeouts.
+pub fn find_calculix_binary() -> Option<PathBuf> {
+    probe_calculix_solver()
+        .status
+        .executable_path()
+        .map(Path::to_path_buf)
 }
 
 /// Executes CalculiX (`ccx -i <job_stem>`) on `inp_path` with a wall-clock timeout and parses
@@ -9662,12 +11456,22 @@ pub fn run_calculix_solver_with_context(
             inp_path.display()
         )));
     }
-    let ccx_bin = find_calculix_binary().ok_or_else(|| {
-        CoreError::InvalidDocument(
-            "CalculiX (ccx) Binary nicht gefunden. Bitte installieren (z. B. `brew install calculix-ccx` oder `HAINBUCH_CCX_BIN` setzen)."
-                .into(),
-        )
-    })?;
+    let ccx_bin = match probe_calculix_solver().status {
+        SolverProbeStatus::RunnableVersionCompatible { path, .. }
+        | SolverProbeStatus::VerifiedMinimalExecution { path, .. } => path,
+        SolverProbeStatus::LocatedNotRunnable { path, reason } => {
+            return Err(CoreError::InvalidDocument(format!(
+                "CalculiX (ccx) gefunden unter '{}', aber nicht ausfuehrbar/kompatibel: {reason}",
+                path.display()
+            )));
+        }
+        SolverProbeStatus::NotFound => {
+            return Err(CoreError::InvalidDocument(
+                "CalculiX (ccx) Binary nicht gefunden. Bitte installieren (z. B. `brew install calculix-ccx` oder `HAINBUCH_CCX_BIN` setzen)."
+                    .into(),
+            ));
+        }
+    };
 
     let job_stem = inp_path
         .file_stem()

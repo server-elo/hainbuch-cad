@@ -1255,6 +1255,68 @@ impl BackgroundWorker {
         expected_fem_cfg: Option<FemConfig>,
         active_verified_fem: Option<(FemResult, FemConfig)>,
     ) -> Result<(), String> {
+        self.submit_evidence_graph_refresh_impl(
+            doc,
+            deflection_mm,
+            mesh_revision,
+            job_generation,
+            captured_identity_sha256,
+            scenario,
+            policy_choice,
+            existing_graph,
+            expected_fem_cfg,
+            active_verified_fem,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_evidence_graph_refresh_with_test_gate(
+        &mut self,
+        doc: PartDocument,
+        deflection_mm: f64,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        scenario: EngineeringScenario,
+        policy_choice: EvidencePolicyChoice,
+        existing_graph: Option<EngineeringEvidenceGraph>,
+        expected_fem_cfg: Option<FemConfig>,
+        active_verified_fem: Option<(FemResult, FemConfig)>,
+        gate: EvidenceJobTestGate,
+    ) -> Result<(), String> {
+        self.submit_evidence_graph_refresh_impl(
+            doc,
+            deflection_mm,
+            mesh_revision,
+            job_generation,
+            captured_identity_sha256,
+            scenario,
+            policy_choice,
+            existing_graph,
+            expected_fem_cfg,
+            active_verified_fem,
+            Some(gate),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_evidence_graph_refresh_impl(
+        &mut self,
+        doc: PartDocument,
+        deflection_mm: f64,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        scenario: EngineeringScenario,
+        policy_choice: EvidencePolicyChoice,
+        existing_graph: Option<EngineeringEvidenceGraph>,
+        expected_fem_cfg: Option<FemConfig>,
+        active_verified_fem: Option<(FemResult, FemConfig)>,
+        #[cfg(test)] gate: Option<EvidenceJobTestGate>,
+    ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
@@ -1264,17 +1326,47 @@ impl BackgroundWorker {
         self.spawn_job(
             "Evidence Graph (Inkrementell + SHA-256)".into(),
             move |job_ctx| {
+                #[cfg(test)]
+                if let Some(ref g) = gate {
+                    if g.stage == EvidenceJobTestStage::BeforeRebuild {
+                        let _ = g.entered_tx.send(());
+                        if let Some(ref rx) = g.release_rx {
+                            let _ = rx.recv();
+                        }
+                    }
+                }
                 if job_ctx.is_cancelled() {
                     return None;
                 }
                 job_ctx.set_progress(0.10);
-                let build = doc.rebuild(deflection_mm);
-                if job_ctx.is_cancelled() {
+                #[cfg(test)]
+                if let Some(ref g) = gate {
+                    if g.stage == EvidenceJobTestStage::DuringRebuildStart {
+                        let _ = g.entered_tx.send(());
+                    }
+                }
+                let mut rebuild_cache = hainbuch_core::RebuildCache::default();
+                let build = doc.rebuild_incremental_cancellable(
+                    &mut rebuild_cache,
+                    deflection_mm,
+                    Some(&job_ctx.cancellation),
+                );
+                #[cfg(test)]
+                if build.cancelled {
+                    if let Some(ref g) = gate {
+                        g.observed_rebuild_cancelled.store(true, Ordering::Release);
+                    }
+                }
+                if build.cancelled || job_ctx.is_cancelled() {
                     return None;
                 }
                 job_ctx.set_progress(0.35);
                 let (mut graph, mut refresh_note) = match existing_graph {
                     Some(mut existing) if existing.part_name == doc.name => {
+                        #[cfg(test)]
+                        if let Some(ref g) = gate {
+                            g.observed_graph_sync_entered.store(true, Ordering::Release);
+                        }
                         let outcome = existing.sync_fem_evidence_for_live_model(
                             &doc,
                             &build,
@@ -1287,11 +1379,27 @@ impl BackgroundWorker {
                             format!("Inkrementell synchronisiert ({:?})", outcome.status),
                         )
                     }
-                    _ => (
-                        EngineeringEvidenceGraph::build(&doc, &build, &scenario),
-                        "Erstaufbau abgeschlossen".to_string(),
-                    ),
+                    _ => {
+                        #[cfg(test)]
+                        if let Some(ref g) = gate {
+                            g.observed_graph_build_entered
+                                .store(true, Ordering::Release);
+                        }
+                        (
+                            EngineeringEvidenceGraph::build(&doc, &build, &scenario),
+                            "Erstaufbau abgeschlossen".to_string(),
+                        )
+                    }
                 };
+                #[cfg(test)]
+                if let Some(ref g) = gate {
+                    if g.stage == EvidenceJobTestStage::AfterGraphBuildOrSync {
+                        let _ = g.entered_tx.send(());
+                        if let Some(ref rx) = g.release_rx {
+                            let _ = rx.recv();
+                        }
+                    }
+                }
                 if job_ctx.is_cancelled() {
                     return None;
                 }
@@ -1302,6 +1410,10 @@ impl BackgroundWorker {
                         .get(NODE_STRUCTURAL_FEM)
                         .is_some_and(|n| n.status == EvidenceStatus::Valid);
                     if !already_valid && build.solid.is_some() && !build.geometry_stale {
+                        #[cfg(test)]
+                        if let Some(ref g) = gate {
+                            g.observed_fem_attach_entered.store(true, Ordering::Release);
+                        }
                         fem_cfg.material = doc.material;
                         match graph.attach_fem_evidence_to_ledger(
                             &doc, &build, &fem_res, &fem_cfg, 1.5,
@@ -1317,6 +1429,15 @@ impl BackgroundWorker {
                                 refresh_note =
                                     format!("{refresh_note} | FEM-Attach blockiert: {err}");
                             }
+                        }
+                    }
+                }
+                #[cfg(test)]
+                if let Some(ref g) = gate {
+                    if g.stage == EvidenceJobTestStage::AfterFemAttach {
+                        let _ = g.entered_tx.send(());
+                        if let Some(ref rx) = g.release_rx {
+                            let _ = rx.recv();
                         }
                     }
                 }
@@ -1750,6 +1871,101 @@ impl DesignTableJobTestGateHandle {
         if let Some(tx) = self.release_tx.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceJobTestStage {
+    BeforeRebuild,
+    DuringRebuildStart,
+    AfterGraphBuildOrSync,
+    AfterFemAttach,
+}
+
+#[cfg(test)]
+pub(crate) struct EvidenceJobTestGate {
+    stage: EvidenceJobTestStage,
+    entered_tx: Sender<()>,
+    release_rx: Option<Receiver<()>>,
+    observed_rebuild_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    observed_graph_build_entered: Arc<std::sync::atomic::AtomicBool>,
+    observed_graph_sync_entered: Arc<std::sync::atomic::AtomicBool>,
+    observed_fem_attach_entered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+pub(crate) struct EvidenceJobTestGateHandle {
+    entered_rx: Receiver<()>,
+    release_tx: Option<Sender<()>>,
+    observed_rebuild_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    observed_graph_build_entered: Arc<std::sync::atomic::AtomicBool>,
+    observed_graph_sync_entered: Arc<std::sync::atomic::AtomicBool>,
+    observed_fem_attach_entered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl EvidenceJobTestGate {
+    pub(crate) fn pair(stage: EvidenceJobTestStage) -> (Self, EvidenceJobTestGateHandle) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = if stage == EvidenceJobTestStage::DuringRebuildStart {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        };
+        let observed_rebuild_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_graph_build_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_graph_sync_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_fem_attach_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                stage,
+                entered_tx,
+                release_rx,
+                observed_rebuild_cancelled: Arc::clone(&observed_rebuild_cancelled),
+                observed_graph_build_entered: Arc::clone(&observed_graph_build_entered),
+                observed_graph_sync_entered: Arc::clone(&observed_graph_sync_entered),
+                observed_fem_attach_entered: Arc::clone(&observed_fem_attach_entered),
+            },
+            EvidenceJobTestGateHandle {
+                entered_rx,
+                release_tx,
+                observed_rebuild_cancelled,
+                observed_graph_build_entered,
+                observed_graph_sync_entered,
+                observed_fem_attach_entered,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+impl EvidenceJobTestGateHandle {
+    pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        self.entered_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(crate) fn observed_rebuild_cancelled(&self) -> bool {
+        self.observed_rebuild_cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn observed_graph_build_entered(&self) -> bool {
+        self.observed_graph_build_entered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn observed_graph_sync_entered(&self) -> bool {
+        self.observed_graph_sync_entered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn observed_fem_attach_entered(&self) -> bool {
+        self.observed_fem_attach_entered.load(Ordering::Acquire)
     }
 }
 
@@ -2688,8 +2904,9 @@ mod tests {
                 None,
             )
             .expect("submit evidence fresh");
+        let poll_t0 = std::time::Instant::now();
         let mut got = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = poll_t0 + std::time::Duration::from_secs(90);
         while std::time::Instant::now() < deadline {
             if let Some(res) = worker.poll_result() {
                 got = Some(res);
@@ -2697,6 +2914,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
+        let elapsed_ms = poll_t0.elapsed().as_secs_f64() * 1000.0;
         match got {
             Some(BackgroundResult::EvidenceGraphRefresh {
                 doc_name,
@@ -2720,8 +2938,374 @@ mod tests {
                 assert_eq!(decision.policy_report.policy_name, "concept_design");
                 assert!(!refresh_note.is_empty());
             }
-            _ => panic!("expected stamped BackgroundResult::EvidenceGraphRefresh"),
+            other => panic!(
+                "expected stamped BackgroundResult::EvidenceGraphRefresh (elapsed={elapsed_ms:.1}ms, got={})",
+                match other {
+                    None => "None (timeout)".to_string(),
+                    Some(BackgroundResult::WorkerAborted { label }) => {
+                        format!("WorkerAborted({label})")
+                    }
+                    Some(_) => "other BackgroundResult variant".to_string(),
+                }
+            ),
         }
+    }
+
+    /// Deterministic multi-phase cancellation & original `30 s` completion acceptance test for
+    /// [`BackgroundWorker::submit_evidence_graph_refresh`] on the full heavy
+    /// [`PartDocument::sample_hainbuch_flange()`] B-Rep (zero production overhead via `#[cfg(test)]`
+    /// barrier/checkpoint hooks):
+    /// 1. Cancel BEFORE rebuild -> measures `t_cancel -> worker_idle`, proves `0` OCCT acquisitions
+    ///    and `0` stale publish.
+    /// 2. Cancel DURING active `sample_hainbuch_flange()` rebuild -> proves cooperative mid-rebuild
+    ///    cancellation via `rebuild_incremental_cancellable(..., Some(&job_ctx.cancellation))`
+    ///    (`build.cancelled == true`), measures `t_cancel -> worker_idle`, `0` stale publish.
+    /// 3. Cancel AFTER rebuild during cold Graph-Build (`existing_graph = None`) -> `0` stale publish.
+    /// 4. Cancel AFTER rebuild during incremental Graph-Sync (`existing_graph = Some(...)`) -> `0` stale publish.
+    /// 5. Cancel AFTER rebuild during FEM-Attach (`active_verified_fem = Some(...)`) -> `0` stale publish.
+    /// 6. Fresh stamped cold `EvidenceGraphRefresh` (with FEM attach) completes within the original
+    ///    `30 s` bound with intact SHA-256 certificate and zero leaked worker threads.
+    #[test]
+    fn c19b_worker_evidence_graph_deterministic_phase_cancel_and_30s_bound() {
+        use hainbuch_core::fem::{BoundarySide, FemMesherKind, FemStatus};
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let scenario = EngineeringScenario::default();
+        let expected_scenario_sha = scenario.scenario_digest_sha256();
+
+        // Prepare one authentic seed graph & verified VoxelHex8 FemResult on `sample_hainbuch_flange()`
+        // so Graph-Sync and FEM-Attach phases exercise real production paths.
+        let seed_build = doc.rebuild(0.45);
+        let seed_graph = EngineeringEvidenceGraph::build(&doc, &seed_build, &scenario);
+        let fem_snap =
+            FemSolveSnapshot::capture(&doc, &seed_build).expect("capture fem snapshot for attach");
+        let fem_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4500.0, -5500.0, 1500.0],
+            material: doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let fem_res = run_fem_analysis_on_snapshot(&fem_snap, &fem_cfg, &JobContext::new())
+            .expect("verified VoxelHex8 fem solve for attach");
+        assert_eq!(fem_res.status, FemStatus::Valid);
+        assert!(fem_res.verify_integrity());
+
+        let mut worker = BackgroundWorker::default();
+        let live_counter = Arc::clone(&worker.live_threads);
+
+        // Phase 1: Deterministic barrier BEFORE rebuild -> cancel -> release -> 0 OCCT, 0 stale publish
+        let (gate_pre, mut handle_pre) =
+            EvidenceJobTestGate::pair(EvidenceJobTestStage::BeforeRebuild);
+        worker
+            .submit_evidence_graph_refresh_with_test_gate(
+                doc.clone(),
+                0.45,
+                1,
+                501,
+                "id-cancel-before-rebuild".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                None,
+                None,
+                gate_pre,
+            )
+            .expect("submit phase 1 pre-rebuild cancel");
+        assert!(worker.is_busy());
+        assert!(
+            handle_pre.wait_entered(std::time::Duration::from_secs(15)),
+            "Phase 1 must reach BeforeRebuild barrier"
+        );
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        let t_cancel_pre = std::time::Instant::now();
+        handle_pre.release();
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(10)),
+            "Phase 1 pre-rebuild cancelled worker must unwind promptly"
+        );
+        let cancel_before_rebuild_ms = t_cancel_pre.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            worker.poll_result().is_none(),
+            "Phase 1 cancelled job must NEVER publish a stale result"
+        );
+        let tel_pre = worker
+            .last_job_occt_telemetry()
+            .expect("Phase 1 job telemetry recorded");
+        assert!(
+            tel_pre.cancelled,
+            "Phase 1 telemetry must record cancelled=true"
+        );
+        assert_eq!(
+            tel_pre.occt_profile.acquisitions, 0,
+            "Phase 1 cancelled before rebuild must perform 0 OCCT acquisitions"
+        );
+        assert!(!handle_pre.observed_graph_build_entered());
+        assert!(!handle_pre.observed_fem_attach_entered());
+
+        // Phase 2: Deterministic start-checkpoint DURING active `sample_hainbuch_flange()` rebuild
+        let acq_before_mid = hainbuch_kernel::occt_global_mutex_profile().acquisitions;
+        let (gate_mid, handle_mid) =
+            EvidenceJobTestGate::pair(EvidenceJobTestStage::DuringRebuildStart);
+        worker
+            .submit_evidence_graph_refresh_with_test_gate(
+                doc.clone(),
+                0.45,
+                2,
+                502,
+                "id-cancel-during-rebuild".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                None,
+                None,
+                gate_mid,
+            )
+            .expect("submit phase 2 mid-rebuild cancel");
+        assert!(
+            handle_mid.wait_entered(std::time::Duration::from_secs(15)),
+            "Phase 2 must deterministically enter rebuild start checkpoint"
+        );
+        // Observe live OCCT entry (bounded to 25 ms so cancellation lands cleanly inside the
+        // ~1.5-2.0 s `sample_hainbuch_flange()` rebuild rather than after completion).
+        let occt_wait_t0 = std::time::Instant::now();
+        while occt_wait_t0.elapsed() < std::time::Duration::from_millis(25) {
+            if hainbuch_kernel::occt_global_mutex_profile().acquisitions
+                >= acq_before_mid.saturating_add(2)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let t_cancel_mid = std::time::Instant::now();
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(30)),
+            "Phase 2 mid-rebuild cancelled worker must unwind cooperatively"
+        );
+        let cancel_during_rebuild_ms = t_cancel_mid.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            worker.poll_result().is_none(),
+            "Phase 2 mid-rebuild cancelled job must NEVER publish a stale result"
+        );
+        assert!(
+            handle_mid.observed_rebuild_cancelled(),
+            "Phase 2 must prove `rebuild_incremental_cancellable` returned `build.cancelled == true`"
+        );
+        assert!(
+            !handle_mid.observed_graph_build_entered(),
+            "Phase 2 mid-rebuild cancel must skip EvidenceGraph::build"
+        );
+        let tel_mid = worker
+            .last_job_occt_telemetry()
+            .expect("Phase 2 job telemetry recorded");
+        assert!(
+            tel_mid.cancelled,
+            "Phase 2 telemetry must record cancelled=true"
+        );
+
+        // Phase 3: Deterministic barrier AFTER rebuild during cold Graph-Build (`existing_graph = None`)
+        let (gate_build, mut handle_build) =
+            EvidenceJobTestGate::pair(EvidenceJobTestStage::AfterGraphBuildOrSync);
+        worker
+            .submit_evidence_graph_refresh_with_test_gate(
+                doc.clone(),
+                0.45,
+                3,
+                503,
+                "id-cancel-after-graph-build".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                None,
+                None,
+                gate_build,
+            )
+            .expect("submit phase 3 post-graph-build cancel");
+        assert!(
+            handle_build.wait_entered(std::time::Duration::from_secs(90)),
+            "Phase 3 must reach AfterGraphBuildOrSync barrier (cold Graph-Build)"
+        );
+        assert!(handle_build.observed_graph_build_entered());
+        assert!(!handle_build.observed_graph_sync_entered());
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        let t_cancel_build = std::time::Instant::now();
+        handle_build.release();
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(10)),
+            "Phase 3 post-graph-build cancelled worker must unwind immediately"
+        );
+        let cancel_after_graph_build_ms = t_cancel_build.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            worker.poll_result().is_none(),
+            "Phase 3 cancelled cold Graph-Build must NEVER publish a stale result"
+        );
+        assert!(!handle_build.observed_fem_attach_entered());
+
+        // Phase 4: Deterministic barrier AFTER rebuild during incremental Graph-Sync (`existing_graph = Some(...)`)
+        let (gate_sync, mut handle_sync) =
+            EvidenceJobTestGate::pair(EvidenceJobTestStage::AfterGraphBuildOrSync);
+        worker
+            .submit_evidence_graph_refresh_with_test_gate(
+                doc.clone(),
+                0.45,
+                4,
+                504,
+                "id-cancel-after-graph-sync".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                Some(seed_graph.clone()),
+                Some(fem_cfg.clone()),
+                None,
+                gate_sync,
+            )
+            .expect("submit phase 4 post-graph-sync cancel");
+        assert!(
+            handle_sync.wait_entered(std::time::Duration::from_secs(90)),
+            "Phase 4 must reach AfterGraphBuildOrSync barrier (incremental Graph-Sync)"
+        );
+        assert!(handle_sync.observed_graph_sync_entered());
+        assert!(!handle_sync.observed_graph_build_entered());
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        let t_cancel_sync = std::time::Instant::now();
+        handle_sync.release();
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(10)),
+            "Phase 4 post-graph-sync cancelled worker must unwind immediately"
+        );
+        let cancel_after_graph_sync_ms = t_cancel_sync.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            worker.poll_result().is_none(),
+            "Phase 4 cancelled Graph-Sync must NEVER publish a stale result"
+        );
+        assert!(!handle_sync.observed_fem_attach_entered());
+
+        // Phase 5: Deterministic barrier AFTER rebuild during FEM-Attach (`active_verified_fem = Some(...)`)
+        let (gate_fem, mut handle_fem) =
+            EvidenceJobTestGate::pair(EvidenceJobTestStage::AfterFemAttach);
+        worker
+            .submit_evidence_graph_refresh_with_test_gate(
+                doc.clone(),
+                0.45,
+                5,
+                505,
+                "id-cancel-after-fem-attach".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                Some(seed_graph),
+                Some(fem_cfg.clone()),
+                Some((fem_res.clone(), fem_cfg.clone())),
+                gate_fem,
+            )
+            .expect("submit phase 5 post-fem-attach cancel");
+        assert!(
+            handle_fem.wait_entered(std::time::Duration::from_secs(90)),
+            "Phase 5 must reach AfterFemAttach barrier"
+        );
+        assert!(handle_fem.observed_fem_attach_entered());
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        let t_cancel_fem = std::time::Instant::now();
+        handle_fem.release();
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(10)),
+            "Phase 5 post-fem-attach cancelled worker must unwind immediately"
+        );
+        let cancel_after_fem_attach_ms = t_cancel_fem.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            worker.poll_result().is_none(),
+            "Phase 5 cancelled FEM-Attach must NEVER publish a stale result"
+        );
+
+        // Phase 6: Fresh stamped production refresh on full `sample_hainbuch_flange()` within the
+        // ORIGINAL `30 s` bound!
+        let win_t0 = std::time::Instant::now();
+        worker
+            .submit_evidence_graph_refresh(
+                doc.clone(),
+                0.45,
+                6,
+                506,
+                "id-c19b-30s-bound".into(),
+                scenario,
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                Some(fem_cfg.clone()),
+                Some((fem_res, fem_cfg)),
+            )
+            .expect("submit phase 6 fresh stamped evidence refresh");
+        let mut got = None;
+        let deadline_30s = win_t0 + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline_30s {
+            if let Some(res) = worker.poll_result() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let winning_refresh_ms = win_t0.elapsed().as_secs_f64() * 1000.0;
+        match got {
+            Some(BackgroundResult::EvidenceGraphRefresh {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity_sha256,
+                scenario_sha256,
+                policy_choice,
+                graph,
+                decision,
+                refresh_note,
+            }) => {
+                assert_eq!(doc_name, doc.name);
+                assert_eq!(mesh_revision, 6);
+                assert_eq!(job_generation, 506);
+                assert_eq!(captured_identity_sha256, "id-c19b-30s-bound");
+                assert_eq!(scenario_sha256, expected_scenario_sha);
+                assert_eq!(policy_choice, EvidencePolicyChoice::ConceptDesign);
+                assert!(graph.verify_certificate_integrity());
+                assert_eq!(graph.scenario_sha256, expected_scenario_sha);
+                assert_eq!(decision.policy_report.policy_name, "concept_design");
+                assert_eq!(
+                    graph.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+                    Some(EvidenceStatus::Valid),
+                    "Phase 6 winning refresh must anchor NODE_STRUCTURAL_FEM cleanly"
+                );
+                assert!(!refresh_note.is_empty());
+            }
+            other => panic!(
+                "Phase 6 expected stamped BackgroundResult::EvidenceGraphRefresh within original 30s bound (elapsed={winning_refresh_ms:.1}ms, got={})",
+                match other {
+                    None => "None (30s timeout)".to_string(),
+                    Some(BackgroundResult::WorkerAborted { label }) => {
+                        format!("WorkerAborted({label})")
+                    }
+                    Some(_) => "other BackgroundResult variant".to_string(),
+                }
+            ),
+        }
+
+        eprintln!(
+            "[c19b-worker-cancel-30s] pre_rebuild={cancel_before_rebuild_ms:.2}ms \
+             during_rebuild={cancel_during_rebuild_ms:.2}ms(occt_acq={} cancel_waits={}) \
+             after_graph_build={cancel_after_graph_build_ms:.2}ms \
+             after_graph_sync={cancel_after_graph_sync_ms:.2}ms \
+             after_fem_attach={cancel_after_fem_attach_ms:.2}ms \
+             winning_refresh_30s_bound={winning_refresh_ms:.2}ms",
+            tel_mid.occt_profile.acquisitions, tel_mid.occt_profile.cancelled_waits,
+        );
+
+        drop(worker);
+        assert_eq!(
+            live_counter.load(Ordering::Acquire),
+            0,
+            "all evidence worker threads must exit cleanly on Drop"
+        );
     }
 
     #[test]

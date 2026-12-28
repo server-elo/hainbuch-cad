@@ -6226,48 +6226,677 @@ fn fail_fem(
     }
 }
 
-/// Discovers a `gmsh` executable on the host system or bundled next to the application binary.
-/// Cached via `OnceLock` so `gmsh --version` is probed at most ONCE per process instead of per frame!
-pub fn find_gmsh_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("GMSH_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
+/// Minimum supported Gmsh version (`4.8`) required for Netgen-free OpenCASCADE healing & OptHom.
+pub const MIN_SUPPORTED_GMSH_VERSION: (u32, u32) = (4, 8);
+
+/// Default bounded subprocess timeout (seconds) for solver capability/version probes.
+pub const DEFAULT_SOLVER_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Deterministic filesystem & environment fingerprint of a probed external solver binary.
+/// Any change to canonical path, file size, mtime, or override env var invalidates cached probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverBinaryFingerprint {
+    pub canonical_path: String,
+    pub file_len: u64,
+    pub mtime_ns: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_override: Option<String>,
+}
+
+/// Honest, multi-stage capability classification for an external solver binary (`gmsh` or `ccx`).
+///
+/// Strictly separates file existence from actual runnability, version compatibility, and
+/// verified end-to-end minimal execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SolverProbeStatus {
+    /// No candidate file located in env override, bundled sibling dirs, `PATH`, or standard dirs.
+    NotFound,
+    /// A file was located on disk, but it is NOT runnable or failed version/signature/exec checks
+    /// (e.g. missing exec bit, wrong arch/ABI, timeout, stub/impostor script, incompatible version).
+    LocatedNotRunnable { path: PathBuf, reason: String },
+    /// Binary executed within bounded timeout and returned a genuine compatible solver version.
+    RunnableVersionCompatible {
+        path: PathBuf,
+        version_string: String,
+        version_major: u32,
+        version_minor: u32,
+        fingerprint: SolverBinaryFingerprint,
+        diagnostic: String,
+    },
+    /// Binary passed version probe AND completed a real minimal mesh/solve verification job.
+    VerifiedMinimalExecution {
+        path: PathBuf,
+        version_string: String,
+        fingerprint: SolverBinaryFingerprint,
+        minimal_check_ms: u64,
+        diagnostic: String,
+    },
+}
+
+impl SolverProbeStatus {
+    /// Returns `true` ONLY when the solver binary was genuinely executed and verified runnable.
+    pub fn is_runnable(&self) -> bool {
+        matches!(
+            self,
+            Self::RunnableVersionCompatible { .. } | Self::VerifiedMinimalExecution { .. }
+        )
+    }
+
+    /// Returns `true` ONLY when the solver binary passed full minimal mesh/solve execution.
+    pub fn is_verified_execution(&self) -> bool {
+        matches!(self, Self::VerifiedMinimalExecution { .. })
+    }
+
+    /// Returns the verified executable path ONLY for runnable/verified states (NEVER for
+    /// `LocatedNotRunnable` or `NotFound`).
+    pub fn executable_path(&self) -> Option<&Path> {
+        match self {
+            Self::RunnableVersionCompatible { path, .. }
+            | Self::VerifiedMinimalExecution { path, .. } => Some(path.as_path()),
+            Self::NotFound | Self::LocatedNotRunnable { .. } => None,
         }
     }
-    static GMSH_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    GMSH_PATH
-        .get_or_init(|| {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    for name in ["gmsh.exe", "gmsh"] {
-                        let cand = dir.join(name);
-                        if cand.is_file() {
-                            return Some(cand);
-                        }
+
+    /// Returns the parsed solver version string when available.
+    pub fn version_string(&self) -> Option<&str> {
+        match self {
+            Self::RunnableVersionCompatible { version_string, .. }
+            | Self::VerifiedMinimalExecution { version_string, .. } => {
+                Some(version_string.as_str())
+            }
+            Self::NotFound | Self::LocatedNotRunnable { .. } => None,
+        }
+    }
+
+    /// Concise German UI status label distinguishing each honest capability tier.
+    pub fn label_de(&self) -> &'static str {
+        match self {
+            Self::NotFound => "Nicht gefunden",
+            Self::LocatedNotRunnable { .. } => "Gefunden, aber nicht ausfuehrbar / inkompatibel",
+            Self::RunnableVersionCompatible { .. } => "Ausfuehrbar & Version kompatibel",
+            Self::VerifiedMinimalExecution { .. } => "Verifiziert (Minimal-Testlauf bestanden)",
+        }
+    }
+}
+
+/// Complete audit report produced by [`probe_gmsh_solver`] / [`crate::tolerance_scan::probe_calculix_solver`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverProbeReport {
+    pub solver_name: String,
+    pub status: SolverProbeStatus,
+    #[serde(default)]
+    pub candidate_paths_checked: Vec<PathBuf>,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
+}
+
+impl SolverProbeReport {
+    pub fn is_runnable(&self) -> bool {
+        self.status.is_runnable()
+    }
+
+    pub fn executable_path(&self) -> Option<&Path> {
+        self.status.executable_path()
+    }
+}
+
+/// Computes a deterministic filesystem + env fingerprint for `path` so cached solver probes
+/// auto-invalidate whenever the binary, permissions/mtime, or environment override changes.
+pub(crate) fn compute_solver_binary_fingerprint(
+    path: &Path,
+    env_override: Option<String>,
+) -> Option<SolverBinaryFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canonical_path = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(SolverBinaryFingerprint {
+        canonical_path,
+        file_len: meta.len(),
+        mtime_ns,
+        env_override,
+    })
+}
+
+/// Verifies that `path` is a regular file with executable permissions (Unix `0o111` or Windows exec ext).
+pub(crate) fn check_solver_file_executable(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!(
+            "Pfad '{}' existiert nicht oder ist keine regulaere Datei",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Dateimetadaten fuer '{}' nicht lesbar: {e}", path.display()))?;
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 {
+            return Err(format!(
+                "Datei '{}' besitzt kein Ausfuehrungsrecht (mode={mode:o}, chmod +x erforderlich)",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let valid_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("exe")
+                || e.eq_ignore_ascii_case("cmd")
+                || e.eq_ignore_ascii_case("bat")
+        });
+        if !valid_ext {
+            return Err(format!(
+                "Windows-Datei '{}' hat keine ausfuehrbare Endung (.exe/.cmd/.bat)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parses Gmsh `--version` output (`X.Y`, `X.Y.Z`, `X.Y.Z-git`, optionally prefixed with
+/// `"Gmsh "`) and checks compatibility against [`MIN_SUPPORTED_GMSH_VERSION`].
+/// Rejects empty output, impostor/stub banners, and non-Gmsh version strings.
+pub fn parse_gmsh_version_output(stdout: &str, stderr: &str) -> Result<(String, u32, u32), String> {
+    let parse_ver_token = |raw_tok: &str| -> Option<(String, u32, u32)> {
+        let tok = raw_tok.trim();
+        if tok.is_empty() || tok.len() > 64 {
+            return None;
+        }
+        // Must start with ASCII digits and contain only strict version characters.
+        if !tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+        {
+            return None;
+        }
+        let core = tok.split(['-', '+']).next().unwrap_or("");
+        let mut parts = core.split('.');
+        let maj_str = parts.next()?;
+        let min_str = parts.next()?;
+        if maj_str.is_empty()
+            || min_str.is_empty()
+            || !maj_str.bytes().all(|b| b.is_ascii_digit())
+            || !min_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        // Optional patch / fourth numeric component must be pure ASCII digits if present.
+        for extra in parts {
+            if extra.is_empty() || !extra.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let major: u32 = maj_str.parse().ok()?;
+        let minor: u32 = min_str.parse().ok()?;
+        if major == 0 || major > 99 || minor > 999 {
+            return None;
+        }
+        Some((tok.to_string(), major, minor))
+    };
+
+    let mut non_empty_lines: Vec<&str> = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let t = line.trim();
+        if !t.is_empty() {
+            non_empty_lines.push(t);
+        }
+    }
+    if non_empty_lines.is_empty() {
+        return Err("Leere Ausgabe von `gmsh --version` (Stub oder defektes Binary)".into());
+    }
+
+    for &line in &non_empty_lines {
+        // Authentic Gmsh `--version` outputs either bare `<ver>` (e.g. `4.15.2-git`, `4.13.1`)
+        // or `Gmsh <ver>` (with no extraneous impostor prefix words).
+        let candidate_tok = if line.split_whitespace().count() == 1 {
+            Some(line)
+        } else {
+            let mut ws = line.split_whitespace();
+            let first = ws.next().unwrap_or("");
+            let second = ws.next().unwrap_or("");
+            if first.eq_ignore_ascii_case("gmsh") && ws.next().is_none() {
+                Some(second)
+            } else {
+                None
+            }
+        };
+        if let Some(tok) = candidate_tok {
+            if let Some((ver_str, major, minor)) = parse_ver_token(tok) {
+                if (major, minor) < MIN_SUPPORTED_GMSH_VERSION {
+                    return Err(format!(
+                        "Gmsh-Version '{ver_str}' ({major}.{minor}) ist veraltet (mindestens {}.{} erforderlich)",
+                        MIN_SUPPORTED_GMSH_VERSION.0, MIN_SUPPORTED_GMSH_VERSION.1
+                    ));
+                }
+                return Ok((ver_str, major, minor));
+            }
+        }
+    }
+
+    let sample = non_empty_lines
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(format!(
+        "Ungueltige oder nicht authentische Gmsh-Versionsausgabe: '{sample}'"
+    ))
+}
+
+/// Probes a specific Gmsh executable path via bounded `path --version` execution.
+/// Distinguishes `NotFound`, `LocatedNotRunnable`, and `RunnableVersionCompatible` fail-closed.
+pub fn probe_gmsh_binary_at(path: &Path, timeout: Duration) -> SolverProbeStatus {
+    probe_gmsh_binary_at_with_env(path, timeout, None)
+}
+
+fn probe_gmsh_binary_at_with_env(
+    path: &Path,
+    timeout: Duration,
+    env_override: Option<String>,
+) -> SolverProbeStatus {
+    if !path.exists() {
+        return SolverProbeStatus::NotFound;
+    }
+    if let Err(reason) = check_solver_file_executable(path) {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason,
+        };
+    }
+    let Some(fp) = compute_solver_binary_fingerprint(path, env_override) else {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: "Dateimetadaten fuer Fingerprint konnten nicht gelesen werden".into(),
+        };
+    };
+
+    let mut cmd = Command::new(path);
+    cmd.arg("--version");
+    let bounded_timeout = timeout.max(Duration::from_millis(100));
+    let output = match run_command_with_timeout(cmd, bounded_timeout) {
+        Ok(out) => out,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason,
+            };
+        }
+    };
+    if !output.status.success() {
+        let diag = extract_gmsh_diagnostic_snippet(&output.stdout, &output.stderr);
+        let code_str = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "`gmsh --version` fehlgeschlagen (exit={code_str}): {}",
+                if diag.is_empty() {
+                    "keine Ausgabe"
+                } else {
+                    &diag
+                }
+            ),
+        };
+    }
+
+    let stdout_s = String::from_utf8_lossy(&output.stdout);
+    let stderr_s = String::from_utf8_lossy(&output.stderr);
+    match parse_gmsh_version_output(&stdout_s, &stderr_s) {
+        Ok((version_string, version_major, version_minor)) => {
+            SolverProbeStatus::RunnableVersionCompatible {
+                path: path.to_path_buf(),
+                diagnostic: format!(
+                    "Gmsh {version_string} ({}) ausfuehrbar und kompatibel (>= {}.{})",
+                    fp.canonical_path, MIN_SUPPORTED_GMSH_VERSION.0, MIN_SUPPORTED_GMSH_VERSION.1
+                ),
+                version_string,
+                version_major,
+                version_minor,
+                fingerprint: fp,
+            }
+        }
+        Err(reason) => SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason,
+        },
+    }
+}
+
+/// Runs a real minimal 3D OpenCASCADE box tetrahedral mesh verification on `path`, promoting a
+/// `RunnableVersionCompatible` Gmsh binary to [`SolverProbeStatus::VerifiedMinimalExecution`] ONLY
+/// when genuine 3D Tet4 volume elements are generated within `timeout`.
+pub fn verify_gmsh_minimal_mesh(path: &Path, timeout: Duration) -> SolverProbeStatus {
+    let base = probe_gmsh_binary_at(path, timeout);
+    let (version_string, fingerprint) = match base {
+        SolverProbeStatus::RunnableVersionCompatible {
+            version_string,
+            fingerprint,
+            ..
+        } => (version_string, fingerprint),
+        other => return other,
+    };
+
+    let tmp_dir = match PrivateTempDir::new("hainbuch_gmsh_mincheck") {
+        Ok(d) => d,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!("Minimal-Mesh-Pruefung Temp-Verzeichnis fehlgeschlagen: {reason}"),
+            };
+        }
+    };
+    let geo_path = tmp_dir.path.join("probe_box.geo");
+    let msh_path = tmp_dir.path.join("probe_box.msh");
+    let geo_src = "SetFactory(\"OpenCASCADE\");\n\
+                   General.NumThreads = 1;\n\
+                   Mesh.RandomSeed = 1;\n\
+                   Box(1) = {0, 0, 0, 10, 10, 10};\n\
+                   Mesh.MeshSizeMin = 2.0;\n\
+                   Mesh.MeshSizeMax = 5.0;\n";
+    if let Err(e) = std::fs::write(&geo_path, geo_src) {
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!("Minimal-Mesh .geo Schreibfehler: {e}"),
+        };
+    }
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new(path);
+    cmd.arg(&geo_path)
+        .arg("-3")
+        .arg("-format")
+        .arg("msh2")
+        .arg("-v")
+        .arg("1")
+        .arg("-o")
+        .arg(&msh_path);
+    let output = match run_command_with_timeout(cmd, timeout.max(Duration::from_secs(2))) {
+        Ok(out) => out,
+        Err(reason) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!("Gmsh Minimal-Mesh-Pruefung fehlgeschlagen: {reason}"),
+            };
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if !output.status.success() || !msh_path.exists() {
+        let diag = extract_gmsh_diagnostic_snippet(&output.stdout, &output.stderr);
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "Gmsh Minimal-Mesh fehlgeschlagen (exit={:?}, dt={}ms): {diag}",
+                output.status.code(),
+                elapsed_ms
+            ),
+        };
+    }
+    let msh_txt = match std::fs::read_to_string(&msh_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!("Gmsh Minimal-Mesh .msh Lesefehler: {e}"),
+            };
+        }
+    };
+    let tet4_count = msh2_count_volume_elements(&msh_txt, 4);
+    if tet4_count == 0 {
+        let diag = extract_gmsh_diagnostic_snippet(&output.stdout, &output.stderr);
+        return SolverProbeStatus::LocatedNotRunnable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "Gmsh Minimal-Mesh erzeugte 0 Tet4-Volumenelemente (dt={}ms): {diag}",
+                elapsed_ms
+            ),
+        };
+    }
+
+    SolverProbeStatus::VerifiedMinimalExecution {
+        path: path.to_path_buf(),
+        diagnostic: format!(
+            "Gmsh {version_string} Minimal-Box-Mesh bestanden ({tet4_count} Tet4-Elemente in {elapsed_ms} ms)"
+        ),
+        version_string,
+        fingerprint,
+        minimal_check_ms: elapsed_ms,
+    }
+}
+
+struct CachedGmshProbe {
+    env_override: Option<String>,
+    candidate_fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)>,
+    report: SolverProbeReport,
+}
+
+fn gmsh_probe_cache() -> &'static std::sync::Mutex<Option<CachedGmshProbe>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedGmshProbe>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
+    if let Some(env_bin) = std::env::var_os("GMSH_BIN") {
+        let trimmed = env_bin.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return (Some(trimmed.clone()), vec![PathBuf::from(trimmed)]);
+        }
+    }
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    #[cfg(windows)]
+    const NAMES: [&str; 2] = ["gmsh.exe", "gmsh"];
+    #[cfg(not(windows))]
+    const NAMES: [&str; 2] = ["gmsh", "gmsh.exe"];
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in [
+                dir.to_path_buf(),
+                dir.join("bin"),
+                dir.join("..").join("bin"),
+            ] {
+                for name in NAMES {
+                    let cand = rel.join(name);
+                    if cand.exists() {
+                        push_unique(cand);
                     }
                 }
             }
-            for path in [
-                "/opt/homebrew/bin/gmsh",
-                "/usr/local/bin/gmsh",
-                "/usr/bin/gmsh",
-            ] {
-                let pb = PathBuf::from(path);
-                if pb.is_file() {
-                    return Some(pb);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in NAMES {
+                let cand = dir.join(name);
+                if cand.exists() {
+                    push_unique(cand);
                 }
             }
-            for name in ["gmsh", "gmsh.exe"] {
-                let mut cmd = Command::new(name);
-                cmd.arg("--version");
-                if run_command_with_timeout(cmd, Duration::from_secs(10)).is_ok() {
-                    return Some(PathBuf::from(name));
+        }
+    }
+
+    for std_path in [
+        "/opt/homebrew/bin/gmsh",
+        "/usr/local/bin/gmsh",
+        "/usr/bin/gmsh",
+    ] {
+        let pb = PathBuf::from(std_path);
+        if pb.exists() {
+            push_unique(pb);
+        }
+    }
+
+    (None, out)
+}
+
+fn probe_gmsh_solver_uncached() -> (CachedGmshProbe, SolverProbeReport) {
+    let (env_override, candidates) = collect_gmsh_candidates();
+    let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS);
+    let mut checked: Vec<PathBuf> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = Vec::new();
+    let mut first_located_err: Option<(PathBuf, String)> = None;
+
+    for cand in &candidates {
+        checked.push(cand.clone());
+        let fp = compute_solver_binary_fingerprint(cand, env_override.clone());
+        fingerprints.push((cand.clone(), fp));
+        let status = probe_gmsh_binary_at_with_env(cand, timeout, env_override.clone());
+        match status {
+            SolverProbeStatus::RunnableVersionCompatible { ref diagnostic, .. }
+            | SolverProbeStatus::VerifiedMinimalExecution { ref diagnostic, .. } => {
+                diagnostics.push(diagnostic.clone());
+                let report = SolverProbeReport {
+                    solver_name: "gmsh".into(),
+                    status,
+                    candidate_paths_checked: checked,
+                    diagnostics,
+                };
+                let cache_entry = CachedGmshProbe {
+                    env_override,
+                    candidate_fingerprints: fingerprints,
+                    report: report.clone(),
+                };
+                return (cache_entry, report);
+            }
+            SolverProbeStatus::LocatedNotRunnable { path, reason } => {
+                diagnostics.push(format!("{}: {reason}", path.display()));
+                if first_located_err.is_none() {
+                    first_located_err = Some((path, reason));
                 }
             }
-            None
+            SolverProbeStatus::NotFound => {
+                diagnostics.push(format!("{}: Datei nicht gefunden", cand.display()));
+            }
+        }
+    }
+
+    let status = match first_located_err {
+        Some((path, reason)) => SolverProbeStatus::LocatedNotRunnable { path, reason },
+        None => {
+            if let Some(ref ov) = env_override {
+                diagnostics.push(format!(
+                    "GMSH_BIN='{ov}' existiert nicht (Fail-Closed: kein stilles Ausweichen auf PATH)"
+                ));
+            }
+            SolverProbeStatus::NotFound
+        }
+    };
+    let report = SolverProbeReport {
+        solver_name: "gmsh".into(),
+        status,
+        candidate_paths_checked: checked,
+        diagnostics,
+    };
+    let cache_entry = CachedGmshProbe {
+        env_override,
+        candidate_fingerprints: fingerprints,
+        report: report.clone(),
+    };
+    (cache_entry, report)
+}
+
+/// Probes the active Gmsh solver binary with automatic fingerprint-based cache invalidation
+/// (`GMSH_BIN`, canonical path, file length, mtime).
+/// Never treats a bare existing file (`is_file()`) as runnable without verifying execution & version.
+pub fn probe_gmsh_solver() -> SolverProbeReport {
+    let (env_override, candidates) = collect_gmsh_candidates();
+    let live_fps: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.clone(),
+                compute_solver_binary_fingerprint(c, env_override.clone()),
+            )
         })
-        .clone()
+        .collect();
+
+    if let Ok(guard) = gmsh_probe_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.env_override == env_override {
+                let prefix_matches = cached.candidate_fingerprints.len() <= live_fps.len()
+                    && cached
+                        .candidate_fingerprints
+                        .iter()
+                        .zip(live_fps.iter())
+                        .all(|(a, b)| a == b)
+                    && (cached.report.is_runnable()
+                        || cached.candidate_fingerprints.len() == live_fps.len());
+                if prefix_matches {
+                    return cached.report.clone();
+                }
+            }
+        }
+    }
+
+    let (cache_entry, report) = probe_gmsh_solver_uncached();
+    if let Ok(mut guard) = gmsh_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Explicitly clears the Gmsh probe cache and performs a fresh bounded subprocess probe.
+pub fn refresh_gmsh_probe() -> SolverProbeReport {
+    if let Ok(mut guard) = gmsh_probe_cache().lock() {
+        *guard = None;
+    }
+    let (cache_entry, report) = probe_gmsh_solver_uncached();
+    if let Ok(mut guard) = gmsh_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Discovers a genuinely runnable, version-compatible (`>= 4.8`) `gmsh` executable via
+/// [`probe_gmsh_solver`] with automatic fingerprint-based cache invalidation.
+/// Fails closed (`None`) for non-executable files, stubs, impostors, corrupt binaries, or timeouts.
+pub fn find_gmsh_binary() -> Option<PathBuf> {
+    probe_gmsh_solver()
+        .status
+        .executable_path()
+        .map(Path::to_path_buf)
+}
+
+fn gmsh_unavailable_diagnostic(mesh_label: &str) -> String {
+    match probe_gmsh_solver().status {
+        SolverProbeStatus::LocatedNotRunnable { path, reason } => format!(
+            "Gmsh gefunden unter '{}', aber nicht ausfuehrbar/kompatibel ({reason}) — {mesh_label} nicht verfuegbar.",
+            path.display()
+        ),
+        _ => format!(
+            "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar."
+        ),
+    }
 }
 
 /// Returns the configured Gmsh subprocess timeout (`HAINBUCH_GMSH_TIMEOUT_SECS`, default 120s).
@@ -6817,6 +7446,67 @@ fn build_gmsh_healing_geo_with_high_order(
     )
 }
 
+/// Extracts bounded diagnostic error/warning/Jacobian lines from BOTH `stdout` and `stderr`
+/// of a Gmsh subprocess (Gmsh 4.13/4.15 writes diagnostics across both streams depending on build).
+fn extract_gmsh_diagnostic_snippet(stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout_s = String::from_utf8_lossy(stdout);
+    let stderr_s = String::from_utf8_lossy(stderr);
+    let mut picked: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+
+    for line in stderr_s.lines().chain(stdout_s.lines()) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        let interesting = low.contains("error")
+            || low.contains("warning")
+            || low.contains("failed")
+            || low.contains("jacobian")
+            || low.contains("scaledjac")
+            || low.contains("distortion")
+            || low.contains("opthom")
+            || low.contains("critical value")
+            || low.contains("cannot");
+        if interesting {
+            if !picked.iter().any(|p| p == t) && picked.len() < 12 {
+                picked.push(t.to_string());
+            }
+        } else if !fallback.iter().any(|p| p == t) && fallback.len() < 4 {
+            fallback.push(t.to_string());
+        }
+    }
+
+    let joined = if !picked.is_empty() {
+        picked.join(" | ")
+    } else {
+        fallback.join(" | ")
+    };
+    const MAX_CHARS: usize = 1200;
+    if joined.chars().count() > MAX_CHARS {
+        let mut s: String = joined.chars().take(MAX_CHARS).collect();
+        s.push_str("...");
+        s
+    } else {
+        joined
+    }
+}
+
+fn gmsh_version_tag_for_diag(gmsh_bin: &Path) -> String {
+    let rep = probe_gmsh_solver();
+    if rep.status.executable_path().is_some_and(|p| p == gmsh_bin) {
+        if let Some(v) = rep.status.version_string() {
+            return v.to_string();
+        }
+    }
+    match probe_gmsh_binary_at(gmsh_bin, Duration::from_secs(2)) {
+        SolverProbeStatus::RunnableVersionCompatible { version_string, .. }
+        | SolverProbeStatus::VerifiedMinimalExecution { version_string, .. } => version_string,
+        _ => "unknown".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gmsh_single_stage(
     gmsh_bin: &Path,
@@ -6829,18 +7519,24 @@ fn run_gmsh_single_stage(
     ho_profile: GmshHighOrderProfile,
     timeout: Duration,
     ctx: &crate::job::JobContext,
-) -> Result<(String, f64), String> {
+) -> Result<(String, f64, Option<String>), String> {
     if let Err(je) = ctx.check() {
         return Err(format!("CANCELLED: {je}"));
     }
     let expected_etype = if order == 2 { 11 } else { 4 };
+    let gmsh_ver = gmsh_version_tag_for_diag(gmsh_bin);
     let geo_path = tmp_dir.join(format!("{attempt_stem}.geo"));
     let msh_path = tmp_dir.join(format!("{attempt_stem}.msh"));
     let geo_src =
         build_gmsh_healing_geo_with_high_order(step_path, base_clmax, strategy, ho_profile);
-    std::fs::write(&geo_path, geo_src)
-        .map_err(|e| format!("{}: .geo write failed ({e})", strategy.label()))?;
+    std::fs::write(&geo_path, geo_src).map_err(|e| {
+        format!(
+            "{} [gmsh={gmsh_ver}]: .geo write failed ({e})",
+            strategy.label()
+        )
+    })?;
 
+    let t_attempt = Instant::now();
     let mut cmd = Command::new(gmsh_bin);
     cmd.arg(&geo_path).arg("-3");
     if order == 2 {
@@ -6854,6 +7550,7 @@ fn run_gmsh_single_stage(
         .arg(&msh_path);
 
     let output = run_command_with_timeout_ctx(cmd, timeout, ctx);
+    let elapsed_ms = t_attempt.elapsed().as_millis();
     let _ = std::fs::remove_file(&geo_path);
 
     match output {
@@ -6863,54 +7560,95 @@ fn run_gmsh_single_stage(
                     let _ = std::fs::remove_file(&msh_path);
                     if msh2_has_volume_elements(&msh_txt, expected_etype) {
                         let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
-                        Ok((msh_txt, eff_clmax))
+                        Ok((msh_txt, eff_clmax, None))
                     } else {
-                        let stderr_snippet =
-                            String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let reason = if stderr_snippet.is_empty() {
+                        let diag = extract_gmsh_diagnostic_snippet(&out.stdout, &out.stderr);
+                        let reason = if diag.is_empty() {
                             "0 Volumenelemente erzeugt".to_string()
                         } else {
-                            format!("0 Volumenelemente ({stderr_snippet})")
+                            format!("0 Volumenelemente ({diag})")
                         };
                         Err(format!(
-                            "{} [{}]: {reason}",
+                            "{} [{} | gmsh={gmsh_ver} | exit={:?} | dt={}ms]: {reason}",
                             strategy.label(),
-                            ho_profile.label()
+                            ho_profile.label(),
+                            out.status.code(),
+                            elapsed_ms
                         ))
                     }
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&msh_path);
                     Err(format!(
-                        "{} [{}]: MSH-Lesefehler ({e})",
+                        "{} [{} | gmsh={gmsh_ver} | dt={}ms]: MSH-Lesefehler ({e})",
                         strategy.label(),
-                        ho_profile.label()
+                        ho_profile.label(),
+                        elapsed_ms
                     ))
                 }
             }
         }
         Ok(out) => {
+            let diag = extract_gmsh_diagnostic_snippet(&out.stdout, &out.stderr);
+            let low_diag = diag.to_ascii_lowercase();
+            // Gmsh's HighOrderOptimize=2 (OptHom) exits with code 1 whenever an element remains
+            // below Gmsh's heuristic ScaledJac target (e.g. 0.10/0.15 on tight fillets) even when
+            // it STILL writes a complete MSH2 mesh. Hand such an emitted mesh to our independent,
+            // 100%-strict Rust linear+Gauss+corner+Bernstein Jacobian gate — zero gate loosening!
+            let is_opthom_threshold_exit = order == 2
+                && ho_profile != GmshHighOrderProfile::None
+                && out.status.code() == Some(1)
+                && msh_path.exists()
+                && (low_diag.contains("failed to reach critical value")
+                    || low_diag.contains("some measures below critical value"));
+            if is_opthom_threshold_exit {
+                if let Ok(msh_txt) = std::fs::read_to_string(&msh_path) {
+                    let _ = std::fs::remove_file(&msh_path);
+                    let elem_count = msh2_count_volume_elements(&msh_txt, expected_etype);
+                    if elem_count > 0 {
+                        let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
+                        let note = format!(
+                            "{} [{} | gmsh={gmsh_ver} | exit=1 | dt={}ms]: OptHom-Zielwert nicht erreicht, aber {} Tet10-Elemente ausgegeben — strenge Rust-Bernstein-Jacobian-Pruefung folgt ({diag})",
+                            strategy.label(),
+                            ho_profile.label(),
+                            elapsed_ms,
+                            elem_count
+                        );
+                        return Ok((msh_txt, eff_clmax, Some(note)));
+                    }
+                }
+            }
             let _ = std::fs::remove_file(&msh_path);
-            let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
             Err(format!(
-                "{} [{}]: exit {:?} ({stderr_snippet})",
+                "{} [{} | gmsh={gmsh_ver} | exit={:?} | dt={}ms]: {}",
                 strategy.label(),
                 ho_profile.label(),
-                out.status.code()
+                out.status.code(),
+                elapsed_ms,
+                if diag.is_empty() {
+                    "keine Gmsh-Diagnoseausgabe"
+                } else {
+                    &diag
+                }
             ))
         }
         Err(e) => {
             let _ = std::fs::remove_file(&msh_path);
-            Err(format!("Gmsh-Aufruf fehlgeschlagen: {e}"))
+            Err(format!(
+                "{} [{} | gmsh={gmsh_ver} | dt={}ms]: Gmsh-Aufruf fehlgeschlagen: {e}",
+                strategy.label(),
+                ho_profile.label(),
+                elapsed_ms
+            ))
         }
     }
 }
 
-/// Checks whether a Gmsh MSH2 text payload contains at least one 3D tetrahedral volume element
-/// of the expected MSH2 element type (`4` for Tet4, `11` for Tet10).
-fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
+/// Counts 3D tetrahedral volume elements of the expected MSH2 element type (`4` for Tet4, `11` for Tet10).
+fn msh2_count_volume_elements(msh_txt: &str, expected_etype: usize) -> usize {
     let mut in_elems = false;
     let mut skip_count = false;
+    let mut count = 0usize;
     for line in msh_txt.lines() {
         let t = line.trim();
         if t == "$Elements" {
@@ -6931,11 +7669,17 @@ fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
         let _id = it.next();
         if let Some(et) = it.next() {
             if et.parse::<usize>().ok() == Some(expected_etype) {
-                return true;
+                count += 1;
             }
         }
     }
-    false
+    count
+}
+
+/// Checks whether a Gmsh MSH2 text payload contains at least one 3D tetrahedral volume element
+/// of the expected MSH2 element type (`4` for Tet4, `11` for Tet10).
+fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
+    msh2_count_volume_elements(msh_txt, expected_etype) > 0
 }
 
 /// Executes Gmsh with a 4-stage Netgen-free OCC-healing conformal retry pipeline
@@ -6966,6 +7710,7 @@ fn run_gmsh_with_retry(
         GmshStrategy::Stage4FineDelaunayRecovery,
     ];
     let timeout = gmsh_timeout();
+    let gmsh_ver = gmsh_version_tag_for_diag(gmsh_bin);
     let mut stage_failures: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -6977,10 +7722,14 @@ fn run_gmsh_with_retry(
         let msh_path = tmp_dir.path.join(format!("stage_{idx}.msh"));
         let geo_src = build_gmsh_healing_geo(&step_path, base_clmax, stage);
         if let Err(e) = std::fs::write(&geo_path, geo_src) {
-            stage_failures.push(format!("{}: .geo write failed ({e})", stage.label()));
+            stage_failures.push(format!(
+                "{} [gmsh={gmsh_ver}]: .geo write failed ({e})",
+                stage.label()
+            ));
             continue;
         }
 
+        let t_stage = Instant::now();
         let mut cmd = Command::new(gmsh_bin);
         cmd.arg(&geo_path).arg("-3");
         if order == 2 {
@@ -6994,6 +7743,7 @@ fn run_gmsh_with_retry(
             .arg(&msh_path);
 
         let output = run_command_with_timeout_ctx(cmd, timeout, ctx);
+        let elapsed_ms = t_stage.elapsed().as_millis();
         let _ = std::fs::remove_file(&geo_path);
 
         match output {
@@ -7005,47 +7755,65 @@ fn run_gmsh_with_retry(
                             let eff_clmax = (base_clmax * stage.clmax_scale()).max(1e-4);
                             if idx > 0 {
                                 warnings.push(format!(
-                                    "Gmsh konforme Vernetzung erfolgreich via {} nach vorherigem Retry ({}).",
+                                    "Gmsh konforme Vernetzung erfolgreich via {} [gmsh={gmsh_ver}, dt={}ms] nach vorherigem Retry ({}).",
                                     stage.label(),
+                                    elapsed_ms,
                                     stage_failures.join(" | ")
                                 ));
                             }
                             return Ok((msh_txt, stage, eff_clmax, warnings));
                         }
-                        let stderr_snippet =
-                            String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let reason = if stderr_snippet.is_empty() {
+                        let diag = extract_gmsh_diagnostic_snippet(&out.stdout, &out.stderr);
+                        let reason = if diag.is_empty() {
                             "0 Volumenelemente erzeugt".to_string()
                         } else {
-                            format!("0 Volumenelemente ({stderr_snippet})")
+                            format!("0 Volumenelemente ({diag})")
                         };
-                        stage_failures.push(format!("{}: {reason}", stage.label()));
+                        stage_failures.push(format!(
+                            "{} [gmsh={gmsh_ver} | exit={:?} | dt={}ms]: {reason}",
+                            stage.label(),
+                            out.status.code(),
+                            elapsed_ms
+                        ));
                     }
                     Err(e) => {
                         let _ = std::fs::remove_file(&msh_path);
-                        stage_failures.push(format!("{}: MSH-Lesefehler ({e})", stage.label()));
+                        stage_failures.push(format!(
+                            "{} [gmsh={gmsh_ver} | dt={}ms]: MSH-Lesefehler ({e})",
+                            stage.label(),
+                            elapsed_ms
+                        ));
                     }
                 }
             }
             Ok(out) => {
                 let _ = std::fs::remove_file(&msh_path);
-                let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let diag = extract_gmsh_diagnostic_snippet(&out.stdout, &out.stderr);
                 stage_failures.push(format!(
-                    "{}: exit {:?} ({})",
+                    "{} [gmsh={gmsh_ver} | exit={:?} | dt={}ms]: {}",
                     stage.label(),
                     out.status.code(),
-                    stderr_snippet
+                    elapsed_ms,
+                    if diag.is_empty() {
+                        "keine Gmsh-Diagnoseausgabe"
+                    } else {
+                        &diag
+                    }
                 ));
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&msh_path);
-                return Err(format!("Gmsh-Aufruf fehlgeschlagen: {e}"));
+                return Err(format!(
+                    "Gmsh-Aufruf fehlgeschlagen ({} | gmsh={gmsh_ver} | dt={}ms): {e}",
+                    stage.label(),
+                    elapsed_ms
+                ));
             }
         }
     }
 
     Err(format!(
-        "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen: {}",
+        "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen (gmsh={gmsh_ver}): {}",
         stages.len(),
         stage_failures.join(" | ")
     ))
@@ -9891,7 +10659,7 @@ fn generate_validated_tet10_mesh(
             return Err(format!("CANCELLED: {je}"));
         }
         let stem = format!("tet10_attempt_{idx}");
-        let (msh_txt, eff_clmax) = match run_gmsh_single_stage(
+        let (msh_txt, eff_clmax, stage_note) = match run_gmsh_single_stage(
             gmsh_bin,
             &step_path,
             &tmp_dir.path,
@@ -9928,6 +10696,9 @@ fn generate_validated_tet10_mesh(
             && audit.inconclusive_elements == 0
             && audit.certified_positive_elements == audit.total_elements
         {
+            if let Some(note) = stage_note {
+                warnings.push(note);
+            }
             if idx > 0 {
                 warnings.push(format!(
                     "Kontrollierter Tet10-Retry erfolgreich via {} [{}] (0/{} invertiert, certified_pos={}/{}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}) nach: {}",
@@ -9951,8 +10722,12 @@ fn generate_validated_tet10_mesh(
             });
         }
 
+        let opthom_suffix = stage_note
+            .as_deref()
+            .map(|n| format!(" | {n}"))
+            .unwrap_or_default();
         attempt_logs.push(format!(
-            "Versuch {} ({} / {}): {}/{} ungueltige Tet10-Elemente (lin={}, gp={}, corner={}, cert_pos={}, cert_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e})",
+            "Versuch {} ({} / {}): {}/{} ungueltige Tet10-Elemente (lin={}, gp={}, corner={}, cert_pos={}, cert_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}){opthom_suffix}",
             idx + 1,
             strategy.label(),
             ho_profile.label(),
@@ -11986,7 +12761,7 @@ fn run_fem_analysis_with_tnp_inner(
                     sy_mpa,
                     mesh.positions.len(),
                     t0,
-                    "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — Tet10-Netz nicht verfuegbar.",
+                    gmsh_unavailable_diagnostic("Tet10-Netz"),
                     warnings,
                 );
             }
@@ -12045,7 +12820,7 @@ fn run_fem_analysis_with_tnp_inner(
                     sy_mpa,
                     mesh.positions.len(),
                     t0,
-                    "Gmsh nicht gefunden (GMSH_BIN oder PATH prüfen) — konformes Tetraedernetz nicht verfügbar.",
+                    gmsh_unavailable_diagnostic("konformes Tetraedernetz"),
                     warnings,
                 );
             }

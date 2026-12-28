@@ -33,7 +33,9 @@ use hainbuch_core::openfoam::{
 };
 use hainbuch_core::optimizer::{
     apply_auto_balance_hole, apply_kss_flush_channels, apply_material_and_parameters,
-    apply_tolerance_optimizations, capture_engineering_snapshot, AutoBalanceConfig,
+    apply_tolerance_optimizations, apply_tolerance_optimizations_confirmed,
+    capture_engineering_snapshot, plan_tolerance_optimizations, AutoBalanceConfig,
+    ToleranceOptimizationPlan,
 };
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::sheet_metal::{
@@ -42,10 +44,12 @@ use hainbuch_core::sheet_metal::{
     SheetMetalPart,
 };
 use hainbuch_core::tolerance_scan::{
-    default_chuck_tolerance_specs, defeature_for_simulation, export_assembly_calculix_inp,
-    export_calculix_inp, find_calculix_binary, infer_scan_params_from_assembly,
-    run_assembly_tolerance_scan, run_calculix_solver, validate_calculix_inp, CalculixExportConfig,
-    CalculixExportReport, DefeatureConfig, ScanLoadCase, ToleranceParameterSpec,
+    compute_tolerance_scan_identity_assembly, compute_tolerance_scan_identity_part,
+    defeature_for_simulation, export_assembly_calculix_inp, export_calculix_inp,
+    infer_scan_params_from_assembly, infer_scan_params_from_part, probe_calculix_solver,
+    run_assembly_tolerance_scan_with_options, run_calculix_solver, validate_calculix_inp,
+    CalculixExportConfig, CalculixExportReport, DefeatureConfig, ScanLoadCase,
+    ToleranceParameterSpec, ToleranceScanIdentity, ToleranceSpecProvenance,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::{
@@ -10889,6 +10893,9 @@ impl AgentSession {
             .or(self.last_assembly.as_ref());
 
         // Determine baseline load case, tolerance specs, assembly name, and target PartDocument
+        let loaded_asm_build = loaded_asm_opt
+            .as_ref()
+            .map(|(asm, _)| asm.solve_and_build(self.deflection.max(0.2)));
         let (mut load_case, mut specs, assembly_name, source_label, target_part_doc): (
             ScanLoadCase,
             Vec<ToleranceParameterSpec>,
@@ -10896,8 +10903,7 @@ impl AgentSession {
             String,
             &PartDocument,
         ) = if let Some((ref asm, ref asm_path_label)) = loaded_asm_opt {
-            let build = asm.solve_and_build(self.deflection.max(0.2));
-            let (lc, sp) = infer_scan_params_from_assembly(asm, Some(&build));
+            let (lc, sp) = infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref());
             let part_doc = first_embedded_part_in_assembly(asm).unwrap_or(&self.doc);
             (
                 lc,
@@ -10921,9 +10927,10 @@ impl AgentSession {
                 part_doc,
             )
         } else {
+            let (lc, sp) = infer_scan_params_from_part(&self.doc);
             (
-                ScanLoadCase::default(),
-                default_chuck_tolerance_specs(),
+                lc,
+                sp,
                 self.doc.name.clone(),
                 "active_part".to_string(),
                 &self.doc,
@@ -11026,7 +11033,7 @@ impl AgentSession {
         if let Some(ct_val) = args.get("custom_tolerances") {
             if !ct_val.is_null() {
                 match serde_json::from_value::<Vec<ToleranceParameterSpec>>(ct_val.clone()) {
-                    Ok(custom) if !custom.is_empty() => {
+                    Ok(mut custom) if !custom.is_empty() => {
                         if custom.len() > 64 {
                             return ToolResult::err(
                                 format!(
@@ -11036,7 +11043,8 @@ impl AgentSession {
                                 json!({}),
                             );
                         }
-                        for (i, sp) in custom.iter().enumerate() {
+                        let raw_arr = ct_val.as_array();
+                        for (i, sp) in custom.iter_mut().enumerate() {
                             if !sp.current_tol.is_finite()
                                 || !sp.candidate_wider_tol.is_finite()
                                 || sp.current_tol <= 0.0
@@ -11050,6 +11058,15 @@ impl AgentSession {
                                     ),
                                     json!({}),
                                 );
+                            }
+                            let has_explicit_prov = raw_arr
+                                .and_then(|arr| arr.get(i))
+                                .and_then(|item| item.get("provenance"))
+                                .is_some_and(|v| !v.is_null());
+                            if !has_explicit_prov
+                                && sp.provenance == ToleranceSpecProvenance::UnknownUnbound
+                            {
+                                sp.provenance = ToleranceSpecProvenance::ExplicitManualOverride;
                             }
                         }
                         specs = custom;
@@ -11070,6 +11087,39 @@ impl AgentSession {
             .and_then(|v| v.as_u64())
             .unwrap_or(128)
             .clamp(32, 512) as usize;
+        let halton_seed = args
+            .get("halton_seed")
+            .or_else(|| args.get("seed"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let scan_identity = if let Some((ref asm, _)) = loaded_asm_opt {
+            compute_tolerance_scan_identity_assembly(
+                asm,
+                loaded_asm_build.as_ref(),
+                &load_case,
+                &specs,
+                sample_count,
+                halton_seed,
+            )
+        } else if let Some(ref asm) = self.last_assembly {
+            compute_tolerance_scan_identity_assembly(
+                asm,
+                self.last_assembly_build.as_ref(),
+                &load_case,
+                &specs,
+                sample_count,
+                halton_seed,
+            )
+        } else {
+            compute_tolerance_scan_identity_part(
+                &self.doc,
+                self.last_build.solid.as_ref(),
+                &load_case,
+                &specs,
+                sample_count,
+                halton_seed,
+            )
+        };
         let auto_defeature = args
             .get("auto_defeature")
             .and_then(|v| v.as_bool())
@@ -11129,8 +11179,8 @@ impl AgentSession {
                 .unwrap_or(true),
         };
 
-        let calculix_bin = find_calculix_binary();
-        let calculix_installed = calculix_bin.is_some();
+        let calculix_probe = probe_calculix_solver();
+        let calculix_installed = calculix_probe.status.is_runnable();
 
         let export_and_validate =
             |out_p: &Path| -> Result<(CalculixExportReport, Vec<String>), ToolResult> {
@@ -11336,8 +11386,14 @@ impl AgentSession {
                 ToolResult::ok(payload)
             }
             "scan" => {
-                let scan_report =
-                    run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
+                let scan_report = run_assembly_tolerance_scan_with_options(
+                    &assembly_name,
+                    &load_case,
+                    &specs,
+                    sample_count,
+                    halton_seed,
+                    Some(scan_identity),
+                );
                 let (calculix_export, validation_errors) =
                     if let Some(ref out_p) = validated_out_path {
                         match export_and_validate(out_p) {
@@ -11354,6 +11410,10 @@ impl AgentSession {
                     obj.insert("source".into(), json!(source_label));
                     obj.insert("multi_body_assembly".into(), json!(use_multi_body));
                     obj.insert("calculix_installed".into(), json!(calculix_installed));
+                    obj.insert(
+                        "calculix_probe".into(),
+                        serde_json::to_value(&calculix_probe).unwrap_or_default(),
+                    );
                     obj.insert("load_case".into(), json!(load_case));
                     if let Some(ccx) = calculix_export {
                         obj.insert(
@@ -11370,8 +11430,14 @@ impl AgentSession {
             "full" => {
                 let (_def_doc, defeature_report) =
                     defeature_for_simulation(target_part_doc, &defeature_cfg, true);
-                let scan_report =
-                    run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
+                let scan_report = run_assembly_tolerance_scan_with_options(
+                    &assembly_name,
+                    &load_case,
+                    &specs,
+                    sample_count,
+                    halton_seed,
+                    Some(scan_identity),
+                );
 
                 let _temp_dir: Option<PrivateTempDir>;
                 let (calculix_export, validation_errors, solve_result) = if validated_out_path
@@ -11470,6 +11536,7 @@ impl AgentSession {
                     "part_name": target_part_doc.name,
                     "multi_body_assembly": use_multi_body,
                     "calculix_installed": calculix_installed,
+                    "calculix_probe": calculix_probe,
                     "load_case": load_case,
                     "defeature_report": defeature_report,
                     "scan_report": scan_report,
@@ -11479,7 +11546,10 @@ impl AgentSession {
                     "solve_result": solve_result,
                 }))
             }
-            _ => unreachable!(),
+            other => ToolResult::err(
+                format!("Unknown cad_tolerance_scan mode '{other}'"),
+                json!({ "mode": other }),
+            ),
         }
     }
 
@@ -11988,7 +12058,15 @@ impl AgentSession {
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count();
+        struct ToleranceOptMeta {
+            plan: ToleranceOptimizationPlan,
+            scan_identity: Option<ToleranceScanIdentity>,
+            all_tolerances_bound: bool,
+            release_grade_tolerance_verified: bool,
+            diagnostics: Vec<String>,
+        }
         let mut working = self.doc.clone();
+        let mut tolerance_opt_meta: Option<ToleranceOptMeta> = None;
 
         let opt_res = match action.as_str() {
             "auto_balance" => {
@@ -12057,20 +12135,48 @@ impl AgentSession {
                     }
                 };
 
+                let confirmed_spec_ids_opt: Option<Vec<String>> =
+                    match args.get("confirmed_spec_ids") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let Some(arr) = v.as_array() else {
+                                return ToolResult::err(
+                                    "'confirmed_spec_ids' must be an array of spec_id strings",
+                                    json!({ "action": "apply_tolerances" }),
+                                );
+                            };
+                            let mut out = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let Some(s) = item.as_str() else {
+                                    return ToolResult::err(
+                                        "Each entry in 'confirmed_spec_ids' must be a string",
+                                        json!({ "action": "apply_tolerances" }),
+                                    );
+                                };
+                                out.push(s.to_string());
+                            }
+                            Some(out)
+                        }
+                    };
+                let halton_seed = args
+                    .get("halton_seed")
+                    .or_else(|| args.get("seed"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+
+                let loaded_asm_build = loaded_asm_opt
+                    .as_ref()
+                    .map(|asm| asm.solve_and_build(self.deflection.max(0.2)));
                 let (mut load_case, specs, asm_name) = if let Some(ref asm) = loaded_asm_opt {
-                    let build = asm.solve_and_build(self.deflection.max(0.2));
-                    let (lc, sp) = infer_scan_params_from_assembly(asm, Some(&build));
+                    let (lc, sp) = infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref());
                     (lc, sp, asm.name.clone())
                 } else if let Some(ref asm) = self.last_assembly {
                     let (lc, sp) =
                         infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref());
                     (lc, sp, asm.name.clone())
                 } else {
-                    (
-                        ScanLoadCase::default(),
-                        default_chuck_tolerance_specs(),
-                        working.name.clone(),
-                    )
+                    let (lc, sp) = infer_scan_params_from_part(&working);
+                    (lc, sp, working.name.clone())
                 };
 
                 load_case.spindle_rpm = rpm;
@@ -12127,9 +12233,68 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(128)
                     .clamp(32, 512) as usize;
-                let scan_report =
-                    run_assembly_tolerance_scan(&asm_name, &load_case, &specs, sample_count);
-                apply_tolerance_optimizations(&mut working, &scan_report, rpm, axis, target_grade)
+                let scan_identity = if let Some(ref asm) = loaded_asm_opt {
+                    compute_tolerance_scan_identity_assembly(
+                        asm,
+                        loaded_asm_build.as_ref(),
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else if let Some(ref asm) = self.last_assembly {
+                    compute_tolerance_scan_identity_assembly(
+                        asm,
+                        self.last_assembly_build.as_ref(),
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    compute_tolerance_scan_identity_part(
+                        &working,
+                        self.last_build.solid.as_ref(),
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                };
+                let scan_report = run_assembly_tolerance_scan_with_options(
+                    &asm_name,
+                    &load_case,
+                    &specs,
+                    sample_count,
+                    halton_seed,
+                    Some(scan_identity),
+                );
+                let plan = plan_tolerance_optimizations(&working, &scan_report);
+                tolerance_opt_meta = Some(ToleranceOptMeta {
+                    plan,
+                    scan_identity: scan_report.scan_identity.clone(),
+                    all_tolerances_bound: scan_report.all_tolerances_bound,
+                    release_grade_tolerance_verified: scan_report.release_grade_tolerance_verified,
+                    diagnostics: scan_report.tolerance_binding_diagnostics.clone(),
+                });
+                if let Some(ref confirmed_ids) = confirmed_spec_ids_opt {
+                    apply_tolerance_optimizations_confirmed(
+                        &mut working,
+                        &scan_report,
+                        confirmed_ids,
+                        rpm,
+                        axis,
+                        target_grade,
+                    )
+                } else {
+                    apply_tolerance_optimizations(
+                        &mut working,
+                        &scan_report,
+                        rpm,
+                        axis,
+                        target_grade,
+                    )
+                }
             }
             "add_kss_channels" => {
                 let count = match args.get("count") {
@@ -12237,7 +12402,31 @@ impl AgentSession {
                     target_grade,
                 )
             }
-            _ => unreachable!(),
+            other => {
+                return ToolResult::err(
+                    format!("Unknown cad_optimize_part action '{other}'"),
+                    json!({ "action": other }),
+                );
+            }
+        };
+
+        let attach_tolerance_meta = |payload: &mut Value, meta: Option<&ToleranceOptMeta>| {
+            if let (Some(m), Some(obj)) = (meta, payload.as_object_mut()) {
+                obj.insert(
+                    "tolerance_plan".into(),
+                    serde_json::to_value(&m.plan).unwrap_or_default(),
+                );
+                obj.insert(
+                    "tolerance_scan_identity".into(),
+                    serde_json::to_value(&m.scan_identity).unwrap_or_default(),
+                );
+                obj.insert("all_tolerances_bound".into(), json!(m.all_tolerances_bound));
+                obj.insert(
+                    "release_grade_tolerance_verified".into(),
+                    json!(m.release_grade_tolerance_verified),
+                );
+                obj.insert("tolerance_binding_diagnostics".into(), json!(m.diagnostics));
+            }
         };
 
         let opt_res = match opt_res {
@@ -12260,6 +12449,7 @@ impl AgentSession {
                 obj.insert("rolled_back".into(), json!(false));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
             }
+            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
             return ToolResult::ok(payload);
         }
 
@@ -12273,6 +12463,7 @@ impl AgentSession {
                 obj.insert("rolled_back".into(), json!(false));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
             }
+            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
             return ToolResult::ok(payload);
         }
 
@@ -12338,6 +12529,7 @@ impl AgentSession {
             obj.insert("rolled_back".into(), json!(false));
             obj.insert("can_undo".into(), json!(self.history.can_undo()));
         }
+        attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
         ToolResult::ok(payload)
     }
 

@@ -3827,3 +3827,283 @@ fn mcp_design_to_evidence_workflow_dn110_stale_persist_and_undo_redo() {
         "Final industrial_release must remain blocked with VALIDATION_LEVEL_TOO_LOW, got {final_ind_codes:?}"
     );
 }
+
+#[test]
+fn c19b_dfm_check_preserves_transport_ok_vs_engineering_verdict_separation() {
+    let sess = AgentSession::new_sample_flange();
+
+    // 1. Passing DFM: transport OK (is_error=false, ok=true) AND engineering passed=true
+    let mut sess_pass = sess;
+    let pass_res = sess_pass.call_tool("cad_dfm_check", &json!({ "min_wall_mm": 1.5 }));
+    assert!(
+        !pass_res.is_error,
+        "passing cad_dfm_check must be transport-OK: {}",
+        pass_res.payload
+    );
+    assert_eq!(pass_res.payload["ok"], true);
+    assert_eq!(pass_res.payload["passed"], true);
+
+    // 2. Failing DFM threshold: API/MCP transport stays OK (is_error=false, ok=true),
+    //    while engineering verdict is explicitly passed=false (CLI translates this to non-zero exit).
+    let fail_res = sess_pass.call_tool("cad_dfm_check", &json!({ "min_wall_mm": 1000.0 }));
+    assert!(
+        !fail_res.is_error,
+        "cad_dfm_check must preserve ToolResult transport-OK when engineering verdict fails"
+    );
+    assert_eq!(fail_res.payload["ok"], true);
+    assert_eq!(fail_res.payload["passed"], false);
+    let codes: Vec<&str> = fail_res.payload["risk_flags"]
+        .as_array()
+        .expect("risk_flags array")
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains(&"THIN_OVERALL_SECTION") && codes.contains(&"THIN_LOCAL_WALL_3D"),
+        "expected thin wall risk flags on min_wall=1000, got: {codes:?}"
+    );
+
+    // 3. Genuine precondition / transport error (empty part with no 3D solid) sets is_error=true, ok=false
+    let mut empty_sess = AgentSession::default();
+    let err_res = empty_sess.call_tool("cad_dfm_check", &json!({}));
+    assert!(
+        err_res.is_error,
+        "cad_dfm_check without a 3D solid must return transport is_error=true"
+    );
+    assert_eq!(err_res.payload["ok"], false);
+}
+
+#[test]
+fn c19b_tolerance_scan_and_optimize_consume_bound_pmi_and_separate_plan_from_confirmed_apply() {
+    let base = PrivateTempDir::new("c19b_tol_opt_consistency").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Unbound default part honestly reports ExploratoryTemplateDefault (all_tolerances_bound=false)
+    let mut default_sess = AgentSession::new_sample_flange();
+    let default_scan = default_sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({ "mode": "scan", "sample_count": 64, "halton_seed": 42 }),
+    );
+    assert!(
+        !default_scan.is_error,
+        "default scan failed: {}",
+        default_scan.payload
+    );
+    assert_eq!(default_scan.payload["all_tolerances_bound"], false);
+    assert_eq!(
+        default_scan.payload["release_grade_tolerance_verified"],
+        false
+    );
+    assert_eq!(default_scan.payload["halton_seed"], 42);
+    assert!(
+        default_scan.payload["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|it| it["provenance"] == "ExploratoryTemplateDefault"),
+        "template defaults must NEVER be disguised as CAD-bound: {}",
+        default_scan.payload
+    );
+
+    // 2. Build TWO identical B-Reps differing ONLY in explicitly bound PMI tolerance (0.010 vs 0.020 mm)
+    let mut doc_010 = PartDocument::sample_hainbuch_flange();
+    let build = doc_010.rebuild(0.25);
+    let target_face = build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar)
+        .expect("planar face on sample_hainbuch_flange");
+    let target_face_id = target_face.id;
+    let target_tnp = build
+        .tnp_registry
+        .face_id_to_key
+        .get(&target_face_id)
+        .cloned();
+    let target_sig = Some(FaceSignature::from(target_face));
+
+    let mut doc_020 = doc_010.clone();
+    let eid_010 = doc_010.bind_pmi_dimension_tolerance(
+        "spec:pocket_width:c19b",
+        Some("case:c19b_two_brep".into()),
+        "Freistasche Breite",
+        hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+        18.0,
+        -0.005,
+        0.005,
+        Some(0.020),
+        None,
+        Some(2),
+        Some(target_face_id),
+        target_tnp.clone(),
+        target_sig.clone(),
+        "C19B bound 0.010 mm PMI tolerance",
+    );
+    let eid_020 = doc_020.bind_pmi_dimension_tolerance(
+        "spec:pocket_width:c19b",
+        Some("case:c19b_two_brep".into()),
+        "Freistasche Breite",
+        hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+        18.0,
+        -0.010,
+        0.010,
+        Some(0.040),
+        None,
+        Some(2),
+        Some(target_face_id),
+        target_tnp,
+        target_sig,
+        "C19B bound 0.020 mm PMI tolerance",
+    );
+    assert_eq!(eid_010, eid_020);
+
+    let p010 = ws.join("part_010.hcad");
+    let p020 = ws.join("part_020.hcad");
+    doc_010.save_to_file(&p010).unwrap();
+    doc_020.save_to_file(&p020).unwrap();
+
+    let mut sess_010 = AgentSession::default().with_workspace_root(Some(ws.clone()));
+    assert!(
+        !sess_010
+            .call_tool("cad_open", &json!({ "path": "part_010.hcad" }))
+            .is_error
+    );
+    let mut sess_020 = AgentSession::default().with_workspace_root(Some(ws.clone()));
+    assert!(
+        !sess_020
+            .call_tool("cad_open", &json!({ "path": "part_020.hcad" }))
+            .is_error
+    );
+
+    let scan_010 = sess_010.call_tool(
+        "cad_tolerance_scan",
+        &json!({ "mode": "scan", "sample_count": 64, "halton_seed": 42 }),
+    );
+    let scan_020 = sess_020.call_tool(
+        "cad_tolerance_scan",
+        &json!({ "mode": "scan", "sample_count": 64, "halton_seed": 42 }),
+    );
+    assert!(!scan_010.is_error, "scan_010 failed: {}", scan_010.payload);
+    assert!(!scan_020.is_error, "scan_020 failed: {}", scan_020.payload);
+
+    assert_eq!(scan_010.payload["all_tolerances_bound"], true);
+    assert_eq!(scan_020.payload["all_tolerances_bound"], true);
+    assert_eq!(
+        scan_010.payload["scan_identity"]["geometry_brep_sha256"],
+        scan_020.payload["scan_identity"]["geometry_brep_sha256"],
+        "identical B-Reps must have identical geometry_brep_sha256"
+    );
+    assert_ne!(
+        scan_010.payload["scan_identity"]["tolerance_specs_sha256"],
+        scan_020.payload["scan_identity"]["tolerance_specs_sha256"],
+        "distinct bound tolerances must produce distinct tolerance_specs_sha256"
+    );
+
+    let item_010 = &scan_010.payload["items"][0];
+    let item_020 = &scan_020.payload["items"][0];
+    assert_eq!(item_010["spec_id"], "spec:pocket_width:c19b");
+    assert_eq!(item_010["case_id"], "case:c19b_two_brep");
+    assert_eq!(item_010["provenance"], "BoundPmiDimension");
+    assert_eq!(
+        item_010["binding_target"]["pmi_dimension_entity_id"],
+        json!(eid_010)
+    );
+    assert_eq!(item_010["binding_target"]["face_id"], json!(target_face_id));
+    assert!((item_010["current_tol"].as_f64().unwrap() - 0.010).abs() < 1e-9);
+    assert!((item_020["current_tol"].as_f64().unwrap() - 0.020).abs() < 1e-9);
+
+    // 3. Dry-run / recommendation plan: 0 mutation on doc_010
+    let dry_opt = sess_010.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "dry_run": true,
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 42
+        }),
+    );
+    assert!(!dry_opt.is_error, "dry_opt failed: {}", dry_opt.payload);
+    assert_eq!(dry_opt.payload["dry_run"], true);
+    assert_eq!(dry_opt.payload["committed"], false);
+    assert_eq!(dry_opt.payload["all_tolerances_bound"], true);
+    let proposed = dry_opt.payload["tolerance_plan"]["proposed_changes"]
+        .as_array()
+        .expect("proposed_changes");
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0]["spec_id"], "spec:pocket_width:c19b");
+    assert!((proposed[0]["proposed_tol"].as_f64().unwrap() - 0.020).abs() < 1e-9);
+    assert!(
+        (sess_010.doc.pmi_dimensions[0].upper_tol_si.unwrap()
+            - sess_010.doc.pmi_dimensions[0].lower_tol_si.unwrap()
+            - 0.010)
+            .abs()
+            < 1e-9,
+        "dry_run must leave doc.pmi_dimensions untouched"
+    );
+
+    // 4. Empty confirmation array: guaranteed applied=false, 0 mutation
+    let empty_confirm = sess_010.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "dry_run": false,
+            "confirmed_spec_ids": [],
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 42
+        }),
+    );
+    assert!(!empty_confirm.is_error);
+    assert_eq!(empty_confirm.payload["applied"], false);
+    assert_eq!(empty_confirm.payload["committed"], false);
+
+    // 5. Explicit confirmation persists 0.010 -> 0.020 mm onto doc.pmi_dimensions & survives save/reopen
+    let confirmed_opt = sess_010.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "dry_run": false,
+            "confirmed_spec_ids": ["spec:pocket_width:c19b"],
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 42
+        }),
+    );
+    assert!(
+        !confirmed_opt.is_error,
+        "confirmed apply_tolerances failed: {}",
+        confirmed_opt.payload
+    );
+    assert_eq!(confirmed_opt.payload["applied"], true);
+    assert_eq!(confirmed_opt.payload["committed"], true);
+    assert!(
+        !sess_010
+            .call_tool("cad_save", &json!({ "path": "part_010_persisted.hcad" }))
+            .is_error
+    );
+
+    let mut reopened = AgentSession::default().with_workspace_root(Some(ws.clone()));
+    assert!(
+        !reopened
+            .call_tool("cad_open", &json!({ "path": "part_010_persisted.hcad" }))
+            .is_error
+    );
+    let scan_after = reopened.call_tool(
+        "cad_tolerance_scan",
+        &json!({ "mode": "scan", "sample_count": 64, "halton_seed": 42 }),
+    );
+    assert!(!scan_after.is_error);
+    assert_eq!(scan_after.payload["all_tolerances_bound"], true);
+    assert!(
+        (scan_after.payload["items"][0]["current_tol"]
+            .as_f64()
+            .unwrap()
+            - 0.020)
+            .abs()
+            < 1e-9,
+        "subsequent tolerance scan after save/reopen must consume persisted 0.020 mm tolerance: {}",
+        scan_after.payload
+    );
+}

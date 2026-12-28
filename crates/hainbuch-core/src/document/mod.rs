@@ -1050,6 +1050,11 @@ pub struct PartDocument {
     /// with TNP face bindings saved natively in `.hcad` / `.hcproj` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_dimensions: Vec<crate::step_validation::HydratedStepDimension>,
+    /// Persistent typed tolerance-scan & optimizer bindings (`spec_id`, `case_id`, category,
+    /// provenance, ISO 286 designation, and explicit CAD target references) linking
+    /// `pmi_dimensions` / `pmi_gdt` entries without fragile name heuristics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_tolerance_bindings: Vec<crate::tolerance_scan::PmiToleranceBinding>,
     /// Transparent fail-closed records of unsupported or complex ISO 10303-242 PMI modifiers,
     /// composite FCFs, product-wide general tolerances, or unresolved face targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1098,6 +1103,7 @@ impl PartDocument {
             pmi_gdt_scopes: Vec::new(),
             pmi_gdt_modifiers: Vec::new(),
             pmi_dimensions: Vec::new(),
+            pmi_tolerance_bindings: Vec::new(),
             pmi_unsupported_or_complex: Vec::new(),
             pmi_hydration_report: None,
             step_import_provenance: Vec::new(),
@@ -1241,6 +1247,229 @@ impl PartDocument {
                 );
             }
         }
+        for tb in &mut self.pmi_tolerance_bindings {
+            let mut dummy_sig = None;
+            sync_one(
+                &mut tb.binding_target.face_id,
+                &mut tb.binding_target.tnp_face_key,
+                &mut dummy_sig,
+            );
+        }
+    }
+
+    /// Binds a typed dimensional / ISO 286 tolerance in `pmi_dimensions` + `pmi_tolerance_bindings`
+    /// with explicit CAD target references (`spec_id`, `case_id`, face/TNP key, units, provenance).
+    /// Returns the assigned `step_entity_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_pmi_dimension_tolerance(
+        &mut self,
+        spec_id: impl Into<String>,
+        case_id: Option<String>,
+        name: impl Into<String>,
+        category: crate::tolerance_scan::ToleranceCategory,
+        nominal_mm: f64,
+        lower_tol_mm: f64,
+        upper_tol_mm: f64,
+        candidate_wider_tol_mm: Option<f64>,
+        iso286_designation: Option<String>,
+        feature_id: Option<u32>,
+        face_id: Option<u32>,
+        tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+        target_face_signature: Option<FaceSignature>,
+        provenance_note: impl Into<String>,
+    ) -> u64 {
+        let spec_id_str = spec_id.into();
+        let name_str = name.into();
+        let step_entity_id = self
+            .pmi_tolerance_bindings
+            .iter()
+            .find(|b| b.spec_id == spec_id_str)
+            .and_then(|b| b.binding_target.pmi_dimension_entity_id)
+            .unwrap_or_else(|| {
+                self.pmi_dimensions
+                    .iter()
+                    .map(|d| d.step_entity_id)
+                    .max()
+                    .unwrap_or(90_000)
+                    .saturating_add(1)
+            });
+        let iso_suffix = iso286_designation
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" {}", s.trim()))
+            .unwrap_or_default();
+        let prefix = if name_str.eq_ignore_ascii_case("diameter") {
+            "Ø"
+        } else if name_str.eq_ignore_ascii_case("radius") {
+            "R"
+        } else {
+            ""
+        };
+        let formatted_si =
+            format!("{prefix}{nominal_mm:.3}{iso_suffix} {upper_tol_mm:+.4}/{lower_tol_mm:+.4} mm");
+        let new_dim = crate::step_validation::HydratedStepDimension {
+            step_entity_id,
+            kind: crate::step_validation::StepPmiDimensionKind::Size,
+            name: name_str.clone(),
+            is_angular: false,
+            source_unit_name: "mm".into(),
+            nominal_si: Some(nominal_mm),
+            lower_tol_si: Some(lower_tol_mm),
+            upper_tol_si: Some(upper_tol_mm),
+            lower_limit_si: None,
+            upper_limit_si: None,
+            formatted_si,
+            target_face_id: face_id,
+            tnp_face_key: tnp_face_key.clone(),
+            target_face_signature,
+            target_faces: Vec::new(),
+            secondary_faces: Vec::new(),
+        };
+        if let Some(existing) = self
+            .pmi_dimensions
+            .iter_mut()
+            .find(|d| d.step_entity_id == step_entity_id)
+        {
+            *existing = new_dim;
+        } else {
+            self.pmi_dimensions.push(new_dim);
+        }
+
+        let provenance = if iso286_designation
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            crate::tolerance_scan::ToleranceSpecProvenance::BoundIso286Fit
+        } else if face_id.is_some() || tnp_face_key.is_some() || feature_id.is_some() {
+            crate::tolerance_scan::ToleranceSpecProvenance::BoundPmiDimension
+        } else {
+            crate::tolerance_scan::ToleranceSpecProvenance::UnknownUnbound
+        };
+        let binding = crate::tolerance_scan::PmiToleranceBinding {
+            spec_id: spec_id_str.clone(),
+            case_id: case_id.clone(),
+            display_name: name_str,
+            category,
+            unit: "mm".into(),
+            provenance,
+            binding_target: crate::tolerance_scan::ToleranceBindingTarget {
+                spec_id: Some(spec_id_str.clone()),
+                case_id,
+                part_id: Some(self.name.clone()),
+                component_id: None,
+                feature_id,
+                face_id,
+                tnp_face_key,
+                pmi_dimension_entity_id: Some(step_entity_id),
+                pmi_gdt_index: None,
+                assembly_mate_id: None,
+                iso286_designation,
+            },
+            candidate_wider_tol: candidate_wider_tol_mm,
+            estimated_cost_saving_pct: None,
+            provenance_note: provenance_note.into(),
+        };
+        if let Some(existing) = self
+            .pmi_tolerance_bindings
+            .iter_mut()
+            .find(|b| b.spec_id == spec_id_str)
+        {
+            *existing = binding;
+        } else {
+            self.pmi_tolerance_bindings.push(binding);
+        }
+        step_entity_id
+    }
+
+    /// Binds a typed ISO 1101 GD&T tolerance in `pmi_gdt` + `pmi_tolerance_bindings` with explicit
+    /// CAD target references (`spec_id`, `case_id`, face/TNP key). Returns the `pmi_gdt` index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_pmi_gdt_tolerance(
+        &mut self,
+        spec_id: impl Into<String>,
+        case_id: Option<String>,
+        display_name: impl Into<String>,
+        category: crate::tolerance_scan::ToleranceCategory,
+        symbol: crate::drawing::GdtSymbol,
+        tolerance_mm: f64,
+        datum: impl Into<String>,
+        candidate_wider_tol_mm: Option<f64>,
+        feature_id: Option<u32>,
+        face_id: Option<u32>,
+        tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+        target_face_signature: Option<FaceSignature>,
+        provenance_note: impl Into<String>,
+    ) -> usize {
+        let spec_id_str = spec_id.into();
+        let name_str = display_name.into();
+        let note_str = provenance_note.into();
+        let callout = crate::drawing::GdtCallout {
+            symbol,
+            tolerance_mm,
+            datum: datum.into(),
+            note: if note_str.trim().is_empty() {
+                name_str.clone()
+            } else {
+                note_str.clone()
+            },
+            target_face_id: face_id,
+            tnp_face_key: tnp_face_key.clone(),
+            target_face_signature,
+        };
+        let gdt_index = if let Some(idx) = self
+            .pmi_tolerance_bindings
+            .iter()
+            .find(|b| b.spec_id == spec_id_str)
+            .and_then(|b| b.binding_target.pmi_gdt_index)
+            .filter(|&i| i < self.pmi_gdt.len())
+        {
+            self.pmi_gdt[idx] = callout;
+            idx
+        } else {
+            let idx = self.pmi_gdt.len();
+            self.pmi_gdt.push(callout);
+            idx
+        };
+
+        let provenance = if face_id.is_some() || tnp_face_key.is_some() || feature_id.is_some() {
+            crate::tolerance_scan::ToleranceSpecProvenance::BoundPmiGdt
+        } else {
+            crate::tolerance_scan::ToleranceSpecProvenance::UnknownUnbound
+        };
+        let binding = crate::tolerance_scan::PmiToleranceBinding {
+            spec_id: spec_id_str.clone(),
+            case_id: case_id.clone(),
+            display_name: name_str,
+            category,
+            unit: "mm".into(),
+            provenance,
+            binding_target: crate::tolerance_scan::ToleranceBindingTarget {
+                spec_id: Some(spec_id_str.clone()),
+                case_id,
+                part_id: Some(self.name.clone()),
+                component_id: None,
+                feature_id,
+                face_id,
+                tnp_face_key,
+                pmi_dimension_entity_id: None,
+                pmi_gdt_index: Some(gdt_index),
+                assembly_mate_id: None,
+                iso286_designation: None,
+            },
+            candidate_wider_tol: candidate_wider_tol_mm,
+            estimated_cost_saving_pct: None,
+            provenance_note: note_str,
+        };
+        if let Some(existing) = self
+            .pmi_tolerance_bindings
+            .iter_mut()
+            .find(|b| b.spec_id == spec_id_str)
+        {
+            *existing = binding;
+        } else {
+            self.pmi_tolerance_bindings.push(binding);
+        }
+        gdt_index
     }
 
     /// Records persistent STEP import geometry provenance (including SHA-256, separated

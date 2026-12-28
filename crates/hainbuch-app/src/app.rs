@@ -1505,6 +1505,7 @@ impl HainbuchCadApp {
                 }
                 self.config_state.design_table.last_error = None;
                 let _ = self.sync_design_table_freshness();
+                self.sync_tolerance_scan_freshness();
                 self.status_toast = format!("Konfiguration '{name}' gespeichert");
                 Ok(name)
             }
@@ -1526,6 +1527,7 @@ impl HainbuchCadApp {
             Ok(copy_name) => {
                 self.config_state.design_table.last_error = None;
                 let _ = self.sync_design_table_freshness();
+                self.sync_tolerance_scan_freshness();
                 self.status_toast = format!("Konfiguration '{copy_name}' dupliziert");
                 Ok(copy_name)
             }
@@ -1542,6 +1544,7 @@ impl HainbuchCadApp {
         if self.ctrl.delete_configuration_with_undo(cname) {
             self.config_state.design_table.last_error = None;
             let _ = self.sync_design_table_freshness();
+            self.sync_tolerance_scan_freshness();
             self.status_toast = format!("Konfiguration '{cname}' geloescht");
             true
         } else {
@@ -1571,6 +1574,7 @@ impl HainbuchCadApp {
                 } else {
                     let _ = self.sync_design_table_freshness();
                 }
+                self.sync_tolerance_scan_freshness();
                 self.status_toast = format!(
                     "Konfiguration '{}' aktiviert ({:.1} ms)",
                     outcome.config_name, outcome.elapsed_ms
@@ -2233,6 +2237,7 @@ impl HainbuchCadApp {
         );
         self.sync_drawing_freshness();
         self.sync_featureworks_freshness();
+        self.sync_tolerance_scan_freshness();
 
         let has_graph = self.workspaces.optimize.evidence_graph.is_some();
         if !has_graph {
@@ -2358,9 +2363,10 @@ impl HainbuchCadApp {
                 hainbuch_core::evidence::FemSyncStatus::NoFemEvidence => {}
             }
             if scenario_err.is_none()
-                && !matches!(
+                && matches!(
                     outcome.status,
-                    hainbuch_core::evidence::FemSyncStatus::Stale
+                    hainbuch_core::evidence::FemSyncStatus::RestoredFromLedger
+                        | hainbuch_core::evidence::FemSyncStatus::CurrentVerified
                 )
             {
                 let graph_clean =
@@ -4762,8 +4768,143 @@ impl HainbuchCadApp {
         true
     }
 
+    /// Synchronizes CalculiX Lab bound tolerances & live Frame-0 freshness of both the 360-degree
+    /// tolerance scan report and any staged Optimizer dry-run plan against the active document,
+    /// B-Rep geometry, PMI tolerances, load case, active configuration, sample count, and seed.
+    pub(crate) fn sync_tolerance_scan_freshness(&mut self) {
+        let has_asm = !self.workspaces.assembly.assembly.components.is_empty();
+        if has_asm {
+            let asm_out = self.workspaces.assembly.assembly_out();
+            self.workspaces.calculix_lab.sync_tolerances_from_source(
+                &self.ctrl.doc,
+                Some((&self.workspaces.assembly.assembly, asm_out)),
+            );
+            let _ = self.workspaces.calculix_lab.evaluate_scan_freshness(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                Some((&self.workspaces.assembly.assembly, asm_out)),
+            );
+        } else {
+            self.workspaces
+                .calculix_lab
+                .sync_tolerances_from_source(&self.ctrl.doc, None);
+            let _ = self.workspaces.calculix_lab.evaluate_scan_freshness(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                None,
+            );
+        }
+
+        let live_scan_id = if has_asm {
+            let asm_out = self.workspaces.assembly.assembly_out();
+            self.workspaces.calculix_lab.compute_live_scan_identity(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                Some((&self.workspaces.assembly.assembly, asm_out)),
+            )
+        } else {
+            self.workspaces.calculix_lab.compute_live_scan_identity(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                None,
+            )
+        };
+
+        if let Some(ref plan) = self.workspaces.optimize.tolerance_plan {
+            let plan_matches_doc = plan.part_name == self.ctrl.doc.name;
+            let plan_matches_id = self
+                .workspaces
+                .optimize
+                .tolerance_plan_scan_identity
+                .as_ref()
+                .is_some_and(|id| {
+                    !id.combined_identity_sha256.is_empty()
+                        && id.combined_identity_sha256 == live_scan_id.combined_identity_sha256
+                });
+            let scan_fresh = self.workspaces.calculix_lab.scan_freshness.is_current();
+            if !plan_matches_doc || !plan_matches_id || !scan_fresh {
+                let reasons = self.workspaces.calculix_lab.scan_freshness.stale_reasons();
+                let detail = if !reasons.is_empty() {
+                    reasons.join(" | ")
+                } else if !plan_matches_doc {
+                    format!(
+                        "Aktives Dokument gewechselt ('{}' -> '{}')",
+                        plan.part_name, self.ctrl.doc.name
+                    )
+                } else {
+                    "Dokument, Toleranzen oder Lastfall geaendert".into()
+                };
+                self.workspaces.optimize.tolerance_plan_stale_reason = Some(detail);
+            } else {
+                self.workspaces.optimize.tolerance_plan_stale_reason = None;
+            }
+        }
+    }
+
+    fn run_fresh_tolerance_scan_for_active_doc(
+        &mut self,
+    ) -> hainbuch_core::tolerance_scan::ToleranceScanReport {
+        let has_asm = !self.workspaces.assembly.assembly.components.is_empty();
+        if has_asm {
+            let asm_out = self.workspaces.assembly.assembly_out();
+            self.workspaces.calculix_lab.run_tolerance_scan(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                Some((&self.workspaces.assembly.assembly, asm_out)),
+            )
+        } else {
+            self.workspaces.calculix_lab.run_tolerance_scan(
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                None,
+            )
+        }
+    }
+
+    /// Resolves a cryptographically fresh [`ToleranceScanReport`] for the active document.
+    /// NEVER silently reuses a stale `scan_report`:
+    /// - If `force_fresh_rescan` is `true`, computes a fresh scan from current bound tolerances.
+    /// - If an existing `scan_report` is present and verified fresh by `is_scan_fresh_for_identity`,
+    ///   reuses it cleanly.
+    /// - If an existing `scan_report` is present but STALE, fails closed (`Err`) without reusing it.
+    /// - If no `scan_report` exists yet and `allow_compute_if_missing` is `true`, computes a fresh
+    ///   bound scan from `infer_scan_params_from_part` / `infer_scan_params_from_assembly`.
+    fn resolve_fresh_tolerance_scan(
+        &mut self,
+        allow_compute_if_missing: bool,
+        force_fresh_rescan: bool,
+    ) -> Result<hainbuch_core::tolerance_scan::ToleranceScanReport, String> {
+        self.sync_tolerance_scan_freshness();
+        if force_fresh_rescan {
+            return Ok(self.run_fresh_tolerance_scan_for_active_doc());
+        }
+        if let Some(ref existing) = self.workspaces.calculix_lab.scan_report {
+            if self.workspaces.calculix_lab.scan_freshness.is_current() {
+                return Ok(existing.clone());
+            }
+            let reasons = self.workspaces.calculix_lab.scan_freshness.stale_reasons();
+            let detail = if reasons.is_empty() {
+                "Dokument, Geometrie, Toleranzen, Lastfall oder Konfiguration geaendert".to_string()
+            } else {
+                reasons.join(" | ")
+            };
+            return Err(format!(
+                "360-Grad Toleranz-Scan ist VERALTET / STALE ({detail}) - alter Bericht darf nicht wiederverwendet werden. Bitte frischen Scan ausfuehren."
+            ));
+        }
+        if allow_compute_if_missing {
+            Ok(self.run_fresh_tolerance_scan_for_active_doc())
+        } else {
+            Err(
+                "Kein aktueller 360-Grad Toleranz-Scan vorhanden - bitte zuerst Scan ausfuehren."
+                    .into(),
+            )
+        }
+    }
+
     fn show_optimize_panel(&mut self, ctx: &egui::Context) {
-        // Frame-0 pre-check: detect any scenario/OEM/policy/model/FEM drift BEFORE painting widgets!
+        // Frame-0 pre-check: detect any scenario/OEM/policy/model/FEM/scan drift BEFORE painting widgets!
+        self.sync_tolerance_scan_freshness();
         self.sync_optimize_freshness();
         let fem_cert = self.active_verified_fem_cert_sha256();
         let mut opt_act = OptimizeAction::None;
@@ -4774,6 +4915,7 @@ impl HainbuchCadApp {
                     ui,
                     &self.ctrl,
                     self.workspaces.calculix_lab.scan_report.as_ref(),
+                    self.workspaces.calculix_lab.scan_freshness.stale_reasons(),
                     fem_cert.as_deref(),
                 );
             });
@@ -4798,6 +4940,7 @@ impl HainbuchCadApp {
             self.ctrl.rebuild();
             self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
             self.sync_pmi_from_part_to_drawing();
+            self.workspaces.optimize.clear_tolerance_plan();
             self.workspaces.optimize.force_resync();
             self.workspaces.optimize.current_snapshot = Some(res.after.clone());
             self.workspaces.optimize.snapshot_mesh_rev = self.ctrl.mesh_revision;
@@ -4833,6 +4976,7 @@ impl HainbuchCadApp {
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.workspaces.optimize.last_result = None;
                 self.workspaces.optimize.last_error = None;
+                self.workspaces.optimize.clear_tolerance_plan();
                 self.workspaces.optimize.force_resync();
                 if self.ctrl.solid.is_some() {
                     self.refresh_optimize_snapshot();
@@ -4853,22 +4997,111 @@ impl HainbuchCadApp {
                     }
                 }
             }
-            OptimizeAction::RunApplyTolerances => {
-                let scan = if let Some(ref existing) = self.workspaces.calculix_lab.scan_report {
-                    existing.clone()
-                } else {
-                    if self.workspaces.calculix_lab.tol_specs.is_empty() {
-                        self.workspaces.calculix_lab.tol_specs =
-                            hainbuch_core::tolerance_scan::default_chuck_tolerance_specs();
-                    }
-                    let rep = hainbuch_core::tolerance_scan::run_assembly_tolerance_scan(
-                        &self.ctrl.doc.name,
-                        &self.workspaces.calculix_lab.load_case,
-                        &self.workspaces.calculix_lab.tol_specs,
-                        self.workspaces.calculix_lab.sample_count,
+            OptimizeAction::PreviewTolerancePlan => {
+                match self.resolve_fresh_tolerance_scan(true, false) {
+                    Ok(scan) => {
+                        let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
+                            &self.ctrl.doc,
+                            &scan,
+                        );
+                        let proposed_n = plan.proposed_changes.len();
+                        let unbound_n = plan.recommendations_without_target.len();
+                        let blocked_n = plan.blocked_ambiguous_items.len();
+                        self.workspaces
+                            .optimize
+                            .install_tolerance_plan(plan, scan.scan_identity.clone());
+                        self.status_toast = format!(
+                        "Toleranz-Vorschlag (Dry-Run, 0 Aenderungen): {proposed_n} anwendbar, {unbound_n} ungebunden, {blocked_n} blockiert"
                     );
-                    self.workspaces.calculix_lab.scan_report = Some(rep.clone());
-                    rep
+                    }
+                    Err(msg) => {
+                        self.workspaces.optimize.clear_tolerance_plan();
+                        self.workspaces.optimize.last_error = Some(msg.clone());
+                        self.status_toast = msg;
+                    }
+                }
+            }
+            OptimizeAction::RunFreshScanAndPreviewTolerancePlan => {
+                let scan = self.run_fresh_tolerance_scan_for_active_doc();
+                let plan =
+                    hainbuch_core::optimizer::plan_tolerance_optimizations(&self.ctrl.doc, &scan);
+                let proposed_n = plan.proposed_changes.len();
+                let unbound_n = plan.recommendations_without_target.len();
+                let blocked_n = plan.blocked_ambiguous_items.len();
+                self.workspaces
+                    .optimize
+                    .install_tolerance_plan(plan, scan.scan_identity.clone());
+                self.status_toast = format!(
+                    "Frischer Scan & Toleranz-Vorschlag (Dry-Run, 0 Aenderungen): {proposed_n} anwendbar, {unbound_n} ungebunden, {blocked_n} blockiert"
+                );
+            }
+            OptimizeAction::CancelTolerancePlan => {
+                self.workspaces.optimize.clear_tolerance_plan();
+                self.workspaces.optimize.last_error = None;
+                self.status_toast = "Toleranz-Vorschlag abgebrochen (0 Aenderungen, 0 Undo)".into();
+            }
+            OptimizeAction::ConfirmApplyTolerances(confirmed_spec_ids) => {
+                let scan = match self.resolve_fresh_tolerance_scan(false, false) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        self.workspaces.optimize.last_error = Some(msg.clone());
+                        self.status_toast = msg;
+                        return;
+                    }
+                };
+                if let Some(ref stale_reason) = self.workspaces.optimize.tolerance_plan_stale_reason
+                {
+                    let msg = format!(
+                        "Toleranz-Vorschlag ist veraltet ({stale_reason}) - Uebernahme blockiert (0 Aenderungen)."
+                    );
+                    self.workspaces.optimize.last_error = Some(msg.clone());
+                    self.status_toast = msg;
+                    return;
+                }
+                let plan_matches_scan = self
+                    .workspaces
+                    .optimize
+                    .tolerance_plan_scan_identity
+                    .as_ref()
+                    .is_some_and(|pid| {
+                        scan.scan_identity.as_ref().is_some_and(|sid| {
+                            !pid.combined_identity_sha256.is_empty()
+                                && pid.combined_identity_sha256 == sid.combined_identity_sha256
+                        })
+                    });
+                if !plan_matches_scan {
+                    let msg = "Kein aktueller gepruefter Toleranz-Vorschlag fuer diesen Scan vorhanden - bitte zuerst 'Vorschlag pruefen (Dry-Run)' ausfuehren.".to_string();
+                    self.workspaces.optimize.last_error = Some(msg.clone());
+                    self.status_toast = msg;
+                    return;
+                }
+                let pre_snap = self.ctrl.doc.clone();
+                let cfg = self.workspaces.optimize.balance_cfg.clone();
+                match hainbuch_core::optimizer::apply_tolerance_optimizations_confirmed(
+                    &mut self.ctrl.doc,
+                    &scan,
+                    &confirmed_spec_ids,
+                    cfg.rpm,
+                    cfg.axis,
+                    cfg.target_grade,
+                ) {
+                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Err(e) => {
+                        self.ctrl.doc = pre_snap;
+                        self.workspaces.optimize.last_error = Some(e.to_string());
+                        self.status_toast = format!("Toleranz-Optimierung Fehler: {e}");
+                    }
+                }
+            }
+            #[cfg(test)]
+            OptimizeAction::RunApplyTolerances => {
+                let scan = match self.resolve_fresh_tolerance_scan(true, false) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        self.workspaces.optimize.last_error = Some(msg.clone());
+                        self.status_toast = msg;
+                        return;
+                    }
                 };
                 let pre_snap = self.ctrl.doc.clone();
                 let cfg = self.workspaces.optimize.balance_cfg.clone();
@@ -12404,7 +12637,7 @@ impl eframe::App for HainbuchCadApp {
                             &mut self.workspaces.calculix_lab,
                             ui,
                             &self.ctrl.doc,
-                            self.ctrl.solid.is_some(),
+                            self.ctrl.solid.as_ref(),
                             asm_ctx,
                             &mut self.status_toast,
                         );
@@ -12421,10 +12654,25 @@ impl eframe::App for HainbuchCadApp {
                         self.ribbon_tab = RibbonTab::Engineering;
                     }
                     CalculixLabAction::ApplyTolerancesInOptimizer => {
-                        self.center_mode = CenterMode::Optimize;
-                        self.ribbon_tab = RibbonTab::Engineering;
-                        self.status_toast =
-                            "Toleranz-Empfehlungen bereit im Bauteil-Optimierer (Karte 2)".into();
+                        self.sync_tolerance_scan_freshness();
+                        match self.resolve_fresh_tolerance_scan(false, false) {
+                            Ok(scan) => {
+                                let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
+                                    &self.ctrl.doc,
+                                    &scan,
+                                );
+                                self.workspaces
+                                    .optimize
+                                    .install_tolerance_plan(plan, scan.scan_identity.clone());
+                                self.center_mode = CenterMode::Optimize;
+                                self.ribbon_tab = RibbonTab::Engineering;
+                                self.status_toast =
+                                    "Toleranz-Vorschlag (Dry-Run, 0 Aenderungen) bereit zur Pruefung im Bauteil-Optimierer (Karte 2)".into();
+                            }
+                            Err(msg) => {
+                                self.status_toast = msg;
+                            }
+                        }
                     }
                 }
             }
@@ -13870,7 +14118,7 @@ mod tests {
                             &mut app.workspaces.calculix_lab,
                             ui,
                             &app.ctrl.doc,
-                            app.ctrl.solid.is_some(),
+                            app.ctrl.solid.as_ref(),
                             None,
                             &mut app.status_toast,
                         );
@@ -13892,6 +14140,7 @@ mod tests {
                             ui,
                             &app.ctrl,
                             app.workspaces.calculix_lab.scan_report.as_ref(),
+                            app.workspaces.calculix_lab.scan_freshness.stale_reasons(),
                             fem_cert.as_deref(),
                         );
                     }
@@ -27488,5 +27737,1410 @@ So
         assert!(app.pending_cmd.is_none());
 
         let _ = std::fs::remove_file(&step_21mm);
+    }
+
+    // =========================================================================
+    // Cycle 19B Phase 2 — Headless Multi-Frame `egui::Context::run` Manual
+    // Desktop E2E Tests (ZERO AI/MCP):
+    //   1. Finding 1: Bound PMI/ISO-286 Tolerances, Manual Override & Stale Identity
+    //   2. Finding 2: Dry-Run Plan vs Explicit Confirm, 1 Undo/Redo, .hcad/.hcproj & Rescan
+    //   3. Finding 3: Bounded Async Gmsh & CalculiX Probes (Negative, Positive & Refresh)
+    // =========================================================================
+
+    fn c19b_raw_input_tall() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1680.0, 2400.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn c19b_click_raw_input_tall(pos: Pos2) -> egui::RawInput {
+        let mut raw = c19b_raw_input_tall();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn c19b_text_color_matching(out: &egui::FullOutput, needle: &str) -> Option<egui::Color32> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Color32> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                            .or(ts.override_text_color);
+                        return col;
+                    }
+                    None
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        if let Some(c) = walk(s, needle) {
+                            return Some(c);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        for clipped in &out.shapes {
+            if let Some(c) = walk(&clipped.shape, needle) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Drives one real multi-frame `egui::Context::run` pass for the active engineering center mode
+    /// (`CalculixLab`, `Optimize`, or `Fem`) using the exact production UI and action routing.
+    fn c19b_run_workspace_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run(raw, |ctx| match app.center_mode {
+            CenterMode::CalculixLab => {
+                let asm_ctx =
+                    (!app.workspaces.assembly.assembly.components.is_empty()).then_some((
+                        &app.workspaces.assembly.assembly,
+                        app.workspaces.assembly.assembly_out(),
+                    ));
+                let mut ccx_act = CalculixLabAction::None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ccx_act = crate::workspaces::calculix_lab::ui_calculix_lab(
+                            &mut app.workspaces.calculix_lab,
+                            ui,
+                            &app.ctrl.doc,
+                            app.ctrl.solid.as_ref(),
+                            asm_ctx,
+                            &mut app.status_toast,
+                        );
+                    });
+                });
+                match ccx_act {
+                    CalculixLabAction::None => {}
+                    CalculixLabAction::BackTo3D => {
+                        app.center_mode = CenterMode::Viewport3D;
+                    }
+                    CalculixLabAction::SwitchMode(m) => {
+                        app.center_mode = m;
+                    }
+                    CalculixLabAction::ApplyTolerancesInOptimizer => {
+                        app.sync_tolerance_scan_freshness();
+                        match app.resolve_fresh_tolerance_scan(false, false) {
+                            Ok(scan) => {
+                                let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
+                                    &app.ctrl.doc,
+                                    &scan,
+                                );
+                                app.workspaces
+                                    .optimize
+                                    .install_tolerance_plan(plan, scan.scan_identity.clone());
+                                app.center_mode = CenterMode::Optimize;
+                                app.ribbon_tab = RibbonTab::Engineering;
+                            }
+                            Err(msg) => {
+                                app.status_toast = msg;
+                            }
+                        }
+                    }
+                }
+            }
+            CenterMode::Optimize => {
+                app.show_optimize_panel(ctx);
+            }
+            CenterMode::Fem => {
+                app.show_fem_panel(ctx);
+            }
+            _ => {}
+        })
+    }
+
+    fn c19b_click_text(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        needle: &str,
+        occurrence: usize,
+    ) -> egui::FullOutput {
+        let out0 = c19b_run_workspace_frame(ctx, app, c19b_raw_input_tall());
+        let rect = c18_find_nth_text_rect_containing(&out0, needle, occurrence);
+        let _ = c19b_run_workspace_frame(ctx, app, c19b_click_raw_input_tall(rect.center()));
+        c19b_run_workspace_frame(ctx, app, c19b_raw_input_tall())
+    }
+
+    /// Lightweight genuine parametric OCCT chuck ring (`Ø64 mm` OD, `Ø34 mm` through-bore,
+    /// parametric `Ring_H = 20 mm`) for Cycle 19B desktop E2E tests: delivers real cylindrical
+    /// bore & planar endstop faces, TNP `FaceKey`s, `FaceSignature`s, HLR 2D drawing SVG,
+    /// `.hcad`/`.hcproj` persistence, and `Ring_H: 20 -> 24 mm` geometry edits in `~8 ms` per OCCT
+    /// rebuild (avoiding 7× all-edges-filleted flange rebuild contention against concurrent C18B /
+    /// worker tests under default-parallel `cargo test -p hainbuch-app`).
+    fn c19b_make_parametric_chuck_ring(name: &str) -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        doc.material = hainbuch_core::MaterialKind::AlloySteel42CrMo4;
+        doc.set_parameter("Ring_H", "20", "mm", "Spannring-Hoehe");
+
+        let mut sk_outer = Sketch2D::new();
+        sk_outer.add_circle(0.0, 0.0, 32.0, false);
+        let sk_outer_id = doc.push_feature(
+            "Skizze1 (Spannring OD64)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_outer,
+            },
+        );
+        let ext_outer_id = doc.push_feature(
+            "Austragen1 (Spannring 20 mm)",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_outer_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut sk_bore = Sketch2D::new();
+        sk_bore.add_circle(0.0, 0.0, 17.0, false);
+        let sk_bore_id = doc.push_feature(
+            "Skizze2 (Fuehrungsbohrung D34)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_bore,
+            },
+        );
+        doc.push_feature(
+            "Schnitt1 (Durchgangsbohrung D34)",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_bore_id,
+                depth_mm: 40.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        doc.bind_parameter(ext_outer_id, "depth_mm", "Ring_H");
+        doc
+    }
+
+    fn c19b_build_bound_flange_pair() -> (PartDocument, PartDocument, u32, u32, u64) {
+        use hainbuch_core::drawing::GdtSymbol;
+        use hainbuch_core::tolerance_scan::ToleranceCategory;
+        use hainbuch_core::FaceSignature;
+
+        let mut part_a = c19b_make_parametric_chuck_ring("Spannring_C19B_Bound");
+        let out = part_a.rebuild(0.3);
+        let cyl_face = out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("internal bore face");
+        let planar_face = out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| !f.is_cylindrical)
+            .expect("planar endstop face");
+        let cyl_tnp = out.tnp_registry.face_id_to_key.get(&cyl_face.id).cloned();
+        let planar_tnp = out
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_face.id)
+            .cloned();
+        let cyl_sig = Some(FaceSignature::from(cyl_face));
+        let planar_sig = Some(FaceSignature::from(planar_face));
+
+        let mut part_b = part_a.clone();
+        let eid = part_a.bind_pmi_dimension_tolerance(
+            "spec:guide_bore_fit",
+            Some("case:c19b_desktop".into()),
+            "diameter",
+            ToleranceCategory::PistonGuideClearance,
+            34.0,
+            0.0,
+            0.010,
+            Some(0.020),
+            Some("H7".into()),
+            Some(8),
+            Some(cyl_face.id),
+            cyl_tnp.clone(),
+            cyl_sig.clone(),
+            "Bound ISO-286 guide bore 0.010 mm",
+        );
+        part_a.bind_pmi_gdt_tolerance(
+            "spec:endstop_flatness",
+            Some("case:c19b_desktop".into()),
+            "Plananschlag Ebenheit",
+            ToleranceCategory::EndstopFlatness,
+            GdtSymbol::Flatness,
+            0.010,
+            "",
+            Some(0.025),
+            Some(2),
+            Some(planar_face.id),
+            planar_tnp.clone(),
+            planar_sig.clone(),
+            "Bound endstop flatness 0.010 mm",
+        );
+
+        part_b.bind_pmi_dimension_tolerance(
+            "spec:guide_bore_fit",
+            Some("case:c19b_desktop".into()),
+            "diameter",
+            ToleranceCategory::PistonGuideClearance,
+            34.0,
+            0.0,
+            0.020,
+            Some(0.045),
+            Some("H8".into()),
+            Some(8),
+            Some(cyl_face.id),
+            cyl_tnp,
+            cyl_sig,
+            "Bound ISO-286 guide bore 0.020 mm",
+        );
+        part_b.bind_pmi_gdt_tolerance(
+            "spec:endstop_flatness",
+            Some("case:c19b_desktop".into()),
+            "Plananschlag Ebenheit",
+            ToleranceCategory::EndstopFlatness,
+            GdtSymbol::Flatness,
+            0.020,
+            "",
+            Some(0.025),
+            Some(2),
+            Some(planar_face.id),
+            planar_tnp,
+            planar_sig,
+            "Bound endstop flatness 0.020 mm",
+        );
+
+        (part_a, part_b, cyl_face.id, planar_face.id, eid)
+    }
+
+    #[test]
+    fn c19b_desktop_tolerance_scan_bound_pmi_overrides_and_stale_invalidation_e2e() {
+        use crate::workspaces::calculix_lab::CalculixSubTab;
+        use hainbuch_core::tolerance_scan::{
+            compute_tolerance_scan_identity_part, is_scan_fresh_for_identity,
+            ToleranceSpecProvenance,
+        };
+
+        let (part_a, part_b, cyl_fid, planar_fid, dim_eid) = c19b_build_bound_flange_pair();
+        let ctx_a = egui::Context::default();
+        let ctx_b = egui::Context::default();
+        let mut app_a = HainbuchCadApp::new_headless_for_test(part_a);
+        let mut app_b = HainbuchCadApp::new_headless_for_test(part_b);
+
+        // 1. Prove both B-Reps are geometrically bit-identical
+        let sha_a = app_a
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid A")
+            .canonical_brep_sha256()
+            .expect("sha A");
+        let sha_b = app_b
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid B")
+            .canonical_brep_sha256()
+            .expect("sha B");
+        assert_eq!(
+            sha_a, sha_b,
+            "Two test parts must have bit-identical B-Rep geometry"
+        );
+
+        for app in [&mut app_a, &mut app_b] {
+            app.center_mode = CenterMode::CalculixLab;
+            app.workspaces.calculix_lab.active_tab = CalculixSubTab::ToleranceScan360;
+            app.workspaces.calculix_lab.sample_count = 128;
+            app.workspaces.calculix_lab.halton_seed = 42;
+        }
+
+        // 2. Normal CalculiX Lab UI click runs deterministic bound PMI scan on both identical B-Reps
+        let out_a = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        let out_b = c19b_click_text(&ctx_b, &mut app_b, "360-Grad Toleranz-Scan starten", 0);
+        let texts_a = c18_all_texts(&out_a);
+        let texts_b = c18_all_texts(&out_b);
+        assert!(
+            texts_a.iter().any(|t| t.contains("Gebunden (ISO-286)"))
+                && texts_a.iter().any(|t| t.contains("Gebunden (PMI GD&T)")),
+            "CalculiX Lab UI must display explicit CAD-bound provenance badges: {texts_a:?}"
+        );
+        assert!(
+            texts_a
+                .iter()
+                .any(|t| t.contains(&format!("face=#{cyl_fid}")))
+                && texts_a
+                    .iter()
+                    .any(|t| t.contains(&format!("pmi_dim=#{dim_eid}"))),
+            "CalculiX Lab UI must display concrete target IDs: {texts_a:?}"
+        );
+        assert!(texts_a.iter().any(|t| t.contains("0.0100 -> 0.0200 mm")));
+        assert!(texts_b.iter().any(|t| t.contains("0.0200 -> 0.0450 mm")));
+
+        let rep_a = app_a
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .clone()
+            .expect("rep A");
+        let rep_b = app_b
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .clone()
+            .expect("rep B");
+        assert!(rep_a.all_tolerances_bound);
+        assert!(rep_b.all_tolerances_bound);
+        assert_eq!(rep_a.halton_seed, 42);
+        assert_eq!(rep_b.halton_seed, 42);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_current());
+        assert!(app_b.workspaces.calculix_lab.scan_freshness.is_current());
+
+        let dim_a = rep_a
+            .items
+            .iter()
+            .find(|i| i.spec_id.as_deref() == Some("spec:guide_bore_fit"))
+            .expect("dim A");
+        let dim_b = rep_b
+            .items
+            .iter()
+            .find(|i| i.spec_id.as_deref() == Some("spec:guide_bore_fit"))
+            .expect("dim B");
+        assert!((dim_a.current_tol - 0.010).abs() < 1e-12);
+        assert!((dim_b.current_tol - 0.020).abs() < 1e-12);
+        assert_eq!(dim_a.provenance, ToleranceSpecProvenance::BoundIso286Fit);
+        assert_eq!(
+            dim_a.binding_target.as_ref().and_then(|t| t.face_id),
+            Some(cyl_fid)
+        );
+        assert_eq!(
+            rep_a
+                .items
+                .iter()
+                .find(|i| i.spec_id.as_deref() == Some("spec:endstop_flatness"))
+                .and_then(|i| i.binding_target.as_ref())
+                .and_then(|t| t.face_id),
+            Some(planar_fid)
+        );
+        assert!(
+            rep_b.rigid_worst_case_runout_um > rep_a.rigid_worst_case_runout_um + 1.0,
+            "0.020 mm bound tolerances must physically increase rigid worst-case TIR vs 0.010 mm (A={:.3}, B={:.3})",
+            rep_a.rigid_worst_case_runout_um,
+            rep_b.rigid_worst_case_runout_um
+        );
+        eprintln!(
+            "[c19b-f1-desktop] identical_brep_sha={} | 0.010mm: rigid={:.4}um p99={:.4}um | 0.020mm: rigid={:.4}um p99={:.4}um | seed={}",
+            &sha_a[..12],
+            rep_a.rigid_worst_case_runout_um,
+            rep_a.elastic_p99_runout_um,
+            rep_b.rigid_worst_case_runout_um,
+            rep_b.elastic_p99_runout_um,
+            rep_a.halton_seed
+        );
+
+        // Deterministic repeat with same Halton seed
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        let rep_a_repeat = app_a
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .clone()
+            .expect("rep A repeat");
+        assert_eq!(
+            rep_a.elastic_p99_runout_um.to_bits(),
+            rep_a_repeat.elastic_p99_runout_um.to_bits(),
+            "Deterministic Halton seed must produce bit-identical results"
+        );
+
+        // 3. Explicit Manual Override preserved across scan + clearly labeled, then cleared back to CAD/PMI
+        assert!(app_a
+            .workspaces
+            .calculix_lab
+            .set_manual_tolerance_override_for_test(0, 0.015, 0.035));
+        let out_manual = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        let manual_texts = c18_all_texts(&out_manual);
+        assert!(
+            manual_texts
+                .iter()
+                .any(|t| t.contains("Manueller Override")),
+            "Manual override must be clearly labeled in UI: {manual_texts:?}"
+        );
+        let rep_manual = app_a
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .as_ref()
+            .expect("rep manual");
+        assert!(!rep_manual.all_tolerances_bound);
+        assert!((rep_manual.items[0].current_tol - 0.015).abs() < 1e-12);
+        assert_eq!(
+            rep_manual.items[0].provenance,
+            ToleranceSpecProvenance::ExplicitManualOverride
+        );
+
+        // 4. Exploratory template explicitly marked as template (not release-grade)
+        let out_tpl = c19b_click_text(&ctx_a, &mut app_a, "Vorlage laden (explorativ)", 0);
+        let tpl_texts = c18_all_texts(&out_tpl);
+        assert!(
+            tpl_texts
+                .iter()
+                .any(|t| t.contains("Explorative Vorlage - keine Fertigungsfreigabe")),
+            "Exploratory template must be explicitly marked: {tpl_texts:?}"
+        );
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        let rep_tpl = app_a
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .as_ref()
+            .expect("rep tpl");
+        assert!(!rep_tpl.all_tolerances_bound);
+        assert!(!rep_tpl.release_grade_tolerance_verified);
+
+        // Reload real CAD/PMI tolerances cleanly
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "Aus CAD/PMI neu laden", 0);
+        assert!(!app_a.workspaces.calculix_lab.tol_specs_manually_overridden);
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_current());
+        assert!(
+            app_a
+                .workspaces
+                .calculix_lab
+                .scan_report
+                .as_ref()
+                .expect("fresh bound")
+                .all_tolerances_bound
+        );
+
+        // 5. Stale invalidation across Geometry, Tolerance, Load, Configuration, Undo & Reopen
+        // (a) Geometry change (Ring_H 20 -> 24 mm) -> immediate STALE + Optimizer refuses stale report!
+        assert!(app_a.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Ring_H".into(),
+            new_expr: "24".into(),
+        }));
+        assert!(
+            app_a.workspaces.calculix_lab.scan_freshness.is_stale(),
+            "Geometry edit must immediately mark tolerance scan STALE"
+        );
+        let out_stale = c19b_run_workspace_frame(&ctx_a, &mut app_a, c19b_raw_input_tall());
+        assert!(c18_all_texts(&out_stale)
+            .iter()
+            .any(|t| t.contains("VERALTET / STALE")));
+
+        // Optimizer MUST NOT silently reuse stale report (neither Preview nor legacy RunApplyTolerances!)
+        let undo_before_blocked = app_a.ctrl.undo_labels.len();
+        let doc_before_blocked = serde_json::to_string(&app_a.ctrl.doc).expect("doc json");
+        app_a.handle_optimize_action(&ctx_a, OptimizeAction::PreviewTolerancePlan);
+        assert!(app_a.workspaces.optimize.tolerance_plan.is_none());
+        assert!(app_a
+            .workspaces
+            .optimize
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("STALE") || e.contains("VERALTET")));
+        app_a.handle_optimize_action(&ctx_a, OptimizeAction::RunApplyTolerances);
+        assert_eq!(app_a.ctrl.undo_labels.len(), undo_before_blocked);
+        assert_eq!(
+            serde_json::to_string(&app_a.ctrl.doc).expect("doc json"),
+            doc_before_blocked,
+            "Optimizer MUST NEVER reuse a stale tolerance scan report!"
+        );
+
+        // (b) Re-scan -> Tolerance edit -> immediate STALE
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_current());
+        app_a.ctrl.doc.pmi_dimensions[0].upper_tol_si = Some(0.014);
+        app_a.sync_tolerance_scan_freshness();
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_stale());
+
+        // (c) Re-scan -> Load case edit -> immediate STALE on next frame
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_current());
+        app_a.workspaces.calculix_lab.load_case.axial_draw_force_n += 5_000.0;
+        let _ = c19b_run_workspace_frame(&ctx_a, &mut app_a, c19b_raw_input_tall());
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_stale());
+
+        // (d) Re-scan -> Configuration switch -> immediate STALE
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_current());
+        let _ = app_a.save_new_configuration_checked(Some("C19B_HighSpeed"));
+        let _ = app_a.activate_configuration_checked("C19B_HighSpeed");
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_stale());
+
+        // (e) Re-scan -> Undo -> immediate STALE; Save & Reopen -> clears transient scan & detects drift
+        let _ = c19b_click_text(&ctx_a, &mut app_a, "360-Grad Toleranz-Scan starten", 0);
+        let pre_reopen_report = app_a
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .clone()
+            .expect("pre-reopen scan");
+        app_a.handle_ribbon_action(&ctx_a, RibbonAction::Undo);
+        assert!(app_a.workspaces.calculix_lab.scan_freshness.is_stale());
+
+        let hcad_path = c19_temp_file("c19b_stale_reopen", "hcad");
+        app_a.save_hcad_to_path(&hcad_path).expect("save hcad");
+        app_a.open_part_or_project_path(&hcad_path);
+        assert!(
+            app_a.workspaces.calculix_lab.scan_report.is_none(),
+            "Reopen must clear transient scan_report so stale scans are never silently carried over"
+        );
+        let reopened_id = compute_tolerance_scan_identity_part(
+            &app_a.ctrl.doc,
+            app_a.ctrl.solid.as_ref(),
+            &app_a.workspaces.calculix_lab.load_case,
+            &app_a.workspaces.calculix_lab.tol_specs,
+            app_a.workspaces.calculix_lab.sample_count,
+            app_a.workspaces.calculix_lab.halton_seed,
+        );
+        assert!(
+            !is_scan_fresh_for_identity(&pre_reopen_report, &reopened_id),
+            "Pre-undo scan identity must remain stale against reopened post-undo document"
+        );
+        let _ = std::fs::remove_file(&hcad_path);
+    }
+
+    #[test]
+    fn c19b_desktop_optimizer_plan_confirm_undo_reopen_and_rescan_e2e() {
+        use crate::workspaces::calculix_lab::CalculixSubTab;
+        use hainbuch_core::drawing::{generate_drawing, DrawingDocument, GdtCallout, GdtSymbol};
+        use hainbuch_core::evidence::EngineeringEvidenceGraph;
+        use hainbuch_core::tolerance_scan::{
+            default_chuck_tolerance_specs, run_part_tolerance_scan, ScanLoadCase,
+            ToleranceBindingTarget, ToleranceCategory, ToleranceParameterSpec,
+            ToleranceSpecProvenance,
+        };
+        use hainbuch_core::FaceSignature;
+
+        let mut doc = c19b_make_parametric_chuck_ring("Spannring_C19B_OptDesktop");
+        let out_init = doc.rebuild(0.25);
+        let cyl_face = out_init
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("internal bore face");
+        let cyl_tnp = out_init
+            .tnp_registry
+            .face_id_to_key
+            .get(&cyl_face.id)
+            .cloned();
+        let dim_eid = doc.bind_pmi_dimension_tolerance(
+            "spec:bore_010_to_020",
+            Some("case:c19b_f2".into()),
+            "diameter",
+            ToleranceCategory::PistonGuideClearance,
+            34.0,
+            0.0,
+            0.010,
+            Some(0.020),
+            Some("H7".into()),
+            Some(8),
+            Some(cyl_face.id),
+            cyl_tnp,
+            Some(FaceSignature::from(cyl_face)),
+            "Bound 0.010 mm bore tolerance for desktop optimizer E2E",
+        );
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+
+        // Populate fresh Drawing + fresh Evidence Graph so we verify Frame-0 invalidation on apply!
+        let solid0 = app.ctrl.solid.as_ref().expect("solid0");
+        let drw_cfg = DrawingDocument::for_part(&app.ctrl.doc);
+        app.workspaces.drawing.drawing_cfg = drw_cfg.clone();
+        let drw0 = generate_drawing(
+            &app.ctrl.doc,
+            solid0,
+            &app.ctrl.mesh,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            &drw_cfg,
+        );
+        app.workspaces.drawing.drawing_out = Some(drw0);
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+
+        let build0 = app.build_live_rebuild_output();
+        let sc0 = app
+            .workspaces
+            .optimize
+            .build_engineering_scenario()
+            .expect("default scenario");
+        let eg0 = EngineeringEvidenceGraph::build(&app.ctrl.doc, &build0, &sc0);
+        let pol0 = app.workspaces.optimize.selected_validation_policy();
+        let rd0 = eg0.evaluate_release(&pol0);
+        let ev_id0 = app
+            .workspaces
+            .optimize
+            .compute_live_evidence_identity(&app.ctrl, None);
+        app.workspaces
+            .optimize
+            .install_evidence_graph(eg0, rd0, ev_id0, "Fresh pre-opt evidence");
+
+        // 1. CalculiX Lab -> Scan via real egui click -> Open Optimizer dry-run plan
+        app.center_mode = CenterMode::CalculixLab;
+        app.workspaces.calculix_lab.active_tab = CalculixSubTab::ToleranceScan360;
+        app.workspaces.calculix_lab.halton_seed = 17;
+        let _ = c19b_click_text(&ctx, &mut app, "360-Grad Toleranz-Scan starten", 0);
+        assert!(app.workspaces.calculix_lab.scan_freshness.is_current());
+        let doc_json_before = serde_json::to_string(&app.ctrl.doc).expect("doc json");
+
+        let out_opt0 = c19b_click_text(
+            &ctx,
+            &mut app,
+            "GRUEN/UEBERBESTIMMT im Optimierer pruefen ->",
+            0,
+        );
+        assert_eq!(app.center_mode, CenterMode::Optimize);
+        // Step 1 Dry-Run: 0 mutation, 0 Undo!
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_json_before,
+            "Dry-Run preview must cause 0 mutation"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+        let opt_texts = c18_all_texts(&out_opt0);
+        assert!(
+            opt_texts
+                .iter()
+                .any(|t| t.contains("KEINE Fertigungsfreigabe")),
+            "Optimizer UI must show TOLERANCE_OPT_DISCLAIMER_DE: {opt_texts:?}"
+        );
+        assert!(
+            opt_texts.iter().any(|t| t.contains("spec:bore_010_to_020")
+                && t.contains(&format!("PMI-Dim #{dim_eid}"))
+                && t.contains("0.0100 -> 0.0200 mm")),
+            "Dry-Run UI must show concrete spec_id, target PMI-Dim ID & old->new: {opt_texts:?}"
+        );
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan_confirmed_ids
+            .is_empty());
+
+        // 2. Empty confirmation click -> 0 mutation, 0 Undo!
+        let _ = c19b_click_text(&ctx, &mut app, "Bestaetigte Aenderungen uebernehmen (0)", 0);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_json_before
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+        assert!(app
+            .workspaces
+            .optimize
+            .last_result
+            .as_ref()
+            .is_some_and(|r| !r.applied));
+
+        // 3. Explicit Cancel click -> clears plan, 0 mutation, 0 Undo!
+        let _ = c19b_click_text(&ctx, &mut app, "Toleranz-Vorschlag abbrechen", 0);
+        assert!(app.workspaces.optimize.tolerance_plan.is_none());
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_json_before
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+
+        // 4. Re-preview via "Vorschlag pruefen (Dry-Run)" -> check individual checkbox -> Confirmed Apply!
+        let _ = c19b_click_text(&ctx, &mut app, "Vorschlag pruefen (Dry-Run)", 0);
+        assert!(app.workspaces.optimize.tolerance_plan.is_some());
+        let _ = c19b_click_text(&ctx, &mut app, "spec:bore_010_to_020", 0);
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan_confirmed_ids
+            .contains("spec:bore_010_to_020"));
+
+        let _ = c19b_click_text(&ctx, &mut app, "Bestaetigte Aenderungen uebernehmen (1)", 0);
+        assert!(app
+            .workspaces
+            .optimize
+            .last_result
+            .as_ref()
+            .is_some_and(|r| r.applied));
+        assert!(
+            (app.ctrl.doc.pmi_dimensions[0].upper_tol_si.unwrap_or(0.0) - 0.020).abs() < 1e-9,
+            "Confirmed apply must persist 0.010 -> 0.020 mm in doc.pmi_dimensions"
+        );
+        assert!(app.ctrl.doc.pmi_dimensions[0]
+            .formatted_si
+            .contains("+0.0200"));
+        assert!(app
+            .ctrl
+            .doc
+            .pmi_tolerance_bindings
+            .iter()
+            .any(|b| b.spec_id == "spec:bore_010_to_020" && b.provenance_note.contains("0.0200")));
+        assert_eq!(
+            app.ctrl.doc.pmi_gdt.len(),
+            0,
+            "Dimensional optimization must NOT fabricate fake GD&T frames"
+        );
+        // Exact 1 Undo pushed + Frame-0 invalidation of Scan, Drawing & Evidence!
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+        assert!(app.ctrl.undo.can_undo());
+        assert!(
+            app.workspaces.calculix_lab.scan_freshness.is_stale(),
+            "Confirmed apply must invalidate old tolerance scan on Frame 0"
+        );
+        assert!(
+            app.workspaces
+                .drawing
+                .last_freshness
+                .as_ref()
+                .is_some_and(|f| !f.is_current),
+            "Confirmed apply must invalidate 2D Drawing on Frame 0"
+        );
+        assert!(
+            !app.workspaces.optimize.evidence_stale_reasons.is_empty(),
+            "Confirmed apply must invalidate Evidence Graph on Frame 0"
+        );
+
+        // 5. Exact 1 Undo / 1 Redo
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+        assert!(app.ctrl.undo.can_redo());
+        assert!((app.ctrl.doc.pmi_dimensions[0].upper_tol_si.unwrap_or(0.0) - 0.010).abs() < 1e-9);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+        assert!(app.ctrl.undo.can_undo());
+        assert!(!app.ctrl.undo.can_redo());
+        assert!((app.ctrl.doc.pmi_dimensions[0].upper_tol_si.unwrap_or(0.0) - 0.020).abs() < 1e-9);
+
+        // 6. .hcad & .hcproj Save/Reopen -> Follow-up Scan consumes real 0.020 mm!
+        let hcad_path = c19_temp_file("c19b_opt_persist", "hcad");
+        let hcproj_path = c19_temp_file("c19b_opt_persist", "hcproj");
+        app.save_hcad_to_path(&hcad_path).expect("save hcad");
+        app.save_hcproj_to_path(&hcproj_path).expect("save hcproj");
+
+        app.open_part_or_project_path(&hcad_path);
+        assert!((app.ctrl.doc.pmi_dimensions[0].upper_tol_si.unwrap_or(0.0) - 0.020).abs() < 1e-9);
+
+        app.open_part_or_project_path(&hcproj_path);
+        assert!((app.ctrl.doc.pmi_dimensions[0].upper_tol_si.unwrap_or(0.0) - 0.020).abs() < 1e-9);
+
+        app.center_mode = CenterMode::CalculixLab;
+        app.workspaces.calculix_lab.active_tab = CalculixSubTab::ToleranceScan360;
+        let _ = c19b_click_text(&ctx, &mut app, "360-Grad Toleranz-Scan starten", 0);
+        let rescan = app
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .as_ref()
+            .expect("rescan");
+        assert!(rescan.all_tolerances_bound);
+        let rescan_item = rescan
+            .items
+            .iter()
+            .find(|i| i.spec_id.as_deref() == Some("spec:bore_010_to_020"))
+            .expect("rescan item");
+        assert!(
+            (rescan_item.current_tol - 0.020).abs() < 1e-9,
+            "Follow-up scan after reopen must consume persisted 0.020 mm tolerance, got {}",
+            rescan_item.current_tol
+        );
+        eprintln!(
+            "[c19b-f2-desktop] persisted_dim_eid={} | 0.010->0.020mm | rescan_current_tol={:.4}mm | rescan_rigid={:.4}um p99={:.4}um | all_bound={}",
+            dim_eid,
+            rescan_item.current_tol,
+            rescan.rigid_worst_case_runout_um,
+            rescan.elastic_p99_runout_um,
+            rescan.all_tolerances_bound
+        );
+        let _ = std::fs::remove_file(&hcad_path);
+        let _ = std::fs::remove_file(&hcproj_path);
+
+        // 7. Negative Cases (0 Mutation, 0 Undo):
+        // (N1) Same display name, WRONG PART -> blocked PART_MISMATCH!
+        let mut neg_doc = c19b_make_parametric_chuck_ring("TargetPart_A");
+        let neg_out = neg_doc.rebuild(0.3);
+        let face_b = neg_out.mesh.faces[0].id;
+        neg_doc.pmi_gdt.push(GdtCallout {
+            symbol: GdtSymbol::ProfileSurface,
+            tolerance_mm: 0.004,
+            datum: "A".into(),
+            note: "Freistiche / Rückseiten-Taschen".into(),
+            target_face_id: Some(face_b),
+            tnp_face_key: None,
+            target_face_signature: None,
+        });
+        let mut app_neg = HainbuchCadApp::new_headless_for_test(neg_doc);
+        let neg_before = serde_json::to_string(&app_neg.ctrl.doc).expect("neg json");
+        let wrong_part_spec = ToleranceParameterSpec {
+            name: "Freistiche / Rückseiten-Taschen".into(),
+            category: ToleranceCategory::NonFunctionalPocket,
+            unit: "mm".into(),
+            current_tol: 0.05,
+            candidate_wider_tol: 0.50,
+            spec_id: Some("spec:foreign_pocket".into()),
+            provenance: ToleranceSpecProvenance::BoundPmiGdt,
+            binding_target: Some(ToleranceBindingTarget {
+                spec_id: Some("spec:foreign_pocket".into()),
+                part_id: Some("ForeignPart_B".into()),
+                face_id: Some(face_b),
+                pmi_gdt_index: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app_neg.workspaces.calculix_lab.tol_specs = vec![wrong_part_spec];
+        app_neg
+            .workspaces
+            .calculix_lab
+            .tol_specs_manually_overridden = true;
+        let wp_scan = run_part_tolerance_scan(
+            &app_neg.ctrl.doc,
+            app_neg.ctrl.solid.as_ref(),
+            &app_neg.workspaces.calculix_lab.load_case,
+            &app_neg.workspaces.calculix_lab.tol_specs,
+            64,
+            0,
+        );
+        app_neg.workspaces.calculix_lab.scan_report_identity = wp_scan.scan_identity.clone();
+        app_neg.workspaces.calculix_lab.scan_report = Some(wp_scan);
+        app_neg.center_mode = CenterMode::Optimize;
+        let out_wp = c19b_click_text(&ctx, &mut app_neg, "Vorschlag pruefen (Dry-Run)", 0);
+        let wp_texts = c18_all_texts(&out_wp);
+        assert!(
+            wp_texts.iter().any(|t| t.contains("PART_MISMATCH")),
+            "Wrong-part spec must render PART_MISMATCH in blocked section: {wp_texts:?}"
+        );
+        app_neg.handle_optimize_action(
+            &ctx,
+            OptimizeAction::ConfirmApplyTolerances(vec!["spec:foreign_pocket".into()]),
+        );
+        assert_eq!(app_neg.ctrl.undo_labels.len(), 0);
+        assert!(!app_neg.ctrl.undo.can_undo());
+        assert_eq!(
+            serde_json::to_string(&app_neg.ctrl.doc).expect("neg json"),
+            neg_before
+        );
+
+        // (N2) dim-only without bound target -> recommendations_without_target only, 0 Mutation, 0 Undo!
+        let mut app_dim_only = HainbuchCadApp::new_headless_for_test(
+            c19b_make_parametric_chuck_ring("Spannring_C19B_DimOnly"),
+        );
+        let dim_only_before = serde_json::to_string(&app_dim_only.ctrl.doc).expect("dim json");
+        let dim_only_specs: Vec<ToleranceParameterSpec> = default_chuck_tolerance_specs()
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.category,
+                    ToleranceCategory::PistonGuideClearance
+                        | ToleranceCategory::SegmentWallThickness
+                        | ToleranceCategory::ElastomerSlotWidth
+                )
+            })
+            .collect();
+        app_dim_only.workspaces.calculix_lab.tol_specs = dim_only_specs;
+        app_dim_only
+            .workspaces
+            .calculix_lab
+            .tol_specs_manually_overridden = true;
+        let dim_scan = run_part_tolerance_scan(
+            &app_dim_only.ctrl.doc,
+            app_dim_only.ctrl.solid.as_ref(),
+            &ScanLoadCase::default(),
+            &app_dim_only.workspaces.calculix_lab.tol_specs,
+            64,
+            0,
+        );
+        app_dim_only.workspaces.calculix_lab.scan_report_identity = dim_scan.scan_identity.clone();
+        app_dim_only.workspaces.calculix_lab.scan_report = Some(dim_scan);
+        app_dim_only.center_mode = CenterMode::Optimize;
+        let out_do = c19b_click_text(&ctx, &mut app_dim_only, "Vorschlag pruefen (Dry-Run)", 0);
+        let do_texts = c18_all_texts(&out_do);
+        assert!(
+            do_texts
+                .iter()
+                .any(|t| t.contains("Ungebundene Empfehlungen ohne Ziel")),
+            "dim-only scan must render unbound recommendation notice: {do_texts:?}"
+        );
+        let plan_do = app_dim_only
+            .workspaces
+            .optimize
+            .tolerance_plan
+            .as_ref()
+            .expect("dim-only plan");
+        assert!(plan_do.proposed_changes.is_empty());
+        assert!(!plan_do.recommendations_without_target.is_empty());
+        app_dim_only.handle_optimize_action(
+            &ctx,
+            OptimizeAction::ConfirmApplyTolerances(vec!["template:piston_guide_clearance".into()]),
+        );
+        assert_eq!(app_dim_only.ctrl.undo_labels.len(), 0);
+        assert!(!app_dim_only.ctrl.undo.can_undo());
+        assert_eq!(
+            serde_json::to_string(&app_dim_only.ctrl.doc).expect("dim json"),
+            dim_only_before
+        );
+    }
+
+    #[test]
+    fn c19b_desktop_async_solver_probes_negative_positive_and_refresh_e2e() {
+        use crate::ui::theme::{CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::calculix_lab::CalculixSubTab;
+        use hainbuch_core::fem::SolverProbeStatus;
+        use std::time::{Duration, Instant};
+
+        // ZERO process-global `std::env::set_var` / `remove_var` — 100% parallel-safe via
+        // instance-local `set_test_gmsh_probe_override` & `set_test_ccx_probe_override`!
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hainbuch_c19b_desktop_solver_probes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create probe fixture dir");
+
+        let write_fixture = |name: &str, bytes: &[u8], exec: bool| -> std::path::PathBuf {
+            let p = tmp_dir.join(name);
+            std::fs::write(&p, bytes).expect("write fixture");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if exec { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod fixture");
+            }
+            p
+        };
+
+        let noexec_gmsh = write_fixture("noexec_gmsh", b"#!/bin/sh\necho 4.15.2\n", false);
+        let noexec_ccx = write_fixture(
+            "noexec_ccx",
+            b"#!/bin/sh\necho 'This is Version 2.23'\nexit 201\n",
+            false,
+        );
+        let stub0 = write_fixture("fake_stub_exit0", b"#!/bin/sh\nexit 0\n", true);
+        let impostor_gmsh = write_fixture(
+            "impostor_gmsh",
+            b"#!/bin/sh\necho 'fake solver 9.9'\nexit 0\n",
+            true,
+        );
+        let impostor_ccx = write_fixture(
+            "impostor_ccx",
+            b"#!/bin/sh\necho 'fake 2.23'\nexit 201\n",
+            true,
+        );
+        let corrupt_bin = write_fixture(
+            "corrupt_wrong_arch",
+            b"\x7fELF\x02\x01\x01\x00CORRUPT_WRONG_ARCH_BINARY_HEADER",
+            true,
+        );
+        let hang_sleep = write_fixture("hang_sleep3", b"#!/bin/sh\nsleep 3\n", true);
+
+        let ctx = egui::Context::default();
+        // Warmup 1 egui frame BEFORE timing so cold font-atlas init never pollutes non-blocking latency!
+        let _ = ctx.run(c19b_raw_input_tall(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("c19b_font_atlas_warmup");
+            });
+        });
+
+        let mut app = HainbuchCadApp::new_headless_for_test(c19b_make_parametric_chuck_ring(
+            "Spannring_C19B_Probes",
+        ));
+        // Pre-warm B-Rep v3 binding cache so timing measures ONLY the non-blocking async probe frame
+        // (zero cold OCCT mutex acquisition skew under 10-thread parallel `cargo test --workspace`).
+        let _ = app.live_fem_binding();
+
+        // 1. Structural non-blocking proof with slow/hanging fixture (`sleep 3`, `1.2 s` probe timeout):
+        //    UI frame MUST return immediately WHILE background probe is STILL in flight!
+        let hang_timeout = Duration::from_millis(1200);
+        app.workspaces
+            .fem
+            .set_test_gmsh_probe_override(Some((hang_sleep.clone(), hang_timeout)));
+        app.center_mode = CenterMode::Fem;
+        let t_fem_hang = Instant::now();
+        let out_fem_busy = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        let fem_hang_frame_ms = t_fem_hang.elapsed().as_secs_f64() * 1000.0;
+        let fem_still_in_flight = app.workspaces.fem.is_gmsh_probe_in_flight();
+        assert!(
+            fem_still_in_flight,
+            "Structural non-blocking proof failed: FEM UI frame must return WHILE 1.2s Gmsh probe is still running!"
+        );
+        assert!(
+            fem_hang_frame_ms < 600.0,
+            "FEM UI frame under hanging Gmsh probe must return well below 1.2s timeout, took {fem_hang_frame_ms:.2} ms"
+        );
+        assert!(
+            c18_all_texts(&out_fem_busy)
+                .iter()
+                .any(|t| t.contains("Pruefung laeuft im Hintergrund")),
+            "FEM UI must display non-blocking in-flight notice while hanging probe runs"
+        );
+        let gmsh_timeout_rep = app
+            .workspaces
+            .fem
+            .wait_gmsh_probe_settled(Duration::from_secs(10))
+            .expect("gmsh timeout report");
+        assert!(
+            matches!(
+                gmsh_timeout_rep.status,
+                SolverProbeStatus::LocatedNotRunnable { .. }
+            ),
+            "Hanging Gmsh fixture must time out to LocatedNotRunnable, got {:?}",
+            gmsh_timeout_rep.status
+        );
+        let out_fem_to = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        assert_eq!(
+            c19b_text_color_matching(&out_fem_to, "Gmsh: Gefunden, aber nicht lauffaehig"),
+            Some(HAINBUCH_RED),
+            "Timed-out Gmsh banner MUST be RED (never green!)"
+        );
+
+        app.workspaces
+            .calculix_lab
+            .set_test_ccx_probe_override(Some((hang_sleep, hang_timeout)));
+        app.center_mode = CenterMode::CalculixLab;
+        app.workspaces.calculix_lab.active_tab = CalculixSubTab::CalculixSolver;
+        let t_ccx_hang = Instant::now();
+        let out_ccx_busy = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        let ccx_hang_frame_ms = t_ccx_hang.elapsed().as_secs_f64() * 1000.0;
+        let ccx_still_in_flight = app.workspaces.calculix_lab.is_ccx_probe_in_flight();
+        assert!(
+            ccx_still_in_flight,
+            "Structural non-blocking proof failed: CalculiX UI frame must return WHILE 1.2s ccx probe is still running!"
+        );
+        assert!(
+            ccx_hang_frame_ms < 600.0,
+            "CalculiX UI frame under hanging ccx probe must return well below 1.2s timeout, took {ccx_hang_frame_ms:.2} ms"
+        );
+        assert!(
+            c18_all_texts(&out_ccx_busy)
+                .iter()
+                .any(|t| t.contains("Pruefung laeuft im Hintergrund")),
+            "CalculiX UI must display non-blocking in-flight notice while hanging probe runs"
+        );
+        let ccx_timeout_rep = app
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(10))
+            .expect("ccx timeout report");
+        assert!(
+            matches!(
+                ccx_timeout_rep.status,
+                SolverProbeStatus::LocatedNotRunnable { .. }
+            ),
+            "Hanging ccx fixture must time out to LocatedNotRunnable, got {:?}",
+            ccx_timeout_rep.status
+        );
+        let out_ccx_to = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_ccx_to,
+                "CalculiX (ccx): Gefunden, aber nicht lauffaehig"
+            ),
+            Some(HAINBUCH_RED),
+            "Timed-out CalculiX banner MUST be RED (never green!)"
+        );
+        eprintln!(
+            "[c19b-f3-hang] sleep3/1200ms_timeout | fem_frame={fem_hang_frame_ms:.2}ms(in_flight={fem_still_in_flight}) ccx_frame={ccx_hang_frame_ms:.2}ms(in_flight={ccx_still_in_flight}) -> LocatedNotRunnable(RED)"
+        );
+
+        // 2. Negative fixtures: noexec, fake stub, version impostor, corrupt/wrong-arch -> LocatedNotRunnable (NEVER green!)
+        let neg_timeout = Duration::from_secs(2);
+        for (label, g_path, c_path) in [
+            ("noexec", &noexec_gmsh, &noexec_ccx),
+            ("fake_stub", &stub0, &stub0),
+            ("impostor", &impostor_gmsh, &impostor_ccx),
+            ("corrupt_wrong_arch", &corrupt_bin, &corrupt_bin),
+        ] {
+            app.workspaces
+                .fem
+                .set_test_gmsh_probe_override(Some((g_path.clone(), neg_timeout)));
+            app.workspaces
+                .calculix_lab
+                .set_test_ccx_probe_override(Some((c_path.clone(), neg_timeout)));
+
+            // FEM workspace async Gmsh probe (non-blocking UI frame!)
+            app.center_mode = CenterMode::Fem;
+            let t_fem = Instant::now();
+            let _ = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+            let fem_frame_ms = t_fem.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                fem_frame_ms < 600.0,
+                "{label}: FEM UI frame must stay non-blocking, took {fem_frame_ms:.2} ms"
+            );
+            let gmsh_rep = app
+                .workspaces
+                .fem
+                .wait_gmsh_probe_settled(Duration::from_secs(10))
+                .expect("gmsh probe report");
+            assert!(
+                matches!(
+                    gmsh_rep.status,
+                    SolverProbeStatus::LocatedNotRunnable { .. }
+                ),
+                "{label}: Gmsh fixture must classify as LocatedNotRunnable, got {:?}",
+                gmsh_rep.status
+            );
+            let out_fem = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+            let fem_texts = c18_all_texts(&out_fem);
+            assert!(
+                fem_texts
+                    .iter()
+                    .any(|t| t.contains("Gmsh: Gefunden, aber nicht lauffaehig")),
+                "{label}: FEM UI must display LocatedNotRunnable banner: {fem_texts:?}"
+            );
+            let fem_col =
+                c19b_text_color_matching(&out_fem, "Gmsh: Gefunden, aber nicht lauffaehig");
+            assert_eq!(
+                fem_col,
+                Some(HAINBUCH_RED),
+                "{label}: LocatedNotRunnable Gmsh banner MUST be RED (never green!)"
+            );
+            assert_ne!(fem_col, Some(CAD_GREEN));
+
+            // CalculiX Lab Solver tab async ccx probe (non-blocking UI frame!)
+            app.center_mode = CenterMode::CalculixLab;
+            app.workspaces.calculix_lab.active_tab = CalculixSubTab::CalculixSolver;
+            let t_ccx = Instant::now();
+            let _ = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+            let ccx_frame_ms = t_ccx.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                ccx_frame_ms < 600.0,
+                "{label}: CalculiX UI frame must stay non-blocking, took {ccx_frame_ms:.2} ms"
+            );
+            let ccx_rep = app
+                .workspaces
+                .calculix_lab
+                .wait_ccx_probe_settled(Duration::from_secs(10))
+                .expect("ccx probe report");
+            assert!(
+                matches!(ccx_rep.status, SolverProbeStatus::LocatedNotRunnable { .. }),
+                "{label}: CCX fixture must classify as LocatedNotRunnable, got {:?}",
+                ccx_rep.status
+            );
+            let out_ccx = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+            let ccx_texts = c18_all_texts(&out_ccx);
+            assert!(
+                ccx_texts
+                    .iter()
+                    .any(|t| t.contains("CalculiX (ccx): Gefunden, aber nicht lauffaehig")),
+                "{label}: CalculiX UI must display LocatedNotRunnable banner: {ccx_texts:?}"
+            );
+            assert!(
+                !ccx_texts
+                    .iter()
+                    .any(|t| t.contains("Live mit CalculiX (ccx) rechnen")),
+                "{label}: Live solve button must be hidden when ccx is LocatedNotRunnable!"
+            );
+            let ccx_col = c19b_text_color_matching(
+                &out_ccx,
+                "CalculiX (ccx): Gefunden, aber nicht lauffaehig",
+            );
+            assert_eq!(
+                ccx_col,
+                Some(HAINBUCH_RED),
+                "{label}: LocatedNotRunnable CalculiX banner MUST be RED (never green!)"
+            );
+            assert_ne!(ccx_col, Some(CAD_GREEN));
+            eprintln!(
+                "[c19b-f3-neg] fixture={label} | fem_frame={fem_frame_ms:.2}ms ccx_frame={ccx_frame_ms:.2}ms | gmsh=LocatedNotRunnable(RED) ccx=LocatedNotRunnable(RED)"
+            );
+        }
+
+        // 3. Clear instance-local test overrides -> Explicit "Solver neu pruefen" click ->
+        //    real host Gmsh & CalculiX RunnableVersionCompatible (Blue) -> Minimal Verify ->
+        //    VerifiedMinimalExecution (Green!)
+        app.workspaces.fem.set_test_gmsh_probe_override(None);
+        app.workspaces
+            .calculix_lab
+            .set_test_ccx_probe_override(None);
+
+        // (a) FEM workspace Gmsh Refresh -> RunnableVersionCompatible -> Minimal Mesh Verify -> VerifiedMinimalExecution
+        app.center_mode = CenterMode::Fem;
+        let _ = app
+            .workspaces
+            .fem
+            .wait_gmsh_probe_settled(Duration::from_secs(10));
+        let _ = c19b_click_text(&ctx, &mut app, "Solver neu pruefen", 0);
+        let gmsh_real = app
+            .workspaces
+            .fem
+            .wait_gmsh_probe_settled(Duration::from_secs(15))
+            .expect("real gmsh probe");
+        assert!(
+            matches!(
+                gmsh_real.status,
+                SolverProbeStatus::RunnableVersionCompatible { version_major, .. } if version_major >= 4
+            ),
+            "Real host Gmsh must classify as RunnableVersionCompatible (>=4.x), got {:?}",
+            gmsh_real.status
+        );
+        let gmsh_ver = gmsh_real
+            .status
+            .version_string()
+            .expect("real gmsh version")
+            .to_string();
+        let out_fem_run = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        let fem_run_texts = c18_all_texts(&out_fem_run);
+        assert!(
+            fem_run_texts
+                .iter()
+                .any(|t| t.contains("Lauffaehig & versionskompatibel") && t.contains(&gmsh_ver)),
+            "FEM UI must display real Gmsh version '{gmsh_ver}': {fem_run_texts:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_fem_run, "Lauffaehig & versionskompatibel"),
+            Some(CAD_BLUE),
+            "RunnableVersionCompatible (before minimal mesh) must be BLUE, not green!"
+        );
+
+        let _ = c19b_click_text(&ctx, &mut app, "Minimal-Mesh verifizieren", 0);
+        let gmsh_verified = app
+            .workspaces
+            .fem
+            .wait_gmsh_probe_settled(Duration::from_secs(20))
+            .expect("verified gmsh probe");
+        assert!(
+            matches!(
+                gmsh_verified.status,
+                SolverProbeStatus::VerifiedMinimalExecution { .. }
+            ),
+            "Real host Gmsh must pass VerifiedMinimalExecution, got {:?}",
+            gmsh_verified.status
+        );
+        assert!(app
+            .workspaces
+            .fem
+            .gmsh_probe_report()
+            .is_some_and(|r| r.status.is_verified_execution()));
+        let out_fem_ver = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        assert_eq!(
+            c19b_text_color_matching(&out_fem_ver, "Gmsh: Minimaler Mesh-Test verifiziert"),
+            Some(CAD_GREEN),
+            "VerifiedMinimalExecution Gmsh banner must render GREEN!"
+        );
+
+        // (b) CalculiX Lab ccx Refresh -> RunnableVersionCompatible -> Minimal Solve Verify -> VerifiedMinimalExecution
+        app.center_mode = CenterMode::CalculixLab;
+        app.workspaces.calculix_lab.active_tab = CalculixSubTab::CalculixSolver;
+        let _ = app
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(10));
+        let _ = c19b_click_text(&ctx, &mut app, "Solver neu pruefen", 0);
+        let ccx_real = app
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(15))
+            .expect("real ccx probe");
+        assert!(
+            matches!(
+                ccx_real.status,
+                SolverProbeStatus::RunnableVersionCompatible {
+                    version_major: 2,
+                    version_minor,
+                    ..
+                } if version_minor >= 15
+            ),
+            "Real host CalculiX must classify as RunnableVersionCompatible (>=2.15), got {:?}",
+            ccx_real.status
+        );
+        let ccx_ver = ccx_real
+            .status
+            .version_string()
+            .expect("real ccx version")
+            .to_string();
+        let out_ccx_run = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        let ccx_run_texts = c18_all_texts(&out_ccx_run);
+        assert!(
+            ccx_run_texts
+                .iter()
+                .any(|t| t.contains("Lauffaehig & versionskompatibel") && t.contains(&ccx_ver)),
+            "CalculiX UI must display real ccx version '{ccx_ver}': {ccx_run_texts:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_ccx_run, "Lauffaehig & versionskompatibel"),
+            Some(CAD_BLUE),
+            "RunnableVersionCompatible (before minimal solve) must be BLUE, not green!"
+        );
+
+        let _ = c19b_click_text(&ctx, &mut app, "Minimal-Solve verifizieren", 0);
+        let ccx_verified = app
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(20))
+            .expect("verified ccx probe");
+        assert!(
+            matches!(
+                ccx_verified.status,
+                SolverProbeStatus::VerifiedMinimalExecution { .. }
+            ),
+            "Real host CalculiX must pass VerifiedMinimalExecution, got {:?}",
+            ccx_verified.status
+        );
+        assert!(app
+            .workspaces
+            .calculix_lab
+            .ccx_probe_report()
+            .is_some_and(|r| r.status.is_verified_execution()));
+        let out_ccx_ver = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_ccx_ver,
+                "CalculiX (ccx): Minimaler Solve-Test verifiziert"
+            ),
+            Some(CAD_GREEN),
+            "VerifiedMinimalExecution CalculiX banner must render GREEN!"
+        );
+        let gmsh_ms = match gmsh_verified.status {
+            SolverProbeStatus::VerifiedMinimalExecution {
+                minimal_check_ms, ..
+            } => minimal_check_ms,
+            _ => 0,
+        };
+        let ccx_ms = match ccx_verified.status {
+            SolverProbeStatus::VerifiedMinimalExecution {
+                minimal_check_ms, ..
+            } => minimal_check_ms,
+            _ => 0,
+        };
+        eprintln!(
+            "[c19b-f3-pos] gmsh='{gmsh_ver}' verified_minimal={gmsh_ms}ms | ccx='{ccx_ver}' verified_minimal={ccx_ms}ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

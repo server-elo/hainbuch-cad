@@ -11,9 +11,13 @@ use crate::metrology::{
     compute_balancing_report, inspect_brep_metrology_adaptive, BalancingAxis, Iso1940Grade,
 };
 use crate::openfoam::{compute_kss_windage_analysis_strict, infer_openfoam_config_from_part};
-use crate::tolerance_scan::{ToleranceCategory, ToleranceScanReport, TrafficLight};
+use crate::tolerance_scan::{
+    PmiToleranceBinding, ToleranceBindingTarget, ToleranceCategory, ToleranceScanIdentity,
+    ToleranceScanReport, ToleranceSensitivityItem, ToleranceSpecProvenance, TrafficLight,
+};
 use crate::{BasePlane, CoreError, FeatureKind, MaterialKind, PartDocument, PlaneRef};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::f64::consts::PI;
 
 // ============================================================================
@@ -1796,15 +1800,691 @@ fn round_tenth(v: f64) -> f64 {
 }
 
 // ============================================================================
-// 3. Mutation 2: Apply "Angst-Toleranzen" & Overconstraint PMI GD&T Updates
+// 3. Mutation 2: Tolerance Optimization Plan (Dry-Run) & Confirmed PMI Persistence
 // ============================================================================
 
-/// Applies all `GreenLoosen` and `RedOverconstrained` findings from a `ToleranceScanReport`
-/// directly into `doc.pmi_gdt` (updating matching entries or pushing new ISO 1101 `GdtCallout`
-/// annotations with exact loosened tolerances and cost-saving justifications).
-pub fn apply_tolerance_optimizations(
+/// Non-release engineering disclaimer embedded in every [`ToleranceOptimizationPlan`] and
+/// tolerance-optimization summary.
+pub const TOLERANCE_OPT_DISCLAIMER_DE: &str = "Nur technische Optimierungsempfehlung — KEINE Fertigungsfreigabe, KEINE garantierte Kosteneinsparung. Jede Aenderung erfordert explizite Pruefung und Bestaetigung.";
+
+/// Concrete CAD PMI entity mutated when a [`ProposedToleranceChange`] is explicitly confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToleranceChangeTargetKind {
+    /// Updates an existing unambiguously bound dimensional / ISO 286 entry in `doc.pmi_dimensions`.
+    PmiDimension { step_entity_id: u64 },
+    /// Updates an existing unambiguously bound ISO 1101 entry in `doc.pmi_gdt`.
+    PmiGdtExisting { gdt_index: usize },
+    /// Appends a new ISO 1101 geometric tolerance frame in `doc.pmi_gdt` (ONLY for genuine
+    /// geometric ISO 1101 categories — never fabricates a GD&T frame for linear/ISO 286 fits!).
+    PmiGdtNewBound,
+}
+
+/// Typed, previewable tolerance change proposed by [`plan_tolerance_optimizations`] (`0` mutation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposedToleranceChange {
+    pub spec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    pub name: String,
+    pub category: ToleranceCategory,
+    pub provenance: ToleranceSpecProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_target: Option<ToleranceBindingTarget>,
+    pub target_kind: ToleranceChangeTargetKind,
+    pub unit: String,
+    pub current_tol: f64,
+    pub proposed_tol: f64,
+    pub current_tol_mm: f64,
+    pub proposed_tol_mm: f64,
+    pub traffic_light: TrafficLight,
+    pub estimated_cost_saving_pct: f64,
+    pub rationale_de: String,
+}
+
+/// Actionable dimensional / ISO 286 recommendation that has NO bound target in `doc` (`0` mutation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnboundToleranceRecommendation {
+    pub spec_id: String,
+    pub name: String,
+    pub category: ToleranceCategory,
+    pub provenance: ToleranceSpecProvenance,
+    pub unit: String,
+    pub current_tol: f64,
+    pub proposed_tol: f64,
+    pub reason_de: String,
+}
+
+/// Actionable scan item blocked fail-closed because its target binding belongs to another part,
+/// conflicts with a face/TNP reference, is ambiguous, or carries an invalid value (`0` mutation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockedToleranceOptimization {
+    pub spec_id: String,
+    pub name: String,
+    pub category: ToleranceCategory,
+    pub code: String,
+    pub reason_de: String,
+}
+
+/// Complete read-only recommendation / dry-run plan computed by [`plan_tolerance_optimizations`].
+/// Strictly separates recommendations from explicitly confirmed document mutations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToleranceOptimizationPlan {
+    pub part_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_identity: Option<ToleranceScanIdentity>,
+    pub all_tolerances_bound: bool,
+    pub proposed_changes: Vec<ProposedToleranceChange>,
+    pub recommendations_without_target: Vec<UnboundToleranceRecommendation>,
+    pub blocked_ambiguous_items: Vec<BlockedToleranceOptimization>,
+    pub disclaimer_de: String,
+    pub summary_de: String,
+}
+
+fn canonical_item_spec_id(item: &ToleranceSensitivityItem, idx: usize) -> String {
+    if let Some(ref sid) = item.spec_id {
+        let t = sid.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(ref t) = item.binding_target {
+        if let Some(ref sid) = t.spec_id {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    format!("item:{:?}:{idx}", item.category)
+}
+
+fn geometric_gdt_mapping(category: ToleranceCategory) -> Option<(GdtSymbol, &'static str)> {
+    match category {
+        ToleranceCategory::ConeAnglePairing => Some((GdtSymbol::Angularity, "A")),
+        ToleranceCategory::EndstopFlatness => Some((GdtSymbol::Flatness, "")),
+        ToleranceCategory::NonFunctionalPocket => Some((GdtSymbol::ProfileSurface, "A")),
+        ToleranceCategory::PistonGuideClearance
+        | ToleranceCategory::SegmentWallThickness
+        | ToleranceCategory::ElastomerSlotWidth => None,
+    }
+}
+
+fn dim_face_consistent_with_target(
+    dim: &crate::step_validation::HydratedStepDimension,
+    target: &ToleranceBindingTarget,
+) -> Result<(), String> {
+    if let Some(req_fid) = target.face_id {
+        let dim_has_face = dim.target_face_id == Some(req_fid)
+            || dim
+                .target_faces
+                .iter()
+                .any(|fb| fb.target_face_id == Some(req_fid));
+        let dim_has_any_face = dim.target_face_id.is_some()
+            || dim
+                .target_faces
+                .iter()
+                .any(|fb| fb.target_face_id.is_some());
+        if dim_has_any_face && !dim_has_face {
+            return Err(format!(
+                "PMI-Dimension #{} ist an eine andere Flaeche ({:?}) gebunden als Ziel face_id={req_fid}.",
+                dim.step_entity_id, dim.target_face_id
+            ));
+        }
+    }
+    if let Some(ref req_tnp) = target.tnp_face_key {
+        let dim_has_tnp = dim.tnp_face_key.as_ref() == Some(req_tnp)
+            || dim
+                .target_faces
+                .iter()
+                .any(|fb| fb.tnp_face_key.as_ref() == Some(req_tnp));
+        let dim_has_any_tnp = dim.tnp_face_key.is_some()
+            || dim.target_faces.iter().any(|fb| fb.tnp_face_key.is_some());
+        if dim_has_any_tnp && !dim_has_tnp {
+            return Err(format!(
+                "PMI-Dimension #{} hat einen anderen TNP-Face-Key als das angeforderte Ziel.",
+                dim.step_entity_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gdt_face_consistent_with_target(
+    gdt: &GdtCallout,
+    gdt_index: usize,
+    target: &ToleranceBindingTarget,
+) -> Result<(), String> {
+    if let Some(req_fid) = target.face_id {
+        if let Some(existing_fid) = gdt.target_face_id {
+            if existing_fid != req_fid {
+                return Err(format!(
+                    "PMI-GD&T [{gdt_index}] ist an Flaeche #{existing_fid} gebunden, nicht an Ziel face_id=#{req_fid}."
+                ));
+            }
+        }
+    }
+    if let Some(ref req_tnp) = target.tnp_face_key {
+        if let Some(ref existing_tnp) = gdt.tnp_face_key {
+            if existing_tnp != req_tnp {
+                return Err(format!(
+                    "PMI-GD&T [{gdt_index}] besitzt einen abweichenden TNP-Face-Key gegenueber dem Ziel."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes a strictly read-only dry-run [`ToleranceOptimizationPlan`] from `scan` against `doc`
+/// (`0` mutation to `doc`!).
+///
+/// - Matching against existing `doc.pmi_dimensions` and `doc.pmi_gdt` uses ONLY unambiguous
+///   typed target bindings (`part_id`, `spec_id` via `pmi_tolerance_bindings`,
+///   `pmi_dimension_entity_id`, `pmi_gdt_index`, `tnp_face_key`, `face_id`).
+/// - Fragile display-name substring matching across parts or faces is strictly eliminated!
+/// - Dimensional / ISO 286 items WITH a concrete bound `pmi_dimensions` target are planned as
+///   [`ToleranceChangeTargetKind::PmiDimension`] (updating `lower_tol_si`/`upper_tol_si`/`formatted_si`).
+/// - Dimensional / ISO 286 items WITHOUT a bound target remain in
+///   `recommendations_without_target` (`0` mutation, preserving historic `dim-only` safety!).
+pub fn plan_tolerance_optimizations(
+    doc: &PartDocument,
+    scan: &ToleranceScanReport,
+) -> ToleranceOptimizationPlan {
+    let mut proposed_changes: Vec<ProposedToleranceChange> = Vec::new();
+    let mut recommendations_without_target: Vec<UnboundToleranceRecommendation> = Vec::new();
+    let mut blocked_ambiguous_items: Vec<BlockedToleranceOptimization> = Vec::new();
+
+    for (idx, item) in scan.items.iter().enumerate() {
+        if !matches!(
+            item.traffic_light,
+            TrafficLight::GreenLoosen | TrafficLight::RedOverconstrained
+        ) {
+            continue;
+        }
+        let spec_id = canonical_item_spec_id(item, idx);
+        if !item.current_tol.is_finite()
+            || !item.candidate_wider_tol.is_finite()
+            || item.candidate_wider_tol <= 0.0
+            || item.unit.trim().is_empty()
+        {
+            blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                spec_id,
+                name: item.name.clone(),
+                category: item.category,
+                code: "INVALID_VALUE".into(),
+                reason_de: format!(
+                    "Ungueltiger Toleranzwert oder fehlende Einheit ({} -> {} '{}').",
+                    item.current_tol, item.candidate_wider_tol, item.unit
+                ),
+            });
+            continue;
+        }
+
+        let current_tol_mm = tolerance_value_to_mm(item.current_tol, &item.unit);
+        let proposed_tol_mm = tolerance_value_to_mm(item.candidate_wider_tol, &item.unit);
+        let saving_pct = if item.estimated_cost_saving_pct.is_finite()
+            && item.estimated_cost_saving_pct >= 0.0
+        {
+            item.estimated_cost_saving_pct
+        } else {
+            0.0
+        };
+
+        // Check cross-part binding mismatch FIRST (never mutate another part even with same name!)
+        if let Some(ref target) = item.binding_target {
+            if let Some(ref pid) = target.part_id {
+                let p_trim = pid.trim();
+                if !p_trim.is_empty() && p_trim != doc.name {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "PART_MISMATCH".into(),
+                        reason_de: format!(
+                            "Zielbindung verweist auf Bauteil '{p_trim}', aktives Bauteil ist jedoch '{}' — Mutation blockiert.",
+                            doc.name
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // Check existing typed sidecar binding by exact spec_id
+        let sidecar = doc
+            .pmi_tolerance_bindings
+            .iter()
+            .find(|b| b.spec_id == spec_id);
+
+        // Merge target from item + sidecar (item target takes precedence on conflict check)
+        let explicit_dim_eid = item
+            .binding_target
+            .as_ref()
+            .and_then(|t| t.pmi_dimension_entity_id)
+            .or_else(|| sidecar.and_then(|b| b.binding_target.pmi_dimension_entity_id));
+        let explicit_gdt_idx = item
+            .binding_target
+            .as_ref()
+            .and_then(|t| t.pmi_gdt_index)
+            .or_else(|| sidecar.and_then(|b| b.binding_target.pmi_gdt_index));
+
+        // Path 1: Explicit PMI Dimension entity ID binding
+        if let Some(eid) = explicit_dim_eid {
+            let matching_dims: Vec<_> = doc
+                .pmi_dimensions
+                .iter()
+                .filter(|d| d.step_entity_id == eid)
+                .collect();
+            if matching_dims.is_empty() {
+                blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                    spec_id,
+                    name: item.name.clone(),
+                    category: item.category,
+                    code: "TARGET_NOT_FOUND".into(),
+                    reason_de: format!(
+                        "PMI-Dimension #{eid} existiert nicht im Bauteil '{}' — keine Mutation.",
+                        doc.name
+                    ),
+                });
+                continue;
+            }
+            if matching_dims.len() > 1 {
+                blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                    spec_id,
+                    name: item.name.clone(),
+                    category: item.category,
+                    code: "AMBIGUOUS_TARGET".into(),
+                    reason_de: format!(
+                        "Mehrdeutige PMI-Dimension #{eid} ({} Treffer) in '{}' — Mutation blockiert.",
+                        matching_dims.len(),
+                        doc.name
+                    ),
+                });
+                continue;
+            }
+            let dim = matching_dims[0];
+            if let Some(ref target) = item.binding_target {
+                if let Err(err_msg) = dim_face_consistent_with_target(dim, target) {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "FACE_MISMATCH".into(),
+                        reason_de: err_msg,
+                    });
+                    continue;
+                }
+            }
+            proposed_changes.push(ProposedToleranceChange {
+                spec_id,
+                case_id: item.case_id.clone(),
+                name: item.name.clone(),
+                category: item.category,
+                provenance: item.provenance,
+                binding_target: item.binding_target.clone(),
+                target_kind: ToleranceChangeTargetKind::PmiDimension {
+                    step_entity_id: eid,
+                },
+                unit: item.unit.clone(),
+                current_tol: item.current_tol,
+                proposed_tol: item.candidate_wider_tol,
+                current_tol_mm,
+                proposed_tol_mm,
+                traffic_light: item.traffic_light,
+                estimated_cost_saving_pct: saving_pct,
+                rationale_de: item.engineering_reason_de.clone(),
+            });
+            continue;
+        }
+
+        // Path 2: Explicit PMI GD&T index binding
+        if let Some(g_idx) = explicit_gdt_idx {
+            let Some(gdt) = doc.pmi_gdt.get(g_idx) else {
+                blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                    spec_id,
+                    name: item.name.clone(),
+                    category: item.category,
+                    code: "TARGET_NOT_FOUND".into(),
+                    reason_de: format!(
+                        "PMI-GD&T Index [{g_idx}] existiert nicht in '{}' (len={}) — keine Mutation.",
+                        doc.name,
+                        doc.pmi_gdt.len()
+                    ),
+                });
+                continue;
+            };
+            if let Some(ref target) = item.binding_target {
+                if let Err(err_msg) = gdt_face_consistent_with_target(gdt, g_idx, target) {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "FACE_MISMATCH".into(),
+                        reason_de: err_msg,
+                    });
+                    continue;
+                }
+            }
+            proposed_changes.push(ProposedToleranceChange {
+                spec_id,
+                case_id: item.case_id.clone(),
+                name: item.name.clone(),
+                category: item.category,
+                provenance: item.provenance,
+                binding_target: item.binding_target.clone(),
+                target_kind: ToleranceChangeTargetKind::PmiGdtExisting { gdt_index: g_idx },
+                unit: item.unit.clone(),
+                current_tol: item.current_tol,
+                proposed_tol: item.candidate_wider_tol,
+                current_tol_mm,
+                proposed_tol_mm,
+                traffic_light: item.traffic_light,
+                estimated_cost_saving_pct: saving_pct,
+                rationale_de: item.engineering_reason_de.clone(),
+            });
+            continue;
+        }
+
+        // Path 3: Face / TNP binding without explicit PMI entity index -> exact topological match ONLY
+        if let Some(ref target) = item.binding_target {
+            if target.tnp_face_key.is_some() || target.face_id.is_some() {
+                let matched_dims: Vec<u64> = doc
+                    .pmi_dimensions
+                    .iter()
+                    .filter(|d| {
+                        let tnp_ok = target.tnp_face_key.as_ref().is_some_and(|tk| {
+                            d.tnp_face_key.as_ref() == Some(tk)
+                                || d.target_faces
+                                    .iter()
+                                    .any(|fb| fb.tnp_face_key.as_ref() == Some(tk))
+                        });
+                        let fid_ok = target.tnp_face_key.is_none()
+                            && target.face_id.is_some_and(|fid| {
+                                d.target_face_id == Some(fid)
+                                    || d.target_faces
+                                        .iter()
+                                        .any(|fb| fb.target_face_id == Some(fid))
+                            });
+                        tnp_ok || fid_ok
+                    })
+                    .map(|d| d.step_entity_id)
+                    .collect();
+
+                if matched_dims.len() == 1 {
+                    proposed_changes.push(ProposedToleranceChange {
+                        spec_id,
+                        case_id: item.case_id.clone(),
+                        name: item.name.clone(),
+                        category: item.category,
+                        provenance: item.provenance,
+                        binding_target: item.binding_target.clone(),
+                        target_kind: ToleranceChangeTargetKind::PmiDimension {
+                            step_entity_id: matched_dims[0],
+                        },
+                        unit: item.unit.clone(),
+                        current_tol: item.current_tol,
+                        proposed_tol: item.candidate_wider_tol,
+                        current_tol_mm,
+                        proposed_tol_mm,
+                        traffic_light: item.traffic_light,
+                        estimated_cost_saving_pct: saving_pct,
+                        rationale_de: item.engineering_reason_de.clone(),
+                    });
+                    continue;
+                } else if matched_dims.len() > 1 {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "AMBIGUOUS_TARGET".into(),
+                        reason_de: format!(
+                            "Mehrdeutige Flaechenbindung: {} PMI-Dimensionen auf derselben Ziel-Flaeche — explizite pmi_dimension_entity_id erforderlich.",
+                            matched_dims.len()
+                        ),
+                    });
+                    continue;
+                }
+
+                let matched_gdts: Vec<usize> = doc
+                    .pmi_gdt
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        let tnp_ok = target
+                            .tnp_face_key
+                            .as_ref()
+                            .is_some_and(|tk| g.tnp_face_key.as_ref() == Some(tk));
+                        let fid_ok = target.tnp_face_key.is_none()
+                            && target
+                                .face_id
+                                .is_some_and(|fid| g.target_face_id == Some(fid));
+                        tnp_ok || fid_ok
+                    })
+                    .map(|(gi, _)| gi)
+                    .collect();
+
+                if matched_gdts.len() == 1 && geometric_gdt_mapping(item.category).is_some() {
+                    proposed_changes.push(ProposedToleranceChange {
+                        spec_id,
+                        case_id: item.case_id.clone(),
+                        name: item.name.clone(),
+                        category: item.category,
+                        provenance: item.provenance,
+                        binding_target: item.binding_target.clone(),
+                        target_kind: ToleranceChangeTargetKind::PmiGdtExisting {
+                            gdt_index: matched_gdts[0],
+                        },
+                        unit: item.unit.clone(),
+                        current_tol: item.current_tol,
+                        proposed_tol: item.candidate_wider_tol,
+                        current_tol_mm,
+                        proposed_tol_mm,
+                        traffic_light: item.traffic_light,
+                        estimated_cost_saving_pct: saving_pct,
+                        rationale_de: item.engineering_reason_de.clone(),
+                    });
+                    continue;
+                } else if matched_gdts.len() > 1 {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "AMBIGUOUS_TARGET".into(),
+                        reason_de: format!(
+                            "Mehrdeutige GD&T-Bindung: {} GD&T-Rahmen auf derselben Ziel-Flaeche — expliziter pmi_gdt_index erforderlich.",
+                            matched_gdts.len()
+                        ),
+                    });
+                    continue;
+                } else if geometric_gdt_mapping(item.category).is_some() {
+                    proposed_changes.push(ProposedToleranceChange {
+                        spec_id,
+                        case_id: item.case_id.clone(),
+                        name: item.name.clone(),
+                        category: item.category,
+                        provenance: item.provenance,
+                        binding_target: item.binding_target.clone(),
+                        target_kind: ToleranceChangeTargetKind::PmiGdtNewBound,
+                        unit: item.unit.clone(),
+                        current_tol: item.current_tol,
+                        proposed_tol: item.candidate_wider_tol,
+                        current_tol_mm,
+                        proposed_tol_mm,
+                        traffic_light: item.traffic_light,
+                        estimated_cost_saving_pct: saving_pct,
+                        rationale_de: item.engineering_reason_de.clone(),
+                    });
+                    continue;
+                } else {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "TARGET_NOT_FOUND".into(),
+                        reason_de: format!(
+                            "Kein gebundener PMI-Dimensionseintrag fuer Ziel {} gefunden — keine fiktive GD&T-Erzeugung.",
+                            target.canonical_summary()
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // Path 4: No concrete CAD target binding (e.g. ExploratoryTemplateDefault / dim-only)
+        if geometric_gdt_mapping(item.category).is_some() {
+            // NEVER use fragile name-substring matching to overwrite an existing face-bound GDT!
+            // Only reuse a previously created unbound GDT tracked by exact `spec_id` in sidecar.
+            let target_kind = if let Some(gi) = sidecar
+                .and_then(|b| b.binding_target.pmi_gdt_index)
+                .filter(|&i| i < doc.pmi_gdt.len())
+            {
+                ToleranceChangeTargetKind::PmiGdtExisting { gdt_index: gi }
+            } else {
+                ToleranceChangeTargetKind::PmiGdtNewBound
+            };
+            proposed_changes.push(ProposedToleranceChange {
+                spec_id,
+                case_id: item.case_id.clone(),
+                name: item.name.clone(),
+                category: item.category,
+                provenance: item.provenance,
+                binding_target: item.binding_target.clone(),
+                target_kind,
+                unit: item.unit.clone(),
+                current_tol: item.current_tol,
+                proposed_tol: item.candidate_wider_tol,
+                current_tol_mm,
+                proposed_tol_mm,
+                traffic_light: item.traffic_light,
+                estimated_cost_saving_pct: saving_pct,
+                rationale_de: item.engineering_reason_de.clone(),
+            });
+        } else {
+            // Honest dimensional / ISO 286 recommendation without bound CAD dimension target
+            recommendations_without_target.push(UnboundToleranceRecommendation {
+                spec_id,
+                name: item.name.clone(),
+                category: item.category,
+                provenance: item.provenance,
+                unit: item.unit.clone(),
+                current_tol: item.current_tol,
+                proposed_tol: item.candidate_wider_tol,
+                reason_de: format!(
+                    "ISO-286 / Masstoleranz ohne gebundenes pmi_dimensions-Ziel ({:.4} -> {:.4} {}) — nur Empfehlung, Dokument bleibt unveraendert.",
+                    item.current_tol, item.candidate_wider_tol, item.unit
+                ),
+            });
+        }
+    }
+
+    let summary_de = format!(
+        "Toleranz-Optimierungsplan fuer '{}': {} anwendbare Vorschlaege, {} Empfehlungen ohne gebundenes Ziel, {} blockierte/mehrdeutige Eintraege. {}",
+        doc.name,
+        proposed_changes.len(),
+        recommendations_without_target.len(),
+        blocked_ambiguous_items.len(),
+        TOLERANCE_OPT_DISCLAIMER_DE
+    );
+
+    ToleranceOptimizationPlan {
+        part_name: doc.name.clone(),
+        scan_identity: scan.scan_identity.clone(),
+        all_tolerances_bound: scan.all_tolerances_bound,
+        proposed_changes,
+        recommendations_without_target,
+        blocked_ambiguous_items,
+        disclaimer_de: TOLERANCE_OPT_DISCLAIMER_DE.to_string(),
+        summary_de,
+    }
+}
+
+fn update_hydrated_dimension_tolerance(
+    dim: &mut crate::step_validation::HydratedStepDimension,
+    proposed_tol: f64,
+    unit: &str,
+    iso286_designation: Option<&str>,
+) {
+    let new_band_si = if dim.is_angular {
+        let u = unit.trim().to_ascii_lowercase();
+        if u == "arcmin" || u == "'" {
+            (proposed_tol / 60.0).to_radians()
+        } else if u == "deg" || u == "°" {
+            proposed_tol.to_radians()
+        } else {
+            proposed_tol
+        }
+    } else {
+        tolerance_value_to_mm(proposed_tol, unit)
+    };
+
+    // Preserve unilateral vs bilateral sign structure while setting the exact new tolerance band!
+    match (dim.lower_tol_si, dim.upper_tol_si) {
+        (Some(lo), Some(hi)) if lo < -1e-12 && hi > 1e-12 => {
+            let half = 0.5 * new_band_si;
+            dim.lower_tol_si = Some(-half);
+            dim.upper_tol_si = Some(half);
+        }
+        (Some(lo), Some(hi)) if lo < -1e-12 && hi.abs() <= 1e-12 => {
+            dim.lower_tol_si = Some(-new_band_si);
+            dim.upper_tol_si = Some(0.0);
+        }
+        (Some(_), Some(_)) => {
+            dim.lower_tol_si = Some(0.0);
+            dim.upper_tol_si = Some(new_band_si);
+        }
+        (None, Some(_)) => {
+            dim.upper_tol_si = Some(new_band_si);
+        }
+        (Some(_), None) => {
+            dim.lower_tol_si = Some(-new_band_si);
+        }
+        (None, None) => {
+            if let (Some(lo_lim), Some(hi_lim)) = (dim.lower_limit_si, dim.upper_limit_si) {
+                let mid = 0.5 * (lo_lim + hi_lim);
+                dim.lower_limit_si = Some(mid - 0.5 * new_band_si);
+                dim.upper_limit_si = Some(mid + 0.5 * new_band_si);
+            } else {
+                dim.lower_tol_si = Some(0.0);
+                dim.upper_tol_si = Some(new_band_si);
+            }
+        }
+    }
+
+    let iso_suffix = iso286_designation
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(" {}", s.trim()))
+        .unwrap_or_default();
+    let prefix = if dim.name.eq_ignore_ascii_case("diameter") {
+        "Ø"
+    } else if dim.name.eq_ignore_ascii_case("radius") {
+        "R"
+    } else {
+        ""
+    };
+    let unit_lbl = if dim.is_angular { "rad" } else { "mm" };
+    if let Some(nom) = dim.nominal_si {
+        let lo = dim.lower_tol_si.unwrap_or(0.0);
+        let hi = dim.upper_tol_si.unwrap_or(new_band_si);
+        dim.formatted_si = format!("{prefix}{nom:.3}{iso_suffix} {hi:+.4}/{lo:+.4} {unit_lbl}");
+    } else if let (Some(lo), Some(hi)) = (dim.lower_limit_si, dim.upper_limit_si) {
+        dim.formatted_si = format!("{prefix}{lo:.4}..{hi:.4}{iso_suffix} {unit_lbl}");
+    } else {
+        dim.formatted_si = format!("{prefix}tol={new_band_si:.4}{iso_suffix} {unit_lbl}");
+    }
+}
+
+/// Applies ONLY the explicitly confirmed `spec_id` entries from [`plan_tolerance_optimizations`]
+/// transactionally on a cloned document, persisting confirmed dimensional / ISO 286 updates
+/// directly into `doc.pmi_dimensions` + `doc.pmi_tolerance_bindings` and unambiguously bound
+/// geometric updates into `doc.pmi_gdt` + `doc.pmi_tolerance_bindings`.
+///
+/// - Empty `confirmed_spec_ids` -> guaranteed `applied = false` and `0` mutation.
+/// - Unknown, blocked, ambiguous, or unbound IDs -> `0` mutation (documented in `details_de`).
+pub fn apply_tolerance_optimizations_confirmed(
     doc: &mut PartDocument,
     scan: &ToleranceScanReport,
+    confirmed_spec_ids: &[String],
     rpm: f64,
     axis: BalancingAxis,
     target_grade: Iso1940Grade,
@@ -1816,130 +2496,278 @@ pub fn apply_tolerance_optimizations(
     }
     let build = doc.rebuild(0.25);
     let before = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
+    let plan = plan_tolerance_optimizations(doc, scan);
 
-    let actionable: Vec<_> = scan
-        .items
+    let confirmed_set: HashSet<&str> = confirmed_spec_ids
         .iter()
-        .filter(|it| {
-            matches!(
-                it.traffic_light,
-                TrafficLight::GreenLoosen | TrafficLight::RedOverconstrained
-            )
-        })
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .collect();
 
-    if actionable.is_empty() {
+    let mut details_de: Vec<String> = Vec::new();
+    for rec in &plan.recommendations_without_target {
+        details_de.push(format!(
+            "{} [Empfehlung ohne gebundenes Ziel — keine Mutation]: {}",
+            rec.name, rec.reason_de
+        ));
+    }
+    for blk in &plan.blocked_ambiguous_items {
+        details_de.push(format!(
+            "{} [BLOCKIERT {} — keine Mutation]: {}",
+            blk.name, blk.code, blk.reason_de
+        ));
+    }
+
+    if confirmed_set.is_empty() {
         return Ok(OptimizationActionResult {
-            action_name: "Toleranz-Optimierung (PMI GD&T)".to_string(),
+            action_name: "Toleranz-Optimierung (PMI)".to_string(),
             applied: false,
             feature_id_added: None,
-            summary_de:
-                "Keine aufweitbaren Angst-Toleranzen oder Doppelpassungen im Scan-Bericht gefunden."
-                    .to_string(),
-            details_de: Vec::new(),
+            summary_de: format!(
+                "Keine bestaetigten Toleranzaenderungen ausgewaehlt — Dokument unveraendert. {}",
+                TOLERANCE_OPT_DISCLAIMER_DE
+            ),
+            details_de,
             after: before.clone(),
             before,
         });
     }
 
-    let mut updated_count = 0usize;
-    let mut added_count = 0usize;
-    let mut dimensional_notes_count = 0usize;
+    let selected: Vec<&ProposedToleranceChange> = plan
+        .proposed_changes
+        .iter()
+        .filter(|c| confirmed_set.contains(c.spec_id.as_str()))
+        .collect();
+
+    if selected.is_empty() {
+        return Ok(OptimizationActionResult {
+            action_name: "Toleranz-Optimierung (PMI)".to_string(),
+            applied: false,
+            feature_id_added: None,
+            summary_de: format!(
+                "Keine anwendbare bestaetigte Toleranz fuer '{}' gefunden ({} Empfehlungen ohne Ziel, {} blockiert) — Dokument unveraendert.",
+                doc.name,
+                plan.recommendations_without_target.len(),
+                plan.blocked_ambiguous_items.len()
+            ),
+            details_de,
+            after: before.clone(),
+            before,
+        });
+    }
+
+    let mut working = doc.clone();
+    let mut updated_dim_count = 0usize;
+    let mut updated_gdt_count = 0usize;
+    let mut added_gdt_count = 0usize;
     let mut total_saving_pct = 0.0_f64;
-    let mut details_de: Vec<String> = Vec::new();
 
-    for item in actionable {
-        // Only genuinely geometric ISO 1101 categories map to PMI GD&T feature control frames.
-        // Linear / ISO 286 dimensional categories (guide clearance, wall thickness, slot width)
-        // must NOT be mislabeled as Concentricity/Runout/Position GD&T frames; report them as
-        // dimensional / ISO 286 fit recommendations instead.
-        let gdt_mapping = match item.category {
-            ToleranceCategory::ConeAnglePairing => Some((GdtSymbol::Angularity, "A")),
-            ToleranceCategory::EndstopFlatness => Some((GdtSymbol::Flatness, "")),
-            ToleranceCategory::NonFunctionalPocket => Some((GdtSymbol::ProfileSurface, "A")),
-            ToleranceCategory::PistonGuideClearance
-            | ToleranceCategory::SegmentWallThickness
-            | ToleranceCategory::ElastomerSlotWidth => None,
-        };
-
-        let tol_mm = tolerance_value_to_mm(item.candidate_wider_tol, &item.unit);
-        let tag = match item.traffic_light {
-            TrafficLight::RedOverconstrained => "Doppelpassung gelöst",
+    for change in selected {
+        let tag = match change.traffic_light {
+            TrafficLight::RedOverconstrained => "Doppelpassung geloest",
             _ => "Angst-Toleranz aufgeweitet",
         };
-        total_saving_pct += item.estimated_cost_saving_pct.max(0.0);
+        total_saving_pct += change.estimated_cost_saving_pct.max(0.0);
+        let provenance_note = format!(
+            "{} [{tag}: {:.4} -> {:.4} {}, bestaetigt via Optimizer; {}]",
+            change.name,
+            change.current_tol,
+            change.proposed_tol,
+            change.unit,
+            TOLERANCE_OPT_DISCLAIMER_DE
+        );
 
-        if let Some((symbol, datum)) = gdt_mapping {
-            let note = format!(
-                "{} [{tag}: {:.3} → {:.3} {}, Ersparnis ~{:.0} %]",
-                item.name,
-                item.current_tol,
-                item.candidate_wider_tol,
-                item.unit,
-                item.estimated_cost_saving_pct
-            );
-
-            let name_lower = item.name.to_ascii_lowercase();
-            if let Some(existing) = doc
-                .pmi_gdt
-                .iter_mut()
-                .find(|g| g.note.to_ascii_lowercase().contains(&name_lower))
-            {
-                existing.symbol = symbol;
-                existing.tolerance_mm = tol_mm;
-                existing.datum = datum.to_string();
-                existing.note = note.clone();
-                updated_count += 1;
-            } else {
-                doc.pmi_gdt.push(GdtCallout {
-                    symbol,
-                    tolerance_mm: tol_mm,
-                    datum: datum.to_string(),
-                    note: note.clone(),
-                    ..Default::default()
-                });
-                added_count += 1;
+        match change.target_kind {
+            ToleranceChangeTargetKind::PmiDimension { step_entity_id } => {
+                let updated_dim_info = if let Some(dim) = working
+                    .pmi_dimensions
+                    .iter_mut()
+                    .find(|d| d.step_entity_id == step_entity_id)
+                {
+                    let iso_desig = change
+                        .binding_target
+                        .as_ref()
+                        .and_then(|t| t.iso286_designation.as_deref());
+                    update_hydrated_dimension_tolerance(
+                        dim,
+                        change.proposed_tol,
+                        &change.unit,
+                        iso_desig,
+                    );
+                    Some((
+                        dim.target_face_id,
+                        dim.tnp_face_key.clone(),
+                        dim.formatted_si.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((dim_face_id, dim_tnp_key, dim_formatted_si)) = updated_dim_info {
+                    let mut target = change.binding_target.clone().unwrap_or_default();
+                    target.spec_id = Some(change.spec_id.clone());
+                    target.case_id = change.case_id.clone();
+                    target.part_id = Some(working.name.clone());
+                    target.pmi_dimension_entity_id = Some(step_entity_id);
+                    if target.face_id.is_none() {
+                        target.face_id = dim_face_id;
+                    }
+                    if target.tnp_face_key.is_none() {
+                        target.tnp_face_key = dim_tnp_key;
+                    }
+                    upsert_pmi_tolerance_binding(
+                        &mut working,
+                        PmiToleranceBinding {
+                            spec_id: change.spec_id.clone(),
+                            case_id: change.case_id.clone(),
+                            display_name: change.name.clone(),
+                            category: change.category,
+                            unit: change.unit.clone(),
+                            provenance: change.provenance,
+                            binding_target: target,
+                            candidate_wider_tol: Some(
+                                (change.proposed_tol * 1.5).max(change.proposed_tol + 0.005),
+                            ),
+                            estimated_cost_saving_pct: Some(change.estimated_cost_saving_pct),
+                            provenance_note: provenance_note.clone(),
+                        },
+                    );
+                    updated_dim_count += 1;
+                    details_de.push(format!(
+                        "{} (PMI-Dimension #{}): {:.4} -> {:.4} {} ({}) persistiert.",
+                        change.name,
+                        step_entity_id,
+                        change.current_tol,
+                        change.proposed_tol,
+                        change.unit,
+                        dim_formatted_si
+                    ));
+                }
             }
-            details_de.push(format!(
-                "{} ({}): {:.3} → {:.3} {} ({:.4} mm) — Kostenvorteil ~{:.0} %.",
-                item.name,
-                symbol.label_de(),
-                item.current_tol,
-                item.candidate_wider_tol,
-                item.unit,
-                tol_mm,
-                item.estimated_cost_saving_pct
-            ));
-        } else {
-            dimensional_notes_count += 1;
-            details_de.push(format!(
-                "{} [ISO-286 / Maßtoleranz — kein GD&T-Formsymbol]: {:.3} → {:.3} {} ({:.4} mm) — Kostenvorteil ~{:.0} %.",
-                item.name,
-                item.current_tol,
-                item.candidate_wider_tol,
-                item.unit,
-                tol_mm,
-                item.estimated_cost_saving_pct
-            ));
+            ToleranceChangeTargetKind::PmiGdtExisting { gdt_index } => {
+                let updated_gdt_info = if let Some(existing) = working.pmi_gdt.get_mut(gdt_index) {
+                    existing.tolerance_mm = change.proposed_tol_mm;
+                    existing.note = provenance_note.clone();
+                    Some((
+                        existing.target_face_id,
+                        existing.tnp_face_key.clone(),
+                        existing.symbol.label_de(),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((gdt_face_id, gdt_tnp_key, sym_lbl)) = updated_gdt_info {
+                    let mut target = change.binding_target.clone().unwrap_or_default();
+                    target.spec_id = Some(change.spec_id.clone());
+                    target.case_id = change.case_id.clone();
+                    target.part_id = Some(working.name.clone());
+                    target.pmi_gdt_index = Some(gdt_index);
+                    if target.face_id.is_none() {
+                        target.face_id = gdt_face_id;
+                    }
+                    if target.tnp_face_key.is_none() {
+                        target.tnp_face_key = gdt_tnp_key;
+                    }
+                    upsert_pmi_tolerance_binding(
+                        &mut working,
+                        PmiToleranceBinding {
+                            spec_id: change.spec_id.clone(),
+                            case_id: change.case_id.clone(),
+                            display_name: change.name.clone(),
+                            category: change.category,
+                            unit: change.unit.clone(),
+                            provenance: change.provenance,
+                            binding_target: target,
+                            candidate_wider_tol: Some(
+                                (change.proposed_tol * 1.5).max(change.proposed_tol + 0.005),
+                            ),
+                            estimated_cost_saving_pct: Some(change.estimated_cost_saving_pct),
+                            provenance_note,
+                        },
+                    );
+                    updated_gdt_count += 1;
+                    details_de.push(format!(
+                        "{} (PMI-GD&T [{gdt_index}] {sym_lbl}): {:.4} -> {:.4} {} ({:.4} mm) aktualisiert.",
+                        change.name,
+                        change.current_tol,
+                        change.proposed_tol,
+                        change.unit,
+                        change.proposed_tol_mm
+                    ));
+                }
+            }
+            ToleranceChangeTargetKind::PmiGdtNewBound => {
+                if let Some((symbol, datum)) = geometric_gdt_mapping(change.category) {
+                    let gdt_index = working.pmi_gdt.len();
+                    let mut target = change.binding_target.clone().unwrap_or_default();
+                    working.pmi_gdt.push(GdtCallout {
+                        symbol,
+                        tolerance_mm: change.proposed_tol_mm,
+                        datum: datum.to_string(),
+                        note: provenance_note.clone(),
+                        target_face_id: target.face_id,
+                        tnp_face_key: target.tnp_face_key.clone(),
+                        target_face_signature: None,
+                    });
+                    target.spec_id = Some(change.spec_id.clone());
+                    target.case_id = change.case_id.clone();
+                    target.part_id = Some(working.name.clone());
+                    target.pmi_gdt_index = Some(gdt_index);
+                    upsert_pmi_tolerance_binding(
+                        &mut working,
+                        PmiToleranceBinding {
+                            spec_id: change.spec_id.clone(),
+                            case_id: change.case_id.clone(),
+                            display_name: change.name.clone(),
+                            category: change.category,
+                            unit: change.unit.clone(),
+                            provenance: change.provenance,
+                            binding_target: target,
+                            candidate_wider_tol: Some(
+                                (change.proposed_tol * 1.5).max(change.proposed_tol + 0.005),
+                            ),
+                            estimated_cost_saving_pct: Some(change.estimated_cost_saving_pct),
+                            provenance_note,
+                        },
+                    );
+                    added_gdt_count += 1;
+                    details_de.push(format!(
+                        "{} ({}): {:.4} -> {:.4} {} ({:.4} mm) neu in PMI-GD&T persistiert.",
+                        change.name,
+                        symbol.label_de(),
+                        change.current_tol,
+                        change.proposed_tol,
+                        change.unit,
+                        change.proposed_tol_mm
+                    ));
+                }
+            }
         }
     }
 
-    let applied = added_count > 0 || updated_count > 0;
+    let applied = updated_dim_count > 0 || updated_gdt_count > 0 || added_gdt_count > 0;
+    if applied {
+        *doc = working;
+    }
     let after = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
     let summary_de = if applied {
         format!(
-            "{} PMI-GD&T-Toleranzen optimiert ({added_count} neu, {updated_count} aktualisiert), {dimensional_notes_count} ISO-286/Maß-Empfehlungen dokumentiert, geschätztes Fertigungs-Einsparpotenzial ~{:.0} %.",
-            added_count + updated_count,
-            total_saving_pct.min(60.0)
+            "{} PMI-Toleranzen uebernommen ({updated_dim_count} Masstoleranzen aktualisiert, {added_gdt_count} GD&T neu, {updated_gdt_count} GD&T aktualisiert), {} Empfehlungen ohne Ziel, {} blockiert; geschaetztes Einsparpotenzial ~{:.0} % (unverbindlich). {}",
+            updated_dim_count + updated_gdt_count + added_gdt_count,
+            plan.recommendations_without_target.len(),
+            plan.blocked_ambiguous_items.len(),
+            total_saving_pct.min(60.0),
+            TOLERANCE_OPT_DISCLAIMER_DE
         )
     } else {
         format!(
-            "Keine geometrischen PMI-GD&T-Symbole geändert ({dimensional_notes_count} reine ISO-286/Maß-Empfehlungen dokumentiert — Dokument unverändert)."
+            "Keine PMI-Toleranzen geaendert ({} Empfehlungen ohne Ziel, {} blockiert — Dokument unveraendert).",
+            plan.recommendations_without_target.len(),
+            plan.blocked_ambiguous_items.len()
         )
     };
 
     Ok(OptimizationActionResult {
-        action_name: "Toleranz-Optimierung (PMI GD&T)".to_string(),
+        action_name: "Toleranz-Optimierung (PMI)".to_string(),
         applied,
         feature_id_added: None,
         summary_de,
@@ -1947,6 +2775,40 @@ pub fn apply_tolerance_optimizations(
         before,
         after,
     })
+}
+
+fn upsert_pmi_tolerance_binding(doc: &mut PartDocument, binding: PmiToleranceBinding) {
+    if let Some(existing) = doc
+        .pmi_tolerance_bindings
+        .iter_mut()
+        .find(|b| b.spec_id == binding.spec_id)
+    {
+        *existing = binding;
+    } else {
+        doc.pmi_tolerance_bindings.push(binding);
+    }
+}
+
+/// Applies all unambiguous, target-valid `GreenLoosen` and `RedOverconstrained` tolerance changes
+/// from `scan` into `doc.pmi_dimensions` and `doc.pmi_gdt` by planning first via
+/// [`plan_tolerance_optimizations`] and delegating to [`apply_tolerance_optimizations_confirmed`].
+///
+/// Dimensional / ISO 286 items without a concrete bound target remain unapplied recommendations
+/// (`applied = false`, `0` mutation); cross-part or mismatched-face items are blocked fail-closed.
+pub fn apply_tolerance_optimizations(
+    doc: &mut PartDocument,
+    scan: &ToleranceScanReport,
+    rpm: f64,
+    axis: BalancingAxis,
+    target_grade: Iso1940Grade,
+) -> Result<OptimizationActionResult, CoreError> {
+    let plan = plan_tolerance_optimizations(doc, scan);
+    let confirmed_ids: Vec<String> = plan
+        .proposed_changes
+        .iter()
+        .map(|c| c.spec_id.clone())
+        .collect();
+    apply_tolerance_optimizations_confirmed(doc, scan, &confirmed_ids, rpm, axis, target_grade)
 }
 
 fn tolerance_value_to_mm(val: f64, unit: &str) -> f64 {

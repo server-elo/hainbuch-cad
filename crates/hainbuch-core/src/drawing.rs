@@ -2672,6 +2672,7 @@ pub fn compute_drawing_state_identity(
         &part_doc.pmi_datums,
         &part_doc.pmi_gdt,
         &part_doc.pmi_dimensions,
+        &part_doc.pmi_tolerance_bindings,
         &part_doc.pmi_datum_scopes,
         &part_doc.pmi_gdt_scopes,
         &part_doc.pmi_gdt_modifiers,
@@ -3968,6 +3969,9 @@ pub struct DrawingOutput {
     /// Immutable composite identity captured at generation time (document, B-Rep, config, PMI, BOM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_identity: Option<DrawingStateIdentity>,
+    /// Persistent hydrated ISO 10303-242 / optimizer PMI dimensional tolerances carried from `PartDocument`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_dimensions: Vec<crate::step_validation::HydratedStepDimension>,
     /// Fail-closed associative integrity diagnostics (non-empty blocks regular export).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub association_issues: Vec<String>,
@@ -4582,6 +4586,7 @@ pub fn generate_drawing_with_tnp(
         approval_valid,
         approval_invalidation_reason,
         source_identity: Some(source_identity),
+        pmi_dimensions: part_doc.pmi_dimensions.clone(),
         association_issues,
         svg: String::new(),
     };
@@ -6443,6 +6448,41 @@ fn render_drawing_svg_with_stale_banner(
         }
     }
 
+    // Bound PMI Dimensional Tolerances (ISO 10303-242 / ISO 286)
+    if !drw.pmi_dimensions.is_empty() {
+        let px = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.5 + 8.0
+        };
+        let knurl_h = if drw.detected_knurls.is_empty() {
+            0.0
+        } else {
+            (drw.detected_knurls.len() as f64) * 5.0 + 7.0
+        };
+        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.8;
+        let _ = writeln!(
+            svg,
+            r##"<text x="{px:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#374151">PMI-MASSTOLERANZEN (ISO 10303-242 / ISO 286)</text>"##,
+            py - 1.6
+        );
+        for dim in &drw.pmi_dimensions {
+            let line = if dim.formatted_si.trim().is_empty() {
+                format!("#{} {}", dim.step_entity_id, dim.name)
+            } else {
+                format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
+            };
+            let _ = writeln!(
+                svg,
+                r##"<text x="{px:.1}" y="{:.1}" font-size="2.5" fill="#111827">{}</text>"##,
+                py + 2.4,
+                escape_xml(&line)
+            );
+            py += 4.6;
+        }
+    }
+
     // Unverified draft banner & watermark whenever approval is missing OR invalidated by any edit
     if !drw.approval_valid {
         let banner_txt = if drw.config.approval.is_some() {
@@ -7728,6 +7768,43 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         }
     }
 
+    // Bound PMI Dimensional Tolerances in PDF
+    if !drw.pmi_dimensions.is_empty() {
+        let px = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
+        };
+        let knurl_h = if drw.detected_knurls.is_empty() {
+            0.0
+        } else {
+            (drw.detected_knurls.len() as f64) * 4.8 + 7.0
+        };
+        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.6;
+        let _ = writeln!(
+            content,
+            "BT /F1 7.2 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (PMI-MASSTOLERANZEN ISO 10303-242) Tj ET",
+            x_pdf(px),
+            y_pdf(py - 1.4)
+        );
+        for dim in &drw.pmi_dimensions {
+            let line = if dim.formatted_si.trim().is_empty() {
+                format!("#{} {}", dim.step_entity_id, dim.name)
+            } else {
+                format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
+            };
+            let _ = writeln!(
+                content,
+                "BT /F1 7.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(px),
+                y_pdf(py + 2.4),
+                pdf_escape(&line)
+            );
+            py += 4.6;
+        }
+    }
+
     // BOM Table & Numbered Balloons with leader lines in PDF
     if !drw.config.bom_items.is_empty() {
         let row_h = 4.6;
@@ -8650,6 +8727,40 @@ fn export_drawing_dxf_with_stale_banner(
                 ),
             );
             gy += 6.2;
+        }
+    }
+
+    // Bound PMI Dimensional Tolerances in DXF
+    if !drw.pmi_dimensions.is_empty() {
+        let px = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
+        };
+        let knurl_h = if drw.detected_knurls.is_empty() {
+            0.0
+        } else {
+            (drw.detected_knurls.len() as f64) * 4.8 + 7.0
+        };
+        let mut py = by + bh - 8.0 - gdt_h - knurl_h - (drw.pmi_dimensions.len() as f64) * 4.6;
+        emit_text(
+            &mut dxf,
+            "DIM",
+            7,
+            px,
+            py - 1.4,
+            2.4,
+            "PMI-MASSTOLERANZEN ISO 10303-242",
+        );
+        for dim in &drw.pmi_dimensions {
+            let line = if dim.formatted_si.trim().is_empty() {
+                format!("#{} {}", dim.step_entity_id, dim.name)
+            } else {
+                format!("#{} {}: {}", dim.step_entity_id, dim.name, dim.formatted_si)
+            };
+            emit_text(&mut dxf, "DIM", 7, px, py + 2.4, 2.2, &line);
+            py += 4.6;
         }
     }
 

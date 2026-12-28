@@ -21,6 +21,7 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::ui::CenterMode;
+use crate::workspaces::calculix_lab::tolerance_provenance_badge;
 use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::engineering::{
@@ -35,12 +36,14 @@ use hainbuch_core::fem::compute_brep_solid_fingerprint_v3;
 use hainbuch_core::metrology::BalancingAxis;
 use hainbuch_core::optimizer::{
     AutoBalanceConfig, OptimizationActionResult, PartEngineeringSnapshot,
+    ToleranceChangeTargetKind, ToleranceOptimizationPlan, TOLERANCE_OPT_DISCLAIMER_DE,
 };
-use hainbuch_core::tolerance_scan::{ToleranceScanReport, TrafficLight};
+use hainbuch_core::tolerance_scan::{ToleranceScanIdentity, ToleranceScanReport, TrafficLight};
 use hainbuch_core::workholding::{WorkholdingOptimizationReport, WorkholdingRequirements};
 use hainbuch_core::MaterialKind;
 use serde::Serialize;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -365,6 +368,11 @@ pub struct OptimizeLabState {
     pub workholding_job_running: bool,
     pub selected_candidate_id: Option<String>,
     pub last_discarded_stale_notice: Option<String>,
+    // Cycle 19B Finding 2: Strict 2-step dry-run tolerance plan vs explicit confirmation
+    pub tolerance_plan: Option<ToleranceOptimizationPlan>,
+    pub tolerance_plan_scan_identity: Option<ToleranceScanIdentity>,
+    pub tolerance_plan_confirmed_ids: BTreeSet<String>,
+    pub tolerance_plan_stale_reason: Option<String>,
     brep_v3_cache: RefCell<Option<BrepFingerprintCacheEntry>>,
 }
 
@@ -418,6 +426,10 @@ impl Default for OptimizeLabState {
             workholding_job_running: false,
             selected_candidate_id: None,
             last_discarded_stale_notice: None,
+            tolerance_plan: None,
+            tolerance_plan_scan_identity: None,
+            tolerance_plan_confirmed_ids: BTreeSet::new(),
+            tolerance_plan_stale_reason: None,
             brep_v3_cache: RefCell::new(None),
         }
     }
@@ -558,11 +570,34 @@ impl OptimizeLabState {
         self.workholding_job_running = false;
         self.selected_candidate_id = None;
         self.last_discarded_stale_notice = None;
+        self.clear_tolerance_plan();
         if let Ok(mut cache) = self.brep_v3_cache.try_borrow_mut() {
             *cache = None;
         }
         self.synced_mesh_rev = u64::MAX;
         self.synced_doc_name.clear();
+    }
+
+    /// Installs a freshly computed read-only [`ToleranceOptimizationPlan`] with ALL confirmation
+    /// checkboxes unchecked by default so no CAD mutation ever happens without explicit selection.
+    pub fn install_tolerance_plan(
+        &mut self,
+        plan: ToleranceOptimizationPlan,
+        scan_identity: Option<ToleranceScanIdentity>,
+    ) {
+        self.tolerance_plan = Some(plan);
+        self.tolerance_plan_scan_identity = scan_identity;
+        self.tolerance_plan_confirmed_ids.clear();
+        self.tolerance_plan_stale_reason = None;
+        self.last_error = None;
+    }
+
+    /// Discards any staged dry-run tolerance optimization plan (`0` CAD mutation, `0` Undo).
+    pub fn clear_tolerance_plan(&mut self) {
+        self.tolerance_plan = None;
+        self.tolerance_plan_scan_identity = None;
+        self.tolerance_plan_confirmed_ids.clear();
+        self.tolerance_plan_stale_reason = None;
     }
 
     /// Builds a [`ManufacturerSpecDraft`] strictly from explicit user-editable fields.
@@ -1381,6 +1416,18 @@ pub enum OptimizeAction {
     RefreshSnapshot,
     UndoLast,
     RunAutoBalance,
+    /// Step 1 (Dry-Run, 0 mutation, 0 Undo): builds a read-only `ToleranceOptimizationPlan` from
+    /// the current fresh 360-deg scan (or computes a fresh bound scan if none exists yet).
+    PreviewTolerancePlan,
+    /// Explicitly recomputes a fresh bound 360-deg scan and then creates a read-only Dry-Run plan.
+    RunFreshScanAndPreviewTolerancePlan,
+    /// Step 2 (Explicit confirmation): applies ONLY the checked `spec_id` entries via
+    /// `apply_tolerance_optimizations_confirmed` (empty / blocked / unbound / stale -> 0 mutation).
+    ConfirmApplyTolerances(Vec<String>),
+    /// Explicitly discards the staged dry-run tolerance plan (`0` mutation, `0` Undo).
+    CancelTolerancePlan,
+    /// Legacy one-shot entrypoint (strictly guarded against stale scans!).
+    #[cfg(test)]
     RunApplyTolerances,
     RunAddKssChannels,
     RunMaterialAndParams,
@@ -1402,6 +1449,7 @@ pub fn ui_optimize_lab(
     ui: &mut egui::Ui,
     ctrl: &DocumentController,
     latest_scan: Option<&ToleranceScanReport>,
+    latest_scan_stale_reasons: &[String],
     active_fem_cert_sha256: Option<&str>,
 ) -> OptimizeAction {
     state.sync_from_controller(ctrl);
@@ -1580,12 +1628,36 @@ pub fn ui_optimize_lab(
 
         cols[0].add_space(8.0);
 
-        // Card 2: Angst-Toleranzen uebernehmen
+        // Card 2: Angst-Toleranzen pruefen (Dry-Run) & explizit bestaetigt uebernehmen
         studio_card(
             &mut cols[0],
-            "2. Angst-Toleranzen uebernehmen (PMI GD&T)",
+            "2. Angst-Toleranzen pruefen & bestaetigt uebernehmen (PMI)",
             |ui| {
-                if let Some(rep) = latest_scan {
+                let scan_is_stale = latest_scan.is_some() && !latest_scan_stale_reasons.is_empty();
+                if scan_is_stale {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(
+                                    "VERALTET / STALE - 360-Grad Scan ist veraltet und wird NICHT wiederverwendet!",
+                                )
+                                .small()
+                                .strong(),
+                            );
+                            for r in latest_scan_stale_reasons {
+                                ui.label(
+                                    RichText::new(format!("- {}", sanitize_ui_text(r)))
+                                        .small()
+                                        .color(CAD_NAVY),
+                                );
+                            }
+                        });
+                } else if let Some(rep) = latest_scan {
                     let actionable = rep
                         .items
                         .iter()
@@ -1596,33 +1668,285 @@ pub fn ui_optimize_lab(
                             )
                         })
                         .count();
+                    let bound_note = if rep.all_tolerances_bound {
+                        "CAD-gebunden"
+                    } else {
+                        "Vorlage/Override/Ungebunden"
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Aktiver 360-Grad Scan ('{}'): {} GRUEN/Doppelpassungs-Empfehlungen (~{:.0}% Kostenersparnis).",
-                            rep.assembly_name, actionable, rep.total_safe_cost_saving_pct
+                            "Aktueller 360-Grad Scan ('{}', {}, Seed {}): {} GRUEN/Doppelpassungs-Empfehlungen (~{:.0}% geschaetzte Ersparnis, unverbindlich).",
+                            sanitize_ui_text(&rep.assembly_name),
+                            bound_note,
+                            rep.halton_seed,
+                            actionable,
+                            rep.total_safe_cost_saving_pct
                         ))
                         .small()
-                        .color(CAD_GREEN),
+                        .color(if rep.all_tolerances_bound {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        }),
                     );
                 } else {
                     ui.label(
                         RichText::new(
-                            "Kein Scan-Bericht zwischengespeichert - ein 360-Grad Scan wird automatisch ausgefuehrt und ins PMI uebernommen.",
+                            "Kein aktiver Scan-Bericht vorhanden - 'Vorschlag pruefen (Dry-Run)' fuehrt zunaechst einen schreibgeschuetzten Scan aus (0 Mutation, 0 Undo).",
                         )
                         .small()
                         .color(CAD_MUTED),
                     );
                 }
+
                 ui.add_space(6.0);
-                let btn = egui::Button::new(
-                    RichText::new("Toleranz-Empfehlungen ins Bauteil (PMI) uebernehmen")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(CAD_BLUE)
-                .corner_radius(CornerRadius::same(4));
-                if ui.add_enabled(has_solid, btn).clicked() {
-                    action = OptimizeAction::RunApplyTolerances;
+                ui.horizontal_wrapped(|ui| {
+                    if scan_is_stale {
+                        let rescan_btn = egui::Button::new(
+                            RichText::new("Frischen Scan & Vorschlag pruefen (Dry-Run)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(CAD_BLUE)
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add_enabled(has_solid, rescan_btn).clicked() {
+                            action = OptimizeAction::RunFreshScanAndPreviewTolerancePlan;
+                        }
+                    } else {
+                        let preview_btn = egui::Button::new(
+                            RichText::new("Vorschlag pruefen (Dry-Run)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(CAD_BLUE)
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add_enabled(has_solid, preview_btn).clicked() {
+                            action = OptimizeAction::PreviewTolerancePlan;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                Frame::NONE
+                    .fill(Color32::from_rgb(255, 248, 232))
+                    .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(sanitize_ui_text(TOLERANCE_OPT_DISCLAIMER_DE))
+                                .small()
+                                .strong(),
+                        );
+                    });
+
+                if let Some(plan) = state.tolerance_plan.clone() {
+                    ui.add_space(6.0);
+                    let plan_is_stale = state.tolerance_plan_stale_reason.is_some()
+                        || scan_is_stale
+                        || plan.part_name != ctrl.doc.name;
+                    if plan_is_stale {
+                        let reason_txt = state
+                            .tolerance_plan_stale_reason
+                            .as_deref()
+                            .unwrap_or("Dokument oder Scan geaendert");
+                        Frame::NONE
+                            .fill(Color32::from_rgb(254, 240, 240))
+                            .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "PLAN VERALTET / STALE - Uebernahme gesperrt ({})",
+                                        sanitize_ui_text(reason_txt)
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    ui.strong(
+                        RichText::new(format!(
+                            "Schritt 1 — Dry-Run Vorschlag ({} anwendbar | {} ungebunden | {} blockiert):",
+                            plan.proposed_changes.len(),
+                            plan.recommendations_without_target.len(),
+                            plan.blocked_ambiguous_items.len()
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+
+                    if !plan.proposed_changes.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Alle auswaehlen").clicked() {
+                                for c in &plan.proposed_changes {
+                                    state.tolerance_plan_confirmed_ids.insert(c.spec_id.clone());
+                                }
+                            }
+                            if ui.small_button("Auswahl leeren").clicked() {
+                                state.tolerance_plan_confirmed_ids.clear();
+                            }
+                        });
+                        for change in &plan.proposed_changes {
+                            let mut checked =
+                                state.tolerance_plan_confirmed_ids.contains(&change.spec_id);
+                            let target_label = match change.target_kind {
+                                ToleranceChangeTargetKind::PmiDimension { step_entity_id } => {
+                                    format!("PMI-Dim #{step_entity_id}")
+                                }
+                                ToleranceChangeTargetKind::PmiGdtExisting { gdt_index } => {
+                                    format!("PMI-GD&T [{gdt_index}]")
+                                }
+                                ToleranceChangeTargetKind::PmiGdtNewBound => {
+                                    "PMI-GD&T (neu)".to_string()
+                                }
+                            };
+                            let target_detail = change
+                                .binding_target
+                                .as_ref()
+                                .map(|t| t.canonical_summary())
+                                .unwrap_or_else(|| "kein CAD-Ziel".into());
+                            let (prov_lbl, prov_col) =
+                                tolerance_provenance_badge(change.provenance);
+                            let cb_label = format!(
+                                "{} | {} ({}) | {:.4} -> {:.4} {}",
+                                sanitize_ui_text(&change.spec_id),
+                                target_label,
+                                sanitize_ui_text(&target_detail),
+                                change.current_tol,
+                                change.proposed_tol,
+                                sanitize_ui_text(&change.unit)
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut checked, cb_label).changed() {
+                                    if checked {
+                                        state
+                                            .tolerance_plan_confirmed_ids
+                                            .insert(change.spec_id.clone());
+                                    } else {
+                                        state.tolerance_plan_confirmed_ids.remove(&change.spec_id);
+                                    }
+                                }
+                                ui.colored_label(
+                                    prov_col,
+                                    RichText::new(format!("[{prov_lbl}]")).small().strong(),
+                                );
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Keine direkt anwendbaren gebundenen Aenderungen im Plan (0 Mutation).",
+                            )
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+
+                    if !plan.recommendations_without_target.is_empty() {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(Color32::from_rgb(255, 248, 232))
+                            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!(
+                                        "Ungebundene Empfehlungen ohne Ziel ({} - nur Hinweis, 0 Mutation):",
+                                        plan.recommendations_without_target.len()
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                for rec in &plan.recommendations_without_target {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "- {} ({}): {:.4} -> {:.4} {} | {}",
+                                            sanitize_ui_text(&rec.spec_id),
+                                            sanitize_ui_text(&rec.name),
+                                            rec.current_tol,
+                                            rec.proposed_tol,
+                                            sanitize_ui_text(&rec.unit),
+                                            sanitize_ui_text(&rec.reason_de)
+                                        ))
+                                        .small()
+                                        .color(CAD_NAVY),
+                                    );
+                                }
+                            });
+                    }
+
+                    if !plan.blocked_ambiguous_items.is_empty() {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(Color32::from_rgb(254, 240, 240))
+                            .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "Blockierte / Mehrdeutige Posten ({} - gesperrt, 0 Mutation):",
+                                        plan.blocked_ambiguous_items.len()
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                for blk in &plan.blocked_ambiguous_items {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "- [{}] {} ({}): {}",
+                                            sanitize_ui_text(&blk.code),
+                                            sanitize_ui_text(&blk.spec_id),
+                                            sanitize_ui_text(&blk.name),
+                                            sanitize_ui_text(&blk.reason_de)
+                                        ))
+                                        .small()
+                                        .color(CAD_NAVY),
+                                    );
+                                }
+                            });
+                    }
+
+                    ui.add_space(6.0);
+                    let selected_ids: Vec<String> = plan
+                        .proposed_changes
+                        .iter()
+                        .filter(|c| state.tolerance_plan_confirmed_ids.contains(&c.spec_id))
+                        .map(|c| c.spec_id.clone())
+                        .collect();
+                    let can_confirm =
+                        has_solid && !plan_is_stale && !plan.proposed_changes.is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        let confirm_btn = egui::Button::new(
+                            RichText::new(format!(
+                                "Bestaetigte Aenderungen uebernehmen ({})",
+                                selected_ids.len()
+                            ))
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(if can_confirm && !selected_ids.is_empty() {
+                            CAD_GREEN
+                        } else {
+                            CAD_MUTED
+                        })
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add_enabled(can_confirm, confirm_btn).clicked() {
+                            action = OptimizeAction::ConfirmApplyTolerances(selected_ids);
+                        }
+                        if ui.button("Toleranz-Vorschlag abbrechen").clicked() {
+                            action = OptimizeAction::CancelTolerancePlan;
+                        }
+                    });
                 }
             },
         );
@@ -3192,7 +3516,7 @@ mod tests {
         let out = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    action = ui_optimize_lab(state, ui, ctrl, None, active_fem_cert);
+                    action = ui_optimize_lab(state, ui, ctrl, None, &[], active_fem_cert);
                 });
             });
         });

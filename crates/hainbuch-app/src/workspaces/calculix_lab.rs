@@ -18,16 +18,24 @@ use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
 use hainbuch_core::clamping::{
     analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
 };
+#[cfg(test)]
+use hainbuch_core::tolerance_scan::probe_calculix_binary_at;
 use hainbuch_core::tolerance_scan::{
+    compute_tolerance_scan_identity_assembly, compute_tolerance_scan_identity_part,
     default_chuck_tolerance_specs, defeature_for_simulation, export_assembly_calculix_inp,
-    export_calculix_inp, find_calculix_binary, infer_scan_params_from_assembly,
-    run_assembly_tolerance_scan, run_calculix_solver, validate_calculix_inp, CalculixExportConfig,
+    export_calculix_inp, infer_scan_params_from_assembly, infer_scan_params_from_part,
+    is_scan_fresh_for_identity, probe_calculix_solver, refresh_calculix_probe,
+    run_assembly_tolerance_scan_bound, run_calculix_solver, run_part_tolerance_scan,
+    validate_calculix_inp, verify_calculix_minimal_solve, CalculixExportConfig,
     CalculixExportReport, CalculixSolveResult, DefeatureConfig, DefeatureReport, ScanLoadCase,
-    ToleranceParameterSpec, ToleranceScanReport, TrafficLight,
+    SolverProbeReport, SolverProbeStatus, ToleranceParameterSpec, ToleranceScanIdentity,
+    ToleranceScanReport, ToleranceSpecProvenance, TrafficLight,
 };
 use hainbuch_core::{MaterialKind, PartDocument};
+use hainbuch_kernel::BrepSolid;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CalculixSubTab {
@@ -44,6 +52,118 @@ pub enum CalculixExportMode {
     MultiBodyAssembly,
 }
 
+/// Live freshness state of the 360-degree tolerance scan report relative to the active document,
+/// B-Rep geometry, tolerance specs, load case, configuration, sample count, and Halton seed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToleranceScanFreshness {
+    #[default]
+    None,
+    Current {
+        identity_sha256: String,
+        all_tolerances_bound: bool,
+        release_grade_verified: bool,
+    },
+    Stale {
+        reasons_de: Vec<String>,
+    },
+}
+
+impl ToleranceScanFreshness {
+    pub fn is_current(&self) -> bool {
+        matches!(self, Self::Current { .. })
+    }
+
+    #[cfg(test)]
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale { .. })
+    }
+
+    pub fn stale_reasons(&self) -> &[String] {
+        match self {
+            Self::Stale { reasons_de } => reasons_de.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CcxEnvSnapshot {
+    env_override: Option<String>,
+    path_env: Option<String>,
+    probed_path_stat: Option<(PathBuf, u64, u128, u32)>,
+}
+
+#[derive(Debug, Default)]
+struct AsyncCcxProbeSlot {
+    generation: u64,
+    in_flight: bool,
+    verifying_minimal: bool,
+    latest_report: Option<SolverProbeReport>,
+    latest_env: Option<CcxEnvSnapshot>,
+}
+
+fn lock_ccx_slot(mutex: &Mutex<AsyncCcxProbeSlot>) -> std::sync::MutexGuard<'_, AsyncCcxProbeSlot> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn stat_binary_path(path: &Path) -> Option<(PathBuf, u64, u128, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let mode = 0u32;
+    Some((path.to_path_buf(), meta.len(), mtime_ns, mode))
+}
+
+fn capture_ccx_env_snapshot(
+    probed_path: Option<&Path>,
+    override_path: Option<&Path>,
+) -> CcxEnvSnapshot {
+    let env_override = match override_path {
+        Some(p) => Some(p.to_string_lossy().to_string()),
+        None => std::env::var("HAINBUCH_CCX_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    let path_env = if override_path.is_some() {
+        None
+    } else {
+        std::env::var("PATH").ok()
+    };
+    let target_path = override_path
+        .map(Path::to_path_buf)
+        .or_else(|| env_override.as_deref().map(PathBuf::from))
+        .or_else(|| probed_path.map(Path::to_path_buf));
+    let probed_path_stat = target_path.as_deref().and_then(stat_binary_path);
+    CcxEnvSnapshot {
+        env_override,
+        path_env,
+        probed_path_stat,
+    }
+}
+
+fn probe_status_path(status: &SolverProbeStatus) -> Option<&Path> {
+    match status {
+        SolverProbeStatus::NotFound => None,
+        SolverProbeStatus::LocatedNotRunnable { path, .. }
+        | SolverProbeStatus::RunnableVersionCompatible { path, .. }
+        | SolverProbeStatus::VerifiedMinimalExecution { path, .. } => Some(path.as_path()),
+    }
+}
+
 /// Persistent UI state for the separated CalculiX & 360-Degree Tolerance Studio Lab.
 #[derive(Debug, Clone)]
 pub struct CalculixLabState {
@@ -52,9 +172,13 @@ pub struct CalculixLabState {
     pub defeature_report: Option<DefeatureReport>,
     pub load_case: ScanLoadCase,
     pub tol_specs: Vec<ToleranceParameterSpec>,
+    pub tol_specs_manually_overridden: bool,
     pub sample_count: usize,
+    pub halton_seed: u64,
     pub auto_infer_from_assembly: bool,
     pub scan_report: Option<ToleranceScanReport>,
+    pub scan_report_identity: Option<ToleranceScanIdentity>,
+    pub scan_freshness: ToleranceScanFreshness,
     pub export_mode: CalculixExportMode,
     pub ccx_cfg: CalculixExportConfig,
     pub solver_timeout_secs: u64,
@@ -66,7 +190,11 @@ pub struct CalculixLabState {
     pub clamping_report: Option<ClampingAnalysisReport>,
     pub clamping_error: Option<String>,
     live_temp_dir: Option<Arc<LabTempDir>>,
-    ccx_binary_cached: Option<Option<PathBuf>>,
+    ccx_probe_report: Option<SolverProbeReport>,
+    ccx_probe_env: Option<CcxEnvSnapshot>,
+    ccx_probe_slot: Arc<(Mutex<AsyncCcxProbeSlot>, Condvar)>,
+    #[cfg(test)]
+    test_probe_override: Option<(PathBuf, Duration)>,
 }
 
 impl Default for CalculixLabState {
@@ -76,10 +204,14 @@ impl Default for CalculixLabState {
             defeature_cfg: DefeatureConfig::default(),
             defeature_report: None,
             load_case: ScanLoadCase::default(),
-            tol_specs: default_chuck_tolerance_specs(),
+            tol_specs: Vec::new(),
+            tol_specs_manually_overridden: false,
             sample_count: 128,
-            auto_infer_from_assembly: true,
+            halton_seed: 0,
+            auto_infer_from_assembly: false,
             scan_report: None,
+            scan_report_identity: None,
+            scan_freshness: ToleranceScanFreshness::None,
             export_mode: CalculixExportMode::SinglePart,
             ccx_cfg: CalculixExportConfig::default(),
             solver_timeout_secs: 120,
@@ -91,20 +223,305 @@ impl Default for CalculixLabState {
             clamping_report: None,
             clamping_error: None,
             live_temp_dir: None,
-            ccx_binary_cached: None,
+            ccx_probe_report: None,
+            ccx_probe_env: None,
+            ccx_probe_slot: Arc::new((Mutex::new(AsyncCcxProbeSlot::default()), Condvar::new())),
+            #[cfg(test)]
+            test_probe_override: None,
         }
     }
 }
 
 impl CalculixLabState {
-    pub fn ccx_binary(&mut self) -> Option<&Path> {
-        self.ccx_binary_cached
-            .get_or_insert_with(find_calculix_binary)
-            .as_deref()
+    pub fn is_ccx_probe_verifying_minimal(&self) -> bool {
+        let slot = lock_ccx_slot(&self.ccx_probe_slot.0);
+        slot.in_flight && slot.verifying_minimal
     }
 
-    pub fn refresh_ccx_binary(&mut self) {
-        self.ccx_binary_cached = Some(find_calculix_binary());
+    #[cfg(test)]
+    pub fn is_ccx_probe_in_flight(&self) -> bool {
+        lock_ccx_slot(&self.ccx_probe_slot.0).in_flight
+    }
+
+    #[cfg(test)]
+    pub fn ccx_probe_report(&self) -> Option<&SolverProbeReport> {
+        self.ccx_probe_report.as_ref()
+    }
+
+    /// Configures an instance-local CalculiX binary + timeout override for parallel-safe tests
+    /// without mutating process-global `HAINBUCH_CCX_BIN`. Passing `None` restores normal discovery.
+    #[cfg(test)]
+    pub fn set_test_ccx_probe_override(&mut self, override_spec: Option<(PathBuf, Duration)>) {
+        self.test_probe_override = override_spec;
+        self.ccx_probe_report = None;
+        self.ccx_probe_env = None;
+        let mut slot = lock_ccx_slot(&self.ccx_probe_slot.0);
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        slot.latest_report = None;
+        slot.latest_env = None;
+        slot.in_flight = false;
+        slot.verifying_minimal = false;
+    }
+
+    fn current_test_override_path(&self) -> Option<&Path> {
+        #[cfg(test)]
+        {
+            self.test_probe_override.as_ref().map(|(p, _)| p.as_path())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_manual_tolerance_override_for_test(
+        &mut self,
+        index: usize,
+        current_tol: f64,
+        candidate_wider_tol: f64,
+    ) -> bool {
+        let Some(spec) = self.tol_specs.get_mut(index) else {
+            return false;
+        };
+        spec.current_tol = current_tol;
+        spec.candidate_wider_tol = candidate_wider_tol;
+        spec.provenance = ToleranceSpecProvenance::ExplicitManualOverride;
+        spec.binding_target = None;
+        self.tol_specs_manually_overridden = true;
+        true
+    }
+
+    /// Polls the background CalculiX probe thread without blocking the UI thread.
+    /// Automatically starts the initial probe on first call AND automatically invalidates and
+    /// re-probes whenever `HAINBUCH_CCX_BIN`, `PATH`, or the target binary's size/mtime/mode changes.
+    /// Returns `true` when a background probe is still running.
+    pub fn poll_ccx_probe(&mut self) -> bool {
+        let mut need_initial_probe = false;
+        let mut need_refresh_probe = false;
+        let override_path = self.current_test_override_path().map(Path::to_path_buf);
+        let in_flight = {
+            let mut slot = lock_ccx_slot(&self.ccx_probe_slot.0);
+            if let Some(rep) = slot.latest_report.take() {
+                self.ccx_probe_report = Some(rep);
+                self.ccx_probe_env = slot.latest_env.take();
+            }
+            if !slot.in_flight {
+                if self.ccx_probe_report.is_none() {
+                    need_initial_probe = true;
+                } else {
+                    let current_path = self
+                        .ccx_probe_report
+                        .as_ref()
+                        .and_then(|r| probe_status_path(&r.status));
+                    let live_env = capture_ccx_env_snapshot(current_path, override_path.as_deref());
+                    if self.ccx_probe_env.as_ref() != Some(&live_env) {
+                        self.ccx_probe_report = None;
+                        self.ccx_probe_env = None;
+                        need_refresh_probe = true;
+                    }
+                }
+            }
+            slot.in_flight
+        };
+
+        if need_refresh_probe {
+            self.spawn_ccx_probe(true);
+            return true;
+        }
+        if need_initial_probe {
+            self.spawn_ccx_probe(false);
+            return true;
+        }
+        in_flight
+    }
+
+    /// Explicitly clears cached CalculiX probe state and spawns a fresh bounded background probe.
+    pub fn refresh_ccx_probe_async(&mut self) {
+        self.ccx_probe_report = None;
+        self.ccx_probe_env = None;
+        self.spawn_ccx_probe(true);
+    }
+
+    /// Spawns a bounded background minimal CalculiX 1-element `C3D4` verification run on the
+    /// currently located runnable binary so `VerifiedMinimalExecution` (green) is backed by proof.
+    pub fn verify_ccx_minimal_solve_async(&mut self) {
+        let Some(path) = self
+            .ccx_probe_report
+            .as_ref()
+            .and_then(|r| r.executable_path().map(Path::to_path_buf))
+        else {
+            self.refresh_ccx_probe_async();
+            return;
+        };
+        let slot_arc = Arc::clone(&self.ccx_probe_slot);
+        let override_path = self.current_test_override_path().map(Path::to_path_buf);
+        let gen = {
+            let mut slot = lock_ccx_slot(&slot_arc.0);
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.in_flight = true;
+            slot.verifying_minimal = true;
+            slot.generation
+        };
+        let base_candidates = self
+            .ccx_probe_report
+            .as_ref()
+            .map(|r| r.candidate_paths_checked.clone())
+            .unwrap_or_else(|| vec![path.clone()]);
+        let _ = std::thread::Builder::new()
+            .name("hainbuch-ccx-verify".into())
+            .spawn(move || {
+                let status = verify_calculix_minimal_solve(&path, Duration::from_secs(15));
+                let env_snap =
+                    capture_ccx_env_snapshot(probe_status_path(&status), override_path.as_deref());
+                let diag = match &status {
+                    SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
+                    | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
+                        vec![diagnostic.clone()]
+                    }
+                    SolverProbeStatus::LocatedNotRunnable { reason, .. } => vec![reason.clone()],
+                    SolverProbeStatus::NotFound => vec!["ccx nicht gefunden".into()],
+                };
+                let report = SolverProbeReport {
+                    solver_name: "calculix".into(),
+                    status,
+                    candidate_paths_checked: base_candidates,
+                    diagnostics: diag,
+                };
+                let mut slot = lock_ccx_slot(&slot_arc.0);
+                if slot.generation == gen {
+                    slot.latest_report = Some(report);
+                    slot.latest_env = Some(env_snap);
+                    slot.in_flight = false;
+                    slot.verifying_minimal = false;
+                }
+                slot_arc.1.notify_all();
+            });
+    }
+
+    fn spawn_ccx_probe(&mut self, force_refresh: bool) {
+        let slot_arc = Arc::clone(&self.ccx_probe_slot);
+        #[cfg(test)]
+        let test_override = self.test_probe_override.clone();
+        let gen = {
+            let mut slot = lock_ccx_slot(&slot_arc.0);
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.in_flight = true;
+            slot.verifying_minimal = false;
+            slot.generation
+        };
+        let _ = std::thread::Builder::new()
+            .name("hainbuch-ccx-probe".into())
+            .spawn(move || {
+                #[cfg(test)]
+                let (report, env_snap) = if let Some((override_path, timeout)) = test_override {
+                    let status = probe_calculix_binary_at(&override_path, timeout);
+                    let diag = match &status {
+                        SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
+                        | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
+                            vec![diagnostic.clone()]
+                        }
+                        SolverProbeStatus::LocatedNotRunnable { reason, .. } => {
+                            vec![reason.clone()]
+                        }
+                        SolverProbeStatus::NotFound => vec!["ccx nicht gefunden".into()],
+                    };
+                    let env = capture_ccx_env_snapshot(
+                        probe_status_path(&status),
+                        Some(override_path.as_path()),
+                    );
+                    (
+                        SolverProbeReport {
+                            solver_name: "calculix".into(),
+                            status,
+                            candidate_paths_checked: vec![override_path],
+                            diagnostics: diag,
+                        },
+                        env,
+                    )
+                } else {
+                    let rep = if force_refresh {
+                        refresh_calculix_probe()
+                    } else {
+                        probe_calculix_solver()
+                    };
+                    let env = capture_ccx_env_snapshot(probe_status_path(&rep.status), None);
+                    (rep, env)
+                };
+                #[cfg(not(test))]
+                let (report, env_snap) = {
+                    let rep = if force_refresh {
+                        refresh_calculix_probe()
+                    } else {
+                        probe_calculix_solver()
+                    };
+                    let env = capture_ccx_env_snapshot(probe_status_path(&rep.status), None);
+                    (rep, env)
+                };
+                let mut slot = lock_ccx_slot(&slot_arc.0);
+                if slot.generation == gen {
+                    slot.latest_report = Some(report);
+                    slot.latest_env = Some(env_snap);
+                    slot.in_flight = false;
+                    slot.verifying_minimal = false;
+                }
+                slot_arc.1.notify_all();
+            });
+    }
+
+    #[cfg(test)]
+    pub fn wait_ccx_probe_settled(&mut self, timeout: Duration) -> Option<SolverProbeReport> {
+        let _ = self.poll_ccx_probe();
+        let deadline = std::time::Instant::now() + timeout;
+        {
+            let mut slot = lock_ccx_slot(&self.ccx_probe_slot.0);
+            while slot.in_flight {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                slot = match self.ccx_probe_slot.1.wait_timeout(slot, rem) {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        }
+        let _ = self.poll_ccx_probe();
+        self.ccx_probe_report.clone()
+    }
+
+    /// Synchronizes `self.tol_specs` from real CAD-bound PMI/ISO-286/GD&T or assembly tolerances
+    /// unless the user explicitly enabled manual tolerance overrides.
+    pub fn sync_tolerances_from_source(
+        &mut self,
+        doc: &PartDocument,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) {
+        if self.tol_specs_manually_overridden {
+            return;
+        }
+        let inferred_specs = if let Some((asm, _)) = assembly_ctx {
+            if self.auto_infer_from_assembly {
+                infer_scan_params_from_assembly(asm, None).1
+            } else {
+                infer_scan_params_from_part(doc).1
+            }
+        } else {
+            infer_scan_params_from_part(doc).1
+        };
+        if self.tol_specs != inferred_specs {
+            self.tol_specs = inferred_specs;
+        }
+    }
+
+    /// Resets explicit manual tolerance overrides so bound CAD/PMI/assembly tolerances are loaded
+    /// directly from the active document again.
+    pub fn clear_manual_tolerance_overrides(
+        &mut self,
+        doc: &PartDocument,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) {
+        self.tol_specs_manually_overridden = false;
+        self.sync_tolerances_from_source(doc, assembly_ctx);
     }
 
     pub fn infer_from_assembly(
@@ -112,14 +529,179 @@ impl CalculixLabState {
         asm: &AssemblyDocument,
         build: Option<&AssemblyBuildOutput>,
     ) {
+        self.auto_infer_from_assembly = true;
         let (inferred_lc, inferred_specs) = infer_scan_params_from_assembly(asm, build);
         merge_assembly_geometry_into_load_case(&mut self.load_case, &inferred_lc);
-        if self.tol_specs.is_empty() {
+        if !self.tol_specs_manually_overridden {
             self.tol_specs = inferred_specs;
         }
         if asm.components.len() >= 2 {
             self.export_mode = CalculixExportMode::MultiBodyAssembly;
         }
+    }
+
+    /// Computes the authoritative live [`ToleranceScanIdentity`] for the active part or assembly.
+    pub fn compute_live_scan_identity(
+        &self,
+        doc: &PartDocument,
+        solid: Option<&BrepSolid>,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) -> ToleranceScanIdentity {
+        if let Some((asm, build_opt)) = assembly_ctx {
+            if self.auto_infer_from_assembly {
+                return compute_tolerance_scan_identity_assembly(
+                    asm,
+                    build_opt,
+                    &self.load_case,
+                    &self.tol_specs,
+                    self.sample_count,
+                    self.halton_seed,
+                );
+            }
+        }
+        compute_tolerance_scan_identity_part(
+            doc,
+            solid,
+            &self.load_case,
+            &self.tol_specs,
+            self.sample_count,
+            self.halton_seed,
+        )
+    }
+
+    /// Evaluates Frame-0 freshness of `self.scan_report` against the live document, B-Rep,
+    /// tolerances, load case, active configuration, sample count, and deterministic Halton seed.
+    pub fn evaluate_scan_freshness(
+        &mut self,
+        doc: &PartDocument,
+        solid: Option<&BrepSolid>,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) -> &ToleranceScanFreshness {
+        let Some(ref rep) = self.scan_report else {
+            self.scan_freshness = ToleranceScanFreshness::None;
+            return &self.scan_freshness;
+        };
+        let live_id = self.compute_live_scan_identity(doc, solid, assembly_ctx);
+        let stored_matches = self
+            .scan_report_identity
+            .as_ref()
+            .is_some_and(|cid| cid.combined_identity_sha256 == live_id.combined_identity_sha256);
+        if is_scan_fresh_for_identity(rep, &live_id) && stored_matches {
+            self.scan_freshness = ToleranceScanFreshness::Current {
+                identity_sha256: live_id.combined_identity_sha256,
+                all_tolerances_bound: rep.all_tolerances_bound,
+                release_grade_verified: rep.release_grade_tolerance_verified,
+            };
+            return &self.scan_freshness;
+        }
+
+        let mut reasons: Vec<String> = Vec::new();
+        let captured = rep
+            .scan_identity
+            .as_ref()
+            .or(self.scan_report_identity.as_ref());
+        if let Some(old_id) = captured {
+            if old_id.scope != live_id.scope || old_id.target_name != live_id.target_name {
+                reasons.push(format!(
+                    "Dokument / Baugruppe gewechselt ('{}' -> '{}')",
+                    old_id.target_name, live_id.target_name
+                ));
+            }
+            if old_id.geometry_brep_sha256 != live_id.geometry_brep_sha256 {
+                reasons.push("3D-Geometrie / B-Rep geaendert".into());
+            }
+            if old_id.tolerance_specs_sha256 != live_id.tolerance_specs_sha256 {
+                reasons
+                    .push("Toleranz-Spezifikationen (PMI / ISO-286 / Override) geaendert".into());
+            }
+            if old_id.load_case_sha256 != live_id.load_case_sha256 {
+                reasons.push("Lastfall / Spannfutter-Parameter geaendert".into());
+            }
+            if old_id.active_configuration != live_id.active_configuration {
+                reasons.push("Aktive Konfiguration geaendert".into());
+            }
+            if old_id.sample_count != live_id.sample_count
+                || old_id.halton_seed != live_id.halton_seed
+            {
+                reasons.push(format!(
+                    "Scan-Konfiguration geaendert (Samples {}->{}, Seed {}->{})",
+                    old_id.sample_count,
+                    live_id.sample_count,
+                    old_id.halton_seed,
+                    live_id.halton_seed
+                ));
+            }
+            if reasons.is_empty() && old_id.revision_sha256 != live_id.revision_sha256 {
+                reasons.push("Dokument-Revision (Undo/Redo/PMI/Reopen) geaendert".into());
+            }
+            if reasons.is_empty() {
+                reasons.push("Scan-Identitaets-Hash abgewichen".into());
+            }
+        } else {
+            reasons.push("Scan-Identitaet fehlt (veralteter oder ungebundener Bericht)".into());
+        }
+        self.scan_freshness = ToleranceScanFreshness::Stale {
+            reasons_de: reasons,
+        };
+        &self.scan_freshness
+    }
+
+    /// Executes a deterministic 360-degree tolerance scan bound directly to the live part or
+    /// assembly, capturing and storing its exact [`ToleranceScanIdentity`].
+    pub fn run_tolerance_scan(
+        &mut self,
+        doc: &PartDocument,
+        solid: Option<&BrepSolid>,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) -> ToleranceScanReport {
+        self.sync_tolerances_from_source(doc, assembly_ctx);
+        let rep = if let Some((asm, build_opt)) = assembly_ctx {
+            if self.auto_infer_from_assembly {
+                let (inferred_lc, inferred_specs) = infer_scan_params_from_assembly(asm, build_opt);
+                merge_assembly_geometry_into_load_case(&mut self.load_case, &inferred_lc);
+                if !self.tol_specs_manually_overridden {
+                    self.tol_specs = inferred_specs;
+                }
+                run_assembly_tolerance_scan_bound(
+                    asm,
+                    build_opt,
+                    &self.load_case,
+                    &self.tol_specs,
+                    self.sample_count,
+                    self.halton_seed,
+                )
+            } else {
+                run_part_tolerance_scan(
+                    doc,
+                    solid,
+                    &self.load_case,
+                    &self.tol_specs,
+                    self.sample_count,
+                    self.halton_seed,
+                )
+            }
+        } else {
+            run_part_tolerance_scan(
+                doc,
+                solid,
+                &self.load_case,
+                &self.tol_specs,
+                self.sample_count,
+                self.halton_seed,
+            )
+        };
+        self.scan_report_identity = rep.scan_identity.clone();
+        self.scan_freshness = ToleranceScanFreshness::Current {
+            identity_sha256: rep
+                .scan_identity
+                .as_ref()
+                .map(|id| id.combined_identity_sha256.clone())
+                .unwrap_or_default(),
+            all_tolerances_bound: rep.all_tolerances_bound,
+            release_grade_verified: rep.release_grade_tolerance_verified,
+        };
+        self.scan_report = Some(rep.clone());
+        rep
     }
 
     /// Returns the most recent calculated bolted-joint / contact gap opening (`um`)
@@ -138,6 +720,8 @@ impl CalculixLabState {
     pub fn clear_results(&mut self) {
         self.defeature_report = None;
         self.scan_report = None;
+        self.scan_report_identity = None;
+        self.scan_freshness = ToleranceScanFreshness::None;
         self.last_ccx_report = None;
         self.last_ccx_validation_errors = None;
         self.last_ccx_solve = None;
@@ -150,8 +734,27 @@ impl CalculixLabState {
     pub fn reset_for_new_document(&mut self) {
         self.clear_results();
         self.load_case = ScanLoadCase::default();
-        self.tol_specs = default_chuck_tolerance_specs();
+        self.tol_specs.clear();
+        self.tol_specs_manually_overridden = false;
+        self.auto_infer_from_assembly = false;
         self.export_mode = CalculixExportMode::SinglePart;
+    }
+}
+
+/// Maps a [`ToleranceSpecProvenance`] to an honest, strictly ASCII German badge label and color.
+pub fn tolerance_provenance_badge(prov: ToleranceSpecProvenance) -> (&'static str, Color32) {
+    match prov {
+        ToleranceSpecProvenance::BoundPmiDimension => ("Gebunden (PMI-Mass)", CAD_GREEN),
+        ToleranceSpecProvenance::BoundIso286Fit => ("Gebunden (ISO-286)", CAD_GREEN),
+        ToleranceSpecProvenance::BoundPmiGdt => ("Gebunden (PMI GD&T)", CAD_GREEN),
+        ToleranceSpecProvenance::BoundAssemblyConstraint => ("Gebunden (Baugruppe)", CAD_GREEN),
+        ToleranceSpecProvenance::ExplicitManualOverride => ("Manueller Override", CAD_BLUE),
+        ToleranceSpecProvenance::ExploratoryTemplateDefault => {
+            ("Explorative Vorlage - keine Fertigungsfreigabe", CAD_AMBER)
+        }
+        ToleranceSpecProvenance::UnknownUnbound => {
+            ("Unbekannt / Nicht gebunden - gesperrt", HAINBUCH_RED)
+        }
     }
 }
 
@@ -191,10 +794,11 @@ pub fn ui_calculix_lab(
     state: &mut CalculixLabState,
     ui: &mut egui::Ui,
     doc: &PartDocument,
-    has_solid: bool,
+    solid: Option<&BrepSolid>,
     assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     status_toast: &mut String,
 ) -> CalculixLabAction {
+    let has_solid = solid.is_some();
     let mut action = CalculixLabAction::None;
 
     let nav = draw_studio_header(
@@ -242,7 +846,7 @@ pub fn ui_calculix_lab(
                 state,
                 ui,
                 doc,
-                has_solid,
+                solid,
                 assembly_ctx,
                 status_toast,
                 &mut action,
@@ -264,11 +868,13 @@ fn draw_tolerance_scan_tab(
     state: &mut CalculixLabState,
     ui: &mut egui::Ui,
     doc: &PartDocument,
-    has_solid: bool,
+    solid: Option<&BrepSolid>,
     assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     status_toast: &mut String,
     action: &mut CalculixLabAction,
 ) {
+    let has_solid = solid.is_some();
+    state.sync_tolerances_from_source(doc, assembly_ctx);
     ui.columns(2, |cols| {
         // Left Column: Auto-Defeaturing Preview + 360-deg Load Case Inputs
         studio_card(
@@ -351,17 +957,24 @@ fn draw_tolerance_scan_tab(
             |ui| {
                 if let Some((asm, build_opt)) = assembly_ctx {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            CAD_BLUE,
-                            RichText::new(format!(
-                                "Aktive Baugruppe: {} ({} Komp.)",
-                                asm.name,
+                        let scope_lbl = if state.auto_infer_from_assembly {
+                            format!(
+                                "Scan-Ziel: Baugruppe '{}' ({} Komp.)",
+                                sanitize_ui_text(&asm.name),
                                 asm.components.len()
-                            ))
-                            .small()
-                            .strong(),
+                            )
+                        } else {
+                            format!(
+                                "Scan-Ziel: Aktives Einzelteil '{}' (Baugruppe '{}' verfuegbar)",
+                                sanitize_ui_text(&doc.name),
+                                sanitize_ui_text(&asm.name)
+                            )
+                        };
+                        ui.colored_label(CAD_BLUE, RichText::new(scope_lbl).small().strong());
+                        ui.checkbox(
+                            &mut state.auto_infer_from_assembly,
+                            "Baugruppe statt Einzelteil scannen",
                         );
-                        ui.checkbox(&mut state.auto_infer_from_assembly, "Auto-Ableitung");
                         if ui.small_button("Aus Baugruppe ableiten").clicked() {
                             state.infer_from_assembly(asm, build_opt);
                             *status_toast = format!(
@@ -375,9 +988,12 @@ fn draw_tolerance_scan_tab(
                     ui.add_space(4.0);
                 } else {
                     ui.label(
-                        RichText::new("Vorlage: 65 mm Spannfutter (keine aktive Baugruppe geladen)")
-                            .small()
-                            .color(CAD_MUTED),
+                        RichText::new(format!(
+                            "Scan-Ziel: Aktives Einzelteil '{}' (keine aktive Baugruppe geladen)",
+                            sanitize_ui_text(&doc.name)
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
                     );
                     ui.add_space(4.0);
                 }
@@ -450,6 +1066,152 @@ fn draw_tolerance_scan_tab(
                         ui.label("Halton-Samples:");
                         ui.add(egui::Slider::new(&mut state.sample_count, 32..=256));
                         ui.end_row();
+
+                        ui.label("Halton-Seed (deterministisch):");
+                        ui.add(
+                            egui::DragValue::new(&mut state.halton_seed)
+                                .speed(1.0)
+                                .range(0..=1_000_000),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Active Tolerance Specs & Provenance Inspector (CAD-bound vs Manual Override vs Exploratory)
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(RichText::new("Aktive Toleranz-Spezifikationen:").color(CAD_NAVY));
+                    if state.tol_specs_manually_overridden {
+                        ui.colored_label(
+                            CAD_BLUE,
+                            RichText::new("[Manueller Override aktiv]").small().strong(),
+                        );
+                    }
+                    if ui.small_button("Aus CAD/PMI neu laden").clicked() {
+                        state.clear_manual_tolerance_overrides(doc, assembly_ctx);
+                        *status_toast = format!(
+                            "Toleranzen aus CAD/PMI neu geladen ({} Eintraege)",
+                            state.tol_specs.len()
+                        );
+                    }
+                    if ui.small_button("Vorlage laden (explorativ)").clicked() {
+                        state.tol_specs = default_chuck_tolerance_specs();
+                        state.tol_specs_manually_overridden = true;
+                        *status_toast =
+                            "Explorative 65mm-Spannfutter-Vorlage geladen (keine Fertigungsfreigabe)"
+                                .into();
+                    }
+                });
+
+                let any_template = state.tol_specs.iter().any(|s| {
+                    s.provenance == ToleranceSpecProvenance::ExploratoryTemplateDefault
+                });
+                let any_unbound = state
+                    .tol_specs
+                    .iter()
+                    .any(|s| s.provenance == ToleranceSpecProvenance::UnknownUnbound);
+                let all_cad_bound = !state.tol_specs.is_empty()
+                    && state.tol_specs.iter().all(|s| s.provenance.is_cad_bound());
+                if all_cad_bound {
+                    ui.colored_label(
+                        CAD_GREEN,
+                        RichText::new(format!(
+                            "OK: {} echte CAD-gebundene Toleranz(en) aus PMI / ISO-286 / Baugruppe aktiv.",
+                            state.tol_specs.len()
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                } else if any_unbound {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(
+                            "WARNUNG: Unbekannte / nicht gebundene Toleranzen vorhanden - gesperrt fuer Freigabe!",
+                        )
+                        .small()
+                        .strong(),
+                    );
+                } else if any_template {
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new(
+                            "HINWEIS: Explorative Vorlage - keine Fertigungsfreigabe (keine gebundenen CAD/PMI-Toleranzen im Modell).",
+                        )
+                        .small()
+                        .strong(),
+                    );
+                }
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("ccx_tol_specs_input_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("ccx_tol_specs_input_grid")
+                            .striped(true)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.strong("Herkunft");
+                                ui.strong("Parameter / Ziel");
+                                ui.strong("Ist");
+                                ui.strong("Kandidat");
+                                ui.end_row();
+
+                                let mut edited_idx: Option<usize> = None;
+                                for (idx, spec) in state.tol_specs.iter_mut().enumerate() {
+                                    let (prov_lbl, prov_col) =
+                                        tolerance_provenance_badge(spec.provenance);
+                                    ui.colored_label(
+                                        prov_col,
+                                        RichText::new(prov_lbl).small().strong(),
+                                    );
+                                    let target_str = spec
+                                        .binding_target
+                                        .as_ref()
+                                        .map(|t| t.canonical_summary())
+                                        .unwrap_or_else(|| "kein CAD-Ziel".into());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} [{}]",
+                                            sanitize_ui_text(&spec.name),
+                                            sanitize_ui_text(&target_str)
+                                        ))
+                                        .small(),
+                                    );
+                                    let unit_sfx = format!(" {}", sanitize_ui_text(&spec.unit));
+                                    let c1 = ui
+                                        .add(
+                                            egui::DragValue::new(&mut spec.current_tol)
+                                                .speed(0.001)
+                                                .range(0.0001..=100.0)
+                                                .fixed_decimals(4)
+                                                .suffix(unit_sfx.clone()),
+                                        )
+                                        .changed();
+                                    let c2 = ui
+                                        .add(
+                                            egui::DragValue::new(&mut spec.candidate_wider_tol)
+                                                .speed(0.001)
+                                                .range(0.0001..=100.0)
+                                                .fixed_decimals(4)
+                                                .suffix(unit_sfx),
+                                        )
+                                        .changed();
+                                    if c1 || c2 {
+                                        edited_idx = Some(idx);
+                                    }
+                                    ui.end_row();
+                                }
+                                if let Some(idx) = edited_idx {
+                                    if let Some(spec) = state.tol_specs.get_mut(idx) {
+                                        spec.provenance =
+                                            ToleranceSpecProvenance::ExplicitManualOverride;
+                                        spec.binding_target = None;
+                                        state.tol_specs_manually_overridden = true;
+                                    }
+                                }
+                            });
                     });
 
                 ui.add_space(8.0);
@@ -461,43 +1223,121 @@ fn draw_tolerance_scan_tab(
                 .fill(HAINBUCH_RED)
                 .corner_radius(CornerRadius::same(4));
                 if ui.add(run_btn).clicked() {
-                    let asm_name = if let Some((asm, build_opt)) = assembly_ctx {
-                        if state.auto_infer_from_assembly {
-                            let (inferred_lc, _) = infer_scan_params_from_assembly(asm, build_opt);
-                            merge_assembly_geometry_into_load_case(
-                                &mut state.load_case,
-                                &inferred_lc,
-                            );
-                            asm.name.clone()
-                        } else {
-                            format!("{} (65mm Spannfutter-Vorlage)", doc.name)
-                        }
+                    let rep = state.run_tolerance_scan(doc, solid, assembly_ctx);
+                    let bound_tag = if rep.all_tolerances_bound {
+                        "CAD-gebunden"
                     } else {
-                        format!("{} (65mm Spannfutter-Vorlage)", doc.name)
+                        "nicht vollstaendig gebunden / explorativ"
                     };
-                    if state.tol_specs.is_empty() {
-                        state.tol_specs = default_chuck_tolerance_specs();
-                    }
-                    let rep = run_assembly_tolerance_scan(
-                        &asm_name,
-                        &state.load_case,
-                        &state.tol_specs,
-                        state.sample_count,
-                    );
                     *status_toast = format!(
-                        "360-Grad Scan fertig: Elastisch P99 {:.2} um vs. Starr {:.2} um (Sparpotenzial {:.0}%)",
+                        "360-Grad Scan fertig ({bound_tag}, Seed={}): Elastisch P99 {:.2} um vs. Starr {:.2} um (Sparpotenzial {:.0}%)",
+                        rep.halton_seed,
                         rep.elastic_p99_runout_um,
                         rep.rigid_worst_case_runout_um,
                         rep.total_safe_cost_saving_pct
                     );
-                    state.scan_report = Some(rep);
                 }
             },
         );
 
+        // Evaluate Frame-0 freshness AFTER all inputs/edits/scan button so ANY change flips STALE immediately!
+        state.evaluate_scan_freshness(doc, solid, assembly_ctx);
+
         // Right Column: Traffic-Light Scorecard & Ranking Table + Apply in Optimizer Button
         studio_card(&mut cols[1], "360-Grad Ergebnis & Ampel-Ranking", |ui| {
+            let scan_is_fresh = state.scan_freshness.is_current();
+            if let ToleranceScanFreshness::Stale { ref reasons_de } = state.scan_freshness {
+                Frame::NONE
+                    .fill(Color32::from_rgb(254, 240, 240))
+                    .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(
+                                "VERALTET / STALE - Scan ungueltig, Weiterverwendung gesperrt",
+                            )
+                            .strong()
+                            .size(13.0),
+                        );
+                        for reason in reasons_de {
+                            ui.label(
+                                RichText::new(format!("- {}", sanitize_ui_text(reason)))
+                                    .small()
+                                    .color(CAD_NAVY),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Bitte links '360-Grad Toleranz-Scan starten' klicken, um einen aktuellen Bericht zu berechnen.",
+                            )
+                            .small()
+                            .color(CAD_AMBER),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
+
             if let Some(ref rep) = state.scan_report {
+                if scan_is_fresh {
+                    let (id_bg, id_stroke, id_col, id_txt) = if rep.all_tolerances_bound {
+                        (
+                            Color32::from_rgb(235, 249, 240),
+                            CAD_GREEN,
+                            CAD_GREEN,
+                            format!(
+                                "AKTUELL: Alle {} Toleranz(en) CAD-gebunden | Seed {} | ID {}",
+                                rep.items.len(),
+                                rep.halton_seed,
+                                rep.scan_identity
+                                    .as_ref()
+                                    .map(|i| {
+                                        let s = i.combined_identity_sha256.as_str();
+                                        &s[..s.len().min(12)]
+                                    })
+                                    .unwrap_or("-")
+                            ),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(255, 248, 232),
+                            CAD_AMBER,
+                            CAD_AMBER,
+                            format!(
+                                "AKTUELL (NICHT freigabefaehig: Vorlage/Override/Ungebunden) | Seed {} | ID {}",
+                                rep.halton_seed,
+                                rep.scan_identity
+                                    .as_ref()
+                                    .map(|i| {
+                                        let s = i.combined_identity_sha256.as_str();
+                                        &s[..s.len().min(12)]
+                                    })
+                                    .unwrap_or("-")
+                            ),
+                        )
+                    };
+                    Frame::NONE
+                        .fill(id_bg)
+                        .stroke(Stroke::new(1.0_f32, id_stroke))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(id_col, RichText::new(id_txt).small().strong());
+                        });
+                    ui.add_space(5.0);
+                }
+
+                if !rep.tolerance_binding_diagnostics.is_empty() {
+                    for diag in rep.tolerance_binding_diagnostics.iter().take(4) {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(format!("- {}", sanitize_ui_text(diag))).small(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                }
+
                 if rep.overconstraint_detected {
                     Frame::NONE
                         .fill(Color32::from_rgb(254, 240, 240))
@@ -550,7 +1390,7 @@ fn draw_tolerance_scan_tab(
                                 rep.elastic_averaging_gain_pct
                             ))
                             .strong()
-                            .color(CAD_BLUE),
+                            .color(if scan_is_fresh { CAD_BLUE } else { CAD_MUTED }),
                         );
                         ui.end_row();
 
@@ -565,8 +1405,10 @@ fn draw_tolerance_scan_tab(
                         ui.strong("Kegel-Traganteil / Reibarbeit:");
                         let bcol = if rep.cone_edge_loading_risk {
                             HAINBUCH_RED
-                        } else {
+                        } else if scan_is_fresh {
                             CAD_GREEN
+                        } else {
+                            CAD_MUTED
                         };
                         ui.colored_label(
                             bcol,
@@ -585,7 +1427,7 @@ fn draw_tolerance_scan_tab(
 
                         ui.strong("Fugenklaffen / Kostenersparnis:");
                         ui.label(format!(
-                            "{:.2} um (SF {:.2}x) | Sichere Ersparnis: {:.0}%",
+                            "{:.2} um (SF {:.2}x) | Geschaetzte Ersparnis (unverbindlich): {:.0}%",
                             rep.max_joint_gap_opening_um,
                             rep.bolt_lift_off_safety_factor,
                             rep.total_safe_cost_saving_pct
@@ -606,6 +1448,7 @@ fn draw_tolerance_scan_tab(
                             .show(ui, |ui| {
                                 ui.strong("Ampel");
                                 ui.strong("Parameter");
+                                ui.strong("Herkunft / Ziel");
                                 ui.strong("Ist -> Neu");
                                 ui.strong("dTIR [um]");
                                 ui.strong("Kosten");
@@ -619,12 +1462,31 @@ fn draw_tolerance_scan_tab(
                                         RichText::new(badge_txt).strong().small(),
                                     )
                                     .on_hover_text(sanitize_ui_text(&item.recommendation_de));
-                                    ui.label(RichText::new(sanitize_ui_text(&item.name)).small().strong())
-                                        .on_hover_text(sanitize_ui_text(&item.engineering_reason_de));
+                                    ui.label(
+                                        RichText::new(sanitize_ui_text(&item.name)).small().strong(),
+                                    )
+                                    .on_hover_text(sanitize_ui_text(&item.engineering_reason_de));
+                                    let (prov_lbl, prov_col) =
+                                        tolerance_provenance_badge(item.provenance);
+                                    let target_sum = item
+                                        .binding_target
+                                        .as_ref()
+                                        .map(|t| t.canonical_summary())
+                                        .unwrap_or_else(|| "-".into());
+                                    ui.colored_label(
+                                        prov_col,
+                                        RichText::new(format!(
+                                            "{prov_lbl} ({})",
+                                            sanitize_ui_text(&target_sum)
+                                        ))
+                                        .small(),
+                                    );
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} -> {} {}",
-                                            item.current_tol, item.candidate_wider_tol, item.unit
+                                            "{:.4} -> {:.4} {}",
+                                            item.current_tol,
+                                            item.candidate_wider_tol,
+                                            sanitize_ui_text(&item.unit)
                                         ))
                                         .small(),
                                     );
@@ -656,13 +1518,13 @@ fn draw_tolerance_scan_tab(
 
                 ui.add_space(10.0);
                 let apply_btn = egui::Button::new(
-                    RichText::new("GRUEN/UEBERBESTIMMT im Optimierer uebernehmen ->")
+                    RichText::new("GRUEN/UEBERBESTIMMT im Optimierer pruefen ->")
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(CAD_GREEN)
+                .fill(if scan_is_fresh { CAD_GREEN } else { CAD_MUTED })
                 .corner_radius(CornerRadius::same(4));
-                if ui.add(apply_btn).clicked() {
+                if ui.add_enabled(scan_is_fresh, apply_btn).clicked() {
                     *action = CalculixLabAction::ApplyTolerancesInOptimizer;
                 }
             } else {
@@ -685,36 +1547,120 @@ fn draw_calculix_solver_tab(
     assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     status_toast: &mut String,
 ) {
-    let ccx_bin = state.ccx_binary().map(Path::to_path_buf);
+    let probe_busy = state.poll_ccx_probe();
+    let verifying_minimal = state.is_ccx_probe_verifying_minimal();
+    if probe_busy {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    let ccx_status = state.ccx_probe_report.as_ref().map(|r| r.status.clone());
+    let ccx_runnable = ccx_status
+        .as_ref()
+        .is_some_and(SolverProbeStatus::is_runnable);
     let has_asm = assembly_ctx.is_some_and(|(a, _)| !a.components.is_empty());
 
-    // Live ccx solver detection banner
-    let (ban_bg, ban_stroke, ban_col, ban_txt) = match ccx_bin.as_ref() {
-        Some(path) => (
-            Color32::from_rgb(235, 249, 240),
-            CAD_GREEN,
-            CAD_GREEN,
-            format!("OK: ccx gefunden: {}", path.display()),
-        ),
-        None => (
-            Color32::from_rgb(245, 247, 250),
-            SW_BORDER,
-            CAD_MUTED,
-            "ccx nicht installiert (Export jederzeit moeglich; fuer Live-Rechnung z. B. brew install calculix-ccx)"
-                .to_string(),
-        ),
+    // Honest 4-tier CalculiX solver probe banner (NEVER green for LocatedNotRunnable or unverified!)
+    let (ban_bg, ban_stroke, ban_col, ban_txt, ban_detail) = if verifying_minimal {
+        (
+            Color32::from_rgb(236, 243, 254),
+            CAD_BLUE,
+            CAD_BLUE,
+            "CalculiX (ccx): Minimaler Solve-Test laeuft im Hintergrund...".to_string(),
+            None,
+        )
+    } else {
+        match ccx_status.as_ref() {
+            None => (
+                Color32::from_rgb(236, 243, 254),
+                CAD_BLUE,
+                CAD_BLUE,
+                "CalculiX (ccx): Pruefung laeuft im Hintergrund...".to_string(),
+                None,
+            ),
+            Some(SolverProbeStatus::NotFound) => (
+                Color32::from_rgb(245, 247, 250),
+                SW_BORDER,
+                CAD_MUTED,
+                "CalculiX (ccx): Nicht gefunden (Export jederzeit moeglich; fuer Live-Rechnung z. B. brew install calculix-ccx)"
+                    .to_string(),
+                None,
+            ),
+            Some(SolverProbeStatus::LocatedNotRunnable { path, reason }) => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                HAINBUCH_RED,
+                format!(
+                    "CalculiX (ccx): Gefunden, aber nicht lauffaehig ({})",
+                    path.display()
+                ),
+                Some(format!("Ursache: {}", sanitize_ui_text(reason))),
+            ),
+            Some(SolverProbeStatus::RunnableVersionCompatible {
+                path,
+                version_string,
+                ..
+            }) => (
+                Color32::from_rgb(236, 243, 254),
+                CAD_BLUE,
+                CAD_BLUE,
+                format!(
+                    "CalculiX (ccx): Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Solve verifiziert",
+                    sanitize_ui_text(version_string)
+                ),
+                Some(format!("Pfad: {}", path.display())),
+            ),
+            Some(SolverProbeStatus::VerifiedMinimalExecution {
+                path,
+                version_string,
+                minimal_check_ms,
+                ..
+            }) => (
+                Color32::from_rgb(235, 249, 240),
+                CAD_GREEN,
+                CAD_GREEN,
+                format!(
+                    "CalculiX (ccx): Minimaler Solve-Test verifiziert (Version {}, {} ms)",
+                    sanitize_ui_text(version_string),
+                    minimal_check_ms
+                ),
+                Some(format!("Pfad: {}", path.display())),
+            ),
+        }
     };
     Frame::NONE
         .fill(ban_bg)
-        .stroke(Stroke::new(1.0_f32, ban_stroke))
+        .stroke(Stroke::new(1.2_f32, ban_stroke))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ban_col, RichText::new(ban_txt).strong().small());
+                ui.vertical(|ui| {
+                    ui.colored_label(ban_col, RichText::new(ban_txt).strong().small());
+                    if let Some(detail) = ban_detail {
+                        ui.label(RichText::new(detail).small().color(CAD_NAVY));
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Neu pruefen").clicked() {
-                        state.refresh_ccx_binary();
+                    if ui
+                        .add_enabled(!probe_busy, egui::Button::new("Solver neu pruefen").small())
+                        .clicked()
+                    {
+                        state.refresh_ccx_probe_async();
+                        *status_toast =
+                            "CalculiX (ccx) Solver-Pruefung im Hintergrund gestartet...".into();
+                    }
+                    if matches!(
+                        ccx_status,
+                        Some(SolverProbeStatus::RunnableVersionCompatible { .. })
+                    ) && ui
+                        .add_enabled(
+                            !probe_busy,
+                            egui::Button::new("Minimal-Solve verifizieren").small(),
+                        )
+                        .clicked()
+                    {
+                        state.verify_ccx_minimal_solve_async();
+                        *status_toast =
+                            "Minimaler CalculiX-Solve-Test im Hintergrund gestartet...".into();
                     }
                 });
             });
@@ -824,7 +1770,7 @@ fn draw_calculix_solver_tab(
                     }
                 }
 
-                if ccx_bin.is_some() {
+                if ccx_runnable {
                     let solve_btn = egui::Button::new(
                         RichText::new("Live mit CalculiX (ccx) rechnen")
                             .strong()
@@ -1423,15 +2369,11 @@ mod tests {
         assert_eq!(user_lc.segment_count, 6);
 
         let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.3);
         let mut state = CalculixLabState::default();
         let (_def, def_rep) = defeature_for_simulation(&doc, &state.defeature_cfg, false);
         state.defeature_report = Some(def_rep);
-        state.scan_report = Some(run_assembly_tolerance_scan(
-            "TestChuck",
-            &state.load_case,
-            &state.tol_specs,
-            64,
-        ));
+        let _ = state.run_tolerance_scan(&doc, out.solid.as_ref(), None);
         state.clamping_report = analyze_clamping_system(&state.clamping_cfg).ok();
         assert!(state.latest_joint_gap_um().is_some());
 
@@ -1445,7 +2387,8 @@ mod tests {
             state.active_tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let act = ui_calculix_lab(&mut state, ui, &doc, true, None, &mut toast);
+                    let act =
+                        ui_calculix_lab(&mut state, ui, &doc, out.solid.as_ref(), None, &mut toast);
                     assert_eq!(act, CalculixLabAction::None);
                 });
             });

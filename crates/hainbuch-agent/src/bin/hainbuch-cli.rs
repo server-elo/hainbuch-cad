@@ -10,79 +10,958 @@
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]
-//!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
-//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
-//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
-//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--json]
-//!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]
+//!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]
+//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
+//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
+//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]
+//!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--dry-run] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]
-//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fx 0 --fy -5000 --fz 0]
+//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0 --fy -5000 --fz 0]
 //!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]
 //!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
 //!   hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]
 //!   hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]
-//!   hainbuch-cli batch <script.json>
+//!   hainbuch-cli batch <script.json> [--continue-on-error]
 //!       Executes a JSON array of `{ "tool": "cad_...", "args": { ... } }` steps in one session!
+//!
+//! Global options (accepted before or after subcommand):
+//!   --workspace-root <DIR> | --workspace-root=<DIR>
+//!   --help | -h | --version | -V
 
-use hainbuch_agent::{AgentSession, ToolResult};
+use hainbuch_agent::{AgentSession, RenderViewPreset, ToolResult};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-fn print_result(res: &ToolResult) -> ExitCode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueDomain {
+    General,
+    Numeric,
+    AxisOrSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlagKind {
+    Bool,
+    Value {
+        repeatable: bool,
+        domain: ValueDomain,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlagSpec {
+    name: &'static str,
+    kind: FlagKind,
+}
+
+impl FlagSpec {
+    const fn bool(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: FlagKind::Bool,
+        }
+    }
+
+    const fn val(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: FlagKind::Value {
+                repeatable: false,
+                domain: ValueDomain::General,
+            },
+        }
+    }
+
+    const fn num(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: FlagKind::Value {
+                repeatable: false,
+                domain: ValueDomain::Numeric,
+            },
+        }
+    }
+
+    const fn axis_or_side(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: FlagKind::Value {
+                repeatable: false,
+                domain: ValueDomain::AxisOrSide,
+            },
+        }
+    }
+
+    const fn repeatable_val(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: FlagKind::Value {
+                repeatable: true,
+                domain: ValueDomain::General,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CommandSpec {
+    name: &'static str,
+    usage: &'static str,
+    min_positionals: usize,
+    max_positionals: usize,
+    flags: &'static [FlagSpec],
+}
+
+#[derive(Debug, Clone)]
+struct ParsedArgs {
+    positionals: Vec<String>,
+    bools: HashSet<String>,
+    values: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+enum ParseOutcome {
+    Help,
+    Parsed(ParsedArgs),
+}
+
+impl ParsedArgs {
+    fn has(&self, flag: &str) -> bool {
+        self.bools.contains(flag)
+    }
+
+    fn val(&self, flag: &str) -> Option<&str> {
+        self.values
+            .get(flag)
+            .and_then(|v| v.first())
+            .map(String::as_str)
+    }
+
+    fn vals(&self, flag: &str) -> &[String] {
+        self.values.get(flag).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn f64(&self, flag: &str) -> Result<Option<f64>, ToolResult> {
+        let Some(raw) = self.val(flag) else {
+            return Ok(None);
+        };
+        match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(ToolResult::err(
+                format!("Invalid numeric value '{raw}' for flag '{flag}'"),
+                json!({ "flag": flag, "value": raw }),
+            )),
+        }
+    }
+
+    fn f64_non_negative(&self, flag: &str) -> Result<Option<f64>, ToolResult> {
+        let Some(v) = self.f64(flag)? else {
+            return Ok(None);
+        };
+        if v < 0.0 {
+            return Err(ToolResult::err(
+                format!("Flag '{flag}' must be >= 0 (got {v})"),
+                json!({ "flag": flag, "value": v }),
+            ));
+        }
+        Ok(Some(v))
+    }
+
+    fn f64_positive(&self, flag: &str) -> Result<Option<f64>, ToolResult> {
+        let Some(v) = self.f64(flag)? else {
+            return Ok(None);
+        };
+        if v <= 0.0 {
+            return Err(ToolResult::err(
+                format!("Flag '{flag}' must be > 0 (got {v})"),
+                json!({ "flag": flag, "value": v }),
+            ));
+        }
+        Ok(Some(v))
+    }
+
+    fn u64(&self, flag: &str) -> Result<Option<u64>, ToolResult> {
+        let Some(raw) = self.val(flag) else {
+            return Ok(None);
+        };
+        match raw.trim().parse::<u64>() {
+            Ok(v) => Ok(Some(v)),
+            _ => Err(ToolResult::err(
+                format!("Invalid integer value '{raw}' for flag '{flag}'"),
+                json!({ "flag": flag, "value": raw }),
+            )),
+        }
+    }
+
+    fn u64_positive(&self, flag: &str) -> Result<Option<u64>, ToolResult> {
+        let Some(v) = self.u64(flag)? else {
+            return Ok(None);
+        };
+        if v == 0 {
+            return Err(ToolResult::err(
+                format!("Flag '{flag}' must be >= 1 (got 0)"),
+                json!({ "flag": flag, "value": 0 }),
+            ));
+        }
+        Ok(Some(v))
+    }
+}
+
+fn is_missing_value_token(next: &str, domain: ValueDomain) -> bool {
+    if next.is_empty() {
+        return true;
+    }
+    if matches!(next, "--" | "--help" | "-h" | "--version" | "-V") {
+        return true;
+    }
+    if next.starts_with("--") {
+        return true;
+    }
+    if next.starts_with('-') && next.len() > 1 {
+        return match domain {
+            ValueDomain::Numeric => next.trim().parse::<f64>().is_err(),
+            ValueDomain::AxisOrSide => !matches!(
+                next.trim().to_ascii_lowercase().as_str(),
+                "-x" | "-y" | "-z"
+            ),
+            ValueDomain::General => true,
+        };
+    }
+    false
+}
+
+fn parse_command_args(spec: &CommandSpec, tokens: &[String]) -> Result<ParseOutcome, ToolResult> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut bools: HashSet<String> = HashSet::new();
+    let mut values: HashMap<String, Vec<String>> = HashMap::new();
+    let mut help_seen = false;
+    let mut end_of_flags = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if end_of_flags {
+            positionals.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--help" || tok == "-h" {
+            if help_seen {
+                return Err(ToolResult::err(
+                    format!("Duplicate flag '{tok}' for command '{}'", spec.name),
+                    json!({ "command": spec.name, "flag": tok }),
+                ));
+            }
+            help_seen = true;
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            let (flag_name, inline_val) = match tok.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (tok, None),
+            };
+            let Some(fspec) = spec.flags.iter().find(|f| f.name == flag_name) else {
+                return Err(ToolResult::err(
+                    format!("Unknown flag '{flag_name}' for command '{}'", spec.name),
+                    json!({
+                        "command": spec.name,
+                        "flag": flag_name,
+                        "usage": spec.usage,
+                    }),
+                ));
+            };
+            match fspec.kind {
+                FlagKind::Bool => {
+                    if inline_val.is_some() {
+                        return Err(ToolResult::err(
+                            format!(
+                                "Boolean flag '{flag_name}' does not accept a value (got '{tok}')"
+                            ),
+                            json!({ "command": spec.name, "flag": flag_name, "token": tok }),
+                        ));
+                    }
+                    if !bools.insert(flag_name.to_string()) {
+                        return Err(ToolResult::err(
+                            format!("Duplicate flag '{flag_name}' for command '{}'", spec.name),
+                            json!({ "command": spec.name, "flag": flag_name }),
+                        ));
+                    }
+                    i += 1;
+                }
+                FlagKind::Value { repeatable, domain } => {
+                    if !repeatable && values.contains_key(flag_name) {
+                        return Err(ToolResult::err(
+                            format!("Duplicate flag '{flag_name}' for command '{}'", spec.name),
+                            json!({ "command": spec.name, "flag": flag_name }),
+                        ));
+                    }
+                    let val_str = if let Some(v) = inline_val {
+                        if v.trim().is_empty() {
+                            return Err(ToolResult::err(
+                                format!("Missing value for flag '{flag_name}'"),
+                                json!({ "command": spec.name, "flag": flag_name }),
+                            ));
+                        }
+                        i += 1;
+                        v.to_string()
+                    } else {
+                        let Some(next) = tokens.get(i + 1) else {
+                            return Err(ToolResult::err(
+                                format!("Missing value for flag '{flag_name}'"),
+                                json!({ "command": spec.name, "flag": flag_name }),
+                            ));
+                        };
+                        if is_missing_value_token(next, domain) {
+                            return Err(ToolResult::err(
+                                format!(
+                                    "Missing value for flag '{flag_name}' (unexpected token '{next}')"
+                                ),
+                                json!({
+                                    "command": spec.name,
+                                    "flag": flag_name,
+                                    "unexpected_token": next,
+                                }),
+                            ));
+                        }
+                        i += 2;
+                        next.clone()
+                    };
+                    values
+                        .entry(flag_name.to_string())
+                        .or_default()
+                        .push(val_str);
+                }
+            }
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            return Err(ToolResult::err(
+                format!("Unknown flag '{tok}' for command '{}'", spec.name),
+                json!({
+                    "command": spec.name,
+                    "flag": tok,
+                    "usage": spec.usage,
+                }),
+            ));
+        }
+        positionals.push(tokens[i].clone());
+        i += 1;
+    }
+
+    if help_seen {
+        return Ok(ParseOutcome::Help);
+    }
+
+    if positionals.len() < spec.min_positionals {
+        return Err(ToolResult::err(
+            format!(
+                "Missing required positional argument(s) for '{}' (expected at least {}, got {})",
+                spec.name,
+                spec.min_positionals,
+                positionals.len()
+            ),
+            json!({ "command": spec.name, "usage": spec.usage }),
+        ));
+    }
+    if positionals.len() > spec.max_positionals {
+        let extra = &positionals[spec.max_positionals..];
+        return Err(ToolResult::err(
+            format!(
+                "Unexpected extra positional argument(s) for '{}': {}",
+                spec.name,
+                extra.join(", ")
+            ),
+            json!({
+                "command": spec.name,
+                "extra_args": extra,
+                "usage": spec.usage,
+            }),
+        ));
+    }
+
+    Ok(ParseOutcome::Parsed(ParsedArgs {
+        positionals,
+        bools,
+        values,
+    }))
+}
+
+const SPEC_NEW: CommandSpec = CommandSpec {
+    name: "new",
+    usage: "hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--template"),
+        FlagSpec::val("--name"),
+        FlagSpec::val("--material"),
+    ],
+};
+
+const SPEC_INSPECT: CommandSpec = CommandSpec {
+    name: "inspect",
+    usage: "hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::num("--balancing-rpm"),
+        FlagSpec::axis_or_side("--axis"),
+        FlagSpec::val("--balancing-grade"),
+        FlagSpec::bool("--gdt"),
+    ],
+};
+
+const SPEC_TOPOLOGY: CommandSpec = CommandSpec {
+    name: "topology",
+    usage: "hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::bool("--faces"),
+        FlagSpec::bool("--edges"),
+        FlagSpec::bool("--planar"),
+        FlagSpec::bool("--cylindrical"),
+        FlagSpec::bool("--circular"),
+    ],
+};
+
+const SPEC_RENDER: CommandSpec = CommandSpec {
+    name: "render",
+    usage: "hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]",
+    min_positionals: 2,
+    max_positionals: 2,
+    flags: &[
+        FlagSpec::val("--preset"),
+        FlagSpec::num("--width"),
+        FlagSpec::num("--height"),
+        FlagSpec::bool("--annotate-ids"),
+        FlagSpec::bool("--no-ssaa"),
+    ],
+};
+
+const SPEC_EXPORT: CommandSpec = CommandSpec {
+    name: "export",
+    usage: "hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]",
+    min_positionals: 2,
+    max_positionals: 2,
+    flags: &[FlagSpec::bool("--ap242"), FlagSpec::num("--deflection")],
+};
+
+const SPEC_DFM: CommandSpec = CommandSpec {
+    name: "dfm",
+    usage: "hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::num("--stock-allow"),
+        FlagSpec::num("--min-wall"),
+        FlagSpec::num("--min-fillet"),
+        FlagSpec::bool("--report-only"),
+    ],
+};
+
+const SPEC_VERIFY: CommandSpec = CommandSpec {
+    name: "verify",
+    usage: "hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::bool("--step-roundtrip"),
+        FlagSpec::num("--min-wall"),
+        FlagSpec::num("--target-vol"),
+        FlagSpec::num("--vol-tol-pct"),
+        FlagSpec::num("--min-mass-kg"),
+        FlagSpec::num("--max-mass-kg"),
+        FlagSpec::num("--balancing-rpm"),
+        FlagSpec::val("--balancing-grade"),
+        FlagSpec::bool("--evidence-graph"),
+        FlagSpec::val("--validation-policy"),
+        FlagSpec::val("--coupled-scenario"),
+        FlagSpec::val("--hmac-key-id"),
+        FlagSpec::val("--hmac-secret-env"),
+        FlagSpec::bool("--no-watertight-mesh"),
+        FlagSpec::num("--max-mesh-vol-err-pct"),
+        FlagSpec::bool("--no-gdt"),
+    ],
+};
+
+const SPEC_TOLERANCE_SCAN: CommandSpec = CommandSpec {
+    name: "tolerance-scan",
+    usage: "hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]",
+    min_positionals: 0,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--mode"),
+        FlagSpec::num("--rpm"),
+        FlagSpec::num("--draw-force"),
+        FlagSpec::num("--target-runout"),
+        FlagSpec::num("--samples"),
+        FlagSpec::num("--seed"),
+        FlagSpec::num("--grid-res"),
+        FlagSpec::num("--timeout"),
+        FlagSpec::val("--calculix-out"),
+        FlagSpec::bool("--run-ccx"),
+        FlagSpec::bool("--single-body"),
+        FlagSpec::bool("--no-defeature"),
+        FlagSpec::bool("--json"),
+    ],
+};
+
+const SPEC_OPENFOAM: CommandSpec = CommandSpec {
+    name: "openfoam",
+    usage: "hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--fluid"),
+        FlagSpec::num("--pressure"),
+        FlagSpec::num("--rpm"),
+        FlagSpec::num("--gap-um"),
+        FlagSpec::num("--seal-len"),
+        FlagSpec::num("--bore-count"),
+        FlagSpec::num("--bore-dia"),
+        FlagSpec::num("--bore-len"),
+        FlagSpec::num("--bore-roughness-um"),
+        FlagSpec::num("--timeout"),
+        FlagSpec::val("--export-dir"),
+        FlagSpec::bool("--run-solver"),
+        FlagSpec::bool("--no-defeature"),
+        FlagSpec::bool("--json"),
+    ],
+};
+
+const SPEC_OPTIMIZE: CommandSpec = CommandSpec {
+    name: "optimize",
+    usage: "hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--max-dia 16] [--max-depth 30] [--min-wall 6] [--draw-force 40000] [--samples 128] [--seed 0] [--confirm-spec SPEC_ID] [--operating-rpm 6000] [--max-runout 10] [--min-clamping-kn 20] [--max-mass-kg 10] [--material <mat>] [--param K=V] [--from-top] [--commit-best] [--dry-run] [--json]",
+    min_positionals: 2,
+    max_positionals: 2,
+    flags: &[
+        FlagSpec::num("--rpm"),
+        FlagSpec::axis_or_side("--axis"),
+        FlagSpec::val("--target-grade"),
+        FlagSpec::val("--out"),
+        FlagSpec::num("--count"),
+        FlagSpec::num("--dia"),
+        FlagSpec::num("--bcd"),
+        FlagSpec::num("--depth"),
+        FlagSpec::num("--max-dia"),
+        FlagSpec::num("--max-depth"),
+        FlagSpec::num("--min-wall"),
+        FlagSpec::num("--draw-force"),
+        FlagSpec::num("--samples"),
+        FlagSpec::num("--seed"),
+        FlagSpec::repeatable_val("--confirm-spec"),
+        FlagSpec::num("--operating-rpm"),
+        FlagSpec::num("--max-runout"),
+        FlagSpec::num("--min-clamping-kn"),
+        FlagSpec::num("--max-mass-kg"),
+        FlagSpec::val("--material"),
+        FlagSpec::repeatable_val("--param"),
+        FlagSpec::bool("--from-top"),
+        FlagSpec::bool("--commit-best"),
+        FlagSpec::bool("--dry-run"),
+        FlagSpec::bool("--json"),
+    ],
+};
+
+const SPEC_FEATUREWORKS: CommandSpec = CommandSpec {
+    name: "featureworks",
+    usage: "hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[],
+};
+
+const SPEC_CAM: CommandSpec = CommandSpec {
+    name: "cam",
+    usage: "hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--controller"),
+        FlagSpec::val("--out"),
+        FlagSpec::num("--stock-allow"),
+        FlagSpec::num("--stepdown"),
+        FlagSpec::bool("--adaptive-trochoidal"),
+    ],
+};
+
+const SPEC_FEM: CommandSpec = CommandSpec {
+    name: "fem",
+    usage: "hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::val("--mesher"),
+        FlagSpec::num("--res"),
+        FlagSpec::val("--analysis-type"),
+        FlagSpec::bool("--adaptive"),
+        FlagSpec::axis_or_side("--fixed"),
+        FlagSpec::axis_or_side("--load"),
+        FlagSpec::num("--fx"),
+        FlagSpec::num("--fy"),
+        FlagSpec::num("--fz"),
+    ],
+};
+
+const SPEC_MODAL: CommandSpec = CommandSpec {
+    name: "modal",
+    usage: "hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::num("--modes"),
+        FlagSpec::val("--mesher"),
+        FlagSpec::num("--res"),
+        FlagSpec::axis_or_side("--fixed"),
+        FlagSpec::bool("--campbell"),
+        FlagSpec::bool("--campbell-only"),
+        FlagSpec::num("--operating-rpm"),
+        FlagSpec::num("--damping"),
+        FlagSpec::num("--anisotropy"),
+        FlagSpec::num("--unbalance"),
+    ],
+};
+
+const SPEC_DRAWING: CommandSpec = CommandSpec {
+    name: "drawing",
+    usage: "hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]",
+    min_positionals: 2,
+    max_positionals: 2,
+    flags: &[FlagSpec::val("--sheet")],
+};
+
+const SPEC_HEAL: CommandSpec = CommandSpec {
+    name: "heal",
+    usage: "hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[FlagSpec::val("--out")],
+};
+
+const SPEC_DIRECT_EDIT: CommandSpec = CommandSpec {
+    name: "direct-edit",
+    usage: "hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]",
+    min_positionals: 2,
+    max_positionals: 2,
+    flags: &[
+        FlagSpec::num("--face"),
+        FlagSpec::val("--faces"),
+        FlagSpec::num("--offset"),
+        FlagSpec::val("--plane"),
+        FlagSpec::num("--plane-offset"),
+        FlagSpec::num("--angle"),
+        FlagSpec::val("--name"),
+        FlagSpec::val("--out"),
+    ],
+};
+
+const SPEC_BATCH: CommandSpec = CommandSpec {
+    name: "batch",
+    usage: "hainbuch-cli batch <steps.json> [--continue-on-error]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[FlagSpec::bool("--continue-on-error")],
+};
+
+const ALL_SPECS: &[&CommandSpec] = &[
+    &SPEC_NEW,
+    &SPEC_INSPECT,
+    &SPEC_TOPOLOGY,
+    &SPEC_RENDER,
+    &SPEC_EXPORT,
+    &SPEC_DFM,
+    &SPEC_VERIFY,
+    &SPEC_TOLERANCE_SCAN,
+    &SPEC_OPENFOAM,
+    &SPEC_OPTIMIZE,
+    &SPEC_FEATUREWORKS,
+    &SPEC_CAM,
+    &SPEC_FEM,
+    &SPEC_MODAL,
+    &SPEC_DRAWING,
+    &SPEC_HEAL,
+    &SPEC_DIRECT_EDIT,
+    &SPEC_BATCH,
+];
+
+fn find_command_spec(name: &str) -> Option<&'static CommandSpec> {
+    ALL_SPECS.iter().copied().find(|s| s.name == name)
+}
+
+fn validate_template(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "empty" | "sample_flange" | "flange" | "hainbuch_flange" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!("Invalid value '{raw}' for '--template' (expected empty | sample_flange)"),
+            json!({ "flag": "--template", "value": raw, "valid": ["empty", "sample_flange"] }),
+        )),
+    }
+}
+
+fn validate_axis(flag: &str, raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x" | "+x" | "-x" | "y" | "+y" | "-y" | "z" | "+z" | "-z" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!("Invalid value '{raw}' for '{flag}' (expected X, Y, or Z)"),
+            json!({ "flag": flag, "value": raw, "valid": ["X", "Y", "Z"] }),
+        )),
+    }
+}
+
+fn validate_balancing_grade(flag: &str, raw: &str) -> Result<(), ToolResult> {
+    let norm: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    match norm.as_str() {
+        "G0.4" | "G0_4" | "G0,4" | "0.4" | "G1" | "G1.0" | "G1_0" | "G1,0" | "1" | "1.0"
+        | "G2.5" | "G2_5" | "G2,5" | "2.5" | "G6.3" | "G6_3" | "G6,3" | "6.3" | "G16" | "G16.0"
+        | "16" | "16.0" | "G40" | "G40.0" | "40" | "40.0" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '{flag}' (expected G0_4, G1_0, G2_5, G6_3, G16, or G40)"
+            ),
+            json!({
+                "flag": flag,
+                "value": raw,
+                "valid": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"]
+            }),
+        )),
+    }
+}
+
+fn validate_mesher(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "tet4" | "gmsh" | "conformal" | "conformal_tet4" | "tet10" | "quadratic"
+        | "conformal_tet10" | "hex8" | "voxel" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!("Invalid value '{raw}' for '--mesher' (expected auto | tet4 | tet10 | hex8)"),
+            json!({ "flag": "--mesher", "value": raw, "valid": ["auto", "tet4", "tet10", "hex8"] }),
+        )),
+    }
+}
+
+fn validate_boundary_side(flag: &str, raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bottom" | "bottom_y" | "-y" | "top" | "top_y" | "+y" | "left" | "left_x" | "-x"
+        | "right" | "right_x" | "+x" | "back" | "back_z" | "-z" | "front" | "front_z" | "+z" => {
+            Ok(())
+        }
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '{flag}' (expected bottom | top | left | right | back | front)"
+            ),
+            json!({
+                "flag": flag,
+                "value": raw,
+                "valid": ["bottom", "top", "left", "right", "back", "front"]
+            }),
+        )),
+    }
+}
+
+fn validate_fem_analysis_type(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "static" | "thermal" | "buckling" | "thermomechanical" | "thermo_mechanical"
+        | "elastoplastic" | "nonlinear" | "plasticity" | "nlgeom" | "large_deformation"
+        | "geometric_nonlinear" | "adaptive_convergence" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '--analysis-type' (expected static | thermal | buckling | thermomechanical | elastoplastic | nlgeom | adaptive_convergence)"
+            ),
+            json!({
+                "flag": "--analysis-type",
+                "value": raw,
+                "valid": ["static", "thermal", "buckling", "thermomechanical", "elastoplastic", "nlgeom", "adaptive_convergence"]
+            }),
+        )),
+    }
+}
+
+fn validate_cam_controller(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fanuc" | "iso" | "iso_fanuc" | "siemens_840d" | "siemens" | "sinumerik" | "840d"
+        | "heidenhain" | "heidenhain_tnc" | "tnc" | "tnc640" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '--controller' (expected fanuc | siemens_840d | heidenhain)"
+            ),
+            json!({ "flag": "--controller", "value": raw, "valid": ["fanuc", "siemens_840d", "heidenhain"] }),
+        )),
+    }
+}
+
+fn validate_sheet_size(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "A4" | "A4LANDSCAPE" | "A3" | "A3LANDSCAPE" | "A2" | "A2LANDSCAPE" | "A1"
+        | "A1LANDSCAPE" | "A0" | "A0LANDSCAPE" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!("Invalid value '{raw}' for '--sheet' (expected A4 | A3 | A2 | A1 | A0)"),
+            json!({ "flag": "--sheet", "value": raw, "valid": ["A4", "A3", "A2", "A1", "A0"] }),
+        )),
+    }
+}
+
+fn validate_base_plane(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "front" | "vorne" | "xy" | "back" | "hinten" | "top" | "oben" | "xz" | "bottom"
+        | "unten" | "right" | "rechts" | "yz" | "left" | "links" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '--plane' (expected front | back | top | bottom | right | left)"
+            ),
+            json!({ "flag": "--plane", "value": raw, "valid": ["front", "back", "top", "bottom", "right", "left"] }),
+        )),
+    }
+}
+
+fn validate_validation_policy(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "concept_design"
+        | "industrial_release"
+        | "safety_critical_production"
+        | "accredited_production_release"
+        | "accredited_lab_signed_release"
+        | "digital_twin_release" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '--validation-policy' (expected concept_design | industrial_release | safety_critical_production | accredited_production_release | accredited_lab_signed_release | digital_twin_release)"
+            ),
+            json!({ "flag": "--validation-policy", "value": raw }),
+        )),
+    }
+}
+
+fn validate_openfoam_fluid(raw: &str) -> Result<(), ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "emulsion" | "emulsion5pct" | "kss" | "water" | "oil" | "neat_oil" | "cutting_oil"
+        | "neatcuttingoil" | "air" | "compressed_air" | "compressedair" => Ok(()),
+        _ => Err(ToolResult::err(
+            format!("Invalid value '{raw}' for '--fluid' (expected emulsion | oil | air)"),
+            json!({ "flag": "--fluid", "value": raw, "valid": ["emulsion", "oil", "air"] }),
+        )),
+    }
+}
+
+fn validate_tolerance_scan_mode(raw: &str) -> Result<&'static str, ToolResult> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scan" => Ok("scan"),
+        "defeature_preview" => Ok("defeature_preview"),
+        "export_calculix" => Ok("export_calculix"),
+        "run_calculix" => Ok("run_calculix"),
+        "full" => Ok("full"),
+        "clamping_curve" => Ok("clamping_curve"),
+        "monte_carlo_3d" => Ok("monte_carlo_3d"),
+        _ => Err(ToolResult::err(
+            format!(
+                "Invalid value '{raw}' for '--mode' (expected scan | defeature_preview | export_calculix | run_calculix | full | clamping_curve | monte_carlo_3d)"
+            ),
+            json!({
+                "flag": "--mode",
+                "value": raw,
+                "valid": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full", "clamping_curve", "monte_carlo_3d"]
+            }),
+        )),
+    }
+}
+
+fn validate_material(raw: &str) -> Result<(), ToolResult> {
+    if hainbuch_core::MaterialKind::from_str_alias(raw).is_some() {
+        Ok(())
+    } else {
+        Err(ToolResult::err(
+            format!("Unknown material '{raw}'"),
+            json!({
+                "flag": "--material",
+                "value": raw,
+                "valid": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM", "CFRP", "Inconel718", "AZ91D", "CCMR", "Rubber"]
+            }),
+        ))
+    }
+}
+
+fn evaluate_standard_exit_code(res: &ToolResult) -> ExitCode {
+    if res.is_error {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn evaluate_dfm_exit_code(res: &ToolResult, report_only: bool) -> ExitCode {
+    if evaluate_standard_exit_code(res) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    if report_only {
+        return ExitCode::SUCCESS;
+    }
+    if res.payload.get("passed").and_then(Value::as_bool) == Some(true) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
+    if evaluate_standard_exit_code(res) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("passed").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("deck_valid").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
+    }
+    if let Some(sr) = res.payload.get("solve_result").filter(|v| v.is_object()) {
+        if sr.get("converged").and_then(Value::as_bool) != Some(true) {
+            return ExitCode::FAILURE;
+        }
+        if sr.get("exit_code").and_then(Value::as_i64) != Some(0) {
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(code) = res.payload.get("exit_code").and_then(Value::as_i64) {
+        if code != 0 {
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(conv) = res.payload.get("converged").and_then(Value::as_bool) {
+        if !conv {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_json_payload(payload: &Value) {
     println!(
         "{}",
-        serde_json::to_string_pretty(&res.payload).unwrap_or_else(|_| "{}".into())
+        serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".into())
     );
-    if res.is_error {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
 }
 
-fn flag_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    let eq_prefix = format!("{key}=");
-    for (idx, a) in args.iter().enumerate() {
-        if a == key {
-            return args.get(idx + 1).map(String::as_str);
-        }
-        if let Some(rest) = a.strip_prefix(&eq_prefix) {
-            return Some(rest);
-        }
-    }
-    None
+fn print_result(res: &ToolResult) -> ExitCode {
+    print_json_payload(&res.payload);
+    evaluate_standard_exit_code(res)
 }
 
-fn parse_f64_flag(args: &[String], key: &str) -> Result<Option<f64>, ToolResult> {
-    let Some(raw) = flag_val(args, key) else {
-        return Ok(None);
-    };
-    match raw.parse::<f64>() {
-        Ok(v) if v.is_finite() => Ok(Some(v)),
-        _ => Err(ToolResult::err(
-            format!("Invalid numeric value '{raw}' for flag '{key}'"),
-            json!({ "flag": key, "value": raw }),
-        )),
-    }
-}
-
-fn parse_u64_flag(args: &[String], key: &str) -> Result<Option<u64>, ToolResult> {
-    let Some(raw) = flag_val(args, key) else {
-        return Ok(None);
-    };
-    match raw.parse::<u64>() {
-        Ok(v) => Ok(Some(v)),
-        _ => Err(ToolResult::err(
-            format!("Invalid integer value '{raw}' for flag '{key}'"),
-            json!({ "flag": key, "value": raw }),
-        )),
-    }
-}
-
-fn has_flag(args: &[String], key: &str) -> bool {
-    args.iter().any(|a| a == key)
+fn print_dfm_result(res: &ToolResult, report_only: bool) -> ExitCode {
+    print_json_payload(&res.payload);
+    evaluate_dfm_exit_code(res, report_only)
 }
 
 fn extract_global_flags_with_env(
@@ -91,10 +970,28 @@ fn extract_global_flags_with_env(
 ) -> Result<(Vec<String>, Option<PathBuf>), ToolResult> {
     let mut filtered = Vec::with_capacity(raw_args.len());
     let mut cli_ws_root: Option<PathBuf> = None;
+    let mut end_of_flags = false;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = raw_args[i].as_str();
+        if end_of_flags {
+            filtered.push(raw_args[i].clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_of_flags = true;
+            filtered.push(raw_args[i].clone());
+            i += 1;
+            continue;
+        }
         if arg == "--workspace-root" {
+            if cli_ws_root.is_some() {
+                return Err(ToolResult::err(
+                    "Duplicate global flag '--workspace-root'",
+                    json!({ "flag": "--workspace-root" }),
+                ));
+            }
             let Some(next) = raw_args.get(i + 1) else {
                 return Err(ToolResult::err(
                     "Missing directory value for '--workspace-root'",
@@ -113,6 +1010,12 @@ fn extract_global_flags_with_env(
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--workspace-root=") {
+            if cli_ws_root.is_some() {
+                return Err(ToolResult::err(
+                    "Duplicate global flag '--workspace-root'",
+                    json!({ "flag": "--workspace-root" }),
+                ));
+            }
             let trimmed = rest.trim();
             if trimmed.is_empty() {
                 return Err(ToolResult::err(
@@ -204,7 +1107,11 @@ fn open_session(path: &str, ws_root: Option<PathBuf>) -> Result<AgentSession, To
     }
 }
 
-fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+fn run_batch_with_opts(
+    script_path: &str,
+    continue_on_error: bool,
+    ws_root: Option<PathBuf>,
+) -> ToolResult {
     let mut sess = new_cli_session(ws_root);
     let resolved_script = match sess.resolve_sandboxed_path(script_path) {
         Ok(p) => p,
@@ -242,7 +1149,7 @@ fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf
             "is_error": res.is_error,
             "result": res.payload,
         }));
-        if res.is_error && !has_flag(args, "--continue-on-error") {
+        if res.is_error && !continue_on_error {
             break;
         }
     }
@@ -257,43 +1164,72 @@ fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf
     }
 }
 
-fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
-    let file_arg = args.get(1).filter(|a| !a.starts_with('-'));
+#[cfg(test)]
+fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let mut tokens = vec![script_path.to_string()];
+    let extra = if args.first().map(String::as_str) == Some("batch") {
+        args.get(2..).unwrap_or(&[])
+    } else {
+        args
+    };
+    tokens.extend(extra.iter().cloned());
+    let parsed = match parse_command_args(&SPEC_BATCH, &tokens) {
+        Ok(ParseOutcome::Parsed(p)) => p,
+        Ok(ParseOutcome::Help) => {
+            return ToolResult::ok(json!({ "ok": true, "usage": SPEC_BATCH.usage }))
+        }
+        Err(e) => return e,
+    };
+    run_batch_with_opts(script_path, parsed.has("--continue-on-error"), ws_root)
+}
 
-    let rpm = match parse_f64_flag(args, "--rpm") {
+fn run_tolerance_scan_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
+    let file_arg = parsed.positionals.first().map(String::as_str);
+
+    let rpm = match parsed.f64_non_negative("--rpm") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let draw_force = match parse_f64_flag(args, "--draw-force") {
+    let draw_force = match parsed.f64_non_negative("--draw-force") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let target_runout = match parse_f64_flag(args, "--target-runout") {
+    let target_runout = match parsed.f64_positive("--target-runout") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let samples = match parse_u64_flag(args, "--samples") {
+    let samples = match parsed.u64_positive("--samples") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let grid_res = match parse_u64_flag(args, "--grid-res") {
+    let seed = match parsed.u64("--seed") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let timeout_secs = match parse_u64_flag(args, "--timeout") {
+    let grid_res = match parsed.u64_positive("--grid-res") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let calculix_out = flag_val(args, "--calculix-out");
-    let run_ccx = has_flag(args, "--run-ccx");
-    let single_body = has_flag(args, "--single-body");
-    let explicit_mode = flag_val(args, "--mode");
+    let timeout_secs = match parsed.u64_positive("--timeout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let calculix_out = parsed.val("--calculix-out");
+    let run_ccx = parsed.has("--run-ccx");
+    let single_body = parsed.has("--single-body");
+    let explicit_mode = match parsed.val("--mode") {
+        Some(raw) => match validate_tolerance_scan_mode(raw) {
+            Ok(m) => Some(m),
+            Err(e) => return e,
+        },
+        None => None,
+    };
     let mode = match (explicit_mode, run_ccx) {
         (Some("export_calculix"), true) => "run_calculix",
         (Some("scan"), true) => "full",
-        (Some("defeature_preview"), true) => {
+        (Some("defeature_preview" | "clamping_curve" | "monte_carlo_3d"), true) => {
             return ToolResult::err(
-                "Incompatible flags: '--run-ccx' cannot be combined with '--mode defeature_preview' (use '--mode full' or '--mode run_calculix')",
+                "Incompatible flags: '--run-ccx' cannot be combined with '--mode defeature_preview|clamping_curve|monte_carlo_3d' (use '--mode full' or '--mode run_calculix')",
                 json!({}),
             );
         }
@@ -319,7 +1255,7 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
     let is_hcasm = file_arg.is_some_and(|p| p.to_ascii_lowercase().ends_with(".hcasm"));
     let mut scan_args = json!({
         "mode": mode,
-        "auto_defeature": !has_flag(args, "--no-defeature"),
+        "auto_defeature": !parsed.has("--no-defeature"),
         "multi_body": !single_body,
     });
     if run_ccx && mode == "full" {
@@ -340,6 +1276,9 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
     if let Some(v) = samples {
         scan_args["sample_count"] = json!(v);
     }
+    if let Some(v) = seed {
+        scan_args["halton_seed"] = json!(v);
+    }
     if let Some(v) = grid_res {
         scan_args["grid_resolution"] = json!(v);
     }
@@ -353,51 +1292,66 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
     sess.call_tool("cad_tolerance_scan", &scan_args)
 }
 
-fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
-    let Some(file) = args.get(1).filter(|a| !a.starts_with('-')) else {
-        return ToolResult::err(
-            "Usage: hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]",
-            json!({}),
-        );
+#[cfg(test)]
+fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let tokens = args.get(1..).unwrap_or(&[]);
+    let parsed = match parse_command_args(&SPEC_TOLERANCE_SCAN, tokens) {
+        Ok(ParseOutcome::Parsed(p)) => p,
+        Ok(ParseOutcome::Help) => {
+            return ToolResult::ok(json!({ "ok": true, "usage": SPEC_TOLERANCE_SCAN.usage }));
+        }
+        Err(e) => return e,
     };
-    let pressure = match parse_f64_flag(args, "--pressure") {
+    run_tolerance_scan_parsed(&parsed, ws_root)
+}
+
+fn run_openfoam_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
+    let Some(file) = parsed.positionals.first().map(String::as_str) else {
+        return ToolResult::err(SPEC_OPENFOAM.usage, json!({}));
+    };
+    if let Some(fluid) = parsed.val("--fluid") {
+        if let Err(e) = validate_openfoam_fluid(fluid) {
+            return e;
+        }
+    }
+    let pressure = match parsed.f64_non_negative("--pressure") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let rpm = match parse_f64_flag(args, "--rpm") {
+    let rpm = match parsed.f64_non_negative("--rpm") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let gap_um = match parse_f64_flag(args, "--gap-um") {
+    let gap_um = match parsed.f64_non_negative("--gap-um") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let seal_len = match parse_f64_flag(args, "--seal-len") {
+    let seal_len = match parsed.f64_positive("--seal-len") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let bore_count = match parse_u64_flag(args, "--bore-count") {
+    let bore_count = match parsed.u64("--bore-count") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let bore_dia = match parse_f64_flag(args, "--bore-dia") {
+    let bore_dia = match parsed.f64_positive("--bore-dia") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let bore_len = match parse_f64_flag(args, "--bore-len") {
+    let bore_len = match parsed.f64_positive("--bore-len") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let bore_roughness = match parse_f64_flag(args, "--bore-roughness-um") {
+    let bore_roughness = match parsed.f64_non_negative("--bore-roughness-um") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let timeout = match parse_u64_flag(args, "--timeout") {
+    let timeout = match parsed.u64_positive("--timeout") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let export_dir = flag_val(args, "--export-dir");
-    let mode = if has_flag(args, "--run-solver") {
+    let export_dir = parsed.val("--export-dir");
+    let mode = if parsed.has("--run-solver") {
         "run_solver"
     } else if export_dir.is_some() {
         "export_case"
@@ -412,9 +1366,9 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
 
     let mut cfd_args = json!({
         "mode": mode,
-        "auto_defeature": !has_flag(args, "--no-defeature"),
+        "auto_defeature": !parsed.has("--no-defeature"),
     });
-    if let Some(fluid) = flag_val(args, "--fluid") {
+    if let Some(fluid) = parsed.val("--fluid") {
         cfd_args["fluid"] = json!(fluid);
     }
     if let Some(v) = pressure {
@@ -449,6 +1403,19 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     }
 
     sess.call_tool("cad_openfoam_cfd", &cfd_args)
+}
+
+#[cfg(test)]
+fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let tokens = args.get(1..).unwrap_or(&[]);
+    let parsed = match parse_command_args(&SPEC_OPENFOAM, tokens) {
+        Ok(ParseOutcome::Parsed(p)) => p,
+        Ok(ParseOutcome::Help) => {
+            return ToolResult::ok(json!({ "ok": true, "usage": SPEC_OPENFOAM.usage }));
+        }
+        Err(e) => return e,
+    };
+    run_openfoam_parsed(&parsed, ws_root)
 }
 
 fn print_openfoam_human(payload: &Value) {
@@ -570,15 +1537,12 @@ fn print_openfoam_human(payload: &Value) {
     }
 }
 
-fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+fn run_optimize_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
     let (Some(file), Some(raw_action)) = (
-        args.get(1).filter(|a| !a.starts_with('-')),
-        args.get(2).filter(|a| !a.starts_with('-')),
+        parsed.positionals.first().map(String::as_str),
+        parsed.positionals.get(1).map(String::as_str),
     ) else {
-        return ToolResult::err(
-            "Usage: hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]",
-            json!({}),
-        );
+        return ToolResult::err(SPEC_OPTIMIZE.usage, json!({}));
     };
 
     let action = match raw_action.trim().to_ascii_lowercase().as_str() {
@@ -598,112 +1562,136 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
         }
     };
 
-    let rpm = match parse_f64_flag(args, "--rpm") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let count = match parse_u64_flag(args, "--count") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let dia = match parse_f64_flag(args, "--dia") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let bcd = match parse_f64_flag(args, "--bcd") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let depth = match parse_f64_flag(args, "--depth") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let max_dia = match parse_f64_flag(args, "--max-dia") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let max_depth = match parse_f64_flag(args, "--max-depth") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let min_wall = match parse_f64_flag(args, "--min-wall") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let draw_force = match parse_f64_flag(args, "--draw-force") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let samples = match parse_u64_flag(args, "--samples") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let operating_rpm = match parse_f64_flag(args, "--operating-rpm") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let max_runout = match parse_f64_flag(args, "--max-runout") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let min_clamping_kn = match parse_f64_flag(args, "--min-clamping-kn") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let max_mass_kg = match parse_f64_flag(args, "--max-mass-kg") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let commit_best = has_flag(args, "--commit-best");
-    let dry_run = has_flag(args, "--dry-run");
-    let out_path = flag_val(args, "--out");
-
-    // Collect repeatable --param NAME=VAL flags
-    let mut param_map = serde_json::Map::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let spec_opt = if a == "--param" {
-            let Some(next) = args.get(i + 1) else {
-                return ToolResult::err(
-                    "Missing value for '--param' (expected NAME=VAL)",
-                    json!({}),
-                );
-            };
-            i += 2;
-            Some(next.as_str())
-        } else if let Some(rest) = a.strip_prefix("--param=") {
-            i += 1;
-            Some(rest)
-        } else {
-            i += 1;
-            None
-        };
-        if let Some(spec) = spec_opt {
-            let Some((k, v_str)) = spec.split_once('=') else {
-                return ToolResult::err(
-                    format!("Invalid --param '{spec}' (expected NAME=NUMBER)"),
-                    json!({ "param": spec }),
-                );
-            };
-            let k = k.trim();
-            if k.is_empty() {
-                return ToolResult::err("Empty parameter name in --param", json!({}));
-            }
-            let Ok(val) = v_str.trim().parse::<f64>() else {
-                return ToolResult::err(
-                    format!("Invalid numeric value '{v_str}' for --param '{k}'"),
-                    json!({ "param": spec }),
-                );
-            };
-            if !val.is_finite() {
-                return ToolResult::err(
-                    format!("Non-finite value '{v_str}' for --param '{k}'"),
-                    json!({ "param": spec }),
-                );
-            }
-            param_map.insert(k.to_string(), json!(val));
+    if let Some(ax) = parsed.val("--axis") {
+        if let Err(e) = validate_axis("--axis", ax) {
+            return e;
         }
+    }
+    if let Some(gr) = parsed.val("--target-grade") {
+        if let Err(e) = validate_balancing_grade("--target-grade", gr) {
+            return e;
+        }
+    }
+    if let Some(mat) = parsed.val("--material") {
+        if let Err(e) = validate_material(mat) {
+            return e;
+        }
+    }
+
+    let rpm = match parsed.f64_non_negative("--rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let count = match parsed.u64_positive("--count") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let dia = match parsed.f64_positive("--dia") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let bcd = match parsed.f64_non_negative("--bcd") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let depth = match parsed.f64_positive("--depth") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_dia = match parsed.f64_positive("--max-dia") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_depth = match parsed.f64_positive("--max-depth") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let min_wall = match parsed.f64_positive("--min-wall") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let draw_force = match parsed.f64_non_negative("--draw-force") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let samples = match parsed.u64_positive("--samples") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let seed = match parsed.u64("--seed") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut confirmed_specs: Vec<String> = Vec::new();
+    let mut seen_confirm_specs: HashSet<String> = HashSet::new();
+    for raw_spec_id in parsed.vals("--confirm-spec") {
+        let trimmed = raw_spec_id.trim();
+        if trimmed.is_empty() {
+            return ToolResult::err(
+                "Flag '--confirm-spec' cannot be empty",
+                json!({ "flag": "--confirm-spec" }),
+            );
+        }
+        if !seen_confirm_specs.insert(trimmed.to_string()) {
+            return ToolResult::err(
+                format!("Duplicate spec_id '{trimmed}' in --confirm-spec flags"),
+                json!({ "flag": "--confirm-spec", "spec_id": trimmed }),
+            );
+        }
+        confirmed_specs.push(trimmed.to_string());
+    }
+    let operating_rpm = match parsed.f64_non_negative("--operating-rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_runout = match parsed.f64_positive("--max-runout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let min_clamping_kn = match parsed.f64_non_negative("--min-clamping-kn") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_mass_kg = match parsed.f64_positive("--max-mass-kg") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let commit_best = parsed.has("--commit-best");
+    let dry_run = parsed.has("--dry-run");
+    let out_path = parsed.val("--out");
+
+    // Collect repeatable --param NAME=VAL flags (reject duplicate parameter keys!)
+    let mut param_map = serde_json::Map::new();
+    for spec in parsed.vals("--param") {
+        let Some((k, v_str)) = spec.split_once('=') else {
+            return ToolResult::err(
+                format!("Invalid --param '{spec}' (expected NAME=NUMBER)"),
+                json!({ "param": spec }),
+            );
+        };
+        let k = k.trim();
+        if k.is_empty() {
+            return ToolResult::err("Empty parameter name in --param", json!({ "param": spec }));
+        }
+        let Ok(val) = v_str.trim().parse::<f64>() else {
+            return ToolResult::err(
+                format!("Invalid numeric value '{v_str}' for --param '{k}'"),
+                json!({ "param": spec }),
+            );
+        };
+        if !val.is_finite() {
+            return ToolResult::err(
+                format!("Non-finite value '{v_str}' for --param '{k}'"),
+                json!({ "param": spec }),
+            );
+        }
+        if param_map.contains_key(k) {
+            return ToolResult::err(
+                format!("Duplicate parameter '{k}' in --param flags"),
+                json!({ "param": spec, "key": k }),
+            );
+        }
+        param_map.insert(k.to_string(), json!(val));
     }
 
     let mut sess = match open_session(file, ws_root) {
@@ -724,13 +1712,13 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     if let Some(v) = rpm {
         opt_args["rpm"] = json!(v);
     }
-    if let Some(ax) = flag_val(args, "--axis") {
+    if let Some(ax) = parsed.val("--axis") {
         opt_args["axis"] = json!(ax);
     }
-    if let Some(gr) = flag_val(args, "--target-grade") {
+    if let Some(gr) = parsed.val("--target-grade") {
         opt_args["target_grade"] = json!(gr);
     }
-    if has_flag(args, "--from-top") {
+    if parsed.has("--from-top") {
         opt_args["drill_from_top"] = json!(true);
     }
     if let Some(v) = max_dia {
@@ -754,7 +1742,7 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     if let Some(v) = depth {
         opt_args["depth_mm"] = json!(v);
     }
-    if let Some(mat) = flag_val(args, "--material") {
+    if let Some(mat) = parsed.val("--material") {
         opt_args["material"] = json!(mat);
     }
     if !param_map.is_empty() {
@@ -765,6 +1753,12 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     }
     if let Some(v) = samples {
         opt_args["sample_count"] = json!(v);
+    }
+    if let Some(v) = seed {
+        opt_args["halton_seed"] = json!(v);
+    }
+    if !confirmed_specs.is_empty() {
+        opt_args["confirmed_spec_ids"] = json!(confirmed_specs);
     }
     if let Some(v) = operating_rpm {
         opt_args["operating_rpm"] = json!(v);
@@ -800,6 +1794,19 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     }
 
     res
+}
+
+#[cfg(test)]
+fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let tokens = args.get(1..).unwrap_or(&[]);
+    let parsed = match parse_command_args(&SPEC_OPTIMIZE, tokens) {
+        Ok(ParseOutcome::Parsed(p)) => p,
+        Ok(ParseOutcome::Help) => {
+            return ToolResult::ok(json!({ "ok": true, "usage": SPEC_OPTIMIZE.usage }));
+        }
+        Err(e) => return e,
+    };
+    run_optimize_parsed(&parsed, ws_root)
 }
 
 fn print_optimize_human(payload: &Value) {
@@ -1127,19 +2134,22 @@ fn print_tolerance_scan_human(payload: &Value) {
 }
 
 fn print_usage() {
-    eprintln!(
+    println!(
         "hainbuch-cli {} — Headless JSON CAD Automation CLI\n\n\
+         GLOBAL OPTIONS:\n  \
+           --workspace-root <DIR> | --workspace-root=<DIR>\n  \
+           --help | -h | --version | -V\n\n\
          COMMANDS:\n  \
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
            inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
-           topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]\n  \
+           topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]\n  \
-           dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
-           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
-           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
-           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--json]\n  \
-           optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]\n  \
+           dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]\n  \
+           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
+           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
+           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]\n  \
+           optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--from-top] [--commit-best] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
@@ -1147,9 +2157,28 @@ fn print_usage() {
            drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
            heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
            direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
-           batch <steps.json>  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})\n",
+           batch <steps.json> [--continue-on-error]  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn print_command_help(spec: &CommandSpec) {
+    println!("Usage: {}", spec.usage);
+    println!("Global options: --workspace-root <DIR> | --workspace-root=<DIR>");
+}
+
+fn parse_or_help(
+    spec: &CommandSpec,
+    sub_tokens: &[String],
+) -> Result<Option<ParsedArgs>, ExitCode> {
+    match parse_command_args(spec, sub_tokens) {
+        Ok(ParseOutcome::Help) => {
+            print_command_help(spec);
+            Ok(None)
+        }
+        Ok(ParseOutcome::Parsed(p)) => Ok(Some(p)),
+        Err(err_res) => Err(print_result(&err_res)),
+    }
 }
 
 fn main() -> ExitCode {
@@ -1163,30 +2192,68 @@ fn main() -> ExitCode {
         Err(err_res) => return print_result(&err_res),
     };
     if args.is_empty() {
-        print_usage();
-        return ExitCode::FAILURE;
+        return print_result(&ToolResult::err(
+            "Missing subcommand. Run 'hainbuch-cli --help'.",
+            json!({}),
+        ));
     }
     if args[0] == "--help" || args[0] == "-h" {
-        print_usage();
-        return ExitCode::SUCCESS;
+        if args.len() == 1 {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        if args.len() == 2 {
+            if let Some(spec) = find_command_spec(&args[1]) {
+                print_command_help(spec);
+                return ExitCode::SUCCESS;
+            }
+        }
+        return print_result(&ToolResult::err(
+            format!("Unexpected extra argument(s) after '{}'", args[0]),
+            json!({ "extra_args": &args[1..] }),
+        ));
     }
     if args[0] == "--version" || args[0] == "-V" {
+        if args.len() > 1 {
+            return print_result(&ToolResult::err(
+                format!("Unexpected extra argument(s) after '{}'", args[0]),
+                json!({ "extra_args": &args[1..] }),
+            ));
+        }
         println!("hainbuch-cli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
+    let sub_tokens = args.get(1..).unwrap_or(&[]);
+
     match args[0].as_str() {
         "new" => {
-            let Some(out_path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli new <out.hcad|.hcproj>");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_NEW, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
+            let Some(out_path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_NEW.usage, json!({})));
+            };
+            let template = parsed.val("--template").unwrap_or("empty");
+            if let Err(e) = validate_template(template) {
+                return print_result(&e);
+            }
+            if let Some(m) = parsed.val("--material") {
+                if let Err(e) = validate_material(m) {
+                    return print_result(&e);
+                }
+            }
             let mut sess = new_cli_session(ws_root);
+            if let Err(e) = sess.resolve_sandboxed_output_path(out_path) {
+                return print_result(&ToolResult::err(e, json!({ "path": out_path })));
+            }
             let mut new_args = json!({
-                "template": flag_val(&args, "--template").unwrap_or("empty"),
-                "name": flag_val(&args, "--name").unwrap_or("Part1"),
+                "template": template,
+                "name": parsed.val("--name").unwrap_or("Part1"),
             });
-            if let Some(m) = flag_val(&args, "--material") {
+            if let Some(m) = parsed.val("--material") {
                 new_args["material"] = json!(m);
             }
             let r1 = sess.call_tool("cad_new_part", &new_args);
@@ -1197,14 +2264,28 @@ fn main() -> ExitCode {
             print_result(&r2)
         }
         "inspect" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_INSPECT, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let bal_rpm = match parse_f64_flag(&args, "--balancing-rpm") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_INSPECT.usage, json!({})));
+            };
+            let bal_rpm = match parsed.f64_non_negative("--balancing-rpm") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
+            if let Some(ax) = parsed.val("--axis") {
+                if let Err(e) = validate_axis("--axis", ax) {
+                    return print_result(&e);
+                }
+            }
+            if let Some(gr) = parsed.val("--balancing-grade") {
+                if let Err(e) = validate_balancing_grade("--balancing-grade", gr) {
+                    return print_result(&e);
+                }
+            }
             match open_session(path, ws_root) {
                 Ok(mut s) => {
                     let mut st = s.call_tool("cad_get_state", &json!({}));
@@ -1214,10 +2295,10 @@ fn main() -> ExitCode {
                                 "mode": "mass_inertia_balancing",
                                 "rpm": rpm,
                             });
-                            if let Some(ax) = flag_val(&args, "--axis") {
+                            if let Some(ax) = parsed.val("--axis") {
                                 m_args["axis"] = json!(ax);
                             }
-                            if let Some(gr) = flag_val(&args, "--balancing-grade") {
+                            if let Some(gr) = parsed.val("--balancing-grade") {
                                 m_args["target_grade"] = json!(gr);
                             }
                             let bal_res = s.call_tool("cad_measure", &m_args);
@@ -1231,7 +2312,7 @@ fn main() -> ExitCode {
                                 );
                             }
                         }
-                        if has_flag(&args, "--gdt") {
+                        if parsed.has("--gdt") {
                             let gdt_res =
                                 s.call_tool("cad_measure", &json!({ "mode": "gdt_runout" }));
                             if gdt_res.is_error {
@@ -1248,13 +2329,23 @@ fn main() -> ExitCode {
             }
         }
         "topology" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli topology <file.hcad|.hcproj>");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_TOPOLOGY, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let kind = if has_flag(&args, "--faces") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_TOPOLOGY.usage, json!({})));
+            };
+            if parsed.has("--faces") && parsed.has("--edges") {
+                return print_result(&ToolResult::err(
+                    "Incompatible flags: '--faces' and '--edges' are mutually exclusive (omit both to inspect faces and edges)",
+                    json!({ "command": "topology" }),
+                ));
+            }
+            let kind = if parsed.has("--faces") {
                 "faces"
-            } else if has_flag(&args, "--edges") {
+            } else if parsed.has("--edges") {
                 "edges"
             } else {
                 "both"
@@ -1264,32 +2355,47 @@ fn main() -> ExitCode {
                     "cad_inspect_topology",
                     &json!({
                         "kind": kind,
-                        "planar_only": has_flag(&args, "--planar"),
-                        "cylindrical_only": has_flag(&args, "--cylindrical"),
-                        "circular_only": has_flag(&args, "--circular"),
+                        "planar_only": parsed.has("--planar"),
+                        "cylindrical_only": parsed.has("--cylindrical"),
+                        "circular_only": parsed.has("--circular"),
                     }),
                 )),
                 Err(e) => print_result(&e),
             }
         }
         "render" => {
-            let (Some(path), Some(out_png)) = (args.get(1), args.get(2)) else {
-                eprintln!(
-                    "Usage: hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad]"
-                );
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_RENDER, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let preset = flag_val(&args, "--preset").unwrap_or("quad");
-            let width: u64 = match parse_u64_flag(&args, "--width") {
+            let (Some(path), Some(out_png)) = (
+                parsed.positionals.first().map(String::as_str),
+                parsed.positionals.get(1).map(String::as_str),
+            ) else {
+                return print_result(&ToolResult::err(SPEC_RENDER.usage, json!({})));
+            };
+            let preset = parsed.val("--preset").unwrap_or("quad");
+            if RenderViewPreset::parse(preset).is_none() {
+                return print_result(&ToolResult::err(
+                    format!("Unknown render preset '{preset}'"),
+                    json!({
+                        "flag": "--preset",
+                        "value": preset,
+                        "valid": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"]
+                    }),
+                ));
+            }
+            let width: u64 = match parsed.u64_positive("--width") {
                 Ok(v) => v.unwrap_or(960),
                 Err(e) => return print_result(&e),
             };
-            let height: u64 = match parse_u64_flag(&args, "--height") {
+            let height: u64 = match parsed.u64_positive("--height") {
                 Ok(v) => v.unwrap_or(720),
                 Err(e) => return print_result(&e),
             };
-            let ssaa = !has_flag(&args, "--no-ssaa");
-            let annotate_ids = has_flag(&args, "--annotate-ids");
+            let ssaa = !parsed.has("--no-ssaa");
+            let annotate_ids = parsed.has("--annotate-ids");
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_render_views",
@@ -1306,40 +2412,50 @@ fn main() -> ExitCode {
             }
         }
         "dfm" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_DFM, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let stock_allow: f64 = match parse_f64_flag(&args, "--stock-allow") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_DFM.usage, json!({})));
+            };
+            let stock_allow: f64 = match parsed.f64_non_negative("--stock-allow") {
                 Ok(v) => v.unwrap_or(2.0),
                 Err(e) => return print_result(&e),
             };
-            let min_wall: f64 = match parse_f64_flag(&args, "--min-wall") {
+            let min_wall: f64 = match parsed.f64_positive("--min-wall") {
                 Ok(v) => v.unwrap_or(1.5),
                 Err(e) => return print_result(&e),
             };
-            let min_fillet: f64 = match parse_f64_flag(&args, "--min-fillet") {
+            let min_fillet: f64 = match parsed.f64_positive("--min-fillet") {
                 Ok(v) => v.unwrap_or(0.5),
                 Err(e) => return print_result(&e),
             };
+            let report_only = parsed.has("--report-only");
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_dfm_check",
-                    &json!({
-                        "stock_allowance_mm": stock_allow,
-                        "min_wall_mm": min_wall,
-                        "min_fillet_mm": min_fillet,
-                    }),
-                )),
+                Ok(mut s) => {
+                    let res = s.call_tool(
+                        "cad_dfm_check",
+                        &json!({
+                            "stock_allowance_mm": stock_allow,
+                            "min_wall_mm": min_wall,
+                            "min_fillet_mm": min_fillet,
+                        }),
+                    );
+                    print_dfm_result(&res, report_only)
+                }
                 Err(e) => print_result(&e),
             }
         }
         "featureworks" => {
-            let Some(path) = args.get(1) else {
-                eprintln!(
-                    "Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>"
-                );
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_FEATUREWORKS, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_FEATUREWORKS.usage, json!({})));
             };
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool("cad_featureworks", &json!({}))),
@@ -1347,41 +2463,53 @@ fn main() -> ExitCode {
             }
         }
         "modal" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_MODAL, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let modes: u64 = match parse_u64_flag(&args, "--modes") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_MODAL.usage, json!({})));
+            };
+            let mesher = parsed.val("--mesher").unwrap_or("auto");
+            if let Err(e) = validate_mesher(mesher) {
+                return print_result(&e);
+            }
+            let fixed = parsed.val("--fixed").unwrap_or("bottom");
+            if let Err(e) = validate_boundary_side("--fixed", fixed) {
+                return print_result(&e);
+            }
+            let modes: u64 = match parsed.u64_positive("--modes") {
                 Ok(v) => v.unwrap_or(4),
                 Err(e) => return print_result(&e),
             };
-            let res: u64 = match parse_u64_flag(&args, "--res") {
+            let res: u64 = match parsed.u64_positive("--res") {
                 Ok(v) => v.unwrap_or(8),
                 Err(e) => return print_result(&e),
             };
-            let op_rpm = match parse_f64_flag(&args, "--operating-rpm") {
+            let op_rpm = match parsed.f64_non_negative("--operating-rpm") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let damping = match parse_f64_flag(&args, "--damping") {
+            let damping = match parsed.f64_non_negative("--damping") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let anisotropy = match parse_f64_flag(&args, "--anisotropy") {
+            let anisotropy = match parsed.f64_positive("--anisotropy") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let unbalance = match parse_f64_flag(&args, "--unbalance") {
+            let unbalance = match parsed.f64_non_negative("--unbalance") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
             let mut modal_args = json!({
                 "num_modes": modes,
-                "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                "mesher": mesher,
                 "grid_resolution": res,
-                "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
-                "include_campbell": has_flag(&args, "--campbell"),
-                "campbell_only": has_flag(&args, "--campbell-only"),
+                "fixed_side": fixed,
+                "include_campbell": parsed.has("--campbell"),
+                "campbell_only": parsed.has("--campbell-only"),
             });
             if let Some(v) = op_rpm {
                 modal_args["operating_rpm"] = json!(v);
@@ -1401,16 +2529,23 @@ fn main() -> ExitCode {
             }
         }
         "cam" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file>]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_CAM, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let controller = flag_val(&args, "--controller").unwrap_or("fanuc");
-            let stock_allow: f64 = match parse_f64_flag(&args, "--stock-allow") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_CAM.usage, json!({})));
+            };
+            let controller = parsed.val("--controller").unwrap_or("fanuc");
+            if let Err(e) = validate_cam_controller(controller) {
+                return print_result(&e);
+            }
+            let stock_allow: f64 = match parsed.f64_non_negative("--stock-allow") {
                 Ok(v) => v.unwrap_or(2.0),
                 Err(e) => return print_result(&e),
             };
-            let stepdown: f64 = match parse_f64_flag(&args, "--stepdown") {
+            let stepdown: f64 = match parsed.f64_positive("--stepdown") {
                 Ok(v) => v.unwrap_or(6.0),
                 Err(e) => return print_result(&e),
             };
@@ -1418,9 +2553,9 @@ fn main() -> ExitCode {
                 "controller": controller,
                 "stock_allowance_mm": stock_allow,
                 "stepdown_mm": stepdown,
-                "enable_adaptive_trochoidal": has_flag(&args, "--adaptive-trochoidal"),
+                "enable_adaptive_trochoidal": parsed.has("--adaptive-trochoidal"),
             });
-            if let Some(out_nc) = flag_val(&args, "--out") {
+            if let Some(out_nc) = parsed.val("--out") {
                 cam_args["output_path"] = json!(out_nc);
             }
             match open_session(path, ws_root) {
@@ -1429,15 +2564,22 @@ fn main() -> ExitCode {
             }
         }
         "export" => {
-            let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_EXPORT, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let defl = match parse_f64_flag(&args, "--deflection") {
+            let (Some(path), Some(out_file)) = (
+                parsed.positionals.first().map(String::as_str),
+                parsed.positionals.get(1).map(String::as_str),
+            ) else {
+                return print_result(&ToolResult::err(SPEC_EXPORT.usage, json!({})));
+            };
+            let defl = match parsed.f64_positive("--deflection") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let is_ap242 = args.iter().any(|a| a == "--ap242");
+            let is_ap242 = parsed.has("--ap242");
             let mut exp_args = if is_ap242 {
                 json!({ "output_path": out_file, "format": "step_ap242" })
             } else {
@@ -1452,35 +2594,56 @@ fn main() -> ExitCode {
             }
         }
         "fem" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli fem <file.hcad|.hcproj>");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_FEM, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let res: u64 = match parse_u64_flag(&args, "--res") {
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_FEM.usage, json!({})));
+            };
+            let mesher = parsed.val("--mesher").unwrap_or("auto");
+            if let Err(e) = validate_mesher(mesher) {
+                return print_result(&e);
+            }
+            let fixed = parsed.val("--fixed").unwrap_or("bottom");
+            if let Err(e) = validate_boundary_side("--fixed", fixed) {
+                return print_result(&e);
+            }
+            let load = parsed.val("--load").unwrap_or("top");
+            if let Err(e) = validate_boundary_side("--load", load) {
+                return print_result(&e);
+            }
+            if let Some(at) = parsed.val("--analysis-type") {
+                if let Err(e) = validate_fem_analysis_type(at) {
+                    return print_result(&e);
+                }
+            }
+            let res: u64 = match parsed.u64_positive("--res") {
                 Ok(v) => v.unwrap_or(10),
                 Err(e) => return print_result(&e),
             };
-            let fx: f64 = match parse_f64_flag(&args, "--fx") {
+            let fx: f64 = match parsed.f64("--fx") {
                 Ok(v) => v.unwrap_or(0.0),
                 Err(e) => return print_result(&e),
             };
-            let fy: f64 = match parse_f64_flag(&args, "--fy") {
+            let fy: f64 = match parsed.f64("--fy") {
                 Ok(v) => v.unwrap_or(-5000.0),
                 Err(e) => return print_result(&e),
             };
-            let fz: f64 = match parse_f64_flag(&args, "--fz") {
+            let fz: f64 = match parsed.f64("--fz") {
                 Ok(v) => v.unwrap_or(0.0),
                 Err(e) => return print_result(&e),
             };
             let mut fem_args = json!({
-                "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                "mesher": mesher,
                 "grid_resolution": res,
-                "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
-                "load_side": flag_val(&args, "--load").unwrap_or("top"),
+                "fixed_side": fixed,
+                "load_side": load,
                 "force_n": [fx, fy, fz],
-                "adaptive_convergence": has_flag(&args, "--adaptive"),
+                "adaptive_convergence": parsed.has("--adaptive"),
             });
-            if let Some(at) = flag_val(&args, "--analysis-type") {
+            if let Some(at) = parsed.val("--analysis-type") {
                 fem_args["analysis_type"] = json!(at);
             }
             match open_session(path, ws_root) {
@@ -1489,10 +2652,21 @@ fn main() -> ExitCode {
             }
         }
         "drawing" => {
-            let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf>");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_DRAWING, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
+            let (Some(path), Some(out_file)) = (
+                parsed.positionals.first().map(String::as_str),
+                parsed.positionals.get(1).map(String::as_str),
+            ) else {
+                return print_result(&ToolResult::err(SPEC_DRAWING.usage, json!({})));
+            };
+            let sheet = parsed.val("--sheet").unwrap_or("A4");
+            if let Err(e) = validate_sheet_size(sheet) {
+                return print_result(&e);
+            }
             let ext = std::path::Path::new(out_file)
                 .extension()
                 .and_then(|s| s.to_str())
@@ -1504,26 +2678,34 @@ fn main() -> ExitCode {
                     &json!({
                         "format": ext,
                         "output_path": out_file,
-                        "sheet_size": flag_val(&args, "--sheet").unwrap_or("A4"),
+                        "sheet_size": sheet,
                     }),
                 )),
                 Err(e) => print_result(&e),
             }
         }
         "heal" => {
-            let Some(path) = args.get(1) else {
-                eprintln!(
-                    "Usage: hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]"
-                );
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_HEAL, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
+            let Some(path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_HEAL.usage, json!({})));
+            };
+            let out_opt = parsed.val("--out");
             match open_session(path, ws_root) {
                 Ok(mut s) => {
+                    if let Some(out_path) = out_opt {
+                        if let Err(e) = s.resolve_sandboxed_output_path(out_path) {
+                            return print_result(&ToolResult::err(e, json!({ "out": out_path })));
+                        }
+                    }
                     let res = s.call_tool("cad_direct_edit", &json!({ "action": "deep_heal" }));
                     if res.is_error {
                         return print_result(&res);
                     }
-                    if let Some(out_path) = flag_val(&args, "--out") {
+                    if let Some(out_path) = out_opt {
                         let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
                         if save_res.is_error {
                             return print_result(&save_res);
@@ -1535,24 +2717,51 @@ fn main() -> ExitCode {
             }
         }
         "direct-edit" => {
-            let (Some(path), Some(action)) = (args.get(1), args.get(2)) else {
-                eprintln!(
-                    "Usage: hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]"
-                );
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_DIRECT_EDIT, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
+            let (Some(path), Some(action)) = (
+                parsed.positionals.first().map(String::as_str),
+                parsed.positionals.get(1).map(String::as_str),
+            ) else {
+                return print_result(&ToolResult::err(SPEC_DIRECT_EDIT.usage, json!({})));
+            };
+            if !matches!(
+                action,
+                "delete_face" | "move_face" | "split_face" | "deep_heal"
+            ) {
+                return print_result(&ToolResult::err(
+                    format!(
+                        "Unknown direct-edit action '{action}' (expected delete_face | move_face | split_face | deep_heal)"
+                    ),
+                    json!({
+                        "action": action,
+                        "valid": ["delete_face", "move_face", "split_face", "deep_heal"]
+                    }),
+                ));
+            }
+            if let Some(plane) = parsed.val("--plane") {
+                if let Err(e) = validate_base_plane(plane) {
+                    return print_result(&e);
+                }
+            }
             let mut de_args = json!({ "action": action });
-            match parse_u64_flag(&args, "--face") {
+            match parsed.u64("--face") {
                 Ok(Some(fid)) => de_args["face_id"] = json!(fid),
                 Ok(None) => {}
                 Err(e) => return print_result(&e),
             }
-            if let Some(fids_str) = flag_val(&args, "--faces") {
+            if let Some(fids_str) = parsed.val("--faces") {
                 let mut ids: Vec<u64> = Vec::new();
                 for tok in fids_str.split(',') {
                     let t = tok.trim();
                     if t.is_empty() {
-                        continue;
+                        return print_result(&ToolResult::err(
+                            format!("Empty face ID token in --faces '{fids_str}'"),
+                            json!({ "flag": "--faces", "value": fids_str }),
+                        ));
                     }
                     match t.parse::<u64>() {
                         Ok(id) => ids.push(id),
@@ -1564,36 +2773,48 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+                if ids.is_empty() {
+                    return print_result(&ToolResult::err(
+                        "Flag '--faces' requires at least one integer face ID",
+                        json!({ "flag": "--faces", "value": fids_str }),
+                    ));
+                }
                 de_args["face_ids"] = json!(ids);
             }
-            match parse_f64_flag(&args, "--offset") {
+            match parsed.f64("--offset") {
                 Ok(Some(off)) => de_args["offset_mm"] = json!(off),
                 Ok(None) => {}
                 Err(e) => return print_result(&e),
             }
-            if let Some(plane) = flag_val(&args, "--plane") {
+            if let Some(plane) = parsed.val("--plane") {
                 de_args["plane"] = json!(plane);
             }
-            match parse_f64_flag(&args, "--plane-offset") {
+            match parsed.f64("--plane-offset") {
                 Ok(Some(poff)) => de_args["plane_offset_mm"] = json!(poff),
                 Ok(None) => {}
                 Err(e) => return print_result(&e),
             }
-            match parse_f64_flag(&args, "--angle") {
+            match parsed.f64("--angle") {
                 Ok(Some(ang)) => de_args["angle_deg"] = json!(ang),
                 Ok(None) => {}
                 Err(e) => return print_result(&e),
             }
-            if let Some(name) = flag_val(&args, "--name") {
+            if let Some(name) = parsed.val("--name") {
                 de_args["name"] = json!(name);
             }
+            let out_opt = parsed.val("--out");
             match open_session(path, ws_root) {
                 Ok(mut s) => {
+                    if let Some(out_path) = out_opt {
+                        if let Err(e) = s.resolve_sandboxed_output_path(out_path) {
+                            return print_result(&ToolResult::err(e, json!({ "out": out_path })));
+                        }
+                    }
                     let res = s.call_tool("cad_direct_edit", &de_args);
                     if res.is_error {
                         return print_result(&res);
                     }
-                    if let Some(out_path) = flag_val(&args, "--out") {
+                    if let Some(out_path) = out_opt {
                         let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
                         if save_res.is_error {
                             return print_result(&save_res);
@@ -1605,54 +2826,73 @@ fn main() -> ExitCode {
             }
         }
         "batch" => {
-            let Some(script_path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli batch <steps.json>");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_BATCH, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let summary = run_batch_command(script_path, &args, ws_root);
+            let Some(script_path) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_BATCH.usage, json!({})));
+            };
+            let summary =
+                run_batch_with_opts(script_path, parsed.has("--continue-on-error"), ws_root);
             print_result(&summary)
         }
         "verify" => {
-            let Some(file) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--workspace-root DIR]");
-                return ExitCode::FAILURE;
+            let parsed = match parse_or_help(&SPEC_VERIFY, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
             };
-            let min_wall = match parse_f64_flag(&args, "--min-wall") {
+            let Some(file) = parsed.positionals.first().map(String::as_str) else {
+                return print_result(&ToolResult::err(SPEC_VERIFY.usage, json!({})));
+            };
+            let min_wall = match parsed.f64_positive("--min-wall") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let target_vol = match parse_f64_flag(&args, "--target-vol") {
+            let target_vol = match parsed.f64_positive("--target-vol") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let vol_tol = match parse_f64_flag(&args, "--vol-tol-pct") {
+            let vol_tol = match parsed.f64_non_negative("--vol-tol-pct") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let min_mass = match parse_f64_flag(&args, "--min-mass-kg") {
+            let min_mass = match parsed.f64_non_negative("--min-mass-kg") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let max_mass = match parse_f64_flag(&args, "--max-mass-kg") {
+            let max_mass = match parsed.f64_positive("--max-mass-kg") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let balancing_rpm = match parse_f64_flag(&args, "--balancing-rpm") {
+            let balancing_rpm = match parsed.f64_non_negative("--balancing-rpm") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
-            let max_mesh_vol_err = match parse_f64_flag(&args, "--max-mesh-vol-err-pct") {
+            let max_mesh_vol_err = match parsed.f64_non_negative("--max-mesh-vol-err-pct") {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
+            if let Some(grade) = parsed.val("--balancing-grade") {
+                if let Err(e) = validate_balancing_grade("--balancing-grade", grade) {
+                    return print_result(&e);
+                }
+            }
+            if let Some(vp) = parsed.val("--validation-policy") {
+                if let Err(e) = validate_validation_policy(vp) {
+                    return print_result(&e);
+                }
+            }
             let mut sess = match open_session(file, ws_root) {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
             };
             let mut v_args = json!({
-                "verify_step_roundtrip": has_flag(&args, "--step-roundtrip"),
-                "require_watertight_mesh": !has_flag(&args, "--no-watertight-mesh"),
-                "verify_pmi_gdt": !has_flag(&args, "--no-gdt"),
+                "verify_step_roundtrip": parsed.has("--step-roundtrip"),
+                "require_watertight_mesh": !parsed.has("--no-watertight-mesh"),
+                "verify_pmi_gdt": !parsed.has("--no-gdt"),
             });
             if let Some(mw) = min_wall {
                 v_args["min_wall_thickness_mm"] = json!(mw);
@@ -1672,25 +2912,25 @@ fn main() -> ExitCode {
             if let Some(rpm) = balancing_rpm {
                 v_args["balancing_rpm"] = json!(rpm);
             }
-            if let Some(grade) = flag_val(&args, "--balancing-grade") {
+            if let Some(grade) = parsed.val("--balancing-grade") {
                 v_args["target_balancing_grade"] = json!(grade);
             }
             if let Some(me) = max_mesh_vol_err {
                 v_args["max_mesh_volume_error_pct"] = json!(me);
             }
-            if has_flag(&args, "--evidence-graph") {
+            if parsed.has("--evidence-graph") {
                 v_args["build_evidence_graph"] = json!(true);
             }
-            if let Some(vp) = flag_val(&args, "--validation-policy") {
+            if let Some(vp) = parsed.val("--validation-policy") {
                 v_args["validation_policy"] = json!(vp);
             }
-            if let Some(kid) = flag_val(&args, "--hmac-key-id") {
+            if let Some(kid) = parsed.val("--hmac-key-id") {
                 v_args["hmac_key_id"] = json!(kid);
             }
-            if let Some(senv) = flag_val(&args, "--hmac-secret-env") {
+            if let Some(senv) = parsed.val("--hmac-secret-env") {
                 v_args["hmac_secret_env"] = json!(senv);
             }
-            if let Some(sc_raw) = flag_val(&args, "--coupled-scenario") {
+            if let Some(sc_raw) = parsed.val("--coupled-scenario") {
                 let sc_json_str = if sc_raw.trim_start().starts_with('{') {
                     sc_raw.to_string()
                 } else {
@@ -1724,49 +2964,57 @@ fn main() -> ExitCode {
                 }
             }
             let res = sess.call_tool("cad_verify_engineering", &v_args);
-            let exit_fail =
-                res.is_error || res.payload.get("ok").and_then(|v| v.as_bool()) == Some(false);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&res.payload).unwrap_or_else(|_| "{}".into())
-            );
-            if exit_fail {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            print_result(&res)
         }
         "tolerance-scan" => {
-            let res = run_tolerance_scan_command(&args, ws_root);
-            if res.is_error || has_flag(&args, "--json") {
-                print_result(&res)
+            let parsed = match parse_or_help(&SPEC_TOLERANCE_SCAN, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let res = run_tolerance_scan_parsed(&parsed, ws_root);
+            let code = evaluate_solver_tool_exit_code(&res);
+            if res.is_error || parsed.has("--json") {
+                print_json_payload(&res.payload);
             } else {
                 print_tolerance_scan_human(&res.payload);
-                ExitCode::SUCCESS
             }
+            code
         }
         "openfoam" => {
-            let res = run_openfoam_command(&args, ws_root);
-            if res.is_error || has_flag(&args, "--json") {
-                print_result(&res)
+            let parsed = match parse_or_help(&SPEC_OPENFOAM, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let res = run_openfoam_parsed(&parsed, ws_root);
+            let code = evaluate_solver_tool_exit_code(&res);
+            if res.is_error || parsed.has("--json") {
+                print_json_payload(&res.payload);
             } else {
                 print_openfoam_human(&res.payload);
-                ExitCode::SUCCESS
             }
+            code
         }
         "optimize" => {
-            let res = run_optimize_command(&args, ws_root);
-            if res.is_error || has_flag(&args, "--json") {
-                print_result(&res)
+            let parsed = match parse_or_help(&SPEC_OPTIMIZE, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let res = run_optimize_parsed(&parsed, ws_root);
+            let code = evaluate_standard_exit_code(&res);
+            if res.is_error || parsed.has("--json") {
+                print_json_payload(&res.payload);
             } else {
                 print_optimize_human(&res.payload);
-                ExitCode::SUCCESS
             }
+            code
         }
-        other => {
-            eprintln!("Unknown subcommand '{other}'. Run `hainbuch-cli --help`.");
-            ExitCode::FAILURE
-        }
+        other => print_result(&ToolResult::err(
+            format!("Unknown subcommand '{other}'. Run 'hainbuch-cli --help'."),
+            json!({ "subcommand": other }),
+        )),
     }
 }
 
@@ -2178,5 +3426,242 @@ mod tests {
         assert!(!base.join("escaped_opt.hcad").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_extract_global_flags_rejects_duplicate_workspace_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_cli_dup_ws_{}_{}",
+            std::process::id(),
+            hainbuch_core::live_sync::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        let eq_flag = format!("--workspace-root={dir_str}");
+
+        for dup in [
+            svec(&[
+                "--workspace-root",
+                &dir_str,
+                "--workspace-root",
+                &dir_str,
+                "dfm",
+                "part.hcad",
+            ]),
+            svec(&["dfm", "part.hcad", &eq_flag, &eq_flag]),
+            svec(&["--workspace-root", &dir_str, "dfm", "part.hcad", &eq_flag]),
+            svec(&[&eq_flag, "dfm", "part.hcad", "--workspace-root", &dir_str]),
+        ] {
+            let err = extract_global_flags_with_env(&dup, None)
+                .expect_err("duplicate --workspace-root must be rejected");
+            assert!(
+                err.payload["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Duplicate"),
+                "expected duplicate error, got: {}",
+                err.payload
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_dfm_and_verdict_exit_contracts_fail_closed() {
+        // DFM pass
+        let dfm_pass = ToolResult::ok(json!({ "ok": true, "passed": true, "dfm_score": 94 }));
+        assert_eq!(evaluate_dfm_exit_code(&dfm_pass, false), ExitCode::SUCCESS);
+        assert_eq!(evaluate_dfm_exit_code(&dfm_pass, true), ExitCode::SUCCESS);
+
+        // DFM engineering fail (transport ok=true, passed=false)
+        let dfm_fail = ToolResult::ok(json!({ "ok": true, "passed": false, "dfm_score": 64 }));
+        assert_eq!(evaluate_dfm_exit_code(&dfm_fail, false), ExitCode::FAILURE);
+        assert_eq!(evaluate_dfm_exit_code(&dfm_fail, true), ExitCode::SUCCESS);
+
+        // DFM fail-closed when `passed` is missing or non-boolean
+        let dfm_missing = ToolResult::ok(json!({ "ok": true, "dfm_score": 94 }));
+        assert_eq!(
+            evaluate_dfm_exit_code(&dfm_missing, false),
+            ExitCode::FAILURE
+        );
+        let dfm_non_bool = ToolResult::ok(json!({ "ok": true, "passed": "true" }));
+        assert_eq!(
+            evaluate_dfm_exit_code(&dfm_non_bool, false),
+            ExitCode::FAILURE
+        );
+        let dfm_null = ToolResult::ok(json!({ "ok": true, "passed": null }));
+        assert_eq!(evaluate_dfm_exit_code(&dfm_null, false), ExitCode::FAILURE);
+
+        // Transport/tool error MUST remain non-zero even with --report-only
+        let transport_err = ToolResult::err("file missing", json!({}));
+        assert_eq!(
+            evaluate_dfm_exit_code(&transport_err, false),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_dfm_exit_code(&transport_err, true),
+            ExitCode::FAILURE
+        );
+        let ok_false = ToolResult::ok(json!({ "ok": false, "passed": true }));
+        assert_eq!(evaluate_dfm_exit_code(&ok_false, true), ExitCode::FAILURE);
+
+        // Standard and solver exit contracts fail closed on ok!=true or solver failure
+        assert_eq!(
+            evaluate_standard_exit_code(&ToolResult::ok(json!({ "ok": true }))),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            evaluate_standard_exit_code(&ToolResult::ok(json!({ "ok": false }))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_standard_exit_code(&ToolResult::ok(json!({}))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&ToolResult::ok(
+                json!({ "ok": true, "deck_valid": false })
+            )),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&ToolResult::ok(json!({
+                "ok": true,
+                "solve_result": { "converged": false, "exit_code": 0 }
+            }))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&ToolResult::ok(json!({
+                "ok": true,
+                "solve_result": { "converged": true, "exit_code": 2 }
+            }))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&ToolResult::ok(json!({
+                "ok": true,
+                "solve_result": { "converged": true, "exit_code": 0 }
+            }))),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn cli_strict_command_parser_rejects_malformed_and_preserves_legit_forms() {
+        // 1. Unknown / typo / duplicate / missing value / stray positional rejected on dfm
+        for bad in [
+            svec(&["part.hcad", "--bogus-flag"]),
+            svec(&["part.hcad", "--min-wal", "1000"]),
+            svec(&["part.hcad", "--min-wall", "1.5", "--min-wall", "2.0"]),
+            svec(&["part.hcad", "--min-wall=1.5", "--min-wall", "2.0"]),
+            svec(&["part.hcad", "--report-only", "--report-only"]),
+            svec(&["part.hcad", "--report-only=true"]),
+            svec(&["part.hcad", "--min-wall"]),
+            svec(&["part.hcad", "--min-wall="]),
+            svec(&["part.hcad", "--min-wall", "--stock-allow", "2.0"]),
+            svec(&["part.hcad", "--min-wall", "--help"]),
+            svec(&["part.hcad", "extra_positional"]),
+            svec(&["part.hcad", "-x"]),
+            svec(&[]),
+        ] {
+            assert!(
+                parse_command_args(&SPEC_DFM, &bad).is_err(),
+                "expected strict parse error for dfm args {bad:?}"
+            );
+        }
+
+        // 2. Valid negative numeric values & signed sides accepted on fem and direct-edit
+        let fem_ok = match parse_command_args(
+            &SPEC_FEM,
+            &svec(&[
+                "part.hcad",
+                "--fx",
+                "-125.5",
+                "--fy",
+                "-5000",
+                "--fz",
+                "-0.1",
+                "--fixed",
+                "-y",
+                "--load",
+                "+y",
+            ]),
+        )
+        .expect("valid negative numbers on fem")
+        {
+            ParseOutcome::Parsed(p) => p,
+            ParseOutcome::Help => panic!("unexpected Help"),
+        };
+        assert_eq!(fem_ok.f64("--fx").unwrap(), Some(-125.5));
+        assert_eq!(fem_ok.f64("--fy").unwrap(), Some(-5000.0));
+        assert_eq!(fem_ok.f64("--fz").unwrap(), Some(-0.1));
+        assert_eq!(fem_ok.val("--fixed"), Some("-y"));
+        assert_eq!(fem_ok.val("--load"), Some("+y"));
+
+        let de_ok = match parse_command_args(
+            &SPEC_DIRECT_EDIT,
+            &svec(&[
+                "part.hcad",
+                "move_face",
+                "--face",
+                "1",
+                "--offset",
+                "-2.5",
+                "--plane-offset",
+                "-0.1",
+            ]),
+        )
+        .expect("valid negative offset on direct-edit")
+        {
+            ParseOutcome::Parsed(p) => p,
+            ParseOutcome::Help => panic!("unexpected Help"),
+        };
+        assert_eq!(de_ok.f64("--offset").unwrap(), Some(-2.5));
+        assert_eq!(de_ok.f64("--plane-offset").unwrap(), Some(-0.1));
+
+        // 3. Non-finite floats rejected
+        let nan_parsed =
+            match parse_command_args(&SPEC_DFM, &svec(&["part.hcad", "--min-wall", "NaN"]))
+                .expect("NaN parses as token")
+            {
+                ParseOutcome::Parsed(p) => p,
+                ParseOutcome::Help => panic!("unexpected Help"),
+            };
+        assert!(nan_parsed.f64_positive("--min-wall").is_err());
+
+        let inf_parsed =
+            match parse_command_args(&SPEC_DFM, &svec(&["part.hcad", "--min-wall", "inf"]))
+                .expect("inf parses as token")
+            {
+                ParseOutcome::Parsed(p) => p,
+                ParseOutcome::Help => panic!("unexpected Help"),
+            };
+        assert!(inf_parsed.f64_positive("--min-wall").is_err());
+
+        // 4. Repeatable --param works on optimize
+        let opt_ok = match parse_command_args(
+            &SPEC_OPTIMIZE,
+            &svec(&["part.hcad", "tune", "--param", "A=1.5", "--param=B=-2.5"]),
+        )
+        .expect("repeatable --param")
+        {
+            ParseOutcome::Parsed(p) => p,
+            ParseOutcome::Help => panic!("unexpected Help"),
+        };
+        assert_eq!(opt_ok.vals("--param"), &["A=1.5", "B=-2.5"]);
+
+        // 5. Subcommand --help / -h returns Help cleanly (even without positionals)
+        assert!(matches!(
+            parse_command_args(&SPEC_DFM, &svec(&["--help"])),
+            Ok(ParseOutcome::Help)
+        ));
+        assert!(matches!(
+            parse_command_args(&SPEC_DFM, &svec(&["-h"])),
+            Ok(ParseOutcome::Help)
+        ));
+        // But --bogus-flag --help still fails!
+        assert!(parse_command_args(&SPEC_DFM, &svec(&["--bogus-flag", "--help"])).is_err());
     }
 }
