@@ -8,8 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased — Entwicklungsstand Zyklus 15 / v19.21-Kandidat]
 
-> **Status & Versionsabgrenzung:** Isolierter Entwicklungsstand auf Branch `fix/v19-21-workholding-evidence-integrity` (Basis-Commit `333c8d8`, aufbauend auf `main` @ `1fc67a9`). Die Cargo-Paketversion bleibt unverändert **`19.4.0`** (`Cargo.toml` / `Cargo.lock` unverändert); dieser Stand ist **nicht in `main` gemerged, nicht veröffentlicht und besitzt kein Tag oder GitHub Release**. Alle 36 MCP-Tools (`hainbuch-mcp`) bleiben unverändert.
-> **Verifikationsstand (nur lokal auf macOS ARM64):** `HAINBUCH_REQUIRE_GMSH=1 HAINBUCH_REQUIRE_CCX=1 HAINBUCH_REQUIRE_NIST=1 cargo test --release --workspace` ergab im 10-Thread-Erstlauf `1.085 / 1.086` (`bench52` `1.202,8 ms` vs. `< 1.000 ms` unter paralleler `g_occt_kernel_mutex`-Last) und nach sauberem seriellem `engineering_benchmarks`-Lauf (`-- --test-threads=1`: `56/56` in `529,13 s`) kombiniert **`1.086 passed; 0 failed; 1 ignored`** (`0` CCX-Skips, `0` NIST-Skips) plus separatem 1.000-Schritte-RefPlane-Nightly-Fuzz **`1/1 PASS` (`36,16 s`)**; **`0` gehostete GitHub-CI-Check-Runs** auf `333c8d8` — Details und Grenzen in [docs/CROSS_PLATFORM_CI_STATUS.md](docs/CROSS_PLATFORM_CI_STATUS.md).
+> **Status & Versionsabgrenzung:**
+> - **Letzter veröffentlichter GitHub-Release (`GET /releases/latest`):** **`v19.2.1`** (`2026-12-24`).
+> - **Annotierter Git-Tag & Cargo-Paketversion auf `main`:** Tag **`v19.4.0`** auf `main @ 1fc67a9`, Cargo-Paketversion **`19.4.0`** (`Cargo.toml` / `Cargo.lock` unverändert `19.4.0`; **kein veröffentlichtes GitHub-Release**).
+> - **Aktueller Entwicklungsstand (Kandidaten-Branch):** Zyklus 15 (**`v19.21`-Kandidat** auf isoliertem Branch `fix/v19-21-workholding-evidence-integrity`, Basis-Commit `333c8d8`; **unveröffentlicht / nicht auf `main` gemerged, kein Tag oder GitHub-Release**). Alle 36 MCP-Tools (`hainbuch-mcp`) bleiben unverändert.
+> - **Verifikationsstand (nur lokal auf macOS ARM64):** `HAINBUCH_REQUIRE_GMSH=1 HAINBUCH_REQUIRE_CCX=1 HAINBUCH_REQUIRE_NIST=1 cargo test --release --workspace` ergab im 10-Thread-Erstlauf `1.085 / 1.086` (`bench52` `1.202,8 ms` vs. `< 1.000 ms` unter paralleler `g_occt_kernel_mutex`-Last), im 10-Thread-`engineering_benchmarks`-Rerun `55 / 56` (`bench55` Fillet `15.103,68 ms` vs. `< 4.000 ms`) und nach sauberem seriellem `engineering_benchmarks`-Lauf (`-- --test-threads=1`: `56/56` in `529,13 s`) kombiniert **`1.086 passed; 0 failed; 1 ignored`** (`0` CCX-Skips, `0` NIST-Skips) plus separatem 1.000-Schritte-RefPlane-Nightly-Fuzz **`1/1 PASS` (`36,16 s`)** — die parallelen 10-Thread-Mutex-Ausreißer bleiben dabei **ausdrücklich offen** (nicht durch den seriellen Lauf behoben); **`0` gehostete GitHub-CI-Check-Runs** auf `333c8d8` — Details und Grenzen in [docs/CROSS_PLATFORM_CI_STATUS.md](docs/CROSS_PLATFORM_CI_STATUS.md).
 
 ### Vorlaufende Präzisions-, FEM-Binding- & Baugruppen-BVH-Härtung (`1fc67a9..b3faaf8`)
 - **Durchgängiges `f64`-Picking & Sichtbarkeit (`591d39e`, `bb95640`, [PRECISION_BUDGET.md](docs/PRECISION_BUDGET.md)):** End-to-End-`f64`-Picking für Flächen, Kanten, Arbeitsebenen, Marquee, Messen, Bohrungen & Schnitte; perspektivkorrekte `f64`-Kanteninterpolation, Near-Plane-Clipping, direkte BVH-Sichtbarkeit und getrennte `RayPick`-Provenienz.
@@ -37,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ---
 
 ## [v19.4.0] - 2026-12-24
+
+> **Release-Hinweis:** Annotierter Git-Tag `v19.4.0` & Cargo-Paketversion `19.4.0` auf `main @ 1fc67a9` (**kein veröffentlichtes GitHub-Release**; letzter veröffentlichter GitHub-Release gemäß `GET /releases/latest` ist `v19.2.1` vom `2026-12-24`).
 
 ### Neu & Gehärtet in v19.4.0 — Durchgängige Floating-Origin-Mesh-Architektur, kryptografische DAkkS-/ISO-17025-Laborsignaturen, `FemIntegrityCertificate` + FEM-Evidenzanbindung, komplexe Multi-Feature-TNP-Reparatur, 64-Feature-/2.000-Teile-Benchmarks & Kern-Modularisierung (`val28`, `bench56`, unverändert 36 MCP-Tools)
 - **P1 — Kryptografische Labor-Authentizität & Rückführbarkeit von Kalibrierzertifikaten** ([calibration.rs](crates/hainbuch-core/src/evidence/calibration.rs), [policy.rs](crates/hainbuch-core/src/evidence/policy.rs), [mod.rs](crates/hainbuch-core/src/evidence/mod.rs), [optimize.rs](crates/hainbuch-app/src/workspaces/optimize.rs)):
@@ -77,6 +82,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ---
 
 ## [v19.2.1] - 2026-12-24
+
+> **Release-Hinweis:** Letzter veröffentlichter GitHub-Release (`GET /releases/latest`, `2026-12-24`).
 
 ### Behoben & Gehärtet in v19.2.1 — Evidence-HMAC-/Stale-Geometry-/History-Härtung, CommandEngine-/STEP-/Job-Fail-Closed-Schranken, deterministisches Gmsh/CalculiX & ToleranceScan-Sicherheit sowie Floating-Origin-Kamera-Präzision (`val26`, `bench54`, unverändert 36 MCP-Tools)
 - **P0/P1 — Evidence Graph Kryptografie, `geometry_stale`-Gate & Prüfhistorie** ([evidence.rs](crates/hainbuch-core/src/evidence.rs)):

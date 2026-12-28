@@ -7,8 +7,9 @@
 Cross-platform parametric 3D mechanical CAD application built in **Rust** + **OpenCASCADE Technology (OCCT)** + **`wgpu` / `egui`** (native **Metal** on macOS, **DirectX 12 / Vulkan** on Windows, **Vulkan** on Linux), featuring a standalone native Desktop CAD GUI (`hainbuch-app`), an offline localhost Web CAD client (`hainbuch-web`), and an optional AI-agent automation layer (`hainbuch-mcp` with **36 MCP tools** & `hainbuch-cli`).
 
 > **Development Status & Release Distinction:**
-> - **Released / Cargo Package Version (`main` @ `1fc67a9`):** **`v19.4.0`** (`Cargo.toml` unchanged at `19.4.0`).
-> - **Current Branch (`fix/v19-21-workholding-evidence-integrity` @ `333c8d8`):** **Entwicklungsstand Zyklus 15 (`v19.21`-Kandidat)** — isolated pre-release candidate branch spanning 15 hardening cycles (`591d39e..333c8d8`), **not merged to `main`, not published, and without a release tag or GitHub Release**.
+> - **Latest Published GitHub Release (`GET /releases/latest`):** **`v19.2.1`** (`2026-12-24`).
+> - **Annotated Git Tag & Cargo Package Version on `main`:** Tag **`v19.4.0`** on `main @ 1fc67a9`, Cargo package version **`19.4.0`** (`Cargo.toml` unchanged at `19.4.0`; **no published GitHub Release**).
+> - **Current Development State (Candidate Branch `fix/v19-21-workholding-evidence-integrity` @ `333c8d8`):** **Cycle 15 (`v19.21` candidate / Entwicklungsstand Zyklus 15)** — isolated pre-release candidate branch spanning 15 hardening cycles (`591d39e..333c8d8`), **unreleased / not merged to `main`, and without a release tag or GitHub Release**.
 > - **Companion CAM Repository:** For standalone dedicated CAM workflows, see **[hainbuch-cam](https://github.com/server-elo/hainbuch-cam)**.
 
 ---
@@ -38,6 +39,7 @@ All numbers below come directly from the locally executed Cycle 15 verification 
   - Default 10-thread `engineering_benchmarks` rerun: **`55 / 56`** (`bench52` PASS; `bench55` Fillet hit `15,103.68 ms` vs. `< 4,000 ms` while queued behind concurrent OCCT benchmarks on `g_occt_kernel_mutex`).
   - Solo read-only diagnostics (`--exact --nocapture`, zero threshold edits): `bench52` **PASS (`0.04 s`)**, `bench55` **PASS (`1.85 s`, Fillet `4.71 ms`, Tet10 Conformal FEM `149.00 ms`)**.
   - Single clean serialized `engineering_benchmarks` rerun (`-- --test-threads=1`): **`56 / 56 PASS` (`529.13 s`)** -> combined verified workspace total **`1,086 passed; 0 failed; 1 ignored`** (`0` CCX skips, `0` NIST skips).
+  - **Open Parallel Mutex-Contention Finding (Explicitly Unresolved):** The Cycle 15 default 10-thread parallel `engineering_benchmarks` latency outliers (`bench52` `1,202.8 ms` vs. `< 1,000 ms`, `bench55` Fillet `15,103.68 ms` vs. `< 4,000 ms`) remain **explicitly open** under parallel `g_occt_kernel_mutex` contention — serial `--test-threads=1` verification isolates the benchmark timings without modifying any threshold and does **not** claim parallel mutex contention is fixed.
   - Separate 1,000-step `RefPlane` nightly fuzz (`qlab_nightly_1000_boolean_and_undo_redo_fuzz`): **`1 / 1 PASS` (`36.16 s`)**.
 - **Hosted GitHub CI & Cross-Platform Status:** **`0` hosted GitHub CI check-runs** have executed on `333c8d8`. Verification is **local macOS ARM64 ONLY**; hosted Linux (`ubuntu-latest`), hosted macOS (`macos-15`), and native Windows (`windows-latest`) CI runtime runs remain open (Windows `.hcproj`/file-I/O rollback paths are deterministically fault-injected on macOS rather than executed natively on Windows).
 - **UI Verification Separation:** Headless multi-frame `egui::Context::run` widget/E2E tests (`hainbuch-app` `212 / 212 PASS`) deterministically exercise UI state machines, focus/drag/keyboard logic, worker polling, and persistence, whereas the read-only native macOS release binary launch check confirms startup and panic-free survival only — **interactive OS-level GUI click/typing/dialog automation and live Metal/DirectX/Vulkan compositor verification remain open**.
@@ -48,7 +50,7 @@ All numbers below come directly from the locally executed Cycle 15 verification 
 
 ---
 
-## What's New in v19.4.0 (Released Cargo Package Baseline — `main` @ `1fc67a9`)
+## What's New in v19.4.0 (Annotated Git Tag & Cargo Package Baseline — `main` @ `1fc67a9`, No Published GitHub Release)
 - **P1 — Cryptographic Laboratory Authenticity & Traceability (`evidence/calibration.rs`, `evidence/policy.rs`, `evidence/mod.rs`, `optimize.rs`)**: Added `TrustedCalibrationLab`, `TrustedCalibrationLabRegistry` (with key registration & revocation), `CalibrationVerificationTier::{SelfDeclared, AccreditedLabSigned}`, `PhysicalCalibrationCertificate::sign_as_laboratory()` / `verify_laboratory_signature()` binding ISO/IEC 17025 / DAkkS accreditation metadata + external 64-hex `raw_certificate_sha256` via RFC 2104 HMAC-SHA256, and `ValidationPolicy::accredited_lab_signed_release()` (`evaluate_policy_with_registries` / `evaluate_release_with_registries`).
 - **P1 — Sealed `FemIntegrityCertificate` & `NODE_STRUCTURAL_FEM` Evidence Integration (`fem.rs`, `evidence/compute.rs`, `evidence/mod.rs`)**: Automatically seals every `run_fem_analysis` / `run_fem_analysis_with_tnp` result with `FemIntegrityCertificate` (engine + OCCT version, input geometry SHA-256, BC/TNP provenance SHA-256, full nodal displacement/stress field SHA-256, and canonical 6-DOF equilibrium/scalar digest) verified via `FemResult::verify_integrity()`, and attaches verified FEM results to `EngineeringEvidenceGraph` via `attach_fem_evidence()` with automatic staleness propagation on geometry/material edits and `FEM_INTEGRITY_INVALID` / `require_verified_fem` policy gates.
 - **P2 — True End-to-End Floating-Origin Mesh Architecture (`occt_bridge.cpp`, `hainbuch-kernel`, `assembly.rs`, `renderer.rs`, `render.rs`)**: Computes the exact `f64` bounding-box anchor `origin_offset_mm` in C++ `tessellate_shape` BEFORE converting OCCT `gp_Pnt` vertices and edge polylines to `f32`, storing lossless `local_positions` & `local_edge_positions` on `RenderMesh` (propagated across assembly pose transforms, `wgpu` instanced/edge upload, and headless `render.rs`) — preserving `1 µm` features within `< 0.01 µm` even at `750,000+ mm` world coordinates where raw `f32` loses `62.5 µm`.
@@ -337,8 +339,8 @@ cargo run --release -p hainbuch-app
 - **[Precision Budget](docs/PRECISION_BUDGET.md)**, **[FEM Model Binding](docs/FEM_MODEL_BINDING_AND_BENCH19.md)**, **[Assembly BVH Benchmark](docs/ASSEMBLY_BVH_PRECISION_AND_2K_BENCHMARK.md)** & **[NIST FTC-07 STEP Audit](docs/NIST_FTC07_STEP_INTEROP_AUDIT.md)** — Core numerical, geometry, and interoperability specifications
 - **[Examples](examples/README.md)** — Ready-to-open local parametric `.hcad`/`.hcasm` models (no official OEM CAD drawings or native OEM STEP files included)
 - **[AGENTS.md](AGENTS.md)** & **[AI-Agent Integration Guide](docs/AI_AGENT_GUIDE.md)** — Setup and reference for all **36 MCP tools** (`hainbuch-mcp`) and `hainbuch-cli`
-- **[Development Roadmap](docs/ROADMAP.md)** — Milestone history from Phase 1 through `v19.4.0`, Cycle 15 (`v19.21` candidate), and next pure-CAD focus
-- **[Changelog](CHANGELOG.md)** — Unreleased Cycle 1–15 commit record plus detailed release notes per version (`v19.4.0` and earlier)
+- **[Development Roadmap](docs/ROADMAP.md)** — Milestone history from Phase 1 through published GitHub Release `v19.2.1`, annotated `main` tag `v19.4.0`, Cycle 15 (`v19.21` candidate), and next pure-CAD focus
+- **[Changelog](CHANGELOG.md)** — Unreleased Cycle 1–15 commit record plus detailed entries for `v19.4.0` (annotated `main` tag / Cargo `19.4.0`, no published GitHub Release), latest published GitHub Release `v19.2.1`, and earlier versions
 - **[Hainbuch CAM](https://github.com/server-elo/hainbuch-cam)** — Standalone companion CAM repository
 - **[Contributing](CONTRIBUTING.md)** & **[Security Policy](SECURITY.md)** — Build checks, engineering invariants, and vulnerability disclosure
 

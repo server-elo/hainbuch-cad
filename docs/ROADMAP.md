@@ -1,6 +1,10 @@
 # Hainbuch CAD – Entwicklungs-Roadmap
 
-> **Aktueller Versions- & Branch-Status:** Veröffentlichte / Cargo-Paketversion auf `main` (`1fc67a9`): **`v19.4.0`** (`Cargo.toml` unverändert `19.4.0`). Aktueller isolierter Entwicklungsstand: **Zyklus 15 (`v19.21`-Kandidat auf Branch `fix/v19-21-workholding-evidence-integrity` @ `333c8d8`; nicht gemerged, nicht veröffentlicht, kein Tag oder Release)**. Vollständiger Verifikations- und CI-Stand in [CROSS_PLATFORM_CI_STATUS.md](CROSS_PLATFORM_CI_STATUS.md).
+> **Aktueller Versions- & Branch-Status:**
+> - **Letzter veröffentlichter GitHub-Release (`GET /releases/latest`):** **`v19.2.1`** (`2026-12-24`).
+> - **Annotierter Git-Tag & Cargo-Paketversion auf `main`:** Tag **`v19.4.0`** auf `main @ 1fc67a9`, Cargo-Paketversion **`19.4.0`** (`Cargo.toml` unverändert `19.4.0`, **kein veröffentlichtes GitHub-Release**).
+> - **Aktueller Entwicklungsstand (Kandidaten-Branch):** **Zyklus 15 (`v19.21`-Kandidat auf isoliertem Branch `fix/v19-21-workholding-evidence-integrity` @ `333c8d8`; unveröffentlicht / nicht auf `main` gemerged, kein Tag oder GitHub-Release)**.
+> - Vollständiger Verifikations- und CI-Stand in [CROSS_PLATFORM_CI_STATUS.md](CROSS_PLATFORM_CI_STATUS.md).
 
 Dieses Dokument beschreibt den strukturierten Ausbauplan von **Hainbuch CAD** hin zu einem verlässlichen, nativen mechanischen 3D-CAD-System – konsequent aufbauend auf dem nativen Rust-, OpenCASCADE-, `hainbuch-sketch`- und Desktop-/Web-/KI-Agenten-Kern.
 
@@ -383,17 +387,17 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
 
 ---
 
-## Releases 19.1.0 – 19.4.0 – Veröffentlichte Cargo-Basis (`main` @ `1fc67a9`, unverändert 36 MCP-Tools) *(Umgesetzt)*
+## Versionen 19.1.0 – 19.4.0 – GitHub-Release `v19.2.1` & annotierte `main`-Basis `v19.4.0` (`main` @ `1fc67a9`, Cargo `19.4.0`, unverändert 36 MCP-Tools) *(Umgesetzt)*
 
 - **Releases 19.1.0 & 19.1.1 (`val23`/`val24`, `bench51`/`bench52`):** Check-Before-Write-Fuel-Invarianten, hierarchische Subtask-Fuel-Abrechnung, verpflichtende `RepairProvenance`, gemeinsame 7-Kriterien-`GeometryVerificationPolicy`, speichersicherer Owning-`shared_ptr`-TLS-OCCT-Abbruch (`Message_ProgressIndicator` + `recursive_timed_mutex` + ASan/UBSan-CI-Harness) und zyklusgeschützte Fail-Closed-STEP-Einheitenauflösung.
-- **Releases 19.2.0 & 19.2.1 (`val25`/`val26`, `bench53`/`bench54`):** Ganzheitlicher 6-Crate-Deep-Bug-Sweep (Kuhn-Munkres-Bipartite-Härtung, atomares `StagedCacheCommit`, STEP-SI-Präfix-Potenzen, orthogonales `SparseGivensQr`, Desktop-Gizmo-/Web-/MCP-Parität) sowie Evidence-HMAC-Map-Key-Bindung, lückenlose `geometry_stale`-Release-Gates, deterministisches Gmsh/CalculiX und Floating-Origin-Kamera-Endlichkeitsgrenzen.
-- **Releases 19.3.0 & 19.4.0 (`val27`/`val28`, `bench55`/`bench56`):** Rückführbare Prüfstand-Kalibrierzertifikate + kryptografische DAkkS-/ISO-17025-Laborsignaturen, getrennte Modell- vs. Messunsicherheit (GUM RSS), Live-OCCT-Versionsbindung, transaktionale `ExactOne`-TNP-Reparatur, versiegelte `FemIntegrityCertificate` + `NODE_STRUCTURAL_FEM`-Anbindung, durchgängige Floating-Origin-Mesh-Architektur ab C++-Tessellierung (`origin_offset_mm`, `PRECISION_BUDGET.md`), 64-Feature-/2.000-Teile-Benchmarks und Core-Modularisierung (`document/`, `evidence/`).
+- **Releases 19.2.0 & 19.2.1 *(letzter veröffentlichter GitHub-Release `v19.2.1`, `2026-12-24`)* (`val25`/`val26`, `bench53`/`bench54`):** Ganzheitlicher 6-Crate-Deep-Bug-Sweep (Kuhn-Munkres-Bipartite-Härtung, atomares `StagedCacheCommit`, STEP-SI-Präfix-Potenzen, orthogonales `SparseGivensQr`, Desktop-Gizmo-/Web-/MCP-Parität) sowie Evidence-HMAC-Map-Key-Bindung, lückenlose `geometry_stale`-Release-Gates, deterministisches Gmsh/CalculiX und Floating-Origin-Kamera-Endlichkeitsgrenzen.
+- **Versionen 19.3.0 & 19.4.0 *(annotierter Git-Tag `v19.4.0` & Cargo-Paketversion `19.4.0` auf `main` @ `1fc67a9`; kein veröffentlichtes GitHub-Release für `v19.4.0`)* (`val27`/`val28`, `bench55`/`bench56`):** Rückführbare Prüfstand-Kalibrierzertifikate + kryptografische DAkkS-/ISO-17025-Laborsignaturen, getrennte Modell- vs. Messunsicherheit (GUM RSS), Live-OCCT-Versionsbindung, transaktionale `ExactOne`-TNP-Reparatur, versiegelte `FemIntegrityCertificate` + `NODE_STRUCTURAL_FEM`-Anbindung, durchgängige Floating-Origin-Mesh-Architektur ab C++-Tessellierung (`origin_offset_mm`, `PRECISION_BUDGET.md`), 64-Feature-/2.000-Teile-Benchmarks und Core-Modularisierung (`document/`, `evidence/`).
 
 ---
 
 ## Entwicklungsstand Zyklen 1 – 15 (`v19.21`-Kandidat — unveröffentlicht auf Branch `fix/v19-21-workholding-evidence-integrity` @ `333c8d8`) *(Isolierter Entwicklungsstand, nicht gemerged / kein Tag oder Release)*
 
-Aufbauend auf `v19.4.0` (`main` @ `1fc67a9`, Cargo-Paketversion unverändert `19.4.0`) wurden in 15 isolierten Entwicklungszyklen (`591d39e..333c8d8`; vollständige Commit-Liste in [CHANGELOG.md](../CHANGELOG.md)) folgende Kernbereiche gehärtet:
+Aufbauend auf dem annotierten Git-Tag `v19.4.0` (`main` @ `1fc67a9`, Cargo-Paketversion unverändert `19.4.0`, kein veröffentlichtes GitHub-Release; letzter veröffentlichter GitHub-Release: `v19.2.1` vom `2026-12-24`) wurden in 15 isolierten Entwicklungszyklen (`591d39e..333c8d8`; vollständige Commit-Liste in [CHANGELOG.md](../CHANGELOG.md)) folgende Kernbereiche gehärtet:
 
 - **Präzision, Picking & Großbaugruppen (`591d39e`, `bb95640`, `b3faaf8`, Zyklen 3, 5, 6, 10):** Durchgängiges `f64`-Picking mit Perspektivkorrektur & BVH-Sichtbarkeit, zweistufige `f64`-`AssemblyBvh` (BLAS+TLAS, [ASSEMBLY_BVH_PRECISION_AND_2K_BENCHMARK.md](ASSEMBLY_BVH_PRECISION_AND_2K_BENCHMARK.md)), `MateStatus::PartiallyRedundant` + spaltenpivotisierte `SparseGivensQr` + SplitMix64-Nullraum-Proben, 64×-RSS-Reduktion durch `PartInternPool`/`CompactAssemblySnapshot` ([LARGE_ASSEMBLY_STRESS_AUDIT_CYCLE10.md](LARGE_ASSEMBLY_STRESS_AUDIT_CYCLE10.md)) und exakte `f64`-`FaceSignature`/`EdgeSignature`.
 - **FEM-Bindung, Solver-Skalierung & Kontakt-/Schraubenphysik (`7e0b1f6`, `8d44f25`, Zyklen 1, 2b, 4, 5, 6, 7, 8, 9):** Schema-v3-`FemIntegrityCertificate` mit unveränderlichem `FemSolveSnapshot`, supernodalem `LL^T`-Cholesky (`> 3.600` DOFs), kubischer Bernstein-Bézier-Tet10-Jacobi-Zertifizierung, B31-Schraubenlast-Vertrag (`ExactLoadWithinPlacementTolerance`), inkrementellem Coulomb-Kontakt & Same-Mesh-Cross-Verification gegen Live-CalculiX `ccx_2.23` ([FEM_MODEL_BINDING_AND_BENCH19.md](FEM_MODEL_BINDING_AND_BENCH19.md)).

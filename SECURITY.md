@@ -2,13 +2,18 @@
 
 ## Supported Versions
 
-Security fixes and stability updates are provided for the latest minor release series:
+Security fixes and stability updates are provided for the latest minor release series. Current factual version status:
 
-| Version | Supported |
+- **Latest published GitHub Release (`GET /releases/latest`):** `v19.2.1` (`2026-12-24`)
+- **Annotated Git tag & Cargo package version on `main`:** Tag `v19.4.0` on `main @ 1fc67a9`, Cargo package version `19.4.0` (no published GitHub Release)
+- **Current development state (candidate branch):** Cycle 15 (`v19.21` candidate on isolated branch `fix/v19-21-workholding-evidence-integrity`, unreleased / not merged to `main`)
+
+| Version / State | Status |
 | --- | --- |
-| `19.4.x` (Cargo package version on `main`) | Yes |
-| Isolated pre-release development branches (e.g. `fix/v19-21-workholding-evidence-integrity`) | Development candidate only (unreleased) |
-| `< 19.4.0` | No (please upgrade to `19.4.x`) |
+| `v19.2.1` (`2026-12-24`) | Latest published GitHub Release (`GET /releases/latest`) |
+| `19.4.0` (annotated Git tag `v19.4.0` & Cargo package version on `main @ 1fc67a9`) | Current `main` Cargo baseline (no published GitHub Release) |
+| Isolated pre-release development branches (e.g. `fix/v19-21-workholding-evidence-integrity`) | Development candidate only (unreleased, not merged to `main`) |
+| `< v19.2.1` | Not supported |
 
 ## Reporting a Vulnerability
 
