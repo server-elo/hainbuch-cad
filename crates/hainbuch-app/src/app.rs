@@ -116,6 +116,9 @@ pub struct HainbuchCadApp {
     workholding_job_generation: u64,
     in_flight_workholding_job: Option<InFlightWorkholdingJob>,
     last_workholding_identity_sha256: Option<String>,
+    in_flight_motion_job: Option<InFlightMotionJob>,
+    last_motion_asm_doc_gen: u64,
+    last_motion_asm_revision: u64,
     live_sync: LiveSyncBridge,
     last_published_mesh_rev: u64,
     last_published_asm_rev: u64,
@@ -219,6 +222,15 @@ struct InFlightWorkholdingJob {
     generation: u64,
     doc_name: String,
     identity: WorkholdingRunIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightMotionJob {
+    generation: u64,
+    assembly_name: String,
+    doc_generation: u64,
+    config: hainbuch_core::assembly::MotionStudyConfig,
+    identity: hainbuch_core::assembly::MotionStudyRequestIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +459,7 @@ impl HainbuchCadApp {
             (RibbonTab::Features, CenterMode::Viewport3D)
         };
         let last_published_asm_rev = workspaces.assembly.revision;
+        let last_motion_asm_doc_gen = workspaces.assembly.doc_generation();
         let live_sync = LiveSyncBridge::start(sync_path, cc.egui_ctx.clone(), initial_seq);
         if !initial_from_mcp {
             live_sync.publish_gui("gui_init", &ctrl.doc);
@@ -513,6 +526,9 @@ impl HainbuchCadApp {
             workholding_job_generation: 0,
             in_flight_workholding_job: None,
             last_workholding_identity_sha256: None,
+            in_flight_motion_job: None,
+            last_motion_asm_doc_gen,
+            last_motion_asm_revision: last_published_asm_rev,
             live_sync,
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -562,6 +578,7 @@ impl HainbuchCadApp {
         let mut dimxpert = DimXpertState::default();
         dimxpert.sync_from_part_doc(&ctrl.doc);
         let last_published_asm_rev = workspaces.assembly.revision;
+        let last_motion_asm_doc_gen = workspaces.assembly.doc_generation();
         let start_plane_pick = ctrl.doc.features.is_empty();
         Self {
             ctrl,
@@ -628,6 +645,9 @@ impl HainbuchCadApp {
             workholding_job_generation: 0,
             in_flight_workholding_job: None,
             last_workholding_identity_sha256: None,
+            in_flight_motion_job: None,
+            last_motion_asm_doc_gen,
+            last_motion_asm_revision: last_published_asm_rev,
             live_sync: LiveSyncBridge::noop_for_test(),
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -727,6 +747,9 @@ impl HainbuchCadApp {
         self.workholding_job_generation = self.workholding_job_generation.wrapping_add(1).max(1);
         self.in_flight_workholding_job = None;
         self.last_workholding_identity_sha256 = None;
+        let _ = self.workspaces.assembly.bump_motion_generation();
+        self.in_flight_motion_job = None;
+        self.workspaces.assembly.motion_job_running = false;
         self.worker.cancel_current();
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
@@ -772,6 +795,10 @@ impl HainbuchCadApp {
             .load_assembly(hainbuch_core::assembly::AssemblyDocument::empty(
                 "Baugruppe",
             ));
+        self.bump_motion_job_generation_and_cancel_if_active(
+            "Bewegungsstudie beim Dokumentwechsel zurueckgesetzt.",
+        );
+        let _ = self.workspaces.assembly.sync_motion_freshness();
         self.last_published_asm_rev = self.workspaces.assembly.revision;
         self.dimxpert = DimXpertState::default();
         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
@@ -994,6 +1021,44 @@ impl HainbuchCadApp {
         } else if self.workspaces.optimize.workholding_job_running {
             self.workspaces.optimize.workholding_job_running = false;
         }
+    }
+
+    fn bump_motion_job_generation_and_cancel_if_active(&mut self, notice: &str) {
+        let _ = self.workspaces.assembly.bump_motion_generation();
+        if self.in_flight_motion_job.take().is_some() {
+            self.worker.cancel_current();
+            self.workspaces.assembly.mark_motion_study_cancelled(notice);
+        } else if self.workspaces.assembly.motion_job_running {
+            self.workspaces.assembly.motion_job_running = false;
+        }
+        self.last_motion_asm_doc_gen = self.workspaces.assembly.doc_generation();
+        self.last_motion_asm_revision = self.workspaces.assembly.revision;
+    }
+
+    /// Evaluates Frame-0 motion-study freshness against the live assembly & study inputs and
+    /// immediately bumps generation + cancels any superseded in-flight motion job on drift.
+    pub(crate) fn sync_motion_study_freshness(&mut self) -> bool {
+        let drifted = self.workspaces.assembly.sync_motion_freshness();
+        let live_identity = self.workspaces.assembly.compute_live_motion_identity();
+        let cur_doc_gen = self.workspaces.assembly.doc_generation();
+        let cur_rev = self.workspaces.assembly.revision;
+        let in_flight_drifted = self.in_flight_motion_job.as_ref().is_some_and(|job| {
+            live_identity.as_ref() != Some(&job.identity)
+                || job.assembly_name != self.workspaces.assembly.assembly.name
+                || job.doc_generation != cur_doc_gen
+        });
+        let asm_mutated_while_running = self.in_flight_motion_job.is_some()
+            && (cur_doc_gen != self.last_motion_asm_doc_gen
+                || cur_rev != self.last_motion_asm_revision);
+        if in_flight_drifted || asm_mutated_while_running {
+            self.bump_motion_job_generation_and_cancel_if_active(
+                "Hintergrund-Bewegungsstudie wegen Aenderung an Baugruppe oder Parametern abgebrochen.",
+            );
+        } else {
+            self.last_motion_asm_doc_gen = cur_doc_gen;
+            self.last_motion_asm_revision = cur_rev;
+        }
+        drifted || in_flight_drifted || asm_mutated_while_running
     }
 
     /// Evaluates live Frame-0 freshness for BOTH the active document's Evidence Graph and the
@@ -3052,6 +3117,402 @@ impl HainbuchCadApp {
         Ok(())
     }
 
+    /// Submits a non-blocking background kinematic motion study stamped with a monotonic
+    /// `motion_job_generation` and exact [`MotionStudyRequestIdentity`].
+    pub(crate) fn submit_async_motion_study(
+        &mut self,
+        config: hainbuch_core::assembly::MotionStudyConfig,
+        identity: hainbuch_core::assembly::MotionStudyRequestIdentity,
+    ) -> Result<u64, String> {
+        let _ = self.workspaces.assembly.sync_motion_freshness();
+        let live_id = self.workspaces.assembly.compute_live_motion_identity();
+        if live_id.as_ref() != Some(&identity) {
+            let msg =
+                "Bewegungsstudie-Start blockiert: Eingaben oder Baugruppe weichen vom Live-Zustand ab."
+                    .to_string();
+            self.workspaces.assembly.motion_last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let next_gen = self.workspaces.assembly.bump_motion_generation();
+        let assembly_snapshot = self.workspaces.assembly.assembly.clone();
+        match self.worker.submit_motion_study(
+            assembly_snapshot,
+            next_gen,
+            identity.clone(),
+            config.clone(),
+        ) {
+            Ok(()) => {
+                let cur_doc_gen = self.workspaces.assembly.doc_generation();
+                self.last_motion_asm_doc_gen = cur_doc_gen;
+                self.last_motion_asm_revision = self.workspaces.assembly.revision;
+                self.in_flight_motion_job = Some(InFlightMotionJob {
+                    generation: next_gen,
+                    assembly_name: self.workspaces.assembly.assembly.name.clone(),
+                    doc_generation: cur_doc_gen,
+                    config,
+                    identity,
+                });
+                self.workspaces.assembly.motion_job_running = true;
+                self.workspaces.assembly.motion_last_error = None;
+                self.workspaces.assembly.motion_last_discarded_notice = None;
+                self.status_toast = format!(
+                    "Kinematik-Bewegungsstudie (Gen #{next_gen}) im Hintergrund gestartet..."
+                );
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.workspaces.assembly.motion_job_running = false;
+                self.workspaces.assembly.motion_last_error = Some(e.clone());
+                self.status_toast = format!("Bewegungsstudie-Startfehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_async_motion_study_with_test_gate(
+        &mut self,
+        config: hainbuch_core::assembly::MotionStudyConfig,
+        identity: hainbuch_core::assembly::MotionStudyRequestIdentity,
+        gate: crate::document::worker::MotionJobTestGate,
+    ) -> Result<u64, String> {
+        let _ = self.workspaces.assembly.sync_motion_freshness();
+        let live_id = self.workspaces.assembly.compute_live_motion_identity();
+        if live_id.as_ref() != Some(&identity) {
+            let msg =
+                "Bewegungsstudie-Start blockiert: Eingaben oder Baugruppe weichen vom Live-Zustand ab."
+                    .to_string();
+            self.workspaces.assembly.motion_last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let next_gen = self.workspaces.assembly.bump_motion_generation();
+        let assembly_snapshot = self.workspaces.assembly.assembly.clone();
+        match self.worker.submit_motion_study_with_test_gate(
+            assembly_snapshot,
+            next_gen,
+            identity.clone(),
+            config.clone(),
+            gate,
+        ) {
+            Ok(()) => {
+                let cur_doc_gen = self.workspaces.assembly.doc_generation();
+                self.last_motion_asm_doc_gen = cur_doc_gen;
+                self.last_motion_asm_revision = self.workspaces.assembly.revision;
+                self.in_flight_motion_job = Some(InFlightMotionJob {
+                    generation: next_gen,
+                    assembly_name: self.workspaces.assembly.assembly.name.clone(),
+                    doc_generation: cur_doc_gen,
+                    config,
+                    identity,
+                });
+                self.workspaces.assembly.motion_job_running = true;
+                self.workspaces.assembly.motion_last_error = None;
+                self.workspaces.assembly.motion_last_discarded_notice = None;
+                self.status_toast = format!(
+                    "Kinematik-Bewegungsstudie (Gen #{next_gen}) im Hintergrund gestartet..."
+                );
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.workspaces.assembly.motion_job_running = false;
+                self.workspaces.assembly.motion_last_error = Some(e.clone());
+                self.status_toast = format!("Bewegungsstudie-Startfehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Cancels an active background motion study immediately without blocking the UI thread or
+    /// modifying assembly geometry / Undo history, recording an honest `Cancelled` state.
+    pub(crate) fn cancel_async_motion_study(&mut self) {
+        let _ = self.workspaces.assembly.bump_motion_generation();
+        let cancelled_job = self.in_flight_motion_job.take();
+        if cancelled_job.is_some() || self.workspaces.assembly.motion_job_running {
+            self.worker.cancel_current();
+        }
+        if let Some(job) = cancelled_job {
+            let comp_name = job
+                .config
+                .target_component_id
+                .and_then(|cid| {
+                    self.workspaces
+                        .assembly
+                        .assembly
+                        .components
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.name.clone())
+                })
+                .unwrap_or_else(|| job.config.target_component_selector.clone());
+            let cancelled_report = hainbuch_core::assembly::MotionStudyReport {
+                component_id: job
+                    .config
+                    .target_component_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| job.config.target_component_selector.clone()),
+                component_name: comp_name,
+                kind: job.config.kind,
+                start_val: job.config.start_val,
+                end_val: job.config.end_val,
+                steps: job.config.steps,
+                frames: Vec::new(),
+                any_collision: false,
+                first_collision_value: None,
+                overall_min_clearance_mm: None,
+                elapsed_ms: 0.0,
+                warnings: Vec::new(),
+                status: hainbuch_core::assembly::MotionStudyStatus::Cancelled,
+                coverage_mode: job.config.coverage_mode,
+                resolved_component_id: job.config.target_component_id,
+                target_leaf_path: job.identity.target_leaf_path.clone(),
+                request_identity: Some(job.identity.clone()),
+                valid_frame_count: 0,
+                invalid_frame_count: 0,
+                adaptive_eval_count: 0,
+                certified_interval_count: 0,
+                uncertified_interval_count: 0,
+                first_collision_detail: None,
+                coverage_summary_de: "Bewegungsstudie durch Benutzer abgebrochen.".to_string(),
+                unverified_reasons: vec![
+                    "Bewegungsstudie durch Benutzer abgebrochen (keine Verifikation abgeschlossen)."
+                        .to_string(),
+                ],
+                timing: hainbuch_core::assembly::MotionTimingBreakdown::default(),
+            };
+            self.workspaces
+                .assembly
+                .install_motion_study_report(cancelled_report, job.identity);
+        }
+        self.workspaces
+            .assembly
+            .mark_motion_study_cancelled("Bewegungsstudie durch Benutzer abgebrochen.");
+        self.last_motion_asm_doc_gen = self.workspaces.assembly.doc_generation();
+        self.last_motion_asm_revision = self.workspaces.assembly.revision;
+        self.status_toast = "Bewegungsstudie abgebrochen".into();
+    }
+
+    /// Fail-closed harvest gate for completed background kinematic motion studies.
+    /// Rejects stale generations or drifted request identities WITHOUT consuming or clearing an
+    /// active newer `in_flight_motion_job`.
+    pub(crate) fn deliver_motion_study_result(
+        &mut self,
+        assembly_name: String,
+        job_generation: u64,
+        captured_identity: hainbuch_core::assembly::MotionStudyRequestIdentity,
+        report: hainbuch_core::assembly::MotionStudyReport,
+    ) -> bool {
+        if self
+            .in_flight_motion_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            let tracked = self.in_flight_motion_job.take();
+            self.workspaces.assembly.motion_job_running = false;
+            if let Some(tracked) = tracked {
+                if tracked.identity != captured_identity || tracked.assembly_name != assembly_name {
+                    let notice =
+                        "Veraltetes Bewegungsstudien-Ergebnis verworfen (In-Flight-Job-Identitaet weicht ab)."
+                            .to_string();
+                    self.workspaces.assembly.motion_last_discarded_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+            }
+        }
+        if job_generation != self.workspaces.assembly.motion_job_generation {
+            let notice = format!(
+                "Veraltetes Bewegungsstudien-Ergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.workspaces.assembly.motion_job_generation
+            );
+            self.workspaces.assembly.motion_last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if assembly_name != self.workspaces.assembly.assembly.name {
+            let notice = format!(
+                "Veraltetes Bewegungsstudien-Ergebnis fuer Baugruppe '{assembly_name}' (aktiv: '{}') verworfen.",
+                self.workspaces.assembly.assembly.name
+            );
+            self.workspaces.assembly.motion_last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let live_identity = self.workspaces.assembly.compute_live_motion_identity();
+        if live_identity.as_ref() != Some(&captured_identity) {
+            let notice =
+                "Veraltetes Bewegungsstudien-Ergebnis verworfen (Baugruppe, Mates, Ausgangspose oder Parameter zwischenzeitlich geaendert)."
+                    .to_string();
+            self.workspaces.assembly.motion_last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if let Some(ref rep_id) = report.request_identity {
+            if rep_id.assembly_name != captured_identity.assembly_name
+                || rep_id.assembly_content_hash != captured_identity.assembly_content_hash
+                || rep_id.config_sha256 != captured_identity.config_sha256
+            {
+                let notice =
+                    "Veraltetes Bewegungsstudien-Ergebnis verworfen (Bericht-Identitaet stimmt nicht mit Anfrage ueberein)."
+                        .to_string();
+                self.workspaces.assembly.motion_last_discarded_notice = Some(notice.clone());
+                self.status_toast = notice;
+                return false;
+            }
+        }
+        let status = report.status;
+        let comp_name = report.component_name.clone();
+        let elapsed_ms = report.elapsed_ms;
+        let min_clr = report.overall_min_clearance_mm;
+        let first_val = report.first_collision_value;
+        self.workspaces
+            .assembly
+            .install_motion_study_report(report, captured_identity);
+        self.last_motion_asm_doc_gen = self.workspaces.assembly.doc_generation();
+        self.last_motion_asm_revision = self.workspaces.assembly.revision;
+        let u = crate::ui::i18n::active_unit_system();
+        self.status_toast = match status {
+            hainbuch_core::assembly::MotionStudyStatus::Colliding => format!(
+                "Bewegungsstudie '{comp_name}': {} (Wert {:.2}, {:.0} ms)",
+                status.label_de(),
+                first_val.unwrap_or(0.0),
+                elapsed_ms
+            ),
+            hainbuch_core::assembly::MotionStudyStatus::VerifiedRange => format!(
+                "Bewegungsstudie '{comp_name}': {} | Min. Abstand {} ({:.0} ms)",
+                status.label_de(),
+                u.format_length(min_clr.unwrap_or(0.0)),
+                elapsed_ms
+            ),
+            _ => format!(
+                "Bewegungsstudie '{comp_name}': {} ({:.0} ms)",
+                status.label_de(),
+                elapsed_ms
+            ),
+        };
+        true
+    }
+
+    /// Applies a validated preview frame pose from the active fresh motion study report off-live
+    /// FIRST, leaving assembly and Undo/Redo untouched on error or no-op (`0` Undo), and pushing
+    /// EXACTLY ONE atomic assembly Undo snapshot on success.
+    pub(crate) fn apply_motion_preview_pose(&mut self, frame_index: usize) -> Result<(), String> {
+        let _ = self.sync_motion_study_freshness();
+        if let Err(err) = self
+            .workspaces
+            .assembly
+            .can_apply_motion_preview_frame(frame_index)
+        {
+            let msg = format!("Pose-Uebernahme blockiert: {err}");
+            self.workspaces.assembly.motion_last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let Some(report) = self.workspaces.assembly.motion_report.as_ref() else {
+            let msg =
+                "Pose-Uebernahme blockiert: Kein Bewegungsstudien-Bericht vorhanden.".to_string();
+            self.workspaces.assembly.motion_last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let frame_val = report
+            .frames
+            .get(frame_index)
+            .map(|f| f.value)
+            .unwrap_or(0.0);
+        let frame_kind = report.kind;
+        let staged_asm = hainbuch_core::assembly::apply_motion_frame_pose_validated(
+            &self.workspaces.assembly.assembly,
+            report,
+            frame_index,
+        )
+        .map_err(|err| {
+            let msg = format!("Off-Live Pose-Validierung fehlgeschlagen: {err}");
+            self.workspaces.assembly.motion_last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            msg
+        })?;
+
+        // No-op check: identical ContentHash -> 0 Undo pushed, live assembly & stacks untouched!
+        let current_hash =
+            hainbuch_core::evidence::ContentHash::from_json(&self.workspaces.assembly.assembly);
+        let staged_hash = hainbuch_core::evidence::ContentHash::from_json(&staged_asm);
+        if current_hash == staged_hash {
+            self.workspaces.assembly.motion_last_error = None;
+            self.status_toast =
+                "Vorschau-Position entspricht bereits dem aktuellen Stand (keine Aenderung, 0 Undo)."
+                    .to_string();
+            return Ok(());
+        }
+
+        // Atomic EXACTLY ONE assembly Undo snapshot + clean rebuild + freshness sync
+        self.workspaces.assembly.push_undo_snapshot();
+        self.workspaces.assembly.assembly = staged_asm;
+        self.workspaces.assembly.mark_scene_dirty();
+        self.workspaces.assembly.revision = self.workspaces.assembly.revision.saturating_add(1);
+        let _ = self.workspaces.assembly.resolve_and_sync();
+        let _ = self.workspaces.assembly.bump_motion_generation();
+        self.workspaces.assembly.motion_preview_frame_idx = None;
+        self.workspaces.assembly.motion_last_error = None;
+        let _ = self.sync_motion_study_freshness();
+        let val_txt = match frame_kind {
+            hainbuch_core::assembly::MotionKind::TranslateMm => {
+                crate::ui::i18n::active_unit_system().format_length(frame_val)
+            }
+            hainbuch_core::assembly::MotionKind::RotateDeg => format!("{frame_val:.2}°"),
+        };
+        self.status_toast = format!(
+            "Vorschau-Position (Frame #{}, {val_txt}) atomar uebernommen (1 Undo-Schritt)",
+            frame_index + 1
+        );
+        Ok(())
+    }
+
+    fn show_assembly_panel(&mut self, ctx: &egui::Context) {
+        let _ = self.sync_motion_study_freshness();
+        let mut asm_act = AssemblyUiAction::None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                asm_act = crate::workspaces::assembly::ui_assembly(
+                    &mut self.workspaces.assembly,
+                    ui,
+                    &self.ctrl.doc,
+                    &mut self.status_toast,
+                );
+            });
+        });
+        let _ = self.sync_motion_study_freshness();
+        self.handle_assembly_action(asm_act);
+    }
+
+    pub(crate) fn handle_assembly_action(&mut self, asm_act: AssemblyUiAction) {
+        match asm_act {
+            AssemblyUiAction::None => {}
+            AssemblyUiAction::OpenCalculixLabFromAssembly => {
+                self.workspaces.calculix_lab.infer_from_assembly(
+                    &self.workspaces.assembly.assembly,
+                    self.workspaces.assembly.assembly_out(),
+                );
+                self.center_mode = CenterMode::CalculixLab;
+                self.ribbon_tab = RibbonTab::Engineering;
+                self.status_toast = format!(
+                    "CalculiX & Toleranz-Lab geoeffnet (Parameter aus Baugruppe '{}' uebernommen)",
+                    self.workspaces.assembly.assembly.name
+                );
+            }
+            AssemblyUiAction::RunMotionStudy { config, identity } => {
+                let _ = self.submit_async_motion_study(config, identity);
+            }
+            AssemblyUiAction::CancelMotionStudy => {
+                self.cancel_async_motion_study();
+            }
+            AssemblyUiAction::ApplyMotionPreviewPose { frame_index } => {
+                let _ = self.apply_motion_preview_pose(frame_index);
+            }
+        }
+    }
+
     /// Polls the non-blocking background engineering worker once and routes any completed
     /// FEM, HLR drawing, 3D diff, Evidence Graph, or Workholding Optimization result through
     /// its fail-closed delivery gate. Returns `true` when a result message was processed.
@@ -3303,6 +3764,19 @@ impl HainbuchCadApp {
                     result.map(|b| *b),
                 );
             }
+            BackgroundResult::MotionStudy {
+                assembly_name,
+                job_generation,
+                captured_identity,
+                report,
+            } => {
+                let _ = self.deliver_motion_study_result(
+                    assembly_name,
+                    job_generation,
+                    captured_identity,
+                    *report,
+                );
+            }
             BackgroundResult::WorkerAborted { label } => {
                 let abort_msg =
                     format!("Hintergrund-Job '{label}' unerwartet abgebrochen (Worker-Fehler).");
@@ -3314,6 +3788,13 @@ impl HainbuchCadApp {
                     self.workspaces
                         .optimize
                         .clear_workholding_report_on_error(abort_msg.clone());
+                }
+                if self.in_flight_motion_job.take().is_some() {
+                    self.workspaces.assembly.motion_job_running = false;
+                    self.workspaces.assembly.motion_last_error = Some(abort_msg.clone());
+                    self.workspaces
+                        .assembly
+                        .mark_motion_study_cancelled(abort_msg.clone());
                 }
                 if self.in_flight_fem_job.take().is_some() {
                     self.workspaces.fem.mark_cancelled();
@@ -4808,6 +5289,10 @@ impl HainbuchCadApp {
                                 hainbuch_core::assembly::AssemblyDocument::empty("Baugruppe"),
                             );
                         }
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Bewegungsstudie beim Oeffnen des Projektpakets zurueckgesetzt.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.ctrl
                             .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
@@ -4922,6 +5407,10 @@ impl HainbuchCadApp {
                         let name = asm.name.clone();
                         let n_comp = asm.components.len();
                         self.workspaces.assembly.load_assembly(asm);
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Bewegungsstudie beim Oeffnen der Baugruppe zurueckgesetzt.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.cleanup_project_temp_dir();
                         self.ribbon_tab = RibbonTab::Assembly;
@@ -5811,6 +6300,10 @@ impl HainbuchCadApp {
                     self.reset_workspaces_for_standalone_part();
                     if let Some(asm) = sess.assembly {
                         self.workspaces.assembly.load_assembly(asm);
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Bewegungsstudie bei Autosave-Wiederherstellung zurueckgesetzt.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                     }
                     if let Some(drw) = sess.drawing {
@@ -6031,6 +6524,14 @@ impl HainbuchCadApp {
             RibbonAction::Undo => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.undo_active_sketch();
+                } else if self.center_mode == CenterMode::Assembly {
+                    if self.workspaces.assembly.undo() {
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
+                        self.status_toast = "Baugruppe: Rueckgaengig (Ctrl+Z)".into();
+                    }
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.undo_step() {
@@ -6046,6 +6547,23 @@ impl HainbuchCadApp {
             RibbonAction::UndoSteps(n) => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.undo_active_sketch_steps(n);
+                } else if self.center_mode == CenterMode::Assembly {
+                    let mut done = 0usize;
+                    for _ in 0..n {
+                        if self.workspaces.assembly.undo() {
+                            done += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if done > 0 {
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
+                        self.status_toast =
+                            format!("Baugruppe: {done} Schritt(e) rueckgaengig gemacht");
+                    }
                 } else {
                     self.cancel_pending_cmd(ctx);
                     let done = self.ctrl.undo_steps(n);
@@ -6062,6 +6580,14 @@ impl HainbuchCadApp {
             RibbonAction::Redo => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.redo_active_sketch();
+                } else if self.center_mode == CenterMode::Assembly {
+                    if self.workspaces.assembly.redo() {
+                        self.bump_motion_job_generation_and_cancel_if_active(
+                            "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
+                        );
+                        let _ = self.workspaces.assembly.sync_motion_freshness();
+                        self.status_toast = "Baugruppe: Wiederhergestellt (Ctrl+Y)".into();
+                    }
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.redo_step() {
@@ -9829,6 +10355,14 @@ impl HainbuchCadApp {
         if do_undo {
             if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                 self.undo_active_sketch();
+            } else if self.center_mode == CenterMode::Assembly {
+                if self.workspaces.assembly.undo() {
+                    self.bump_motion_job_generation_and_cancel_if_active(
+                        "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
+                    );
+                    let _ = self.workspaces.assembly.sync_motion_freshness();
+                    self.status_toast = "Baugruppe: Rueckgaengig (Ctrl+Z)".into();
+                }
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.undo_step() {
@@ -9844,6 +10378,14 @@ impl HainbuchCadApp {
         if do_redo {
             if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                 self.redo_active_sketch();
+            } else if self.center_mode == CenterMode::Assembly {
+                if self.workspaces.assembly.redo() {
+                    self.bump_motion_job_generation_and_cancel_if_active(
+                        "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
+                    );
+                    let _ = self.workspaces.assembly.sync_motion_freshness();
+                    self.status_toast = "Baugruppe: Wiederhergestellt (Ctrl+Y)".into();
+                }
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.redo_step() {
@@ -9873,6 +10415,10 @@ impl HainbuchCadApp {
             let asm_name = asm_doc.name.clone();
             let comp_count = asm_doc.components.len();
             self.workspaces.assembly.load_assembly(asm_doc);
+            self.bump_motion_job_generation_and_cancel_if_active(
+                "Bewegungsstudie bei Live-Sync-Baugruppenwechsel zurueckgesetzt.",
+            );
+            let _ = self.workspaces.assembly.sync_motion_freshness();
             self.last_published_asm_rev = self.workspaces.assembly.revision;
             self.cleanup_project_temp_dir();
             self.center_mode = CenterMode::Assembly;
@@ -10274,6 +10820,7 @@ impl eframe::App for HainbuchCadApp {
                 let label = spec.display_name();
                 match self.workspaces.assembly.insert_toolbox_component(&spec) {
                     Ok(cid) => {
+                        let _ = self.sync_motion_study_freshness();
                         self.center_mode = CenterMode::Assembly;
                         self.ribbon_tab = RibbonTab::Assembly;
                         self.status_toast = format!(
@@ -10477,29 +11024,7 @@ impl eframe::App for HainbuchCadApp {
                 self.show_parameters_panel(ctx);
             }
             CenterMode::Assembly => {
-                let mut asm_act = AssemblyUiAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        asm_act = crate::workspaces::assembly::ui_assembly(
-                            &mut self.workspaces.assembly,
-                            ui,
-                            &self.ctrl.doc,
-                            &mut self.status_toast,
-                        );
-                    });
-                });
-                if asm_act == AssemblyUiAction::OpenCalculixLabFromAssembly {
-                    self.workspaces.calculix_lab.infer_from_assembly(
-                        &self.workspaces.assembly.assembly,
-                        self.workspaces.assembly.assembly_out(),
-                    );
-                    self.center_mode = CenterMode::CalculixLab;
-                    self.ribbon_tab = RibbonTab::Engineering;
-                    self.status_toast = format!(
-                        "CalculiX & Toleranz-Lab geoeffnet (Parameter aus Baugruppe '{}' uebernommen)",
-                        self.workspaces.assembly.assembly.name
-                    );
-                }
+                self.show_assembly_panel(ctx);
             }
             CenterMode::Drawing => {
                 self.show_drawing_panel(ctx);
@@ -10775,6 +11300,9 @@ impl eframe::App for HainbuchCadApp {
         } else if self.in_flight_evidence_job.is_some() || self.in_flight_workholding_job.is_some()
         {
             self.sync_optimize_freshness();
+        }
+        if self.in_flight_motion_job.is_some() {
+            let _ = self.sync_motion_study_freshness();
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
@@ -18768,5 +19296,1148 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn c16_make_box_part(name: &str, lx: f64, ly: f64, lz: f64) -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-lx * 0.5, -lz * 0.5, lx * 0.5, lz * 0.5, false);
+        let sid = doc.push_feature(
+            "Rect",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Pad",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: ly,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    }
+
+    /// Builds a deterministic synthetic OCCT assembly for Cycle 16 motion E2E:
+    /// - `BaseFrame` (fixed = true, 20x10x20 at [0, 0, 0])
+    /// - `SliderCarriage` (fixed = false, 10x10x10 at [0, 20, 0]) sweeping +X over `0..=60 mm`
+    /// - `NarrowPin` (fixed = true, 2x10x10 at [15, 20, 0]): strictly between 3-step samples
+    ///   (x = 0 -> [-5, 5], x = 30 -> [25, 35], x = 60 -> [55, 65]), so `DiscreteSamplesOnly`
+    ///   misses it while `ConservativeInterval` catches it at midpoint x = 15 mm!
+    /// - `LimitDistance` mate along X (`0..=70 mm`) between `BaseFrame` and `SliderCarriage`.
+    fn c16_make_narrow_obstacle_motion_assembly() -> (
+        hainbuch_core::assembly::AssemblyDocument,
+        hainbuch_core::assembly::ComponentId,
+        hainbuch_core::assembly::ComponentId,
+        hainbuch_core::assembly::ComponentId,
+        hainbuch_core::assembly::MateId,
+    ) {
+        use hainbuch_core::assembly::{AssemblyDocument, MateAxis, MateKind};
+
+        let mut asm = AssemblyDocument::empty("C16_ManualMotionRig");
+        let base_id = asm.add_part_component(
+            "BaseFrame",
+            "RIG-BASE-01",
+            c16_make_box_part("BaseFrame", 20.0, 10.0, 20.0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.45, 0.48, 0.54],
+        );
+        let slider_id = asm.add_part_component(
+            "SliderCarriage",
+            "RIG-SLIDER-02",
+            c16_make_box_part("SliderCarriage", 10.0, 10.0, 10.0),
+            [0.0, 20.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.20, 0.55, 0.82],
+        );
+        let pin_id = asm.add_part_component(
+            "NarrowPin",
+            "RIG-PIN-03",
+            c16_make_box_part("NarrowPin", 2.0, 10.0, 10.0),
+            [15.0, 20.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.85, 0.25, 0.22],
+        );
+        let mate_id = asm.add_mate(
+            "X_Hub_Limit",
+            base_id,
+            slider_id,
+            MateKind::LimitDistance {
+                axis: MateAxis::X,
+                min_mm: 0.0,
+                max_mm: 70.0,
+            },
+        );
+        (asm, base_id, slider_id, pin_id, mate_id)
+    }
+
+    /// Cycle 16 Priority 4 — Full Integrated Multi-Frame `egui::Context::run` Manual Motion Study
+    /// E2E (ZERO AI/MCP, Vorher/Nachher UI submit p95 latency, narrow mid-range obstacle detection,
+    /// Frame-0 STALE invalidation, all 6 statuses, pure preview scrub, exact 1-Undo atomic apply,
+    /// and disposable `.hcasm` & `.hcproj` roundtrip with read-only `examples/`).
+    #[test]
+    fn c16_p4_integrated_manual_motion_study_multiframe_egui_e2e() {
+        use hainbuch_core::assembly::{
+            run_motion_study_with_config, MateAxis, MateKind, MotionCoverageMode, MotionKind,
+            MotionStudyStatus,
+        };
+        use hainbuch_core::evidence::ContentHash;
+
+        let examples_before = c14_snapshot_examples_sha256();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle16_motion_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let (asm, base_id, slider_id, pin_id, mate_id) = c16_make_narrow_obstacle_motion_assembly();
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.center_mode = CenterMode::Assembly;
+        app.ribbon_tab = RibbonTab::Assembly;
+        app.workspaces.assembly.load_assembly(asm.clone());
+        let _ = app.workspaces.assembly.resolve_and_sync();
+
+        // 1. Manually pick target ComponentId, axis (+X), range (0..60 mm), steps (3), and coverage mode
+        app.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 60.0;
+        app.workspaces.assembly.motion_steps = 3;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+
+        // Render initial assembly frame in multi-frame egui::Context::run
+        let out_init = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let init_texts: Vec<String> = collect_painted_texts(&out_init)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            init_texts
+                .iter()
+                .any(|t| t.contains("Bewegungsstudie starten")),
+            "Assembly panel must render non-blocking 'Bewegungsstudie starten' action"
+        );
+
+        // 2. Vorher/Nachher UI latency measurement:
+        //    Baseline synchronous `run_motion_study_with_config` UI-thread block vs async non-blocking submit p95!
+        let cfg_cons = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("build conservative motion config");
+        let t_sync = std::time::Instant::now();
+        let sync_baseline =
+            run_motion_study_with_config(&app.workspaces.assembly.assembly, &cfg_cons, None);
+        let sync_block_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sync_baseline.status, MotionStudyStatus::Colliding);
+
+        let mut async_submit_ms: Vec<f64> = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let live_id = app
+                .workspaces
+                .assembly
+                .compute_live_motion_identity()
+                .expect("live motion id");
+            let t0 = std::time::Instant::now();
+            app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+                config: cfg_cons.clone(),
+                identity: live_id,
+            });
+            async_submit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(app.workspaces.assembly.motion_job_running);
+            assert!(app.in_flight_motion_job.is_some());
+            app.handle_assembly_action(AssemblyUiAction::CancelMotionStudy);
+            assert!(!app.workspaces.assembly.motion_job_running);
+            assert!(app.in_flight_motion_job.is_none());
+        }
+        let mut sorted_sub = async_submit_ms.clone();
+        sorted_sub.sort_by(|a, b| a.total_cmp(b));
+        let submit_p50_ms = sorted_sub[sorted_sub.len() / 2];
+        let submit_p95_ms = sorted_sub[(sorted_sub.len() * 95 / 100).min(sorted_sub.len() - 1)];
+        eprintln!(
+            "[CYCLE16_P4_LATENCY] sync_baseline_block_ms={:.2} async_submit_p50_ms={:.3} async_submit_p95_ms={:.3} samples_ms={:?} sync_compute_ms={:.2} sync_occt_wait_ms={:.2}",
+            sync_block_ms,
+            submit_p50_ms,
+            submit_p95_ms,
+            async_submit_ms
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>(),
+            sync_baseline.timing.compute_ms,
+            sync_baseline.timing.occt_mutex_wait_ms
+        );
+        assert!(
+            submit_p95_ms < 15.0,
+            "async UI submit p95 must stay non-blocking (< 15 ms), got {submit_p95_ms:.3} ms"
+        );
+
+        // Verify explicit Cancel rendered honest amber ABGEBROCHEN (ZERO green, 0 Undo, doc untouched!)
+        let out_cancelled = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let cancelled_texts: Vec<String> = collect_painted_texts(&out_cancelled)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            cancelled_texts.iter().any(|t| t.contains("ABGEBROCHEN")),
+            "Cancelled motion study must paint ABGEBROCHEN badge"
+        );
+        assert!(
+            !cancelled_texts
+                .iter()
+                .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT")),
+            "Cancelled motion study must NEVER paint green verified banner"
+        );
+        assert!(!app.workspaces.assembly.can_undo());
+
+        // 3. DiscreteSamplesOnly (steps = 3: 0, 30, 60) misses NarrowPin at x=15 -> honest SampledOnly (NEVER green!)
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::DiscreteSamplesOnly;
+        let cfg_disc = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("discrete config");
+        let id_disc = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("discrete id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_disc,
+            identity: id_disc,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "discrete motion study completed"
+        );
+        let disc_rep = app
+            .workspaces
+            .assembly
+            .motion_report
+            .as_ref()
+            .expect("discrete report");
+        assert_eq!(disc_rep.status, MotionStudyStatus::SampledOnly);
+        assert!(!disc_rep.status.is_collision_free_verified());
+        let out_disc = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let disc_texts: Vec<String> = collect_painted_texts(&out_disc)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            disc_texts
+                .iter()
+                .any(|t| t.contains("NUR STICHPROBEN GEPRUEFT")),
+            "SampledOnly must paint honest discrete-samples disclaimer"
+        );
+        assert!(
+            !disc_texts
+                .iter()
+                .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT")),
+            "SampledOnly must NEVER paint green conservative-verified banner"
+        );
+
+        // 4. Switch to ConservativeInterval -> Frame-0 STALE banner BEFORE rerun -> rerun catches NarrowPin!
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let out_stale_mode = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let stale_mode_texts: Vec<String> = collect_painted_texts(&out_stale_mode)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            stale_mode_texts
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")),
+            "Switching coverage mode must paint Frame-0 STALE banner immediately"
+        );
+
+        let cfg_cons2 = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cons config");
+        let id_cons2 = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("cons id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_cons2,
+            identity: id_cons2,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "conservative colliding motion study completed"
+        );
+        let col_rep = app
+            .workspaces
+            .assembly
+            .motion_report
+            .as_ref()
+            .expect("colliding report");
+        assert_eq!(col_rep.status, MotionStudyStatus::Colliding);
+        assert!(col_rep.any_collision);
+        let detail = col_rep
+            .first_collision_detail
+            .as_ref()
+            .expect("exact MotionCollisionDetail for narrow mid-range obstacle");
+        assert!(detail.interval.is_some());
+        assert!(detail.interference_volume_mm3 > 0.0);
+        assert!(
+            (detail.comp_a_name == "SliderCarriage" && detail.comp_b_name == "NarrowPin")
+                || (detail.comp_a_name == "NarrowPin" && detail.comp_b_name == "SliderCarriage"),
+            "colliding pair must identify SliderCarriage vs NarrowPin, got {} vs {}",
+            detail.comp_a_name,
+            detail.comp_b_name
+        );
+        let out_col = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let col_texts: Vec<String> = collect_painted_texts(&out_col)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(col_texts.iter().any(|t| t.contains("KOLLISION ERKANNT")));
+        assert!(col_texts.iter().any(|t| t.contains("NarrowPin")));
+
+        // 5. Suppress NarrowPin (clear path) -> Frame-0 STALE -> rerun -> VerifiedRange (green!)
+        assert!(app
+            .workspaces
+            .assembly
+            .set_component_suppressed(pin_id, true));
+        let out_stale_pin = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let stale_pin_texts: Vec<String> = collect_painted_texts(&out_stale_pin)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            stale_pin_texts
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")),
+            "Suppressing obstacle must paint Frame-0 STALE banner immediately"
+        );
+        assert!(app
+            .workspaces
+            .assembly
+            .can_apply_motion_preview_frame(0)
+            .is_err());
+
+        let cfg_clear = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("clear config");
+        let id_clear = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("clear id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_clear,
+            identity: id_clear,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "clear conservative motion study completed"
+        );
+        let ver_rep = app
+            .workspaces
+            .assembly
+            .motion_report
+            .as_ref()
+            .expect("verified report");
+        assert_eq!(ver_rep.status, MotionStudyStatus::VerifiedRange);
+        assert!(ver_rep.status.is_collision_free_verified());
+        assert!(!ver_rep.any_collision);
+        assert!(ver_rep.certified_interval_count >= 2);
+        assert_eq!(ver_rep.uncertified_interval_count, 0);
+        let out_ver = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let ver_texts: Vec<String> = collect_painted_texts(&out_ver)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(ver_texts
+            .iter()
+            .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)")));
+
+        // 6. Edit mate -> verify Frame-0 STALE on the green VerifiedRange banner (ZERO stale green frame!)
+        //    Then tighten LimitDistance mate (max_mm = 35 < 60) -> rerun -> IncompleteUnverified!
+        if let Some(m) = app
+            .workspaces
+            .assembly
+            .assembly
+            .mates
+            .iter_mut()
+            .find(|m| m.id == mate_id)
+        {
+            m.kind = MateKind::LimitDistance {
+                axis: MateAxis::X,
+                min_mm: 0.0,
+                max_mm: 35.0,
+            };
+        }
+        app.workspaces.assembly.mark_scene_dirty();
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        let out_stale_mate = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let stale_mate_texts: Vec<String> = collect_painted_texts(&out_stale_mate)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            stale_mate_texts
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")),
+            "Editing mate must immediately paint Frame-0 STALE banner"
+        );
+        assert!(
+            !stale_mate_texts
+                .iter()
+                .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT")),
+            "Zero stale green frame allowed after mate edit!"
+        );
+
+        let cfg_lim = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("limit config");
+        let id_lim = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("limit id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_lim,
+            identity: id_lim,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "limit-violated motion study completed"
+        );
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::IncompleteUnverified)
+        );
+        let out_inc = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let inc_texts: Vec<String> = collect_painted_texts(&out_inc)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(inc_texts
+            .iter()
+            .any(|t| t.contains("UNVOLLSTAENDIG / NICHT VERIFIZIERT")));
+        assert!(!inc_texts
+            .iter()
+            .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+
+        // Also test fixed target -> IncompleteUnverified (never green!)
+        app.workspaces.assembly.motion_target_comp_id = Some(base_id);
+        let cfg_fix = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("fixed target config");
+        let id_fix = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("fixed target id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_fix,
+            identity: id_fix,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "fixed-target motion study completed"
+        );
+        let fix_status = app
+            .workspaces
+            .assembly
+            .motion_report
+            .as_ref()
+            .map(|r| r.status);
+        assert!(
+            matches!(
+                fix_status,
+                Some(MotionStudyStatus::IncompleteUnverified | MotionStudyStatus::Failed)
+            ),
+            "fixed target must fail closed as IncompleteUnverified/Failed, got {fix_status:?}"
+        );
+
+        // 7. Restore clean clear assembly (fresh empty Undo stack via load_assembly) -> VerifiedRange
+        //    -> Pure non-mutating frame preview scrub (0 Undo, doc unchanged)
+        //    -> Explicit atomic ApplyMotionPreviewPose (0 Undo on error/no-op, EXACTLY 1 Undo on valid move!)
+        let mut clean_asm = asm.clone();
+        if let Some(p) = clean_asm.components.iter_mut().find(|c| c.id == pin_id) {
+            p.suppressed = true;
+        }
+        app.workspaces.assembly.load_assembly(clean_asm);
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 60.0;
+        app.workspaces.assembly.motion_steps = 3;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        assert!(!app.workspaces.assembly.can_undo());
+        assert!(!app.workspaces.assembly.can_redo());
+
+        let cfg_apply = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("apply config");
+        let id_apply = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("apply id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg_apply,
+            identity: id_apply,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "clean clear motion study completed"
+        );
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        let base_asm_hash = ContentHash::from_json(&app.workspaces.assembly.assembly);
+
+        // Pure non-mutating preview scrub across all frames -> 0 Undo, exact unchanged assembly!
+        for idx in 0..3 {
+            app.workspaces.assembly.motion_preview_frame_idx = Some(idx);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_assembly_panel(ctx);
+            });
+            assert_eq!(
+                ContentHash::from_json(&app.workspaces.assembly.assembly),
+                base_asm_hash,
+                "frame preview scrub #{idx} must NEVER mutate live assembly"
+            );
+            assert!(
+                !app.workspaces.assembly.can_undo(),
+                "frame preview scrub #{idx} must push 0 Undo entries"
+            );
+        }
+
+        // Error case (out-of-bounds frame 999) -> Err, 0 Undo, untouched assembly!
+        assert!(app.apply_motion_preview_pose(999).is_err());
+        assert!(!app.workspaces.assembly.can_undo());
+        assert_eq!(
+            ContentHash::from_json(&app.workspaces.assembly.assembly),
+            base_asm_hash
+        );
+
+        // No-op case (frame 0 at x=0.0 matches base pose) -> Ok(()), 0 Undo pushed!
+        app.apply_motion_preview_pose(0)
+            .expect("frame 0 no-op pose apply");
+        assert!(
+            !app.workspaces.assembly.can_undo(),
+            "no-op pose apply must push 0 Undo entries"
+        );
+        assert_eq!(
+            ContentHash::from_json(&app.workspaces.assembly.assembly),
+            base_asm_hash
+        );
+
+        // Valid moved frame (frame 2 at x=60.0) -> EXACTLY 1 atomic Undo step!
+        app.handle_assembly_action(AssemblyUiAction::ApplyMotionPreviewPose { frame_index: 2 });
+        let applied_asm_hash = ContentHash::from_json(&app.workspaces.assembly.assembly);
+        assert_ne!(applied_asm_hash, base_asm_hash);
+        let slider_tx_after = app
+            .workspaces
+            .assembly
+            .assembly
+            .components
+            .iter()
+            .find(|c| c.id == slider_id)
+            .expect("slider after apply")
+            .translation_mm;
+        assert!(
+            (slider_tx_after[0] - 60.0).abs() < 1e-6,
+            "applied frame 2 must move SliderCarriage to x=60.0, got {:?}",
+            slider_tx_after
+        );
+        assert!(app.workspaces.assembly.can_undo());
+        assert!(!app.workspaces.assembly.can_redo());
+        // Old report must immediately be STALE on Frame 0 after pose apply!
+        assert!(!app.workspaces.assembly.motion_stale_reasons.is_empty());
+
+        // Single RibbonAction::Undo in CenterMode::Assembly restores exact original assembly AND empties Undo stack!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            ContentHash::from_json(&app.workspaces.assembly.assembly),
+            base_asm_hash,
+            "single Undo must restore exact pre-apply assembly"
+        );
+        assert!(
+            !app.workspaces.assembly.can_undo(),
+            "ApplyMotionPreviewPose must have pushed EXACTLY ONE Undo snapshot"
+        );
+        assert!(app.workspaces.assembly.can_redo());
+
+        // Single RibbonAction::Redo restores exact applied pose AND empties Redo stack!
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(
+            ContentHash::from_json(&app.workspaces.assembly.assembly),
+            applied_asm_hash,
+            "single Redo must restore exact applied pose"
+        );
+        assert!(!app.workspaces.assembly.can_redo());
+
+        // 8. Save & Reopen disposable temp `.hcasm` AND `.hcproj` copies via Cycle 13 safe I/O
+        let hcasm_path = tmp.join("c16_motion_rig.hcasm");
+        let hcproj_path = tmp.join("c16_motion_rig.hcproj");
+        app.workspaces
+            .assembly
+            .assembly
+            .save_to_file(&hcasm_path)
+            .expect("safe save .hcasm");
+        app.save_hcproj_to_path(&hcproj_path)
+            .expect("safe save .hcproj");
+
+        for (kind, path) in [(".hcasm", &hcasm_path), (".hcproj", &hcproj_path)] {
+            let mut reopened = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+            reopened.open_part_or_project_path(path);
+            reopened.center_mode = CenterMode::Assembly;
+            let _ = reopened.workspaces.assembly.resolve_and_sync();
+
+            assert_eq!(
+                reopened.workspaces.assembly.assembly.name, "C16_ManualMotionRig",
+                "reopened {kind} assembly name must match"
+            );
+            assert_eq!(
+                ContentHash::from_json(&reopened.workspaces.assembly.assembly),
+                applied_asm_hash,
+                "reopened {kind} assembly ContentHash (poses + mates) must match exactly"
+            );
+            assert_eq!(
+                reopened.workspaces.assembly.assembly.mates.len(),
+                1,
+                "reopened {kind} must preserve LimitDistance mate"
+            );
+            assert_eq!(
+                reopened
+                    .workspaces
+                    .assembly
+                    .assembly
+                    .components
+                    .iter()
+                    .find(|c| c.id == slider_id)
+                    .expect("reopened slider")
+                    .translation_mm
+                    .map(f64::to_bits),
+                slider_tx_after.map(f64::to_bits),
+                "reopened {kind} must preserve bit-exact applied pose"
+            );
+            assert!(
+                reopened.workspaces.assembly.motion_report.is_none(),
+                "reopened {kind} must start with zero stale motion report"
+            );
+
+            // Clean fresh async motion study on reopened assembly (sweep back -60..0 within 0..70 limit!)
+            reopened.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+            reopened.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+            reopened.workspaces.assembly.motion_axis = MateAxis::X;
+            reopened.workspaces.assembly.motion_start = -40.0;
+            reopened.workspaces.assembly.motion_end = 0.0;
+            reopened.workspaces.assembly.motion_steps = 5;
+            reopened.workspaces.assembly.motion_coverage_mode =
+                MotionCoverageMode::ConservativeInterval;
+            let rcfg = reopened
+                .workspaces
+                .assembly
+                .build_motion_study_config()
+                .expect("reopened config");
+            let rid = reopened
+                .workspaces
+                .assembly
+                .compute_live_motion_identity()
+                .expect("reopened id");
+            reopened.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+                config: rcfg,
+                identity: rid,
+            });
+            assert!(
+                c15_wait_for_worker_poll(&mut reopened, 30),
+                "fresh motion study on reopened {kind} completed"
+            );
+            assert_eq!(
+                reopened
+                    .workspaces
+                    .assembly
+                    .motion_report
+                    .as_ref()
+                    .map(|r| r.status),
+                Some(MotionStudyStatus::VerifiedRange),
+                "fresh motion study on reopened {kind} must achieve VerifiedRange"
+            );
+        }
+
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(
+            examples_before, examples_after,
+            "examples/ must remain 100% read-only and byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 16 Priority 4 — Deterministic Barrier Race & Lifecycle Cancellation Suite (ZERO sleep
+    /// as sole proof): holds Job A at `MotionJobTestGate` while mutating inputs/mates, starting
+    /// Job B, executing Undo, and switching assemblies via `.hcasm` open.
+    #[test]
+    fn c16_p4_deterministic_barrier_race_late_result_and_lifecycle_cancel() {
+        use crate::document::worker::MotionJobTestGate;
+        use hainbuch_core::assembly::{
+            run_motion_study_with_config, MateAxis, MotionCoverageMode, MotionKind,
+            MotionStudyStatus,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle16_motion_races_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let (mut asm, _base_id, slider_id, pin_id, _mate_id) =
+            c16_make_narrow_obstacle_motion_assembly();
+        if let Some(p) = asm.components.iter_mut().find(|c| c.id == pin_id) {
+            p.suppressed = true;
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("RacePart"));
+        app.center_mode = CenterMode::Assembly;
+        app.workspaces.assembly.load_assembly(asm.clone());
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 30.0;
+        app.workspaces.assembly.motion_steps = 4;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+
+        // Pre-compute a real VerifiedRange report for Config A to test late-arrival harvest rejection
+        let cfg_a = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg A");
+        let id_a = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id A");
+        let real_report_a =
+            run_motion_study_with_config(&app.workspaces.assembly.assembly, &cfg_a, None);
+        assert_eq!(real_report_a.status, MotionStudyStatus::VerifiedRange);
+
+        // 1. Hold Job A at post-compute barrier -> mutate motion_end -> Frame-0 show_assembly_panel
+        //    immediately bumps generation & cancels Job A -> release A -> late Result A rejected!
+        let (gate_a, mut handle_a) = MotionJobTestGate::pair(false);
+        let gen_a = app
+            .submit_async_motion_study_with_test_gate(cfg_a.clone(), id_a.clone(), gate_a)
+            .expect("submit barrier Job A");
+        assert!(
+            handle_a.wait_entered(std::time::Duration::from_secs(15)),
+            "Job A deterministically reached post-compute barrier"
+        );
+        app.workspaces.assembly.motion_end = 55.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        assert!(
+            app.in_flight_motion_job.is_none(),
+            "input edit while Job A is in flight must immediately cancel in_flight_motion_job"
+        );
+        assert!(!app.workspaces.assembly.motion_job_running);
+        assert!(app.workspaces.assembly.motion_job_generation > gen_a);
+        handle_a.release();
+        assert!(!app.poll_background_worker_once());
+
+        // Direct late delivery of real Result A (both old gen AND forced current gen with old identity) -> rejected!
+        assert!(
+            !app.deliver_motion_study_result(
+                asm.name.clone(),
+                gen_a,
+                id_a.clone(),
+                real_report_a.clone(),
+            ),
+            "late Result A (old gen) must be rejected fail-closed"
+        );
+        assert!(
+            !app.deliver_motion_study_result(
+                asm.name.clone(),
+                app.workspaces.assembly.motion_job_generation,
+                id_a.clone(),
+                real_report_a.clone(),
+            ),
+            "late Result A (old identity even with live gen) must be rejected fail-closed"
+        );
+        assert!(
+            app.workspaces.assembly.motion_report.is_none(),
+            "rejected Result A must NEVER install a green report"
+        );
+        assert!(app
+            .workspaces
+            .assembly
+            .motion_last_discarded_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("verworfen")));
+
+        // 2. Active newer Job B held at pre-compute barrier while late Result A arrives ->
+        //    MUST reject A WITHOUT clearing `in_flight_motion_job` for Job B or flipping banner green!
+        let cfg_b = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg B");
+        let id_b = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id B");
+        let (gate_b, mut handle_b) = MotionJobTestGate::pair(true);
+        let gen_b = app
+            .submit_async_motion_study_with_test_gate(cfg_b, id_b.clone(), gate_b)
+            .expect("submit barrier Job B");
+        assert!(
+            handle_b.wait_entered(std::time::Duration::from_secs(10)),
+            "Job B deterministically reached pre-compute barrier"
+        );
+        assert!(
+            !app.deliver_motion_study_result(
+                asm.name.clone(),
+                gen_a,
+                id_a.clone(),
+                real_report_a.clone(),
+            ),
+            "late Result A arriving while Job B is active must be rejected"
+        );
+        assert_eq!(
+            app.in_flight_motion_job.as_ref().map(|j| j.generation),
+            Some(gen_b),
+            "late Result A must NEVER consume or clear in_flight_motion_job belonging to newer Job B!"
+        );
+        assert!(app.workspaces.assembly.motion_job_running);
+        assert!(app.workspaces.assembly.motion_report.is_none());
+
+        // Release Job B -> polls cleanly to VerifiedRange and clears in_flight_motion_job!
+        handle_b.release();
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "Job B completed cleanly after release"
+        );
+        assert!(app.in_flight_motion_job.is_none());
+        assert!(!app.workspaces.assembly.motion_job_running);
+        assert_eq!(
+            app.workspaces.assembly.motion_captured_identity.as_ref(),
+            Some(&id_b)
+        );
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+
+        // 3. Undo while Job C is held at barrier -> immediately cancels Job C & bumps generation!
+        app.apply_motion_preview_pose(1)
+            .expect("apply pose to create assembly undo entry");
+        assert!(app.workspaces.assembly.can_undo());
+        let cfg_c = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg C");
+        let id_c = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id C");
+        let (gate_c, mut handle_c) = MotionJobTestGate::pair(true);
+        let gen_c = app
+            .submit_async_motion_study_with_test_gate(cfg_c, id_c.clone(), gate_c)
+            .expect("submit barrier Job C");
+        assert!(
+            handle_c.wait_entered(std::time::Duration::from_secs(10)),
+            "Job C reached pre-compute barrier"
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(
+            app.in_flight_motion_job.is_none(),
+            "Undo must immediately cancel in-flight motion Job C"
+        );
+        assert!(!app.workspaces.assembly.motion_job_running);
+        assert!(app.workspaces.assembly.motion_job_generation > gen_c);
+        handle_c.release();
+        assert!(!app.deliver_motion_study_result(
+            asm.name.clone(),
+            gen_c,
+            id_c,
+            real_report_a.clone(),
+        ));
+
+        // 4. Switch assembly via `.hcasm` open while Job D is held at barrier -> cancels Job D!
+        let mut alt_asm = asm.clone();
+        alt_asm.name = "C16_SwitchedRig".into();
+        let alt_hcasm = tmp.join("c16_switched.hcasm");
+        alt_asm.save_to_file(&alt_hcasm).expect("save alt hcasm");
+
+        let cfg_d = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg D");
+        let id_d = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id D");
+        let (gate_d, mut handle_d) = MotionJobTestGate::pair(true);
+        let gen_d = app
+            .submit_async_motion_study_with_test_gate(cfg_d, id_d.clone(), gate_d)
+            .expect("submit barrier Job D");
+        assert!(
+            handle_d.wait_entered(std::time::Duration::from_secs(10)),
+            "Job D reached pre-compute barrier"
+        );
+        app.open_part_or_project_path(&alt_hcasm);
+        assert_eq!(app.workspaces.assembly.assembly.name, "C16_SwitchedRig");
+        assert!(
+            app.in_flight_motion_job.is_none(),
+            "Switching assembly via .hcasm open must immediately cancel in-flight motion Job D"
+        );
+        assert!(!app.workspaces.assembly.motion_job_running);
+        assert!(app.workspaces.assembly.motion_job_generation > gen_d);
+        handle_d.release();
+        assert!(!app.deliver_motion_study_result(asm.name, gen_d, id_d, real_report_a));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 16 Priority 5 — Deterministic Cancellation Under Active OCCT Kernel Contention
+    /// through `HainbuchCadApp` (`RunMotionStudy` -> `CancelMotionStudy`), recording honest
+    /// `occt_mutex_wait_ms` vs `compute_ms` without weakening any timing gate.
+    #[test]
+    fn c16_p5_app_deterministic_cancellation_under_occt_contention() {
+        use crate::document::worker::MotionJobTestGate;
+        use hainbuch_core::assembly::{
+            MateAxis, MotionCoverageMode, MotionKind, MotionStudyStatus,
+        };
+        use hainbuch_core::evidence::ContentHash;
+        use hainbuch_kernel::BrepSolid;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (mut asm, _base_id, slider_id, pin_id, _mate_id) =
+            c16_make_narrow_obstacle_motion_assembly();
+        if let Some(p) = asm.components.iter_mut().find(|c| c.id == pin_id) {
+            p.suppressed = true;
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("ContendPart"));
+        app.center_mode = CenterMode::Assembly;
+        app.workspaces.assembly.load_assembly(asm);
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 50.0;
+        app.workspaces.assembly.motion_steps = 10;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let orig_asm_hash = ContentHash::from_json(&app.workspaces.assembly.assembly);
+
+        // Launch competing thread actively exercising OCCT kernel work (`g_occt_kernel_mutex`)
+        let stop_contender = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let stop_clone = Arc::clone(&stop_contender);
+        let contender = std::thread::Builder::new()
+            .name("c16-app-occt-contender".into())
+            .spawn(move || {
+                let block = BrepSolid::make_box([45.0, 35.0, 25.0], [0.0, 0.0, 0.0]).expect("box");
+                let bore =
+                    BrepSolid::make_cylinder(10.0, 40.0, [22.5, -2.0, 12.5], [0.0, 1.0, 0.0])
+                        .expect("cyl");
+                let cut = block.cut(&bore).expect("cut");
+                let _ = started_tx.send(());
+                while !stop_clone.load(Ordering::Acquire) {
+                    let _ = cut.project_hlr([0.35, 0.55, 0.75], [0.0, 1.0, 0.0], 0.35);
+                }
+            })
+            .expect("spawn contender");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("contender active");
+
+        // 1. Measure real uncancelled motion study under contention via HainbuchCadApp
+        let prof_before = hainbuch_kernel::occt_mutex_profile();
+        let cfg1 = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg1");
+        let id1 = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id1");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: cfg1,
+            identity: id1,
+        });
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 45),
+            "contended app motion study completed"
+        );
+        let prof_after = hainbuch_kernel::occt_mutex_profile();
+        let rep = app
+            .workspaces
+            .assembly
+            .motion_report
+            .as_ref()
+            .expect("contended report");
+        assert_eq!(rep.status, MotionStudyStatus::VerifiedRange);
+        let timing = rep.timing;
+        let delta_contended = prof_after.contended.saturating_sub(prof_before.contended);
+        let delta_wait_ms = prof_after
+            .total_wait_ns
+            .saturating_sub(prof_before.total_wait_ns) as f64
+            / 1_000_000.0;
+
+        // 2. Start barrier-gated heavier sweep under LIVE OCCT contention -> render running UI
+        //    ("Abbrechen" visible) -> trigger CancelMotionStudy -> verify prompt unwind while
+        //    contender is STILL running, honest ABGEBROCHEN banner, 0 Undo, untouched assembly!
+        app.workspaces.assembly.motion_steps = 36;
+        let cfg2 = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("cfg2");
+        let id2 = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("id2");
+        let (gate, mut handle) = MotionJobTestGate::pair(true);
+        let _ = app
+            .submit_async_motion_study_with_test_gate(cfg2, id2, gate)
+            .expect("submit contended cancel job");
+        assert!(
+            handle.wait_entered(std::time::Duration::from_secs(10)),
+            "contended cancel job entered worker"
+        );
+        let out_running = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let running_texts: Vec<String> = collect_painted_texts(&out_running)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            running_texts.iter().any(|t| t.contains("Abbrechen")),
+            "running async motion study must paint explicit Abbrechen button"
+        );
+
+        handle.release();
+        std::thread::yield_now();
+        let t_cancel = std::time::Instant::now();
+        app.handle_assembly_action(AssemblyUiAction::CancelMotionStudy);
+        let cancel_ui_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            cancel_ui_ms < 15.0,
+            "CancelMotionStudy under OCCT contention must stay non-blocking, took {cancel_ui_ms:.3} ms"
+        );
+        assert!(app.in_flight_motion_job.is_none());
+        assert!(!app.workspaces.assembly.motion_job_running);
+
+        // Verify worker thread unwinds cleanly WHILE contender is STILL holding OCCT mutex!
+        let t_unwind = std::time::Instant::now();
+        let unwind_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.worker.active_thread_count() > 0 && std::time::Instant::now() < unwind_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let unwind_ms = t_unwind.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            app.worker.active_thread_count(),
+            0,
+            "cancelled motion study thread must exit cleanly under active OCCT contention"
+        );
+
+        stop_contender.store(true, Ordering::Release);
+        let _ = contender.join();
+
+        let out_cancelled = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_assembly_panel(ctx);
+        });
+        let cancelled_texts: Vec<String> = collect_painted_texts(&out_cancelled)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(cancelled_texts.iter().any(|t| t.contains("ABGEBROCHEN")));
+        assert!(!cancelled_texts
+            .iter()
+            .any(|t| t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+        assert!(!app.workspaces.assembly.can_undo());
+        assert_eq!(
+            ContentHash::from_json(&app.workspaces.assembly.assembly),
+            orig_asm_hash
+        );
+
+        eprintln!(
+            "[CYCLE16_P5_APP_CONTENTION] total_elapsed_ms={:.2} base_build_ms={:.2} occt_mutex_wait_ms={:.2} compute_ms={:.2} kernel_contended_locks={} kernel_total_wait_ms={:.2} cancel_ui_ms={:.3} unwind_under_contention_ms={:.2}",
+            timing.total_elapsed_ms,
+            timing.base_build_ms,
+            timing.occt_mutex_wait_ms,
+            timing.compute_ms,
+            delta_contended,
+            delta_wait_ms,
+            cancel_ui_ms,
+            unwind_ms
+        );
     }
 }

@@ -584,7 +584,348 @@ pub enum MotionKind {
     TranslateMm,
 }
 
-/// Per-frame collision & clearance evaluation produced by [`run_motion_study`].
+/// Honest, fail-closed verification status of a kinematic motion study.
+///
+/// Only [`MotionStudyStatus::VerifiedRange`] certifies continuous collision-free coverage across
+/// the full requested sweep range; every other state explicitly prevents false-green sign-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MotionStudyStatus {
+    Colliding,
+    VerifiedRange,
+    SampledOnly,
+    #[default]
+    IncompleteUnverified,
+    Cancelled,
+    Failed,
+}
+
+impl MotionStudyStatus {
+    /// Human-readable German status label for Desktop UI & audit reports.
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::Colliding => "KOLLISION ERKANNT",
+            Self::VerifiedRange => "BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)",
+            Self::SampledOnly => "NUR STICHPROBEN GEPRUEFT (ZWISCHENRAEUME UNGEPRUEFT)",
+            Self::IncompleteUnverified => "UNVOLLSTAENDIG / NICHT VERIFIZIERT",
+            Self::Cancelled => "ABGEBROCHEN",
+            Self::Failed => "FEHLGESCHLAGEN",
+        }
+    }
+
+    /// Returns `true` ONLY when continuous conservative interval certification succeeded across
+    /// 100% of the requested motion range with zero collisions, zero invalid frames, and zero
+    /// mate/kinematic violations.
+    pub fn is_collision_free_verified(self) -> bool {
+        matches!(self, Self::VerifiedRange)
+    }
+}
+
+/// Coverage strategy for kinematic motion studies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MotionCoverageMode {
+    /// Mathematically conservative Lipschitz interval certification with adaptive bisection.
+    #[default]
+    ConservativeInterval,
+    /// Evaluates only discrete sample frames without certifying the gaps between samples.
+    DiscreteSamplesOnly,
+}
+
+impl MotionCoverageMode {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::ConservativeInterval => "Konservative Intervallpruefung",
+            Self::DiscreteSamplesOnly => "Nur Stichproben",
+        }
+    }
+}
+
+fn default_motion_min_interval_tol() -> f64 {
+    0.05
+}
+
+fn default_motion_clearance_safety_margin_mm() -> f64 {
+    1e-3
+}
+
+fn default_motion_max_adaptive_evals() -> usize {
+    256
+}
+
+fn default_motion_kinematic_lin_tol_mm() -> f64 {
+    0.5
+}
+
+fn default_motion_kinematic_ang_tol_deg() -> f64 {
+    1.0
+}
+
+fn default_true_serde() -> bool {
+    true
+}
+
+/// Complete configuration for [`run_motion_study_with_config`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionStudyConfig {
+    /// Exact unambiguous component ID (preferred over string selector).
+    #[serde(default)]
+    pub target_component_id: Option<ComponentId>,
+    /// Fallback selector (numeric ID, exact leaf path, or unique component name).
+    #[serde(default)]
+    pub target_component_selector: String,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub kind: MotionKind,
+    pub start_val: f64,
+    pub end_val: f64,
+    pub steps: usize,
+    #[serde(default)]
+    pub coverage_mode: MotionCoverageMode,
+    #[serde(default = "default_motion_min_interval_tol")]
+    pub min_interval_tol: f64,
+    #[serde(default = "default_motion_clearance_safety_margin_mm")]
+    pub clearance_safety_margin_mm: f64,
+    #[serde(default = "default_motion_max_adaptive_evals")]
+    pub max_adaptive_evals: usize,
+    #[serde(default = "default_motion_kinematic_lin_tol_mm")]
+    pub kinematic_lin_tol_mm: f64,
+    #[serde(default = "default_motion_kinematic_ang_tol_deg")]
+    pub kinematic_ang_tol_deg: f64,
+    #[serde(default)]
+    pub allow_fixed_target: bool,
+}
+
+impl Default for MotionStudyConfig {
+    fn default() -> Self {
+        Self {
+            target_component_id: None,
+            target_component_selector: String::new(),
+            axis_origin: [0.0; 3],
+            axis_dir: [0.0, 1.0, 0.0],
+            kind: MotionKind::TranslateMm,
+            start_val: 0.0,
+            end_val: 20.0,
+            steps: 9,
+            coverage_mode: MotionCoverageMode::ConservativeInterval,
+            min_interval_tol: default_motion_min_interval_tol(),
+            clearance_safety_margin_mm: default_motion_clearance_safety_margin_mm(),
+            max_adaptive_evals: default_motion_max_adaptive_evals(),
+            kinematic_lin_tol_mm: default_motion_kinematic_lin_tol_mm(),
+            kinematic_ang_tol_deg: default_motion_kinematic_ang_tol_deg(),
+            allow_fixed_target: false,
+        }
+    }
+}
+
+impl MotionStudyConfig {
+    /// Builds a conservative-interval configuration targeting an exact [`ComponentId`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_component_id(
+        target_component_id: ComponentId,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        kind: MotionKind,
+        start_val: f64,
+        end_val: f64,
+        steps: usize,
+    ) -> Self {
+        Self {
+            target_component_id: Some(target_component_id),
+            target_component_selector: target_component_id.to_string(),
+            axis_origin,
+            axis_dir,
+            kind,
+            start_val,
+            end_val,
+            steps,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a conservative-interval configuration targeting a string selector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_selector(
+        selector: impl Into<String>,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        kind: MotionKind,
+        start_val: f64,
+        end_val: f64,
+        steps: usize,
+    ) -> Self {
+        Self {
+            target_component_id: None,
+            target_component_selector: selector.into(),
+            axis_origin,
+            axis_dir,
+            kind,
+            start_val,
+            end_val,
+            steps,
+            ..Self::default()
+        }
+    }
+
+    /// Deterministic SHA-256 fingerprint over all configuration parameters (including non-finite floats).
+    pub fn canonical_sha256(&self) -> String {
+        fn enc_f64(v: f64) -> String {
+            if v.is_finite() {
+                let norm = if v == 0.0 { 0.0_f64 } else { v };
+                format!("{:016x}", norm.to_bits())
+            } else if v.is_nan() {
+                "NaN".to_string()
+            } else if v.is_sign_positive() {
+                "+Inf".to_string()
+            } else {
+                "-Inf".to_string()
+            }
+        }
+        let kind_tag = match self.kind {
+            MotionKind::RotateDeg => "rotate_deg",
+            MotionKind::TranslateMm => "translate_mm",
+        };
+        let mode_tag = match self.coverage_mode {
+            MotionCoverageMode::ConservativeInterval => "conservative_interval",
+            MotionCoverageMode::DiscreteSamplesOnly => "discrete_samples_only",
+        };
+        let payload = format!(
+            "v1|id:{:?}|sel:{}|orig:{},{},{}|dir:{},{},{}|kind:{}|start:{}|end:{}|steps:{}|mode:{}|tol:{}|margin:{}|budget:{}|klin:{}|kang:{}|allow_fixed:{}",
+            self.target_component_id,
+            self.target_component_selector,
+            enc_f64(self.axis_origin[0]),
+            enc_f64(self.axis_origin[1]),
+            enc_f64(self.axis_origin[2]),
+            enc_f64(self.axis_dir[0]),
+            enc_f64(self.axis_dir[1]),
+            enc_f64(self.axis_dir[2]),
+            kind_tag,
+            enc_f64(self.start_val),
+            enc_f64(self.end_val),
+            self.steps,
+            mode_tag,
+            enc_f64(self.min_interval_tol),
+            enc_f64(self.clearance_safety_margin_mm),
+            self.max_adaptive_evals,
+            enc_f64(self.kinematic_lin_tol_mm),
+            enc_f64(self.kinematic_ang_tol_deg),
+            self.allow_fixed_target,
+        );
+        crate::drawing::sha256_hex(payload.as_bytes())
+    }
+}
+
+/// Content-addressed request provenance tying a [`MotionStudyReport`] to the exact assembly
+/// document, solved baseline geometry/poses, resolved target component, and study parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MotionStudyRequestIdentity {
+    pub assembly_name: String,
+    pub assembly_content_hash: String,
+    pub base_geometry_pose_sha256: String,
+    pub target_component_id: Option<ComponentId>,
+    pub target_leaf_path: String,
+    pub config_sha256: String,
+    pub combined_sha256: String,
+}
+
+impl MotionStudyRequestIdentity {
+    /// Computes the deterministic provenance identity for `(doc, base_out, cfg)`.
+    pub fn compute(
+        doc: &AssemblyDocument,
+        base_out: Option<&AssemblyBuildOutput>,
+        cfg: &MotionStudyConfig,
+    ) -> Self {
+        let assembly_name = doc.name.clone();
+        let assembly_content_hash = compute_motion_assembly_content_hash(doc);
+        let base_geometry_pose_sha256 = compute_motion_base_geometry_pose_sha256(doc, base_out);
+        let (target_component_id, target_leaf_path) =
+            preview_motion_target_identity(doc, base_out, cfg);
+        let config_sha256 = cfg.canonical_sha256();
+        let combined_payload = format!(
+            "motion_req_v1|name:{}|asm:{}|base:{}|tid:{:?}|leaf:{}|cfg:{}",
+            assembly_name,
+            assembly_content_hash,
+            base_geometry_pose_sha256,
+            target_component_id,
+            target_leaf_path,
+            config_sha256,
+        );
+        let combined_sha256 = crate::drawing::sha256_hex(combined_payload.as_bytes());
+        Self {
+            assembly_name,
+            assembly_content_hash,
+            base_geometry_pose_sha256,
+            target_component_id,
+            target_leaf_path,
+            config_sha256,
+            combined_sha256,
+        }
+    }
+
+    /// Returns human-readable German drift reasons comparing `self` (captured) against `live`.
+    /// Returns an empty vector iff `self == live`.
+    pub fn diff_reasons_de(&self, live: &Self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.assembly_name != live.assembly_name {
+            reasons.push(format!(
+                "Baugruppe gewechselt ('{}' -> '{}')",
+                self.assembly_name, live.assembly_name
+            ));
+        }
+        if self.assembly_content_hash != live.assembly_content_hash {
+            reasons.push(
+                "Baugruppen-Dokument geaendert (Komponenten, Positionen, Verknuepfungen oder Undo/Redo)"
+                    .to_string(),
+            );
+        }
+        if self.base_geometry_pose_sha256 != live.base_geometry_pose_sha256 {
+            reasons.push("Aufgebaute Baugruppen-Geometrie oder Basis-Posen geaendert".to_string());
+        }
+        if self.target_component_id != live.target_component_id
+            || self.target_leaf_path != live.target_leaf_path
+        {
+            reasons.push(format!(
+                "Zielkomponente geaendert ('{}' -> '{}')",
+                self.target_leaf_path, live.target_leaf_path
+            ));
+        }
+        if self.config_sha256 != live.config_sha256 {
+            reasons.push(
+                "Bewegungsstudien-Parameter geaendert (Achse, Bereich, Schritte oder Abdeckungsmodus)"
+                    .to_string(),
+            );
+        }
+        if reasons.is_empty() && self.combined_sha256 != live.combined_sha256 {
+            reasons.push("Bewegungsstudien-Anfrage-Identitaet geaendert".to_string());
+        }
+        reasons
+    }
+}
+
+/// Exact geometric witness for a detected collision during a motion study.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionCollisionDetail {
+    pub value: f64,
+    pub interval: Option<(f64, f64)>,
+    pub comp_a_id: ComponentId,
+    pub comp_a_name: String,
+    pub comp_b_id: ComponentId,
+    pub comp_b_name: String,
+    pub min_distance_mm: f64,
+    pub interference_volume_mm3: f64,
+    pub point_a_mm: [f64; 3],
+    pub point_b_mm: [f64; 3],
+    pub interval_tolerance: f64,
+}
+
+/// Honest wall-clock timing split separating baseline rebuild, OCCT kernel mutex wait, and compute.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct MotionTimingBreakdown {
+    pub total_elapsed_ms: f64,
+    pub base_build_ms: f64,
+    pub occt_mutex_wait_ms: f64,
+    pub compute_ms: f64,
+}
+
+/// Per-frame collision & clearance evaluation produced by [`run_motion_study`] / [`run_motion_study_with_config`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotionFrameResult {
     pub step_index: usize,
@@ -594,9 +935,27 @@ pub struct MotionFrameResult {
     pub max_interference_volume_mm3: f64,
     pub min_clearance_mm: Option<f64>,
     pub colliding_pairs: Vec<(String, String)>,
+    #[serde(default = "default_true_serde")]
+    pub valid: bool,
+    #[serde(default)]
+    pub invalid_reason: Option<String>,
+    #[serde(default)]
+    pub kinematic_lin_residual_mm: Option<f64>,
+    #[serde(default)]
+    pub kinematic_ang_residual_deg: Option<f64>,
+    #[serde(default)]
+    pub target_pose_translation_mm: [f64; 3],
+    #[serde(default)]
+    pub target_pose_rotation_deg: [f64; 3],
+    #[serde(default)]
+    pub follower_poses: Vec<(ComponentId, [f64; 3], [f64; 3])>,
+    #[serde(default)]
+    pub min_clearance_pair: Option<(String, String)>,
+    #[serde(default)]
+    pub min_clearance_points_mm: Option<([f64; 3], [f64; 3])>,
 }
 
-/// Full multi-frame kinematic sweep report returned by [`run_motion_study`].
+/// Full multi-frame kinematic sweep report returned by [`run_motion_study`] / [`run_motion_study_with_config`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotionStudyReport {
     pub component_id: String,
@@ -611,6 +970,34 @@ pub struct MotionStudyReport {
     pub overall_min_clearance_mm: Option<f64>,
     pub elapsed_ms: f64,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub status: MotionStudyStatus,
+    #[serde(default)]
+    pub coverage_mode: MotionCoverageMode,
+    #[serde(default)]
+    pub resolved_component_id: Option<ComponentId>,
+    #[serde(default)]
+    pub target_leaf_path: String,
+    #[serde(default)]
+    pub request_identity: Option<MotionStudyRequestIdentity>,
+    #[serde(default)]
+    pub valid_frame_count: usize,
+    #[serde(default)]
+    pub invalid_frame_count: usize,
+    #[serde(default)]
+    pub adaptive_eval_count: usize,
+    #[serde(default)]
+    pub certified_interval_count: usize,
+    #[serde(default)]
+    pub uncertified_interval_count: usize,
+    #[serde(default)]
+    pub first_collision_detail: Option<MotionCollisionDetail>,
+    #[serde(default)]
+    pub coverage_summary_de: String,
+    #[serde(default)]
+    pub unverified_reasons: Vec<String>,
+    #[serde(default)]
+    pub timing: MotionTimingBreakdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7477,17 +7864,29 @@ fn resolve_in_context_links(
 #[allow(clippy::too_many_arguments)]
 /// Solves 6-DOF SE(3) poses for free follower components under non-gear kinematic mates
 /// using Levenberg-Marquardt in quaternion tangent space (used per frame by `run_motion_study`).
+#[cfg(test)]
 fn solve_kinematic_poses_lm(
     mates: &[&AssemblyMate],
     fixed_poses: &HashMap<ComponentId, Pose3D>,
     free_ids: &[ComponentId],
     init_free_poses: &[Pose3D],
 ) -> (Vec<Pose3D>, f64, f64) {
+    let (poses, lin_res_mm, ang_res_deg, _) =
+        solve_kinematic_poses_lm_with_dof(mates, fixed_poses, free_ids, init_free_poses);
+    (poses, lin_res_mm, ang_res_deg)
+}
+
+fn solve_kinematic_poses_lm_with_dof(
+    mates: &[&AssemblyMate],
+    fixed_poses: &HashMap<ComponentId, Pose3D>,
+    free_ids: &[ComponentId],
+    init_free_poses: &[Pose3D],
+) -> (Vec<Pose3D>, f64, f64, usize) {
     const L_CHAR_MM: f64 = 50.0;
     let mut free_poses = init_free_poses.to_vec();
     let n_vars = free_ids.len() * 6;
     if n_vars == 0 || mates.is_empty() {
-        return (free_poses, 0.0, 0.0);
+        return (free_poses, 0.0, 0.0, n_vars);
     }
     let free_index: HashMap<ComponentId, usize> = free_ids
         .iter()
@@ -7497,9 +7896,15 @@ fn solve_kinematic_poses_lm(
 
     let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
         if let Some(&k) = free_index.get(&cid) {
-            poses[k]
+            poses.get(k).copied().unwrap_or(Pose3D {
+                t: [0.0; 3],
+                q: Quat::IDENTITY,
+            })
         } else {
-            fixed_poses[&cid]
+            fixed_poses.get(&cid).copied().unwrap_or(Pose3D {
+                t: [0.0; 3],
+                q: Quat::IDENTITY,
+            })
         }
     };
 
@@ -7914,7 +8319,7 @@ fn solve_kinematic_poses_lm(
         free_poses = best_poses;
     }
 
-    let (_, r_raw, is_ang, _) = eval_residuals_with_bases(&free_poses, None);
+    let (r_final_scaled, r_raw, is_ang, _) = eval_residuals_with_bases(&free_poses, None);
     let mut lin_res_mm = 0.0_f64;
     let mut ang_res_deg = 0.0_f64;
     for (&v, &ang) in r_raw.iter().zip(is_ang.iter()) {
@@ -7930,142 +8335,864 @@ fn solve_kinematic_poses_lm(
             lin_res_mm = lin_res_mm.max(v.abs());
         }
     }
-    (free_poses, lin_res_mm, ang_res_deg)
+
+    // Check Jacobian rank/nullspace of kinematic followers at the solved pose so under-determined
+    // follower DOFs (ambiguous follower configurations) are explicitly detected and never certified.
+    let unconstrained_dofs = if n_vars > 120 {
+        1
+    } else {
+        let m_final = r_final_scaled.len();
+        if m_final == 0 {
+            n_vars
+        } else {
+            let frozen_final: Vec<([f64; 3], [f64; 3])> = mates
+                .iter()
+                .map(|&mate| {
+                    let pa_pose = eval_pose(&free_poses, mate.comp_a);
+                    let default_axis = mate_default_axis(&mate.kind);
+                    let anc_a = mate
+                        .anchor_a
+                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+                    ortho_basis(wa_n)
+                })
+                .collect();
+            let eps = 1e-6_f64;
+            let inv_2eps = 0.5 / eps;
+            let mut jac_final = vec![0.0_f64; m_final * n_vars];
+            let mut dx = vec![0.0_f64; n_vars];
+            for c in 0..n_vars {
+                dx[c] = eps;
+                let pp = apply_tangent_step(&free_poses, &dx);
+                dx[c] = -eps;
+                let pm = apply_tangent_step(&free_poses, &dx);
+                dx[c] = 0.0;
+                let (rp, rp_raw, _, wrap_p) = eval_residuals_with_bases(&pp, Some(&frozen_final));
+                let (rm, rm_raw, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_final));
+                for row in 0..m_final.min(rp.len()).min(rm.len()) {
+                    jac_final[row * n_vars + c] = if wrap_p[row] {
+                        wrap_rad(rp_raw[row] - rm_raw[row]) * L_CHAR_MM * inv_2eps
+                    } else {
+                        (rp[row] - rm[row]) * inv_2eps
+                    };
+                }
+            }
+            let all_rows: Vec<usize> = (0..m_final).collect();
+            let (rank, _) = dense_nullspace_subset(&jac_final, n_vars, &all_rows, 1e-6);
+            n_vars.saturating_sub(rank)
+        }
+    };
+
+    (free_poses, lin_res_mm, ang_res_deg, unconstrained_dofs)
+}
+
+fn collect_step_file_metadata_for_motion_hash(doc: &AssemblyDocument, out: &mut Vec<u8>) {
+    for c in &doc.components {
+        if c.suppressed {
+            continue;
+        }
+        match &c.source {
+            ComponentSource::StepFile { path } => {
+                out.extend_from_slice(b"|ASM_STEP:");
+                out.extend_from_slice(&c.id.to_le_bytes());
+                out.extend_from_slice(step_file_geometry_sha256(path).as_bytes());
+            }
+            ComponentSource::EmbeddedPart(part) => {
+                for feat in &part.features {
+                    if feat.suppressed {
+                        continue;
+                    }
+                    if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
+                        out.extend_from_slice(b"|EMB_STEP:");
+                        out.extend_from_slice(&c.id.to_le_bytes());
+                        out.extend_from_slice(
+                            step_file_geometry_sha256(Path::new(path)).as_bytes(),
+                        );
+                    }
+                }
+            }
+            ComponentSource::SubAssembly(sub) => {
+                out.extend_from_slice(b"|SUB:");
+                out.extend_from_slice(&c.id.to_le_bytes());
+                collect_step_file_metadata_for_motion_hash(sub, out);
+            }
+        }
+    }
+}
+
+fn compute_motion_assembly_content_hash(doc: &AssemblyDocument) -> String {
+    let base_hash = crate::evidence::ContentHash::from_json(doc).0;
+    let mut step_meta = Vec::new();
+    collect_step_file_metadata_for_motion_hash(doc, &mut step_meta);
+    if step_meta.is_empty() {
+        base_hash
+    } else {
+        let mut combined = Vec::with_capacity(base_hash.len() + 1 + step_meta.len());
+        combined.extend_from_slice(base_hash.as_bytes());
+        combined.push(b'|');
+        combined.extend_from_slice(&step_meta);
+        crate::drawing::sha256_hex(&combined)
+    }
+}
+
+fn compute_motion_base_geometry_pose_sha256(
+    doc: &AssemblyDocument,
+    base_out: Option<&AssemblyBuildOutput>,
+) -> String {
+    type BuiltPoseTuple<'a> = (ComponentId, &'a str, [f64; 3], [f64; 3], f64, u64);
+    type UnbuiltPoseTuple<'a> = (ComponentId, &'a str, [f64; 3], [f64; 3], bool);
+    let mut out = String::with_capacity(512);
+    if let Some(build) = base_out {
+        let comp_tuples: Vec<BuiltPoseTuple<'_>> = build
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    c.id,
+                    c.name.as_str(),
+                    c.translation_mm,
+                    c.rotation_deg,
+                    c.volume_mm3,
+                    c.geometry_key,
+                )
+            })
+            .collect();
+        let payload = (
+            "BUILT_V1",
+            build.solve_status,
+            &build.missing_components,
+            comp_tuples,
+        );
+        match crate::cache::canonical_serde::to_canonical_value(&payload) {
+            Ok(v) => crate::cache::write_canonical_json(&v, &mut out),
+            Err(err) => out.push_str(&format!(
+                "__non_serializable:{err}:{:?}",
+                build.solve_status
+            )),
+        }
+    } else {
+        let flat = flatten_assembly_for_solve(doc);
+        let comp_tuples: Vec<UnbuiltPoseTuple<'_>> = flat
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    c.id,
+                    c.display_name.as_str(),
+                    c.translation_mm,
+                    c.rotation_deg,
+                    c.fixed,
+                )
+            })
+            .collect();
+        let payload = ("UNBUILT_V1", comp_tuples);
+        match crate::cache::canonical_serde::to_canonical_value(&payload) {
+            Ok(v) => crate::cache::write_canonical_json(&v, &mut out),
+            Err(err) => out.push_str(&format!("__non_serializable:{err}:{}", doc.name)),
+        }
+    }
+    crate::drawing::sha256_hex(out.as_bytes())
+}
+
+fn preview_motion_target_identity(
+    doc: &AssemblyDocument,
+    base_out: Option<&AssemblyBuildOutput>,
+    cfg: &MotionStudyConfig,
+) -> (Option<ComponentId>, String) {
+    if let Some(build) = base_out {
+        if let Ok(idx) = resolve_motion_target_index(doc, build, cfg) {
+            if let Some(c) = build.components.get(idx) {
+                return (Some(c.id), c.name.clone());
+            }
+        }
+    }
+    let flat = flatten_assembly_for_solve(doc);
+    if let Some(req_id) = cfg.target_component_id {
+        if let Some(c) = flat.components.iter().find(|c| c.id == req_id) {
+            return (Some(c.id), c.display_name.clone());
+        }
+        return (Some(req_id), format!("#{req_id}"));
+    }
+    let sel = cfg.target_component_selector.trim();
+    if !sel.is_empty() {
+        let by_id: Vec<&SolvedCompSpec<'_>> = flat
+            .components
+            .iter()
+            .filter(|c| c.id.to_string() == sel)
+            .collect();
+        if by_id.len() == 1 {
+            return (Some(by_id[0].id), by_id[0].display_name.clone());
+        }
+        let by_name: Vec<&SolvedCompSpec<'_>> = flat
+            .components
+            .iter()
+            .filter(|c| c.display_name == sel)
+            .collect();
+        if by_name.len() == 1 {
+            return (Some(by_name[0].id), by_name[0].display_name.clone());
+        }
+    }
+    (
+        cfg.target_component_id,
+        cfg.target_component_selector.clone(),
+    )
+}
+
+fn resolve_motion_target_index(
+    doc: &AssemblyDocument,
+    base_out: &AssemblyBuildOutput,
+    cfg: &MotionStudyConfig,
+) -> Result<usize, String> {
+    if let Some(req_id) = cfg.target_component_id {
+        let matches: Vec<usize> = base_out
+            .components
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.id == req_id)
+            .map(|(idx, _)| idx)
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0]);
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "Mehrdeutige Komponenten-ID #{req_id} ({} Treffer in aufgebauter Baugruppe).",
+                matches.len()
+            ));
+        }
+        if let Some(raw) = doc.components.iter().find(|c| c.id == req_id) {
+            if raw.suppressed {
+                return Err(format!(
+                    "Zielkomponente #{} ('{}') ist unterdrueckt.",
+                    raw.id, raw.name
+                ));
+            }
+            return Err(format!(
+                "Zielkomponente #{} ('{}') hat keine gueltige B-Rep-Geometrie.",
+                raw.id, raw.name
+            ));
+        }
+        return Err(format!(
+            "Zielkomponente #{req_id} wurde in der Baugruppe nicht gefunden."
+        ));
+    }
+
+    let selector = cfg.target_component_selector.trim();
+    if selector.is_empty() {
+        return Err("Keine Zielkomponente fuer die Bewegungsstudie angegeben.".to_string());
+    }
+
+    let check_unique = |label: &str, idxs: Vec<usize>| -> Option<Result<usize, String>> {
+        if idxs.is_empty() {
+            None
+        } else if idxs.len() == 1 {
+            Some(Ok(idxs[0]))
+        } else {
+            let ids: Vec<ComponentId> = idxs
+                .iter()
+                .filter_map(|&i| base_out.components.get(i).map(|c| c.id))
+                .collect();
+            Some(Err(format!(
+                "Mehrdeutiger {label} '{selector}': {} Treffer (IDs: {ids:?}) — bitte eindeutige ComponentId angeben.",
+                idxs.len()
+            )))
+        }
+    };
+
+    // Tier 1: Exact numeric ComponentId
+    let id_matches: Vec<usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.id.to_string() == selector)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = check_unique("Komponenten-ID", id_matches) {
+        return res;
+    }
+
+    // Tier 2: Exact display name / leaf path
+    let exact_name_matches: Vec<usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == selector)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = check_unique("Komponentenname", exact_name_matches) {
+        return res;
+    }
+
+    // Tier 3: Exact part number
+    let pn_matches: Vec<usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.part_number.is_empty() && c.part_number == selector)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = check_unique("Teilenummer", pn_matches) {
+        return res;
+    }
+
+    // Tier 4: Case-insensitive display name
+    let needle = selector.to_lowercase();
+    let ci_name_matches: Vec<usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name.to_lowercase() == needle)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = check_unique("Komponentenname", ci_name_matches) {
+        return res;
+    }
+
+    // Tier 5: Case-insensitive flexible sub-assembly leaf tail
+    let tail_matches: Vec<usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.name
+                .rsplit(" / ")
+                .next()
+                .is_some_and(|tail| tail.to_lowercase() == needle)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(res) = check_unique("Unterbaugruppen-Komponentenname", tail_matches) {
+        return res;
+    }
+
+    // Distinguish suppressed / missing-B-Rep raw component for actionable diagnostics
+    let raw_matches: Vec<&AssemblyComponent> = doc
+        .components
+        .iter()
+        .filter(|c| {
+            c.id.to_string() == selector
+                || c.name == selector
+                || c.name.to_lowercase() == needle
+                || (!c.part_number.is_empty() && c.part_number == selector)
+        })
+        .collect();
+    if raw_matches.len() > 1 {
+        let ids: Vec<ComponentId> = raw_matches.iter().map(|c| c.id).collect();
+        return Err(format!(
+            "Mehrdeutiger Komponentenname '{selector}': {} Treffer (IDs: {ids:?}).",
+            raw_matches.len()
+        ));
+    }
+    if let Some(raw) = raw_matches.first() {
+        if raw.suppressed {
+            return Err(format!(
+                "Zielkomponente '{}' (ID #{}) ist unterdrueckt.",
+                raw.name, raw.id
+            ));
+        }
+        return Err(format!(
+            "Zielkomponente '{}' (ID #{}) hat keine gueltige B-Rep-Geometrie.",
+            raw.name, raw.id
+        ));
+    }
+
+    Err(format!(
+        "Komponente '{selector}' wurde in der Baugruppe nicht gefunden (oder ist unterdrueckt)."
+    ))
+}
+
+fn conservative_rotation_radius_mm(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    axis_origin: [f64; 3],
+    axis_unit_dir: [f64; 3],
+) -> f64 {
+    let xs = [bbox_min[0], bbox_max[0]];
+    let ys = [bbox_min[1], bbox_max[1]];
+    let zs = [bbox_min[2], bbox_max[2]];
+    let mut r_max = 0.0_f64;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let rel = [x - axis_origin[0], y - axis_origin[1], z - axis_origin[2]];
+                let proj = v3_dot(rel, axis_unit_dir);
+                let perp = [
+                    rel[0] - proj * axis_unit_dir[0],
+                    rel[1] - proj * axis_unit_dir[1],
+                    rel[2] - proj * axis_unit_dir[2],
+                ];
+                let r = v3_dot(perp, perp).sqrt();
+                if r.is_finite() && r > r_max {
+                    r_max = r;
+                }
+            }
+        }
+    }
+    r_max
+}
+
+fn is_earlier_in_sweep(cand: f64, current: f64, start_val: f64) -> bool {
+    (cand - start_val).abs() < (current - start_val).abs() - 1e-12
+}
+
+fn push_unique_reason(list: &mut Vec<String>, msg: String) {
+    if !list.iter().any(|existing| existing == &msg) {
+        list.push(msg);
+    }
+}
+
+fn measure_occt_infallible<R>(occt_mutex_wait_ms: &mut f64, f: impl FnOnce() -> R) -> R {
+    let prof_before = hainbuch_kernel::occt_mutex_profile();
+    let call_t0 = Instant::now();
+    let out = f();
+    let call_dt_ms = call_t0.elapsed().as_secs_f64() * 1000.0;
+    let prof_after = hainbuch_kernel::occt_mutex_profile();
+    let delta_wait_ms = prof_after
+        .total_wait_ns
+        .saturating_sub(prof_before.total_wait_ns) as f64
+        / 1_000_000.0;
+    *occt_mutex_wait_ms += delta_wait_ms.min(call_dt_ms);
+    out
+}
+
+fn measure_occt_fallible<R>(
+    occt_mutex_wait_ms: &mut f64,
+    cancel: Option<&crate::job::CancellationToken>,
+    f: impl FnOnce() -> Result<R, KernelError>,
+) -> Result<R, KernelError> {
+    let prof_before = hainbuch_kernel::occt_mutex_profile();
+    let call_t0 = Instant::now();
+    let out = f();
+    let call_dt_ms = call_t0.elapsed().as_secs_f64() * 1000.0;
+    let prof_after = hainbuch_kernel::occt_mutex_profile();
+    let delta_wait_ms = prof_after
+        .total_wait_ns
+        .saturating_sub(prof_before.total_wait_ns) as f64
+        / 1_000_000.0;
+    let cancelled_during_wait = matches!(&out, Err(e) if e.code == KernelErrorCode::Cancelled)
+        || cancel.is_some_and(crate::job::CancellationToken::is_cancelled);
+    if cancelled_during_wait {
+        // When `OcctScopedLock` aborts mid-wait on cancellation, the C++ wait counter skips the
+        // post-lock add; account for the real blocked wait duration cleanly.
+        *occt_mutex_wait_ms += call_dt_ms.max(delta_wait_ms).min(call_dt_ms);
+    } else {
+        *occt_mutex_wait_ms += delta_wait_ms.min(call_dt_ms);
+    }
+    out
+}
+
+fn finalize_motion_timing(
+    t0: Instant,
+    base_build_ms: f64,
+    raw_occt_mutex_wait_ms: f64,
+) -> MotionTimingBreakdown {
+    let total_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let occt_mutex_wait_ms = raw_occt_mutex_wait_ms.clamp(0.0, total_elapsed_ms);
+    let compute_ms = (total_elapsed_ms - occt_mutex_wait_ms).max(0.0);
+    MotionTimingBreakdown {
+        total_elapsed_ms,
+        base_build_ms: base_build_ms.min(total_elapsed_ms),
+        occt_mutex_wait_ms,
+        compute_ms,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_motion_study(
-    doc: &AssemblyDocument,
-    component_id: &str,
-    axis_origin: [f64; 3],
-    axis_dir: [f64; 3],
+fn build_motion_coverage_summary_de(
+    status: MotionStudyStatus,
     kind: MotionKind,
     start_val: f64,
     end_val: f64,
     steps: usize,
+    valid_frame_count: usize,
+    invalid_frame_count: usize,
+    adaptive_eval_count: usize,
+    certified_interval_count: usize,
+    uncertified_interval_count: usize,
+    first_collision_detail: Option<&MotionCollisionDetail>,
+    unverified_reasons: &[String],
+    warnings: &[String],
+) -> String {
+    let unit = match kind {
+        MotionKind::TranslateMm => "mm",
+        MotionKind::RotateDeg => "deg",
+    };
+    match status {
+        MotionStudyStatus::VerifiedRange => format!(
+            "Konservativ gepruefter Bereich [{start_val:.2}, {end_val:.2}] {unit}: \
+             {valid_frame_count} Basis-Frames, {adaptive_eval_count} adaptive Auswertungen, \
+             {certified_interval_count} zertifizierte Intervalle (0 unzertifiziert). \
+             Geometrische Vorpruefung — keine reale Maschinenfreigabe."
+        ),
+        MotionStudyStatus::SampledOnly => format!(
+            "Nur {valid_frame_count}/{steps} diskrete Stichproben im Bereich \
+             [{start_val:.2}, {end_val:.2}] {unit} geprueft — Zwischenraeume zwischen Stichproben \
+             wurden NICHT geprueft."
+        ),
+        MotionStudyStatus::Colliding => {
+            if let Some(det) = first_collision_detail {
+                if let Some((lo, hi)) = det.interval {
+                    format!(
+                        "Kollision erkannt bei {:.3} {unit} (Intervall [{lo:.3}, {hi:.3}], \
+                         Toleranz {:.4} {unit}) zwischen '{}' und '{}' (Volumen {:.3} mm^3).",
+                        det.value,
+                        det.interval_tolerance,
+                        det.comp_a_name,
+                        det.comp_b_name,
+                        det.interference_volume_mm3,
+                    )
+                } else {
+                    format!(
+                        "Kollision erkannt bei {:.3} {unit} zwischen '{}' und '{}' (Volumen {:.3} mm^3).",
+                        det.value, det.comp_a_name, det.comp_b_name, det.interference_volume_mm3,
+                    )
+                }
+            } else {
+                "Kollision waehrend der Bewegungsstudie erkannt.".to_string()
+            }
+        }
+        MotionStudyStatus::IncompleteUnverified => {
+            let reason = unverified_reasons
+                .first()
+                .or_else(|| warnings.first())
+                .map(String::as_str)
+                .unwrap_or("Unvollstaendige Abdeckung");
+            format!(
+                "Unvollstaendig / nicht verifiziert ({valid_frame_count} gueltige Frames, \
+                 {invalid_frame_count} ungueltige Frames, {uncertified_interval_count} \
+                 unzertifizierte Intervalle): {reason}"
+            )
+        }
+        MotionStudyStatus::Cancelled => {
+            "Bewegungsstudie kooperativ abgebrochen — kein Kollisionsfrei-Nachweis.".to_string()
+        }
+        MotionStudyStatus::Failed => {
+            let reason = unverified_reasons
+                .first()
+                .or_else(|| warnings.first())
+                .map(String::as_str)
+                .unwrap_or("Ungueltige Eingabe oder fehlende Geometrie");
+            format!("Bewegungsstudie fehlgeschlagen: {reason}")
+        }
+    }
+}
+
+struct MotionEarlyReturn<'a> {
+    cfg: &'a MotionStudyConfig,
+    component_id: String,
+    component_name: String,
+    resolved_component_id: Option<ComponentId>,
+    target_leaf_path: String,
+    request_identity: Option<MotionStudyRequestIdentity>,
+    status: MotionStudyStatus,
+    warnings: Vec<String>,
+    unverified_reasons: Vec<String>,
+    t0: Instant,
+    base_build_ms: f64,
+    occt_mutex_wait_ms: f64,
+}
+
+fn make_early_motion_report(args: MotionEarlyReturn<'_>) -> MotionStudyReport {
+    let timing = finalize_motion_timing(args.t0, args.base_build_ms, args.occt_mutex_wait_ms);
+    let coverage_summary_de = build_motion_coverage_summary_de(
+        args.status,
+        args.cfg.kind,
+        args.cfg.start_val,
+        args.cfg.end_val,
+        args.cfg.steps,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+        &args.unverified_reasons,
+        &args.warnings,
+    );
+    MotionStudyReport {
+        component_id: args.component_id,
+        component_name: args.component_name,
+        kind: args.cfg.kind,
+        start_val: args.cfg.start_val,
+        end_val: args.cfg.end_val,
+        steps: args.cfg.steps,
+        frames: Vec::new(),
+        any_collision: false,
+        first_collision_value: None,
+        overall_min_clearance_mm: None,
+        elapsed_ms: timing.total_elapsed_ms,
+        warnings: args.warnings,
+        status: args.status,
+        coverage_mode: args.cfg.coverage_mode,
+        resolved_component_id: args.resolved_component_id,
+        target_leaf_path: args.target_leaf_path,
+        request_identity: args.request_identity,
+        valid_frame_count: 0,
+        invalid_frame_count: 0,
+        adaptive_eval_count: 0,
+        certified_interval_count: 0,
+        uncertified_interval_count: 0,
+        first_collision_detail: None,
+        coverage_summary_de,
+        unverified_reasons: args.unverified_reasons,
+        timing,
+    }
+}
+
+/// Runs a fail-closed, cooperatively cancellable kinematic motion study with explicit provenance
+/// identity and optional mathematically conservative Lipschitz interval certification.
+pub fn run_motion_study_with_config(
+    doc: &AssemblyDocument,
+    cfg: &MotionStudyConfig,
+    cancel: Option<&crate::job::CancellationToken>,
 ) -> MotionStudyReport {
-    let t0 = Instant::now();
     const MAX_MOTION_STEPS: usize = 360;
-    let n_steps = steps.clamp(1, MAX_MOTION_STEPS);
-    let mut warnings = Vec::new();
-    if steps > MAX_MOTION_STEPS {
-        warnings.push(format!(
-            "Bewegungsstudie auf {MAX_MOTION_STEPS} Schritte begrenzt (angefordert: {steps})."
-        ));
-    }
+    let t0 = Instant::now();
+    let _occt_cancel_guard =
+        cancel.map(|tok| hainbuch_kernel::ScopedOcctCancelGuard::bind(tok.kernel_flag()));
+    let is_cancelled = || cancel.is_some_and(crate::job::CancellationToken::is_cancelled);
 
-    if !start_val.is_finite()
-        || !end_val.is_finite()
-        || axis_origin.iter().any(|v| !v.is_finite())
-        || axis_dir.iter().any(|v| !v.is_finite())
-        || v3_dot(axis_dir, axis_dir) <= 1e-12
-    {
-        warnings.push("Ungültige (nicht-finite) Bewegungsachsen- oder Bereichsparameter.".into());
-        return MotionStudyReport {
-            component_id: component_id.to_string(),
-            component_name: String::new(),
-            kind,
-            start_val,
-            end_val,
-            steps: n_steps,
-            frames: Vec::new(),
-            any_collision: false,
-            first_collision_value: None,
-            overall_min_clearance_mm: None,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            warnings,
-        };
-    }
-
-    // Build baseline solved assembly once (non-exploded) so all static & moving solids are positioned
-    let mut base_doc = doc.clone();
-    base_doc.exploded_factor = 0.0;
-    let base_out = base_doc.solve_and_build(0.4);
-
-    // Match component by numeric ID, exact name, part number, case-insensitive name,
-    // or inner flexible sub-assembly child name (`"SubName / ChildName"`).
-    let target_idx = base_out
-        .components
-        .iter()
-        .enumerate()
-        .find(|(_, c)| {
-            c.id.to_string() == component_id
-                || c.name == component_id
-                || (!c.part_number.is_empty() && c.part_number == component_id)
-        })
-        .or_else(|| {
-            let needle = component_id.to_lowercase();
-            base_out
-                .components
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.name.to_lowercase() == needle)
-        })
-        .or_else(|| {
-            let needle = component_id.to_lowercase();
-            base_out.components.iter().enumerate().find(|(_, c)| {
-                c.name
-                    .rsplit(" / ")
-                    .next()
-                    .is_some_and(|tail| tail.to_lowercase() == needle)
-            })
-        })
-        .map(|(idx, _)| idx);
-
-    let Some(target_idx) = target_idx else {
-        warnings.push(format!(
-            "Komponente '{}' wurde in der Baugruppe nicht gefunden (oder ist unterdrückt).",
-            component_id
-        ));
-        return MotionStudyReport {
-            component_id: component_id.to_string(),
-            component_name: String::new(),
-            kind,
-            start_val,
-            end_val,
-            steps: n_steps,
-            frames: Vec::new(),
-            any_collision: false,
-            first_collision_value: None,
-            overall_min_clearance_mm: None,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            warnings,
-        };
+    let selector_label = if !cfg.target_component_selector.is_empty() {
+        cfg.target_component_selector.clone()
+    } else if let Some(id) = cfg.target_component_id {
+        id.to_string()
+    } else {
+        String::new()
     };
 
-    if target_idx >= base_out.component_parts.len() {
-        warnings.push("Keine B-Rep-Geometrie für Zielkomponente verfügbar.".into());
-        return MotionStudyReport {
-            component_id: component_id.to_string(),
-            component_name: base_out.components[target_idx].name.clone(),
-            kind,
-            start_val,
-            end_val,
-            steps: n_steps,
-            frames: Vec::new(),
-            any_collision: false,
-            first_collision_value: None,
-            overall_min_clearance_mm: None,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    let mut warnings = Vec::new();
+    let mut unverified_reasons = Vec::new();
+    let mut occt_mutex_wait_ms = 0.0_f64;
+
+    if is_cancelled() {
+        let msg = "Bewegungsstudie vor Start abgebrochen.".to_string();
+        warnings.push(msg.clone());
+        unverified_reasons.push(msg);
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label.clone(),
+            component_name: String::new(),
+            resolved_component_id: cfg.target_component_id,
+            target_leaf_path: selector_label,
+            request_identity: Some(MotionStudyRequestIdentity::compute(doc, None, cfg)),
+            status: MotionStudyStatus::Cancelled,
             warnings,
-        };
+            unverified_reasons,
+            t0,
+            base_build_ms: 0.0,
+            occt_mutex_wait_ms,
+        });
     }
 
-    let comp_name = base_out.components[target_idx].name.clone();
-    let target_comp_id = base_out.components[target_idx].id;
-    let dir = v3_norm(axis_dir);
-
-    // Discover GearRatio-coupled follower gears when sweeping a rotation
-    struct CoupledGearFollower {
-        comp_idx: usize,
-        comp_id: ComponentId,
-        world_origin: [f64; 3],
-        world_axis: [f64; 3],
-        driver_local_axis: [f64; 3],
-        total_ratio: f64,
+    // 1. Fail-closed parameter validation
+    let mut input_errors: Vec<String> = Vec::new();
+    if cfg.steps == 0 || cfg.steps > MAX_MOTION_STEPS {
+        input_errors.push(format!(
+            "Ungueltige Schrittzahl {} (erlaubt: 1..={MAX_MOTION_STEPS}).",
+            cfg.steps
+        ));
     }
-    // Flatten flexible sub-assemblies so internal sub-assembly mates & remapped top-level mates
-    // drive gear followers and kinematic followers across flexible sub-assembly boundaries!
+    if !cfg.start_val.is_finite() || !cfg.end_val.is_finite() {
+        input_errors.push("Start- und Endwert muessen endlich (finit) sein.".to_string());
+    }
+    if cfg.axis_origin.iter().any(|v| !v.is_finite()) {
+        input_errors.push("Achsenursprung enthaelt nicht-finite Werte.".to_string());
+    }
+    if cfg.axis_dir.iter().any(|v| !v.is_finite()) || v3_dot(cfg.axis_dir, cfg.axis_dir) <= 1e-12 {
+        input_errors
+            .push("Bewegungsachse muss ein endlicher Vektor ungleich Null sein.".to_string());
+    }
+    if !cfg.min_interval_tol.is_finite() || cfg.min_interval_tol <= 0.0 {
+        input_errors.push("min_interval_tol muss endlich und > 0 sein.".to_string());
+    }
+    if !cfg.clearance_safety_margin_mm.is_finite() || cfg.clearance_safety_margin_mm < 0.0 {
+        input_errors.push("clearance_safety_margin_mm muss endlich und >= 0 sein.".to_string());
+    }
+    if !cfg.kinematic_lin_tol_mm.is_finite()
+        || cfg.kinematic_lin_tol_mm <= 0.0
+        || !cfg.kinematic_ang_tol_deg.is_finite()
+        || cfg.kinematic_ang_tol_deg <= 0.0
+    {
+        input_errors.push("Kinematik-Toleranzen muessen endlich und > 0 sein.".to_string());
+    }
+    if let Err(err) = doc.validate() {
+        input_errors.push(format!("Baugruppen-Validierung fehlgeschlagen: {err}"));
+    }
+
+    if !input_errors.is_empty() {
+        for e in input_errors {
+            warnings.push(e.clone());
+            push_unique_reason(&mut unverified_reasons, e);
+        }
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label.clone(),
+            component_name: String::new(),
+            resolved_component_id: cfg.target_component_id,
+            target_leaf_path: selector_label,
+            request_identity: Some(MotionStudyRequestIdentity::compute(doc, None, cfg)),
+            status: MotionStudyStatus::Failed,
+            warnings,
+            unverified_reasons,
+            t0,
+            base_build_ms: 0.0,
+            occt_mutex_wait_ms,
+        });
+    }
+
+    // 2. Build baseline solved assembly once (non-exploded)
+    let mut base_doc = doc.clone();
+    base_doc.exploded_factor = 0.0;
+    let base_t0 = Instant::now();
+    let base_out =
+        measure_occt_infallible(&mut occt_mutex_wait_ms, || base_doc.solve_and_build(0.4));
+    let base_build_ms = base_t0.elapsed().as_secs_f64() * 1000.0;
+
+    if is_cancelled() {
+        let msg = "Bewegungsstudie waehrend Basis-Neuaufbau abgebrochen.".to_string();
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label.clone(),
+            component_name: String::new(),
+            resolved_component_id: cfg.target_component_id,
+            target_leaf_path: selector_label,
+            request_identity: Some(MotionStudyRequestIdentity::compute(
+                doc,
+                Some(&base_out),
+                cfg,
+            )),
+            status: MotionStudyStatus::Cancelled,
+            warnings,
+            unverified_reasons,
+            t0,
+            base_build_ms,
+            occt_mutex_wait_ms,
+        });
+    }
+
+    let request_identity = Some(MotionStudyRequestIdentity::compute(
+        doc,
+        Some(&base_out),
+        cfg,
+    ));
+
+    if base_out.solve_status == AssemblySolveStatus::Inconsistent {
+        let msg =
+            "Basis-Baugruppe ist geometrisch inkonsistent (Verknuepfungskonflikt).".to_string();
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label.clone(),
+            component_name: String::new(),
+            resolved_component_id: cfg.target_component_id,
+            target_leaf_path: selector_label,
+            request_identity,
+            status: MotionStudyStatus::Failed,
+            warnings,
+            unverified_reasons,
+            t0,
+            base_build_ms,
+            occt_mutex_wait_ms,
+        });
+    }
+
+    // 3. Unambiguous target resolution (fails closed on missing, suppressed, no-B-Rep, or duplicate names)
+    let target_idx = match resolve_motion_target_index(doc, &base_out, cfg) {
+        Ok(idx) => idx,
+        Err(reason) => {
+            warnings.push(reason.clone());
+            push_unique_reason(&mut unverified_reasons, reason);
+            return make_early_motion_report(MotionEarlyReturn {
+                cfg,
+                component_id: selector_label.clone(),
+                component_name: String::new(),
+                resolved_component_id: cfg.target_component_id,
+                target_leaf_path: selector_label,
+                request_identity,
+                status: MotionStudyStatus::Failed,
+                warnings,
+                unverified_reasons,
+                t0,
+                base_build_ms,
+                occt_mutex_wait_ms,
+            });
+        }
+    };
+
+    let (Some(target_comp_render), Some(target_part_built)) = (
+        base_out.components.get(target_idx),
+        base_out.component_parts.get(target_idx),
+    ) else {
+        let msg = "Keine B-Rep-Geometrie fuer Zielkomponente verfuegbar.".to_string();
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label.clone(),
+            component_name: base_out
+                .components
+                .get(target_idx)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            resolved_component_id: base_out.components.get(target_idx).map(|c| c.id),
+            target_leaf_path: base_out
+                .components
+                .get(target_idx)
+                .map(|c| c.name.clone())
+                .unwrap_or(selector_label),
+            request_identity,
+            status: MotionStudyStatus::Failed,
+            warnings,
+            unverified_reasons,
+            t0,
+            base_build_ms,
+            occt_mutex_wait_ms,
+        });
+    };
+
+    let comp_name = target_comp_render.name.clone();
+    let target_comp_id = target_comp_render.id;
+    let target_leaf_path = comp_name.clone();
+    let base_solid = &target_part_built.solid;
+    let target_base_mp =
+        measure_occt_infallible(&mut occt_mutex_wait_ms, || base_solid.mass_properties());
+    if !target_base_mp.volume_mm3.is_finite() || target_base_mp.volume_mm3 <= 1e-9 {
+        let msg = format!(
+            "Zielkomponente '#{target_comp_id} {comp_name}' besitzt keinen gueltigen Volumenkoerper (Volumen={:.3} mm^3).",
+            target_base_mp.volume_mm3
+        );
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+        return make_early_motion_report(MotionEarlyReturn {
+            cfg,
+            component_id: selector_label,
+            component_name: comp_name,
+            resolved_component_id: Some(target_comp_id),
+            target_leaf_path,
+            request_identity,
+            status: MotionStudyStatus::Failed,
+            warnings,
+            unverified_reasons,
+            t0,
+            base_build_ms,
+            occt_mutex_wait_ms,
+        });
+    }
+
+    if !base_out.missing_components.is_empty() {
+        let msg = format!(
+            "Basis-Baugruppe unvollstaendig ({} Komponente(n) ohne gueltige B-Rep-Geometrie: {}).",
+            base_out.missing_components.len(),
+            base_out.missing_components.join("; ")
+        );
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+    }
+
+    let dir = v3_norm(cfg.axis_dir);
     let flattened_motion = flatten_assembly_for_solve(&base_doc);
     let flat_motion_mates: Vec<&AssemblyMate> =
         flattened_motion.mates.iter().map(|(_, m)| m).collect();
@@ -8081,8 +9208,49 @@ pub fn run_motion_study(
         .iter()
         .map(|c| (c.id, c.fixed))
         .collect();
+
+    // 4. Enforce Fix-mate integrity
+    let target_is_fixed = *comp_fixed_map.get(&target_comp_id).unwrap_or(&false);
+    if target_is_fixed {
+        if !cfg.allow_fixed_target {
+            let msg = format!(
+                "Fix-Verletzung: Zielkomponente '#{target_comp_id} {comp_name}' ist fixiert (fixed=true) und darf ohne explizite Freikoerper-Vorschau nicht bewegt werden."
+            );
+            warnings.push(msg.clone());
+            push_unique_reason(&mut unverified_reasons, msg);
+            return make_early_motion_report(MotionEarlyReturn {
+                cfg,
+                component_id: selector_label,
+                component_name: comp_name,
+                resolved_component_id: Some(target_comp_id),
+                target_leaf_path,
+                request_identity,
+                status: MotionStudyStatus::IncompleteUnverified,
+                warnings,
+                unverified_reasons,
+                t0,
+                base_build_ms,
+                occt_mutex_wait_ms,
+            });
+        }
+        let msg = format!(
+            "Freikoerper-Vorschau: Zielkomponente '#{target_comp_id} {comp_name}' ist fixiert (fixed=true) — Fixierung wurde uebersteuert (kein verifizierter Bereich)."
+        );
+        warnings.push(msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+    }
+
+    // 5. Discover GearRatio-coupled followers & non-gear LM kinematic followers
+    struct CoupledGearFollower {
+        comp_idx: usize,
+        comp_id: ComponentId,
+        world_origin: [f64; 3],
+        world_axis: [f64; 3],
+        driver_local_axis: [f64; 3],
+        total_ratio: f64,
+    }
     let mut coupled_gears: Vec<CoupledGearFollower> = Vec::new();
-    if kind == MotionKind::RotateDeg {
+    if cfg.kind == MotionKind::RotateDeg {
         let mut visited_ids: HashSet<ComponentId> = HashSet::new();
         visited_ids.insert(target_comp_id);
         type GearBfsNode = (ComponentId, [f64; 3], Option<[f64; 3]>, f64);
@@ -8144,7 +9312,9 @@ pub fn run_motion_study(
                         .unwrap_or(1.0);
                     (root_local_ax, sign)
                 };
-                let nbr_comp = &base_out.components[nbr_idx];
+                let Some(nbr_comp) = base_out.components.get(nbr_idx) else {
+                    continue;
+                };
                 let q_nbr0 = Quat::from_euler_xyz_deg(nbr_comp.rotation_deg);
                 let world_origin = v3_add(
                     nbr_comp.translation_mm,
@@ -8166,15 +9336,13 @@ pub fn run_motion_study(
         }
     }
 
-    let mut moving_comp_ids: HashSet<ComponentId> = HashSet::new();
-    moving_comp_ids.insert(target_comp_id);
+    let mut driver_and_gear_ids: HashSet<ComponentId> = HashSet::new();
+    driver_and_gear_ids.insert(target_comp_id);
     for g in &coupled_gears {
-        moving_comp_ids.insert(g.comp_id);
+        driver_and_gear_ids.insert(g.comp_id);
     }
 
-    // Discover non-gear kinematically coupled follower components reachable from driven/geared
-    // components via active non-GearRatio mates (Rigid, Coincident, Concentric, Distance,
-    // Revolute, Slider, Parallel, Perpendicular, Angle, LimitDistance).
+    let mut moving_comp_ids: HashSet<ComponentId> = driver_and_gear_ids.clone();
     let mut kinematic_follower_ids: Vec<ComponentId> = Vec::new();
     {
         let mut kin_visited: HashSet<ComponentId> = moving_comp_ids.clone();
@@ -8222,6 +9390,55 @@ pub fn run_motion_study(
                     || kinematic_follower_set.contains(&m.comp_b))
         })
         .collect();
+
+    // Non-gear mates constraining the driver / coupled gears against stationary parts (plus ALL
+    // LimitDistance mates involving any moving body) — checked at every frame so violations fail closed!
+    let direct_limit_and_constraint_mates: Vec<&AssemblyMate> = flat_motion_mates
+        .iter()
+        .copied()
+        .filter(|m| {
+            if m.suppressed
+                || matches!(m.kind, MateKind::GearRatio { .. })
+                || !active_comp_set.contains(&m.comp_a)
+                || !active_comp_set.contains(&m.comp_b)
+            {
+                return false;
+            }
+            let a_mov = moving_comp_ids.contains(&m.comp_a);
+            let b_mov = moving_comp_ids.contains(&m.comp_b);
+            if !a_mov && !b_mov {
+                return false;
+            }
+            if matches!(m.kind, MateKind::LimitDistance { .. }) {
+                return true;
+            }
+            // Mates involving kinematic followers are checked via LM residual.
+            if kinematic_follower_set.contains(&m.comp_a)
+                || kinematic_follower_set.contains(&m.comp_b)
+            {
+                return false;
+            }
+            // Moving <-> stationary mates must hold at every frame.
+            a_mov != b_mov
+        })
+        .collect();
+
+    // Non-gear mates between driver and coupled gear followers (e.g. a Revolute mate anchored on the
+    // driver instead of a stationary housing): warn & block `VerifiedRange` if residual rises.
+    let driver_gear_cross_mates: Vec<&AssemblyMate> = flat_motion_mates
+        .iter()
+        .copied()
+        .filter(|m| {
+            !m.suppressed
+                && !matches!(
+                    m.kind,
+                    MateKind::GearRatio { .. } | MateKind::LimitDistance { .. }
+                )
+                && driver_and_gear_ids.contains(&m.comp_a)
+                && driver_and_gear_ids.contains(&m.comp_b)
+        })
+        .collect();
+
     let base_poses: HashMap<ComponentId, Pose3D> = base_out
         .components
         .iter()
@@ -8235,84 +9452,207 @@ pub fn run_motion_study(
             )
         })
         .collect();
-    let mut prev_kin_poses: Vec<Pose3D> = kinematic_follower_ids
-        .iter()
-        .map(|cid| base_poses[cid])
-        .collect();
 
-    // Precompute static component bounding boxes & baseline static-vs-static interference/clearance
-    let static_bboxes: Vec<([f64; 3], [f64; 3])> = base_out
+    // Precompute static component bounding boxes & baseline static-vs-static collisions
+    let n_parts = base_out
         .component_parts
-        .iter()
-        .map(|p| {
-            let mp = p.solid.mass_properties();
-            (mp.bbox_min, mp.bbox_max)
-        })
-        .collect();
+        .len()
+        .min(base_out.components.len());
+    let mut static_bboxes: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(n_parts);
+    for (idx, p) in base_out.component_parts.iter().take(n_parts).enumerate() {
+        if idx == target_idx {
+            static_bboxes.push((target_base_mp.bbox_min, target_base_mp.bbox_max));
+        } else {
+            let mp = measure_occt_infallible(&mut occt_mutex_wait_ms, || p.solid.mass_properties());
+            static_bboxes.push((mp.bbox_min, mp.bbox_max));
+        }
+    }
 
-    let mut static_collisions: Vec<(String, String, f64)> = Vec::new();
+    let mut static_collisions: Vec<MotionCollisionDetail> = Vec::new();
     let mut static_min_clearance: Option<f64> = None;
+    let mut static_min_pair: Option<(String, String)> = None;
+    let mut static_min_pts: Option<([f64; 3], [f64; 3])> = None;
     for col in &base_out.collisions {
         if moving_comp_ids.contains(&col.comp_a_id) || moving_comp_ids.contains(&col.comp_b_id) {
             continue;
         }
         if col.report.interferes {
-            static_collisions.push((
-                col.comp_a_name.clone(),
-                col.comp_b_name.clone(),
-                col.report.interference_volume_mm3,
-            ));
-        } else {
-            static_min_clearance = Some(match static_min_clearance {
-                Some(prev) => prev.min(col.report.min_distance_mm),
-                None => col.report.min_distance_mm,
+            static_collisions.push(MotionCollisionDetail {
+                value: cfg.start_val,
+                interval: None,
+                comp_a_id: col.comp_a_id,
+                comp_a_name: col.comp_a_name.clone(),
+                comp_b_id: col.comp_b_id,
+                comp_b_name: col.comp_b_name.clone(),
+                min_distance_mm: col.report.min_distance_mm,
+                interference_volume_mm3: col.report.interference_volume_mm3,
+                point_a_mm: col.report.point_a,
+                point_b_mm: col.report.point_b,
+                interval_tolerance: 0.0,
             });
+        } else if col.report.min_distance_mm.is_finite() {
+            let better = static_min_clearance.is_none_or(|prev| col.report.min_distance_mm < prev);
+            if better {
+                static_min_clearance = Some(col.report.min_distance_mm);
+                static_min_pair = Some((col.comp_a_name.clone(), col.comp_b_name.clone()));
+                static_min_pts = Some((col.report.point_a, col.report.point_b));
+            }
         }
     }
 
-    let base_solid = &base_out.component_parts[target_idx].solid;
-    let q_driver0 = Quat::from_euler_xyz_deg(base_out.components[target_idx].rotation_deg);
-    let mut frames = Vec::with_capacity(n_steps);
-    let mut any_collision = false;
-    let mut first_collision_value: Option<f64> = None;
-    let mut overall_min_clearance_mm: Option<f64> = None;
+    // 6. Compute exact conservative Lipschitz displacement bounds L_i (mm per sweep unit)
+    let q_driver0 = Quat::from_euler_xyz_deg(target_comp_render.rotation_deg);
+    let mut lipschitz_bounds: Vec<f64> = vec![0.0_f64; n_parts];
+    let mut lipschitz_uncertifiable_reason: Option<String> = None;
 
-    for step_index in 0..n_steps {
-        let frac = if n_steps <= 1 {
-            0.0
-        } else {
-            step_index as f64 / (n_steps - 1) as f64
+    if target_idx < n_parts {
+        lipschitz_bounds[target_idx] = match cfg.kind {
+            MotionKind::TranslateMm => 1.0,
+            MotionKind::RotateDeg => {
+                let (bmin, bmax) = static_bboxes[target_idx];
+                let r_max = conservative_rotation_radius_mm(bmin, bmax, cfg.axis_origin, dir);
+                r_max * (std::f64::consts::PI / 180.0)
+            }
         };
-        let value = start_val + (end_val - start_val) * frac;
+    }
 
-        let base_driver_pose = base_poses[&target_comp_id];
-        let (swept_res, driver_step_pose) = match kind {
+    for g in &coupled_gears {
+        if g.comp_idx >= n_parts {
+            continue;
+        }
+        let w_shaft = v3_norm(q_driver0.rot_vec(g.driver_local_axis));
+        if v3_dot(dir, w_shaft).abs() < 1.0 - 1e-6 {
+            lipschitz_uncertifiable_reason = Some(format!(
+                "Schraege Antriebsachse fuer gekoppeltes Zahnrad '#{}': keine lineare Lipschitz-Schranke fuer kontinuierliche Intervall-Zertifizierung.",
+                g.comp_id
+            ));
+        } else {
+            let (bmin, bmax) = static_bboxes[g.comp_idx];
+            let r_max_g = conservative_rotation_radius_mm(bmin, bmax, g.world_origin, g.world_axis);
+            lipschitz_bounds[g.comp_idx] =
+                r_max_g * g.total_ratio.abs() * (std::f64::consts::PI / 180.0);
+        }
+    }
+
+    if !kinematic_follower_ids.is_empty() {
+        lipschitz_uncertifiable_reason = Some(
+            "Kinematik-Folgeteile (LM-Solver) besitzen zwischen Stichproben keine analytische Lipschitz-Schranke — kontinuierliche Intervall-Zertifizierung nicht moeglich."
+                .to_string(),
+        );
+    }
+
+    let moving_indices: HashSet<usize> = moving_comp_ids
+        .iter()
+        .filter_map(|cid| comp_id_to_idx.get(cid).copied())
+        .filter(|&idx| idx < n_parts)
+        .collect();
+
+    struct EvaluatedSample {
+        frame: MotionFrameResult,
+        first_collision: Option<MotionCollisionDetail>,
+        pair_clearances: HashMap<(usize, usize), f64>,
+        underdetermined_follower_dofs: usize,
+        cross_mate_warnings: Vec<String>,
+    }
+
+    enum SampleOutcome {
+        Cancelled,
+        Evaluated(Box<EvaluatedSample>),
+    }
+
+    let base_driver_pose = base_poses.get(&target_comp_id).copied().unwrap_or(Pose3D {
+        t: [0.0; 3],
+        q: Quat::IDENTITY,
+    });
+
+    let eval_sample = |value: f64,
+                       step_index: usize,
+                       kin_seed: &mut Vec<Pose3D>,
+                       wait_ms_acc: &mut f64|
+     -> SampleOutcome {
+        if is_cancelled() {
+            return SampleOutcome::Cancelled;
+        }
+        let make_invalid_frame = |reason: String,
+                                  lin_res: Option<f64>,
+                                  ang_res: Option<f64>,
+                                  t_pose: [f64; 3],
+                                  r_pose: [f64; 3],
+                                  f_poses: Vec<(ComponentId, [f64; 3], [f64; 3])>|
+         -> SampleOutcome {
+            SampleOutcome::Evaluated(Box::new(EvaluatedSample {
+                frame: MotionFrameResult {
+                    step_index,
+                    value,
+                    has_collision: false,
+                    collision_count: 0,
+                    max_interference_volume_mm3: 0.0,
+                    min_clearance_mm: None,
+                    colliding_pairs: Vec::new(),
+                    valid: false,
+                    invalid_reason: Some(reason),
+                    kinematic_lin_residual_mm: lin_res,
+                    kinematic_ang_residual_deg: ang_res,
+                    target_pose_translation_mm: t_pose,
+                    target_pose_rotation_deg: r_pose,
+                    follower_poses: f_poses,
+                    min_clearance_pair: None,
+                    min_clearance_points_mm: None,
+                },
+                first_collision: None,
+                pair_clearances: HashMap::new(),
+                underdetermined_follower_dofs: 0,
+                cross_mate_warnings: Vec::new(),
+            }))
+        };
+
+        let zero_disp = value.abs() < 1e-12;
+        let (swept_res, driver_step_pose, target_t_out, target_r_out) = match cfg.kind {
             MotionKind::TranslateMm => {
                 let delta = [dir[0] * value, dir[1] * value, dir[2] * value];
                 let step_pose = Pose3D {
                     t: v3_add(base_driver_pose.t, delta),
                     q: base_driver_pose.q,
                 };
-                let res = if is_zero_vec3(delta) {
-                    base_solid.deep_copy()
+                let (t_out, r_out) = if zero_disp {
+                    (
+                        target_comp_render.translation_mm,
+                        target_comp_render.rotation_deg,
+                    )
                 } else {
-                    base_solid.transformed(delta, [0.0; 3])
+                    (step_pose.t, target_comp_render.rotation_deg)
                 };
-                (res, step_pose)
+                let res = if is_zero_vec3(delta) {
+                    measure_occt_fallible(wait_ms_acc, cancel, || base_solid.deep_copy())
+                } else {
+                    measure_occt_fallible(wait_ms_acc, cancel, || {
+                        base_solid.transformed(delta, [0.0; 3])
+                    })
+                };
+                (res, step_pose, t_out, r_out)
             }
             MotionKind::RotateDeg => {
                 if value.abs() < 1e-9 {
-                    (base_solid.deep_copy(), base_driver_pose)
+                    let res = measure_occt_fallible(wait_ms_acc, cancel, || base_solid.deep_copy());
+                    (
+                        res,
+                        base_driver_pose,
+                        target_comp_render.translation_mm,
+                        target_comp_render.rotation_deg,
+                    )
                 } else {
                     let rad = value.to_radians();
                     let q_rot = Quat::from_rotvec([dir[0] * rad, dir[1] * rad, dir[2] * rad]);
                     let euler = q_rot.to_euler_xyz_deg();
-                    let t = v3_sub(axis_origin, q_rot.rot_vec(axis_origin));
+                    let t = v3_sub(cfg.axis_origin, q_rot.rot_vec(cfg.axis_origin));
                     let step_pose = Pose3D {
                         t: v3_add(t, q_rot.rot_vec(base_driver_pose.t)),
                         q: q_rot.mul(base_driver_pose.q).normalized(),
                     };
-                    (base_solid.transformed(t, euler), step_pose)
+                    let res = measure_occt_fallible(wait_ms_acc, cancel, || {
+                        base_solid.transformed(t, euler)
+                    });
+                    (res, step_pose, step_pose.t, step_pose.q.to_euler_xyz_deg())
                 }
             }
         };
@@ -8320,16 +9660,27 @@ pub fn run_motion_study(
         let swept_solid = match swept_res {
             Ok(s) => s,
             Err(e) => {
-                warnings.push(format!(
-                    "Schritt {step_index} (Wert={value:.3}): Transformation fehlgeschlagen ({e})"
-                ));
-                continue;
+                if e.code == KernelErrorCode::Cancelled || is_cancelled() {
+                    return SampleOutcome::Cancelled;
+                }
+                return make_invalid_frame(
+                    format!(
+                        "Schritt {step_index} (Wert={value:.3}): Zielkomponenten-Transformation fehlgeschlagen ({e})"
+                    ),
+                    None,
+                    None,
+                    target_t_out,
+                    target_r_out,
+                    Vec::new(),
+                );
             }
         };
-        let swept_mp = swept_solid.mass_properties();
+        if is_cancelled() {
+            return SampleOutcome::Cancelled;
+        }
+        let swept_mp = measure_occt_infallible(wait_ms_acc, || swept_solid.mass_properties());
 
-        // Transform GearRatio-coupled follower solids using exact Swing-Twist shaft spin measurement
-        type MovingSolidEntry = (BrepSolid, ([f64; 3], [f64; 3]), String);
+        type MovingSolidEntry = (BrepSolid, ([f64; 3], [f64; 3]), String, ComponentId);
         let mut moving_map: HashMap<usize, MovingSolidEntry> =
             HashMap::with_capacity(1 + coupled_gears.len() + kinematic_follower_ids.len());
         moving_map.insert(
@@ -8338,20 +9689,22 @@ pub fn run_motion_study(
                 swept_solid,
                 (swept_mp.bbox_min, swept_mp.bbox_max),
                 comp_name.clone(),
+                target_comp_id,
             ),
         );
-        let mut fixed_poses_step = if !kinematic_follower_ids.is_empty() {
-            let mut m = base_poses.clone();
-            m.insert(target_comp_id, driver_step_pose);
-            m
-        } else {
-            HashMap::new()
-        };
-        if kind == MotionKind::RotateDeg && !coupled_gears.is_empty() {
+
+        let mut all_poses_step = base_poses.clone();
+        all_poses_step.insert(target_comp_id, driver_step_pose);
+        let mut follower_poses_out: Vec<(ComponentId, [f64; 3], [f64; 3])> = Vec::new();
+
+        // Coupled GearRatio followers
+        if cfg.kind == MotionKind::RotateDeg && !coupled_gears.is_empty() {
             let rad_total = value.to_radians();
             let n_sub = ((rad_total.abs() / std::f64::consts::FRAC_PI_4).ceil() as usize).max(1);
             for g in &coupled_gears {
-                // Measure exact unwrapped shaft spin around the driver's true 3D shaft axis via Swing-Twist
+                if is_cancelled() {
+                    return SampleOutcome::Cancelled;
+                }
                 let mut accum_spin = 0.0_f64;
                 let mut prev_spin = shaft_spin_angle(q_driver0, g.driver_local_axis);
                 for s in 1..=n_sub {
@@ -8364,10 +9717,35 @@ pub fn run_motion_study(
                     prev_spin = cur_spin;
                 }
                 let theta_g = accum_spin * g.total_ratio;
-                let g_base = &base_out.component_parts[g.comp_idx].solid;
-                let g_pose0 = base_poses[&g.comp_id];
-                let (g_res, g_step_pose) = if theta_g.abs() < 1e-9 {
-                    (g_base.deep_copy(), g_pose0)
+                let (Some(g_part), Some(g_comp_render)) = (
+                    base_out.component_parts.get(g.comp_idx),
+                    base_out.components.get(g.comp_idx),
+                ) else {
+                    return make_invalid_frame(
+                        format!(
+                            "Schritt {step_index} (Wert={value:.3}): Gekoppeltes Zahnrad #{} nicht im B-Rep-Aufbau vorhanden.",
+                            g.comp_id
+                        ),
+                        None,
+                        None,
+                        target_t_out,
+                        target_r_out,
+                        follower_poses_out,
+                    );
+                };
+                let g_base = &g_part.solid;
+                let g_pose0 = base_poses.get(&g.comp_id).copied().unwrap_or(Pose3D {
+                    t: [0.0; 3],
+                    q: Quat::IDENTITY,
+                });
+                let (g_res, g_step_pose, gt_out, gr_out) = if theta_g.abs() < 1e-9 {
+                    let res = measure_occt_fallible(wait_ms_acc, cancel, || g_base.deep_copy());
+                    (
+                        res,
+                        g_pose0,
+                        g_comp_render.translation_mm,
+                        g_comp_render.rotation_deg,
+                    )
                 } else {
                     let q_g = Quat::from_rotvec([
                         g.world_axis[0] * theta_g,
@@ -8380,195 +9758,1019 @@ pub fn run_motion_study(
                         t: v3_add(t_g, q_g.rot_vec(g_pose0.t)),
                         q: q_g.mul(g_pose0.q).normalized(),
                     };
-                    (g_base.transformed(t_g, euler_g), step_pose)
+                    let res = measure_occt_fallible(wait_ms_acc, cancel, || {
+                        g_base.transformed(t_g, euler_g)
+                    });
+                    (res, step_pose, step_pose.t, step_pose.q.to_euler_xyz_deg())
                 };
-                if !fixed_poses_step.is_empty() {
-                    fixed_poses_step.insert(g.comp_id, g_step_pose);
-                }
+                all_poses_step.insert(g.comp_id, g_step_pose);
+                follower_poses_out.push((g.comp_id, gt_out, gr_out));
                 match g_res {
                     Ok(g_solid) => {
-                        let g_mp = g_solid.mass_properties();
+                        let g_mp =
+                            measure_occt_infallible(wait_ms_acc, || g_solid.mass_properties());
                         moving_map.insert(
                             g.comp_idx,
                             (
                                 g_solid,
                                 (g_mp.bbox_min, g_mp.bbox_max),
-                                base_out.component_parts[g.comp_idx].name.clone(),
+                                g_part.name.clone(),
+                                g.comp_id,
                             ),
                         );
                     }
                     Err(e) => {
-                        warnings.push(format!(
-                            "Schritt {step_index}: Gekoppeltes Zahnrad '{}' Transformation fehlgeschlagen ({e})",
-                            base_out.component_parts[g.comp_idx].name
-                        ));
+                        if e.code == KernelErrorCode::Cancelled || is_cancelled() {
+                            return SampleOutcome::Cancelled;
+                        }
+                        // Fail closed: NEVER fall back to stale static solid!
+                        return make_invalid_frame(
+                            format!(
+                                "Schritt {step_index} (Wert={value:.3}): Gekoppeltes Zahnrad '{}' Transformation fehlgeschlagen ({e})",
+                                g_part.name
+                            ),
+                            None,
+                            None,
+                            target_t_out,
+                            target_r_out,
+                            follower_poses_out,
+                        );
                     }
                 }
             }
         }
 
-        // Solve non-gear kinematic mate followers (Rigid, Coincident, Concentric, Distance,
-        // Revolute, Slider, Parallel, Perpendicular, Angle, LimitDistance) at this motion frame.
+        // Solve non-gear LM kinematic followers
+        let mut kin_lin_res_opt: Option<f64> = None;
+        let mut kin_ang_res_opt: Option<f64> = None;
+        let mut underdetermined_dofs = 0usize;
         if !kinematic_follower_ids.is_empty() && !kinematic_mates.is_empty() {
-            let (solved_kin, lin_res_mm, ang_res_deg) = solve_kinematic_poses_lm(
-                &kinematic_mates,
-                &fixed_poses_step,
-                &kinematic_follower_ids,
-                &prev_kin_poses,
-            );
-            if lin_res_mm > 0.5 || ang_res_deg > 1.0 {
-                warnings.push(format!(
-                    "Schritt {step_index} (Wert={value:.3}): Kinematik-Verknüpfungen nicht vollständig erfüllt (lin={lin_res_mm:.2} mm, ang={ang_res_deg:.2} deg)."
-                ));
+            let (solved_kin, lin_res_mm, ang_res_deg, free_dofs) =
+                solve_kinematic_poses_lm_with_dof(
+                    &kinematic_mates,
+                    &all_poses_step,
+                    &kinematic_follower_ids,
+                    kin_seed,
+                );
+            kin_lin_res_opt = Some(lin_res_mm);
+            kin_ang_res_opt = Some(ang_res_deg);
+            underdetermined_dofs = free_dofs;
+
+            let poses_finite = solved_kin.iter().all(|p| {
+                p.t.iter().all(|v| v.is_finite())
+                    && p.q.w.is_finite()
+                    && p.q.x.is_finite()
+                    && p.q.y.is_finite()
+                    && p.q.z.is_finite()
+            });
+            if !poses_finite
+                || !lin_res_mm.is_finite()
+                || !ang_res_deg.is_finite()
+                || lin_res_mm > cfg.kinematic_lin_tol_mm
+                || ang_res_deg > cfg.kinematic_ang_tol_deg
+            {
+                // Fail closed: DO NOT evaluate collisions against stale or violated follower poses!
+                return make_invalid_frame(
+                    format!(
+                        "Schritt {step_index} (Wert={value:.3}): Kinematik-Verknuepfungen nicht erfuellt (lin={lin_res_mm:.3} mm > {:.3} mm oder ang={ang_res_deg:.3} deg > {:.3} deg).",
+                        cfg.kinematic_lin_tol_mm, cfg.kinematic_ang_tol_deg
+                    ),
+                    Some(lin_res_mm),
+                    Some(ang_res_deg),
+                    target_t_out,
+                    target_r_out,
+                    follower_poses_out,
+                );
             }
-            prev_kin_poses = solved_kin.clone();
+
+            *kin_seed = solved_kin.clone();
             for (k, &fid) in kinematic_follower_ids.iter().enumerate() {
+                if is_cancelled() {
+                    return SampleOutcome::Cancelled;
+                }
                 let Some(&f_idx) = comp_id_to_idx.get(&fid) else {
                     continue;
                 };
-                let p_base = base_poses[&fid];
-                let p_step = solved_kin[k];
+                let (Some(f_part), Some(f_comp_render), Some(&p_step)) = (
+                    base_out.component_parts.get(f_idx),
+                    base_out.components.get(f_idx),
+                    solved_kin.get(k),
+                ) else {
+                    return make_invalid_frame(
+                        format!(
+                            "Schritt {step_index} (Wert={value:.3}): Kinematik-Folgeteil #{fid} fehlt im B-Rep-Aufbau."
+                        ),
+                        kin_lin_res_opt,
+                        kin_ang_res_opt,
+                        target_t_out,
+                        target_r_out,
+                        follower_poses_out,
+                    );
+                };
+                let p_base = base_poses.get(&fid).copied().unwrap_or(Pose3D {
+                    t: [0.0; 3],
+                    q: Quat::IDENTITY,
+                });
                 let delta_q = p_step.q.mul(p_base.q.conjugate()).normalized();
                 let delta_t = v3_sub(p_step.t, delta_q.rot_vec(p_base.t));
                 let delta_euler = delta_q.to_euler_xyz_deg();
-                let f_base_solid = &base_out.component_parts[f_idx].solid;
-                let f_res = if is_zero_vec3(delta_t) && is_zero_vec3(delta_euler) {
-                    f_base_solid.deep_copy()
+                let (ft_out, fr_out) = if is_zero_vec3(delta_t) && is_zero_vec3(delta_euler) {
+                    (f_comp_render.translation_mm, f_comp_render.rotation_deg)
                 } else {
-                    f_base_solid.transformed(delta_t, delta_euler)
+                    (p_step.t, p_step.q.to_euler_xyz_deg())
+                };
+                all_poses_step.insert(fid, p_step);
+                follower_poses_out.push((fid, ft_out, fr_out));
+
+                let f_base_solid = &f_part.solid;
+                let f_res = if is_zero_vec3(delta_t) && is_zero_vec3(delta_euler) {
+                    measure_occt_fallible(wait_ms_acc, cancel, || f_base_solid.deep_copy())
+                } else {
+                    measure_occt_fallible(wait_ms_acc, cancel, || {
+                        f_base_solid.transformed(delta_t, delta_euler)
+                    })
                 };
                 match f_res {
                     Ok(f_solid) => {
-                        let f_mp = f_solid.mass_properties();
+                        let f_mp =
+                            measure_occt_infallible(wait_ms_acc, || f_solid.mass_properties());
                         moving_map.insert(
                             f_idx,
                             (
                                 f_solid,
                                 (f_mp.bbox_min, f_mp.bbox_max),
-                                base_out.component_parts[f_idx].name.clone(),
+                                f_part.name.clone(),
+                                fid,
                             ),
                         );
                     }
                     Err(e) => {
-                        warnings.push(format!(
-                            "Schritt {step_index}: Kinematik-Folgeteil '{}' Transformation fehlgeschlagen ({e})",
-                            base_out.component_parts[f_idx].name
-                        ));
+                        if e.code == KernelErrorCode::Cancelled || is_cancelled() {
+                            return SampleOutcome::Cancelled;
+                        }
+                        // Fail closed: NEVER fall back to stale static solid!
+                        return make_invalid_frame(
+                            format!(
+                                "Schritt {step_index} (Wert={value:.3}): Kinematik-Folgeteil '{}' Transformation fehlgeschlagen ({e})",
+                                f_part.name
+                            ),
+                            kin_lin_res_opt,
+                            kin_ang_res_opt,
+                            target_t_out,
+                            target_r_out,
+                            follower_poses_out,
+                        );
                     }
                 }
             }
         }
 
+        // Verify direct LimitDistance & moving-vs-stationary mates at solved step poses!
+        let mut mate_buf = MateResidualBuf::with_capacity(8);
+        let limit_lin_tol_mm = 1e-3_f64.min(cfg.kinematic_lin_tol_mm);
+        for &mate in &direct_limit_and_constraint_mates {
+            let (Some(&pa_pose), Some(&pb_pose)) = (
+                all_poses_step.get(&mate.comp_a),
+                all_poses_step.get(&mate.comp_b),
+            ) else {
+                continue;
+            };
+            mate_buf.clear();
+            eval_single_mate_residuals(mate, pa_pose, pb_pose, 50.0, None, &mut mate_buf);
+            let (m_lin_mm, m_ang_deg, m_non_finite) =
+                summarize_mate_span(&mate_buf.raw, &mate_buf.is_ang, 0, mate_buf.raw.len());
+            let is_limit = matches!(mate.kind, MateKind::LimitDistance { .. });
+            let eff_lin_tol = if is_limit {
+                limit_lin_tol_mm
+            } else {
+                cfg.kinematic_lin_tol_mm
+            };
+            if m_non_finite || m_lin_mm > eff_lin_tol || m_ang_deg > cfg.kinematic_ang_tol_deg {
+                let kind_lbl = if is_limit {
+                    "LimitDistance-Verletzung"
+                } else {
+                    "Verknuepfungsverletzung"
+                };
+                return make_invalid_frame(
+                    format!(
+                        "Schritt {step_index} (Wert={value:.3}): {kind_lbl} in '{}' (Mate #{}) — lin={m_lin_mm:.3} mm, ang={m_ang_deg:.3} deg.",
+                        mate.name, mate.id
+                    ),
+                    Some(kin_lin_res_opt.map_or(m_lin_mm, |prev| prev.max(m_lin_mm))),
+                    Some(kin_ang_res_opt.map_or(m_ang_deg, |prev| prev.max(m_ang_deg))),
+                    target_t_out,
+                    target_r_out,
+                    follower_poses_out,
+                );
+            }
+        }
+
+        // Check cross-mates between driver and coupled gear followers (block VerifiedRange if mismatched)
+        let mut cross_mate_warnings = Vec::new();
+        for &mate in &driver_gear_cross_mates {
+            let (Some(&pa_pose), Some(&pb_pose)) = (
+                all_poses_step.get(&mate.comp_a),
+                all_poses_step.get(&mate.comp_b),
+            ) else {
+                continue;
+            };
+            mate_buf.clear();
+            eval_single_mate_residuals(mate, pa_pose, pb_pose, 50.0, None, &mut mate_buf);
+            let (m_lin_mm, m_ang_deg, m_non_finite) =
+                summarize_mate_span(&mate_buf.raw, &mate_buf.is_ang, 0, mate_buf.raw.len());
+            if m_non_finite
+                || m_lin_mm > cfg.kinematic_lin_tol_mm
+                || m_ang_deg > cfg.kinematic_ang_tol_deg
+            {
+                cross_mate_warnings.push(format!(
+                    "Zahnrad-Koppelverknuepfung '{}' (Mate #{}) weicht bei Wert={value:.3} ab (lin={m_lin_mm:.2} mm, ang={m_ang_deg:.2} deg).",
+                    mate.name, mate.id
+                ));
+            }
+        }
+
+        // Verify EVERY expected moving component was actually transformed (no stale static fallback!)
+        for &mov_idx in &moving_indices {
+            if !moving_map.contains_key(&mov_idx) {
+                let nm = base_out
+                    .components
+                    .get(mov_idx)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("?");
+                return make_invalid_frame(
+                    format!(
+                        "Schritt {step_index} (Wert={value:.3}): Bewegte Komponente '{nm}' fehlt nach Transformation (kein statischer Rueckfall erlaubt)."
+                    ),
+                    kin_lin_res_opt,
+                    kin_ang_res_opt,
+                    target_t_out,
+                    target_r_out,
+                    follower_poses_out,
+                );
+            }
+        }
+
+        follower_poses_out.sort_by_key(|(cid, _, _)| *cid);
+
+        // Pairwise collision & conservative clearance evaluation
         let mut frame_collisions: Vec<(String, String)> = static_collisions
             .iter()
-            .map(|(a, b, _)| (a.clone(), b.clone()))
+            .map(|c| (c.comp_a_name.clone(), c.comp_b_name.clone()))
             .collect();
         let mut max_vol: f64 = static_collisions
             .iter()
-            .map(|(_, _, v)| *v)
+            .map(|c| c.interference_volume_mm3)
             .fold(0.0_f64, f64::max);
+        let mut frame_first_collision: Option<MotionCollisionDetail> =
+            static_collisions.first().cloned().map(|mut det| {
+                det.value = value;
+                det
+            });
         let mut frame_min_clearance = static_min_clearance;
+        let mut frame_min_pair = static_min_pair.clone();
+        let mut frame_min_pts = static_min_pts;
+        let mut pair_clearances: HashMap<(usize, usize), f64> = HashMap::new();
 
-        let n_parts = base_out.component_parts.len();
         for i in 0..n_parts {
             for j in (i + 1)..n_parts {
+                if is_cancelled() {
+                    return SampleOutcome::Cancelled;
+                }
                 let i_mov = moving_map.contains_key(&i);
                 let j_mov = moving_map.contains_key(&j);
                 if !i_mov && !j_mov {
                     continue;
                 }
-                let (solid_i, (bi_min, bi_max), name_i) =
-                    if let Some((s, bb, nm)) = moving_map.get(&i) {
-                        (s, *bb, nm.as_str())
+                let (solid_i, (bi_min, bi_max), name_i, id_i) =
+                    if let Some((s, bb, nm, cid)) = moving_map.get(&i) {
+                        (s, *bb, nm.as_str(), *cid)
+                    } else if let (Some(p), Some(c), Some(&bb)) = (
+                        base_out.component_parts.get(i),
+                        base_out.components.get(i),
+                        static_bboxes.get(i),
+                    ) {
+                        (&p.solid, bb, p.name.as_str(), c.id)
                     } else {
-                        (
-                            &base_out.component_parts[i].solid,
-                            static_bboxes[i],
-                            base_out.component_parts[i].name.as_str(),
-                        )
+                        continue;
                     };
-                let (solid_j, (bj_min, bj_max), name_j) =
-                    if let Some((s, bb, nm)) = moving_map.get(&j) {
-                        (s, *bb, nm.as_str())
+                let (solid_j, (bj_min, bj_max), name_j, id_j) =
+                    if let Some((s, bb, nm, cid)) = moving_map.get(&j) {
+                        (s, *bb, nm.as_str(), *cid)
+                    } else if let (Some(p), Some(c), Some(&bb)) = (
+                        base_out.component_parts.get(j),
+                        base_out.components.get(j),
+                        static_bboxes.get(j),
+                    ) {
+                        (&p.solid, bb, p.name.as_str(), c.id)
                     } else {
-                        (
-                            &base_out.component_parts[j].solid,
-                            static_bboxes[j],
-                            base_out.component_parts[j].name.as_str(),
-                        )
+                        continue;
                     };
 
-                let (aabb_dist, _, _) = aabb_closest_points(bi_min, bi_max, bj_min, bj_max);
+                let (aabb_dist, aabb_pa, aabb_pb) =
+                    aabb_closest_points(bi_min, bi_max, bj_min, bj_max);
 
                 let rep = if aabb_dist <= INTERFERENCE_AABB_EPS_MM {
-                    solid_i.check_collision(solid_j)
+                    measure_occt_infallible(wait_ms_acc, || solid_i.check_collision(solid_j))
                 } else if should_prune_exact_distance(aabb_dist, frame_min_clearance) {
                     CollisionReport {
                         min_distance_mm: aabb_dist,
                         interferes: false,
                         interference_volume_mm3: 0.0,
-                        point_a: [0.0; 3],
-                        point_b: [0.0; 3],
+                        point_a: aabb_pa,
+                        point_b: aabb_pb,
                     }
                 } else {
-                    let mut exact = solid_i.check_collision(solid_j);
+                    let mut exact =
+                        measure_occt_infallible(wait_ms_acc, || solid_i.check_collision(solid_j));
                     exact.interferes = false;
                     exact.interference_volume_mm3 = 0.0;
-                    exact.min_distance_mm = exact.min_distance_mm.max(aabb_dist);
+                    if exact.min_distance_mm.is_finite() && exact.min_distance_mm < 1e8 {
+                        exact.min_distance_mm = exact.min_distance_mm.max(aabb_dist);
+                    }
                     exact
                 };
+
+                if is_cancelled() {
+                    return SampleOutcome::Cancelled;
+                }
+
+                // Detect failed OCCT distance evaluation (fallback sentinel 1e9 or non-finite)
+                if !rep.interferes
+                    && (!rep.min_distance_mm.is_finite()
+                        || (aabb_dist < 1e7 && rep.min_distance_mm >= 1e8))
+                {
+                    return make_invalid_frame(
+                        format!(
+                            "Schritt {step_index} (Wert={value:.3}): OCCT-Abstandspruefung fuer Paar ('{name_i}', '{name_j}') fehlgeschlagen."
+                        ),
+                        kin_lin_res_opt,
+                        kin_ang_res_opt,
+                        target_t_out,
+                        target_r_out,
+                        follower_poses_out,
+                    );
+                }
 
                 if rep.interferes {
                     frame_collisions.push((name_i.to_string(), name_j.to_string()));
                     max_vol = max_vol.max(rep.interference_volume_mm3);
+                    pair_clearances.insert((i, j), 0.0);
+                    let detail = MotionCollisionDetail {
+                        value,
+                        interval: None,
+                        comp_a_id: id_i,
+                        comp_a_name: name_i.to_string(),
+                        comp_b_id: id_j,
+                        comp_b_name: name_j.to_string(),
+                        min_distance_mm: rep.min_distance_mm.max(0.0),
+                        interference_volume_mm3: rep.interference_volume_mm3,
+                        point_a_mm: rep.point_a,
+                        point_b_mm: rep.point_b,
+                        interval_tolerance: 0.0,
+                    };
+                    if frame_first_collision.is_none() {
+                        frame_first_collision = Some(detail);
+                    }
                 } else {
-                    frame_min_clearance = Some(match frame_min_clearance {
-                        Some(prev) => prev.min(rep.min_distance_mm),
-                        None => rep.min_distance_mm,
-                    });
+                    let d_lb = rep.min_distance_mm.max(0.0);
+                    pair_clearances.insert((i, j), d_lb);
+                    let is_closer = frame_min_clearance.is_none_or(|prev| d_lb < prev);
+                    if is_closer {
+                        frame_min_clearance = Some(d_lb);
+                        frame_min_pair = Some((name_i.to_string(), name_j.to_string()));
+                        frame_min_pts = Some((rep.point_a, rep.point_b));
+                    }
                 }
             }
         }
 
         let has_collision = !frame_collisions.is_empty();
-        if has_collision {
-            any_collision = true;
-            if first_collision_value.is_none() {
-                first_collision_value = Some(value);
+        SampleOutcome::Evaluated(Box::new(EvaluatedSample {
+            frame: MotionFrameResult {
+                step_index,
+                value,
+                has_collision,
+                collision_count: frame_collisions.len(),
+                max_interference_volume_mm3: max_vol,
+                min_clearance_mm: frame_min_clearance,
+                colliding_pairs: frame_collisions,
+                valid: true,
+                invalid_reason: None,
+                kinematic_lin_residual_mm: kin_lin_res_opt,
+                kinematic_ang_residual_deg: kin_ang_res_opt,
+                target_pose_translation_mm: target_t_out,
+                target_pose_rotation_deg: target_r_out,
+                follower_poses: follower_poses_out,
+                min_clearance_pair: frame_min_pair,
+                min_clearance_points_mm: frame_min_pts,
+            },
+            first_collision: frame_first_collision,
+            pair_clearances,
+            underdetermined_follower_dofs: underdetermined_dofs,
+            cross_mate_warnings,
+        }))
+    };
+
+    // 7. Evaluate initial discrete samples across [start_val, end_val]
+    let n_steps = cfg.steps;
+    let mut prev_kin_poses: Vec<Pose3D> = kinematic_follower_ids
+        .iter()
+        .map(|cid| {
+            base_poses.get(cid).copied().unwrap_or(Pose3D {
+                t: [0.0; 3],
+                q: Quat::IDENTITY,
+            })
+        })
+        .collect();
+    let mut discrete_samples: Vec<std::sync::Arc<EvaluatedSample>> = Vec::with_capacity(n_steps);
+    let mut frames: Vec<MotionFrameResult> = Vec::with_capacity(n_steps);
+    let mut valid_frame_count = 0usize;
+    let mut invalid_frame_count = 0usize;
+    let mut any_collision = false;
+    let mut first_collision_value: Option<f64> = None;
+    let mut first_collision_detail: Option<MotionCollisionDetail> = None;
+    let mut overall_min_clearance_mm: Option<f64> = None;
+    let mut cancelled = false;
+
+    for step_index in 0..n_steps {
+        let frac = if n_steps <= 1 {
+            0.0
+        } else {
+            step_index as f64 / (n_steps - 1) as f64
+        };
+        let value = cfg.start_val + (cfg.end_val - cfg.start_val) * frac;
+        match eval_sample(
+            value,
+            step_index,
+            &mut prev_kin_poses,
+            &mut occt_mutex_wait_ms,
+        ) {
+            SampleOutcome::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            SampleOutcome::Evaluated(sample) => {
+                let sample = *sample;
+                for cw in &sample.cross_mate_warnings {
+                    warnings.push(cw.clone());
+                    push_unique_reason(&mut unverified_reasons, cw.clone());
+                }
+                if sample.underdetermined_follower_dofs > 0 {
+                    let msg = format!(
+                        "Unterbestimmte Kinematik-Folgeteile ({} freie(r) Freiheitsgrad(e)): Folgeteil-Posen sind mehrdeutig.",
+                        sample.underdetermined_follower_dofs
+                    );
+                    push_unique_reason(&mut warnings, msg.clone());
+                    push_unique_reason(&mut unverified_reasons, msg);
+                }
+                if sample.frame.valid {
+                    valid_frame_count += 1;
+                    if let Some(c) = sample.frame.min_clearance_mm {
+                        overall_min_clearance_mm = Some(match overall_min_clearance_mm {
+                            Some(prev) => prev.min(c),
+                            None => c,
+                        });
+                    }
+                    if sample.frame.has_collision {
+                        any_collision = true;
+                        let is_earlier = first_collision_value
+                            .is_none_or(|prev| is_earlier_in_sweep(value, prev, cfg.start_val));
+                        if is_earlier {
+                            first_collision_value = Some(value);
+                            if let Some(mut det) = sample.first_collision.clone() {
+                                if step_index > 0 {
+                                    if let Some(prev_s) = discrete_samples.get(step_index - 1) {
+                                        if prev_s.frame.valid && !prev_s.frame.has_collision {
+                                            let va = prev_s.frame.value;
+                                            det.interval = Some((va.min(value), va.max(value)));
+                                            det.interval_tolerance = (value - va).abs();
+                                        }
+                                    }
+                                }
+                                first_collision_detail = Some(det);
+                            }
+                        }
+                    }
+                } else {
+                    invalid_frame_count += 1;
+                    if let Some(ref r) = sample.frame.invalid_reason {
+                        warnings.push(r.clone());
+                        push_unique_reason(&mut unverified_reasons, r.clone());
+                    }
+                }
+                frames.push(sample.frame.clone());
+                discrete_samples.push(std::sync::Arc::new(sample));
             }
         }
-        if let Some(c) = frame_min_clearance {
-            overall_min_clearance_mm = Some(match overall_min_clearance_mm {
-                Some(prev) => prev.min(c),
-                None => c,
-            });
-        }
-
-        frames.push(MotionFrameResult {
-            step_index,
-            value,
-            has_collision,
-            collision_count: frame_collisions.len(),
-            max_interference_volume_mm3: max_vol,
-            min_clearance_mm: frame_min_clearance,
-            colliding_pairs: frame_collisions,
-        });
     }
 
+    // 8. Mathematically Conservative Adaptive Interval Certification (Priority 2)
+    let mut adaptive_eval_count = 0usize;
+    let mut certified_interval_count = 0usize;
+    let mut uncertified_interval_count = 0usize;
+
+    if !cancelled && cfg.coverage_mode == MotionCoverageMode::ConservativeInterval {
+        let eps = cfg.clearance_safety_margin_mm;
+        let moving_pairs: Vec<(usize, usize, f64)> = {
+            let mut pairs = Vec::new();
+            for i in 0..n_parts {
+                for j in (i + 1)..n_parts {
+                    if moving_indices.contains(&i) || moving_indices.contains(&j) {
+                        let l_ij = lipschitz_bounds[i] + lipschitz_bounds[j];
+                        pairs.push((i, j, l_ij));
+                    }
+                }
+            }
+            pairs
+        };
+
+        let interval_deficit = |ea: &EvaluatedSample, eb: &EvaluatedSample| -> (bool, f64, f64) {
+            let dt = (eb.frame.value - ea.frame.value).abs();
+            let mut worst_deficit = f64::NEG_INFINITY;
+            let mut min_pair_d = f64::INFINITY;
+            let mut all_certified = true;
+            for &(i, j, l_ij) in &moving_pairs {
+                let (Some(&da), Some(&db)) = (
+                    ea.pair_clearances.get(&(i, j)),
+                    eb.pair_clearances.get(&(i, j)),
+                ) else {
+                    return (false, f64::INFINITY, 0.0);
+                };
+                min_pair_d = min_pair_d.min(da).min(db);
+                let required = l_ij * dt + 2.0 * eps;
+                let margin = (da + db) - required;
+                if !(da > eps && db > eps && margin > 0.0) {
+                    all_certified = false;
+                    let deficit = (required - (da + db)).max(eps - da).max(eps - db).max(0.0);
+                    if deficit > worst_deficit {
+                        worst_deficit = deficit;
+                    }
+                }
+            }
+            if !min_pair_d.is_finite() {
+                min_pair_d = 0.0;
+            }
+            (all_certified, worst_deficit.max(0.0), min_pair_d)
+        };
+
+        let midpoint_certifies =
+            |ea: &EvaluatedSample, em: &EvaluatedSample, eb: &EvaluatedSample| -> bool {
+                let dt = (eb.frame.value - ea.frame.value).abs();
+                for &(i, j, l_ij) in &moving_pairs {
+                    let (Some(&da), Some(&dm), Some(&db)) = (
+                        ea.pair_clearances.get(&(i, j)),
+                        em.pair_clearances.get(&(i, j)),
+                        eb.pair_clearances.get(&(i, j)),
+                    ) else {
+                        return false;
+                    };
+                    if !(da > eps && dm > eps && db > eps && dm > 0.5 * l_ij * dt + eps) {
+                        return false;
+                    }
+                }
+                true
+            };
+
+        if let Some(ref reason) = lipschitz_uncertifiable_reason {
+            push_unique_reason(&mut warnings, reason.clone());
+            push_unique_reason(&mut unverified_reasons, reason.clone());
+            uncertified_interval_count = n_steps.saturating_sub(1).max(1);
+        } else if n_steps <= 1 {
+            if (cfg.end_val - cfg.start_val).abs() > 1e-12 {
+                uncertified_interval_count += 1;
+                push_unique_reason(
+                    &mut unverified_reasons,
+                    "Mindestens 2 Schritte erforderlich, um einen nicht-leeren Bereich zu ueberdecken."
+                        .to_string(),
+                );
+            } else if let Some(s0) = discrete_samples.first() {
+                if s0.frame.valid && !s0.frame.has_collision {
+                    let (ok, _, _) = interval_deficit(s0, s0);
+                    if ok {
+                        certified_interval_count = 1;
+                    } else {
+                        uncertified_interval_count = 1;
+                        push_unique_reason(
+                            &mut unverified_reasons,
+                            format!(
+                                "Abstand am Punkt {:.4} liegt innerhalb der Sicherheitsmarge ({:.4} mm).",
+                                s0.frame.value, eps
+                            ),
+                        );
+                    }
+                } else {
+                    uncertified_interval_count = 1;
+                }
+            }
+        } else {
+            struct IntervalTask {
+                ea: std::sync::Arc<EvaluatedSample>,
+                eb: std::sync::Arc<EvaluatedSample>,
+                deficit: f64,
+                min_pair_d: f64,
+                sweep_rank: f64,
+            }
+            let mut worklist: Vec<IntervalTask> = Vec::new();
+            for k in 0..(n_steps - 1) {
+                let (Some(ea), Some(eb)) = (discrete_samples.get(k), discrete_samples.get(k + 1))
+                else {
+                    uncertified_interval_count += 1;
+                    continue;
+                };
+                if !ea.frame.valid || !eb.frame.valid {
+                    uncertified_interval_count += 1;
+                    continue;
+                }
+                if ea.frame.has_collision || eb.frame.has_collision {
+                    // Already known colliding at a discrete endpoint; do not certify collision-free.
+                    continue;
+                }
+                let (ok, deficit, min_pair_d) = interval_deficit(ea, eb);
+                if ok {
+                    certified_interval_count += 1;
+                } else {
+                    worklist.push(IntervalTask {
+                        ea: std::sync::Arc::clone(ea),
+                        eb: std::sync::Arc::clone(eb),
+                        deficit,
+                        min_pair_d,
+                        sweep_rank: (ea.frame.value - cfg.start_val).abs(),
+                    });
+                }
+            }
+
+            let mut mid_kin_seed = prev_kin_poses.clone();
+            while !worklist.is_empty() {
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                // Pop highest-deficit (or earliest sweep_rank on tie) deterministically
+                let mut best_idx = 0usize;
+                for idx in 1..worklist.len() {
+                    let cand = &worklist[idx];
+                    let best = &worklist[best_idx];
+                    let better = cand.deficit > best.deficit + 1e-12
+                        || ((cand.deficit - best.deficit).abs() <= 1e-12
+                            && cand.sweep_rank < best.sweep_rank);
+                    if better {
+                        best_idx = idx;
+                    }
+                }
+                let task = worklist.swap_remove(best_idx);
+                let va = task.ea.frame.value;
+                let vb = task.eb.frame.value;
+                let dt = (vb - va).abs();
+
+                if dt <= cfg.min_interval_tol {
+                    uncertified_interval_count += 1;
+                    push_unique_reason(
+                        &mut unverified_reasons,
+                        format!(
+                            "Intervall [{:.4}, {:.4}] unterschreitet min_interval_tol={:.4} ohne Sicherheitsabstand-Nachweis (Restabstand {:.4} mm).",
+                            va.min(vb),
+                            va.max(vb),
+                            cfg.min_interval_tol,
+                            task.min_pair_d
+                        ),
+                    );
+                    continue;
+                }
+
+                if adaptive_eval_count >= cfg.max_adaptive_evals {
+                    uncertified_interval_count += 1 + worklist.len();
+                    worklist.clear();
+                    push_unique_reason(
+                        &mut unverified_reasons,
+                        format!(
+                            "Adaptives Auswertungsbudget (max_adaptive_evals={}) erschoepft — verbleibende Intervalle nicht zertifiziert.",
+                            cfg.max_adaptive_evals
+                        ),
+                    );
+                    break;
+                }
+
+                let mid = 0.5 * (va + vb);
+                adaptive_eval_count += 1;
+                let mid_step_idx = n_steps + adaptive_eval_count;
+                match eval_sample(
+                    mid,
+                    mid_step_idx,
+                    &mut mid_kin_seed,
+                    &mut occt_mutex_wait_ms,
+                ) {
+                    SampleOutcome::Cancelled => {
+                        cancelled = true;
+                        break;
+                    }
+                    SampleOutcome::Evaluated(em_raw) => {
+                        let em = std::sync::Arc::new(*em_raw);
+                        for cw in &em.cross_mate_warnings {
+                            warnings.push(cw.clone());
+                            push_unique_reason(&mut unverified_reasons, cw.clone());
+                        }
+                        if !em.frame.valid {
+                            invalid_frame_count += 1;
+                            uncertified_interval_count += 1;
+                            if let Some(ref r) = em.frame.invalid_reason {
+                                warnings.push(r.clone());
+                                push_unique_reason(&mut unverified_reasons, r.clone());
+                            }
+                            continue;
+                        }
+                        if let Some(c) = em.frame.min_clearance_mm {
+                            overall_min_clearance_mm = Some(match overall_min_clearance_mm {
+                                Some(prev) => prev.min(c),
+                                None => c,
+                            });
+                        }
+                        if em.frame.has_collision {
+                            any_collision = true;
+                            let is_earlier = first_collision_value
+                                .is_none_or(|prev| is_earlier_in_sweep(mid, prev, cfg.start_val));
+                            if is_earlier {
+                                first_collision_value = Some(mid);
+                                if let Some(mut det) = em.first_collision.clone() {
+                                    det.value = mid;
+                                    det.interval = Some((va.min(vb), va.max(vb)));
+                                    det.interval_tolerance = dt;
+                                    first_collision_detail = Some(det);
+                                }
+                            }
+                            // Collision witness found inside [va, vb] with exact bracketing tolerance!
+                            // Stop further bisection of non-earlier sub-intervals.
+                            break;
+                        }
+
+                        if midpoint_certifies(&task.ea, &em, &task.eb) {
+                            certified_interval_count += 1;
+                            continue;
+                        }
+
+                        // Subdivide into [va, mid] and [mid, vb]
+                        let (ok_l, def_l, min_l) = interval_deficit(&task.ea, &em);
+                        if ok_l {
+                            certified_interval_count += 1;
+                        } else {
+                            worklist.push(IntervalTask {
+                                ea: std::sync::Arc::clone(&task.ea),
+                                eb: std::sync::Arc::clone(&em),
+                                deficit: def_l,
+                                min_pair_d: min_l,
+                                sweep_rank: (va - cfg.start_val).abs(),
+                            });
+                        }
+
+                        let (ok_r, def_r, min_r) = interval_deficit(&em, &task.eb);
+                        if ok_r {
+                            certified_interval_count += 1;
+                        } else {
+                            worklist.push(IntervalTask {
+                                ea: em,
+                                eb: task.eb,
+                                deficit: def_r,
+                                min_pair_d: min_r,
+                                sweep_rank: (mid - cfg.start_val).abs(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Fail-closed final status determination
+    let status = if cancelled || is_cancelled() {
+        let msg = "Bewegungsstudie kooperativ abgebrochen.".to_string();
+        push_unique_reason(&mut warnings, msg.clone());
+        push_unique_reason(&mut unverified_reasons, msg);
+        MotionStudyStatus::Cancelled
+    } else if any_collision {
+        MotionStudyStatus::Colliding
+    } else if valid_frame_count == 0 || invalid_frame_count > 0 || !unverified_reasons.is_empty() {
+        MotionStudyStatus::IncompleteUnverified
+    } else {
+        match cfg.coverage_mode {
+            MotionCoverageMode::ConservativeInterval => {
+                if uncertified_interval_count == 0
+                    && certified_interval_count >= 1
+                    && warnings.is_empty()
+                {
+                    MotionStudyStatus::VerifiedRange
+                } else {
+                    MotionStudyStatus::IncompleteUnverified
+                }
+            }
+            MotionCoverageMode::DiscreteSamplesOnly => {
+                if valid_frame_count == n_steps && warnings.is_empty() {
+                    MotionStudyStatus::SampledOnly
+                } else {
+                    MotionStudyStatus::IncompleteUnverified
+                }
+            }
+        }
+    };
+
+    let timing = finalize_motion_timing(t0, base_build_ms, occt_mutex_wait_ms);
+    let coverage_summary_de = build_motion_coverage_summary_de(
+        status,
+        cfg.kind,
+        cfg.start_val,
+        cfg.end_val,
+        n_steps,
+        valid_frame_count,
+        invalid_frame_count,
+        adaptive_eval_count,
+        certified_interval_count,
+        uncertified_interval_count,
+        first_collision_detail.as_ref(),
+        &unverified_reasons,
+        &warnings,
+    );
+
     MotionStudyReport {
-        component_id: component_id.to_string(),
+        component_id: selector_label,
         component_name: comp_name,
-        kind,
-        start_val,
-        end_val,
+        kind: cfg.kind,
+        start_val: cfg.start_val,
+        end_val: cfg.end_val,
         steps: n_steps,
         frames,
         any_collision,
         first_collision_value,
         overall_min_clearance_mm,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms: timing.total_elapsed_ms,
         warnings,
+        status,
+        coverage_mode: cfg.coverage_mode,
+        resolved_component_id: Some(target_comp_id),
+        target_leaf_path,
+        request_identity,
+        valid_frame_count,
+        invalid_frame_count,
+        adaptive_eval_count,
+        certified_interval_count,
+        uncertified_interval_count,
+        first_collision_detail,
+        coverage_summary_de,
+        unverified_reasons,
+        timing,
     }
+}
+
+/// Applies the solved target and follower poses from a valid frame of `report` onto an off-live
+/// clone of `doc`, validates document integrity and rebuilds without errors before returning the
+/// staged [`AssemblyDocument`]. Never mutates `doc` on error.
+pub fn apply_motion_frame_pose_validated(
+    doc: &AssemblyDocument,
+    report: &MotionStudyReport,
+    frame_index: usize,
+) -> Result<AssemblyDocument, String> {
+    if matches!(
+        report.status,
+        MotionStudyStatus::Failed | MotionStudyStatus::Cancelled
+    ) {
+        return Err(format!(
+            "Pose-Uebernahme verweigert: Bewegungsstudien-Status ist '{}'.",
+            report.status.label_de()
+        ));
+    }
+    let Some(frame) = report.frames.get(frame_index) else {
+        return Err(format!(
+            "Frame-Index {frame_index} ausserhalb des gueltigen Bereichs (0..{}).",
+            report.frames.len()
+        ));
+    };
+    if !frame.valid {
+        return Err(format!(
+            "Frame {frame_index} ist ungueltig: {}",
+            frame
+                .invalid_reason
+                .as_deref()
+                .unwrap_or("Kinematik- oder Geometriefehler")
+        ));
+    }
+    let Some(target_id) = report.resolved_component_id else {
+        return Err(
+            "Pose-Uebernahme verweigert: Bericht enthaelt keine eindeutige Zielkomponenten-ID."
+                .to_string(),
+        );
+    };
+    if !frame
+        .target_pose_translation_mm
+        .iter()
+        .all(|v| v.is_finite())
+        || !frame.target_pose_rotation_deg.iter().all(|v| v.is_finite())
+    {
+        return Err(
+            "Pose-Uebernahme verweigert: Zielpose enthaelt nicht-finite Werte.".to_string(),
+        );
+    }
+    for (fid, ft, fr) in &frame.follower_poses {
+        if !ft.iter().all(|v| v.is_finite()) || !fr.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "Pose-Uebernahme verweigert: Folgeteil-Pose #{fid} enthaelt nicht-finite Werte."
+            ));
+        }
+    }
+
+    if let Some(ref req_id) = report.request_identity {
+        let live_asm_hash = compute_motion_assembly_content_hash(doc);
+        if req_id.assembly_content_hash != live_asm_hash {
+            return Err(
+                "Pose-Uebernahme verweigert: Baugruppe wurde seit der Bewegungsstudie geaendert (veralteter Bericht)."
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut staged = doc.clone();
+    let Some(target_comp) = staged
+        .components
+        .iter_mut()
+        .find(|c| c.id == target_id && !c.suppressed)
+    else {
+        return Err(format!(
+            "Zielkomponente #{target_id} ist nicht als aktive Top-Level-Komponente vorhanden."
+        ));
+    };
+
+    let delta_t = v3_sub(frame.target_pose_translation_mm, target_comp.translation_mm);
+    let delta_r = v3_sub(frame.target_pose_rotation_deg, target_comp.rotation_deg);
+    let target_moves = !is_zero_vec3(delta_t) || !is_zero_vec3(delta_r);
+    if target_comp.fixed && target_moves {
+        return Err(format!(
+            "Zielkomponente #{} ('{}') ist fixiert (fixed=true) — Pose kann nicht uebernommen werden.",
+            target_comp.id, target_comp.name
+        ));
+    }
+
+    target_comp.translation_mm = frame.target_pose_translation_mm;
+    target_comp.rotation_deg = frame.target_pose_rotation_deg;
+
+    for &(fid, ft, fr) in &frame.follower_poses {
+        if let Some(fc) = staged
+            .components
+            .iter_mut()
+            .find(|c| c.id == fid && !c.suppressed && !c.fixed)
+        {
+            fc.translation_mm = ft;
+            fc.rotation_deg = fr;
+        }
+    }
+
+    staged
+        .validate()
+        .map_err(|e| format!("Validierung nach Pose-Uebernahme fehlgeschlagen: {e}"))?;
+
+    let mut check_doc = staged.clone();
+    check_doc.exploded_factor = 0.0;
+    let build_out = check_doc.solve_and_build(0.4);
+    if build_out.has_blocking_errors() {
+        return Err(format!(
+            "Baugruppen-Neuaufbau nach Pose-Uebernahme fehlgeschlagen (Status={:?}, fehlende Teile={}).",
+            build_out.solve_status,
+            build_out.missing_components.len()
+        ));
+    }
+    if !build_out.mate_residual_mm.is_finite()
+        || !build_out.mate_angular_residual_deg.is_finite()
+        || build_out.mate_residual_mm > 0.5
+        || build_out.mate_angular_residual_deg > 1.0
+    {
+        return Err(format!(
+            "Verknuepfungen nach Pose-Uebernahme nicht erfuellt (lin={:.3} mm, ang={:.3} deg).",
+            build_out.mate_residual_mm, build_out.mate_angular_residual_deg
+        ));
+    }
+
+    Ok(staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_motion_study(
+    doc: &AssemblyDocument,
+    component_id: &str,
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+    kind: MotionKind,
+    start_val: f64,
+    end_val: f64,
+    steps: usize,
+) -> MotionStudyReport {
+    let mut cfg = MotionStudyConfig::for_selector(
+        component_id,
+        axis_origin,
+        axis_dir,
+        kind,
+        start_val,
+        end_val,
+        steps,
+    );
+    // Preserve backwards compatibility for legacy callers that sweep grounded components,
+    // while still surfacing explicit Fix-mate warnings and preventing false `VerifiedRange`.
+    cfg.allow_fixed_target = true;
+    run_motion_study_with_config(doc, &cfg, None)
 }
 
 struct SolvedCompSpec<'a> {

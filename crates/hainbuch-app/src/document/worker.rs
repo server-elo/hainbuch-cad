@@ -5,6 +5,10 @@ use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use crate::workspaces::fem::FemWorkspaceIdentity;
 use crate::workspaces::optimize::EvidencePolicyChoice;
+use hainbuch_core::assembly::{
+    run_motion_study_with_config, AssemblyDocument, MotionStudyConfig, MotionStudyReport,
+    MotionStudyRequestIdentity,
+};
 use hainbuch_core::drawing::{
     generate_drawing_with_tnp, DrawingDocument, DrawingOutput, DrawingStateIdentity,
 };
@@ -233,6 +237,12 @@ pub enum BackgroundResult {
         job_generation: u64,
         captured_identity_sha256: String,
         result: Result<Box<WorkholdingOptimizationReport>, String>,
+    },
+    MotionStudy {
+        assembly_name: String,
+        job_generation: u64,
+        captured_identity: MotionStudyRequestIdentity,
+        report: Box<MotionStudyReport>,
     },
     WorkerAborted {
         label: String,
@@ -1255,6 +1265,91 @@ impl BackgroundWorker {
         )
     }
 
+    /// Runs a kinematic assembly motion study off the UI thread, cooperatively observing
+    /// [`JobContext::cancellation`] (bound to `ScopedOcctCancelGuard` inside `spawn_job`) and
+    /// stamping the result with a monotonic `job_generation` and immutable
+    /// [`MotionStudyRequestIdentity`].
+    pub fn submit_motion_study(
+        &mut self,
+        assembly: AssemblyDocument,
+        job_generation: u64,
+        captured_identity: MotionStudyRequestIdentity,
+        config: MotionStudyConfig,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let assembly_name = assembly.name.clone();
+        self.spawn_job(
+            format!("Bewegungsstudie ({assembly_name})"),
+            move |job_ctx| {
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.10);
+                let report =
+                    run_motion_study_with_config(&assembly, &config, Some(&job_ctx.cancellation));
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::MotionStudy {
+                    assembly_name,
+                    job_generation,
+                    captured_identity,
+                    report: Box::new(report),
+                })
+            },
+        )
+    }
+
+    /// Deterministic test-only submission helper holding a motion study job at a barrier gate
+    /// either before or after running `run_motion_study_with_config`, eliminating timing-fragile
+    /// sleeps in async race and cancellation tests.
+    #[cfg(test)]
+    pub(crate) fn submit_motion_study_with_test_gate(
+        &mut self,
+        assembly: AssemblyDocument,
+        job_generation: u64,
+        captured_identity: MotionStudyRequestIdentity,
+        config: MotionStudyConfig,
+        gate: MotionJobTestGate,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let assembly_name = assembly.name.clone();
+        self.spawn_job(
+            format!("Bewegungsstudie ({assembly_name})"),
+            move |job_ctx| {
+                if gate.before_compute {
+                    let _ = gate.entered_tx.send(());
+                    let _ = gate.release_rx.recv();
+                }
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.10);
+                let report =
+                    run_motion_study_with_config(&assembly, &config, Some(&job_ctx.cancellation));
+                if !gate.before_compute {
+                    let _ = gate.entered_tx.send(());
+                    let _ = gate.release_rx.recv();
+                }
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::MotionStudy {
+                    assembly_name,
+                    job_generation,
+                    captured_identity,
+                    report: Box::new(report),
+                })
+            },
+        )
+    }
+
     /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess,
     /// atomically invalidates its generation so no stale results are accepted, and immediately drops
     /// any superseded pending job closure. Strictly non-blocking on the UI thread (zero `.join()`).
@@ -1310,6 +1405,51 @@ impl BackgroundWorker {
                     Some(BackgroundResult::WorkerAborted { label })
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct MotionJobTestGate {
+    entered_tx: Sender<()>,
+    release_rx: Receiver<()>,
+    before_compute: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct MotionJobTestGateHandle {
+    entered_rx: Receiver<()>,
+    release_tx: Option<Sender<()>>,
+}
+
+#[cfg(test)]
+impl MotionJobTestGate {
+    pub(crate) fn pair(before_compute: bool) -> (Self, MotionJobTestGateHandle) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Self {
+                entered_tx,
+                release_rx,
+                before_compute,
+            },
+            MotionJobTestGateHandle {
+                entered_rx,
+                release_tx: Some(release_tx),
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+impl MotionJobTestGateHandle {
+    pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        self.entered_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -2377,6 +2517,289 @@ mod tests {
                 })
             ),
             "invalid workholding requirements must cleanly deliver Err payload"
+        );
+    }
+
+    fn make_test_motion_box_part(name: &str, lx: f64, ly: f64, lz: f64) -> PartDocument {
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-lx * 0.5, -lz * 0.5, lx * 0.5, lz * 0.5, false);
+        let sid = doc.push_feature(
+            "Rect",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Pad",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: ly,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    }
+
+    fn make_test_motion_assembly() -> (AssemblyDocument, u32) {
+        let mut asm = AssemblyDocument::empty("WorkerMotionTestAsm");
+        let base_part = make_test_motion_box_part("BaseBlock", 20.0, 20.0, 20.0);
+        let slider_part = make_test_motion_box_part("SliderBlock", 10.0, 10.0, 10.0);
+        let _base_id = asm.add_part_component(
+            "BaseBlock",
+            "BASE-1",
+            base_part,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.6],
+        );
+        let slider_id = asm.add_part_component(
+            "SliderBlock",
+            "SLIDER-1",
+            slider_part,
+            [0.0, 40.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.2, 0.6, 0.8],
+        );
+        (asm, slider_id)
+    }
+
+    #[test]
+    fn worker_stamps_motion_study_and_deterministic_barrier_race_and_cancel() {
+        use hainbuch_core::assembly::{MotionCoverageMode, MotionKind, MotionStudyStatus};
+
+        let (asm, slider_id) = make_test_motion_assembly();
+        let mut cfg_a = MotionStudyConfig::for_component_id(
+            slider_id,
+            [0.0, 40.0, 0.0],
+            [0.0, 1.0, 0.0],
+            MotionKind::TranslateMm,
+            0.0,
+            25.0,
+            6,
+        );
+        cfg_a.coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let id_a = MotionStudyRequestIdentity::compute(&asm, None, &cfg_a);
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.end_val = 40.0;
+        cfg_b.steps = 9;
+        let id_b = MotionStudyRequestIdentity::compute(&asm, None, &cfg_b);
+        assert_ne!(id_a.combined_sha256, id_b.combined_sha256);
+
+        let mut worker = BackgroundWorker::default();
+        let live_counter = Arc::clone(&worker.live_threads);
+
+        // 1. Hold Job A deterministically at barrier AFTER compute -> cancel -> release A -> A must never be delivered
+        let (gate_a, mut handle_a) = MotionJobTestGate::pair(false);
+        worker
+            .submit_motion_study_with_test_gate(
+                asm.clone(),
+                301,
+                id_a.clone(),
+                cfg_a.clone(),
+                gate_a,
+            )
+            .expect("submit barrier-held motion job A");
+        assert!(worker.is_busy());
+        assert!(
+            handle_a.wait_entered(std::time::Duration::from_secs(15)),
+            "Job A must deterministically reach post-compute barrier"
+        );
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        handle_a.release();
+        assert!(
+            worker.poll_result().is_none(),
+            "cancelled barrier-held Job A must NEVER be delivered"
+        );
+
+        // 2. Hold Job A2 at pre-compute barrier -> supersede with Job B -> release A2 -> ONLY Job B delivered!
+        let (gate_a2, mut handle_a2) = MotionJobTestGate::pair(true);
+        worker
+            .submit_motion_study_with_test_gate(asm.clone(), 302, id_a.clone(), cfg_a, gate_a2)
+            .expect("submit barrier-held motion job A2");
+        assert!(
+            handle_a2.wait_entered(std::time::Duration::from_secs(10)),
+            "Job A2 must deterministically reach pre-compute barrier"
+        );
+        worker.cancel_current();
+        let t_sub = std::time::Instant::now();
+        worker
+            .submit_motion_study(asm.clone(), 303, id_b.clone(), cfg_b)
+            .expect("submit winning motion job B");
+        assert!(
+            t_sub.elapsed() < std::time::Duration::from_millis(50),
+            "submit_motion_study must remain non-blocking, took {:?}",
+            t_sub.elapsed()
+        );
+        handle_a2.release();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match got {
+            Some(BackgroundResult::MotionStudy {
+                assembly_name,
+                job_generation,
+                captured_identity,
+                report,
+            }) => {
+                assert_eq!(assembly_name, asm.name);
+                assert_eq!(job_generation, 303);
+                assert_eq!(captured_identity, id_b);
+                assert_eq!(report.status, MotionStudyStatus::VerifiedRange);
+                assert_eq!(report.resolved_component_id, Some(slider_id));
+                assert!(!report.any_collision);
+            }
+            _ => panic!("expected stamped BackgroundResult::MotionStudy for winning Job B"),
+        }
+
+        drop(worker);
+        assert_eq!(
+            live_counter.load(Ordering::Acquire),
+            0,
+            "all motion worker threads must exit cleanly on Drop"
+        );
+    }
+
+    #[test]
+    fn worker_motion_study_priority5_deterministic_cancel_under_occt_contention() {
+        use hainbuch_core::assembly::{MotionCoverageMode, MotionKind, MotionStudyStatus};
+        use std::sync::atomic::AtomicBool;
+
+        let (asm, slider_id) = make_test_motion_assembly();
+        let mut cfg = MotionStudyConfig::for_component_id(
+            slider_id,
+            [0.0, 40.0, 0.0],
+            [0.0, 1.0, 0.0],
+            MotionKind::TranslateMm,
+            0.0,
+            30.0,
+            12,
+        );
+        cfg.coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let id = MotionStudyRequestIdentity::compute(&asm, None, &cfg);
+
+        // Spawn a competing thread continuously holding OCCT kernel work (`g_occt_kernel_mutex`)
+        let stop_contender = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let stop_clone = Arc::clone(&stop_contender);
+        let contender = std::thread::Builder::new()
+            .name("occt-contention-driver".into())
+            .spawn(move || {
+                let block = BrepSolid::make_box([45.0, 35.0, 25.0], [0.0, 0.0, 0.0])
+                    .expect("contender box");
+                let bore =
+                    BrepSolid::make_cylinder(10.0, 40.0, [22.5, -2.0, 12.5], [0.0, 1.0, 0.0])
+                        .expect("contender cyl");
+                let cut = block.cut(&bore).expect("contender cut");
+                let _ = started_tx.send(());
+                while !stop_clone.load(Ordering::Acquire) {
+                    let _ = cut.project_hlr([0.4, 0.6, 0.7], [0.0, 1.0, 0.0], 0.35);
+                }
+            })
+            .expect("spawn contender");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("contender active");
+
+        // 1. Measure real uncancelled motion sweep under OCCT mutex contention (wait vs compute split)
+        let prof_before = hainbuch_kernel::occt_mutex_profile();
+        let mut worker = BackgroundWorker::default();
+        worker
+            .submit_motion_study(asm.clone(), 401, id.clone(), cfg.clone())
+            .expect("submit contended motion study");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let mut contended_report = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(BackgroundResult::MotionStudy { report, .. }) = worker.poll_result() {
+                contended_report = Some(*report);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let prof_after = hainbuch_kernel::occt_mutex_profile();
+        let report = contended_report.expect("contended motion study must complete");
+        assert_eq!(report.status, MotionStudyStatus::VerifiedRange);
+        let delta_contended = prof_after.contended.saturating_sub(prof_before.contended);
+        let delta_wait_ms = prof_after
+            .total_wait_ns
+            .saturating_sub(prof_before.total_wait_ns) as f64
+            / 1_000_000.0;
+
+        // 2. Deterministic cancellation while contender is STILL actively holding OCCT mutex:
+        //    hold pre-compute gate, release into contended OCCT work, trigger cancel_current(),
+        //    and prove both non-blocking UI cancel (< 10 ms) AND prompt worker thread exit while
+        //    OCCT contention remains active!
+        let (gate_c, mut handle_c) = MotionJobTestGate::pair(true);
+        let mut heavy_cfg = cfg;
+        heavy_cfg.steps = 36;
+        let heavy_id = MotionStudyRequestIdentity::compute(&asm, None, &heavy_cfg);
+        worker
+            .submit_motion_study_with_test_gate(asm, 402, heavy_id, heavy_cfg, gate_c)
+            .expect("submit contended cancellable motion study");
+        assert!(
+            handle_c.wait_entered(std::time::Duration::from_secs(10)),
+            "contended cancellable motion study entered worker"
+        );
+        handle_c.release();
+        // Give the worker thread a brief deterministic opportunity to contend on OCCT, then cancel
+        // while the contender is STILL running.
+        std::thread::yield_now();
+        let t_cancel_ui = std::time::Instant::now();
+        worker.cancel_current();
+        let cancel_ui_ms = t_cancel_ui.elapsed().as_secs_f64() * 1000.0;
+        assert!(!worker.is_busy());
+        assert!(worker.poll_result().is_none());
+        assert!(
+            cancel_ui_ms < 10.0,
+            "UI cancel_current under OCCT contention must be non-blocking, took {cancel_ui_ms:.3} ms"
+        );
+
+        let t_unwind_under_contention = std::time::Instant::now();
+        let unwind_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while worker.active_thread_count() > 0 && std::time::Instant::now() < unwind_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let unwind_under_contention_ms = t_unwind_under_contention.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            worker.active_thread_count(),
+            0,
+            "cancelled motion study worker must exit cleanly even while OCCT contender stays active"
+        );
+
+        stop_contender.store(true, Ordering::Release);
+        let _ = contender.join();
+
+        let live_counter = Arc::clone(&worker.live_threads);
+        drop(worker);
+        assert_eq!(live_counter.load(Ordering::Acquire), 0);
+
+        eprintln!(
+            "[CYCLE16_P5_WORKER_CONTENTION] total_elapsed_ms={:.2} base_build_ms={:.2} occt_mutex_wait_ms={:.2} compute_ms={:.2} kernel_contended_locks={} kernel_total_wait_ms={:.2} cancel_ui_ms={:.3} unwind_under_contention_ms={:.2}",
+            report.timing.total_elapsed_ms,
+            report.timing.base_build_ms,
+            report.timing.occt_mutex_wait_ms,
+            report.timing.compute_ms,
+            delta_contended,
+            delta_wait_ms,
+            cancel_ui_ms,
+            unwind_under_contention_ms
         );
     }
 }

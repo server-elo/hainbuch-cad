@@ -18,10 +18,11 @@ use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, 
 #[cfg(test)]
 use glam::{Mat4, Vec3};
 use hainbuch_core::assembly::{
-    bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
-    AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
-    CompactAssemblySnapshot, ComponentDofStatus, ComponentSource, InContextLink, InContextSource,
-    MateAxis, MateKind, MateStatus, MotionKind, MotionStudyReport, PartInternPool,
+    bom_to_csv, infer_mate_from_picked_faces, AssemblyBuildOutput, AssemblyComponent,
+    AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus, CompactAssemblySnapshot,
+    ComponentDofStatus, ComponentId, ComponentSource, InContextLink, InContextSource, MateAxis,
+    MateKind, MateStatus, MotionCoverageMode, MotionKind, MotionStudyConfig, MotionStudyReport,
+    MotionStudyRequestIdentity, MotionStudyStatus, PartInternPool,
 };
 use hainbuch_core::fem::{
     run_multibody_contact_analysis, run_nbody_assembly_contact_analysis, BoundarySide, FemConfig,
@@ -211,13 +212,26 @@ pub struct AssemblyWorkspaceState {
     pub mate_value: f64,
     pub mate_limit_max_mm: f64,
 
-    // Kinematic Motion Study Sweep inputs & latest report
+    // Kinematic Motion Study Sweep inputs, freshness provenance, async state & latest report
     pub motion_kind: MotionKind,
     pub motion_axis: MateAxis,
     pub motion_start: f64,
     pub motion_end: f64,
     pub motion_steps: usize,
+    pub motion_coverage_mode: MotionCoverageMode,
+    pub motion_target_comp_id: Option<ComponentId>,
+    pub motion_use_custom_axis: bool,
+    pub motion_custom_origin_mm: [f64; 3],
+    pub motion_custom_axis_dir: [f64; 3],
     pub motion_report: Option<MotionStudyReport>,
+    pub motion_captured_identity: Option<MotionStudyRequestIdentity>,
+    pub motion_stale_reasons: Vec<String>,
+    pub motion_job_running: bool,
+    pub motion_job_generation: u64,
+    pub motion_preview_frame_idx: Option<usize>,
+    pub motion_last_discarded_notice: Option<String>,
+    pub motion_last_error: Option<String>,
+    last_synced_motion_identity_sha: Option<String>,
 
     // Top-Down In-Context Links & 2-Body Contact FEM
     pub link_src_comp: u32,
@@ -287,7 +301,20 @@ impl Default for AssemblyWorkspaceState {
             motion_start: 0.0,
             motion_end: -15.0,
             motion_steps: 6,
+            motion_coverage_mode: MotionCoverageMode::ConservativeInterval,
+            motion_target_comp_id: None,
+            motion_use_custom_axis: false,
+            motion_custom_origin_mm: [0.0, 0.0, 0.0],
+            motion_custom_axis_dir: [0.0, 1.0, 0.0],
             motion_report: None,
+            motion_captured_identity: None,
+            motion_stale_reasons: Vec::new(),
+            motion_job_running: false,
+            motion_job_generation: 0,
+            motion_preview_frame_idx: None,
+            motion_last_discarded_notice: None,
+            motion_last_error: None,
+            last_synced_motion_identity_sha: None,
             link_src_comp: a,
             link_tgt_comp: b,
             link_target_param: "D_bohrung".into(),
@@ -385,7 +412,16 @@ impl AssemblyWorkspaceState {
         self.assembly_bvh.invalidate();
         self.link_src_comp = a;
         self.link_tgt_comp = b;
+        self.motion_target_comp_id = None;
         self.motion_report = None;
+        self.motion_captured_identity = None;
+        self.motion_stale_reasons.clear();
+        self.motion_job_running = false;
+        self.motion_preview_frame_idx = None;
+        self.motion_last_discarded_notice = None;
+        self.motion_last_error = None;
+        self.last_synced_motion_identity_sha = None;
+        self.bump_motion_generation();
         self.contact_result = None;
         self.nbody_contact_result = None;
         self.fit_camera_on_next_solve = true;
@@ -496,7 +532,8 @@ impl AssemblyWorkspaceState {
         self.doc_generation = snap.doc_generation;
         self.picked_face_a = None;
         self.last_pick = None;
-        self.motion_report = None;
+        self.motion_job_running = false;
+        self.bump_motion_generation();
         self.contact_result = None;
         self.nbody_contact_result = None;
         self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
@@ -521,6 +558,7 @@ impl AssemblyWorkspaceState {
         } else if had_solved {
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
     }
 
     /// Applies a newly solved [`AssemblyBuildOutput`] as an immutable `Arc` snapshot, bumping the
@@ -572,6 +610,7 @@ impl AssemblyWorkspaceState {
         self.bvh_dirty_comp_ids.clear();
         self.bvh_dirty_all = true;
         self.assembly_bvh.invalidate_scene_token();
+        let _ = self.sync_motion_freshness();
     }
 
     /// Updates a top-level component's pose (with undo snapshot) and immediately resyncs the
@@ -606,6 +645,7 @@ impl AssemblyWorkspaceState {
             self.apply_solved_output(out);
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
         true
     }
 
@@ -642,6 +682,7 @@ impl AssemblyWorkspaceState {
             self.apply_solved_output(out);
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
         true
     }
 
@@ -662,6 +703,7 @@ impl AssemblyWorkspaceState {
             self.apply_solved_output(out);
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
     }
 
     /// Reparents a top-level component (`comp_id`) into a top-level SubAssembly (`target_sub_id`)
@@ -702,6 +744,7 @@ impl AssemblyWorkspaceState {
             self.apply_solved_output(out);
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
         Some(new_child_id)
     }
 
@@ -737,6 +780,7 @@ impl AssemblyWorkspaceState {
             self.apply_solved_output(out);
             self.rebuild_gpu_mesh();
         }
+        let _ = self.sync_motion_freshness();
         Some(new_top_id)
     }
 
@@ -758,6 +802,7 @@ impl AssemblyWorkspaceState {
         self.doc_generation = self.doc_generation.saturating_add(1);
         self.revision = self.revision.saturating_add(1);
         self.clear_solved_output();
+        let _ = self.sync_motion_freshness();
         Ok(id)
     }
 
@@ -913,12 +958,300 @@ impl AssemblyWorkspaceState {
         self.gpu_selected_comp = self.selected_comp;
         self.last_cull_view_proj = Some(vp_arr);
     }
+
+    /// Resolves the effective target component ID for motion studies: uses explicit
+    /// `motion_target_comp_id` when set (failing closed to `None` if that component was deleted),
+    /// otherwise falls back cleanly to `selected_comp`, the first unfixed non-suppressed
+    /// component, the first unfixed component, or the first component.
+    pub fn resolved_motion_target_id(&self) -> Option<ComponentId> {
+        if let Some(explicit_id) = self.motion_target_comp_id {
+            return self
+                .assembly
+                .components
+                .iter()
+                .find(|c| c.id == explicit_id)
+                .map(|c| c.id);
+        }
+        self.selected_comp
+            .filter(|cid| self.assembly.components.iter().any(|c| c.id == *cid))
+            .or_else(|| {
+                self.assembly
+                    .components
+                    .iter()
+                    .find(|c| !c.fixed && !c.suppressed)
+                    .map(|c| c.id)
+            })
+            .or_else(|| {
+                self.assembly
+                    .components
+                    .iter()
+                    .find(|c| !c.fixed)
+                    .map(|c| c.id)
+            })
+            .or_else(|| self.assembly.components.first().map(|c| c.id))
+    }
+
+    /// Validates all live motion-study inputs (unambiguous target `ComponentId`, finite range,
+    /// step count `2..=360`, finite non-zero `f64` axis origin/direction, and coverage mode) and
+    /// builds a deterministic [`MotionStudyConfig`].
+    pub fn build_motion_study_config(&self) -> Result<MotionStudyConfig, String> {
+        let target_comp = if let Some(explicit_id) = self.motion_target_comp_id {
+            self.assembly
+                .components
+                .iter()
+                .find(|c| c.id == explicit_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Ausgewaehlte Zielkomponente #{explicit_id} existiert nicht mehr in der Baugruppe."
+                    )
+                })?
+        } else {
+            let fallback_id = self
+                .resolved_motion_target_id()
+                .ok_or_else(|| "Keine Zielkomponente in der Baugruppe vorhanden.".to_string())?;
+            self.assembly
+                .components
+                .iter()
+                .find(|c| c.id == fallback_id)
+                .ok_or_else(|| {
+                    format!("Zielkomponente #{fallback_id} konnte nicht aufgeloest werden.")
+                })?
+        };
+
+        if !self.motion_start.is_finite() || !self.motion_end.is_finite() {
+            return Err(
+                "Ungueltiger Bewegungsbereich: Start- und Endwert muessen endlich (kein NaN/Inf) sein."
+                    .to_string(),
+            );
+        }
+
+        if !(2..=360).contains(&self.motion_steps) {
+            return Err(format!(
+                "Ungueltige Schrittanzahl {}: erlaubt sind 2 bis 360 Schritte.",
+                self.motion_steps
+            ));
+        }
+
+        let (axis_origin, raw_dir) = if self.motion_use_custom_axis {
+            (self.motion_custom_origin_mm, self.motion_custom_axis_dir)
+        } else {
+            (target_comp.translation_mm, self.motion_axis.unit_vec())
+        };
+
+        if !axis_origin.iter().all(|v| v.is_finite()) {
+            return Err(
+                "Ungueltiger Achsen-Ursprung: alle Koordinaten muessen endlich (kein NaN/Inf) sein."
+                    .to_string(),
+            );
+        }
+        if !raw_dir.iter().all(|v| v.is_finite()) {
+            return Err(
+                "Ungueltige Achsen-Richtung: alle Komponenten muessen endlich (kein NaN/Inf) sein."
+                    .to_string(),
+            );
+        }
+        let dir_norm =
+            (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+        if !dir_norm.is_finite() || dir_norm <= 1e-12 {
+            return Err(
+                "Ungueltige Achsen-Richtung: Richtungsvektor darf nicht der Nullvektor sein."
+                    .to_string(),
+            );
+        }
+        let axis_dir = [
+            raw_dir[0] / dir_norm,
+            raw_dir[1] / dir_norm,
+            raw_dir[2] / dir_norm,
+        ];
+
+        let mut cfg = MotionStudyConfig::for_component_id(
+            target_comp.id,
+            axis_origin,
+            axis_dir,
+            self.motion_kind,
+            self.motion_start,
+            self.motion_end,
+            self.motion_steps,
+        );
+        cfg.coverage_mode = self.motion_coverage_mode;
+        Ok(cfg)
+    }
+
+    /// Computes the live content-addressed [`MotionStudyRequestIdentity`] for the current assembly
+    /// document, solved baseline output, and motion-study controls. Returns `None` when live inputs
+    /// are invalid.
+    pub fn compute_live_motion_identity(&self) -> Option<MotionStudyRequestIdentity> {
+        let cfg = self.build_motion_study_config().ok()?;
+        Some(MotionStudyRequestIdentity::compute(
+            &self.assembly,
+            self.assembly_out(),
+            &cfg,
+        ))
+    }
+
+    /// Synchronizes [`Self::motion_stale_reasons`] against [`Self::compute_live_motion_identity`]
+    /// immediately before rendering or after external mutations (Undo/Redo, assembly edits, file
+    /// open/switch).
+    ///
+    /// Returns `true` whenever the live identity drifted since the previous sync OR an installed
+    /// `motion_report` is currently stale against live inputs/assembly.
+    pub fn sync_motion_freshness(&mut self) -> bool {
+        let live_cfg_res = self.build_motion_study_config();
+        let live_identity = live_cfg_res.as_ref().ok().map(|cfg| {
+            MotionStudyRequestIdentity::compute(&self.assembly, self.assembly_out(), cfg)
+        });
+        let live_sha = live_identity.as_ref().map(|id| id.combined_sha256.clone());
+
+        let new_reasons = if self.motion_report.is_some() {
+            match (&self.motion_captured_identity, &live_identity) {
+                (Some(captured), Some(live)) => {
+                    if captured == live {
+                        Vec::new()
+                    } else {
+                        let mut reasons = captured.diff_reasons_de(live);
+                        if reasons.is_empty() {
+                            reasons.push(
+                                "Baugruppe, Ausgangspose oder Studienparameter wurden geaendert."
+                                    .to_string(),
+                            );
+                        }
+                        reasons
+                    }
+                }
+                (Some(_), None) => {
+                    let err_msg = live_cfg_res
+                        .err()
+                        .unwrap_or_else(|| "Ungueltige Bewegungsstudien-Eingaben.".to_string());
+                    vec![format!("Aktuelle Studien-Eingaben ungueltig: {err_msg}")]
+                }
+                (None, _) => vec![
+                    "Bewegungsstudien-Bericht ohne verifizierten Anforderungs-Fingerabdruck (Identity)."
+                        .to_string(),
+                ],
+            }
+        } else {
+            Vec::new()
+        };
+
+        let sha_drifted = self.last_synced_motion_identity_sha.is_some()
+            && self.last_synced_motion_identity_sha != live_sha;
+        self.last_synced_motion_identity_sha = live_sha;
+        self.motion_stale_reasons = new_reasons;
+        sha_drifted || !self.motion_stale_reasons.is_empty()
+    }
+
+    /// Single fail-closed gate deciding whether `frame_index` from [`Self::motion_report`] may be
+    /// applied to the live assembly via `ApplyMotionPreviewPose`.
+    pub fn can_apply_motion_preview_frame(&self, frame_index: usize) -> Result<(), String> {
+        if self.motion_job_running {
+            return Err(
+                "Laufende Hintergrund-Bewegungsstudie abwarten oder abbrechen.".to_string(),
+            );
+        }
+        if !self.motion_stale_reasons.is_empty() {
+            return Err(
+                "Bewegungsstudie ist VERALTET / STALE — bitte zuerst neu berechnen.".to_string(),
+            );
+        }
+        let Some(ref report) = self.motion_report else {
+            return Err("Kein Bewegungsstudien-Bericht vorhanden.".to_string());
+        };
+        let Some(ref captured) = self.motion_captured_identity else {
+            return Err("Bericht hat keinen verifizierten Identitaets-Nachweis.".to_string());
+        };
+        let Some(live) = self.compute_live_motion_identity() else {
+            return Err("Aktuelle Bewegungsstudien-Eingaben sind ungueltig.".to_string());
+        };
+        if captured != &live {
+            return Err(
+                "Bewegungsstudie ist VERALTET / STALE — Live-Zustand weicht ab.".to_string(),
+            );
+        }
+        if matches!(
+            report.status,
+            MotionStudyStatus::Failed | MotionStudyStatus::Cancelled
+        ) {
+            return Err(format!(
+                "Uebernahme fuer Status '{}' gesperrt.",
+                report.status.label_de()
+            ));
+        }
+        let Some(frame) = report.frames.get(frame_index) else {
+            return Err(format!(
+                "Vorschau-Frame #{} existiert nicht im Bericht.",
+                frame_index + 1
+            ));
+        };
+        if !frame.valid {
+            let reason = frame
+                .invalid_reason
+                .as_deref()
+                .unwrap_or("Frame nicht kinematisch verifiziert");
+            return Err(format!(
+                "Vorschau-Frame #{} ist ungueltig: {reason}",
+                frame_index + 1
+            ));
+        }
+        Ok(())
+    }
+
+    /// Installs a freshly completed background [`MotionStudyReport`] together with its captured
+    /// [`MotionStudyRequestIdentity`], updating preview selection and immediately checking
+    /// freshness against the live assembly.
+    pub fn install_motion_study_report(
+        &mut self,
+        report: MotionStudyReport,
+        identity: MotionStudyRequestIdentity,
+    ) {
+        self.motion_job_running = false;
+        self.motion_last_discarded_notice = None;
+        self.motion_last_error = if report.status == MotionStudyStatus::Failed {
+            if !report.unverified_reasons.is_empty() {
+                Some(report.unverified_reasons.join(" | "))
+            } else if !report.warnings.is_empty() {
+                Some(report.warnings.join(" | "))
+            } else {
+                Some("Bewegungsstudie fehlgeschlagen.".to_string())
+            }
+        } else {
+            None
+        };
+        self.motion_preview_frame_idx = report.frames.iter().position(|f| f.valid);
+        self.motion_captured_identity = Some(identity.clone());
+        self.motion_report = Some(report);
+        self.motion_stale_reasons.clear();
+        self.last_synced_motion_identity_sha = Some(identity.combined_sha256);
+        let _ = self.sync_motion_freshness();
+    }
+
+    /// Records cancellation of an in-flight background motion study without modifying assembly
+    /// geometry or Undo/Redo history.
+    pub fn mark_motion_study_cancelled(&mut self, notice: impl Into<String>) {
+        self.motion_job_running = false;
+        self.motion_last_discarded_notice = Some(notice.into());
+    }
+
+    /// Monotonically bumps [`Self::motion_job_generation`] to supersede any older in-flight
+    /// background motion-study job and returns the new generation token.
+    pub fn bump_motion_generation(&mut self) -> u64 {
+        self.motion_job_generation = self.motion_job_generation.wrapping_add(1).max(1);
+        self.motion_job_generation
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AssemblyUiAction {
     None,
     OpenCalculixLabFromAssembly,
+    RunMotionStudy {
+        config: MotionStudyConfig,
+        identity: MotionStudyRequestIdentity,
+    },
+    CancelMotionStudy,
+    ApplyMotionPreviewPose {
+        frame_index: usize,
+    },
 }
 
 /// Formats an explicit, honest contact history-model banner for Desktop readouts so a monotonic
@@ -1505,10 +1838,6 @@ pub fn ui_assembly(
 
     // Interactive Component Position / Fix Editor + Mate Creator
     let mut comp_changed = false;
-    let mut remove_comp_id: Option<u32> = None;
-    let mut remove_mate_id: Option<u32> = None;
-    let mut flip_mate_id: Option<u32> = None;
-    let mut remove_pattern_id: Option<u32> = None;
 
     ui.columns(2, |cols| {
         // Left Column: Components + Interactive Move/Rotate/Fix
@@ -1517,6 +1846,7 @@ pub fn ui_assembly(
         let mut sup_toggle: Option<(u32, bool)> = None;
         let mut reparent_into: Option<(u32, u32)> = None;
         let mut reparent_out: Option<(u32, u32)> = None;
+        let mut remove_comp_id: Option<u32> = None;
         let first_sub_id = state
             .assembly
             .components
@@ -1612,6 +1942,38 @@ pub fn ui_assembly(
                     "Kind #{child_id} aus Unterbaugruppe #{sub_id} auf Hauptebene (#{new_top}) verschoben"
                 );
             }
+        }
+        if let Some(cid) = remove_comp_id {
+            state.push_undo_snapshot();
+            state.assembly.components.retain(|c| c.id != cid);
+            state
+                .assembly
+                .mates
+                .retain(|m| m.comp_a != cid && m.comp_b != cid);
+            state
+                .assembly
+                .patterns
+                .retain(|p| p.source_component_id() != cid);
+            state
+                .assembly
+                .in_context_links
+                .retain(|l| l.source_comp_id != cid && l.target_comp_id != cid);
+            if state.hidden_components.remove(&cid) {
+                state.hidden_version = state.hidden_version.saturating_add(1);
+            }
+            if state.selected_comp == Some(cid) {
+                state.selected_comp = None;
+            }
+            if state
+                .picked_face_a
+                .as_ref()
+                .is_some_and(|pick| pick.comp_id == cid)
+            {
+                state.picked_face_a = None;
+            }
+            state.contact_result = None;
+            state.nbody_contact_result = None;
+            comp_changed = true;
         }
 
         let mut pose_update: Option<(u32, [f64; 3], [f64; 3])> = None;
@@ -1761,6 +2123,7 @@ pub fn ui_assembly(
                     .color(CAD_MUTED),
             );
         } else {
+            let mut remove_pattern_id: Option<u32> = None;
             for pat in &state.assembly.patterns {
                 let unit = active_unit_system();
                 let desc = match pat {
@@ -1795,6 +2158,10 @@ pub fn ui_assembly(
                         remove_pattern_id = Some(pat.id());
                     }
                 });
+            }
+            if let Some(pid) = remove_pattern_id {
+                state.assembly.patterns.retain(|p| p.id() != pid);
+                comp_changed = true;
             }
         }
 
@@ -1938,7 +2305,9 @@ pub fn ui_assembly(
         });
 
         cols[1].add_space(6.0);
-        if let Some(ref out) = state.assembly_out {
+        let mut flip_mate_id: Option<u32> = None;
+        let mut remove_mate_id: Option<u32> = None;
+        if let Some(out) = state.assembly_out_arc() {
             cols[1].strong("Aktive Verknuepfungen & Diagnose");
             let unit = active_unit_system();
             egui::Grid::new("asm_mates_v3")
@@ -2037,144 +2406,37 @@ pub fn ui_assembly(
                         }
                     });
             }
-
-            // Kinematic Motion Study (Sweep) Panel
-            cols[1].add_space(6.0);
-            cols[1].strong("Kinematik-Bewegungsstudie (Kollisions- & Abstandssweep)");
-            cols[1].horizontal_wrapped(|ui| {
-                let len_sfx = active_unit_system().length_suffix();
-                ui.selectable_value(
-                    &mut state.motion_kind,
-                    MotionKind::TranslateMm,
-                    format!("Linear ({len_sfx})"),
-                );
-                ui.selectable_value(
-                    &mut state.motion_kind,
-                    MotionKind::RotateDeg,
-                    "Rotation (°)",
-                );
-                for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
-                    ui.selectable_value(&mut state.motion_axis, ax, format!("{ax:?}"));
-                }
-                if state.motion_kind == MotionKind::TranslateMm {
-                    crate::ui::i18n::drag_length_mm_prefixed(
-                        ui,
-                        &mut state.motion_start,
-                        "Start ",
-                        1.0,
-                        -10_000.0..=10_000.0,
-                    );
-                    crate::ui::i18n::drag_length_mm_prefixed(
-                        ui,
-                        &mut state.motion_end,
-                        "Ende ",
-                        1.0,
-                        -10_000.0..=10_000.0,
-                    );
-                } else {
-                    ui.add(
-                        egui::DragValue::new(&mut state.motion_start)
-                            .prefix("Start ")
-                            .suffix("°")
-                            .speed(1.0),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut state.motion_end)
-                            .prefix("Ende ")
-                            .suffix("°")
-                            .speed(1.0),
-                    );
-                }
-                ui.add(
-                    egui::DragValue::new(&mut state.motion_steps)
-                        .prefix("Schritte ")
-                        .range(2..=24),
-                );
-                let target_comp = state
-                    .selected_comp
-                    .and_then(|cid| state.assembly.components.iter().find(|c| c.id == cid))
-                    .or_else(|| state.assembly.components.iter().find(|c| !c.fixed))
-                    .or_else(|| state.assembly.components.first());
-                if ui
-                    .add_enabled(
-                        target_comp.is_some(),
-                        egui::Button::new(
-                            RichText::new("Bewegungsstudie (Sweep)")
-                                .strong()
-                                .color(CAD_BLUE),
-                        ),
-                    )
-                    .clicked()
-                {
-                    if let Some(tc) = target_comp {
-                        let comp_id_str = tc.id.to_string();
-                        let origin = tc.translation_mm;
-                        let axis_dir = state.motion_axis.unit_vec();
-                        let rep = run_motion_study(
-                            &state.assembly,
-                            &comp_id_str,
-                            origin,
-                            axis_dir,
-                            state.motion_kind,
-                            state.motion_start,
-                            state.motion_end,
-                            state.motion_steps,
-                        );
-                        let u = active_unit_system();
-                        *status_toast = if rep.any_collision {
-                            format!(
-                                "Bewegungsstudie '{}': Kollision ab {:.1} ({} Schritte, {:.0} ms)",
-                                rep.component_name,
-                                rep.first_collision_value.unwrap_or(0.0),
-                                rep.frames.len(),
-                                rep.elapsed_ms
-                            )
-                        } else {
-                            format!(
-                                "Bewegungsstudie '{}': Kollisionsfrei! Min. Abstand {} ({:.0} ms)",
-                                rep.component_name,
-                                u.format_length(rep.overall_min_clearance_mm.unwrap_or(0.0)),
-                                rep.elapsed_ms
-                            )
-                        };
-                        state.motion_report = Some(rep);
-                    }
-                }
-            });
-            if let Some(ref mrep) = state.motion_report {
-                let u = active_unit_system();
-                let val_txt = match mrep.kind {
-                    MotionKind::TranslateMm => {
-                        u.format_length(mrep.first_collision_value.unwrap_or(0.0))
-                    }
-                    MotionKind::RotateDeg => {
-                        format!("{:.2}°", mrep.first_collision_value.unwrap_or(0.0))
-                    }
-                };
-                if mrep.any_collision {
-                    cols[1].colored_label(
-                        HAINBUCH_RED,
-                        format!(
-                            "Sweep '{}' ({} Frames): KOLLISION ab {val_txt} | Min. Abstand {}",
-                            mrep.component_name,
-                            mrep.frames.len(),
-                            u.format_length(mrep.overall_min_clearance_mm.unwrap_or(0.0))
-                        ),
-                    );
-                } else {
-                    cols[1].colored_label(
-                        CAD_GREEN,
-                        format!(
-                            "Sweep '{}' ({} Frames): Kollisionsfrei! Min. Abstand {} ({:.0} ms)",
-                            mrep.component_name,
-                            mrep.frames.len(),
-                            u.format_length(mrep.overall_min_clearance_mm.unwrap_or(0.0)),
-                            mrep.elapsed_ms
-                        ),
-                    );
-                }
+        }
+        if let Some(target_mate_id) = flip_mate_id {
+            if state.assembly.flip_mate_alignment(target_mate_id) {
+                comp_changed = true;
+                *status_toast = format!("Mate #{target_mate_id}: Ausrichtung umgekehrt");
             }
+        }
+        if let Some(target_mate_id) = remove_mate_id {
+            let before = state.assembly.mates.len();
+            state.assembly.mates.retain(|m| m.id != target_mate_id);
+            if state.assembly.mates.len() != before {
+                comp_changed = true;
+            }
+        }
+        if comp_changed {
+            state.doc_generation = state.doc_generation.saturating_add(1);
+            let solved = solve_assembly_with_mode(state);
+            state.apply_solved_output(solved);
+            state.rebuild_gpu_mesh();
+            user_mutated = true;
+            comp_changed = false;
+        }
 
+        // Non-blocking Kinematic Motion Study Panel (Frame-0 freshness sync + honest 6-state UI)
+        let motion_act = ui_motion_study_panel(state, &mut cols[1], status_toast);
+        if motion_act != AssemblyUiAction::None {
+            ui_action = motion_act;
+        }
+
+        if let Some(out) = state.assembly_out_arc() {
+            let unit = active_unit_system();
             cols[1].add_space(6.0);
             cols[1].strong("Stueckliste (BOM)");
             egui::Grid::new("asm_bom_v3")
@@ -2224,57 +2486,6 @@ pub fn ui_assembly(
             }
         }
     });
-
-    if let Some(cid) = remove_comp_id {
-        state.push_undo_snapshot();
-        state.assembly.components.retain(|c| c.id != cid);
-        state
-            .assembly
-            .mates
-            .retain(|m| m.comp_a != cid && m.comp_b != cid);
-        state
-            .assembly
-            .patterns
-            .retain(|p| p.source_component_id() != cid);
-        state
-            .assembly
-            .in_context_links
-            .retain(|l| l.source_comp_id != cid && l.target_comp_id != cid);
-        if state.hidden_components.remove(&cid) {
-            state.hidden_version = state.hidden_version.saturating_add(1);
-        }
-        if state.selected_comp == Some(cid) {
-            state.selected_comp = None;
-        }
-        if state
-            .picked_face_a
-            .as_ref()
-            .is_some_and(|pick| pick.comp_id == cid)
-        {
-            state.picked_face_a = None;
-        }
-        state.motion_report = None;
-        state.contact_result = None;
-        state.nbody_contact_result = None;
-        comp_changed = true;
-    }
-    if let Some(pid) = remove_pattern_id {
-        state.assembly.patterns.retain(|p| p.id() != pid);
-        comp_changed = true;
-    }
-    if let Some(target_mate_id) = flip_mate_id {
-        if state.assembly.flip_mate_alignment(target_mate_id) {
-            comp_changed = true;
-            *status_toast = format!("Mate #{target_mate_id}: Ausrichtung umgekehrt");
-        }
-    }
-    if let Some(target_mate_id) = remove_mate_id {
-        let before = state.assembly.mates.len();
-        state.assembly.mates.retain(|m| m.id != target_mate_id);
-        if state.assembly.mates.len() != before {
-            comp_changed = true;
-        }
-    }
 
     // Top-Down In-Context Links & 2-Body Contact FEM panels
     ui.add_space(6.0);
@@ -2674,6 +2885,7 @@ pub fn ui_assembly(
         let solved = solve_assembly_with_mode(state);
         state.apply_solved_output(solved);
         state.rebuild_gpu_mesh();
+        let _ = state.sync_motion_freshness();
         user_mutated = true;
     }
 
@@ -2715,6 +2927,862 @@ pub fn ui_assembly(
         state.revision = state.revision.saturating_add(1);
     }
     ui_action
+}
+
+fn format_motion_value(kind: MotionKind, val: f64, unit: crate::ui::i18n::UnitSystem) -> String {
+    if !val.is_finite() {
+        return "ungueltig".to_string();
+    }
+    match kind {
+        MotionKind::TranslateMm => unit.format_length(val),
+        MotionKind::RotateDeg => format!("{val:.2}°"),
+    }
+}
+
+fn format_optional_clearance(
+    clearance_mm: Option<f64>,
+    unit: crate::ui::i18n::UnitSystem,
+) -> String {
+    match clearance_mm {
+        Some(v) if v.is_finite() => unit.format_length(v),
+        _ => "n/v".to_string(),
+    }
+}
+
+fn format_point_mm_f64(pt: [f64; 3]) -> String {
+    if pt.iter().all(|v| v.is_finite()) {
+        format!("[{:.3}, {:.3}, {:.3}] mm", pt[0], pt[1], pt[2])
+    } else {
+        "[ungueltig]".to_string()
+    }
+}
+
+fn drag_motion_length_mm(ui: &mut egui::Ui, val: &mut f64, prefix: &str) {
+    if val.is_finite() {
+        crate::ui::i18n::drag_length_mm_prefixed(ui, val, prefix, 1.0, -10_000.0..=10_000.0);
+    } else {
+        let mut edit = 0.0_f64;
+        let resp = crate::ui::i18n::drag_length_mm_prefixed(
+            ui,
+            &mut edit,
+            prefix,
+            1.0,
+            -10_000.0..=10_000.0,
+        );
+        if (resp.dragged() || resp.lost_focus()) && edit.is_finite() {
+            *val = edit;
+        }
+    }
+}
+
+fn drag_motion_scalar(ui: &mut egui::Ui, val: &mut f64, prefix: &str, suffix: &str, speed: f64) {
+    if val.is_finite() {
+        let mut dv = egui::DragValue::new(val).prefix(prefix).speed(speed);
+        if !suffix.is_empty() {
+            dv = dv.suffix(suffix);
+        }
+        ui.add(dv);
+    } else {
+        let mut edit = 0.0_f64;
+        let mut dv = egui::DragValue::new(&mut edit).prefix(prefix).speed(speed);
+        if !suffix.is_empty() {
+            dv = dv.suffix(suffix);
+        }
+        let resp = ui.add(dv);
+        if (resp.dragged() || resp.lost_focus()) && edit.is_finite() {
+            *val = edit;
+        }
+    }
+}
+
+fn ui_motion_study_panel(
+    state: &mut AssemblyWorkspaceState,
+    ui: &mut egui::Ui,
+    status_toast: &mut String,
+) -> AssemblyUiAction {
+    let mut action = AssemblyUiAction::None;
+    let unit = active_unit_system();
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.strong("Kinematik-Bewegungsstudie (Kollisions- & Abstandspruefung)");
+
+    // 1. Target ComponentId selector (unambiguous `#{id} {name}`) & Coverage Mode selector
+    let comp_choices: Vec<(ComponentId, String)> = state
+        .assembly
+        .components
+        .iter()
+        .map(|c| {
+            let tag = if c.fixed {
+                " [FIX]"
+            } else if c.suppressed {
+                " [UNTERDR.]"
+            } else {
+                ""
+            };
+            (c.id, format!("#{} {}{}", c.id, c.name, tag))
+        })
+        .collect();
+
+    let target_selected_text = if let Some(explicit_id) = state.motion_target_comp_id {
+        comp_choices
+            .iter()
+            .find(|(cid, _)| *cid == explicit_id)
+            .map(|(_, lbl)| lbl.clone())
+            .unwrap_or_else(|| format!("#{explicit_id} [FEHLT]"))
+    } else if let Some(auto_id) = state.resolved_motion_target_id() {
+        comp_choices
+            .iter()
+            .find(|(cid, _)| *cid == auto_id)
+            .map(|(_, lbl)| format!("Auto: {lbl}"))
+            .unwrap_or_else(|| format!("Auto: #{auto_id}"))
+    } else {
+        "(Keine Komponente)".to_string()
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Ziel:");
+        egui::ComboBox::from_id_salt("motion_target_comp_cb")
+            .selected_text(target_selected_text)
+            .width(175.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.motion_target_comp_id,
+                    None,
+                    "Auto (Auswahl / frei)",
+                );
+                for (cid, lbl) in &comp_choices {
+                    ui.selectable_value(&mut state.motion_target_comp_id, Some(*cid), lbl);
+                }
+            });
+        ui.label("Abdeckung:");
+        ui.selectable_value(
+            &mut state.motion_coverage_mode,
+            MotionCoverageMode::ConservativeInterval,
+            MotionCoverageMode::ConservativeInterval.label_de(),
+        )
+        .on_hover_text(
+            "Mathematisch konservative Lipschitz-Intervallpruefung mit adaptiver Bisektion ueber den gesamten Bereich",
+        );
+        ui.selectable_value(
+            &mut state.motion_coverage_mode,
+            MotionCoverageMode::DiscreteSamplesOnly,
+            MotionCoverageMode::DiscreteSamplesOnly.label_de(),
+        )
+        .on_hover_text(
+            "Prueft nur diskrete Stichproben-Frames — Zwischenraeume bleiben ungeprueft (kein verifiziertes Bereichsurteil)",
+        );
+    });
+
+    // 2. Motion kind, axis (X/Y/Z + custom f64 origin/dir), range (f64), expanded steps (2..=360)
+    ui.horizontal_wrapped(|ui| {
+        let len_sfx = unit.length_suffix();
+        ui.selectable_value(
+            &mut state.motion_kind,
+            MotionKind::TranslateMm,
+            format!("Linear ({len_sfx})"),
+        );
+        ui.selectable_value(
+            &mut state.motion_kind,
+            MotionKind::RotateDeg,
+            "Rotation (°)",
+        );
+        for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
+            let selected = !state.motion_use_custom_axis && state.motion_axis == ax;
+            if ui.selectable_label(selected, format!("{ax:?}")).clicked() {
+                state.motion_axis = ax;
+                state.motion_use_custom_axis = false;
+            }
+        }
+        let custom_toggled = ui
+            .checkbox(&mut state.motion_use_custom_axis, "Freie Achse (f64)")
+            .on_hover_text(
+                "Benutzerdefinierten Achsen-Ursprung (mm) und Richtungsvektor in f64 vorgeben",
+            )
+            .changed();
+        if custom_toggled && state.motion_use_custom_axis {
+            let dir_norm = (state.motion_custom_axis_dir[0].powi(2)
+                + state.motion_custom_axis_dir[1].powi(2)
+                + state.motion_custom_axis_dir[2].powi(2))
+            .sqrt();
+            if !dir_norm.is_finite() || dir_norm <= 1e-12 {
+                state.motion_custom_axis_dir = state.motion_axis.unit_vec();
+            }
+            if state
+                .motion_custom_origin_mm
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 1e-12)
+            {
+                if let Some(tid) = state.resolved_motion_target_id() {
+                    if let Some(tc) = state.assembly.components.iter().find(|c| c.id == tid) {
+                        state.motion_custom_origin_mm = tc.translation_mm;
+                    }
+                }
+            }
+        }
+        if state.motion_kind == MotionKind::TranslateMm {
+            drag_motion_length_mm(ui, &mut state.motion_start, "Start ");
+            drag_motion_length_mm(ui, &mut state.motion_end, "Ende ");
+        } else {
+            drag_motion_scalar(ui, &mut state.motion_start, "Start ", "°", 1.0);
+            drag_motion_scalar(ui, &mut state.motion_end, "Ende ", "°", 1.0);
+        }
+        if (2..=360).contains(&state.motion_steps) {
+            ui.add(
+                egui::DragValue::new(&mut state.motion_steps)
+                    .prefix("Schritte ")
+                    .range(2..=360),
+            );
+        } else {
+            let mut edit_steps = state.motion_steps.clamp(2, 360);
+            let resp = ui.add(
+                egui::DragValue::new(&mut edit_steps)
+                    .prefix("Schritte ")
+                    .range(2..=360),
+            );
+            if resp.dragged() || resp.lost_focus() {
+                state.motion_steps = edit_steps;
+            }
+        }
+    });
+
+    if state.motion_use_custom_axis {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Ursprung (mm):").small());
+            drag_motion_scalar(ui, &mut state.motion_custom_origin_mm[0], "Ox ", "", 0.5);
+            drag_motion_scalar(ui, &mut state.motion_custom_origin_mm[1], "Oy ", "", 0.5);
+            drag_motion_scalar(ui, &mut state.motion_custom_origin_mm[2], "Oz ", "", 0.5);
+            ui.separator();
+            ui.label(RichText::new("Richtung:").small());
+            drag_motion_scalar(ui, &mut state.motion_custom_axis_dir[0], "Dx ", "", 0.05);
+            drag_motion_scalar(ui, &mut state.motion_custom_axis_dir[1], "Dy ", "", 0.05);
+            drag_motion_scalar(ui, &mut state.motion_custom_axis_dir[2], "Dz ", "", 0.05);
+        });
+    }
+
+    // 3. Pre-render Frame-0 freshness invalidation BEFORE rendering Run/Cancel, status badges,
+    //    frame scrubber, or Apply button (ZERO stale green text even for 1 frame!).
+    let _ = state.sync_motion_freshness();
+    let live_cfg_res = state.build_motion_study_config();
+    let live_identity = live_cfg_res
+        .as_ref()
+        .ok()
+        .map(|cfg| MotionStudyRequestIdentity::compute(&state.assembly, state.assembly_out(), cfg));
+
+    // 4. Non-blocking Run / Cancel controls
+    ui.horizontal_wrapped(|ui| {
+        let can_start = !state.motion_job_running && live_cfg_res.is_ok();
+        let start_btn = ui.add_enabled(
+            can_start,
+            egui::Button::new(
+                RichText::new("Bewegungsstudie starten")
+                    .strong()
+                    .color(CAD_BLUE),
+            ),
+        );
+        if start_btn.clicked() {
+            if let (Ok(config), Some(identity)) = (live_cfg_res.clone(), live_identity.clone()) {
+                action = AssemblyUiAction::RunMotionStudy { config, identity };
+                *status_toast = "Bewegungsstudie wird im Hintergrund gestartet...".to_string();
+            }
+        }
+        if state.motion_job_running {
+            ui.colored_label(
+                CAD_BLUE,
+                RichText::new(format!(
+                    "Hintergrund-Bewegungsstudie laeuft (Gen #{})...",
+                    state.motion_job_generation
+                ))
+                .strong(),
+            );
+            if ui
+                .button(RichText::new("Abbrechen").strong().color(HAINBUCH_RED))
+                .on_hover_text("Laufende Hintergrund-Bewegungsstudie sofort abbrechen")
+                .clicked()
+            {
+                action = AssemblyUiAction::CancelMotionStudy;
+                *status_toast = "Abbruch der laufenden Bewegungsstudie angefordert...".to_string();
+            }
+        }
+    });
+
+    if let Err(ref cfg_err) = live_cfg_res {
+        ui.colored_label(
+            HAINBUCH_RED,
+            RichText::new(format!("Eingabefehler: {cfg_err}")).small(),
+        );
+    }
+
+    if let Some(ref notice) = state.motion_last_discarded_notice {
+        Frame::NONE
+            .fill(Color32::from_rgb(255, 249, 235))
+            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    CAD_AMBER,
+                    RichText::new(format!("Hinweis: {notice}")).small().strong(),
+                );
+            });
+    }
+
+    if let Some(ref err) = state.motion_last_error {
+        let duplicate_in_fresh_failed = state.motion_report.as_ref().is_some_and(|r| {
+            r.status == MotionStudyStatus::Failed && state.motion_stale_reasons.is_empty()
+        });
+        if !duplicate_in_fresh_failed {
+            ui.colored_label(
+                HAINBUCH_RED,
+                RichText::new(format!("Fehler: {err}")).small(),
+            );
+        }
+    }
+
+    // 5. Honest Status Banner (STALE FIRST, otherwise exhaustive 6-state MotionStudyStatus)
+    let is_stale = state.motion_report.is_some()
+        && (!state.motion_stale_reasons.is_empty()
+            || state.motion_captured_identity.is_none()
+            || state.motion_captured_identity.as_ref() != live_identity.as_ref());
+
+    if is_stale {
+        let stale_summary = state.motion_report.as_ref().map(|mrep| {
+            format!(
+                "Vorheriger Bericht fuer '{}' ({} Frames) passt nicht mehr zum aktuellen Stand:",
+                mrep.component_name,
+                mrep.frames.len()
+            )
+        });
+        Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")
+                        .strong()
+                        .size(13.0),
+                );
+                if let Some(summary) = stale_summary {
+                    ui.label(RichText::new(summary).small().color(CAD_NAVY));
+                }
+                if state.motion_stale_reasons.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "- Baugruppe, Zielkomponente oder Studienparameter wurden geaendert.",
+                        )
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+                } else {
+                    for reason in &state.motion_stale_reasons {
+                        ui.label(
+                            RichText::new(format!("- {reason}"))
+                                .small()
+                                .color(CAD_NAVY),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Keine gueltige Kollisionsaussage fuer den aktuellen Stand. Vorschau-Uebernahme ist gesperrt.",
+                    )
+                    .small()
+                    .color(CAD_AMBER),
+                );
+            });
+        ui.add_space(3.0);
+        ui.add_enabled(
+            false,
+            egui::Button::new("Vorschau-Position uebernehmen (1 Undo)"),
+        )
+        .on_disabled_hover_text(
+            "Gesperrt: Bewegungsstudie ist VERALTET / STALE — bitte zuerst neu berechnen.",
+        );
+    } else if state.motion_report.is_some() {
+        if let Some(ref mrep) = state.motion_report {
+            let range_txt = format!(
+                "{} .. {}",
+                format_motion_value(mrep.kind, mrep.start_val, unit),
+                format_motion_value(mrep.kind, mrep.end_val, unit)
+            );
+            let target_txt = match mrep.resolved_component_id {
+                Some(cid) => format!("#{cid} {}", mrep.component_name),
+                None => mrep.component_name.clone(),
+            };
+            let timing_txt = format!(
+                "Zeit: Gesamt {:.1} ms | Berechnung {:.1} ms | OCCT-Wartezeit {:.1} ms",
+                mrep.timing.total_elapsed_ms,
+                mrep.timing.compute_ms,
+                mrep.timing.occt_mutex_wait_ms
+            );
+
+            match mrep.status {
+                MotionStudyStatus::Colliding => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new("KOLLISION ERKANNT").strong().size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel: {target_txt} | Bereich: {range_txt} | Gueltige Frames: {} (ungueltig: {})",
+                                    mrep.valid_frame_count, mrep.invalid_frame_count
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            if let Some(ref cd) = mrep.first_collision_detail {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "Kollisionspaar: #{} {} <-> #{} {}",
+                                        cd.comp_a_id, cd.comp_a_name, cd.comp_b_id, cd.comp_b_name
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                let sample_txt = format_motion_value(mrep.kind, cd.value, unit);
+                                let interval_txt = match cd.interval {
+                                    Some((a, b)) => format!(
+                                        " | Klammer-Intervall: [{} .. {}] (Toleranz: {})",
+                                        format_motion_value(mrep.kind, a, unit),
+                                        format_motion_value(mrep.kind, b, unit),
+                                        format_motion_value(mrep.kind, cd.interval_tolerance, unit)
+                                    ),
+                                    None => format!(
+                                        " | Intervall-Toleranz: {}",
+                                        format_motion_value(mrep.kind, cd.interval_tolerance, unit)
+                                    ),
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Stichprobe: {sample_txt}{interval_txt}"
+                                    ))
+                                    .small()
+                                    .color(CAD_NAVY),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Kontakt-/Naeherungspunkte: A {} | B {}",
+                                        format_point_mm_f64(cd.point_a_mm),
+                                        format_point_mm_f64(cd.point_b_mm)
+                                    ))
+                                    .small()
+                                    .color(CAD_NAVY),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Durchdringungsvolumen: {} | Min. Abstand (Paar): {} | Min. Gesamtabstand: {}",
+                                        unit.format_volume_mm3(cd.interference_volume_mm3),
+                                        unit.format_length(cd.min_distance_mm),
+                                        format_optional_clearance(
+                                            mrep.overall_min_clearance_mm,
+                                            unit
+                                        )
+                                    ))
+                                    .small()
+                                    .color(CAD_NAVY),
+                                );
+                            } else {
+                                let first_txt = mrep
+                                    .first_collision_value
+                                    .map(|v| format_motion_value(mrep.kind, v, unit))
+                                    .unwrap_or_else(|| "n/v".to_string());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Erste erkannte Kollision bei: {first_txt} | Min. Abstand: {}",
+                                        format_optional_clearance(
+                                            mrep.overall_min_clearance_mm,
+                                            unit
+                                        )
+                                    ))
+                                    .small()
+                                    .color(CAD_NAVY),
+                                );
+                            }
+                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                            for reason in &mrep.unverified_reasons {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("- Hinweis: {reason}")).small(),
+                                );
+                            }
+                            for warn in &mrep.warnings {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("- Warnung: {warn}")).small(),
+                                );
+                            }
+                        });
+                }
+                MotionStudyStatus::VerifiedRange => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(235, 249, 240))
+                        .stroke(Stroke::new(1.5_f32, CAD_GREEN))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                CAD_GREEN,
+                                RichText::new("BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)")
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel: {target_txt} | Verifizierter Bereich: {range_txt} | Zertifizierte Intervalle: {} (adaptive Auswertungen: {}, Frames: {})",
+                                    mrep.certified_interval_count,
+                                    mrep.adaptive_eval_count,
+                                    mrep.valid_frame_count
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Min. Abstand: {} | {timing_txt}",
+                                    format_optional_clearance(mrep.overall_min_clearance_mm, unit)
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            if !mrep.coverage_summary_de.is_empty() {
+                                ui.label(
+                                    RichText::new(&mrep.coverage_summary_de)
+                                        .small()
+                                        .color(CAD_NAVY),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Hinweis: Geometrisches Kollisions- & Abstands-Screening — KEINE reale Maschinen- oder Betriebsfreigabe.",
+                                )
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        });
+                }
+                MotionStudyStatus::SampledOnly => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(240, 246, 255))
+                        .stroke(Stroke::new(1.5_f32, CAD_AMBER))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(
+                                    "NUR STICHPROBEN GEPRUEFT (ZWISCHENRAEUME UNGEPRUEFT)",
+                                )
+                                .strong()
+                                .size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel: {target_txt} | Bereich: {range_txt} | Stichproben: {} gueltig | Min. Stichproben-Abstand: {}",
+                                    mrep.valid_frame_count,
+                                    format_optional_clearance(mrep.overall_min_clearance_mm, unit)
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                            ui.colored_label(
+                                CAD_BLUE,
+                                RichText::new(
+                                    "Zwischen den Stichproben liegende Hindernisse wurden NICHT geprueft. Fuer kontinuierliche Bereichspruefung 'Konservative Intervallpruefung' waehlen.",
+                                )
+                                .small(),
+                            );
+                            for reason in &mrep.unverified_reasons {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("- {reason}")).small(),
+                                );
+                            }
+                        });
+                }
+                MotionStudyStatus::IncompleteUnverified => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 245, 235))
+                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new("UNVOLLSTAENDIG / NICHT VERIFIZIERT")
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel: {target_txt} | Bereich: {range_txt} | Frames: {} gueltig / {} ungueltig | Intervalle: {} zertifiziert / {} unzertifiziert (adaptive Auswertungen: {})",
+                                    mrep.valid_frame_count,
+                                    mrep.invalid_frame_count,
+                                    mrep.certified_interval_count,
+                                    mrep.uncertified_interval_count,
+                                    mrep.adaptive_eval_count
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            if mrep.unverified_reasons.is_empty() && mrep.warnings.is_empty() {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(
+                                        "- Bereich konnte nicht vollstaendig verifiziert werden.",
+                                    )
+                                    .small(),
+                                );
+                            } else {
+                                for reason in &mrep.unverified_reasons {
+                                    ui.colored_label(
+                                        HAINBUCH_RED,
+                                        RichText::new(format!("- {reason}")).small(),
+                                    );
+                                }
+                                for warn in &mrep.warnings {
+                                    ui.colored_label(
+                                        CAD_AMBER,
+                                        RichText::new(format!("- Warnung: {warn}")).small(),
+                                    );
+                                }
+                            }
+                            ui.label(RichText::new(&timing_txt).small().color(CAD_MUTED));
+                        });
+                }
+                MotionStudyStatus::Cancelled => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(255, 249, 235))
+                        .stroke(Stroke::new(1.5_f32, CAD_AMBER))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new("ABGEBROCHEN").strong().size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel: {target_txt} | Abgebrochen nach {} gueltigen Frames ({} adaptive Auswertungen). {timing_txt}",
+                                    mrep.valid_frame_count, mrep.adaptive_eval_count
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            for reason in &mrep.unverified_reasons {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("- {reason}")).small(),
+                                );
+                            }
+                        });
+                }
+                MotionStudyStatus::Failed => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new("FEHLGESCHLAGEN").strong().size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("Ziel: {target_txt} | {timing_txt}"))
+                                    .small()
+                                    .color(CAD_NAVY),
+                            );
+                            for reason in &mrep.unverified_reasons {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("- {reason}")).small(),
+                                );
+                            }
+                            for warn in &mrep.warnings {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("- Warnung: {warn}")).small(),
+                                );
+                            }
+                        });
+                }
+            }
+        }
+
+        // 6. Safe Non-Mutating Frame Preview Scrubber & Explicit Atomic Apply (fresh report only)
+        let frame_count = state
+            .motion_report
+            .as_ref()
+            .map(|r| r.frames.len())
+            .unwrap_or(0);
+        if frame_count > 0 {
+            ui.add_space(4.0);
+            let max_idx = frame_count.saturating_sub(1);
+            let mut preview_idx = state.motion_preview_frame_idx.unwrap_or(0).min(max_idx);
+
+            Frame::NONE
+                .fill(SW_SURFACE_WHITE)
+                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Frame-Vorschau (nur Ansicht, 0 Undo):")
+                                .small()
+                                .strong(),
+                        );
+                        if ui
+                            .add_enabled(preview_idx > 0, egui::Button::new("<").small())
+                            .clicked()
+                        {
+                            preview_idx = preview_idx.saturating_sub(1);
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut preview_idx, 0..=max_idx)
+                                .prefix("Frame ")
+                                .show_value(true),
+                        );
+                        if ui
+                            .add_enabled(preview_idx < max_idx, egui::Button::new(">").small())
+                            .clicked()
+                        {
+                            preview_idx = (preview_idx + 1).min(max_idx);
+                        }
+                    });
+                    state.motion_preview_frame_idx = Some(preview_idx);
+
+                    if let Some(ref mrep) = state.motion_report {
+                        if let Some(frame) = mrep.frames.get(preview_idx) {
+                            let val_txt = format_motion_value(mrep.kind, frame.value, unit);
+                            let clr_txt = format_optional_clearance(frame.min_clearance_mm, unit);
+                            let pair_suffix = match &frame.min_clearance_pair {
+                                Some((a, b)) => format!(" ({a} <-> {b})"),
+                                None => String::new(),
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Frame {}/{}: Wert = {val_txt} | Min. Abstand = {clr_txt}{pair_suffix}",
+                                    preview_idx + 1,
+                                    frame_count
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ziel-Pose (Vorschau): Pos [{:.3}, {:.3}, {:.3}] mm | Rot [{:.2}, {:.2}, {:.2}]°",
+                                    frame.target_pose_translation_mm[0],
+                                    frame.target_pose_translation_mm[1],
+                                    frame.target_pose_translation_mm[2],
+                                    frame.target_pose_rotation_deg[0],
+                                    frame.target_pose_rotation_deg[1],
+                                    frame.target_pose_rotation_deg[2]
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                            if frame.kinematic_lin_residual_mm.is_some()
+                                || frame.kinematic_ang_residual_deg.is_some()
+                            {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Kinematik-Restfehler: {:.4} mm / {:.2}°",
+                                        frame.kinematic_lin_residual_mm.unwrap_or(0.0),
+                                        frame.kinematic_ang_residual_deg.unwrap_or(0.0)
+                                    ))
+                                    .small()
+                                    .color(CAD_MUTED),
+                                );
+                            }
+                            if !frame.valid {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "Frame-Status: UNGUELTIG — {}",
+                                        frame
+                                            .invalid_reason
+                                            .as_deref()
+                                            .unwrap_or("Kinematisch nicht verifiziert")
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                            } else if frame.has_collision {
+                                let pairs = frame
+                                    .colliding_pairs
+                                    .iter()
+                                    .map(|(a, b)| format!("{a} <-> {b}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "Frame-Status: KOLLISION ({} Paare, Vol. {}): {pairs}",
+                                        frame.collision_count,
+                                        unit.format_volume_mm3(frame.max_interference_volume_mm3)
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                            } else {
+                                let (frame_lbl, frame_col) =
+                                    if mrep.status == MotionStudyStatus::VerifiedRange {
+                                        (
+                                            "Frame-Status: Kein Durchdringungskontakt (Teil des zertifizierten Bereichs)",
+                                            CAD_GREEN,
+                                        )
+                                    } else {
+                                        (
+                                            "Frame-Status: Einzelstichprobe ohne erkannte Kollision (kein Bereichsnachweis)",
+                                            CAD_NAVY,
+                                        )
+                                    };
+                                ui.colored_label(frame_col, RichText::new(frame_lbl).small());
+                            }
+                        }
+                    }
+
+                    let apply_gate = state.can_apply_motion_preview_frame(preview_idx);
+                    let apply_resp = ui.add_enabled(
+                        apply_gate.is_ok(),
+                        egui::Button::new(
+                            RichText::new("Vorschau-Position uebernehmen (1 Undo)").strong(),
+                        ),
+                    );
+                    let apply_resp = match &apply_gate {
+                        Ok(()) => apply_resp.on_hover_text(
+                            "Uebernimmt die Ziel-Pose dieses Frames atomar auf die Baugruppe (genau 1 Undo-Schritt)",
+                        ),
+                        Err(reason) => {
+                            apply_resp.on_disabled_hover_text(format!("Gesperrt: {reason}"))
+                        }
+                    };
+                    if apply_resp.clicked() && apply_gate.is_ok() {
+                        action = AssemblyUiAction::ApplyMotionPreviewPose {
+                            frame_index: preview_idx,
+                        };
+                        *status_toast = format!(
+                            "Uebernahme von Vorschau-Frame #{} angefordert (1 Undo)...",
+                            preview_idx + 1
+                        );
+                    }
+                });
+        }
+    }
+
+    action
 }
 
 fn transform_local_mesh_to_world(
@@ -4235,5 +5303,908 @@ mod tests {
         }
         drop(ws_vis);
         drop(ws_pose);
+    }
+
+    fn collect_painted_texts(out: &egui::FullOutput) -> Vec<(String, Option<Color32>, egui::Rect)> {
+        fn walk(shape: &egui::epaint::Shape, acc: &mut Vec<(String, Option<Color32>, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    let color = ts
+                        .override_text_color
+                        .or_else(|| ts.galley.job.sections.first().map(|s| s.format.color));
+                    acc.push((ts.galley.text().to_string(), color, rect));
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    fn test_raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1400.0, 2600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn click_raw_input(pos: Pos2) -> egui::RawInput {
+        let mut raw = test_raw_input();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn run_assembly_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        state: &mut AssemblyWorkspaceState,
+        active_part: &PartDocument,
+        status_toast: &mut String,
+    ) -> (egui::FullOutput, AssemblyUiAction) {
+        let mut action = AssemblyUiAction::None;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    action = ui_assembly(state, ui, active_part, status_toast);
+                });
+            });
+        });
+        (out, action)
+    }
+
+    fn make_box_part(name: &str, w: f64, h: f64, d: f64) -> PartDocument {
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut p = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-0.5 * w, -0.5 * h, w, h, false);
+        let sid = p.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        p.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: d,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        p
+    }
+
+    fn make_synthetic_motion_workspace(
+        with_obstacle: bool,
+    ) -> (
+        AssemblyWorkspaceState,
+        PartDocument,
+        ComponentId,
+        ComponentId,
+    ) {
+        let box_part = make_box_part("Block", 10.0, 10.0, 10.0);
+        let mut asm = AssemblyDocument::empty("MotionUiTestAsm");
+        let fixed_id = asm.add_part_component(
+            "Basis",
+            "HB-BASE",
+            box_part.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.45, 0.50, 0.58],
+        );
+        let mover_id = asm.add_part_component(
+            "Backe",
+            "HB-JAW-1",
+            box_part.clone(),
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.25, 0.55, 0.80],
+        );
+        if with_obstacle {
+            let pin = make_box_part("Pin", 2.0, 10.0, 10.0);
+            asm.add_part_component(
+                "Anschlag",
+                "HB-PIN",
+                pin,
+                [55.0, 0.0, 0.0],
+                [0.0; 3],
+                true,
+                [0.80, 0.25, 0.25],
+            );
+        }
+
+        let mut ws = AssemblyWorkspaceState::default();
+        ws.load_assembly(asm);
+        ws.motion_target_comp_id = Some(mover_id);
+        ws.motion_kind = MotionKind::TranslateMm;
+        ws.motion_axis = MateAxis::X;
+        ws.motion_start = 0.0;
+        ws.motion_end = 40.0;
+        ws.motion_steps = 5;
+        ws.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let _ = ws.resolve_and_sync();
+        (ws, box_part, fixed_id, mover_id)
+    }
+
+    #[test]
+    fn motion_study_ui_config_validation_duplicate_ids_and_custom_axis() {
+        let box_part = make_box_part("Jaw", 10.0, 10.0, 10.0);
+        let mut asm = AssemblyDocument::empty("DupNamesAsm");
+        asm.add_part_component(
+            "Basis",
+            "HB-01",
+            box_part.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.5, 0.5, 0.5],
+        );
+        let jaw_a = asm.add_part_component(
+            "Backe",
+            "HB-02",
+            box_part.clone(),
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.3, 0.6, 0.8],
+        );
+        let jaw_b = asm.add_part_component(
+            "Backe",
+            "HB-03",
+            box_part.clone(),
+            [60.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.3, 0.8, 0.6],
+        );
+
+        let mut ws = AssemblyWorkspaceState::default();
+        ws.load_assembly(asm);
+        let _ = ws.resolve_and_sync();
+
+        // Duplicate-named components are unambiguously addressed by ComponentId (#id name)
+        ws.motion_target_comp_id = Some(jaw_a);
+        ws.motion_steps = 120; // Expanded beyond old 24 ceiling!
+        let cfg_a = ws.build_motion_study_config().expect("valid config A");
+        assert_eq!(cfg_a.target_component_id, Some(jaw_a));
+        assert_eq!(cfg_a.steps, 120);
+        let id_a = ws.compute_live_motion_identity().expect("identity A");
+
+        ws.motion_target_comp_id = Some(jaw_b);
+        ws.motion_steps = 360;
+        let cfg_b = ws.build_motion_study_config().expect("valid config B");
+        assert_eq!(cfg_b.target_component_id, Some(jaw_b));
+        assert_eq!(cfg_b.steps, 360);
+        let id_b = ws.compute_live_motion_identity().expect("identity B");
+        assert_ne!(id_a.combined_sha256, id_b.combined_sha256);
+
+        // UI displays `#{id} {name}` for the selected duplicate component
+        let ctx = egui::Context::default();
+        let mut toast = String::new();
+        let (out, _) = run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        let texts = collect_painted_texts(&out);
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _, _)| t.contains(&format!("#{jaw_b} Backe"))),
+            "UI must display unambiguous #id name for duplicate-named components"
+        );
+
+        // Custom f64 origin/direction works and normalizes cleanly
+        ws.motion_use_custom_axis = true;
+        ws.motion_custom_origin_mm = [12.5, -3.25, 7.0];
+        ws.motion_custom_axis_dir = [3.0, 4.0, 0.0];
+        let cfg_custom = ws
+            .build_motion_study_config()
+            .expect("valid custom axis config");
+        assert_eq!(cfg_custom.axis_origin, [12.5, -3.25, 7.0]);
+        assert!((cfg_custom.axis_dir[0] - 0.6).abs() < 1e-12);
+        assert!((cfg_custom.axis_dir[1] - 0.8).abs() < 1e-12);
+
+        // Invalid inputs fail closed cleanly and disable Run button
+        type InvalidMutFn = Box<dyn FnOnce(&mut AssemblyWorkspaceState)>;
+        let invalid_cases: Vec<(&str, InvalidMutFn)> = vec![
+            ("nan_start", Box::new(|s| s.motion_start = f64::NAN)),
+            ("inf_end", Box::new(|s| s.motion_end = f64::INFINITY)),
+            ("steps_1", Box::new(|s| s.motion_steps = 1)),
+            ("steps_361", Box::new(|s| s.motion_steps = 361)),
+            (
+                "zero_custom_dir",
+                Box::new(|s| {
+                    s.motion_use_custom_axis = true;
+                    s.motion_custom_axis_dir = [0.0, 0.0, 0.0];
+                }),
+            ),
+            (
+                "nan_custom_origin",
+                Box::new(|s| {
+                    s.motion_use_custom_axis = true;
+                    s.motion_custom_origin_mm = [f64::NAN, 0.0, 0.0];
+                }),
+            ),
+            (
+                "missing_target_id",
+                Box::new(|s| s.motion_target_comp_id = Some(9999)),
+            ),
+        ];
+        for (label, mutate) in invalid_cases {
+            let mut ws_bad = AssemblyWorkspaceState::default();
+            ws_bad.load_assembly(ws.assembly.clone());
+            ws_bad.motion_target_comp_id = Some(jaw_a);
+            let _ = ws_bad.resolve_and_sync();
+            mutate(&mut ws_bad);
+            assert!(
+                ws_bad.build_motion_study_config().is_err(),
+                "Case '{label}' must fail closed in build_motion_study_config"
+            );
+            assert!(
+                ws_bad.compute_live_motion_identity().is_none(),
+                "Case '{label}' must yield None live identity"
+            );
+            let ctx_bad = egui::Context::default();
+            let mut toast_bad = String::new();
+            let (out_bad, act0) = run_assembly_frame(
+                &ctx_bad,
+                test_raw_input(),
+                &mut ws_bad,
+                &box_part,
+                &mut toast_bad,
+            );
+            assert_eq!(act0, AssemblyUiAction::None);
+            let texts_bad = collect_painted_texts(&out_bad);
+            assert!(
+                texts_bad
+                    .iter()
+                    .any(|(t, _, _)| t.contains("Eingabefehler:")),
+                "Case '{label}' must render inline validation error"
+            );
+            let start_rect = texts_bad
+                .iter()
+                .find(|(t, _, _)| t.contains("Bewegungsstudie starten"))
+                .map(|(_, _, r)| *r)
+                .expect("start button rect");
+            let (_, click_act) = run_assembly_frame(
+                &ctx_bad,
+                click_raw_input(start_rect.center()),
+                &mut ws_bad,
+                &box_part,
+                &mut toast_bad,
+            );
+            assert_eq!(
+                click_act,
+                AssemblyUiAction::None,
+                "Disabled start button for invalid case '{label}' must not emit RunMotionStudy"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_study_ui_frame0_stale_invalidation_on_every_mutation() {
+        use hainbuch_core::assembly::run_motion_study_with_config;
+
+        let (base_ws, box_part, fixed_id, mover_id) = make_synthetic_motion_workspace(false);
+        let base_cfg = base_ws
+            .build_motion_study_config()
+            .expect("valid base config");
+        let base_id = base_ws
+            .compute_live_motion_identity()
+            .expect("valid base identity");
+        let base_report = run_motion_study_with_config(&base_ws.assembly, &base_cfg, None);
+        assert_eq!(
+            base_report.status,
+            MotionStudyStatus::VerifiedRange,
+            "clear synthetic sweep must certify VerifiedRange, got {:?} ({:?})",
+            base_report.status,
+            base_report.unverified_reasons
+        );
+
+        let build_fresh_ws = || -> AssemblyWorkspaceState {
+            let mut ws = AssemblyWorkspaceState::default();
+            ws.load_assembly(base_ws.assembly.clone());
+            ws.motion_target_comp_id = Some(mover_id);
+            ws.motion_kind = MotionKind::TranslateMm;
+            ws.motion_axis = MateAxis::X;
+            ws.motion_start = 0.0;
+            ws.motion_end = 40.0;
+            ws.motion_steps = 5;
+            ws.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+            let _ = ws.resolve_and_sync();
+            ws.install_motion_study_report(base_report.clone(), base_id.clone());
+            ws
+        };
+
+        // Sanity: Fresh state paints green VerifiedRange and zero STALE banner
+        {
+            let mut ws = build_fresh_ws();
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, act) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            assert_eq!(act, AssemblyUiAction::None);
+            let texts = collect_painted_texts(&out);
+            assert!(ws.motion_stale_reasons.is_empty());
+            assert!(texts.iter().any(|(t, c, _)| {
+                t.contains("BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)")
+                    && *c == Some(CAD_GREEN)
+            }));
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("VERALTET / STALE")));
+            assert!(ws.can_apply_motion_preview_frame(0).is_ok());
+        }
+
+        let part_extra = box_part.clone();
+        type MutFn = Box<dyn Fn(&mut AssemblyWorkspaceState)>;
+        let mutations: Vec<(&str, MutFn)> = vec![
+            (
+                "target_comp_id",
+                Box::new(move |s| s.motion_target_comp_id = Some(fixed_id)),
+            ),
+            (
+                "motion_kind",
+                Box::new(|s| s.motion_kind = MotionKind::RotateDeg),
+            ),
+            ("motion_axis", Box::new(|s| s.motion_axis = MateAxis::Z)),
+            (
+                "custom_axis",
+                Box::new(|s| {
+                    s.motion_use_custom_axis = true;
+                    s.motion_custom_axis_dir = [0.0, 1.0, 0.0];
+                }),
+            ),
+            ("motion_start", Box::new(|s| s.motion_start = 2.0)),
+            ("motion_end", Box::new(|s| s.motion_end = 25.0)),
+            ("motion_steps", Box::new(|s| s.motion_steps = 10)),
+            (
+                "coverage_mode",
+                Box::new(|s| s.motion_coverage_mode = MotionCoverageMode::DiscreteSamplesOnly),
+            ),
+            (
+                "set_component_pose",
+                Box::new(move |s| {
+                    assert!(s.set_component_pose(mover_id, [35.0, 0.0, 0.0], [0.0; 3]));
+                }),
+            ),
+            (
+                "external_pose_edit",
+                Box::new(move |s| {
+                    if let Some(c) = s.assembly.components.iter_mut().find(|c| c.id == mover_id) {
+                        c.translation_mm[1] += 3.0;
+                    }
+                }),
+            ),
+            (
+                "fixed_flag_edit",
+                Box::new(move |s| {
+                    if let Some(c) = s.assembly.components.iter_mut().find(|c| c.id == mover_id) {
+                        c.fixed = true;
+                    }
+                }),
+            ),
+            (
+                "suppress_component",
+                Box::new(move |s| {
+                    assert!(s.set_component_suppressed(mover_id, true));
+                }),
+            ),
+            (
+                "mate_added",
+                Box::new(move |s| {
+                    s.assembly.mates.push(AssemblyMate {
+                        id: 77,
+                        name: "LimitTest".into(),
+                        comp_a: fixed_id,
+                        comp_b: mover_id,
+                        kind: MateKind::LimitDistance {
+                            axis: MateAxis::X,
+                            min_mm: 10.0,
+                            max_mm: 80.0,
+                        },
+                        anchor_a: None,
+                        anchor_b: None,
+                        suppressed: false,
+                    });
+                }),
+            ),
+            (
+                "component_added",
+                Box::new(move |s| {
+                    s.assembly.add_part_component(
+                        "Zusatzteil",
+                        "HB-ADD",
+                        part_extra.clone(),
+                        [120.0, 0.0, 0.0],
+                        [0.0; 3],
+                        true,
+                        [0.6, 0.6, 0.6],
+                    );
+                }),
+            ),
+            (
+                "component_removed",
+                Box::new(move |s| {
+                    s.assembly.components.retain(|c| c.id != mover_id);
+                }),
+            ),
+            (
+                "exploded_factor",
+                Box::new(|s| {
+                    s.set_exploded_factor(0.5);
+                }),
+            ),
+        ];
+
+        for (label, mutate) in mutations {
+            let mut ws = build_fresh_ws();
+            mutate(&mut ws);
+
+            // Frame 0: render directly without any manual sync call -> MUST paint STALE immediately!
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, act) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            assert_eq!(act, AssemblyUiAction::None);
+            let texts = collect_painted_texts(&out);
+
+            assert!(
+                !ws.motion_stale_reasons.is_empty(),
+                "Mutation '{label}' must populate motion_stale_reasons on Frame 0"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")),
+                "Mutation '{label}' must paint STALE banner on Frame 0"
+            );
+            assert!(
+                !texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                    || t.contains("BEREICH KONSERVATIV GEPRUEFT")),
+                "Mutation '{label}' must NEVER paint green verified/Kollisionsfrei text on Frame 0"
+            );
+            assert!(
+                ws.can_apply_motion_preview_frame(0).is_err(),
+                "Mutation '{label}' must fail-close Apply gate on Frame 0"
+            );
+
+            // Clicking the disabled Apply button on next frame must NOT emit ApplyMotionPreviewPose
+            let apply_rect = texts
+                .iter()
+                .find(|(t, _, _)| t.contains("Vorschau-Position uebernehmen (1 Undo)"))
+                .map(|(_, _, r)| *r)
+                .expect("disabled Apply button rect");
+            let (_, click_act) = run_assembly_frame(
+                &ctx,
+                click_raw_input(apply_rect.center()),
+                &mut ws,
+                &box_part,
+                &mut toast,
+            );
+            assert_eq!(
+                click_act,
+                AssemblyUiAction::None,
+                "Clicking disabled Apply after '{label}' must emit None"
+            );
+        }
+
+        // Undo & Redo Frame-0 invalidation: run study on edited state S1, then Undo to S0 -> STALE!
+        let mut ws_undo = build_fresh_ws();
+        assert!(ws_undo.set_component_pose(mover_id, [32.0, 0.0, 0.0], [0.0; 3]));
+        let cfg_s1 = ws_undo
+            .build_motion_study_config()
+            .expect("valid S1 config");
+        let id_s1 = ws_undo
+            .compute_live_motion_identity()
+            .expect("valid S1 identity");
+        let rep_s1 = run_motion_study_with_config(&ws_undo.assembly, &cfg_s1, None);
+        ws_undo.install_motion_study_report(rep_s1, id_s1);
+        assert!(ws_undo.motion_stale_reasons.is_empty());
+
+        let gen_before_undo = ws_undo.motion_job_generation;
+        assert!(ws_undo.undo(), "undo pose edit to S0");
+        assert!(ws_undo.motion_job_generation > gen_before_undo);
+        let ctx_u = egui::Context::default();
+        let mut toast_u = String::new();
+        let (out_u, _) = run_assembly_frame(
+            &ctx_u,
+            test_raw_input(),
+            &mut ws_undo,
+            &box_part,
+            &mut toast_u,
+        );
+        let texts_u = collect_painted_texts(&out_u);
+        assert!(!ws_undo.motion_stale_reasons.is_empty());
+        assert!(
+            texts_u
+                .iter()
+                .any(|(t, _, _)| t.contains("VERALTET / STALE — NEUBERECHNUNG ERFORDERLICH")),
+            "Undo to S0 must paint STALE banner on Frame 0"
+        );
+        assert!(
+            !texts_u
+                .iter()
+                .any(|(t, _, _)| t.contains("BEREICH KONSERVATIV GEPRUEFT")
+                    || t.contains("Kollisionsfrei")),
+            "Undo to S0 must NEVER paint green verified banner"
+        );
+    }
+
+    #[test]
+    fn motion_study_ui_honest_six_states_zero_false_green() {
+        use hainbuch_core::assembly::run_motion_study_with_config;
+
+        // 1. Colliding (real narrow mid-sweep obstacle caught by conservative interval!)
+        {
+            let (mut ws, box_part, _, _) = make_synthetic_motion_workspace(true);
+            ws.motion_steps = 3; // Samples at 0, 20, 40 -> obstacle at x=55 (delta=25) sits between samples!
+            let cfg = ws.build_motion_study_config().expect("colliding cfg");
+            let id = ws.compute_live_motion_identity().expect("colliding id");
+            let rep = run_motion_study_with_config(&ws.assembly, &cfg, None);
+            assert_eq!(rep.status, MotionStudyStatus::Colliding);
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, c, _)| t.contains("KOLLISION ERKANNT") && *c == Some(HAINBUCH_RED)),
+                "Colliding must paint red KOLLISION ERKANNT"
+            );
+            assert!(texts.iter().any(|(t, _, _)| t.contains("Kollisionspaar:")));
+            assert!(texts
+                .iter()
+                .any(|(t, _, _)| t.contains("Kontakt-/Naeherungspunkte:")));
+            assert!(texts
+                .iter()
+                .any(|(t, _, _)| t.contains("Durchdringungsvolumen:")));
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                || t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+        }
+
+        // 2. VerifiedRange (real clear conservative sweep)
+        {
+            let (mut ws, box_part, _, _) = make_synthetic_motion_workspace(false);
+            let cfg = ws.build_motion_study_config().expect("verified cfg");
+            let id = ws.compute_live_motion_identity().expect("verified id");
+            let rep = run_motion_study_with_config(&ws.assembly, &cfg, None);
+            assert_eq!(rep.status, MotionStudyStatus::VerifiedRange);
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(texts.iter().any(|(t, c, _)| {
+                t.contains("BEREICH KONSERVATIV GEPRUEFT (KEINE KOLLISION)")
+                    && *c == Some(CAD_GREEN)
+            }));
+            assert!(texts
+                .iter()
+                .any(|(t, _, _)| t.contains("Zertifizierte Intervalle:")));
+            assert!(texts.iter().any(|(t, _, _)| t.contains("OCCT-Wartezeit")));
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("KEINE reale Maschinen- oder Betriebsfreigabe")),
+                "VerifiedRange must include explicit non-machine-release boundary disclaimer"
+            );
+        }
+
+        // 3. SampledOnly (discrete samples only -> NEVER green "Kollisionsfrei"!)
+        {
+            let (mut ws, box_part, _, _) = make_synthetic_motion_workspace(false);
+            ws.motion_coverage_mode = MotionCoverageMode::DiscreteSamplesOnly;
+            let cfg = ws.build_motion_study_config().expect("sampled cfg");
+            let id = ws.compute_live_motion_identity().expect("sampled id");
+            let rep = run_motion_study_with_config(&ws.assembly, &cfg, None);
+            assert_eq!(rep.status, MotionStudyStatus::SampledOnly);
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(texts.iter().any(|(t, c, _)| {
+                t.contains("NUR STICHPROBEN GEPRUEFT (ZWISCHENRAEUME UNGEPRUEFT)")
+                    && *c != Some(CAD_GREEN)
+            }));
+            assert!(
+                !texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                    || t.contains("BEREICH KONSERVATIV GEPRUEFT")),
+                "SampledOnly must NEVER paint Kollisionsfrei or green VerifiedRange"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, c, _)| t.contains("Frame-Status:") && *c == Some(CAD_GREEN)),
+                "SampledOnly frame status must NEVER be green"
+            );
+        }
+
+        // 4. IncompleteUnverified (fixed target violation -> NEVER green!)
+        {
+            let (mut ws, box_part, fixed_id, _) = make_synthetic_motion_workspace(false);
+            ws.motion_target_comp_id = Some(fixed_id);
+            let cfg = ws.build_motion_study_config().expect("fixed target cfg");
+            let id = ws.compute_live_motion_identity().expect("fixed target id");
+            let rep = run_motion_study_with_config(&ws.assembly, &cfg, None);
+            assert_eq!(rep.status, MotionStudyStatus::IncompleteUnverified);
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(texts.iter().any(|(t, c, _)| {
+                t.contains("UNVOLLSTAENDIG / NICHT VERIFIZIERT") && *c != Some(CAD_GREEN)
+            }));
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                || t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+        }
+
+        // 5. Cancelled (amber ABGEBROCHEN, zero green claim, Apply disabled!)
+        {
+            let (mut ws, box_part, _, _) = make_synthetic_motion_workspace(false);
+            let cfg = ws.build_motion_study_config().expect("cancel cfg");
+            let id = ws.compute_live_motion_identity().expect("cancel id");
+            let token = hainbuch_core::job::CancellationToken::new();
+            token.cancel();
+            let rep = run_motion_study_with_config(&ws.assembly, &cfg, Some(&token));
+            assert_eq!(rep.status, MotionStudyStatus::Cancelled);
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(texts
+                .iter()
+                .any(|(t, c, _)| t.contains("ABGEBROCHEN") && *c == Some(CAD_AMBER)));
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                || t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+            assert!(ws.can_apply_motion_preview_frame(0).is_err());
+        }
+
+        // 6. Failed (red FEHLGESCHLAGEN with exact reason, zero green claim, Apply disabled!)
+        {
+            let (mut ws, box_part, _, _) = make_synthetic_motion_workspace(false);
+            let cfg = ws.build_motion_study_config().expect("failed base cfg");
+            let id = ws.compute_live_motion_identity().expect("failed base id");
+            let mut rep = run_motion_study_with_config(&ws.assembly, &cfg, None);
+            rep.status = MotionStudyStatus::Failed;
+            rep.unverified_reasons
+                .push("Synthetischer B-Rep Fehler fuer UI-Statuspruefung".to_string());
+            ws.install_motion_study_report(rep, id);
+
+            let ctx = egui::Context::default();
+            let mut toast = String::new();
+            let (out, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let texts = collect_painted_texts(&out);
+            assert!(texts
+                .iter()
+                .any(|(t, c, _)| t.contains("FEHLGESCHLAGEN") && *c == Some(HAINBUCH_RED)));
+            assert!(texts
+                .iter()
+                .any(|(t, _, _)| t.contains("Synthetischer B-Rep Fehler")));
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("Kollisionsfrei")
+                || t.contains("BEREICH KONSERVATIV GEPRUEFT")));
+            assert!(ws.can_apply_motion_preview_frame(0).is_err());
+        }
+    }
+
+    #[test]
+    fn motion_study_ui_nonblocking_run_cancel_and_pure_preview_scrubber() {
+        use hainbuch_core::assembly::run_motion_study_with_config;
+        use hainbuch_core::evidence::ContentHash;
+
+        let (mut ws, box_part, _, mover_id) = make_synthetic_motion_workspace(false);
+        let ctx = egui::Context::default();
+        let mut toast = String::new();
+
+        // Frame 0: initial layout -> find non-blocking "Bewegungsstudie starten" button
+        let (out0, act0) =
+            run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        assert_eq!(act0, AssemblyUiAction::None);
+        let texts0 = collect_painted_texts(&out0);
+        let start_rect = texts0
+            .iter()
+            .find(|(t, _, _)| t.contains("Bewegungsstudie starten"))
+            .map(|(_, _, r)| *r)
+            .expect("Bewegungsstudie starten button");
+
+        // Frame 1: click Start -> emits non-blocking RunMotionStudy (no synchronous sweep!)
+        let t_click = std::time::Instant::now();
+        let (_, act1) = run_assembly_frame(
+            &ctx,
+            click_raw_input(start_rect.center()),
+            &mut ws,
+            &box_part,
+            &mut toast,
+        );
+        let click_ms = t_click.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            ws.motion_report.is_none(),
+            "UI must NEVER run synchronous motion study inline"
+        );
+        let (emitted_cfg, emitted_id) = match act1 {
+            AssemblyUiAction::RunMotionStudy { config, identity } => (config, identity),
+            other => panic!("expected RunMotionStudy action, got {other:?}"),
+        };
+        assert_eq!(emitted_cfg.target_component_id, Some(mover_id));
+        assert_eq!(emitted_cfg.steps, 5);
+        assert_eq!(ws.compute_live_motion_identity(), Some(emitted_id.clone()));
+        assert!(
+            click_ms < 500.0,
+            "non-blocking RunMotionStudy click frame took unexpectedly long: {click_ms:.2} ms"
+        );
+
+        // Frame 2: job running -> running indicator + Abbrechen visible, Start disabled
+        let gen = ws.bump_motion_generation();
+        assert!(gen >= 1);
+        ws.motion_job_running = true;
+        let (out2, act2) =
+            run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        assert_eq!(act2, AssemblyUiAction::None);
+        let texts2 = collect_painted_texts(&out2);
+        assert!(texts2
+            .iter()
+            .any(|(t, _, _)| t.contains("Hintergrund-Bewegungsstudie laeuft")));
+        let cancel_rect = texts2
+            .iter()
+            .find(|(t, _, _)| t == "Abbrechen")
+            .map(|(_, _, r)| *r)
+            .expect("Abbrechen button while running");
+
+        // Frame 3: click Abbrechen -> emits CancelMotionStudy without mutating assembly/Undo
+        let asm_hash_before = ContentHash::from_json(&ws.assembly);
+        let (_, act3) = run_assembly_frame(
+            &ctx,
+            click_raw_input(cancel_rect.center()),
+            &mut ws,
+            &box_part,
+            &mut toast,
+        );
+        assert_eq!(act3, AssemblyUiAction::CancelMotionStudy);
+        assert_eq!(ContentHash::from_json(&ws.assembly), asm_hash_before);
+        assert!(!ws.can_undo());
+
+        ws.mark_motion_study_cancelled("Manuell durch Benutzer abgebrochen");
+        assert!(!ws.motion_job_running);
+        assert!(ws.motion_last_discarded_notice.is_some());
+
+        // Frame 4: install fresh multi-frame report & scrub preview WITHOUT mutating assembly/Undo!
+        let report = run_motion_study_with_config(&ws.assembly, &emitted_cfg, None);
+        assert_eq!(report.status, MotionStudyStatus::VerifiedRange);
+        assert_eq!(report.frames.len(), 5);
+        ws.install_motion_study_report(report, emitted_id);
+
+        let doc_gen_before = ws.doc_generation();
+        let rev_before = ws.revision;
+        let (out4, act4) =
+            run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        assert_eq!(act4, AssemblyUiAction::None);
+        assert_eq!(ws.motion_preview_frame_idx, Some(0));
+        let texts4 = collect_painted_texts(&out4);
+        assert!(texts4.iter().any(|(t, _, _)| t.contains("Frame 1/5:")));
+
+        // Click ">" scrubber button twice (Frame 0 -> 1 -> 2)
+        for expected_idx in [1usize, 2usize] {
+            let (out_pre, _) =
+                run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+            let next_rect = collect_painted_texts(&out_pre)
+                .iter()
+                .find(|(t, _, _)| t == ">")
+                .map(|(_, _, r)| *r)
+                .expect("preview '>' button");
+            let (out_step, act_step) = run_assembly_frame(
+                &ctx,
+                click_raw_input(next_rect.center()),
+                &mut ws,
+                &box_part,
+                &mut toast,
+            );
+            assert_eq!(act_step, AssemblyUiAction::None);
+            assert_eq!(ws.motion_preview_frame_idx, Some(expected_idx));
+            assert_eq!(
+                ContentHash::from_json(&ws.assembly),
+                asm_hash_before,
+                "Pure preview scrubbing must NEVER mutate AssemblyDocument"
+            );
+            assert!(!ws.can_undo(), "Pure preview scrubbing must push 0 Undo");
+            assert_eq!(ws.doc_generation(), doc_gen_before);
+            assert_eq!(ws.revision, rev_before);
+            assert!(collect_painted_texts(&out_step)
+                .iter()
+                .any(|(t, _, _)| t.contains(&format!("Frame {}/5:", expected_idx + 1))));
+        }
+
+        // Frame 7: click explicit "Vorschau-Position uebernehmen (1 Undo)" -> emits ApplyMotionPreviewPose { frame_index: 2 }
+        let (out_apply_pre, _) =
+            run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        let apply_rect = collect_painted_texts(&out_apply_pre)
+            .iter()
+            .find(|(t, _, _)| t.contains("Vorschau-Position uebernehmen (1 Undo)"))
+            .map(|(_, _, r)| *r)
+            .expect("Apply button rect");
+        let (_, apply_act) = run_assembly_frame(
+            &ctx,
+            click_raw_input(apply_rect.center()),
+            &mut ws,
+            &box_part,
+            &mut toast,
+        );
+        assert_eq!(
+            apply_act,
+            AssemblyUiAction::ApplyMotionPreviewPose { frame_index: 2 }
+        );
+        // Emitting the action itself does not mutate assembly (app.rs applies atomically via core validated helper!)
+        assert_eq!(ContentHash::from_json(&ws.assembly), asm_hash_before);
+
+        // Frame 8: invalid frame disables Apply button fail-closed!
+        if let Some(ref mut rep) = ws.motion_report {
+            rep.frames[2].valid = false;
+            rep.frames[2].invalid_reason = Some("LimitDistance verletzt".to_string());
+        }
+        assert!(ws.can_apply_motion_preview_frame(2).is_err());
+        let (out_inv, _) =
+            run_assembly_frame(&ctx, test_raw_input(), &mut ws, &box_part, &mut toast);
+        let texts_inv = collect_painted_texts(&out_inv);
+        assert!(texts_inv
+            .iter()
+            .any(|(t, _, _)| t.contains("Frame-Status: UNGUELTIG")));
+        let apply_rect_inv = texts_inv
+            .iter()
+            .find(|(t, _, _)| t.contains("Vorschau-Position uebernehmen (1 Undo)"))
+            .map(|(_, _, r)| *r)
+            .expect("disabled Apply button for invalid frame");
+        let (_, inv_act) = run_assembly_frame(
+            &ctx,
+            click_raw_input(apply_rect_inv.center()),
+            &mut ws,
+            &box_part,
+            &mut toast,
+        );
+        assert_eq!(
+            inv_act,
+            AssemblyUiAction::None,
+            "Disabled Apply button for invalid frame must not emit ApplyMotionPreviewPose"
+        );
     }
 }
