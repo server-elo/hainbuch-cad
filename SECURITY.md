@@ -6,13 +6,13 @@ Security fixes and stability updates are provided for the latest minor release s
 
 - **Latest published GitHub Release (`GET /releases/latest`):** `v19.2.1` (`2026-12-24`)
 - **Annotated Git tag & Cargo package version on `main`:** Tag `v19.4.0` on `main @ 1fc67a9`, Cargo package version `19.4.0` (no published GitHub Release)
-- **Current development state (candidate branch):** Cycle 15 (`v19.21` candidate on isolated branch `fix/v19-21-workholding-evidence-integrity`, unreleased / not merged to `main`)
+- **Current development state (candidate branch):** Cycle 16 (`v19.22` candidate on isolated branch `fix/v19-22-manual-motion-integrity` @ `f3ab4cd`, unreleased / not merged to `main`)
 
 | Version / State | Status |
 | --- | --- |
 | `v19.2.1` (`2026-12-24`) | Latest published GitHub Release (`GET /releases/latest`) |
 | `19.4.0` (annotated Git tag `v19.4.0` & Cargo package version on `main @ 1fc67a9`) | Current `main` Cargo baseline (no published GitHub Release) |
-| Isolated pre-release development branches (e.g. `fix/v19-21-workholding-evidence-integrity`) | Development candidate only (unreleased, not merged to `main`) |
+| Isolated pre-release development branches (e.g. `fix/v19-22-manual-motion-integrity`) | Development candidate only (unreleased, not merged to `main`) |
 | `< v19.2.1` | Not supported |
 
 ## Reporting a Vulnerability
