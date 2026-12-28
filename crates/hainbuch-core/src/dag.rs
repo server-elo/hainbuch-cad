@@ -127,6 +127,7 @@ impl DependencyGraph {
                 | FeatureKind::Groove { .. }
                 | FeatureKind::DeleteFace { .. }
                 | FeatureKind::MoveFace { .. }
+                | FeatureKind::EditRecognizedHole { .. }
                 | FeatureKind::DeepHeal
                 | FeatureKind::SurfaceKnit { .. }
                 | FeatureKind::SurfaceTrim { .. }
@@ -497,6 +498,7 @@ impl DependencyGraph {
             | FeatureKind::Groove { .. }
             | FeatureKind::DeleteFace { .. }
             | FeatureKind::MoveFace { .. }
+            | FeatureKind::EditRecognizedHole { .. }
             | FeatureKind::SplitFace { .. }
             | FeatureKind::DeepHeal
             | FeatureKind::SurfaceKnit { .. }
@@ -607,6 +609,18 @@ impl DependencyGraph {
                 face_signatures,
                 ..
             } => !face_ids.is_empty() || !face_signatures.is_empty(),
+            FeatureKind::EditRecognizedHole {
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } => {
+                !wall_face_ids.is_empty()
+                    || !bottom_face_ids.is_empty()
+                    || !wall_face_signatures.is_empty()
+                    || !bottom_face_signatures.is_empty()
+            }
             FeatureKind::Thread {
                 face_id,
                 face_signature,

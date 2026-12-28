@@ -7,10 +7,10 @@ use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAIN
 use crate::ui::ViewportTool;
 use crate::viewport::{OrbitCamera, PickPrecision, StandardView};
 use egui::{RichText, Vec2};
-use hainbuch_core::featureworks::{recognize_brep_features, FeatureWorksReport};
+use hainbuch_core::featureworks::{FeatureWorksReport, RecognizedHole};
 use hainbuch_core::library::builtin_library;
 use hainbuch_core::metrology::{compute_balancing_report, BalancingAxis, Iso1940Grade};
-use hainbuch_core::MeshQualityGrade;
+use hainbuch_core::{HoleClassification, MeshQualityGrade};
 
 /// Persistent UI controls for the upgraded Mass Properties dialog (ISO 1940-1 balancing).
 #[derive(Debug, Clone)]
@@ -71,6 +71,73 @@ pub fn measure_picks_delta_mm(a: &MeasurePick, b: &MeasurePick) -> ([f64; 3], f6
     (d, dist)
 }
 
+/// Explicit, immutable identity binding a `FeatureWorksReport` to the exact document,
+/// mesh revision, canonical B-Rep SHA-256, and feature count it was analyzed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureWorksScanIdentity {
+    pub doc_name: String,
+    pub mesh_revision: u64,
+    pub canonical_brep_sha256: String,
+    pub feature_count: usize,
+}
+
+impl FeatureWorksScanIdentity {
+    /// Captures the live immutable identity of `ctrl`'s active solid, or `None` when no valid
+    /// current solid is available (e.g. empty body or stale geometry).
+    pub fn capture(ctrl: &DocumentController) -> Option<Self> {
+        if ctrl.geometry_stale {
+            return None;
+        }
+        let solid = ctrl.solid.as_ref()?;
+        let canonical_brep_sha256 = solid.canonical_brep_sha256().ok()?;
+        Some(Self {
+            doc_name: ctrl.doc.name.clone(),
+            mesh_revision: ctrl.mesh_revision,
+            canonical_brep_sha256,
+            feature_count: ctrl.doc.features.len(),
+        })
+    }
+}
+
+/// Read-only freshness & async-telemetry snapshot passed into the FeatureWorks modal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeatureWorksDialogStatus<'a> {
+    pub scan_identity: Option<&'a FeatureWorksScanIdentity>,
+    pub live_identity: Option<&'a FeatureWorksScanIdentity>,
+    pub scan_running: bool,
+    pub last_submit_ms: f64,
+    pub last_compute_ms: f64,
+    pub last_error: Option<&'a str>,
+}
+
+impl FeatureWorksDialogStatus<'_> {
+    /// Returns `true` when a report exists but no longer matches the live immutable B-Rep identity.
+    pub fn is_report_stale(&self, has_report: bool) -> bool {
+        has_report && (self.live_identity.is_none() || self.scan_identity != self.live_identity)
+    }
+
+    /// Returns `true` ONLY when a report exists, no scan is running, and its scan identity matches
+    /// the live immutable B-Rep identity exactly.
+    pub fn is_report_current(&self, has_report: bool) -> bool {
+        has_report
+            && !self.scan_running
+            && self.live_identity.is_some()
+            && self.scan_identity == self.live_identity
+    }
+}
+
+/// German display label for every `HoleClassification` variant.
+pub fn hole_classification_label_de(cls: HoleClassification) -> &'static str {
+    match cls {
+        HoleClassification::Through => "Durchgang",
+        HoleClassification::BlindFlat => "Sackloch (Flachboden)",
+        HoleClassification::BlindRoundedSphere => "Sackloch (Rundboden)",
+        HoleClassification::BlindFilletedFlat => "Sackloch (Verrundet)",
+        HoleClassification::BlindConical => "Sackloch (Kegelboden)",
+        HoleClassification::Uncertain => "Unsicher",
+    }
+}
+
 pub enum DialogAction {
     None,
     RecoverAutosave,
@@ -78,6 +145,9 @@ pub enum DialogAction {
     SaveAndClose,
     DiscardAndClose,
     HighlightFace(u32),
+    HighlightFaceGroup(Vec<u32>),
+    RunFeatureWorksScan,
+    StartEditRecognizedHole(Box<RecognizedHole>),
     InsertLibraryItem(String),
     RunDeepHeal,
 }
@@ -94,7 +164,8 @@ pub fn draw_dialogs(
     mass_dialog_state: &mut MassPropsDialogState,
     show_profiler_modal: &mut bool,
     show_featureworks_modal: &mut bool,
-    featureworks_report: &mut Option<FeatureWorksReport>,
+    featureworks_report: Option<&FeatureWorksReport>,
+    featureworks_status: FeatureWorksDialogStatus<'_>,
     show_library_modal: &mut bool,
     show_view_popup: &mut bool,
     show_shortcuts_modal: &mut bool,
@@ -605,36 +676,34 @@ pub fn draw_dialogs(
 
     if *show_featureworks_modal {
         let mut open = *show_featureworks_modal;
-        // Auto-populate FeatureWorks report on first open when a solid is available
-        if featureworks_report.is_none() {
-            if let Some(ref solid) = ctrl.solid {
-                *featureworks_report = Some(recognize_brep_features(
-                    solid,
-                    &ctrl.mesh,
-                    &ctrl.detected_threads,
-                ));
-            }
-        }
+        let has_report = featureworks_report.is_some();
+        let is_stale = featureworks_status.is_report_stale(has_report);
+        let is_current = featureworks_status.is_report_current(has_report);
         egui::Window::new("Hainbuch CAD Geometriepruefung & Feature-Erkennung")
             .open(&mut open)
-            .default_width(520.0)
+            .default_pos(egui::pos2(360.0, 72.0))
+            .default_width(580.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let rescan_enabled = ctrl.solid.is_some()
+                        && !ctrl.geometry_stale
+                        && !featureworks_status.scan_running;
                     if ui
                         .add_enabled(
-                            ctrl.solid.is_some(),
-                            egui::Button::new("Features neu erkennen"),
+                            rescan_enabled,
+                            egui::Button::new(
+                                RichText::new("Neu analysieren")
+                                    .strong()
+                                    .color(if is_stale { HAINBUCH_RED } else { CAD_NAVY }),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Startet eine nicht-blockierende f64-B-Rep FeatureWorks-Analyse auf dem aktuellen Koerper",
                         )
                         .clicked()
                     {
-                        if let Some(ref solid) = ctrl.solid {
-                            *featureworks_report = Some(recognize_brep_features(
-                                solid,
-                                &ctrl.mesh,
-                                &ctrl.detected_threads,
-                            ));
-                        }
+                        action = DialogAction::RunFeatureWorksScan;
                     }
                     if ui
                         .add_enabled(
@@ -653,7 +722,68 @@ pub fn draw_dialogs(
                         action = DialogAction::RunDeepHeal;
                     }
                 });
-                if let Some(ref rep) = featureworks_report {
+
+                if featureworks_status.scan_running {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.colored_label(
+                            CAD_BLUE,
+                            RichText::new(
+                                "Analyse laeuft im Hintergrund (f64 B-Rep Topologie) — UI bleibt reaktionsfaehig...",
+                            )
+                            .small()
+                            .strong(),
+                        );
+                    });
+                } else if is_stale {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(
+                                "VERALTET / STALE — Modell wurde seit dem letzten Scan geaendert. Bearbeitung gesperrt!",
+                            )
+                            .small()
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Bitte 'Neu analysieren' klicken, um die Feature-Erkennung auf dem aktuellen B-Rep-Stand zu aktualisieren.",
+                            )
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    });
+                } else if is_current {
+                    if let Some(id) = featureworks_status.scan_identity {
+                        let sha_short = &id.canonical_brep_sha256
+                            [..id.canonical_brep_sha256.len().min(12)];
+                        ui.label(
+                            RichText::new(format!(
+                                "Aktuell | Rev {} | {} Features | B-Rep {}... | UI-Submit: {:.2} ms | Analyse: {:.1} ms",
+                                id.mesh_revision,
+                                id.feature_count,
+                                sha_short,
+                                featureworks_status.last_submit_ms,
+                                featureworks_status.last_compute_ms
+                            ))
+                            .small()
+                            .color(CAD_GREEN),
+                        );
+                    }
+                } else if ctrl.solid.is_some() && !ctrl.geometry_stale {
+                    ui.label(
+                        RichText::new(
+                            "Noch keine FeatureWorks-Analyse vorhanden — bitte 'Neu analysieren' klicken.",
+                        )
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                }
+
+                if let Some(err) = featureworks_status.last_error {
+                    ui.colored_label(HAINBUCH_RED, RichText::new(format!("[!] {err}")).small());
+                }
+
+                if let Some(rep) = featureworks_report {
                     ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
                 }
                 if let Some(ref hr) = ctrl.last_heal_report {
@@ -694,7 +824,6 @@ pub fn draw_dialogs(
                 ui.separator();
 
                 let audit_opt = featureworks_report
-                    .as_ref()
                     .map(|r| &r.geometry_audit)
                     .or(ctrl.geometry_audit.as_ref());
                 if let Some(audit) = audit_opt {
@@ -746,17 +875,18 @@ pub fn draw_dialogs(
 
                 ui.separator();
                 ui.strong(
-                    RichText::new("Erkannte Features (Klick markiert Flaeche im 3D-Viewport)")
+                    RichText::new("Erkannte Features (Klick markiert vollstaendige Flaechengruppe im 3D-Viewport)")
                         .color(CAD_NAVY),
                 );
-                if let Some(ref rep) = featureworks_report {
+                if let Some(rep) = featureworks_report {
                     egui::ScrollArea::vertical()
-                        .max_height(260.0)
+                        .max_height(320.0)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Bohrungen: {} | Gewinde: {} | Verrundungen: {} | Fasen: {} | Taschen: {}",
+                                    "Bohrungen: {} | Unsicher: {} | Gewinde: {} | Verrundungen: {} | Fasen: {} | Taschen: {}",
                                     rep.holes.len(),
+                                    rep.uncertain_holes.len(),
                                     rep.threads.len(),
                                     rep.fillets.len(),
                                     rep.chamfers.len(),
@@ -766,18 +896,115 @@ pub fn draw_dialogs(
                                 .strong(),
                             );
                             ui.add_space(4.0);
-                            for h in &rep.holes {
-                                let kind = if h.is_through { "Durchgang" } else { "Sackloch" };
-                                let txt = format!(
-                                    "[Bohrung] {} - Ø{:.2} x {:.1} mm ({kind})",
-                                    h.label_de, h.diameter_mm, h.depth_mm
+                            for (idx, h) in rep.holes.iter().enumerate() {
+                                let kind_lbl = hole_classification_label_de(h.classification);
+                                let face_group = if !h.all_face_ids.is_empty() {
+                                    h.all_face_ids.clone()
+                                } else {
+                                    h.face_ids.clone()
+                                };
+                                let web_txt = h
+                                    .remaining_wall_mm
+                                    .map(|w| format!(" | Reststeg {w:.3} mm"))
+                                    .unwrap_or_default();
+                                let row_txt = format!(
+                                    "[Bohrung #{}] {} — Ø{:.3} x {:.3} mm{web_txt} ({} Flaechen)",
+                                    idx + 1,
+                                    kind_lbl,
+                                    h.diameter_mm,
+                                    h.depth_mm,
+                                    face_group.len()
                                 );
-                                if ui.selectable_label(false, txt).clicked() {
-                                    if let Some(&fid) = h.face_ids.first() {
-                                        action = DialogAction::HighlightFace(fid);
+                                ui.push_id(("fw_hole_row", idx), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.selectable_label(false, row_txt).clicked()
+                                            && !face_group.is_empty()
+                                        {
+                                            action =
+                                                DialogAction::HighlightFaceGroup(face_group.clone());
+                                        }
+                                        let can_edit =
+                                            h.editable && is_current && ctrl.solid.is_some();
+                                        let edit_btn = ui.add_enabled(
+                                            can_edit,
+                                            egui::Button::new("Bohrung bearbeiten..."),
+                                        );
+                                        if edit_btn.clicked() && can_edit {
+                                            action = DialogAction::StartEditRecognizedHole(
+                                                Box::new(h.clone()),
+                                            );
+                                        }
+                                        if !can_edit {
+                                            let disabled_tip = if !h.editable {
+                                                h.edit_blocked_reason.as_deref().unwrap_or(
+                                                    "Bohrungsgeometrie nicht fuer direkte Bearbeitung freigegeben",
+                                                )
+                                            } else if is_stale {
+                                                "Bericht veraltet (STALE) — bitte zuerst 'Neu analysieren' klicken"
+                                            } else {
+                                                "Warte auf aktuelle B-Rep-Analyse"
+                                            };
+                                            let _ = edit_btn.on_disabled_hover_text(disabled_tip);
+                                        }
+                                    });
+                                    if !h.editable {
+                                        let reason = h.edit_blocked_reason.as_deref().unwrap_or(
+                                            "Bearbeitung gesperrt (nicht unterstuetzter Bohrungstyp)",
+                                        );
+                                        ui.colored_label(
+                                            CAD_AMBER,
+                                            RichText::new(format!("  Gesperrt: {reason}")).small(),
+                                        );
                                     }
-                                }
+                                });
                             }
+
+                            if !rep.uncertain_holes.is_empty() {
+                                ui.add_space(6.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.colored_label(
+                                        HAINBUCH_RED,
+                                        RichText::new(
+                                            "Nicht sicher erkannt (mehrdeutig/nicht unterstuetzt) — Bearbeitung gesperrt",
+                                        )
+                                        .small()
+                                        .strong(),
+                                    );
+                                    for (idx, uh) in rep.uncertain_holes.iter().enumerate() {
+                                        let face_group = if !uh.all_face_ids.is_empty() {
+                                            uh.all_face_ids.clone()
+                                        } else {
+                                            uh.face_ids.clone()
+                                        };
+                                        let txt = format!(
+                                            "[Unsicher #{}] Ø{:.3} x {:.3} mm (Umfang {:.1}°, {} Flaechen)",
+                                            idx + 1,
+                                            uh.diameter_mm,
+                                            uh.depth_mm,
+                                            uh.coverage_deg,
+                                            face_group.len()
+                                        );
+                                        ui.push_id(("fw_uncertain_row", idx), |ui| {
+                                            if ui.selectable_label(false, txt).clicked()
+                                                && !face_group.is_empty()
+                                            {
+                                                action = DialogAction::HighlightFaceGroup(
+                                                    face_group.clone(),
+                                                );
+                                            }
+                                            let reason = uh.edit_blocked_reason.as_deref().unwrap_or(
+                                                "Mehrdeutige oder nicht unterstuetzte Bohrungsgeometrie — Bearbeitung gesperrt",
+                                            );
+                                            ui.colored_label(
+                                                CAD_AMBER,
+                                                RichText::new(format!("  Grund: {reason}")).small(),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+
                             for th in &rep.threads {
                                 let side = if th.is_internal { "Innen" } else { "Aussen" };
                                 let txt = format!(
@@ -1148,7 +1375,8 @@ mod tests {
         let mut show_mass = true;
         let mut show_prof = false;
         let mut show_fw = false;
-        let mut fw_rep = None;
+        let fw_rep: Option<FeatureWorksReport> = None;
+        let fw_status = FeatureWorksDialogStatus::default();
         let mut show_lib = false;
         let mut show_vp = false;
         let mut show_sc = false;
@@ -1168,7 +1396,8 @@ mod tests {
                 &mut mass_st,
                 &mut show_prof,
                 &mut show_fw,
-                &mut fw_rep,
+                fw_rep.as_ref(),
+                fw_status,
                 &mut show_lib,
                 &mut show_vp,
                 &mut show_sc,
@@ -1178,5 +1407,66 @@ mod tests {
             );
         });
         assert!(show_mass);
+    }
+
+    #[test]
+    fn featureworks_scan_identity_detects_stale_and_classification_labels() {
+        let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let id1 = FeatureWorksScanIdentity::capture(&ctrl).expect("live scan identity");
+        let mut id2 = id1.clone();
+        id2.canonical_brep_sha256.push_str("_mutated");
+
+        let fresh = FeatureWorksDialogStatus {
+            scan_identity: Some(&id1),
+            live_identity: Some(&id1),
+            scan_running: false,
+            last_submit_ms: 0.2,
+            last_compute_ms: 5.0,
+            last_error: None,
+        };
+        assert!(fresh.is_report_current(true));
+        assert!(!fresh.is_report_stale(true));
+
+        let stale = FeatureWorksDialogStatus {
+            scan_identity: Some(&id1),
+            live_identity: Some(&id2),
+            scan_running: false,
+            last_submit_ms: 0.2,
+            last_compute_ms: 5.0,
+            last_error: None,
+        };
+        assert!(!stale.is_report_current(true));
+        assert!(stale.is_report_stale(true));
+
+        let running = FeatureWorksDialogStatus {
+            scan_identity: Some(&id1),
+            live_identity: Some(&id1),
+            scan_running: true,
+            last_submit_ms: 0.2,
+            last_compute_ms: 5.0,
+            last_error: None,
+        };
+        assert!(!running.is_report_current(true));
+
+        assert_eq!(
+            hole_classification_label_de(HoleClassification::Through),
+            "Durchgang"
+        );
+        assert_eq!(
+            hole_classification_label_de(HoleClassification::BlindFlat),
+            "Sackloch (Flachboden)"
+        );
+        assert_eq!(
+            hole_classification_label_de(HoleClassification::BlindRoundedSphere),
+            "Sackloch (Rundboden)"
+        );
+        assert_eq!(
+            hole_classification_label_de(HoleClassification::BlindFilletedFlat),
+            "Sackloch (Verrundet)"
+        );
+        assert_eq!(
+            hole_classification_label_de(HoleClassification::BlindConical),
+            "Sackloch (Kegelboden)"
+        );
     }
 }

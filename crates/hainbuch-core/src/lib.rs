@@ -94,14 +94,15 @@ pub use toolbox::{
 
 use crate::eval::valid_coord;
 use crate::naming::resolve_faces;
-use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame, RenderMesh};
 pub use hainbuch_kernel::{
-    CurvatureCombSample, CurveKind, DeepHealReport, FaceCurvatureCombVisualDiagnostic,
-    GeometryAuditReport, InertiaTensor, KernelErrorCode, MassInertiaKgMm2, MeshQualityGrade,
-    MeshQualityReport, OperationQualityReport, ProjectedCurve2D, SeamContinuityLevel,
-    SeamContinuityTolerances, SeamEdgeContinuity, SurfaceContinuityReport, SurfaceKind,
-    SurfaceSeamContinuityReport,
+    BrepHoleInfo, CurvatureCombSample, CurveKind, DeepHealReport,
+    FaceCurvatureCombVisualDiagnostic, GeometryAuditReport, HoleClassification, InertiaTensor,
+    KernelErrorCode, MassInertiaKgMm2, MeshQualityGrade, MeshQualityReport, OperationQualityReport,
+    ProjectedCurve2D, RecognizedHoleEditKind, RecognizedHoleEditResult, RecognizedHoleEditSpec,
+    SeamContinuityLevel, SeamContinuityTolerances, SeamEdgeContinuity, SurfaceContinuityReport,
+    SurfaceKind, SurfaceSeamContinuityReport,
 };
+use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame, RenderMesh};
 pub use hainbuch_sketch::{Sketch3D, Sketch3DEntity};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -19390,6 +19390,2265 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
     return os.str();
 }
 
+// =============================================================================
+// v19.25 Gate A & Gate B: Exact f64 B-Rep Hole Analyzer & Direct Local Hole Editor
+// =============================================================================
+
+static inline double hole_point_to_line_dist(
+    const gp_Pnt& p,
+    const gp_Pnt& line_orig,
+    const gp_Dir& line_dir) {
+    gp_Vec rel(line_orig, p);
+    gp_Vec ax(line_dir);
+    gp_Vec perp = rel - ax * rel.Dot(ax);
+    return perp.Magnitude();
+}
+
+static inline gp_Dir hole_canonicalize_dir(const gp_Dir& d) {
+    double x = d.X();
+    double y = d.Y();
+    double z = d.Z();
+    if (x < -1e-6 || (std::abs(x) <= 1e-6 && y < -1e-6) ||
+        (std::abs(x) <= 1e-6 && std::abs(y) <= 1e-6 && z < 0.0)) {
+        return gp_Dir(-x, -y, -z);
+    }
+    return gp_Dir(x, y, z);
+}
+
+static inline void hole_orthonormal_basis(const gp_Dir& z_dir, gp_Dir& x_dir, gp_Dir& y_dir) {
+    gp_Vec zv(z_dir);
+    gp_Vec ref = (std::abs(zv.X()) < 0.85) ? gp_Vec(1.0, 0.0, 0.0) : gp_Vec(0.0, 1.0, 0.0);
+    gp_Vec xv = ref - zv * ref.Dot(zv);
+    xv.Normalize();
+    gp_Vec yv = zv.Crossed(xv);
+    yv.Normalize();
+    x_dir = gp_Dir(xv);
+    y_dir = gp_Dir(yv);
+}
+
+static inline TopAbs_State hole_classify_pt(
+    BRepClass3d_SolidClassifier& cls,
+    const gp_Pnt& p,
+    double tol = 1e-7) {
+    try {
+        cls.Perform(p, tol);
+        return cls.State();
+    } catch (const Standard_Failure&) {
+        return TopAbs_UNKNOWN;
+    } catch (...) {
+        return TopAbs_UNKNOWN;
+    }
+}
+
+static void hole_face_radial_and_axial_bounds(
+    const TopoDS_Face& face,
+    const gp_Pnt& axis_orig,
+    const gp_Dir& axis_dir,
+    double& out_r_min,
+    double& out_r_max,
+    double& out_t_min,
+    double& out_t_max) {
+    out_r_min = std::numeric_limits<double>::infinity();
+    out_r_max = -std::numeric_limits<double>::infinity();
+    out_t_min = std::numeric_limits<double>::infinity();
+    out_t_max = -std::numeric_limits<double>::infinity();
+    gp_Vec ax(axis_dir);
+
+    auto accum = [&](const gp_Pnt& p) {
+        if (!std::isfinite(p.X()) || !std::isfinite(p.Y()) || !std::isfinite(p.Z())) {
+            return;
+        }
+        gp_Vec rel(axis_orig, p);
+        double t = rel.Dot(ax);
+        gp_Vec perp = rel - ax * t;
+        double r = perp.Magnitude();
+        if (std::isfinite(r) && std::isfinite(t)) {
+            out_r_min = std::min(out_r_min, r);
+            out_r_max = std::max(out_r_max, r);
+            out_t_min = std::min(out_t_min, t);
+            out_t_max = std::max(out_t_max, t);
+        }
+    };
+
+    for (TopExp_Explorer vexp(face, TopAbs_VERTEX); vexp.More(); vexp.Next()) {
+        accum(BRep_Tool::Pnt(TopoDS::Vertex(vexp.Current())));
+    }
+    for (TopExp_Explorer eexp(face, TopAbs_EDGE); eexp.More(); eexp.Next()) {
+        const TopoDS_Edge& e = TopoDS::Edge(eexp.Current());
+        if (BRep_Tool::Degenerated(e)) {
+            continue;
+        }
+        try {
+            BRepAdaptor_Curve ac(e);
+            double cf = ac.FirstParameter();
+            double cl = ac.LastParameter();
+            if (!std::isfinite(cf) || !std::isfinite(cl)) {
+                continue;
+            }
+            constexpr int kN = 12;
+            for (int i = 0; i <= kN; ++i) {
+                double u = cf + (cl - cf) * (static_cast<double>(i) / kN);
+                accum(ac.Value(u));
+            }
+        } catch (const Standard_Failure&) {
+        }
+    }
+    try {
+        BRepAdaptor_Surface surf(face, Standard_True);
+        double u0 = 0.0, u1 = 0.0, v0 = 0.0, v1 = 0.0;
+        BRepTools::UVBounds(face, u0, u1, v0, v1);
+        if (std::isfinite(u0) && std::isfinite(u1) && std::isfinite(v0) && std::isfinite(v1)) {
+            BRepTopAdaptor_FClass2d fcls(face, Precision::PConfusion());
+            for (int iu = 0; iu <= 4; ++iu) {
+                double u = u0 + (u1 - u0) * (static_cast<double>(iu) / 4.0);
+                for (int iv = 0; iv <= 4; ++iv) {
+                    double v = v0 + (v1 - v0) * (static_cast<double>(iv) / 4.0);
+                    TopAbs_State st = fcls.Perform(gp_Pnt2d(u, v), Standard_True);
+                    if (st == TopAbs_IN || st == TopAbs_ON) {
+                        accum(surf.Value(u, v));
+                    }
+                }
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+}
+
+static bool hole_ray_box_slab(
+    const gp_Pnt& orig,
+    const gp_Dir& dir,
+    const Bnd_Box& box,
+    double& s_lo,
+    double& s_hi) {
+    if (box.IsVoid()) {
+        return false;
+    }
+    double bmin[3], bmax[3];
+    box.Get(bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]);
+    const double o[3] = {orig.X(), orig.Y(), orig.Z()};
+    const double d[3] = {dir.X(), dir.Y(), dir.Z()};
+    double tmin = -std::numeric_limits<double>::infinity();
+    double tmax = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < 3; ++k) {
+        if (std::abs(d[k]) < 1e-12) {
+            if (o[k] < bmin[k] - 1e-4 || o[k] > bmax[k] + 1e-4) {
+                return false;
+            }
+        } else {
+            double inv = 1.0 / d[k];
+            double t1 = (bmin[k] - 1e-4 - o[k]) * inv;
+            double t2 = (bmax[k] + 1e-4 - o[k]) * inv;
+            if (t1 > t2) {
+                std::swap(t1, t2);
+            }
+            tmin = std::max(tmin, t1);
+            tmax = std::min(tmax, t2);
+            if (tmax < tmin) {
+                return false;
+            }
+        }
+    }
+    s_lo = tmin;
+    s_hi = tmax;
+    return tmax > 1e-5;
+}
+
+static bool hole_measure_remaining_wall(
+    const TopoDS_Solid& solid,
+    const TopTools_IndexedMapOfShape& global_face_map,
+    const std::set<uint32_t>& exclude_fids,
+    BRepClass3d_SolidClassifier& cls,
+    const gp_Pnt& bottom_pt,
+    const gp_Dir& inward_dir,
+    double bbox_diag,
+    double& out_remaining_mm) {
+    out_remaining_mm = 0.0;
+    gp_Vec iv(inward_dir);
+    auto pt_at = [&](double s) -> gp_Pnt {
+        return gp_Pnt(
+            bottom_pt.X() + s * iv.X(),
+            bottom_pt.Y() + s * iv.Y(),
+            bottom_pt.Z() + s * iv.Z());
+    };
+
+    // Confirm solid material exists immediately behind the bottom cap (down to 1 um webs).
+    const double start_probes[3] = {5e-4, 2e-3, 1e-2};
+    double s_in_verified = -1.0;
+    for (double sp : start_probes) {
+        if (hole_classify_pt(cls, pt_at(sp), 1e-7) == TopAbs_IN) {
+            s_in_verified = sp;
+            break;
+        }
+    }
+    if (s_in_verified < 0.0) {
+        return false;
+    }
+
+    std::vector<double> cands;
+    cands.reserve(64);
+    const double s_max = std::max(10.0, bbox_diag + 5.0);
+
+    for (TopExp_Explorer fexp(solid, TopAbs_FACE); fexp.More(); fexp.Next()) {
+        const TopoDS_Face& fj = TopoDS::Face(fexp.Current());
+        int gidx = global_face_map.FindIndex(fj);
+        if (gidx > 0 && exclude_fids.count(static_cast<uint32_t>(gidx)) > 0) {
+            continue;
+        }
+        Bnd_Box fbox;
+        BRepBndLib::Add(fj, fbox, Standard_False);
+        double slo = 0.0, shi = 0.0;
+        if (!hole_ray_box_slab(bottom_pt, inward_dir, fbox, slo, shi)) {
+            continue;
+        }
+        try {
+            BRepAdaptor_Surface sf(fj, Standard_True);
+            if (sf.GetType() == GeomAbs_Plane) {
+                gp_Pln pln = sf.Plane();
+                gp_Vec pn(pln.Axis().Direction());
+                double denom = pn.Dot(iv);
+                if (std::abs(denom) > 1e-9) {
+                    double s = gp_Vec(bottom_pt, pln.Location()).Dot(pn) / denom;
+                    if (std::isfinite(s) && s > 1e-5 && s <= s_max) {
+                        gp_Pnt hit = pt_at(s);
+                        double u = 0.0, v = 0.0;
+                        ElSLib::Parameters(pln, hit, u, v);
+                        BRepTopAdaptor_FClass2d fcls(fj, 1e-6);
+                        TopAbs_State fst = fcls.Perform(gp_Pnt2d(u, v), Standard_True);
+                        if (fst == TopAbs_IN || fst == TopAbs_ON) {
+                            cands.push_back(s);
+                        }
+                    }
+                }
+            } else {
+                double a = std::max(1e-5, slo);
+                double b = std::min(s_max, shi);
+                if (b >= a) {
+                    constexpr int kSub = 16;
+                    for (int k = 0; k <= kSub; ++k) {
+                        double sk = a + (b - a) * (static_cast<double>(k) / kSub);
+                        if (sk > 1e-5) {
+                            cands.push_back(sk);
+                        }
+                    }
+                }
+            }
+        } catch (const Standard_Failure&) {
+        }
+    }
+    cands.push_back(s_max);
+    std::sort(cands.begin(), cands.end());
+
+    // Deduplicate near-identical candidate distances (within 1e-6 mm).
+    std::vector<double> uniq;
+    uniq.reserve(cands.size());
+    for (double s : cands) {
+        if (uniq.empty() || s - uniq.back() > 1e-6) {
+            uniq.push_back(s);
+        }
+    }
+
+    auto bisect_exit = [&](double lo_in, double hi_out) -> double {
+        double lo = lo_in;
+        double hi = hi_out;
+        for (int it = 0; it < 48; ++it) {
+            double mid = 0.5 * (lo + hi);
+            TopAbs_State st = hole_classify_pt(cls, pt_at(mid), 1e-7);
+            if (st == TopAbs_IN) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if (hi - lo <= 1e-11) {
+                break;
+            }
+        }
+        return 0.5 * (lo + hi);
+    };
+
+    double s_prev_in = s_in_verified;
+    for (size_t i = 0; i < uniq.size(); ++i) {
+        double sc = uniq[i];
+        if (sc <= s_prev_in + 1e-6) {
+            continue;
+        }
+        // Check if sc itself is an exact exit boundary (solid just before, air just after).
+        double before_step = std::min(1e-3, 0.25 * (sc - s_prev_in));
+        double next_gap = (i + 1 < uniq.size()) ? (uniq[i + 1] - sc) : 1.0;
+        double after_step = std::min(2e-3, 0.25 * next_gap);
+        if (after_step < 1e-5) {
+            after_step = 1e-5;
+        }
+        TopAbs_State st_before = hole_classify_pt(cls, pt_at(sc - before_step), 1e-7);
+        if (st_before == TopAbs_OUT) {
+            out_remaining_mm = bisect_exit(s_prev_in, sc - before_step);
+            return out_remaining_mm > 0.0;
+        }
+        TopAbs_State st_after = hole_classify_pt(cls, pt_at(sc + after_step), 1e-7);
+        if (st_before == TopAbs_IN && st_after == TopAbs_OUT) {
+            // Check if sc itself is exact planar hit (within 1e-7) vs curved boundary inside [sc-before, sc+after].
+            double refined = bisect_exit(sc - before_step, sc + after_step);
+            out_remaining_mm = (std::abs(refined - sc) <= 1e-5) ? sc : refined;
+            return out_remaining_mm > 0.0;
+        }
+        if (st_after == TopAbs_IN) {
+            s_prev_in = sc + after_step;
+        } else if (st_after == TopAbs_OUT) {
+            out_remaining_mm = bisect_exit(s_prev_in, sc + after_step);
+            return out_remaining_mm > 0.0;
+        }
+    }
+    return false;
+}
+
+static rust::Vec<BrepHoleFfi> analyze_brep_holes_f64_unlocked(const TopoDS_Shape& shape) {
+    rust::Vec<BrepHoleFfi> results;
+    if (shape.IsNull()) {
+        return results;
+    }
+
+    TopTools_IndexedMapOfShape face_map, solid_map, shell_map;
+    TopExp::MapShapes(shape, TopAbs_FACE, face_map);
+    TopExp::MapShapes(shape, TopAbs_SOLID, solid_map);
+    TopExp::MapShapes(shape, TopAbs_SHELL, shell_map);
+
+    const uint32_t n_faces = safe_map_extent(face_map);
+    const uint32_t solid_count = safe_map_extent(solid_map);
+    if (n_faces == 0) {
+        return results;
+    }
+
+    uint32_t open_shell_count = 0;
+    for (int i = 1; i <= shell_map.Extent(); ++i) {
+        if (!BRep_Tool::IsClosed(shell_map(i))) {
+            ++open_shell_count;
+        }
+    }
+    bool brep_valid = false;
+    try {
+        brep_valid = (BRepCheck_Analyzer(shape, Standard_True).IsValid() == Standard_True);
+    } catch (...) {
+        brep_valid = false;
+    }
+
+    std::vector<uint32_t> face_to_solid(static_cast<size_t>(n_faces) + 1, UINT32_MAX);
+    std::vector<bool> face_non_manifold(static_cast<size_t>(n_faces) + 1, false);
+    std::vector<double> solid_bbox_diag(static_cast<size_t>(solid_count), 100.0);
+    std::vector<std::unique_ptr<BRepClass3d_SolidClassifier>> solid_classifiers;
+    solid_classifiers.reserve(static_cast<size_t>(solid_count));
+
+    for (uint32_t si = 0; si < solid_count; ++si) {
+        const TopoDS_Solid& sol = TopoDS::Solid(solid_map(static_cast<int>(si) + 1));
+        Bnd_Box sb;
+        BRepBndLib::Add(sol, sb, Standard_False);
+        if (!sb.IsVoid()) {
+            double x0, y0, z0, x1, y1, z1;
+            sb.Get(x0, y0, z0, x1, y1, z1);
+            double d = std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0));
+            if (std::isfinite(d) && d > 1e-3) {
+                solid_bbox_diag[si] = d;
+            }
+        }
+        solid_classifiers.push_back(std::make_unique<BRepClass3d_SolidClassifier>(sol));
+        for (TopExp_Explorer fexp(sol, TopAbs_FACE); fexp.More(); fexp.Next()) {
+            int gidx = face_map.FindIndex(fexp.Current());
+            if (gidx >= 1 && static_cast<uint32_t>(gidx) <= n_faces) {
+                uint32_t& slot = face_to_solid[static_cast<size_t>(gidx)];
+                if (slot == UINT32_MAX) {
+                    slot = si;
+                } else if (slot != si) {
+                    face_non_manifold[static_cast<size_t>(gidx)] = true;
+                }
+            }
+        }
+    }
+
+    // Build exact B-Rep edge->face incidence map & per-face neighbor map.
+    TopTools_IndexedDataMapOfShapeListOfShape edge_face_map;
+    TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map);
+
+    struct EdgeIncident {
+        int edge_index;
+        std::vector<uint32_t> face_ids;
+    };
+    std::vector<EdgeIncident> all_edges;
+    all_edges.reserve(static_cast<size_t>(edge_face_map.Extent()));
+    std::vector<std::vector<uint32_t>> adj_faces(static_cast<size_t>(n_faces) + 1);
+    std::vector<std::vector<int>> face_edge_indices(static_cast<size_t>(n_faces) + 1);
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<int>> shared_edges;
+
+    for (int ei = 1; ei <= edge_face_map.Extent(); ++ei) {
+        const TopoDS_Edge& e = TopoDS::Edge(edge_face_map.FindKey(ei));
+        if (BRep_Tool::Degenerated(e)) {
+            continue;
+        }
+        const TopTools_ListOfShape& flist = edge_face_map.FindFromIndex(ei);
+        std::vector<uint32_t> fids;
+        for (TopTools_ListOfShape::Iterator it(flist); it.More(); it.Next()) {
+            int fidx = face_map.FindIndex(it.Value());
+            if (fidx >= 1 && static_cast<uint32_t>(fidx) <= n_faces) {
+                uint32_t ufid = static_cast<uint32_t>(fidx);
+                if (std::find(fids.begin(), fids.end(), ufid) == fids.end()) {
+                    fids.push_back(ufid);
+                }
+            }
+        }
+        if (fids.size() > 2) {
+            for (uint32_t f : fids) {
+                face_non_manifold[f] = true;
+            }
+        }
+        for (uint32_t f : fids) {
+            face_edge_indices[f].push_back(ei);
+        }
+        for (size_t a = 0; a < fids.size(); ++a) {
+            for (size_t b = a + 1; b < fids.size(); ++b) {
+                uint32_t fa = fids[a];
+                uint32_t fb = fids[b];
+                if (std::find(adj_faces[fa].begin(), adj_faces[fa].end(), fb) == adj_faces[fa].end()) {
+                    adj_faces[fa].push_back(fb);
+                }
+                if (std::find(adj_faces[fb].begin(), adj_faces[fb].end(), fa) == adj_faces[fb].end()) {
+                    adj_faces[fb].push_back(fa);
+                }
+                auto key = (fa < fb) ? std::make_pair(fa, fb) : std::make_pair(fb, fa);
+                shared_edges[key].push_back(ei);
+            }
+        }
+        all_edges.push_back({ei, std::move(fids)});
+    }
+
+    // Collect every internal cylindrical face in exact f64.
+    struct CylFaceRec {
+        uint32_t face_id = 0;
+        uint32_t solid_index = UINT32_MAX;
+        gp_Cylinder cyl;
+        gp_Pnt axis_mid;
+        gp_Dir axis_dir; // canonicalized
+        double radius = 0.0;
+        double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+        double t_lo = 0.0, t_hi = 0.0; // along axis_dir relative to axis_mid (so [-span/2, +span/2])
+        double area = 0.0;
+        bool is_blend_fillet = false;
+    };
+
+    std::vector<CylFaceRec> cyl_faces;
+    std::vector<int> face_to_cyl_idx(static_cast<size_t>(n_faces) + 1, -1);
+
+    for (uint32_t fid = 1; fid <= n_faces; ++fid) {
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<int>(fid)));
+        try {
+            BRepAdaptor_Surface surf(face, Standard_True);
+            if (surf.GetType() != GeomAbs_Cylinder) {
+                continue;
+            }
+            gp_Cylinder cyl = surf.Cylinder();
+            double R = cyl.Radius();
+            if (!std::isfinite(R) || R < 0.25) {
+                continue;
+            }
+            double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+            BRepTools::UVBounds(face, umin, umax, vmin, vmax);
+            if (!std::isfinite(umin) || !std::isfinite(umax) ||
+                !std::isfinite(vmin) || !std::isfinite(vmax) ||
+                (vmax - vmin) < 0.05) {
+                continue;
+            }
+
+            // Evaluate exact f64 concavity (is_internal) at a verified interior (u, v) point.
+            gp_Pnt cyl_loc = cyl.Location();
+            gp_Dir raw_dir = cyl.Axis().Direction();
+            gp_Vec raw_ax(raw_dir);
+            double eval_u = 0.5 * (umin + umax);
+            double eval_v = 0.5 * (vmin + vmax);
+            try {
+                BRepTopAdaptor_FClass2d fcls(face, Precision::PConfusion());
+                bool found_in = false;
+                const double fracs[3] = {0.5, 0.25, 0.75};
+                for (double fv : fracs) {
+                    for (double fu : fracs) {
+                        double tu = umin + (umax - umin) * fu;
+                        double tv = vmin + (vmax - vmin) * fv;
+                        if (fcls.Perform(gp_Pnt2d(tu, tv), Standard_True) == TopAbs_IN) {
+                            eval_u = tu;
+                            eval_v = tv;
+                            found_in = true;
+                            break;
+                        }
+                    }
+                    if (found_in) break;
+                }
+            } catch (const Standard_Failure&) {
+            }
+
+            gp_Pnt pt_mid;
+            gp_Vec du, dv;
+            surf.D1(eval_u, eval_v, pt_mid, du, dv);
+            gp_Vec n_surf = du.Crossed(dv);
+            if (face.Orientation() == TopAbs_REVERSED) {
+                n_surf.Reverse();
+            }
+            gp_Vec rel(cyl_loc, pt_mid);
+            gp_Vec radial = rel - raw_ax * rel.Dot(raw_ax);
+            if (n_surf.Magnitude() <= 1e-12 || radial.Magnitude() <= 1e-12) {
+                continue;
+            }
+            bool is_internal = (n_surf.Dot(radial) < 0.0);
+            if (!is_internal) {
+                continue;
+            }
+
+            gp_Dir canon_dir = hole_canonicalize_dir(raw_dir);
+            double r_lo = 0.0, r_hi = 0.0, t0 = 0.0, t1 = 0.0;
+            hole_face_radial_and_axial_bounds(face, cyl_loc, canon_dir, r_lo, r_hi, t0, t1);
+            if (!std::isfinite(t0) || !std::isfinite(t1) || (t1 - t0) < 0.05) {
+                continue;
+            }
+            double t_mid = 0.5 * (t0 + t1);
+            gp_Vec cv(canon_dir);
+            gp_Pnt axis_mid(
+                cyl_loc.X() + cv.X() * t_mid,
+                cyl_loc.Y() + cv.Y() * t_mid,
+                cyl_loc.Z() + cv.Z() * t_mid);
+
+            GProp_GProps sprops;
+            BRepGProp::SurfaceProperties(face, sprops);
+            double area = std::isfinite(sprops.Mass()) ? std::abs(sprops.Mass()) : 0.0;
+
+            // Detect genuine small-angle concave corner blend fillets (e.g. ~90 deg tangent
+            // pocket corner fillets) so they are not misclassified as holes, while preserving
+            // 180 deg partial-cylinder cutouts (A5c) and all >= 150 deg partial bores!
+            double u_span_deg = std::min(360.0, std::abs(umax - umin) * (180.0 / M_PI));
+            bool is_blend_fillet = false;
+            if (R <= 25.0 && u_span_deg < 150.0) {
+                std::vector<gp_Vec> side_dirs;
+                bool has_tangent_axial_edge = false;
+                for (uint32_t nb_id : adj_faces[fid]) {
+                    const TopoDS_Face& nb = TopoDS::Face(face_map(static_cast<int>(nb_id)));
+                    try {
+                        BRepAdaptor_Surface nbs(nb, Standard_True);
+                        if (nbs.GetType() == GeomAbs_Plane) {
+                            gp_Dir nn = planar_face_outward_normal(nb, nbs);
+                            if (std::abs(gp_Vec(nn).Dot(cv)) < 0.85) {
+                                side_dirs.push_back(gp_Vec(nn));
+                                // Check G1 tangency along shared edge with this plane.
+                                auto key = (fid < nb_id) ? std::make_pair(fid, nb_id) : std::make_pair(nb_id, fid);
+                                auto it = shared_edges.find(key);
+                                if (it != shared_edges.end()) {
+                                    for (int ei : it->second) {
+                                        const TopoDS_Edge& se = TopoDS::Edge(edge_face_map.FindKey(ei));
+                                        BRepAdaptor_Curve ac(se);
+                                        double emid = 0.5 * (ac.FirstParameter() + ac.LastParameter());
+                                        gp_Pnt ep = ac.Value(emid);
+                                        double eu = 0.0, ev = 0.0;
+                                        ElSLib::Parameters(cyl, ep, eu, ev);
+                                        gp_Pnt dp;
+                                        gp_Vec edu, edv;
+                                        surf.D1(eu, ev, dp, edu, edv);
+                                        gp_Vec cn = edu.Crossed(edv);
+                                        if (face.Orientation() == TopAbs_REVERSED) cn.Reverse();
+                                        if (cn.Magnitude() > 1e-12) {
+                                            cn.Normalize();
+                                            if (std::abs(cn.Dot(gp_Vec(nn))) > 0.985) {
+                                                has_tangent_axial_edge = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (nbs.GetType() == GeomAbs_Cylinder) {
+                            gp_Cylinder nc = nbs.Cylinder();
+                            if (std::abs(gp_Vec(nc.Axis().Direction()).Dot(cv)) < 0.85) {
+                                side_dirs.push_back(gp_Vec(nc.Axis().Direction()));
+                            }
+                        }
+                    } catch (const Standard_Failure&) {
+                    }
+                }
+                bool distinct_sides = false;
+                for (size_t a = 0; a < side_dirs.size() && !distinct_sides; ++a) {
+                    for (size_t b = a + 1; b < side_dirs.size(); ++b) {
+                        if (std::abs(side_dirs[a].Dot(side_dirs[b])) < 0.96) {
+                            distinct_sides = true;
+                            break;
+                        }
+                    }
+                }
+                if (distinct_sides && has_tangent_axial_edge) {
+                    is_blend_fillet = true;
+                }
+            }
+
+            CylFaceRec rec;
+            rec.face_id = fid;
+            rec.solid_index = face_to_solid[fid];
+            rec.cyl = cyl;
+            rec.axis_mid = axis_mid;
+            rec.axis_dir = canon_dir;
+            rec.radius = R;
+            rec.umin = umin;
+            rec.umax = umax;
+            rec.vmin = vmin;
+            rec.vmax = vmax;
+            rec.t_lo = t0 - t_mid;
+            rec.t_hi = t1 - t_mid;
+            rec.area = area;
+            rec.is_blend_fillet = is_blend_fillet;
+
+            face_to_cyl_idx[fid] = static_cast<int>(cyl_faces.size());
+            cyl_faces.push_back(rec);
+        } catch (const Standard_Failure&) {
+        }
+    }
+
+    if (cyl_faces.empty()) {
+        return results;
+    }
+
+    // Union-Find grouping ONLY across shared internal coaxial cylinder-cylinder B-Rep edges
+    // within strict < 5 um tolerance (|r_a - r_b| <= 1e-3, axis_dist <= 1e-3, |dot| >= 1-1e-8)
+    // AND verified void continuity (TopAbs_OUT, never bridging across TopAbs_IN solid webs!).
+    const size_t nc = cyl_faces.size();
+    std::vector<size_t> uf_parent(nc);
+    for (size_t i = 0; i < nc; ++i) uf_parent[i] = i;
+    std::function<size_t(size_t)> uf_find = [&](size_t x) -> size_t {
+        while (uf_parent[x] != x) {
+            uf_parent[x] = uf_parent[uf_parent[x]];
+            x = uf_parent[x];
+        }
+        return x;
+    };
+    auto uf_union = [&](size_t a, size_t b) {
+        size_t ra = uf_find(a);
+        size_t rb = uf_find(b);
+        if (ra != rb) uf_parent[rb] = ra;
+    };
+
+    for (size_t i = 0; i < nc; ++i) {
+        const auto& a = cyl_faces[i];
+        if (a.is_blend_fillet) continue;
+        for (size_t j = i + 1; j < nc; ++j) {
+            const auto& b = cyl_faces[j];
+            if (b.is_blend_fillet) continue;
+            if (a.solid_index != b.solid_index) continue;
+
+            // Strict < 5 um geometric equality in f64 (1 um radius, 1 um axis, 1e-8 cos angle).
+            if (std::abs(a.radius - b.radius) > 1e-3) continue;
+            if (std::abs(gp_Vec(a.axis_dir).Dot(gp_Vec(b.axis_dir))) < 1.0 - 1e-8) continue;
+            if (hole_point_to_line_dist(b.axis_mid, a.axis_mid, a.axis_dir) > 1e-3) continue;
+            if (hole_point_to_line_dist(a.axis_mid, b.axis_mid, b.axis_dir) > 1e-3) continue;
+
+            // Require a direct shared non-degenerate B-Rep edge lying on the shared cylinder surface.
+            auto key = (a.face_id < b.face_id)
+                ? std::make_pair(a.face_id, b.face_id)
+                : std::make_pair(b.face_id, a.face_id);
+            auto it = shared_edges.find(key);
+            if (it == shared_edges.end() || it->second.empty()) {
+                continue;
+            }
+            bool valid_seam_edge = false;
+            double r_avg = 0.5 * (a.radius + b.radius);
+            for (int ei : it->second) {
+                const TopoDS_Edge& se = TopoDS::Edge(edge_face_map.FindKey(ei));
+                try {
+                    BRepAdaptor_Curve ac(se);
+                    double cf = ac.FirstParameter();
+                    double cl = ac.LastParameter();
+                    if (!std::isfinite(cf) || !std::isfinite(cl) || std::abs(cl - cf) <= 1e-9) {
+                        continue;
+                    }
+                    bool on_cyl = true;
+                    for (int k = 0; k <= 4; ++k) {
+                        double u = cf + (cl - cf) * (static_cast<double>(k) / 4.0);
+                        double rd = hole_point_to_line_dist(ac.Value(u), a.axis_mid, a.axis_dir);
+                        if (std::abs(rd - r_avg) > 2e-3) {
+                            on_cyl = false;
+                            break;
+                        }
+                    }
+                    if (on_cyl) {
+                        valid_seam_edge = true;
+                        break;
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            }
+            if (!valid_seam_edge) {
+                continue;
+            }
+
+            // Cross-check axial void continuity along the hole axis with SolidClassifier:
+            // must NEVER connect two cavities separated by TopAbs_IN solid material!
+            bool void_ok = true;
+            if (a.solid_index < solid_count) {
+                auto& cls = *solid_classifiers[a.solid_index];
+                gp_Vec av(a.axis_dir);
+                double ta_lo = a.t_lo;
+                double ta_hi = a.t_hi;
+                double b_shift = gp_Vec(a.axis_mid, b.axis_mid).Dot(av);
+                double tb_lo = b_shift + b.t_lo;
+                double tb_hi = b_shift + b.t_hi;
+                double t_all_lo = std::min(ta_lo, tb_lo);
+                double t_all_hi = std::max(ta_hi, tb_hi);
+                double span = t_all_hi - t_all_lo;
+                double eps = std::min(1e-2, 0.05 * span);
+                if (span > 2.0 * eps) {
+                    constexpr int kSamples = 9;
+                    for (int s = 0; s < kSamples; ++s) {
+                        double frac = static_cast<double>(s) / static_cast<double>(kSamples - 1);
+                        double t = (t_all_lo + eps) + frac * (span - 2.0 * eps);
+                        gp_Pnt p(
+                            a.axis_mid.X() + t * av.X(),
+                            a.axis_mid.Y() + t * av.Y(),
+                            a.axis_mid.Z() + t * av.Z());
+                        TopAbs_State st = hole_classify_pt(cls, p, 1e-7);
+                        if (st != TopAbs_OUT) {
+                            void_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (void_ok) {
+                uf_union(i, j);
+            }
+        }
+    }
+
+    // Collect connected groups.
+    std::map<size_t, std::vector<size_t>> groups;
+    for (size_t i = 0; i < nc; ++i) {
+        if (cyl_faces[i].is_blend_fillet) continue;
+        groups[uf_find(i)].push_back(i);
+    }
+
+    enum class EndCapKind {
+        Open,
+        Flat,
+        Conical,
+        RoundedSphere,
+        FilletedFlat,
+        UnknownClosed
+    };
+    struct EndAnalysis {
+        EndCapKind kind = EndCapKind::Open;
+        double t_cap = 0.0; // along canonical dir_grp relative to origin_grp
+        std::vector<uint32_t> cap_face_ids;
+        bool has_end_blend = false; // outward fillet/chamfer on entry/exit
+        bool clean_planar_open = false;
+        bool has_stepped_coaxial = false;
+    };
+
+    for (const auto& kv : groups) {
+        const auto& members = kv.second;
+        if (members.empty()) continue;
+
+        const CylFaceRec& ref_c = cyl_faces[members[0]];
+        const uint32_t solid_idx = ref_c.solid_index;
+        const gp_Dir dir_grp = ref_c.axis_dir;
+        const gp_Vec dv_grp(dir_grp);
+        gp_Dir x_grp, y_grp;
+        hole_orthonormal_basis(dir_grp, x_grp, y_grp);
+        const gp_Vec xv_grp(x_grp);
+        const gp_Vec yv_grp(y_grp);
+
+        // Area-weighted f64 radius & exact axis origin.
+        double r_sum = 0.0, w_sum = 0.0;
+        double ax_x = 0.0, ax_y = 0.0, ax_z = 0.0;
+        std::vector<uint32_t> wall_fids;
+        std::set<uint32_t> wall_set;
+        bool group_non_manifold = false;
+        for (size_t idx : members) {
+            const auto& c = cyl_faces[idx];
+            double w = std::max(c.area, 1e-6);
+            r_sum += c.radius * w;
+            w_sum += w;
+            ax_x += c.axis_mid.X() * w;
+            ax_y += c.axis_mid.Y() * w;
+            ax_z += c.axis_mid.Z() * w;
+            wall_fids.push_back(c.face_id);
+            wall_set.insert(c.face_id);
+            if (face_non_manifold[c.face_id]) {
+                group_non_manifold = true;
+            }
+        }
+        std::sort(wall_fids.begin(), wall_fids.end());
+        wall_fids.erase(std::unique(wall_fids.begin(), wall_fids.end()), wall_fids.end());
+
+        const double R_grp = (w_sum > 0.0) ? (r_sum / w_sum) : ref_c.radius;
+        const gp_Pnt origin_grp(ax_x / w_sum, ax_y / w_sum, ax_z / w_sum);
+
+        double t_min = std::numeric_limits<double>::infinity();
+        double t_max = -std::numeric_limits<double>::infinity();
+        for (uint32_t wfid : wall_fids) {
+            double rl = 0.0, rh = 0.0, tl = 0.0, th = 0.0;
+            hole_face_radial_and_axial_bounds(
+                TopoDS::Face(face_map(static_cast<int>(wfid))),
+                origin_grp,
+                dir_grp,
+                rl,
+                rh,
+                tl,
+                th);
+            t_min = std::min(t_min, tl);
+            t_max = std::max(t_max, th);
+        }
+        if (!std::isfinite(t_min) || !std::isfinite(t_max)) {
+            continue;
+        }
+        const double cyl_depth = t_max - t_min;
+        if (cyl_depth < 0.15) {
+            continue;
+        }
+
+        auto pt_on_axis = [&](double t) -> gp_Pnt {
+            return gp_Pnt(
+                origin_grp.X() + t * dv_grp.X(),
+                origin_grp.Y() + t * dv_grp.Y(),
+                origin_grp.Z() + t * dv_grp.Z());
+        };
+
+        // 1. Exact trimmed circumferential angular coverage across 6 interior axial levels.
+        struct WallClassifier {
+            gp_Cylinder cyl;
+            double umin, umax, vmin, vmax;
+            std::unique_ptr<BRepTopAdaptor_FClass2d> fcls;
+        };
+        std::vector<WallClassifier> wall_cls;
+        wall_cls.reserve(wall_fids.size());
+        for (uint32_t wfid : wall_fids) {
+            const auto& c = cyl_faces[static_cast<size_t>(face_to_cyl_idx[wfid])];
+            const TopoDS_Face& wf = TopoDS::Face(face_map(static_cast<int>(wfid)));
+            wall_cls.push_back({
+                c.cyl,
+                c.umin,
+                c.umax,
+                c.vmin,
+                c.vmax,
+                std::make_unique<BRepTopAdaptor_FClass2d>(wf, 1e-5)});
+        }
+
+        constexpr int kBins = 360;
+        const double level_fracs[6] = {0.08, 0.26, 0.44, 0.56, 0.74, 0.92};
+        double min_slice_cov_deg = 360.0;
+        double max_slice_cov_deg = 0.0;
+        for (double lf : level_fracs) {
+            double t_lv = t_min + lf * cyl_depth;
+            int covered = 0;
+            for (int b = 0; b < kBins; ++b) {
+                double ang = (static_cast<double>(b) + 0.5) * (2.0 * M_PI / kBins);
+                double ca = std::cos(ang);
+                double sa = std::sin(ang);
+                gp_Pnt pw(
+                    origin_grp.X() + R_grp * (ca * xv_grp.X() + sa * yv_grp.X()) + t_lv * dv_grp.X(),
+                    origin_grp.Y() + R_grp * (ca * xv_grp.Y() + sa * yv_grp.Y()) + t_lv * dv_grp.Y(),
+                    origin_grp.Z() + R_grp * (ca * xv_grp.Z() + sa * yv_grp.Z()) + t_lv * dv_grp.Z());
+                bool hit = false;
+                for (auto& wc : wall_cls) {
+                    double uf = 0.0, vf = 0.0;
+                    ElSLib::Parameters(wc.cyl, pw, uf, vf);
+                    if (vf < wc.vmin - 1e-3 || vf > wc.vmax + 1e-3) {
+                        continue;
+                    }
+                    // Shift periodic U into [umin, umax].
+                    while (uf < wc.umin - 1e-3) uf += 2.0 * M_PI;
+                    while (uf > wc.umax + 1e-3) uf -= 2.0 * M_PI;
+                    if (uf < wc.umin - 1e-3 || uf > wc.umax + 1e-3) {
+                        continue;
+                    }
+                    try {
+                        TopAbs_State st = wc.fcls->Perform(gp_Pnt2d(uf, vf), Standard_True);
+                        if (st == TopAbs_IN || st == TopAbs_ON) {
+                            hit = true;
+                            break;
+                        }
+                    } catch (const Standard_Failure&) {
+                    }
+                }
+                if (hit) {
+                    ++covered;
+                }
+            }
+            double cov = (static_cast<double>(covered) * 360.0) / static_cast<double>(kBins);
+            min_slice_cov_deg = std::min(min_slice_cov_deg, cov);
+            max_slice_cov_deg = std::max(max_slice_cov_deg, cov);
+        }
+        const double coverage_deg = min_slice_cov_deg;
+
+        // 2. Inspect external boundary edges of the cylindrical wall group:
+        //    classify end-adjacent faces at LOW (t_min) and HIGH (t_max) and detect
+        //    lateral/cross-hole intersections or direct stepped-cylinder edges!
+        std::set<uint32_t> low_adj_fids, high_adj_fids;
+        bool has_cross_hole_intersection = false;
+        bool has_direct_stepped_cyl = false;
+        const double v_tol = std::max(5e-3, 1e-3 * cyl_depth);
+
+        for (uint32_t wfid : wall_fids) {
+            for (int ei : face_edge_indices[wfid]) {
+                const TopTools_ListOfShape& flist = edge_face_map.FindFromIndex(ei);
+                std::vector<uint32_t> ext_nbs;
+                for (TopTools_ListOfShape::Iterator it(flist); it.More(); it.Next()) {
+                    int fidx = face_map.FindIndex(it.Value());
+                    if (fidx >= 1 && static_cast<uint32_t>(fidx) <= n_faces) {
+                        uint32_t nbf = static_cast<uint32_t>(fidx);
+                        if (wall_set.count(nbf) == 0 &&
+                            std::find(ext_nbs.begin(), ext_nbs.end(), nbf) == ext_nbs.end()) {
+                            ext_nbs.push_back(nbf);
+                        }
+                    }
+                }
+                if (ext_nbs.empty()) {
+                    // Internal seam edge (between two wall faces in this group, or cylinder 2pi seam).
+                    continue;
+                }
+                const TopoDS_Edge& e = TopoDS::Edge(edge_face_map.FindKey(ei));
+                double e_tmin = std::numeric_limits<double>::infinity();
+                double e_tmax = -std::numeric_limits<double>::infinity();
+                try {
+                    BRepAdaptor_Curve ac(e);
+                    double cf = ac.FirstParameter();
+                    double cl = ac.LastParameter();
+                    if (std::isfinite(cf) && std::isfinite(cl)) {
+                        for (int k = 0; k <= 8; ++k) {
+                            double u = cf + (cl - cf) * (static_cast<double>(k) / 8.0);
+                            double te = gp_Vec(origin_grp, ac.Value(u)).Dot(dv_grp);
+                            e_tmin = std::min(e_tmin, te);
+                            e_tmax = std::max(e_tmax, te);
+                        }
+                    }
+                } catch (const Standard_Failure&) {
+                }
+
+                const bool at_low = (std::abs(e_tmin - t_min) <= v_tol && std::abs(e_tmax - t_min) <= v_tol);
+                const bool at_high = (std::abs(e_tmin - t_max) <= v_tol && std::abs(e_tmax - t_max) <= v_tol);
+                for (uint32_t nbf : ext_nbs) {
+                    int oc = face_to_cyl_idx[nbf];
+                    if (oc >= 0 && !cyl_faces[static_cast<size_t>(oc)].is_blend_fillet) {
+                        const auto& other = cyl_faces[static_cast<size_t>(oc)];
+                        if (other.solid_index == solid_idx) {
+                            double ddot = std::abs(gp_Vec(other.axis_dir).Dot(dv_grp));
+                            double adist = hole_point_to_line_dist(other.axis_mid, origin_grp, dir_grp);
+                            if (ddot > 0.99 && adist < R_grp + other.radius + 1e-2) {
+                                has_direct_stepped_cyl = true;
+                            } else {
+                                has_cross_hole_intersection = true;
+                            }
+                        }
+                    }
+                    if (at_low) {
+                        low_adj_fids.insert(nbf);
+                    } else if (at_high) {
+                        high_adj_fids.insert(nbf);
+                    } else if (e_tmax > t_min + v_tol && e_tmin < t_max - v_tol) {
+                        // Lateral/interior trim curve strictly inside axial span (cross-hole, slot, notch).
+                        has_cross_hole_intersection = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Analyze each end (LOW: t_end=t_min, out_dir=-dir_grp; HIGH: t_end=t_max, out_dir=+dir_grp).
+        auto analyze_end = [&](double t_end, const gp_Dir& out_dir, const std::set<uint32_t>& end_nbs) -> EndAnalysis {
+            EndAnalysis ea;
+            ea.t_cap = t_end;
+            gp_Vec out_v(out_dir);
+            gp_Vec in_v = -out_v;
+            gp_Pnt p_end = pt_on_axis(t_end);
+            const double out_sign = (out_v.Dot(dv_grp) >= 0.0) ? 1.0 : -1.0;
+
+            // Check 1-hop stepped/coaxial-offset neighbor cylinders across end faces.
+            for (uint32_t nbf : end_nbs) {
+                const TopoDS_Face& nbf_face = TopoDS::Face(face_map(static_cast<int>(nbf)));
+                try {
+                    BRepAdaptor_Surface nbs(nbf_face, Standard_True);
+                    if (nbs.GetType() == GeomAbs_Plane || nbs.GetType() == GeomAbs_Cone) {
+                        for (uint32_t hop2 : adj_faces[nbf]) {
+                            if (hop2 == nbf || wall_set.count(hop2) > 0) continue;
+                            int oc = face_to_cyl_idx[hop2];
+                            if (oc < 0) continue;
+                            const auto& other = cyl_faces[static_cast<size_t>(oc)];
+                            if (other.is_blend_fillet || other.solid_index != solid_idx) continue;
+                            double ddot = std::abs(gp_Vec(other.axis_dir).Dot(dv_grp));
+                            if (ddot < 0.99) continue;
+                            double adist = hole_point_to_line_dist(other.axis_mid, origin_grp, dir_grp);
+                            double axial_side = gp_Vec(p_end, other.axis_mid).Dot(out_v);
+                            if (adist < R_grp + other.radius + 1e-2 && axial_side > 1e-4) {
+                                ea.has_stepped_coaxial = true;
+                            }
+                        }
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            }
+
+            // Probe SolidClassifier immediately behind t_end along out_dir.
+            bool solid_behind_end = false;
+            bool air_behind_end = false;
+            if (solid_idx < solid_count) {
+                auto& cls = *solid_classifiers[solid_idx];
+                const double d_probes[3] = {5e-4, 2e-3, 2e-2};
+                for (double dp : d_probes) {
+                    gp_Pnt pp(p_end.X() + dp * out_v.X(), p_end.Y() + dp * out_v.Y(), p_end.Z() + dp * out_v.Z());
+                    TopAbs_State st = hole_classify_pt(cls, pp, 1e-7);
+                    if (st == TopAbs_IN) {
+                        solid_behind_end = true;
+                        break;
+                    } else if (st == TopAbs_OUT) {
+                        air_behind_end = true;
+                        break;
+                    }
+                }
+            }
+
+            // Inspect adjacent end faces for Flat / Spherical / Conical / Toroidal-Fillet bottom caps
+            // or outward entry blends / clean planar entry.
+            std::vector<uint32_t> flat_caps;
+            std::vector<uint32_t> sphere_caps;
+            double sphere_apex_t = t_end;
+            std::vector<uint32_t> cone_caps;
+            double cone_apex_t = t_end;
+            std::vector<uint32_t> inward_torus_fids;
+            std::vector<uint32_t> torus_floor_fids;
+            double torus_floor_t = t_end;
+            bool all_nbs_clean_planar_open = !end_nbs.empty();
+
+            for (uint32_t nbf : end_nbs) {
+                const TopoDS_Face& nbf_face = TopoDS::Face(face_map(static_cast<int>(nbf)));
+                try {
+                    BRepAdaptor_Surface nbs(nbf_face, Standard_True);
+                    GeomAbs_SurfaceType stype = nbs.GetType();
+                    double rl = 0.0, rh = 0.0, tl = 0.0, th = 0.0;
+                    hole_face_radial_and_axial_bounds(nbf_face, origin_grp, dir_grp, rl, rh, tl, th);
+
+                    if (stype == GeomAbs_Plane) {
+                        gp_Dir pn = planar_face_outward_normal(nbf_face, nbs);
+                        double dot_in = gp_Vec(pn).Dot(in_v);
+                        double dot_out = gp_Vec(pn).Dot(out_v);
+                        double plane_t = gp_Vec(origin_grp, nbs.Plane().Location()).Dot(dv_grp);
+                        bool at_end_plane = (std::abs(plane_t - t_end) <= std::max(1e-2, 1e-3 * R_grp));
+                        bool fits_inside = std::isfinite(rh) && (rh <= R_grp + std::max(0.05, 0.02 * R_grp));
+
+                        if (dot_in > 0.995 && at_end_plane && fits_inside && solid_behind_end) {
+                            flat_caps.push_back(nbf);
+                            all_nbs_clean_planar_open = false;
+                        } else if (dot_out > 0.999 && at_end_plane) {
+                            // Clean orthogonal exterior entry/exit plane.
+                        } else {
+                            all_nbs_clean_planar_open = false;
+                        }
+                    } else if (stype == GeomAbs_Sphere) {
+                        all_nbs_clean_planar_open = false;
+                        gp_Sphere sph = nbs.Sphere();
+                        gp_Pnt sc = sph.Location();
+                        double sr = sph.Radius();
+                        if (hole_point_to_line_dist(sc, origin_grp, dir_grp) <= std::max(0.05, 0.05 * R_grp) &&
+                            std::isfinite(sr) && sr >= 0.5 * R_grp) {
+                            // Verify concavity: outward solid normal points toward sphere center.
+                            double u0, u1, v0, v1;
+                            BRepTools::UVBounds(nbf_face, u0, u1, v0, v1);
+                            gp_Pnt sp;
+                            gp_Vec sdu, sdv;
+                            nbs.D1(0.5 * (u0 + u1), 0.5 * (v0 + v1), sp, sdu, sdv);
+                            gp_Vec sn = sdu.Crossed(sdv);
+                            if (nbf_face.Orientation() == TopAbs_REVERSED) sn.Reverse();
+                            bool concave = (sn.Magnitude() > 1e-12 && sn.Dot(gp_Vec(sp, sc)) > 0.0);
+                            if (concave) {
+                                gp_Pnt pole(
+                                    sc.X() + sr * out_v.X(),
+                                    sc.Y() + sr * out_v.Y(),
+                                    sc.Z() + sr * out_v.Z());
+                                double t_pole = gp_Vec(origin_grp, pole).Dot(dv_grp);
+                                if ((t_pole - t_end) * out_sign > 1e-3) {
+                                    // Verify solid material exists behind the spherical apex.
+                                    bool solid_behind_pole = true;
+                                    if (solid_idx < solid_count) {
+                                        gp_Pnt probe_p(
+                                            pole.X() + 2e-3 * out_v.X(),
+                                            pole.Y() + 2e-3 * out_v.Y(),
+                                            pole.Z() + 2e-3 * out_v.Z());
+                                        solid_behind_pole =
+                                            (hole_classify_pt(*solid_classifiers[solid_idx], probe_p, 1e-7) == TopAbs_IN);
+                                    }
+                                    if (solid_behind_pole) {
+                                        sphere_caps.push_back(nbf);
+                                        if ((t_pole - sphere_apex_t) * out_sign > 0.0) {
+                                            sphere_apex_t = t_pole;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (stype == GeomAbs_Cone) {
+                        all_nbs_clean_planar_open = false;
+                        gp_Cone cone = nbs.Cone();
+                        double cdot = std::abs(gp_Vec(cone.Axis().Direction()).Dot(dv_grp));
+                        double capex_dist = hole_point_to_line_dist(cone.Apex(), origin_grp, dir_grp);
+                        if (cdot > 0.995 && capex_dist <= std::max(0.05, 0.05 * R_grp)) {
+                            double t_apex = gp_Vec(origin_grp, cone.Apex()).Dot(dv_grp);
+                            bool inward_taper = ((t_apex - t_end) * out_sign > 1e-3) &&
+                                                std::isfinite(rh) &&
+                                                (rh <= R_grp + std::max(0.05, 0.02 * R_grp));
+                            if (inward_taper) {
+                                double t_far = (out_sign > 0.0) ? th : tl;
+                                gp_Pnt tip_pt = pt_on_axis(t_far);
+                                bool solid_behind_tip = true;
+                                if (solid_idx < solid_count) {
+                                    gp_Pnt probe_p(
+                                        tip_pt.X() + 2e-3 * out_v.X(),
+                                        tip_pt.Y() + 2e-3 * out_v.Y(),
+                                        tip_pt.Z() + 2e-3 * out_v.Z());
+                                    solid_behind_tip =
+                                        (hole_classify_pt(*solid_classifiers[solid_idx], probe_p, 1e-7) == TopAbs_IN);
+                                }
+                                if (solid_behind_tip) {
+                                    cone_caps.push_back(nbf);
+                                    if ((t_far - cone_apex_t) * out_sign > 0.0) {
+                                        cone_apex_t = t_far;
+                                    }
+                                    // Check for optional tiny flat truncation cap at the cone tip.
+                                    for (uint32_t hop2 : adj_faces[nbf]) {
+                                        if (wall_set.count(hop2) > 0) continue;
+                                        const TopoDS_Face& h2f = TopoDS::Face(face_map(static_cast<int>(hop2)));
+                                        BRepAdaptor_Surface h2s(h2f, Standard_True);
+                                        if (h2s.GetType() == GeomAbs_Plane) {
+                                            gp_Dir hn = planar_face_outward_normal(h2f, h2s);
+                                            if (gp_Vec(hn).Dot(in_v) > 0.995) {
+                                                double hrl, hrh, htl, hth;
+                                                hole_face_radial_and_axial_bounds(h2f, origin_grp, dir_grp, hrl, hrh, htl, hth);
+                                                if (hrh <= R_grp + 0.05 &&
+                                                    std::abs(0.5 * (htl + hth) - t_far) <= 1e-2) {
+                                                    cone_caps.push_back(hop2);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Outward chamfer/countersink at entry/exit.
+                                ea.has_end_blend = true;
+                            }
+                        }
+                    } else if (stype == GeomAbs_Torus) {
+                        all_nbs_clean_planar_open = false;
+                        gp_Torus tor = nbs.Torus();
+                        double tdot = std::abs(gp_Vec(tor.Axis().Direction()).Dot(dv_grp));
+                        double tdist = hole_point_to_line_dist(tor.Location(), origin_grp, dir_grp);
+                        if (tdot > 0.995 && tdist <= std::max(0.05, 0.05 * R_grp)) {
+                            double maj = tor.MajorRadius();
+                            double minr = tor.MinorRadius();
+                            bool is_inward_bottom_fillet =
+                                (maj < R_grp + 1e-3) &&
+                                (std::abs((maj + minr) - R_grp) <= std::max(0.05, 0.05 * R_grp));
+                            bool is_outward_entry_fillet =
+                                (maj > R_grp - 1e-3) &&
+                                (std::abs((maj - minr) - R_grp) <= std::max(0.05, 0.05 * R_grp));
+                            if (is_inward_bottom_fillet) {
+                                inward_torus_fids.push_back(nbf);
+                                // 1-hop across torus to find planar bottom floor.
+                                for (uint32_t hop2 : adj_faces[nbf]) {
+                                    if (wall_set.count(hop2) > 0) continue;
+                                    const TopoDS_Face& h2f = TopoDS::Face(face_map(static_cast<int>(hop2)));
+                                    BRepAdaptor_Surface h2s(h2f, Standard_True);
+                                    if (h2s.GetType() == GeomAbs_Plane) {
+                                        gp_Dir hn = planar_face_outward_normal(h2f, h2s);
+                                        if (gp_Vec(hn).Dot(in_v) > 0.995) {
+                                            double hrl, hrh, htl, hth;
+                                            hole_face_radial_and_axial_bounds(h2f, origin_grp, dir_grp, hrl, hrh, htl, hth);
+                                            double ft = gp_Vec(origin_grp, h2s.Plane().Location()).Dot(dv_grp);
+                                            if (hrh <= R_grp + 0.05 && (ft - t_end) * out_sign > 1e-3) {
+                                                bool solid_behind_floor = true;
+                                                if (solid_idx < solid_count) {
+                                                    gp_Pnt fp = pt_on_axis(ft);
+                                                    gp_Pnt probe_p(
+                                                        fp.X() + 2e-3 * out_v.X(),
+                                                        fp.Y() + 2e-3 * out_v.Y(),
+                                                        fp.Z() + 2e-3 * out_v.Z());
+                                                    solid_behind_floor =
+                                                        (hole_classify_pt(*solid_classifiers[solid_idx], probe_p, 1e-7) == TopAbs_IN);
+                                                }
+                                                if (solid_behind_floor) {
+                                                    if (std::find(torus_floor_fids.begin(), torus_floor_fids.end(), hop2) == torus_floor_fids.end()) {
+                                                        torus_floor_fids.push_back(hop2);
+                                                    }
+                                                    if ((ft - torus_floor_t) * out_sign > 0.0) {
+                                                        torus_floor_t = ft;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (is_outward_entry_fillet) {
+                                ea.has_end_blend = true;
+                            }
+                        }
+                    } else {
+                        all_nbs_clean_planar_open = false;
+                    }
+                } catch (const Standard_Failure&) {
+                    all_nbs_clean_planar_open = false;
+                }
+            }
+
+            // Collect additional split sphere/cone/torus patches connected to detected bottom faces.
+            if (!sphere_caps.empty()) {
+                ea.kind = EndCapKind::RoundedSphere;
+                ea.t_cap = sphere_apex_t;
+                ea.cap_face_ids = sphere_caps;
+            } else if (!inward_torus_fids.empty() && !torus_floor_fids.empty()) {
+                ea.kind = EndCapKind::FilletedFlat;
+                ea.t_cap = torus_floor_t;
+                ea.cap_face_ids = inward_torus_fids;
+                ea.cap_face_ids.insert(ea.cap_face_ids.end(), torus_floor_fids.begin(), torus_floor_fids.end());
+            } else if (!cone_caps.empty()) {
+                ea.kind = EndCapKind::Conical;
+                ea.t_cap = cone_apex_t;
+                ea.cap_face_ids = cone_caps;
+            } else if (!flat_caps.empty()) {
+                ea.kind = EndCapKind::Flat;
+                ea.t_cap = t_end;
+                ea.cap_face_ids = flat_caps;
+            } else if (solid_behind_end) {
+                ea.kind = EndCapKind::UnknownClosed;
+                ea.t_cap = t_end;
+            } else {
+                // Verify open end does not immediately hit a solid cap inside an entry blend.
+                bool stays_open = air_behind_end || (solid_idx >= solid_count);
+                if (stays_open) {
+                    ea.kind = EndCapKind::Open;
+                    ea.t_cap = t_end;
+                    ea.clean_planar_open = all_nbs_clean_planar_open && !ea.has_end_blend;
+                } else {
+                    ea.kind = EndCapKind::UnknownClosed;
+                    ea.t_cap = t_end;
+                }
+            }
+
+            std::sort(ea.cap_face_ids.begin(), ea.cap_face_ids.end());
+            ea.cap_face_ids.erase(std::unique(ea.cap_face_ids.begin(), ea.cap_face_ids.end()), ea.cap_face_ids.end());
+            return ea;
+        };
+
+        EndAnalysis low_end = analyze_end(t_min, gp_Dir(-dv_grp), low_adj_fids);
+        EndAnalysis high_end = analyze_end(t_max, dir_grp, high_adj_fids);
+
+        const bool has_stepped =
+            has_direct_stepped_cyl || low_end.has_stepped_coaxial || high_end.has_stepped_coaxial;
+
+        // 4. Determine exact HoleClassification, orientation, depth, remaining wall, and editability!
+        uint8_t cls_code = 5; // Uncertain
+        bool editable = false;
+        std::string blocked_reason;
+        gp_Pnt entry_pt = pt_on_axis(t_min);
+        gp_Pnt bottom_pt = pt_on_axis(t_max);
+        gp_Dir out_axis_dir = dir_grp;
+        double total_depth = cyl_depth;
+        std::vector<uint32_t> bottom_fids;
+        bool has_rem_wall = false;
+        double rem_wall_mm = 0.0;
+
+        const bool low_open = (low_end.kind == EndCapKind::Open);
+        const bool high_open = (high_end.kind == EndCapKind::Open);
+
+        // Compute provisional geometry/orientation even for Uncertain so callers see accurate f64 metrics.
+        if (low_open && !high_open) {
+            entry_pt = pt_on_axis(t_min);
+            bottom_pt = pt_on_axis(high_end.t_cap);
+            out_axis_dir = dir_grp;
+            total_depth = std::abs(high_end.t_cap - t_min);
+            bottom_fids = high_end.cap_face_ids;
+        } else if (!low_open && high_open) {
+            entry_pt = pt_on_axis(t_max);
+            bottom_pt = pt_on_axis(low_end.t_cap);
+            out_axis_dir = gp_Dir(-dv_grp);
+            total_depth = std::abs(t_max - low_end.t_cap);
+            bottom_fids = low_end.cap_face_ids;
+        } else {
+            entry_pt = pt_on_axis(t_min);
+            bottom_pt = pt_on_axis(t_max);
+            out_axis_dir = dir_grp;
+            total_depth = cyl_depth;
+            bottom_fids = low_end.cap_face_ids;
+            bottom_fids.insert(bottom_fids.end(), high_end.cap_face_ids.begin(), high_end.cap_face_ids.end());
+            std::sort(bottom_fids.begin(), bottom_fids.end());
+            bottom_fids.erase(std::unique(bottom_fids.begin(), bottom_fids.end()), bottom_fids.end());
+        }
+
+        // Measure remaining material wall behind any single closed blind bottom.
+        if ((low_open != high_open) && solid_idx < solid_count) {
+            std::set<uint32_t> excl(wall_fids.begin(), wall_fids.end());
+            excl.insert(bottom_fids.begin(), bottom_fids.end());
+            has_rem_wall = hole_measure_remaining_wall(
+                TopoDS::Solid(solid_map(static_cast<int>(solid_idx) + 1)),
+                face_map,
+                excl,
+                *solid_classifiers[solid_idx],
+                bottom_pt,
+                out_axis_dir,
+                solid_bbox_diag[solid_idx],
+                rem_wall_mm);
+        }
+
+        // Check structural & geometric ambiguity conditions (fail-closed -> Uncertain!).
+        if (solid_count != 1 || solid_idx >= solid_count) {
+            cls_code = 5;
+            editable = false;
+            blocked_reason =
+                "Mehrkoerper-Bauteil (solid_count=" + std::to_string(solid_count) +
+                ") oder offene Schale — eindeutige Bohrungszuordnung blockiert";
+        } else if (!brep_valid || open_shell_count > 0 || group_non_manifold) {
+            cls_code = 5;
+            editable = false;
+            blocked_reason =
+                "Ungueltige, offene oder nicht-mannigfaltige B-Rep-Topologie erkannt";
+        } else if (coverage_deg < 355.0) {
+            cls_code = 5;
+            editable = false;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(1)
+                << "Teilzylinder oder unterbrochene Wand (" << coverage_deg
+                << "° < 355° volle Umfangsabdeckung)";
+            blocked_reason = oss.str();
+        } else if (has_stepped) {
+            cls_code = 5;
+            editable = false;
+            blocked_reason =
+                "Gestufte oder achsversetzte koaxiale Bohrung (Stufenbohrung/Senkung/Versatz)";
+        } else if (has_cross_hole_intersection) {
+            cls_code = 5;
+            editable = false;
+            blocked_reason =
+                "Quergebohrte oder seitlich verschnittene Bohrungswand";
+        } else if (low_open && high_open) {
+            cls_code = 0; // Through
+            if (low_end.clean_planar_open && high_end.clean_planar_open) {
+                editable = true;
+            } else if (low_end.has_end_blend || high_end.has_end_blend) {
+                editable = false;
+                blocked_reason =
+                    "Durchgangsbohrung besitzt Kantenverrundung oder Fase am Eintritt/Austritt";
+            } else {
+                editable = false;
+                blocked_reason =
+                    "Durchgangsbohrung endet an gekruemmter oder schraeger Flaeche";
+            }
+        } else if (!low_open && !high_open) {
+            cls_code = 5;
+            editable = false;
+            blocked_reason = "Beidseitig geschlossene innere Kavitaet";
+        } else {
+            // Exactly 1 end open, 1 end closed!
+            const EndAnalysis& closed_end = low_open ? high_end : low_end;
+            const EndAnalysis& open_end = low_open ? low_end : high_end;
+            switch (closed_end.kind) {
+                case EndCapKind::Flat:
+                    cls_code = 1; // BlindFlat
+                    if (open_end.clean_planar_open && bottom_fids.size() == 1) {
+                        editable = true;
+                    } else if (open_end.has_end_blend) {
+                        editable = false;
+                        blocked_reason =
+                            "Sackloch besitzt Kantenverrundung oder Fase am Eintritt";
+                    } else {
+                        editable = false;
+                        blocked_reason =
+                            "Sackloch-Eintritt oder Bodenflaeche nicht eindeutig planar orthogonal";
+                    }
+                    break;
+                case EndCapKind::Conical:
+                    cls_code = 2; // BlindConical
+                    editable = false;
+                    blocked_reason =
+                        "Konischer Bohrerspitzen-Boden wird derzeit nicht direkt bearbeitet (E_UNSUPPORTED)";
+                    break;
+                case EndCapKind::RoundedSphere:
+                    cls_code = 3; // BlindRoundedSphere
+                    editable = false;
+                    blocked_reason =
+                        "Kugeliger Rundboden (GeomAbs_Sphere) wird derzeit nicht direkt bearbeitet (E_UNSUPPORTED)";
+                    break;
+                case EndCapKind::FilletedFlat:
+                    cls_code = 4; // BlindFilletedFlat
+                    editable = false;
+                    blocked_reason =
+                        "Bodenverrundetes Sackloch (GeomAbs_Torus + Boden) wird derzeit nicht direkt bearbeitet (E_UNSUPPORTED)";
+                    break;
+                default:
+                    cls_code = 5; // Uncertain
+                    editable = false;
+                    blocked_reason =
+                        "Unbekannte oder nicht-analytische Bohrungsbodenform";
+                    break;
+            }
+        }
+
+        std::vector<uint32_t> all_fids = wall_fids;
+        all_fids.insert(all_fids.end(), bottom_fids.begin(), bottom_fids.end());
+        std::sort(all_fids.begin(), all_fids.end());
+        all_fids.erase(std::unique(all_fids.begin(), all_fids.end()), all_fids.end());
+
+        gp_Pnt axis_mid_out(
+            0.5 * (entry_pt.X() + bottom_pt.X()),
+            0.5 * (entry_pt.Y() + bottom_pt.Y()),
+            0.5 * (entry_pt.Z() + bottom_pt.Z()));
+
+        BrepHoleFfi out{};
+        out.classification = cls_code;
+        for (uint32_t f : wall_fids) out.wall_face_ids.push_back(f);
+        for (uint32_t f : bottom_fids) out.bottom_face_ids.push_back(f);
+        for (uint32_t f : all_fids) out.all_face_ids.push_back(f);
+        out.radius_mm = R_grp;
+        out.diameter_mm = 2.0 * R_grp;
+        out.depth_mm = total_depth;
+        out.cyl_depth_mm = cyl_depth;
+        out.axis_origin_x = axis_mid_out.X();
+        out.axis_origin_y = axis_mid_out.Y();
+        out.axis_origin_z = axis_mid_out.Z();
+        out.axis_dir_x = out_axis_dir.X();
+        out.axis_dir_y = out_axis_dir.Y();
+        out.axis_dir_z = out_axis_dir.Z();
+        out.entry_x = entry_pt.X();
+        out.entry_y = entry_pt.Y();
+        out.entry_z = entry_pt.Z();
+        out.bottom_x = bottom_pt.X();
+        out.bottom_y = bottom_pt.Y();
+        out.bottom_z = bottom_pt.Z();
+        out.coverage_deg = coverage_deg;
+        out.solid_index = solid_idx;
+        out.solid_count = solid_count;
+        out.has_remaining_wall = has_rem_wall;
+        out.remaining_wall_mm = rem_wall_mm;
+        out.editable = editable;
+        out.edit_blocked_reason = rust::String::lossy(blocked_reason);
+        results.push_back(std::move(out));
+    }
+
+    return results;
+}
+
+rust::Vec<BrepHoleFfi> analyze_brep_holes_f64(const ShapeHandle& shape) {
+    try {
+        if (occt_is_cancelled()) {
+            return rust::Vec<BrepHoleFfi>();
+        }
+        OcctScopedLock lock(g_occt_kernel_mutex, "AnalyzeBrepHolesF64");
+        if (occt_is_cancelled() || shape.shape.IsNull()) {
+            return rust::Vec<BrepHoleFfi>();
+        }
+        return analyze_brep_holes_f64_unlocked(shape.shape);
+    } catch (...) {
+        return rust::Vec<BrepHoleFfi>();
+    }
+}
+
+static double compute_shape_volume_accurate_f64(const TopoDS_Shape& s) {
+    Bnd_Box v_bbox;
+    BRepBndLib::AddOptimal(s, v_bbox, Standard_False, Standard_False);
+    if (v_bbox.IsVoid()) {
+        BRepBndLib::Add(s, v_bbox);
+    }
+    gp_Pnt ref_pt(0.0, 0.0, 0.0);
+    if (!v_bbox.IsVoid()) {
+        double bx0 = 0.0, by0 = 0.0, bz0 = 0.0, bx1 = 0.0, by1 = 0.0, bz1 = 0.0;
+        v_bbox.Get(bx0, by0, bz0, bx1, by1, bz1);
+        double cx = 0.5 * (bx0 + bx1);
+        double cy = 0.5 * (by0 + by1);
+        double cz = 0.5 * (bz0 + bz1);
+        if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+            ref_pt = gp_Pnt(cx, cy, cz);
+        }
+    }
+    GProp_GProps vprops;
+    compute_volume_props_accurate(s, vprops, ref_pt, false, false);
+    return std::isfinite(vprops.Mass()) ? std::abs(vprops.Mass()) : 0.0;
+}
+
+static void compose_two_step_face_history(
+    uint32_t orig_face_count,
+    const ShapeHandle& step1,
+    const ShapeHandle& step2,
+    ShapeHandle& out) {
+    std::map<uint32_t, std::vector<uint32_t>> mid_to_orig;
+    for (const auto& h : step1.face_history) {
+        if (h.role == 7 && h.source_id >= 1 && h.source_id <= orig_face_count) {
+            auto& v = mid_to_orig[h.out_face_id];
+            if (std::find(v.begin(), v.end(), h.source_id) == v.end()) {
+                v.push_back(h.source_id);
+            }
+        }
+    }
+    std::vector<FaceHistoryRecordCpp> composed;
+    std::map<uint32_t, uint32_t> split_counters;
+    std::set<uint32_t> survived_orig;
+    for (const auto& h : step2.face_history) {
+        if (h.role == 7) {
+            auto it = mid_to_orig.find(h.source_id);
+            if (it != mid_to_orig.end() && !it->second.empty()) {
+                for (uint32_t orig_id : it->second) {
+                    uint32_t sp = split_counters[orig_id]++;
+                    composed.push_back({h.out_face_id, 7, orig_id, sp});
+                    survived_orig.insert(orig_id);
+                }
+                continue;
+            }
+        }
+        composed.push_back({h.out_face_id, 8, h.source_id, h.split_index});
+    }
+    std::vector<uint32_t> deleted_a;
+    for (uint32_t fid = 1; fid <= orig_face_count; ++fid) {
+        if (survived_orig.count(fid) == 0) {
+            deleted_a.push_back(fid);
+        }
+    }
+    out.face_history = std::move(composed);
+    out.deleted_a_faces = std::move(deleted_a);
+    out.deleted_b_faces.clear();
+}
+
+static void remap_edited_hole_face_history(
+    ShapeHandle& res,
+    const std::vector<uint32_t>& orig_wall_ids,
+    const std::vector<uint32_t>& orig_bottom_ids,
+    const BrepHoleFfi& post_hole) {
+    if (orig_wall_ids.empty()) {
+        return;
+    }
+    std::set<uint32_t> post_walls(post_hole.wall_face_ids.begin(), post_hole.wall_face_ids.end());
+    std::set<uint32_t> post_bottoms(post_hole.bottom_face_ids.begin(), post_hole.bottom_face_ids.end());
+
+    const uint32_t anchor_wall = orig_wall_ids[0];
+    uint32_t wall_split = 0;
+    for (const auto& h : res.face_history) {
+        if (h.role == 7 && h.source_id == anchor_wall) {
+            wall_split = std::max(wall_split, h.split_index + 1);
+        }
+    }
+    bool remapped_wall = false;
+    for (auto& h : res.face_history) {
+        if (h.role != 7 && post_walls.count(h.out_face_id) > 0) {
+            h.role = 7;
+            h.source_id = anchor_wall;
+            h.split_index = wall_split++;
+            remapped_wall = true;
+        }
+    }
+    if (remapped_wall) {
+        res.deleted_a_faces.erase(
+            std::remove(res.deleted_a_faces.begin(), res.deleted_a_faces.end(), anchor_wall),
+            res.deleted_a_faces.end());
+    }
+
+    if (!orig_bottom_ids.empty() && !post_bottoms.empty()) {
+        const uint32_t anchor_bot = orig_bottom_ids[0];
+        uint32_t bot_split = 0;
+        for (const auto& h : res.face_history) {
+            if (h.role == 7 && h.source_id == anchor_bot) {
+                bot_split = std::max(bot_split, h.split_index + 1);
+            }
+        }
+        bool remapped_bot = false;
+        for (auto& h : res.face_history) {
+            if (h.role != 7 && post_bottoms.count(h.out_face_id) > 0) {
+                h.role = 7;
+                h.source_id = anchor_bot;
+                h.split_index = bot_split++;
+                remapped_bot = true;
+            }
+        }
+        if (remapped_bot) {
+            res.deleted_a_faces.erase(
+                std::remove(res.deleted_a_faces.begin(), res.deleted_a_faces.end(), anchor_bot),
+                res.deleted_a_faces.end());
+        }
+    }
+}
+
+std::unique_ptr<ShapeHandle> edit_recognized_hole_shape(
+    const ShapeHandle& shape,
+    uint8_t expected_classification,
+    rust::Slice<const uint32_t> wall_face_ids,
+    rust::Slice<const uint32_t> bottom_face_ids,
+    double exp_entry_x, double exp_entry_y, double exp_entry_z,
+    double exp_ax_x, double exp_ax_y, double exp_ax_z,
+    double exp_diameter_mm,
+    double exp_depth_mm,
+    uint8_t edit_kind,
+    bool has_target_diameter, double target_diameter_mm,
+    bool has_target_depth, double target_depth_mm,
+    RecognizedHoleEditFfiResult& report) {
+    OcctScopedLock lock(g_occt_kernel_mutex, "EditRecognizedHole");
+    if (occt_is_cancelled()) {
+        throw std::runtime_error("E_CANCELLED|EditRecognizedHole abgebrochen");
+    }
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|EditRecognizedHole: Quellgeometrie ist leer");
+    }
+
+    // 1. Validate classification & inputs fail-closed BEFORE inspecting/mutating geometry.
+    if (expected_classification != 0 && expected_classification != 1) {
+        throw std::runtime_error(
+            "E_UNSUPPORTED|Nicht unterstuetzte Bohrungsgeometrie (E_UNSUPPORTED): "
+            "Nur Durchgangsbohrungen (Through) und flache Sackloecher (BlindFlat) werden direkt bearbeitet");
+    }
+    if (edit_kind > 2) {
+        throw std::runtime_error("E_INVALID_INPUT|Ungueltiger Bearbeitungsmodus (edit_kind)");
+    }
+    if (expected_classification == 0 && (edit_kind == 0 || edit_kind == 2 || has_target_depth)) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Tiefenaenderung auf einer Durchgangsbohrung ist nicht zulaessig (fail-closed)");
+    }
+    const bool wants_dia = (edit_kind == 1 || edit_kind == 2);
+    const bool wants_depth = (edit_kind == 0 || edit_kind == 2);
+    if (wants_dia && (!has_target_diameter || !std::isfinite(target_diameter_mm) ||
+                      target_diameter_mm <= 0.1 || target_diameter_mm > 1e5)) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Zieldurchmesser muss endlich und > 0,1 mm (<= 100000 mm) sein");
+    }
+    if (wants_depth && (!has_target_depth || !std::isfinite(target_depth_mm) ||
+                        target_depth_mm <= 0.1 || target_depth_mm > 1e5)) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Zieltiefe muss endlich und > 0,1 mm (<= 100000 mm) sein");
+    }
+    if (!std::isfinite(exp_entry_x) || !std::isfinite(exp_entry_y) || !std::isfinite(exp_entry_z) ||
+        !std::isfinite(exp_ax_x) || !std::isfinite(exp_ax_y) || !std::isfinite(exp_ax_z) ||
+        !std::isfinite(exp_diameter_mm) || !std::isfinite(exp_depth_mm)) {
+        throw std::runtime_error("E_INVALID_INPUT|Erwartete Bohrungs-Referenzwerte muessen endlich sein");
+    }
+    if (wall_face_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|Mindestens eine Bohrungswand-Flaechen-ID erforderlich");
+    }
+
+    std::vector<uint32_t> req_walls(wall_face_ids.begin(), wall_face_ids.end());
+    std::vector<uint32_t> req_bottoms(bottom_face_ids.begin(), bottom_face_ids.end());
+    for (uint32_t fid : req_walls) {
+        if (fid == 0) {
+            throw std::runtime_error("E_INVALID_INPUT|Ungueltige Wand-Flaechen-ID #0");
+        }
+    }
+    for (uint32_t fid : req_bottoms) {
+        if (fid == 0) {
+            throw std::runtime_error("E_INVALID_INPUT|Ungueltige Boden-Flaechen-ID #0");
+        }
+    }
+    std::sort(req_walls.begin(), req_walls.end());
+    if (std::adjacent_find(req_walls.begin(), req_walls.end()) != req_walls.end()) {
+        throw std::runtime_error("E_INVALID_INPUT|Doppelte Wand-Flaechen-ID in Bohrungsreferenz");
+    }
+    std::sort(req_bottoms.begin(), req_bottoms.end());
+    if (std::adjacent_find(req_bottoms.begin(), req_bottoms.end()) != req_bottoms.end()) {
+        throw std::runtime_error("E_INVALID_INPUT|Doppelte Boden-Flaechen-ID in Bohrungsreferenz");
+    }
+    if (expected_classification == 1 && req_bottoms.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|Flaches Sackloch (BlindFlat) erfordert eine Bodenflaechen-ID");
+    }
+    if (expected_classification == 0 && !req_bottoms.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|Durchgangsbohrung (Through) darf keine Bodenflaechen-IDs enthalten");
+    }
+
+    try {
+        // 2. Pre-op whole-shape topology audit: single valid watertight solid required!
+        TopTools_IndexedMapOfShape solids, shells, orig_faces;
+        TopExp::MapShapes(shape.shape, TopAbs_SOLID, solids);
+        TopExp::MapShapes(shape.shape, TopAbs_SHELL, shells);
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, orig_faces);
+        const uint32_t orig_face_count = safe_map_extent(orig_faces);
+        if (solids.Extent() != 1) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Mehrkoerper- oder Nicht-Volumen-Bauteil (solid_count=" +
+                std::to_string(solids.Extent()) + ") — direkte Bohrungsbearbeitung abgelehnt (fail-closed)");
+        }
+        uint32_t open_shells = 0;
+        for (int i = 1; i <= shells.Extent(); ++i) {
+            if (!BRep_Tool::IsClosed(shells(i))) {
+                ++open_shells;
+            }
+        }
+        if (open_shells > 0 || !BRepCheck_Analyzer(shape.shape, Standard_True).IsValid()) {
+            throw std::runtime_error(
+                "E_INVALID_SHAPE|Quell-B-Rep ist nicht gueltig oder nicht wasserdicht (fail-closed)");
+        }
+        const double vol_before = compute_shape_volume_accurate_f64(shape.shape);
+        if (!std::isfinite(vol_before) || vol_before <= 1e-6) {
+            throw std::runtime_error("E_ZERO_VOLUME|Quell-B-Rep besitzt kein positives Volumen");
+        }
+
+        // 3. Re-analyze live B-Rep in f64 and bind strictly to the exact target hole!
+        rust::Vec<BrepHoleFfi> live_holes = analyze_brep_holes_f64_unlocked(shape.shape);
+        const BrepHoleFfi* target = nullptr;
+        for (const auto& h : live_holes) {
+            std::vector<uint32_t> hw(h.wall_face_ids.begin(), h.wall_face_ids.end());
+            std::sort(hw.begin(), hw.end());
+            if (hw == req_walls) {
+                target = &h;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            // Check if any requested wall face belongs to an unsupported/uncertain hole -> E_UNSUPPORTED!
+            for (const auto& h : live_holes) {
+                for (uint32_t wf : req_walls) {
+                    if (std::find(h.wall_face_ids.begin(), h.wall_face_ids.end(), wf) != h.wall_face_ids.end()) {
+                        if (h.classification != 0 && h.classification != 1) {
+                            throw std::runtime_error(
+                                "E_UNSUPPORTED|Nicht unterstuetzte Bohrungsgeometrie (E_UNSUPPORTED): " +
+                                std::string(h.edit_blocked_reason.data(), h.edit_blocked_reason.size()));
+                        }
+                    }
+                }
+            }
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Referenzierte Bohrungswand-Flaechen entsprechen keiner vollstaendigen Live-B-Rep-Bohrung (fail-closed)");
+        }
+        if (target->classification != 0 && target->classification != 1) {
+            throw std::runtime_error(
+                "E_UNSUPPORTED|Nicht unterstuetzte Bohrungsgeometrie (E_UNSUPPORTED): " +
+                std::string(target->edit_blocked_reason.data(), target->edit_blocked_reason.size()));
+        }
+        if (!target->editable) {
+            throw std::runtime_error(
+                "E_UNSUPPORTED|Bohrung fuer direkte Bearbeitung gesperrt (E_UNSUPPORTED): " +
+                std::string(target->edit_blocked_reason.data(), target->edit_blocked_reason.size()));
+        }
+        if (target->classification != expected_classification) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Bohrungsklassifikation im Live-B-Rep hat sich geaendert (fail-closed)");
+        }
+        std::vector<uint32_t> live_bottoms(target->bottom_face_ids.begin(), target->bottom_face_ids.end());
+        std::sort(live_bottoms.begin(), live_bottoms.end());
+        if (live_bottoms != req_bottoms) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Bodenflaechen-Referenz stimmt nicht mit Live-B-Rep ueberein (fail-closed)");
+        }
+
+        // 4. Strict geometric drift check against expected f64 entry / axis / diameter / depth.
+        gp_Pnt live_entry(target->entry_x, target->entry_y, target->entry_z);
+        gp_Pnt live_bottom(target->bottom_x, target->bottom_y, target->bottom_z);
+        gp_Dir live_dir(target->axis_dir_x, target->axis_dir_y, target->axis_dir_z);
+        gp_Pnt exp_entry(exp_entry_x, exp_entry_y, exp_entry_z);
+        gp_Vec exp_ax_v(exp_ax_x, exp_ax_y, exp_ax_z);
+        if (exp_ax_v.Magnitude() < 1e-9) {
+            throw std::runtime_error("E_INVALID_INPUT|Erwarteter Achsvektor ist Nullvektor");
+        }
+        gp_Dir exp_dir(exp_ax_v);
+        double dot_ax = gp_Vec(live_dir).Dot(gp_Vec(exp_dir));
+        bool dir_ok = (expected_classification == 1)
+            ? (dot_ax >= 1.0 - 1e-5)
+            : (std::abs(dot_ax) >= 1.0 - 1e-5);
+        double entry_drift = (expected_classification == 1)
+            ? live_entry.Distance(exp_entry)
+            : std::min(live_entry.Distance(exp_entry), live_bottom.Distance(exp_entry));
+        if (!dir_ok || entry_drift > 1e-2 ||
+            std::abs(target->diameter_mm - exp_diameter_mm) > 1e-2 ||
+            std::abs(target->depth_mm - exp_depth_mm) > 1e-2) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Geometrie-Drift erkannt: Live-B-Rep weicht von erwarteter Bohrungsachse/-durchmesser/-tiefe ab (fail-closed)");
+        }
+
+        const double r_old = target->radius_mm;
+        const double d_old = target->depth_mm;
+        const double r_new = wants_dia ? (0.5 * target_diameter_mm) : r_old;
+        const double d_new = wants_depth ? target_depth_mm : d_old;
+        const bool dia_changed = (std::abs(r_new - r_old) >= 1e-4);
+        const bool depth_changed = (std::abs(d_new - d_old) >= 1e-4);
+        if (!dia_changed && !depth_changed) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Keine Aenderung erkannt (No-op: Zielwerte entsprechen aktueller Bohrung)");
+        }
+
+        // 5. Floating-origin local frame for large world coordinates (> 1 m from origin):
+        //    Run BOTH SolidClassifier probes AND OCCT booleans centered at (0, 0, 0) so oblique
+        //    3D geometry at 250 m / 750 m retains full 53-bit IEEE-754 mantissa precision!
+        const bool use_floating_origin = (live_entry.XYZ().Modulus() > 1e3);
+        TopoDS_Shape work_shape = shape.shape;
+        gp_Pnt work_entry = live_entry;
+        gp_Pnt work_bottom = live_bottom;
+        std::vector<uint32_t> local_to_orig_fid;
+        if (use_floating_origin) {
+            gp_Trsf to_local;
+            to_local.SetTranslation(live_entry, gp_Pnt(0.0, 0.0, 0.0));
+            BRepBuilderAPI_Transform xf_in(shape.shape, to_local, Standard_True);
+            if (xf_in.IsDone() && !xf_in.Shape().IsNull()) {
+                work_shape = xf_in.Shape();
+                work_entry = gp_Pnt(0.0, 0.0, 0.0);
+                work_bottom = live_bottom.Transformed(to_local);
+                TopTools_IndexedMapOfShape local_faces;
+                TopExp::MapShapes(work_shape, TopAbs_FACE, local_faces);
+                local_to_orig_fid.assign(static_cast<size_t>(local_faces.Extent()) + 1, 0);
+                for (int fi = 1; fi <= orig_faces.Extent(); ++fi) {
+                    try {
+                        TopoDS_Shape mf = xf_in.ModifiedShape(orig_faces(fi));
+                        int lidx = local_faces.FindIndex(mf);
+                        if (lidx >= 1 && lidx <= local_faces.Extent()) {
+                            local_to_orig_fid[static_cast<size_t>(lidx)] = static_cast<uint32_t>(fi);
+                        }
+                    } catch (const Standard_Failure&) {
+                    }
+                }
+            }
+        }
+        const uint32_t work_face_count = use_floating_origin && !local_to_orig_fid.empty()
+            ? static_cast<uint32_t>(local_to_orig_fid.size() - 1)
+            : orig_face_count;
+
+        // Strict pre-op breakthrough & collision guards via SolidClassifier in local frame!
+        TopTools_IndexedMapOfShape work_solids;
+        TopExp::MapShapes(work_shape, TopAbs_SOLID, work_solids);
+        const TopoDS_Solid& sol =
+            (work_solids.Extent() == 1) ? TopoDS::Solid(work_solids(1)) : TopoDS::Solid(solids(1));
+        BRepClass3d_SolidClassifier cls(sol);
+        gp_Dir x_dir, y_dir;
+        hole_orthonormal_basis(live_dir, x_dir, y_dir);
+        const gp_Vec ax_v(live_dir);
+        const gp_Vec xv(x_dir);
+        const gp_Vec yv(y_dir);
+
+        auto cyl_pt = [&](double r, double ang, double s) -> gp_Pnt {
+            double ca = std::cos(ang);
+            double sa = std::sin(ang);
+            return gp_Pnt(
+                work_entry.X() + r * (ca * xv.X() + sa * yv.X()) + s * ax_v.X(),
+                work_entry.Y() + r * (ca * xv.Y() + sa * yv.Y()) + s * ax_v.Y(),
+                work_entry.Z() + r * (ca * xv.Z() + sa * yv.Z()) + s * ax_v.Z());
+        };
+
+        // Ensure existing hole interior is genuinely void (no coaxial internal pin/island).
+        for (int k = 1; k <= 3; ++k) {
+            double s = d_old * (static_cast<double>(k) / 4.0);
+            if (hole_classify_pt(cls, cyl_pt(0.0, 0.0, s), 1e-7) != TopAbs_OUT) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|Bohrungsinnenraum ist nicht frei (internes Hindernis erkannt, fail-closed)");
+            }
+        }
+
+        constexpr double kMinSafetyMargin = 1e-2; // 10 um minimum intact wall/web margin!
+
+        // 5a. Blind depth increase breakthrough check (web & full disk behind new bottom!).
+        if (expected_classification == 1 && d_new > d_old + 1e-6) {
+            if (!target->has_remaining_wall ||
+                (d_new - d_old) >= (target->remaining_wall_mm - kMinSafetyMargin)) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|Tiefenerhoehung wuerde Restwand/Materialsteg oder gegenueberliegende Bohrung durchbrechen (fail-closed)");
+            }
+            const double r_check = std::max(r_old, r_new);
+            const double r_rings[4] = {0.0, 0.5 * r_check, std::max(0.0, r_check - 1e-3), r_check + kMinSafetyMargin};
+            const int n_s = 6;
+            for (int is = 0; is < n_s; ++is) {
+                double s = (d_old + 2e-3) +
+                           (static_cast<double>(is) / static_cast<double>(n_s - 1)) *
+                               ((d_new + kMinSafetyMargin) - (d_old + 2e-3));
+                for (double rr : r_rings) {
+                    int n_ang = (rr < 1e-9) ? 1 : 16;
+                    for (int ia = 0; ia < n_ang; ++ia) {
+                        double ang = static_cast<double>(ia) * (2.0 * M_PI / n_ang);
+                        if (hole_classify_pt(cls, cyl_pt(rr, ang, s), 1e-7) != TopAbs_IN) {
+                            throw std::runtime_error(
+                                "E_INVALID_INPUT|Tiefenerhoehung durchbricht Materialsteg, Aussenwand oder Nachbarkavitaet (fail-closed)");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. Diameter increase outer-wall / neighbor-cavity breakthrough check!
+        if (r_new > r_old + 1e-6) {
+            const double s_top = (expected_classification == 1) ? d_new : d_old;
+            const double s_lo = std::min(1e-2, 0.05 * s_top);
+            const double s_hi = std::max(s_lo, s_top - std::min(1e-2, 0.05 * s_top));
+            const double dr = r_new - r_old;
+            const double r_rings[4] = {
+                r_old + std::min(2e-3, 0.25 * dr),
+                r_old + 0.5 * dr,
+                r_new - std::min(1e-3, 0.1 * dr),
+                r_new + kMinSafetyMargin};
+            constexpr int kNS = 9;
+            constexpr int kNAng = 24;
+            for (int is = 0; is < kNS; ++is) {
+                double s = s_lo + (static_cast<double>(is) / static_cast<double>(kNS - 1)) * (s_hi - s_lo);
+                for (double rr : r_rings) {
+                    for (int ia = 0; ia < kNAng; ++ia) {
+                        double ang = static_cast<double>(ia) * (2.0 * M_PI / kNAng);
+                        if (hole_classify_pt(cls, cyl_pt(rr, ang, s), 1e-7) != TopAbs_IN) {
+                            throw std::runtime_error(
+                                "E_INVALID_INPUT|Durchmessererhoehung durchbricht Aussenwand oder Nachbarkavitaet (fail-closed)");
+                        }
+                    }
+                }
+            }
+            // Check widened entry (and exit for Through) opens cleanly into free air (not stepping into a taller boss!).
+            for (int ia = 0; ia < kNAng; ++ia) {
+                double ang = static_cast<double>(ia) * (2.0 * M_PI / kNAng);
+                if (hole_classify_pt(cls, cyl_pt(r_new + kMinSafetyMargin, ang, -kMinSafetyMargin), 1e-7) != TopAbs_OUT) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|Erweiterter Bohrungseintritt kollidiert mit angrenzender Stufe/Geometrie (fail-closed)");
+                }
+                if (expected_classification == 0) {
+                    if (hole_classify_pt(cls, cyl_pt(r_new + kMinSafetyMargin, ang, d_old + kMinSafetyMargin), 1e-7) != TopAbs_OUT) {
+                        throw std::runtime_error(
+                            "E_INVALID_INPUT|Erweiterter Bohrungsaustritt kollidiert mit angrenzender Stufe/Geometrie (fail-closed)");
+                    }
+                }
+            }
+        }
+
+        // Helpers for safe overlap/clearance distances into existing solid or open air.
+        auto safe_radial_overlap = [&](double s_lo, double s_hi) -> double {
+            const double cands[4] = {0.05, 0.02, 0.005, 0.001};
+            for (double c : cands) {
+                if (c > 0.1 * r_old) continue;
+                bool ok = true;
+                for (int is = 0; is < 3 && ok; ++is) {
+                    double frac = 0.1 + 0.4 * static_cast<double>(is);
+                    double s = s_lo + frac * (s_hi - s_lo);
+                    for (int ia = 0; ia < 16; ++ia) {
+                        double ang = static_cast<double>(ia) * (2.0 * M_PI / 16.0);
+                        if (hole_classify_pt(cls, cyl_pt(r_old + 1.5 * c, ang, s), 1e-7) != TopAbs_IN) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) return c;
+            }
+            return 0.0;
+        };
+
+        auto safe_axial_overlap_behind = [&](double r_max_plug) -> double {
+            if (!target->has_remaining_wall || target->remaining_wall_mm <= 4e-3) {
+                return 0.0;
+            }
+            const double cap = 0.25 * target->remaining_wall_mm;
+            const double cands[4] = {0.05, 0.02, 0.005, 0.001};
+            for (double c : cands) {
+                if (c > cap) continue;
+                bool ok = (hole_classify_pt(cls, cyl_pt(0.0, 0.0, d_old + 1.5 * c), 1e-7) == TopAbs_IN);
+                for (int ia = 0; ia < 12 && ok; ++ia) {
+                    double ang = static_cast<double>(ia) * (2.0 * M_PI / 12.0);
+                    if (hole_classify_pt(cls, cyl_pt(r_max_plug, ang, d_old + 1.5 * c), 1e-7) != TopAbs_IN) {
+                        ok = false;
+                    }
+                }
+                if (ok) return c;
+            }
+            return 0.0;
+        };
+
+        auto safe_air_margin = [&](double s_base, double sign_out, double r_chk) -> double {
+            const double cands[4] = {0.5, 0.2, 0.05, 0.01};
+            for (double c : cands) {
+                bool ok = true;
+                for (double mult : {0.5, 1.0, 1.5}) {
+                    double s = s_base + sign_out * (c * mult);
+                    if (hole_classify_pt(cls, cyl_pt(0.0, 0.0, s), 1e-7) != TopAbs_OUT) {
+                        ok = false;
+                        break;
+                    }
+                    for (int ia = 0; ia < 12 && ok; ++ia) {
+                        double ang = static_cast<double>(ia) * (2.0 * M_PI / 12.0);
+                        if (hole_classify_pt(cls, cyl_pt(r_chk, ang, s), 1e-7) != TopAbs_OUT) {
+                            ok = false;
+                        }
+                    }
+                }
+                if (ok) return c;
+            }
+            return 1e-3;
+        };
+
+        auto make_cyl_span = [&](double rad, double s_start, double s_end) -> TopoDS_Shape {
+            gp_Pnt p0(
+                work_entry.X() + s_start * ax_v.X(),
+                work_entry.Y() + s_start * ax_v.Y(),
+                work_entry.Z() + s_start * ax_v.Z());
+            double h = s_end - s_start;
+            if (!std::isfinite(h) || h <= 1e-5 || !std::isfinite(rad) || rad <= 1e-5) {
+                throw std::runtime_error("E_OPERATION_FAILED|Ungueltige Hilfszylinder-Abmessungen");
+            }
+            BRepPrimAPI_MakeCylinder mk(gp_Ax2(p0, live_dir), rad, h);
+            mk.Build();
+            if (!mk.IsDone() || mk.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeCylinder fehlgeschlagen");
+            }
+            return mk.Shape();
+        };
+
+        // Anchors the cylinder's base cap at the exact 0-ULP bottom point `s_end` pointing back
+        // along `-live_dir` so large-coordinate oblique blind cuts never suffer ULP plane drift
+        // from subtracting `eps_air_entry` and adding it back.
+        auto make_cyl_anchored_bottom = [&](double rad, double s_start, double s_end) -> TopoDS_Shape {
+            gp_Pnt p_end = (!depth_changed && std::abs(s_end - d_old) < 1e-9)
+                ? work_bottom
+                : gp_Pnt(
+                      work_entry.X() + s_end * ax_v.X(),
+                      work_entry.Y() + s_end * ax_v.Y(),
+                      work_entry.Z() + s_end * ax_v.Z());
+            double h = s_end - s_start;
+            if (!std::isfinite(h) || h <= 1e-5 || !std::isfinite(rad) || rad <= 1e-5) {
+                throw std::runtime_error("E_OPERATION_FAILED|Ungueltige Hilfszylinder-Abmessungen");
+            }
+            BRepPrimAPI_MakeCylinder mk(gp_Ax2(p_end, gp_Dir(-ax_v)), rad, h);
+            mk.Build();
+            if (!mk.IsDone() || mk.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeCylinder fehlgeschlagen");
+            }
+            return mk.Shape();
+        };
+
+        // 6. Execute exact local B-Rep operation for each proven case!
+        std::unique_ptr<ShapeHandle> result;
+        const double eps_air_entry = safe_air_margin(0.0, -1.0, std::max(r_old, r_new));
+
+        if (expected_classification == 0) {
+            // THROUGH HOLE (1-face OR multi-face split cylinder!): diameter edit only.
+            const double eps_air_exit = safe_air_margin(d_old, +1.0, std::max(r_old, r_new));
+            if (r_new > r_old) {
+                // Enlarge through-bore: single clean cut swallowing all split wall faces.
+                TopoDS_Shape cutter = make_cyl_span(r_new, -eps_air_entry, d_old + eps_air_exit);
+                result = run_boolean_with_healing<BRepAlgoAPI_Cut>(work_shape, cutter, "EditThroughHoleEnlarge");
+            } else {
+                // Shrink through-bore: fuse annular sleeve flush with entry & exit planes [0, d_old].
+                double eps_r = safe_radial_overlap(0.0, d_old);
+                TopoDS_Shape sleeve = build_axial_annular_solid(
+                    work_entry, live_dir, x_dir, y_dir,
+                    r_new, r_old + eps_r, 0.0, d_old, 0.0, 2.0 * M_PI);
+                auto fused = run_boolean_with_healing<BRepAlgoAPI_Fuse>(work_shape, sleeve, "EditThroughHoleShrink");
+                // Guarded unify to merge flush annular rings back into entry/exit planes seamlessly.
+                Handle(BRepTools_History) u_hist;
+                TopoDS_Shape unified = unify_same_domain_guarded(fused->shape, -1.0, &u_hist);
+                if (!unified.IsSame(fused->shape) && BRepCheck_Analyzer(unified, Standard_True).IsValid()) {
+                    Handle(BRepTools_History) f_hist;
+                    auto u_res = finalize_solid(unified, "EditThroughHoleShrinkUnify", &f_hist);
+                    Handle(BRepTools_History) comb = new BRepTools_History();
+                    if (!u_hist.IsNull()) comb->Merge(u_hist);
+                    if (!f_hist.IsNull()) comb->Merge(f_hist);
+                    attach_brep_tools_history(*u_res, fused->shape, TopoDS_Shape(), comb);
+                    compose_two_step_face_history(work_face_count, *fused, *u_res, *u_res);
+                    result = std::move(u_res);
+                } else {
+                    result = std::move(fused);
+                }
+            }
+        } else {
+            // Helper: full-height flush plug [0, d_old + eps_z] + clean re-drill [-eps_air, d_new]
+            // + guarded entry-plane unify. Avoids mid-cylinder oblique-STEP fuse cell splits!
+            auto plug_flush_and_redrill = [&](double target_r, double target_d, bool cap_eps_to_dr)
+                -> std::unique_ptr<ShapeHandle> {
+                double eps_r = safe_radial_overlap(0.0, d_old);
+                if (cap_eps_to_dr && target_r > r_old + 2e-3) {
+                    eps_r = std::min(eps_r, 0.5 * (target_r - r_old));
+                }
+                double eps_z = safe_axial_overlap_behind(r_old + eps_r);
+                TopoDS_Shape plug = make_cyl_span(r_old + eps_r, 0.0, d_old + eps_z);
+                auto step1 = run_boolean_with_healing<BRepAlgoAPI_Fuse>(
+                    work_shape, plug, "EditBlindHoleFlushPlug");
+                TopoDS_Shape cutter = make_cyl_anchored_bottom(target_r, -eps_air_entry, target_d);
+                auto step2 = run_boolean_with_healing<BRepAlgoAPI_Cut>(
+                    step1->shape, cutter, "EditBlindHoleFlushRedrill");
+                compose_two_step_face_history(work_face_count, *step1, *step2, *step2);
+                Handle(BRepTools_History) u_hist;
+                TopoDS_Shape unified = unify_same_domain_guarded(step2->shape, -1.0, &u_hist);
+                if (!unified.IsSame(step2->shape) && BRepCheck_Analyzer(unified, Standard_True).IsValid()) {
+                    Handle(BRepTools_History) f_hist;
+                    auto u_res = finalize_solid(unified, "EditBlindHoleFlushUnify", &f_hist);
+                    Handle(BRepTools_History) comb = new BRepTools_History();
+                    if (!u_hist.IsNull()) comb->Merge(u_hist);
+                    if (!f_hist.IsNull()) comb->Merge(f_hist);
+                    attach_brep_tools_history(*u_res, step2->shape, TopoDS_Shape(), comb);
+                    compose_two_step_face_history(work_face_count, *step2, *u_res, *u_res);
+                    return u_res;
+                }
+                return step2;
+            };
+
+            // BLIND FLAT HOLE: independent depth (shallower/deeper) and/or diameter (larger/smaller).
+            if (!dia_changed && d_new < d_old) {
+                // Case 1: Shallower blind hole, same diameter -> try fast 1-step local bottom plug
+                // [d_new, d_old + eps_z], falling back to flush-plug + re-drill if OCCT splits an
+                // oblique large-coordinate STEP cylinder into >1 solids.
+                double eps_r = safe_radial_overlap(d_new, d_old);
+                double eps_z = safe_axial_overlap_behind(r_old + eps_r);
+                TopoDS_Shape plug = make_cyl_span(r_old + eps_r, d_new, d_old + eps_z);
+                auto fast_res = run_boolean_with_healing<BRepAlgoAPI_Fuse>(
+                    work_shape, plug, "EditBlindHoleShallower");
+                TopTools_IndexedMapOfShape fsol;
+                TopExp::MapShapes(fast_res->shape, TopAbs_SOLID, fsol);
+                if (fsol.Extent() == 1 && BRepCheck_Analyzer(fast_res->shape, Standard_True).IsValid()) {
+                    result = std::move(fast_res);
+                } else {
+                    result = plug_flush_and_redrill(r_old, d_new, false);
+                }
+            } else if (!dia_changed && d_new > d_old) {
+                // Case 2: Deeper blind hole, same diameter -> cut extension from inside void to d_new, then unify wall.
+                double eps_start = std::min(0.5, 0.25 * d_old);
+                TopoDS_Shape cutter = make_cyl_anchored_bottom(r_old, std::max(0.0, d_old - eps_start), d_new);
+                auto cut_res = run_boolean_with_healing<BRepAlgoAPI_Cut>(work_shape, cutter, "EditBlindHoleDeeper");
+                Handle(BRepTools_History) u_hist;
+                TopoDS_Shape unified = unify_same_domain_guarded(cut_res->shape, -1.0, &u_hist);
+                if (!unified.IsSame(cut_res->shape) && BRepCheck_Analyzer(unified, Standard_True).IsValid()) {
+                    Handle(BRepTools_History) f_hist;
+                    auto u_res = finalize_solid(unified, "EditBlindHoleDeeperUnify", &f_hist);
+                    Handle(BRepTools_History) comb = new BRepTools_History();
+                    if (!u_hist.IsNull()) comb->Merge(u_hist);
+                    if (!f_hist.IsNull()) comb->Merge(f_hist);
+                    attach_brep_tools_history(*u_res, cut_res->shape, TopoDS_Shape(), comb);
+                    compose_two_step_face_history(work_face_count, *cut_res, *u_res, *u_res);
+                    result = std::move(u_res);
+                } else {
+                    result = std::move(cut_res);
+                }
+            } else if (r_new > r_old && d_new >= d_old - 1e-6) {
+                // Case 3a: Enlarge diameter (same or deeper) -> single clean cut [-eps_air_entry, d_new].
+                TopoDS_Shape cutter = make_cyl_anchored_bottom(r_new, -eps_air_entry, d_new);
+                result = run_boolean_with_healing<BRepAlgoAPI_Cut>(work_shape, cutter, "EditBlindHoleEnlarge");
+            } else if (r_new > r_old && d_new < d_old) {
+                // Case 3b: Enlarge diameter AND shallower -> flush plug [0, d_old + eps_z] with
+                // eps_r <= 0.5*(r_new - r_old) so re-drill swallows the entire plug cleanly!
+                result = plug_flush_and_redrill(r_new, d_new, true);
+            } else {
+                // Case 3c: Shrink diameter (any depth) -> flush plug [0, d_old+eps_z] + re-drill + unify entry.
+                result = plug_flush_and_redrill(r_new, d_new, false);
+            }
+        }
+
+        // Transform back from local floating-origin frame to exact world coordinates, mapping
+        // local face_history IDs back to original input & world output 1-based face indices!
+        if (use_floating_origin && !local_to_orig_fid.empty() && result && !result->shape.IsNull()) {
+            gp_Trsf to_world;
+            to_world.SetTranslation(gp_Pnt(0.0, 0.0, 0.0), live_entry);
+            BRepBuilderAPI_Transform xf_out(result->shape, to_world, Standard_True);
+            if (!xf_out.IsDone() || xf_out.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|Floating-Origin Ruecktransformation fehlgeschlagen");
+            }
+            TopTools_IndexedMapOfShape local_out_faces, world_out_faces;
+            TopExp::MapShapes(result->shape, TopAbs_FACE, local_out_faces);
+            TopExp::MapShapes(xf_out.Shape(), TopAbs_FACE, world_out_faces);
+            std::vector<uint32_t> local_out_to_world(static_cast<size_t>(local_out_faces.Extent()) + 1, 0);
+            for (int fi = 1; fi <= local_out_faces.Extent(); ++fi) {
+                try {
+                    TopoDS_Shape mf = xf_out.ModifiedShape(local_out_faces(fi));
+                    int widx = world_out_faces.FindIndex(mf);
+                    if (widx >= 1 && widx <= world_out_faces.Extent()) {
+                        local_out_to_world[static_cast<size_t>(fi)] = static_cast<uint32_t>(widx);
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            }
+            auto world_handle = std::make_unique<ShapeHandle>(xf_out.Shape());
+            std::set<uint32_t> survived_orig;
+            for (const auto& h : result->face_history) {
+                if (h.out_face_id < 1 || h.out_face_id >= local_out_to_world.size()) continue;
+                uint32_t w_out = local_out_to_world[h.out_face_id];
+                if (w_out == 0) continue;
+                if (h.role == 7 && h.source_id >= 1 && h.source_id < local_to_orig_fid.size()) {
+                    uint32_t o_src = local_to_orig_fid[h.source_id];
+                    if (o_src != 0) {
+                        world_handle->face_history.push_back({w_out, 7, o_src, h.split_index});
+                        survived_orig.insert(o_src);
+                        continue;
+                    }
+                }
+                world_handle->face_history.push_back({w_out, h.role, h.source_id, h.split_index});
+            }
+            for (uint32_t fid = 1; fid <= orig_face_count; ++fid) {
+                if (survived_orig.count(fid) == 0) {
+                    world_handle->deleted_a_faces.push_back(fid);
+                }
+            }
+            result = std::move(world_handle);
+        }
+
+        // 7. Strict post-op verification BEFORE returning (fail-closed!):
+        //    BRepCheck_Analyzer::IsValid(), solid_count == 1, open_shell_count == 0,
+        //    AND exact analytical DeltaV check!
+        if (!result || result->shape.IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|Post-Op-Pruefung fehlgeschlagen: leeres Ergebnis");
+        }
+        TopTools_IndexedMapOfShape post_solids, post_shells;
+        TopExp::MapShapes(result->shape, TopAbs_SOLID, post_solids);
+        TopExp::MapShapes(result->shape, TopAbs_SHELL, post_shells);
+        uint32_t post_open = 0;
+        for (int i = 1; i <= post_shells.Extent(); ++i) {
+            if (!BRep_Tool::IsClosed(post_shells(i))) {
+                ++post_open;
+            }
+        }
+        const bool post_brep_ok = (BRepCheck_Analyzer(result->shape, Standard_True).IsValid() == Standard_True);
+        if (post_solids.Extent() != 1 || post_open != 0 || !post_brep_ok) {
+            std::ostringstream oss;
+            oss << "E_INVALID_SHAPE|Post-Op-Pruefung fehlgeschlagen: BRepCheck="
+                << (post_brep_ok ? "ok" : "ungueltig")
+                << ", solid_count=" << post_solids.Extent()
+                << ", open_shells=" << post_open << " [vols=";
+            for (int si = 1; si <= post_solids.Extent(); ++si) {
+                if (si > 1) oss << ",";
+                oss << compute_shape_volume_accurate_f64(post_solids(si));
+            }
+            oss << "] (fail-closed)";
+            throw std::runtime_error(oss.str());
+        }
+
+        const double vol_after = compute_shape_volume_accurate_f64(result->shape);
+        const double actual_dv = vol_after - vol_before;
+        const double expected_dv = (expected_classification == 0)
+            ? (M_PI * (r_old * r_old - r_new * r_new) * d_old)
+            : (M_PI * (r_old * r_old * d_old - r_new * r_new * d_new));
+        const double dv_tol = std::max(1e-2, 1e-3 * std::abs(expected_dv));
+        if (!std::isfinite(vol_after) || !std::isfinite(actual_dv) ||
+            std::abs(actual_dv - expected_dv) > dv_tol) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "E_OPERATION_FAILED|Post-Op-Volumenpruefung fehlgeschlagen (fail-closed): "
+                << "Ist-DeltaV=" << actual_dv << " mm3, Soll-DeltaV=" << expected_dv
+                << " mm3 (Toleranz " << dv_tol << " mm3)";
+            throw std::runtime_error(oss.str());
+        }
+
+        // Verify the edited hole re-recognizes cleanly with exact target geometry and remap TNP history!
+        rust::Vec<BrepHoleFfi> post_holes = analyze_brep_holes_f64_unlocked(result->shape);
+        const BrepHoleFfi* matched_post = nullptr;
+        for (const auto& ph : post_holes) {
+            if (ph.classification != expected_classification) continue;
+            gp_Pnt pe(ph.entry_x, ph.entry_y, ph.entry_z);
+            gp_Pnt pb(ph.bottom_x, ph.bottom_y, ph.bottom_z);
+            gp_Dir pd(ph.axis_dir_x, ph.axis_dir_y, ph.axis_dir_z);
+            double ddot = gp_Vec(pd).Dot(ax_v);
+            bool dir_m = (expected_classification == 1)
+                ? (ddot >= 1.0 - 1e-4)
+                : (std::abs(ddot) >= 1.0 - 1e-4);
+            double e_dist = (expected_classification == 1)
+                ? pe.Distance(live_entry)
+                : std::min(pe.Distance(live_entry), pb.Distance(live_entry));
+            if (dir_m && e_dist <= 2e-2 &&
+                std::abs(ph.diameter_mm - 2.0 * r_new) <= 2e-2 &&
+                std::abs(ph.depth_mm - d_new) <= 2e-2) {
+                matched_post = &ph;
+                break;
+            }
+        }
+        if (matched_post == nullptr) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|Post-Op-Verifikation fehlgeschlagen: bearbeitete Bohrung konnte nicht mit Zielmassen bestaetigt werden (fail-closed)");
+        }
+        remap_edited_hole_face_history(*result, req_walls, req_bottoms, *matched_post);
+
+        report.volume_before_mm3 = vol_before;
+        report.volume_after_mm3 = vol_after;
+        report.actual_delta_volume_mm3 = actual_dv;
+        report.expected_delta_volume_mm3 = expected_dv;
+        report.old_diameter_mm = 2.0 * r_old;
+        report.new_diameter_mm = 2.0 * r_new;
+        report.old_depth_mm = d_old;
+        report.new_depth_mm = d_new;
+        return result;
+    } catch (const OcctCancelledError&) {
+        throw std::runtime_error("E_CANCELLED|EditRecognizedHole abgebrochen");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT EditRecognizedHole Fehler: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unbekannte C++-Ausnahme in edit_recognized_hole_shape");
+    }
+}
+
 } // namespace hainbuch
 
 extern "C" {

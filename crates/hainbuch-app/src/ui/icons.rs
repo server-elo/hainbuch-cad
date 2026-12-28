@@ -274,6 +274,7 @@ pub fn cad_icon_for_feature(kind: &FeatureKind) -> CadIcon {
         FeatureKind::Groove { .. } => CadIcon::Groove,
         FeatureKind::DeleteFace { .. } => CadIcon::DeleteFace,
         FeatureKind::MoveFace { .. } => CadIcon::MoveFace,
+        FeatureKind::EditRecognizedHole { .. } => CadIcon::HoleWizard,
         FeatureKind::SplitFace { .. } => CadIcon::SplitFace,
         FeatureKind::DeepHeal => CadIcon::DeepHeal,
         FeatureKind::Sketch3D { .. } => CadIcon::Sketch3D,
@@ -3496,6 +3497,20 @@ mod tests {
                 face_signature: None,
                 offset_mm: 2.0,
             },
+            FeatureKind::EditRecognizedHole {
+                classification: hainbuch_core::HoleClassification::BlindFlat,
+                edit_kind: hainbuch_core::RecognizedHoleEditKind::DepthOnly,
+                wall_face_ids: vec![7],
+                bottom_face_ids: vec![8],
+                wall_face_signatures: vec![],
+                bottom_face_signatures: vec![],
+                expected_entry_point_f64: [0.0, 0.0, 0.0],
+                expected_axis_dir_f64: [0.0, 1.0, 0.0],
+                original_diameter_mm: 10.0,
+                original_depth_mm: 10.0,
+                target_diameter_mm: None,
+                target_depth_mm: Some(9.0),
+            },
             FeatureKind::SplitFace {
                 face_id: 1,
                 face_signature: None,
@@ -3537,7 +3552,7 @@ mod tests {
                 thickness_mm: 2.0,
             },
         ];
-        assert_eq!(sample_features.len(), 38);
+        assert_eq!(sample_features.len(), 39);
         for f in &sample_features {
             assert!(ALL_CAD_ICONS.contains(&cad_icon_for_feature(f)));
         }

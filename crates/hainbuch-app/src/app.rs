@@ -10,7 +10,10 @@ use crate::document::{
 };
 use crate::ui::command_palette::{draw_command_palette, CommandPaletteState};
 use crate::ui::command_registry::{CommandTarget, PanelToggleTarget};
-use crate::ui::dialogs::{draw_dialogs, DialogAction, MassPropsDialogState, MeasurePick};
+use crate::ui::dialogs::{
+    draw_dialogs, DialogAction, FeatureWorksDialogStatus, FeatureWorksScanIdentity,
+    MassPropsDialogState, MeasurePick,
+};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
 use crate::ui::manager_tabs::{
     draw_left_manager_panel, ConfigManagerAction, ConfigManagerState, DimXpertAction, DimXpertState,
@@ -133,6 +136,13 @@ pub struct HainbuchCadApp {
     visual_diff_mesh_rev: u64,
     triad_dragging_refpoint: bool,
     featureworks_report: Option<hainbuch_core::featureworks::FeatureWorksReport>,
+    featureworks_scan_identity: Option<FeatureWorksScanIdentity>,
+    featureworks_scan_generation: u64,
+    in_flight_featureworks_scan: Option<(u64, FeatureWorksScanIdentity)>,
+    featureworks_worker: Option<AsyncFeatureWorksWorker>,
+    featureworks_last_submit_ms: f64,
+    featureworks_last_compute_ms: f64,
+    featureworks_last_error: Option<String>,
     show_library_modal: bool,
     show_view_popup: bool,
     show_shortcuts_modal: bool,
@@ -154,6 +164,307 @@ struct InFlightFemJob {
     generation: u64,
     identity: FemWorkspaceIdentity,
     cfg: hainbuch_core::fem::FemConfig,
+}
+
+struct FeatureWorksScanRequest {
+    generation: u64,
+    identity: FeatureWorksScanIdentity,
+    doc: PartDocument,
+    deflection_mm: f64,
+    mesh: std::sync::Arc<hainbuch_kernel::RenderMesh>,
+    detected_threads: Vec<hainbuch_core::threads::DetectedThread>,
+}
+
+struct FeatureWorksScanResult {
+    generation: u64,
+    identity: FeatureWorksScanIdentity,
+    report: Result<hainbuch_core::featureworks::FeatureWorksReport, String>,
+    compute_ms: f64,
+}
+
+struct FeatureWorksWorkerMailbox {
+    pending: std::sync::Mutex<Option<FeatureWorksScanRequest>>,
+    condvar: std::sync::Condvar,
+    shutdown: std::sync::atomic::AtomicBool,
+    latest_gen: std::sync::atomic::AtomicU64,
+    active_gen: std::sync::atomic::AtomicU64,
+    busy: std::sync::atomic::AtomicBool,
+    latest_result: std::sync::Mutex<Option<FeatureWorksScanResult>>,
+    #[cfg(test)]
+    state_mu: std::sync::Mutex<u64>,
+    #[cfg(test)]
+    state_cv: std::sync::Condvar,
+}
+
+/// Reusable non-blocking background worker for `f64` B-Rep FeatureWorks analysis.
+/// Separates UI-thread submission from OCCT geometry analysis with latest-wins coalescing,
+/// monotonic generation invalidation, and clean thread join on `Drop`.
+struct AsyncFeatureWorksWorker {
+    mailbox: std::sync::Arc<FeatureWorksWorkerMailbox>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncFeatureWorksWorker {
+    fn new() -> Self {
+        let mailbox = std::sync::Arc::new(FeatureWorksWorkerMailbox {
+            pending: std::sync::Mutex::new(None),
+            condvar: std::sync::Condvar::new(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            latest_gen: std::sync::atomic::AtomicU64::new(0),
+            active_gen: std::sync::atomic::AtomicU64::new(0),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            latest_result: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            state_mu: std::sync::Mutex::new(0),
+            #[cfg(test)]
+            state_cv: std::sync::Condvar::new(),
+        });
+        let mb = std::sync::Arc::clone(&mailbox);
+        let handle = std::thread::Builder::new()
+            .name("hainbuch-featureworks-worker".to_string())
+            .spawn(move || featureworks_worker_loop(mb))
+            .ok();
+        Self { mailbox, handle }
+    }
+
+    fn submit(
+        &self,
+        generation: u64,
+        identity: FeatureWorksScanIdentity,
+        doc: PartDocument,
+        deflection_mm: f64,
+        mesh: std::sync::Arc<hainbuch_kernel::RenderMesh>,
+        detected_threads: Vec<hainbuch_core::threads::DetectedThread>,
+    ) {
+        self.mailbox
+            .latest_gen
+            .store(generation, std::sync::atomic::Ordering::Release);
+        if let Ok(mut res_guard) = self.mailbox.latest_result.lock() {
+            if res_guard
+                .as_ref()
+                .is_some_and(|r| r.generation < generation)
+            {
+                *res_guard = None;
+            }
+        }
+        if let Ok(mut pend_guard) = self.mailbox.pending.lock() {
+            *pend_guard = Some(FeatureWorksScanRequest {
+                generation,
+                identity,
+                doc,
+                deflection_mm,
+                mesh,
+                detected_threads,
+            });
+            self.mailbox.condvar.notify_one();
+        }
+    }
+
+    fn invalidate_before_generation(&self, min_gen: u64) {
+        self.mailbox
+            .latest_gen
+            .fetch_max(min_gen, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut pend_guard) = self.mailbox.pending.lock() {
+            if pend_guard
+                .as_ref()
+                .is_some_and(|req| req.generation < min_gen)
+            {
+                *pend_guard = None;
+            }
+        }
+        if let Ok(mut res_guard) = self.mailbox.latest_result.lock() {
+            if res_guard.as_ref().is_some_and(|r| r.generation < min_gen) {
+                *res_guard = None;
+            }
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        if self.handle.is_none() {
+            return false;
+        }
+        let min_gen = self
+            .mailbox
+            .latest_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let queued = self
+            .mailbox
+            .pending
+            .lock()
+            .map(|g| g.as_ref().is_some_and(|req| req.generation >= min_gen))
+            .unwrap_or(false);
+        let active = self.mailbox.busy.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .mailbox
+                .active_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                >= min_gen;
+        queued || active
+    }
+
+    fn poll_result_for(
+        &self,
+        expected_gen: u64,
+        expected_identity: Option<&FeatureWorksScanIdentity>,
+    ) -> Option<FeatureWorksScanResult> {
+        let Ok(mut guard) = self.mailbox.latest_result.lock() else {
+            return None;
+        };
+        let take_it = match guard.as_ref() {
+            Some(r) => {
+                r.generation == expected_gen
+                    && expected_identity.is_some_and(|id| *id == r.identity)
+            }
+            None => false,
+        };
+        if take_it {
+            guard.take()
+        } else {
+            if guard.as_ref().is_some_and(|r| {
+                r.generation < expected_gen
+                    || (r.generation == expected_gen
+                        && expected_identity.is_some_and(|id| *id != r.identity))
+            }) {
+                *guard = None;
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_generation_settled(&self, generation: u64, timeout: std::time::Duration) -> bool {
+        let Ok(mut guard) = self.mailbox.state_mu.lock() else {
+            return false;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while *guard < generation {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            match self.mailbox.state_cv.wait_timeout(guard, rem) {
+                Ok((g, _)) => guard = g,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Drop for AsyncFeatureWorksWorker {
+    fn drop(&mut self) {
+        self.mailbox
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut guard = self
+                .mailbox
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            self.mailbox.condvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+fn notify_featureworks_settled(mailbox: &FeatureWorksWorkerMailbox, generation: u64) {
+    if let Ok(mut guard) = mailbox.state_mu.lock() {
+        if generation > *guard {
+            *guard = generation;
+        }
+        mailbox.state_cv.notify_all();
+    }
+}
+
+fn featureworks_worker_loop(mailbox: std::sync::Arc<FeatureWorksWorkerMailbox>) {
+    let mut cache = hainbuch_core::RebuildCache::default();
+    loop {
+        let req = {
+            let Ok(mut guard) = mailbox.pending.lock() else {
+                break;
+            };
+            while guard.is_none() && !mailbox.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                match mailbox.condvar.wait(guard) {
+                    Ok(g) => guard = g,
+                    Err(_) => return,
+                }
+            }
+            if mailbox.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let taken = guard.take();
+            if let Some(ref r) = taken {
+                mailbox
+                    .active_gen
+                    .store(r.generation, std::sync::atomic::Ordering::Release);
+                mailbox
+                    .busy
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            taken
+        };
+
+        let Some(job) = req else {
+            continue;
+        };
+        if mailbox.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            || job.generation
+                < mailbox
+                    .latest_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            mailbox
+                .busy
+                .store(false, std::sync::atomic::Ordering::Release);
+            #[cfg(test)]
+            notify_featureworks_settled(&mailbox, job.generation);
+            continue;
+        }
+
+        let t0 = std::time::Instant::now();
+        let out = job.doc.rebuild_incremental(&mut cache, job.deflection_mm);
+        let report = match out.solid.as_ref() {
+            Some(solid) => {
+                let worker_sha = solid.canonical_brep_sha256().ok();
+                if worker_sha.as_deref() != Some(job.identity.canonical_brep_sha256.as_str()) {
+                    Err("B-Rep-Identitaet im Hintergrund-Worker weicht ab (fail-closed)".into())
+                } else {
+                    Ok(hainbuch_core::featureworks::recognize_brep_features(
+                        solid,
+                        &job.mesh,
+                        &job.detected_threads,
+                    ))
+                }
+            }
+            None => Err("Hintergrund-FeatureWorks konnte keinen 3D-Koerper aufbauen".into()),
+        };
+        let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if !mailbox.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            && job.generation
+                >= mailbox
+                    .latest_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Ok(mut res_guard) = mailbox.latest_result.lock() {
+                *res_guard = Some(FeatureWorksScanResult {
+                    generation: job.generation,
+                    identity: job.identity,
+                    report,
+                    compute_ms,
+                });
+            }
+        }
+        mailbox
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        notify_featureworks_settled(&mailbox, job.generation);
+    }
 }
 
 fn fem_configs_equivalent(
@@ -591,6 +902,13 @@ impl HainbuchCadApp {
             visual_diff_mesh_rev: 0,
             triad_dragging_refpoint: false,
             featureworks_report: None,
+            featureworks_scan_identity: None,
+            featureworks_scan_generation: 0,
+            in_flight_featureworks_scan: None,
+            featureworks_worker: None,
+            featureworks_last_submit_ms: 0.0,
+            featureworks_last_compute_ms: 0.0,
+            featureworks_last_error: None,
             show_library_modal: false,
             show_view_popup: false,
             show_shortcuts_modal: false,
@@ -711,6 +1029,13 @@ impl HainbuchCadApp {
             visual_diff_mesh_rev: 0,
             triad_dragging_refpoint: false,
             featureworks_report: None,
+            featureworks_scan_identity: None,
+            featureworks_scan_generation: 0,
+            in_flight_featureworks_scan: None,
+            featureworks_worker: None,
+            featureworks_last_submit_ms: 0.0,
+            featureworks_last_compute_ms: 0.0,
+            featureworks_last_error: None,
             show_library_modal: false,
             show_view_popup: false,
             show_shortcuts_modal: false,
@@ -826,6 +1151,9 @@ impl HainbuchCadApp {
         self.tree_state = FeatureManagerState::default();
         self.dimxpert = DimXpertState::default();
         self.featureworks_report = None;
+        self.featureworks_scan_identity = None;
+        self.featureworks_last_error = None;
+        self.bump_featureworks_scan_generation();
         self.show_featureworks_modal = false;
         self.visual_diff = None;
         self.task_pane.reset_pdm_state();
@@ -1154,7 +1482,7 @@ impl HainbuchCadApp {
         if let Some(ref mut cmd) = self.pending_cmd {
             cmd.invalidate_for_external_change();
         }
-        self.featureworks_report = None;
+        self.sync_featureworks_freshness();
         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
         self.sync_pmi_from_part_to_drawing();
         self.workspaces.optimize.force_resync();
@@ -1904,6 +2232,7 @@ impl HainbuchCadApp {
             self.ctrl.mesh_revision,
         );
         self.sync_drawing_freshness();
+        self.sync_featureworks_freshness();
 
         let has_graph = self.workspaces.optimize.evidence_graph.is_some();
         if !has_graph {
@@ -5796,6 +6125,260 @@ impl HainbuchCadApp {
         self.pending_cmd = Some(cmd);
     }
 
+    fn live_featureworks_scan_identity(&self) -> Option<FeatureWorksScanIdentity> {
+        if self.active_invalid_sketch_gate_reason().is_some() {
+            return None;
+        }
+        FeatureWorksScanIdentity::capture(&self.ctrl)
+    }
+
+    fn bump_featureworks_scan_generation(&mut self) {
+        self.featureworks_scan_generation =
+            self.featureworks_scan_generation.wrapping_add(1).max(1);
+        self.in_flight_featureworks_scan = None;
+        if let Some(ref worker) = self.featureworks_worker {
+            worker.invalidate_before_generation(self.featureworks_scan_generation);
+        }
+    }
+
+    fn is_featureworks_scan_running(&self) -> bool {
+        self.in_flight_featureworks_scan.is_some()
+            || self
+                .featureworks_worker
+                .as_ref()
+                .is_some_and(AsyncFeatureWorksWorker::is_busy)
+    }
+
+    fn sync_featureworks_freshness(&mut self) {
+        let live_id = self.live_featureworks_scan_identity();
+        if self
+            .in_flight_featureworks_scan
+            .as_ref()
+            .is_some_and(|(_, id)| live_id.as_ref() != Some(id))
+        {
+            self.bump_featureworks_scan_generation();
+        }
+    }
+
+    fn request_featureworks_scan(&mut self) -> Result<u64, String> {
+        let Some(live_id) = self.live_featureworks_scan_identity() else {
+            let msg = "Kein gueltiger aktueller 3D-Koerper fuer FeatureWorks-Analyse vorhanden."
+                .to_string();
+            self.featureworks_last_error = Some(msg.clone());
+            return Err(msg);
+        };
+        if self.ctrl.solid.is_none() {
+            let msg = "Kein 3D-Volumenkoerper fuer FeatureWorks-Analyse vorhanden.".to_string();
+            self.featureworks_last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let t0 = std::time::Instant::now();
+        let next_gen = self.featureworks_scan_generation.wrapping_add(1).max(1);
+        self.featureworks_scan_generation = next_gen;
+        let worker = self
+            .featureworks_worker
+            .get_or_insert_with(AsyncFeatureWorksWorker::new);
+        worker.submit(
+            next_gen,
+            live_id.clone(),
+            self.ctrl.doc.clone(),
+            self.ctrl.mesh_quality_preset.deflection_mm(),
+            std::sync::Arc::clone(&self.ctrl.mesh),
+            self.ctrl.detected_threads.clone(),
+        );
+        self.featureworks_last_submit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.in_flight_featureworks_scan = Some((next_gen, live_id));
+        self.featureworks_last_error = None;
+        Ok(next_gen)
+    }
+
+    fn poll_featureworks_scan(&mut self) -> bool {
+        self.sync_featureworks_freshness();
+        let live_id = self.live_featureworks_scan_identity();
+        let still_busy = self
+            .featureworks_worker
+            .as_ref()
+            .is_some_and(AsyncFeatureWorksWorker::is_busy);
+        if let Some(ref worker) = self.featureworks_worker {
+            if let Some(res) =
+                worker.poll_result_for(self.featureworks_scan_generation, live_id.as_ref())
+            {
+                self.featureworks_last_compute_ms = res.compute_ms;
+                match res.report {
+                    Ok(rep) => {
+                        self.featureworks_report = Some(rep);
+                        self.featureworks_scan_identity = Some(res.identity);
+                        self.featureworks_last_error = None;
+                    }
+                    Err(err) => {
+                        self.featureworks_last_error = Some(err);
+                    }
+                }
+                self.in_flight_featureworks_scan = None;
+                return self.is_featureworks_scan_running();
+            }
+        }
+        if !still_busy
+            && !self
+                .featureworks_worker
+                .as_ref()
+                .is_some_and(AsyncFeatureWorksWorker::is_busy)
+        {
+            self.in_flight_featureworks_scan = None;
+        }
+        still_busy || self.is_featureworks_scan_running()
+    }
+
+    fn start_edit_recognized_hole_command(&mut self, hole: &hainbuch_core::RecognizedHole) {
+        if self.active_sketch_id.is_some() {
+            self.finish_active_sketch();
+        }
+        self.awaiting_sketch_plane = false;
+        self.banner_hover_plane = None;
+        self.ctrl.commit_transaction();
+        if self.ctrl.solid.is_none() {
+            self.status_toast =
+                "Bohrungsbearbeitung benoetigt einen gueltigen 3D-Volumenkoerper.".into();
+            return;
+        }
+        let mut cmd =
+            match PendingFeatureCmd::try_start_edit_recognized_hole(hole, Some(&self.ctrl.mesh)) {
+                Ok(c) => c,
+                Err(err_msg) => {
+                    self.status_toast = err_msg;
+                    return;
+                }
+            };
+        let mut face_group = if !hole.all_face_ids.is_empty() {
+            hole.all_face_ids.clone()
+        } else {
+            hole.face_ids.clone()
+        };
+        face_group.retain(|&fid| fid > 0);
+        face_group.sort_unstable();
+        face_group.dedup();
+        self.center_mode = CenterMode::Viewport3D;
+        self.selection.clear();
+        self.selected_plane = None;
+        self.selection.selected_faces = face_group;
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp(
+            &self.ctrl.doc,
+            &self.ctrl.resolved_planes,
+            self.ctrl.solid.as_ref(),
+            Some(&self.ctrl.mesh),
+            Some(&self.ctrl.tnp_registry),
+        );
+        self.panels.show_property_manager = true;
+        if self.panels.unified_left_tabs {
+            self.panels.select_left_tab(LeftManagerTab::PropertyManager);
+        }
+        self.cancel_pending_cmd_headless();
+        self.pending_cmd = Some(cmd);
+        self.status_toast =
+            "Bohrungsbearbeitung im PropertyManager geoeffnet — Zielwerte einstellen & frische Vorschau mit OK bestaetigen"
+                .into();
+    }
+
+    fn handle_dialog_action(&mut self, ctx: &egui::Context, dlg_act: DialogAction) {
+        match dlg_act {
+            DialogAction::None => {}
+            DialogAction::RecoverAutosave => {
+                self.handle_ribbon_action(ctx, RibbonAction::RestoreAutosave);
+            }
+            DialogAction::DiscardAutosave => {
+                autosave::clear_all_recovery_autosaves();
+                self.status_toast = "Fruehere Autosave-Sicherungen verworfen".into();
+            }
+            DialogAction::SaveAndClose => {
+                self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
+                if !self.ctrl.dirty {
+                    self.allow_close_without_save = true;
+                    autosave::clear_autosave();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            DialogAction::DiscardAndClose => {
+                self.allow_close_without_save = true;
+                autosave::clear_autosave();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            DialogAction::HighlightFace(fid) => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.selection.selected_faces.push(fid);
+                self.status_toast =
+                    format!("Feature-Erkennung: Flaeche #{fid} im 3D-Viewport markiert");
+            }
+            DialogAction::HighlightFaceGroup(mut fids) => {
+                fids.retain(|&fid| fid > 0);
+                fids.sort_unstable();
+                fids.dedup();
+                self.center_mode = CenterMode::Viewport3D;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.selection.selected_faces = fids.clone();
+                self.status_toast = format!(
+                    "Feature-Erkennung: vollstaendige Flaechengruppe ({} Flaechen: {:?}) im 3D-Viewport markiert",
+                    fids.len(),
+                    fids
+                );
+            }
+            DialogAction::RunFeatureWorksScan => match self.request_featureworks_scan() {
+                Ok(gen_id) => {
+                    self.status_toast = format!(
+                        "FeatureWorks-Analyse (#{gen_id}) im Hintergrund gestartet (UI-Submit: {:.2} ms)...",
+                        self.featureworks_last_submit_ms
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
+                Err(err) => {
+                    self.status_toast = err;
+                }
+            },
+            DialogAction::StartEditRecognizedHole(hole) => {
+                let live_id = self.live_featureworks_scan_identity();
+                let report_is_current = self.featureworks_report.is_some()
+                    && !self.is_featureworks_scan_running()
+                    && live_id.is_some()
+                    && self.featureworks_scan_identity == live_id;
+                if !report_is_current {
+                    self.status_toast =
+                        "FeatureWorks-Bericht ist veraltet (STALE) — bitte zuerst 'Neu analysieren' klicken."
+                            .into();
+                    return;
+                }
+                self.start_edit_recognized_hole_command(&hole);
+            }
+            DialogAction::InsertLibraryItem(item_id) => {
+                self.insert_library_item_by_id(&item_id);
+            }
+            DialogAction::RunDeepHeal => {
+                if self.ctrl.solid.is_none() {
+                    self.status_toast =
+                        "Geometrie heilen benoetigt einen 3D-Volumenkoerper.".into();
+                } else {
+                    self.ctrl.push_undo_labeled("Geometrie heilen (Deep Heal)");
+                    let fid = self.ctrl.doc.add_deep_heal("Geometrie heilen");
+                    self.tree_state.selected_feature = Some(fid);
+                    self.ctrl.rebuild();
+                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                    self.sync_fem_and_evidence_freshness();
+                    let _ = self.request_featureworks_scan();
+                    if let Some(ref hr) = self.ctrl.last_heal_report {
+                        self.status_toast = format!(
+                            "Geometrie geheilt: {} -> {} Flaechen, {} -> {} Kanten",
+                            hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
+                        );
+                    } else {
+                        self.status_toast =
+                            format!("Geometrie geheilt (#{fid}, {:.1} ms)", self.ctrl.rebuild_ms);
+                    }
+                }
+            }
+        }
+    }
+
     fn commit_pending_feature(&mut self) {
         if let Some(ref cmd) = self.pending_cmd {
             if let Err(err_msg) = cmd.validate_before_commit() {
@@ -5811,7 +6394,7 @@ impl HainbuchCadApp {
         match cmd.commit(&mut self.ctrl) {
             Ok(fid) => {
                 self.tree_state.selected_feature = Some(fid);
-                self.featureworks_report = None;
+                self.sync_featureworks_freshness();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
@@ -5966,7 +6549,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd_headless();
                 self.ctrl.rebuild();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                self.featureworks_report = None;
+                self.sync_featureworks_freshness();
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
@@ -6421,6 +7004,7 @@ impl HainbuchCadApp {
         self.ribbon_tab = RibbonTab::Features;
         self.center_mode = CenterMode::Viewport3D;
         self.ctrl.rebuild();
+        self.sync_featureworks_freshness();
         let pmi_note = self.hydrate_step_pmi_if_applicable(&step_path_for_pmi);
         self.sync_pmi_from_part_to_drawing();
         self.camera
@@ -7135,7 +7719,12 @@ impl HainbuchCadApp {
             RibbonAction::ToggleFeatureWorksModal => {
                 self.show_featureworks_modal = !self.show_featureworks_modal;
                 if self.show_featureworks_modal {
-                    self.featureworks_report = None;
+                    let live_id = self.live_featureworks_scan_identity();
+                    let needs_scan = self.featureworks_report.is_none()
+                        || self.featureworks_scan_identity != live_id;
+                    if needs_scan && !self.is_featureworks_scan_running() {
+                        let _ = self.request_featureworks_scan();
+                    }
                 }
             }
             RibbonAction::OpenVisualDiff => {
@@ -7227,7 +7816,7 @@ impl HainbuchCadApp {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.undo_step() {
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                        self.featureworks_report = None;
+                        self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
@@ -7265,7 +7854,7 @@ impl HainbuchCadApp {
                     let done = self.ctrl.undo_steps(n);
                     if done > 0 {
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                        self.featureworks_report = None;
+                        self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
@@ -7293,7 +7882,7 @@ impl HainbuchCadApp {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.redo_step() {
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                        self.featureworks_report = None;
+                        self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
@@ -7310,7 +7899,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd(ctx);
                 self.ctrl.rebuild();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                self.featureworks_report = None;
+                self.sync_featureworks_freshness();
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
@@ -8506,8 +9095,14 @@ impl HainbuchCadApp {
                     }
                 }
                 if ctx_open_featureworks {
-                    self.featureworks_report = None;
                     self.show_featureworks_modal = true;
+                    let live_id = self.live_featureworks_scan_identity();
+                    if (self.featureworks_report.is_none()
+                        || self.featureworks_scan_identity != live_id)
+                        && !self.is_featureworks_scan_running()
+                    {
+                        let _ = self.request_featureworks_scan();
+                    }
                 }
                 if let Some(bp) = ctx_new_sketch_std {
                     self.create_new_sketch_on_plane(bp);
@@ -10788,7 +11383,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd_headless();
                 self.ctrl.rebuild();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                self.featureworks_report = None;
+                self.sync_featureworks_freshness();
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
@@ -11079,7 +11674,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.undo_step() {
                     self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                    self.featureworks_report = None;
+                    self.sync_featureworks_freshness();
                     self.sync_pmi_from_part_to_drawing();
                     self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                     self.workspaces.optimize.force_resync();
@@ -11107,7 +11702,7 @@ impl HainbuchCadApp {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.redo_step() {
                     self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                    self.featureworks_report = None;
+                    self.sync_featureworks_freshness();
                     self.sync_pmi_from_part_to_drawing();
                     self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                     self.workspaces.optimize.force_resync();
@@ -11909,6 +12504,19 @@ impl eframe::App for HainbuchCadApp {
         }
 
         // 6. Floating CAD Dialogs, Help Modals, Startup Crash Recovery & Unsaved-Changes Close Confirmation
+        if self.poll_featureworks_scan() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let live_fw_id = self.live_featureworks_scan_identity();
+        let fw_scan_running = self.is_featureworks_scan_running();
+        let fw_status = FeatureWorksDialogStatus {
+            scan_identity: self.featureworks_scan_identity.as_ref(),
+            live_identity: live_fw_id.as_ref(),
+            scan_running: fw_scan_running,
+            last_submit_ms: self.featureworks_last_submit_ms,
+            last_compute_ms: self.featureworks_last_compute_ms,
+            last_error: self.featureworks_last_error.as_deref(),
+        };
         let dlg_act = draw_dialogs(
             ctx,
             &mut self.ctrl,
@@ -11920,7 +12528,8 @@ impl eframe::App for HainbuchCadApp {
             &mut self.mass_dialog_state,
             &mut self.show_profiler_modal,
             &mut self.show_featureworks_modal,
-            &mut self.featureworks_report,
+            self.featureworks_report.as_ref(),
+            fw_status,
             &mut self.show_library_modal,
             &mut self.show_view_popup,
             &mut self.show_shortcuts_modal,
@@ -11928,67 +12537,7 @@ impl eframe::App for HainbuchCadApp {
             &mut self.show_recovery_prompt,
             &mut self.show_unsaved_close_confirm,
         );
-        match dlg_act {
-            DialogAction::None => {}
-            DialogAction::RecoverAutosave => {
-                self.handle_ribbon_action(ctx, RibbonAction::RestoreAutosave);
-            }
-            DialogAction::DiscardAutosave => {
-                autosave::clear_all_recovery_autosaves();
-                self.status_toast = "Fruehere Autosave-Sicherungen verworfen".into();
-            }
-            DialogAction::SaveAndClose => {
-                self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
-                if !self.ctrl.dirty {
-                    self.allow_close_without_save = true;
-                    autosave::clear_autosave();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            DialogAction::DiscardAndClose => {
-                self.allow_close_without_save = true;
-                autosave::clear_autosave();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            DialogAction::HighlightFace(fid) => {
-                self.center_mode = CenterMode::Viewport3D;
-                self.selection.clear();
-                self.selected_plane = None;
-                self.selection.selected_faces.push(fid);
-                self.status_toast =
-                    format!("Feature-Erkennung: Flaeche #{fid} im 3D-Viewport markiert");
-            }
-            DialogAction::InsertLibraryItem(item_id) => {
-                self.insert_library_item_by_id(&item_id);
-            }
-            DialogAction::RunDeepHeal => {
-                if self.ctrl.solid.is_none() {
-                    self.status_toast =
-                        "Geometrie heilen benoetigt einen 3D-Volumenkoerper.".into();
-                } else {
-                    self.ctrl.push_undo_labeled("Geometrie heilen (Deep Heal)");
-                    let fid = self.ctrl.doc.add_deep_heal("Geometrie heilen");
-                    self.tree_state.selected_feature = Some(fid);
-                    self.ctrl.rebuild();
-                    self.featureworks_report = self.ctrl.solid.as_ref().map(|s| {
-                        hainbuch_core::featureworks::recognize_brep_features(
-                            s,
-                            &self.ctrl.mesh,
-                            &self.ctrl.detected_threads,
-                        )
-                    });
-                    if let Some(ref hr) = self.ctrl.last_heal_report {
-                        self.status_toast = format!(
-                            "Geometrie geheilt: {} -> {} Flaechen, {} -> {} Kanten",
-                            hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
-                        );
-                    } else {
-                        self.status_toast =
-                            format!("Geometrie geheilt (#{fid}, {:.1} ms)", self.ctrl.rebuild_ms);
-                    }
-                }
-            }
-        }
+        self.handle_dialog_action(ctx, dlg_act);
 
         // Guarantee FEM freshness & Evidence Graph sync after ANY document/material/feature edit
         // from any panel, dialog, gizmo, sketch, or repair path on this frame.
@@ -24415,6 +24964,16 @@ DN140_B,140,22,Aluminum6061
             tree_act = mgr_out.tree_action;
             prop_act = mgr_out.prop_action;
             cfg_act = mgr_out.config_action;
+            let live_fw_id = app.live_featureworks_scan_identity();
+            let fw_scan_running = app.is_featureworks_scan_running();
+            let fw_status = FeatureWorksDialogStatus {
+                scan_identity: app.featureworks_scan_identity.as_ref(),
+                live_identity: live_fw_id.as_ref(),
+                scan_running: fw_scan_running,
+                last_submit_ms: app.featureworks_last_submit_ms,
+                last_compute_ms: app.featureworks_last_compute_ms,
+                last_error: app.featureworks_last_error.as_deref(),
+            };
             let _dlg_act = draw_dialogs(
                 ctx,
                 &mut app.ctrl,
@@ -24426,7 +24985,8 @@ DN140_B,140,22,Aluminum6061
                 &mut app.mass_dialog_state,
                 &mut app.show_profiler_modal,
                 &mut app.show_featureworks_modal,
-                &mut app.featureworks_report,
+                app.featureworks_report.as_ref(),
+                fw_status,
                 &mut app.show_library_modal,
                 &mut app.show_view_popup,
                 &mut app.show_shortcuts_modal,
@@ -25598,5 +26158,1335 @@ P_28,28
             retire_after_drain.pending_count,
             final_ret.pending_count,
         );
+    }
+
+    // =========================================================================
+    // CYCLE 19 (v19.25): DESKTOP FEATUREWORKS MODAL, FULL FACE-GROUP HIGHLIGHT,
+    // INDEPENDENT HOLE EDITING & HEADLESS MULTI-FRAME EGUI E2E SUITE (0 AI/MCP)
+    // =========================================================================
+
+    fn c19_temp_file(tag: &str, ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "hainbuch_c19_app_{}_{}.{}",
+            std::process::id(),
+            tag,
+            ext
+        ))
+    }
+
+    fn c19_file_sha256(path: &std::path::Path) -> String {
+        let bytes = std::fs::read(path).expect("read file for sha256");
+        hainbuch_core::drawing::sha256_hex(&bytes)
+    }
+
+    fn c19_build_a1_21mm_step(tag: &str) -> (std::path::PathBuf, String) {
+        use hainbuch_kernel::BrepSolid;
+        let blk = BrepSolid::make_box([40.0, 21.0, 40.0], [-20.0, 0.0, -20.0]).expect("a1 blk");
+        let c1 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, 11.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let solid = blk.cut(&c1).expect("cut1").cut(&c2).expect("cut2");
+        let p = c19_temp_file(tag, "step");
+        solid.export_step_ap242(&p).expect("export a1 step");
+        let sha = c19_file_sha256(&p);
+        (p, sha)
+    }
+
+    fn c19_build_a2_20mm_step(tag: &str) -> (std::path::PathBuf, String) {
+        use hainbuch_kernel::BrepSolid;
+        let blk = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("a2 blk");
+        let c1 =
+            BrepSolid::make_cylinder(5.0, 10.4, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(5.0, 10.6, [0.0, 10.4, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let solid = blk.cut(&c1).expect("cut1").cut(&c2).expect("cut2");
+        let p = c19_temp_file(tag, "step");
+        solid.export_step_ap242(&p).expect("export a2 step");
+        let sha = c19_file_sha256(&p);
+        (p, sha)
+    }
+
+    fn c19_build_sphere_r5_at(cx: f64, cy: f64, cz: f64) -> hainbuch_kernel::BrepSolid {
+        let brep = "\
+DBRep_DrawableShape
+
+CASCADE Topology V1, (c) Matra-Datavision
+Locations 0
+Curve2ds 4
+1 0 0 0 1
+1 0 1.5707963267948966 1 0
+1 0 -1.5707963267948966 1 0
+1 6.283185307179586 0 0 1
+Curves 1
+2 0 0 0 0 -1 0 1 0 0 0 0 1 5
+Polygon3D 0
+PolygonOnTriangulations 0
+Surfaces 1
+4 0 0 0 0 0 1 1 0 0 0 1 0 5
+Triangulations 0
+
+TShapes 9
+Ve
+1e-07
+0 0 5
+0 0
+
+0101101
+*
+Ve
+1e-07
+0 0 -5
+0 0
+
+0101101
+*
+Ed
+ 1e-07 1 1 0
+1  1 0 -1.5707963267948966 1.5707963267948966
+3  4 1 1 0 -1.5707963267948966 1.5707963267948966
+0
+
+0101000
++8 0 -9 0 *
+Ed
+ 1e-07 1 1 1
+2  2 1 0 0 6.283185307179586
+0
+
+0101000
++9 0 -9 0 *
+Ed
+ 1e-07 1 1 1
+2  3 1 0 0 6.283185307179586
+0
+
+0101000
++8 0 -8 0 *
+Wi
+
+0101100
++5 0 +7 0 -6 0 -7 0 *
+Fa
+0  1e-07 1 0
+
+0101000
++4 0 *
+Sh
+
+0101100
++3 0 *
+So
+
+0100000
++2 0 *
+
++1 0
+";
+        let p = c19_temp_file(&format!("sph_{:.0}_{:.0}_{:.0}", cx, cy, cz), "brep");
+        std::fs::write(&p, brep).expect("write sphere brep");
+        let s = hainbuch_kernel::BrepSolid::import_brep(&p).expect("import sphere brep");
+        let _ = std::fs::remove_file(&p);
+        s.transformed([cx, cy, cz], [0.0; 3])
+            .expect("translate sphere")
+    }
+
+    fn c19_run_desktop_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        let _ = app.poll_featureworks_scan();
+        let mut tree_act = FeatureTreeAction::None;
+        let mut prop_act = PropertyAction::None;
+        let mut cfg_act = ConfigManagerAction::None;
+        let mut dlg_act = DialogAction::None;
+        let out = ctx.run(raw, |ctx| {
+            app.handle_shortcuts(ctx);
+            app.show_status_bar(ctx);
+            let mgr_out = draw_left_manager_panel(
+                ctx,
+                &mut app.ctrl,
+                &mut app.panels,
+                &mut app.tree_state,
+                &mut app.pending_cmd,
+                &app.selection,
+                &mut app.section,
+                &mut app.config_state,
+                &mut app.dimxpert,
+            );
+            tree_act = mgr_out.tree_action;
+            prop_act = mgr_out.prop_action;
+            cfg_act = mgr_out.config_action;
+            let live_fw_id = app.live_featureworks_scan_identity();
+            let fw_scan_running = app.is_featureworks_scan_running();
+            let fw_status = FeatureWorksDialogStatus {
+                scan_identity: app.featureworks_scan_identity.as_ref(),
+                live_identity: live_fw_id.as_ref(),
+                scan_running: fw_scan_running,
+                last_submit_ms: app.featureworks_last_submit_ms,
+                last_compute_ms: app.featureworks_last_compute_ms,
+                last_error: app.featureworks_last_error.as_deref(),
+            };
+            dlg_act = draw_dialogs(
+                ctx,
+                &mut app.ctrl,
+                &mut app.camera,
+                &mut app.new_view_name,
+                app.tool,
+                &mut app.measure_picks,
+                &mut app.show_mass_modal,
+                &mut app.mass_dialog_state,
+                &mut app.show_profiler_modal,
+                &mut app.show_featureworks_modal,
+                app.featureworks_report.as_ref(),
+                fw_status,
+                &mut app.show_library_modal,
+                &mut app.show_view_popup,
+                &mut app.show_shortcuts_modal,
+                &mut app.show_about_modal,
+                &mut app.show_recovery_prompt,
+                &mut app.show_unsaved_close_confirm,
+            );
+        });
+        app.handle_tree_action(tree_act);
+        app.handle_property_action(ctx, prop_act);
+        app.handle_config_manager_action(cfg_act);
+        app.handle_dialog_action(ctx, dlg_act);
+        let effective_geom_stale =
+            app.ctrl.geometry_stale || app.active_invalid_sketch_gate_reason().is_some();
+        let current_watermark = (
+            app.ctrl.mesh_revision,
+            app.ctrl.doc.material,
+            effective_geom_stale,
+        );
+        if current_watermark != app.last_fem_sync_watermark {
+            app.sync_fem_and_evidence_freshness();
+            let _ = app.sync_linked_assembly_and_motion_if_affected();
+        }
+        if app.in_flight_design_table_job.is_some()
+            || app.config_state.design_table.staged_batch.is_some()
+            || app.config_state.design_table.captured_identity.is_some()
+        {
+            let _ = app.sync_design_table_freshness();
+        }
+        out
+    }
+
+    fn c19_settle_featureworks_scan(app: &mut HainbuchCadApp) -> (f64, f64) {
+        let target_gen = app.featureworks_scan_generation;
+        if let Some(ref worker) = app.featureworks_worker {
+            assert!(
+                worker
+                    .wait_until_generation_settled(target_gen, std::time::Duration::from_secs(60),),
+                "async FeatureWorks scan gen {target_gen} must settle deterministically"
+            );
+        }
+        let _ = app.poll_featureworks_scan();
+        (
+            app.featureworks_last_submit_ms,
+            app.featureworks_last_compute_ms,
+        )
+    }
+
+    fn c19_run_modal_settled_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+    ) -> egui::FullOutput {
+        // egui 0.31 newly opened `egui::Window` performs a 1-frame auto-sizing pass before painting.
+        let _ = c19_run_desktop_frame(ctx, app, c18_raw_input_large());
+        c19_run_desktop_frame(ctx, app, c18_raw_input_large())
+    }
+
+    fn c19_type_drag_value(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        needle: &str,
+        occurrence: usize,
+        typed_text: &str,
+    ) {
+        let out0 = c19_run_desktop_frame(ctx, app, c18_raw_input_large());
+        let rect = c18_find_nth_text_rect_containing(&out0, needle, occurrence);
+        let _ = c19_run_desktop_frame(ctx, app, c18_click_raw_input_large(rect.center()));
+        let mut raw_type = c18_raw_input_large();
+        raw_type
+            .events
+            .push(egui::Event::Text(typed_text.to_string()));
+        raw_type.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw_type.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c19_run_desktop_frame(ctx, app, raw_type);
+    }
+
+    fn c19_new_headless_app(name: &str) -> HainbuchCadApp {
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty(name));
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.unified_left_tabs = true;
+        app
+    }
+
+    /// Cycle 19 Gate B(a) End-to-End (21 mm re-imported STEP block, 2x Ø10x10 BlindFlat, 1.0 mm web):
+    /// Real `import_step_path` -> FeatureWorks Modal -> full face-group highlight (`>= 2` faces) ->
+    /// "Bohrung bearbeiten..." -> Property Manager `10.0 -> 9.0 mm` -> Async-f64 Preview == Commit ->
+    /// web `2.000 mm`, exact analytical `DeltaV`, Hole 2 untouched, Frame-0 stale gates, 1 Undo/Redo,
+    /// `.hcad` & `.hcproj` Save/Reopen with preserved Feature-IDs & untouched original STEP SHA-256!
+    #[test]
+    fn c19_gate_ba_21mm_step_block_featureworks_modal_depth_edit_undo_redo_and_persistence_e2e() {
+        use hainbuch_core::evidence::ContentHash;
+        use hainbuch_core::project::ProjectPackage;
+        use hainbuch_core::HoleClassification;
+
+        let (step_21mm, step_sha_before) = c19_build_a1_21mm_step("gate_ba_21mm");
+        let ctx = egui::Context::default();
+        let mut app = c19_new_headless_app("C19_GateBa_21mm");
+
+        app.import_step_path(step_21mm.clone());
+        assert!(app.ctrl.solid.is_some());
+        let base_material = app.ctrl.doc.material;
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("base solid")
+            .canonical_brep_sha256()
+            .expect("base sha");
+        let base_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let base_undo_len = app.ctrl.undo_labels.len();
+
+        // Establish valid FEM, Drawing, Evidence, Motion, and Design Table gates on Frame 0
+        c18_setup_linked_motion_and_drawing(&mut app, "C19_LinkedAsm_Ba");
+        app.config_state.design_table.captured_identity = Some(
+            hainbuch_core::design_table::DesignTableRequestIdentity::compute(
+                &app.ctrl.doc,
+                app.ctrl.solid.as_ref(),
+                "Configuration\nDefault\n",
+                &hainbuch_core::design_table::DesignTableValidationOptions::default(),
+            ),
+        );
+
+        // Open FeatureWorks modal via RibbonAction -> non-blocking async scan
+        app.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        assert!(app.show_featureworks_modal);
+        let (scan_submit_ms, scan_compute_ms) = c19_settle_featureworks_scan(&mut app);
+        let rep0 = app
+            .featureworks_report
+            .as_ref()
+            .expect("FeatureWorks report populated")
+            .clone();
+        assert_eq!(
+            rep0.holes.len(),
+            2,
+            "21mm block must show 2 BlindFlat holes"
+        );
+        assert!(rep0.uncertain_holes.is_empty());
+        assert!(rep0
+            .holes
+            .iter()
+            .all(|h| h.classification == HoleClassification::BlindFlat && h.editable));
+
+        // Multi-frame egui: render modal & click Hole 1 to highlight FULL face group (>= 2 faces!)
+        let out0 = c19_run_modal_settled_frame(&ctx, &mut app);
+        let texts0 = c18_all_texts(&out0);
+        assert!(
+            texts0
+                .iter()
+                .filter(|t| t.contains("Sackloch (Flachboden)"))
+                .count()
+                >= 2,
+            "both BlindFlat holes must be visible in modal: {texts0:?}"
+        );
+        let hole1_rect = c18_find_nth_text_rect_containing(&out0, "[Bohrung #1]", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(hole1_rect.center()),
+        );
+        let mut expected_group = rep0.holes[0].all_face_ids.clone();
+        expected_group.sort_unstable();
+        expected_group.dedup();
+        assert!(
+            expected_group.len() >= 2,
+            "BlindFlat all_face_ids must include wall + bottom: {expected_group:?}"
+        );
+        assert_eq!(
+            app.selection.selected_faces, expected_group,
+            "clicking Hole #1 must mark FULL face group, not just face_ids[0]"
+        );
+
+        // Identify which entry Y corresponds to Hole #1 vs Hole #2 before editing
+        let h1_entry_y = rep0.holes[0].entry_point_f64[1];
+        let h2_entry_y = rep0.holes[1].entry_point_f64[1];
+        let h2_bottom_y_before = rep0.holes[1].bottom_point_f64[1];
+
+        // Click "Bohrung bearbeiten..." for Hole #1 -> opens Property Manager
+        let out1 = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let edit_btn_rect = c18_find_nth_text_rect_containing(&out1, "Bohrung bearbeiten...", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(edit_btn_rect.center()),
+        );
+        assert!(
+            app.pending_cmd.is_some(),
+            "clicking 'Bohrung bearbeiten...' must open PendingFeatureCmd"
+        );
+        assert_eq!(
+            app.pending_cmd.as_ref().expect("cmd").cmd_type,
+            PendingFeatureType::EditRecognizedHole
+        );
+
+        // Verify transparent disclaimer, original readouts, and OK disabled on initial No-op
+        let out_pm0 = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let pm_texts0 = c18_all_texts(&out_pm0);
+        assert!(
+            pm_texts0.iter().any(
+                |t| t.contains("Direkte reversible Bohrungsbearbeitung auf importiertem B-Rep")
+            ),
+            "transparent disclaimer missing: {pm_texts0:?}"
+        );
+        assert!(
+            app.pending_cmd
+                .as_ref()
+                .expect("cmd")
+                .edit_recognized_hole_ok_block_reason()
+                .is_some(),
+            "OK must be blocked on initial No-op"
+        );
+
+        // Edit Target Depth 10.0 -> 9.0 mm via real egui DragValue
+        c19_type_drag_value(&ctx, &mut app, "T 10.000 mm", 0, "9.0");
+        let preview_submit_ms = c18_settle_pending_async_preview(&mut app);
+        let (preview_compute_ms, preview_vol, preview_sha) = {
+            let cmd = app.pending_cmd.as_ref().expect("cmd");
+            assert!(
+                cmd.preview_error.is_none(),
+                "valid 9.0 mm edit preview error: {:?}",
+                cmd.preview_error
+            );
+            assert!(cmd.is_preview_current(), "preview must be fresh");
+            assert!(
+                cmd.edit_recognized_hole_ok_block_reason().is_none(),
+                "OK must unlock once fresh async preview succeeds"
+            );
+            (
+                cmd.preview_elapsed_ms,
+                cmd.preview_mass_props
+                    .expect("preview mass_props")
+                    .volume_mm3,
+                cmd.preview_brep_sha256
+                    .clone()
+                    .expect("preview brep sha256"),
+            )
+        };
+
+        // Click real OK button in Property Manager
+        let out_pm1 = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let pm_texts1 = c18_all_texts(&out_pm1);
+        assert!(
+            pm_texts1
+                .iter()
+                .any(|t| t.contains("OK: Async-f64-Vorschau gueltig")),
+            "fresh preview badge missing: {pm_texts1:?}"
+        );
+        let ok_rect = find_button_rect(&out_pm1, "OK");
+        let _ = c19_run_desktop_frame(&ctx, &mut app, c18_click_raw_input_large(ok_rect.center()));
+        // Render Frame 0 immediately post-commit so FeatureWorks modal displays VERALTET / STALE
+        let out_after_ok = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+
+        assert!(
+            app.pending_cmd.is_none(),
+            "OK must commit and close command"
+        );
+        let edit_fid = app
+            .tree_state
+            .selected_feature
+            .expect("committed EditRecognizedHole fid");
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            base_undo_len + 1,
+            "commit must push exactly 1 Undo"
+        );
+        assert_eq!(
+            app.ctrl.doc.tnp_face_refs.get(&edit_fid).map(Vec::len),
+            Some(expected_group.len()),
+            "commit must auto-bind TNP keys for all wall + bottom faces"
+        );
+        assert_eq!(
+            app.ctrl.doc.material, base_material,
+            "material must remain untouched"
+        );
+
+        // Preview == Commit (exact volume & canonical B-Rep SHA-256)
+        let commit_vol = app.ctrl.mass_props.volume_mm3;
+        let commit_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("commit solid")
+            .canonical_brep_sha256()
+            .expect("commit sha");
+        assert!(
+            (commit_vol - preview_vol).abs() < 1e-6,
+            "Preview == Commit volume mismatch: preview={preview_vol}, commit={commit_vol}"
+        );
+        assert_eq!(
+            commit_sha, preview_sha,
+            "Preview == Commit canonical_brep_sha256 must match byte-for-byte"
+        );
+
+        // Exact analytical DeltaV = +pi * 25 * 1 (<= 1e-3 mm^3)
+        let expected_dv = std::f64::consts::PI * 25.0 * 1.0;
+        let actual_dv = commit_vol - base_vol;
+        assert!(
+            (actual_dv - expected_dv).abs() <= 1e-3,
+            "analytical DeltaV mismatch: actual={actual_dv:.6}, expected={expected_dv:.6}"
+        );
+
+        // Frame-0 Stale Gates: FeatureWorks modal IMMEDIATELY shows VERALTET / STALE + FEM/Drawing/Motion/DesignTable stale!
+        let texts_stale = c18_all_texts(&out_after_ok);
+        assert!(
+            texts_stale.iter().any(|t| t.contains("VERALTET / STALE")),
+            "FeatureWorks modal must flip to VERALTET / STALE on Frame 0: {texts_stale:?}"
+        );
+        assert!(!app.workspaces.fem.freshness.is_current_verified());
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| !f.is_current));
+        assert!(
+            !app.workspaces.assembly.motion_stale_reasons.is_empty(),
+            "Motion must flip stale on Frame 0"
+        );
+        assert!(
+            !app.config_state.design_table.stale_reasons.is_empty(),
+            "Design Table must flip stale on Frame 0"
+        );
+
+        // Click manual "Neu analysieren" button in modal -> verify web 2.000 mm & Hole 2 untouched!
+        let rescan_rect = c18_find_nth_text_rect_containing(&out_after_ok, "Neu analysieren", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(rescan_rect.center()),
+        );
+        let _ = c19_settle_featureworks_scan(&mut app);
+        let rep1 = app
+            .featureworks_report
+            .as_ref()
+            .expect("post-edit FeatureWorks report")
+            .clone();
+        assert_eq!(rep1.holes.len(), 2);
+        let h1_after = rep1
+            .holes
+            .iter()
+            .find(|h| (h.entry_point_f64[1] - h1_entry_y).abs() < 0.1)
+            .expect("hole 1 after edit");
+        let h2_after = rep1
+            .holes
+            .iter()
+            .find(|h| (h.entry_point_f64[1] - h2_entry_y).abs() < 0.1)
+            .expect("hole 2 after edit");
+        assert!(
+            (h1_after.depth_mm - 9.0).abs() < 1e-3,
+            "h1 depth={}",
+            h1_after.depth_mm
+        );
+        assert!((h1_after.diameter_mm - 10.0).abs() < 1e-3);
+        assert!(
+            (h1_after.remaining_wall_mm.expect("h1 web") - 2.0).abs() < 1e-3,
+            "remaining web must be 2.000 mm, got {:?}",
+            h1_after.remaining_wall_mm
+        );
+        assert!(
+            (h2_after.depth_mm - 10.0).abs() < 1e-3,
+            "Hole 2 depth must stay 10.000 mm"
+        );
+        assert!(
+            (h2_after.diameter_mm - 10.0).abs() < 1e-3,
+            "Hole 2 dia must stay 10.000 mm"
+        );
+        assert!(
+            (h2_after.bottom_point_f64[1] - h2_bottom_y_before).abs() < 1e-3,
+            "Hole 2 bottom Y must stay untouched"
+        );
+        assert!((h2_after.remaining_wall_mm.expect("h2 web") - 2.0).abs() < 1e-3);
+
+        // 1 Undo restores exact initial state; 1 Redo restores exact 9 mm state
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), base_doc_hash);
+        assert!((app.ctrl.mass_props.volume_mm3 - base_vol).abs() < 1e-6);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("undo solid")
+                .canonical_brep_sha256()
+                .expect("undo sha"),
+            base_sha
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.mass_props.volume_mm3 - commit_vol).abs() < 1e-6);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("redo solid")
+                .canonical_brep_sha256()
+                .expect("redo sha"),
+            commit_sha
+        );
+
+        // .hcad & .hcproj Save / Reopen with preserved Feature-IDs & untouched original STEP SHA-256
+        let fids_before: Vec<FeatureId> = app.ctrl.doc.features.iter().map(|f| f.id).collect();
+        let hcad_path = c19_temp_file("gate_ba_21mm", "hcad");
+        app.ctrl.doc.save_to_file(&hcad_path).expect("save .hcad");
+        let hcproj_path = c19_temp_file("gate_ba_21mm", "hcproj");
+        ProjectPackage::from_part(app.ctrl.doc.clone(), None, None)
+            .save_hcproj(&hcproj_path)
+            .expect("save .hcproj");
+
+        let mut reopen_hcad = c19_new_headless_app("ReopenHcad");
+        reopen_hcad.open_part_or_project_path(&hcad_path);
+        assert_eq!(
+            reopen_hcad
+                .ctrl
+                .doc
+                .features
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            fids_before
+        );
+        assert_eq!(
+            reopen_hcad
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("hcad solid")
+                .canonical_brep_sha256()
+                .expect("hcad sha"),
+            commit_sha
+        );
+        assert!((reopen_hcad.ctrl.mass_props.volume_mm3 - commit_vol).abs() < 1e-6);
+
+        let mut reopen_hcproj = c19_new_headless_app("ReopenHcproj");
+        reopen_hcproj.open_part_or_project_path(&hcproj_path);
+        assert_eq!(
+            reopen_hcproj
+                .ctrl
+                .doc
+                .features
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            fids_before
+        );
+        assert_eq!(
+            reopen_hcproj
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("hcproj solid")
+                .canonical_brep_sha256()
+                .expect("hcproj sha"),
+            commit_sha
+        );
+        assert!((reopen_hcproj.ctrl.mass_props.volume_mm3 - commit_vol).abs() < 1e-6);
+
+        // Original STEP file 100% unchanged!
+        assert_eq!(
+            c19_file_sha256(&step_21mm),
+            step_sha_before,
+            "original STEP file SHA-256 must remain 100% untouched"
+        );
+
+        eprintln!(
+            "[C19_GATE_BA_21MM_E2E] scan_ui_submit_ms={scan_submit_ms:.3} scan_compute_ms={scan_compute_ms:.2} \
+             preview_ui_submit_ms={preview_submit_ms:.3} preview_compute_ms={preview_compute_ms:.2} \
+             delta_v={actual_dv:.4} expected_dv={expected_dv:.4} web_after_mm={:.3}",
+            h1_after.remaining_wall_mm.unwrap_or(0.0)
+        );
+
+        let _ = std::fs::remove_file(&step_21mm);
+        let _ = std::fs::remove_file(&hcad_path);
+        let _ = std::fs::remove_file(&hcproj_path);
+    }
+
+    /// Cycle 19 Gate B(b) End-to-End (20 mm re-imported asymmetric STEP block `9.4`/`9.6 mm`, `1.0 mm` web):
+    /// FeatureWorks Modal -> choose Hole 1 -> "Bohrung bearbeiten..." -> Target Diameter `10.0 -> 11.0 mm` ->
+    /// OK -> Hole 2 stays `Ø10.000 mm` with untouched depth & `1.000 mm` web, exact analytical `DeltaV`!
+    #[test]
+    fn c19_gate_bb_20mm_asymmetric_step_block_diameter_edit_and_independence_e2e() {
+        let (step_20mm, step_sha_before) = c19_build_a2_20mm_step("gate_bb_20mm");
+        let ctx = egui::Context::default();
+        let mut app = c19_new_headless_app("C19_GateBb_20mm");
+
+        app.import_step_path(step_20mm.clone());
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("base solid")
+            .canonical_brep_sha256()
+            .expect("base sha");
+        let base_undo_len = app.ctrl.undo_labels.len();
+
+        app.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let (scan_submit_ms, scan_compute_ms) = c19_settle_featureworks_scan(&mut app);
+        let rep0 = app.featureworks_report.as_ref().expect("rep0").clone();
+        assert_eq!(rep0.holes.len(), 2);
+        let edited_hole_orig_depth = rep0.holes[0].depth_mm;
+        let edited_hole_entry_y = rep0.holes[0].entry_point_f64[1];
+        let other_hole_orig_depth = rep0.holes[1].depth_mm;
+        let other_hole_entry_y = rep0.holes[1].entry_point_f64[1];
+        let other_hole_bottom_y = rep0.holes[1].bottom_point_f64[1];
+
+        let out0 = c19_run_modal_settled_frame(&ctx, &mut app);
+        let edit_btn = c18_find_nth_text_rect_containing(&out0, "Bohrung bearbeiten...", 0);
+        let _ = c19_run_desktop_frame(&ctx, &mut app, c18_click_raw_input_large(edit_btn.center()));
+        assert!(app.pending_cmd.is_some());
+
+        // Type target diameter 10.0 -> 11.0 mm via real egui DragValue
+        c19_type_drag_value(&ctx, &mut app, "Ø 10.000 mm", 0, "11.0");
+        let preview_submit_ms = c18_settle_pending_async_preview(&mut app);
+        let (preview_compute_ms, preview_vol, preview_sha) = {
+            let cmd = app.pending_cmd.as_ref().expect("cmd");
+            assert!(cmd.preview_error.is_none(), "{:?}", cmd.preview_error);
+            assert!(cmd.is_preview_current());
+            assert!(cmd.edit_recognized_hole_ok_block_reason().is_none());
+            (
+                cmd.preview_elapsed_ms,
+                cmd.preview_mass_props.expect("mp").volume_mm3,
+                cmd.preview_brep_sha256.clone().expect("sha"),
+            )
+        };
+
+        let out_pm = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let ok_rect = find_button_rect(&out_pm, "OK");
+        let _ = c19_run_desktop_frame(&ctx, &mut app, c18_click_raw_input_large(ok_rect.center()));
+        let out_after = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        assert!(app.pending_cmd.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), base_undo_len + 1);
+
+        let commit_vol = app.ctrl.mass_props.volume_mm3;
+        let commit_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid")
+            .canonical_brep_sha256()
+            .expect("sha");
+        assert!((commit_vol - preview_vol).abs() < 1e-6);
+        assert_eq!(commit_sha, preview_sha);
+
+        let expected_dv =
+            -std::f64::consts::PI * (5.5_f64.powi(2) - 5.0_f64.powi(2)) * edited_hole_orig_depth;
+        let actual_dv = commit_vol - base_vol;
+        assert!(
+            (actual_dv - expected_dv).abs() <= 1e-3,
+            "Gate B(b) DeltaV mismatch: actual={actual_dv:.6}, expected={expected_dv:.6}"
+        );
+
+        // Re-scan via "Neu analysieren" -> verify Hole 2 stays Ø10.000 mm, untouched depth & 1.000 mm web!
+        let rescan_rect = c18_find_nth_text_rect_containing(&out_after, "Neu analysieren", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(rescan_rect.center()),
+        );
+        let _ = c19_settle_featureworks_scan(&mut app);
+        let rep1 = app.featureworks_report.as_ref().expect("rep1").clone();
+        assert_eq!(rep1.holes.len(), 2);
+        let h_ed = rep1
+            .holes
+            .iter()
+            .find(|h| (h.entry_point_f64[1] - edited_hole_entry_y).abs() < 0.1)
+            .expect("edited hole");
+        let h_oth = rep1
+            .holes
+            .iter()
+            .find(|h| (h.entry_point_f64[1] - other_hole_entry_y).abs() < 0.1)
+            .expect("other hole");
+        assert!((h_ed.diameter_mm - 11.0).abs() < 1e-3);
+        assert!((h_ed.depth_mm - edited_hole_orig_depth).abs() < 1e-3);
+        assert!((h_ed.remaining_wall_mm.expect("web") - 1.0).abs() < 1e-3);
+        assert!((h_oth.diameter_mm - 10.0).abs() < 1e-3);
+        assert!((h_oth.depth_mm - other_hole_orig_depth).abs() < 1e-3);
+        assert!((h_oth.bottom_point_f64[1] - other_hole_bottom_y).abs() < 1e-3);
+        assert!((h_oth.remaining_wall_mm.expect("web") - 1.0).abs() < 1e-3);
+
+        // Undo / Redo + original STEP untouched
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("s")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            base_sha
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("s")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            commit_sha
+        );
+        assert_eq!(c19_file_sha256(&step_20mm), step_sha_before);
+
+        eprintln!(
+            "[C19_GATE_BB_20MM_E2E] scan_ui_submit_ms={scan_submit_ms:.3} scan_compute_ms={scan_compute_ms:.2} \
+             preview_ui_submit_ms={preview_submit_ms:.3} preview_compute_ms={preview_compute_ms:.2} \
+             delta_v={actual_dv:.4} expected_dv={expected_dv:.4}"
+        );
+        let _ = std::fs::remove_file(&step_20mm);
+    }
+
+    /// Cycle 19 Desktop Cases:
+    /// - A4 Split Through Bore (2x180° STEP split): 1 Through hole, full 2-face group highlight,
+    ///   depth input locked, Ø10 -> Ø12 mm edit, 1 Undo/Redo.
+    /// - A3 Rounded-Sphere Blind Hole: locked with E_UNSUPPORTED reason, edit cannot start.
+    /// - A5 180° Partial Cylinder & Stepped Counterbore: shown in "Nicht sicher erkannt" warning block
+    ///   with full face-group highlight and ZERO edit buttons.
+    /// - Multi-Solid STEP: blocked fail-closed, edit cannot start.
+    #[test]
+    fn c19_split_through_bore_and_unsupported_uncertain_multisolid_guards_e2e() {
+        use hainbuch_core::HoleClassification;
+        use hainbuch_kernel::{BrepSolid, PlaneFrame};
+
+        let ctx = egui::Context::default();
+
+        // --- PART A: A4 2x180-deg Split Through Bore ---
+        let blk = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+        let cyl =
+            BrepSolid::make_cylinder(5.0, 24.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+        let base_through = blk.cut(&cyl).expect("cut");
+        let cyl_fid = base_through
+            .tessellate(0.2, 0.25)
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("cyl face")
+            .id;
+        let split_through = base_through
+            .split_face(cyl_fid, &PlaneFrame::right())
+            .expect("split 180");
+        let step_a4 = c19_temp_file("a4_split_through", "step");
+        split_through
+            .export_step_ap242(&step_a4)
+            .expect("export a4");
+
+        let mut app_a4 = c19_new_headless_app("C19_A4_SplitThrough");
+        app_a4.import_step_path(step_a4.clone());
+        let a4_base_vol = app_a4.ctrl.mass_props.volume_mm3;
+        let a4_base_sha = app_a4
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("s")
+            .canonical_brep_sha256()
+            .expect("sha");
+        let a4_base_undo = app_a4.ctrl.undo_labels.len();
+
+        app_a4.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let (a4_scan_submit_ms, a4_scan_compute_ms) = c19_settle_featureworks_scan(&mut app_a4);
+        let rep_a4 = app_a4.featureworks_report.as_ref().expect("rep_a4").clone();
+        assert_eq!(rep_a4.holes.len(), 1);
+        assert!(rep_a4.uncertain_holes.is_empty());
+        assert_eq!(rep_a4.holes[0].classification, HoleClassification::Through);
+        assert_eq!(rep_a4.holes[0].all_face_ids.len(), 2);
+
+        let out_a4 = c19_run_modal_settled_frame(&ctx, &mut app_a4);
+        let h_rect = c18_find_nth_text_rect_containing(&out_a4, "[Bohrung #1]", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app_a4,
+            c18_click_raw_input_large(h_rect.center()),
+        );
+        assert_eq!(
+            app_a4.selection.selected_faces.len(),
+            2,
+            "A4 split through bore must highlight BOTH 180-deg cylinder faces"
+        );
+
+        let out_a4_1 = c19_run_desktop_frame(&ctx, &mut app_a4, c18_raw_input_large());
+        let edit_a4 = c18_find_nth_text_rect_containing(&out_a4_1, "Bohrung bearbeiten...", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app_a4,
+            c18_click_raw_input_large(edit_a4.center()),
+        );
+        let out_a4_pm = c19_run_desktop_frame(&ctx, &mut app_a4, c18_raw_input_large());
+        let a4_pm_texts = c18_all_texts(&out_a4_pm);
+        assert!(
+            a4_pm_texts
+                .iter()
+                .any(|t| t.contains("Ziel-Tiefe: gesperrt (Durchgangsbohrung")),
+            "Through hole must lock depth input: {a4_pm_texts:?}"
+        );
+        assert!(
+            !a4_pm_texts.iter().any(|t| t == "Ziel-Tiefe (mm):"),
+            "Through hole must NOT render an editable depth field"
+        );
+
+        c19_type_drag_value(&ctx, &mut app_a4, "Ø 10.000 mm", 0, "12.0");
+        let a4_prev_submit_ms = c18_settle_pending_async_preview(&mut app_a4);
+        let a4_prev_compute_ms = app_a4.pending_cmd.as_ref().expect("cmd").preview_elapsed_ms;
+        let out_a4_ok = c19_run_desktop_frame(&ctx, &mut app_a4, c18_raw_input_large());
+        let ok_a4 = find_button_rect(&out_a4_ok, "OK");
+        let _ = c19_run_desktop_frame(&ctx, &mut app_a4, c18_click_raw_input_large(ok_a4.center()));
+        assert!(app_a4.pending_cmd.is_none());
+        assert_eq!(app_a4.ctrl.undo_labels.len(), a4_base_undo + 1);
+        let expected_dv_a4 = -std::f64::consts::PI * (36.0 - 25.0) * 20.0;
+        let actual_dv_a4 = app_a4.ctrl.mass_props.volume_mm3 - a4_base_vol;
+        assert!((actual_dv_a4 - expected_dv_a4).abs() <= 1e-3);
+        eprintln!(
+            "[C19_A4_SPLIT_THROUGH_E2E] scan_ui_submit_ms={a4_scan_submit_ms:.3} scan_compute_ms={a4_scan_compute_ms:.2} \
+             preview_ui_submit_ms={a4_prev_submit_ms:.3} preview_compute_ms={a4_prev_compute_ms:.2} \
+             delta_v={actual_dv_a4:.4} expected_dv={expected_dv_a4:.4}"
+        );
+        let a4_edit_sha = app_a4
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("s")
+            .canonical_brep_sha256()
+            .expect("sha");
+        app_a4.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            app_a4
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("s")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            a4_base_sha
+        );
+        app_a4.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(
+            app_a4
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("s")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            a4_edit_sha
+        );
+        let _ = std::fs::remove_file(&step_a4);
+
+        // --- PART B: A3 Rounded-Sphere Blind Hole -> locked with E_UNSUPPORTED ---
+        let blk25 = BrepSolid::make_box([40.0, 25.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk25");
+        let cyl10 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl10");
+        let sph = c19_build_sphere_r5_at(0.0, 10.0, 0.0);
+        let a3a = blk25
+            .cut(&cyl10.fuse(&sph).expect("fuse"))
+            .expect("cut a3a");
+        let step_a3 = c19_temp_file("a3_rounded_sphere", "step");
+        a3a.export_step_ap242(&step_a3).expect("export a3");
+
+        let mut app_a3 = c19_new_headless_app("C19_A3_Rounded");
+        app_a3.import_step_path(step_a3.clone());
+        app_a3.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let _ = c19_settle_featureworks_scan(&mut app_a3);
+        let rep_a3 = app_a3.featureworks_report.as_ref().expect("rep_a3").clone();
+        assert_eq!(rep_a3.holes.len(), 1);
+        assert_eq!(
+            rep_a3.holes[0].classification,
+            HoleClassification::BlindRoundedSphere
+        );
+        assert!(!rep_a3.holes[0].editable);
+        let out_a3 = c19_run_modal_settled_frame(&ctx, &mut app_a3);
+        let texts_a3 = c18_all_texts(&out_a3);
+        assert!(texts_a3.iter().any(|t| t.contains("Sackloch (Rundboden)")));
+        assert!(texts_a3.iter().any(|t| t.contains("E_UNSUPPORTED")));
+        // Clicking disabled edit button starts NOTHING; direct StartEditRecognizedHole fails closed
+        let dis_btn = c18_find_nth_text_rect_containing(&out_a3, "Bohrung bearbeiten...", 0);
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app_a3,
+            c18_click_raw_input_large(dis_btn.center()),
+        );
+        assert!(app_a3.pending_cmd.is_none());
+        app_a3.handle_dialog_action(
+            &ctx,
+            DialogAction::StartEditRecognizedHole(Box::new(rep_a3.holes[0].clone())),
+        );
+        assert!(app_a3.pending_cmd.is_none());
+        let _ = std::fs::remove_file(&step_a3);
+
+        // --- PART C: A5 180° Partial Cylinder & Stepped Counterbore -> "Nicht sicher erkannt" ---
+        let notch_c =
+            BrepSolid::make_cylinder(5.0, 24.0, [20.0, -2.0, 0.0], [0.0, 1.0, 0.0]).expect("notch");
+        let step_notch = c19_temp_file("a5_partial_180", "step");
+        blk.cut(&notch_c)
+            .expect("cut notch")
+            .export_step_ap242(&step_notch)
+            .expect("export notch");
+
+        let cb2 =
+            BrepSolid::make_cylinder(8.0, 7.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("cb2");
+        let step_cb = c19_temp_file("a5_stepped_cb", "step");
+        base_through
+            .cut(&cb2)
+            .expect("cut cb")
+            .export_step_ap242(&step_cb)
+            .expect("export cb");
+
+        for (tag, p) in [("partial_180", &step_notch), ("stepped_cb", &step_cb)] {
+            let mut app_u = c19_new_headless_app(&format!("C19_{tag}"));
+            app_u.import_step_path(p.clone());
+            app_u.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+            let _ = c19_settle_featureworks_scan(&mut app_u);
+            let rep_u = app_u.featureworks_report.as_ref().expect("rep_u").clone();
+            assert!(rep_u.holes.is_empty(), "{tag}: must have 0 certified holes");
+            assert!(
+                !rep_u.uncertain_holes.is_empty(),
+                "{tag}: must populate uncertain_holes"
+            );
+            let out_u = c19_run_modal_settled_frame(&ctx, &mut app_u);
+            let texts_u = c18_all_texts(&out_u);
+            assert!(
+                texts_u.iter().any(|t| t.contains("Nicht sicher erkannt")),
+                "{tag}: missing uncertain warning header: {texts_u:?}"
+            );
+            assert!(
+                !texts_u.iter().any(|t| t.contains("Bohrung bearbeiten...")),
+                "{tag}: uncertain holes MUST NOT render any edit button!"
+            );
+            // Clicking uncertain hole marks its full face group
+            let u_rect = c18_find_nth_text_rect_containing(&out_u, "[Unsicher #1]", 0);
+            let _ =
+                c19_run_desktop_frame(&ctx, &mut app_u, c18_click_raw_input_large(u_rect.center()));
+            assert!(!app_u.selection.selected_faces.is_empty());
+        }
+        let _ = std::fs::remove_file(&step_notch);
+        let _ = std::fs::remove_file(&step_cb);
+
+        // --- PART D: Multi-Solid STEP -> edit blocked fail-closed ---
+        let box2 = BrepSolid::make_box([20.0, 20.0, 20.0], [80.0, 0.0, 0.0]).expect("box2");
+        let multi = base_through.fuse(&box2).expect("multi-solid compound");
+        let step_ms = c19_temp_file("multi_solid", "step");
+        multi.export_step_ap242(&step_ms).expect("export ms");
+        let mut app_ms = c19_new_headless_app("C19_MultiSolid");
+        app_ms.import_step_path(step_ms.clone());
+        app_ms.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let _ = c19_settle_featureworks_scan(&mut app_ms);
+        let rep_ms = app_ms.featureworks_report.as_ref().expect("rep_ms").clone();
+        assert!(
+            rep_ms.holes.iter().all(|h| !h.editable)
+                && rep_ms.uncertain_holes.iter().all(|h| !h.editable),
+            "multi-solid must mark all holes non-editable: holes={:?} uncertain={:?}",
+            rep_ms.holes,
+            rep_ms.uncertain_holes
+        );
+        if let Some(h) = rep_ms
+            .holes
+            .first()
+            .or_else(|| rep_ms.uncertain_holes.first())
+        {
+            app_ms.handle_dialog_action(
+                &ctx,
+                DialogAction::StartEditRecognizedHole(Box::new(h.clone())),
+            );
+            assert!(app_ms.pending_cmd.is_none());
+        }
+        let _ = std::fs::remove_file(&step_ms);
+    }
+
+    /// Cycle 19 Negative Matrix, Cancel, Deterministic `PreviewTestGateHandle` Async-Stale-Race,
+    /// and Stale Scan-Identity Rejection after Undo / Edit / Suppression (0 Undo, 0 mutation!).
+    #[test]
+    fn c19_negative_matrix_cancel_stale_scan_and_async_race_e2e() {
+        use hainbuch_core::evidence::ContentHash;
+
+        let (step_21mm, step_sha_before) = c19_build_a1_21mm_step("neg_matrix_21mm");
+        let ctx = egui::Context::default();
+        let mut app = c19_new_headless_app("C19_NegativeMatrix");
+
+        let active_hcad = c19_temp_file("neg_matrix_active", "hcad");
+        app.import_step_path(step_21mm.clone());
+        app.ctrl.current_file = Some(active_hcad.clone());
+        let base_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let base_undo_len = app.ctrl.undo_labels.len();
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid")
+            .canonical_brep_sha256()
+            .expect("sha");
+        let base_material = app.ctrl.doc.material;
+
+        let assert_untouched = |a: &HainbuchCadApp, label: &str| {
+            assert_eq!(
+                ContentHash::from_json(&a.ctrl.doc),
+                base_doc_hash,
+                "{label}: doc mutated"
+            );
+            assert_eq!(
+                a.ctrl.undo_labels.len(),
+                base_undo_len,
+                "{label}: must push 0 Undo"
+            );
+            assert!((a.ctrl.mass_props.volume_mm3 - base_vol).abs() < 1e-6);
+            assert_eq!(
+                a.ctrl
+                    .solid
+                    .as_ref()
+                    .expect("solid")
+                    .canonical_brep_sha256()
+                    .expect("sha"),
+                base_sha
+            );
+            assert_eq!(a.ctrl.doc.material, base_material);
+            assert_eq!(a.ctrl.current_file.as_ref(), Some(&active_hcad));
+            assert_eq!(c19_file_sha256(&step_21mm), step_sha_before);
+        };
+
+        // Run valid FeatureWorks scan
+        app.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let _ = c19_settle_featureworks_scan(&mut app);
+        let hole1 = app.featureworks_report.as_ref().expect("rep").holes[0].clone();
+
+        // 1. Invalid inputs: NaN, 0.0, and Web Breakthrough (10.0 -> 11.5 mm)
+        for (lbl, bad_depth) in [
+            ("nan_depth", f64::NAN),
+            ("zero_depth", 0.0),
+            ("web_breakthrough_11_5mm", 11.5),
+        ] {
+            app.handle_dialog_action(
+                &ctx,
+                DialogAction::StartEditRecognizedHole(Box::new(hole1.clone())),
+            );
+            {
+                let cmd = app.pending_cmd.as_mut().expect("cmd");
+                if let FeatureKind::EditRecognizedHole {
+                    target_depth_mm, ..
+                } = &mut cmd.kind
+                {
+                    *target_depth_mm = Some(bad_depth);
+                }
+                cmd.mark_dirty();
+            }
+            let _ = c18_settle_pending_async_preview(&mut app);
+            {
+                let cmd = app.pending_cmd.as_ref().expect("cmd");
+                assert!(
+                    cmd.preview_error.is_some(),
+                    "{lbl}: async preview must surface fail-closed error"
+                );
+                assert!(
+                    cmd.edit_recognized_hole_ok_block_reason().is_some(),
+                    "{lbl}: OK button must remain disabled"
+                );
+            }
+            // Even forced commit fails closed with 0 Undo and 0 mutation!
+            app.commit_pending_feature();
+            assert_untouched(&app, lbl);
+            app.cancel_pending_cmd(&ctx);
+        }
+
+        // 2. Cancel ("Abbrechen" button in Property Manager) -> 0 Undo, 0 mutation!
+        app.handle_dialog_action(
+            &ctx,
+            DialogAction::StartEditRecognizedHole(Box::new(hole1.clone())),
+        );
+        c19_type_drag_value(&ctx, &mut app, "T 10.000 mm", 0, "9.0");
+        let _ = c18_settle_pending_async_preview(&mut app);
+        let out_cancel = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let cancel_rect = find_button_rect(&out_cancel, "Abbrechen");
+        let _ = c19_run_desktop_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(cancel_rect.center()),
+        );
+        assert!(app.pending_cmd.is_none());
+        assert_untouched(&app, "cancel_button");
+
+        // 3. Deterministic PreviewTestGateHandle Async-Stale-Race (Gen A 9.0 mm held while Gen B 8.5 mm supersedes!)
+        app.handle_dialog_action(
+            &ctx,
+            DialogAction::StartEditRecognizedHole(Box::new(hole1.clone())),
+        );
+        {
+            let cmd = app.pending_cmd.as_mut().expect("race cmd");
+            if let FeatureKind::EditRecognizedHole {
+                target_depth_mm, ..
+            } = &mut cmd.kind
+            {
+                *target_depth_mm = Some(9.0);
+            }
+            cmd.mark_dirty();
+        }
+        let t_race = std::time::Instant::now();
+        let (gen_a, gate_a) = {
+            let cmd = app.pending_cmd.as_mut().expect("race cmd");
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_race,
+            );
+            let next_gen = cmd.request_generation();
+            let gate = cmd
+                .ensure_async_worker_for_test()
+                .install_publish_gate_for_test(next_gen);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(80),
+            );
+            (next_gen, gate)
+        };
+        assert!(
+            gate_a.wait_until_arrived(std::time::Duration::from_secs(30)),
+            "Gen A ({gen_a}) must reach publish gate deterministically"
+        );
+        // Supersede with Gen B (8.5 mm) BEFORE releasing stale Gen A!
+        {
+            let cmd = app.pending_cmd.as_mut().expect("race cmd");
+            if let FeatureKind::EditRecognizedHole {
+                target_depth_mm, ..
+            } = &mut cmd.kind
+            {
+                *target_depth_mm = Some(8.5);
+            }
+            cmd.mark_dirty();
+            assert!(
+                cmd.edit_recognized_hole_ok_block_reason().is_some(),
+                "OK must immediately lock when input supersedes in-flight preview"
+            );
+        }
+        gate_a.release();
+        assert!(gate_a.wait_until_finished(std::time::Duration::from_secs(30)));
+        // Poll immediately during debounce: stale Gen A (9.0 mm) MUST NOT surface!
+        {
+            let cmd = app.pending_cmd.as_mut().expect("race cmd");
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(90),
+            );
+            assert!(
+                cmd.preview_mass_props.is_none(),
+                "stale Gen A preview must NEVER overwrite newer Gen B input"
+            );
+            // Advance past debounce window monotonically and settle Gen B (8.5 mm) deterministically
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(180),
+            );
+            let gen_b = cmd.ensure_async_worker_for_test().latest_generation();
+            assert!(
+                cmd.ensure_async_worker_for_test()
+                    .wait_until_generation_settled_for_test(
+                        gen_b,
+                        std::time::Duration::from_secs(30),
+                    ),
+                "Gen B ({gen_b}) must settle deterministically"
+            );
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(200),
+            );
+        }
+        let gen_b_vol = app
+            .pending_cmd
+            .as_ref()
+            .expect("cmd")
+            .preview_mass_props
+            .expect("Gen B mass_props")
+            .volume_mm3;
+        let expected_vol_8_5 = base_vol + std::f64::consts::PI * 25.0 * 1.5;
+        assert!(
+            (gen_b_vol - expected_vol_8_5).abs() <= 1e-3,
+            "settled preview must reflect Gen B (8.5 mm), got {gen_b_vol:.4} vs {expected_vol_8_5:.4}"
+        );
+        app.cancel_pending_cmd(&ctx);
+        assert_untouched(&app, "stale_race_cancel");
+
+        // 4. Stale Scan-Identity Guard after model mutation (Undo / Edit / Suppression)
+        // Perform a valid commit to mutate the model while modal stays open with old scan identity
+        app.handle_dialog_action(
+            &ctx,
+            DialogAction::StartEditRecognizedHole(Box::new(hole1.clone())),
+        );
+        c19_type_drag_value(&ctx, &mut app, "T 10.000 mm", 0, "9.0");
+        let _ = c18_settle_pending_async_preview(&mut app);
+        app.commit_pending_feature();
+        assert_eq!(app.ctrl.undo_labels.len(), base_undo_len + 1);
+        let post_commit_undo_len = app.ctrl.undo_labels.len();
+
+        // Modal has old scan identity -> VERALTET / STALE, StartEditRecognizedHole rejected fail-closed!
+        let out_stale = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        let stale_texts = c18_all_texts(&out_stale);
+        assert!(stale_texts.iter().any(|t| t.contains("VERALTET / STALE")));
+        app.handle_dialog_action(
+            &ctx,
+            DialogAction::StartEditRecognizedHole(Box::new(hole1.clone())),
+        );
+        assert!(
+            app.pending_cmd.is_none(),
+            "stale FeatureWorks report must reject StartEditRecognizedHole fail-closed"
+        );
+        assert!(app.status_toast.contains("STALE") || app.status_toast.contains("veraltet"));
+        assert_eq!(app.ctrl.undo_labels.len(), post_commit_undo_len);
+
+        // Undo back -> STILL stale against the post-edit or pre-edit mismatch unless rescanned
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_untouched(&app, "undo_after_stale_guard");
+        let out_after_undo = c19_run_desktop_frame(&ctx, &mut app, c18_raw_input_large());
+        assert!(
+            c18_all_texts(&out_after_undo)
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE")),
+            "Undo increments mesh_revision -> old scan_identity MUST remain VERALTET / STALE until manual rescan!"
+        );
+        app.handle_dialog_action(&ctx, DialogAction::StartEditRecognizedHole(Box::new(hole1)));
+        assert!(app.pending_cmd.is_none());
+
+        let _ = std::fs::remove_file(&step_21mm);
     }
 }

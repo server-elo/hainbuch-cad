@@ -14,7 +14,8 @@ use crate::{
     ResolvedRefPlane, SavedCameraView, CURRENT_SCHEMA_VERSION,
 };
 use hainbuch_kernel::{
-    BrepSolid, KernelError, KernelErrorCode, MassProperties, RenderMesh, SeamContinuityLevel,
+    BrepSolid, HoleClassification, KernelError, KernelErrorCode, MassProperties,
+    RecognizedHoleEditKind, RenderMesh, SeamContinuityLevel,
 };
 use hainbuch_sketch::{Sketch2D, Sketch3D};
 use serde::{Deserialize, Serialize};
@@ -503,6 +504,27 @@ pub enum FeatureKind {
         face_signature: Option<FaceSignature>,
         offset_mm: f64,
     },
+    /// Transparent direct edit of a FeatureWorks-recognized B-Rep hole (`BlindFlat` or `Through`)
+    /// anchored to the hole's wall & bottom faces via persistent TNP keys + exact `f64` `FaceSignature`s.
+    EditRecognizedHole {
+        classification: HoleClassification,
+        edit_kind: RecognizedHoleEditKind,
+        wall_face_ids: Vec<u32>,
+        #[serde(default)]
+        bottom_face_ids: Vec<u32>,
+        #[serde(default)]
+        wall_face_signatures: Vec<FaceSignature>,
+        #[serde(default)]
+        bottom_face_signatures: Vec<FaceSignature>,
+        expected_entry_point_f64: [f64; 3],
+        expected_axis_dir_f64: [f64; 3],
+        original_diameter_mm: f64,
+        original_depth_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_diameter_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_depth_mm: Option<f64>,
+    },
     /// Direct editing: split a face along its intersection with a reference plane.
     SplitFace {
         face_id: u32,
@@ -693,6 +715,7 @@ impl FeatureKind {
             FeatureKind::Groove { .. } => "Einstich",
             FeatureKind::DeleteFace { .. } => "Flaeche loeschen",
             FeatureKind::MoveFace { .. } => "Flaeche verschieben",
+            FeatureKind::EditRecognizedHole { .. } => "Bohrung bearbeiten (FeatureWorks)",
             FeatureKind::SplitFace { .. } => "Flaeche teilen",
             FeatureKind::DeepHeal => "Geometrie heilen",
             FeatureKind::SheetMetal { .. } => "Blech",
@@ -726,6 +749,16 @@ impl FeatureKind {
                 remove_face_ids, ..
             } => (remove_face_ids.clone(), Vec::new()),
             FeatureKind::DeleteFace { face_ids, .. } => (face_ids.clone(), Vec::new()),
+            FeatureKind::EditRecognizedHole {
+                wall_face_ids,
+                bottom_face_ids,
+                ..
+            } => {
+                let mut all = Vec::with_capacity(wall_face_ids.len() + bottom_face_ids.len());
+                all.extend(wall_face_ids.iter().copied());
+                all.extend(bottom_face_ids.iter().copied());
+                (all, Vec::new())
+            }
             FeatureKind::SketchOnFace { face_id, .. }
             | FeatureKind::MoveFace { face_id, .. }
             | FeatureKind::SplitFace { face_id, .. }
@@ -926,6 +959,7 @@ impl FeatureNode {
             FeatureKind::Groove { .. } => "[GR]",
             FeatureKind::DeleteFace { .. } => "[DF]",
             FeatureKind::MoveFace { .. } => "[MF]",
+            FeatureKind::EditRecognizedHole { .. } => "[EH]",
             FeatureKind::SplitFace { .. } => "[TL]",
             FeatureKind::DeepHeal => "[HL]",
             FeatureKind::SheetMetal { .. } => "[BL]",
@@ -1392,6 +1426,22 @@ impl PartDocument {
                     }
                 }
             }
+            FeatureKind::EditRecognizedHole {
+                wall_face_ids,
+                bottom_face_ids,
+                ..
+            } => {
+                let expected = wall_face_ids.len() + bottom_face_ids.len();
+                let mut collected = Vec::with_capacity(expected);
+                for fid in wall_face_ids.iter().chain(bottom_face_ids.iter()) {
+                    if let Some(k) = registry.face_id_to_key.get(fid) {
+                        collected.push(k.clone());
+                    }
+                }
+                if expected > 0 && collected.len() == expected {
+                    face_keys.extend(collected);
+                }
+            }
             FeatureKind::SketchOnFace { face_id, .. }
             | FeatureKind::MoveFace { face_id, .. }
             | FeatureKind::SplitFace { face_id, .. }
@@ -1805,6 +1855,60 @@ impl PartDocument {
                 face_id,
                 face_signature,
                 offset_mm,
+            },
+        )
+    }
+
+    /// Appends a transparent, reversible [`FeatureKind::EditRecognizedHole`] feature bound to
+    /// `hole`'s exact wall and bottom faces with `f64`-backed [`FaceSignature`]s.
+    /// Call [`Self::auto_bind_tnp_for_feature`] with the pre-edit `TnpRegistry` immediately after
+    /// to bind persistent OCCT TNP face provenance keys.
+    pub fn add_edit_recognized_hole(
+        &mut self,
+        name: impl Into<String>,
+        hole: &crate::RecognizedHole,
+        edit_kind: RecognizedHoleEditKind,
+        target_diameter_mm: Option<f64>,
+        target_depth_mm: Option<f64>,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let wall_ids = if !hole.wall_face_ids.is_empty() {
+            hole.wall_face_ids.clone()
+        } else {
+            hole.face_ids.clone()
+        };
+        let bottom_ids = hole.bottom_face_ids.clone();
+        let collect_sigs = |ids: &[u32]| -> Vec<FaceSignature> {
+            match mesh {
+                Some(m) => ids
+                    .iter()
+                    .filter_map(|&fid| {
+                        m.faces
+                            .iter()
+                            .find(|f| f.id == fid)
+                            .map(FaceSignature::from)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        let wall_face_signatures = collect_sigs(&wall_ids);
+        let bottom_face_signatures = collect_sigs(&bottom_ids);
+        self.push_feature(
+            name,
+            FeatureKind::EditRecognizedHole {
+                classification: hole.classification,
+                edit_kind,
+                wall_face_ids: wall_ids,
+                bottom_face_ids: bottom_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                expected_entry_point_f64: hole.entry_point_f64,
+                expected_axis_dir_f64: hole.axis_dir,
+                original_diameter_mm: hole.diameter_mm,
+                original_depth_mm: hole.depth_mm,
+                target_diameter_mm,
+                target_depth_mm,
             },
         )
     }

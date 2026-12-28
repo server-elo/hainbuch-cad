@@ -7,7 +7,10 @@
 
 use crate::commands::{HolePickStage, PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
-use crate::ui::i18n::{active_unit_system, drag_length_mm, drag_length_mm_prefixed, t};
+use crate::ui::dialogs::hole_classification_label_de;
+use crate::ui::i18n::{
+    active_unit_system, drag_length_mm, drag_length_mm_precision, drag_length_mm_prefixed, t,
+};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
@@ -24,8 +27,9 @@ use hainbuch_core::threads::{
 };
 use hainbuch_core::{
     BasePlane, BooleanOp, BoundaryPatchMode, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
-    KnurlPattern, PartDocument, PlaneRef, RefPlaneDef, ResolvedRefPlane, SeamContinuityLevel,
-    SurfaceGuideRef, SurfaceProfileRef, SurfaceSeamContinuityReport,
+    HoleClassification, KnurlPattern, PartDocument, PlaneRef, RecognizedHoleEditKind, RefPlaneDef,
+    ResolvedRefPlane, SeamContinuityLevel, SurfaceGuideRef, SurfaceProfileRef,
+    SurfaceSeamContinuityReport,
 };
 use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
 use hainbuch_sketch::{
@@ -226,6 +230,9 @@ pub fn draw_property_manager_contents(
                 | FeatureKind::SurfaceExtend { .. }
                 | FeatureKind::BoundaryPatchG2 { .. }
                 | FeatureKind::GuideLoft { .. } => cmd.validate_before_commit().err(),
+                FeatureKind::EditRecognizedHole { .. } => {
+                    cmd.edit_recognized_hole_ok_block_reason()
+                }
                 _ => None,
             },
         };
@@ -435,6 +442,7 @@ pub fn draw_property_manager_contents(
                             cmd.current_preview_surface_continuity_if_fresh().cloned();
                         let preview_stale_or_computing = cmd.preview_is_stale_or_computing();
                         let preview_error_snapshot = cmd.preview_error.clone();
+                        let hole_remaining_wall = cmd.recognized_hole_remaining_wall_mm;
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
@@ -452,6 +460,7 @@ pub fn draw_property_manager_contents(
                             preview_stale_or_computing,
                             preview_error_snapshot.as_deref(),
                             Some(&mut cmd.show_surface_zebra_diagnostic),
+                            hole_remaining_wall,
                         ) {
                             if let (
                                 Some((old_plane, old_x, old_y)),
@@ -536,10 +545,15 @@ pub fn draw_property_manager_contents(
                             );
                         } else if cmd.preview_enabled && cmd.current_preview_mesh_if_fresh().is_some() {
                             ui.separator();
-                            ui.colored_label(
-                                CAD_GREEN,
-                                RichText::new("OK: 3D-Vorschau gueltig - bereit fuer OK").small(),
-                            );
+                            let ok_msg = if matches!(cmd.kind, FeatureKind::EditRecognizedHole { .. }) {
+                                format!(
+                                    "OK: Async-f64-Vorschau gueltig ({:.1} ms) - bereit fuer OK",
+                                    cmd.preview_elapsed_ms
+                                )
+                            } else {
+                                "OK: 3D-Vorschau gueltig - bereit fuer OK".to_string()
+                            };
+                            ui.colored_label(CAD_GREEN, RichText::new(ok_msg).small());
                         }
                     });
 
@@ -1216,6 +1230,7 @@ pub fn draw_property_manager_contents(
                         false,
                         None,
                         None,
+                        None,
                     ) {
                         mutated = true;
                         if node.kind.explicit_topo_ref_ids() != prev_refs {
@@ -1504,6 +1519,7 @@ fn draw_feature_kind_editor(
     preview_stale_or_computing: bool,
     preview_error: Option<&str>,
     show_surface_zebra_diagnostic: Option<&mut bool>,
+    recognized_hole_remaining_wall_mm: Option<f64>,
 ) -> bool {
     let mut changed = false;
     match kind {
@@ -3351,6 +3367,176 @@ fn draw_feature_kind_editor(
                 .small()
                 .color(CAD_MUTED),
             );
+        }
+        FeatureKind::EditRecognizedHole {
+            classification,
+            edit_kind,
+            wall_face_ids,
+            bottom_face_ids,
+            original_diameter_mm,
+            original_depth_mm,
+            target_diameter_mm,
+            target_depth_mm,
+            ..
+        } => {
+            Frame::group(ui.style())
+                .fill(Color32::from_rgb(245, 248, 254))
+                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Direkte reversible Bohrungsbearbeitung auf importiertem B-Rep (keine Rekonstruktion urspruenglicher Skizzenhistorie)",
+                        )
+                        .small()
+                        .strong()
+                        .color(CAD_NAVY),
+                    );
+                });
+            ui.add_space(4.0);
+
+            let total_faces = wall_face_ids.len() + bottom_face_ids.len();
+            egui::Grid::new("edit_recognized_hole_origin_grid")
+                .striped(true)
+                .spacing([8.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Bohrungstyp:").small().strong());
+                    ui.label(
+                        RichText::new(hole_classification_label_de(*classification))
+                            .small()
+                            .color(CAD_BLUE),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("Ø_alt:").small().strong());
+                    ui.label(RichText::new(format!("{original_diameter_mm:.3} mm")).small());
+                    ui.end_row();
+                    ui.label(RichText::new("Tiefe_alt:").small().strong());
+                    ui.label(RichText::new(format!("{original_depth_mm:.3} mm")).small());
+                    ui.end_row();
+                    ui.label(RichText::new("Flaechengruppe:").small().strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{total_faces} Flaechen ({} Wand, {} Boden)",
+                            wall_face_ids.len(),
+                            bottom_face_ids.len()
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                    ui.end_row();
+                    if let Some(rw) = recognized_hole_remaining_wall_mm {
+                        ui.label(RichText::new("Reststeg:").small().strong());
+                        ui.label(RichText::new(format!("{rw:.3} mm")).small());
+                        ui.end_row();
+                    }
+                });
+            ui.separator();
+
+            if !classification.supports_direct_edit() {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "[!] E_UNSUPPORTED: Nur Durchgangsbohrungen (Through) und flache Sackloecher (BlindFlat) werden direkt bearbeitet.",
+                    )
+                    .small(),
+                );
+            } else {
+                // Target diameter input (exact f64, 3 decimal places)
+                let dia_val = target_diameter_mm.get_or_insert(*original_diameter_mm);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ziel-Durchmesser (mm):").small().strong());
+                    if drag_length_mm_precision(ui, dia_val, "Ø ", 0.1, 0.0..=10_000.0, 3).changed()
+                    {
+                        changed = true;
+                    }
+                    if (*dia_val - *original_diameter_mm).abs() >= 2e-4
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Ausgangs-Durchmesser wiederherstellen")
+                            .clicked()
+                    {
+                        *dia_val = *original_diameter_mm;
+                        changed = true;
+                    }
+                });
+
+                // Target depth input — STRICTLY ONLY for BlindFlat, NEVER for Through!
+                if *classification == HoleClassification::BlindFlat {
+                    let depth_val = target_depth_mm.get_or_insert(*original_depth_mm);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Ziel-Tiefe (mm):").small().strong());
+                        if drag_length_mm_precision(ui, depth_val, "T ", 0.1, 0.0..=10_000.0, 3)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if (*depth_val - *original_depth_mm).abs() >= 1e-4
+                            && ui
+                                .small_button("Reset")
+                                .on_hover_text("Ausgangs-Tiefe wiederherstellen")
+                                .clicked()
+                        {
+                            *depth_val = *original_depth_mm;
+                            changed = true;
+                        }
+                    });
+                    if let Some(rw) = recognized_hole_remaining_wall_mm {
+                        let est_web = rw - (*depth_val - *original_depth_mm);
+                        let (lbl, col) = if !est_web.is_finite() || est_web <= 0.05 {
+                            (
+                                format!(
+                                    "Geschaetzter Reststeg: {:.3} mm (Durchbruch-Warnung!)",
+                                    est_web
+                                ),
+                                HAINBUCH_RED,
+                            )
+                        } else {
+                            (format!("Geschaetzter Reststeg: {est_web:.3} mm"), CAD_GREEN)
+                        };
+                        ui.colored_label(col, RichText::new(lbl).small());
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Ziel-Tiefe: gesperrt (Durchgangsbohrung — nur Durchmesser aenderbar)",
+                        )
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                }
+
+                // Keep edit_kind synchronized for BlindFlat after any UI change
+                if changed && *classification == HoleClassification::BlindFlat {
+                    let dia_changed = target_diameter_mm.is_some_and(|d| {
+                        !d.is_finite() || (d - *original_diameter_mm).abs() >= 2e-4
+                    });
+                    let depth_changed = target_depth_mm
+                        .is_some_and(|h| !h.is_finite() || (h - *original_depth_mm).abs() >= 1e-4);
+                    *edit_kind = match (dia_changed, depth_changed) {
+                        (true, true) => RecognizedHoleEditKind::DiameterAndDepth,
+                        (true, false) => RecognizedHoleEditKind::DiameterOnly,
+                        (false, true) => RecognizedHoleEditKind::DepthOnly,
+                        (false, false) => RecognizedHoleEditKind::DepthOnly,
+                    };
+                }
+
+                let mode_lbl = match *edit_kind {
+                    RecognizedHoleEditKind::DepthOnly => "Modus: Nur Tiefe",
+                    RecognizedHoleEditKind::DiameterOnly => "Modus: Nur Durchmesser",
+                    RecognizedHoleEditKind::DiameterAndDepth => "Modus: Durchmesser + Tiefe",
+                };
+                ui.label(RichText::new(mode_lbl).small().color(CAD_MUTED));
+                if let Some(err) = preview_error {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(format!("Validierung / Fail-Closed: {err}")).small(),
+                    );
+                } else if preview_stale_or_computing {
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new("Async-f64-Vorschau wird berechnet...").small(),
+                    );
+                }
+            }
         }
         FeatureKind::SplitFace {
             face_id,
@@ -7002,6 +7188,49 @@ pub fn rebind_feature_topo_refs_pre_fid(
                     Vec::new()
                 };
             }
+            FeatureKind::EditRecognizedHole {
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } => {
+                let mut new_walls = Vec::with_capacity(wall_face_ids.len());
+                let mut new_wall_sigs = Vec::with_capacity(wall_face_ids.len());
+                for &wfid in wall_face_ids.iter() {
+                    let (pfid, psig) = map_face(wfid);
+                    if pfid > 0 && !new_walls.contains(&pfid) {
+                        new_walls.push(pfid);
+                        if let Some(s) = psig {
+                            new_wall_sigs.push(s);
+                        }
+                    }
+                }
+                *wall_face_ids = new_walls;
+                *wall_face_signatures = if new_wall_sigs.len() == wall_face_ids.len() {
+                    new_wall_sigs
+                } else {
+                    Vec::new()
+                };
+
+                let mut new_bottoms = Vec::with_capacity(bottom_face_ids.len());
+                let mut new_bottom_sigs = Vec::with_capacity(bottom_face_ids.len());
+                for &bfid in bottom_face_ids.iter() {
+                    let (pfid, psig) = map_face(bfid);
+                    if pfid > 0 && !new_bottoms.contains(&pfid) {
+                        new_bottoms.push(pfid);
+                        if let Some(s) = psig {
+                            new_bottom_sigs.push(s);
+                        }
+                    }
+                }
+                *bottom_face_ids = new_bottoms;
+                *bottom_face_signatures = if new_bottom_sigs.len() == bottom_face_ids.len() {
+                    new_bottom_sigs
+                } else {
+                    Vec::new()
+                };
+            }
             FeatureKind::SketchOnFace {
                 face_id,
                 face_signature,
@@ -7636,5 +7865,84 @@ mod tests {
             fixed_out.diagnostics
         );
         assert!(fixed_out.mass_props.volume_mm3 > 1_000.0);
+    }
+
+    #[test]
+    fn rebind_feature_topo_refs_pre_fid_preserves_edit_recognized_hole_signatures_and_tnp() {
+        let blk = BrepSolid::make_box([40.0, 21.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+        let c1 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, 11.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let solid = blk.cut(&c1).expect("c1").cut(&c2).expect("c2");
+        let step_path = std::env::temp_dir().join(format!(
+            "hainbuch_pm_rebind_hole_{}.step",
+            std::process::id()
+        ));
+        solid.export_step_ap242(&step_path).expect("export step");
+
+        let mut doc = PartDocument::empty("RebindHoleTest");
+        doc.push_feature(
+            "StepIn",
+            FeatureKind::ImportedStep {
+                path: step_path.clone(),
+            },
+        );
+        let pre_out = doc.rebuild(0.2);
+        let pre_solid = pre_out.solid.as_ref().expect("pre solid");
+        let rep = hainbuch_core::recognize_brep_features(pre_solid, &pre_out.mesh, &[]);
+        let h1 = rep
+            .holes
+            .iter()
+            .find(|h| h.entry_point_f64[1].abs() < 0.1)
+            .expect("hole 1");
+        let fid = doc.add_edit_recognized_hole(
+            "Hole1Depth9",
+            h1,
+            RecognizedHoleEditKind::DepthOnly,
+            None,
+            Some(9.0),
+            Some(&pre_out.mesh),
+        );
+        // Clear signatures + TNP keys to verify rebind_feature_topo_refs_pre_fid restores BOTH
+        if let Some(node) = doc.feature_mut(fid) {
+            if let FeatureKind::EditRecognizedHole {
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } = &mut node.kind
+            {
+                wall_face_signatures.clear();
+                bottom_face_signatures.clear();
+            }
+        }
+        doc.tnp_face_refs.remove(&fid);
+
+        assert!(rebind_feature_topo_refs_pre_fid(
+            &mut doc,
+            fid,
+            &pre_out.mesh
+        ));
+        let node = doc.feature(fid).expect("edit hole node");
+        match &node.kind {
+            FeatureKind::EditRecognizedHole {
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } => {
+                assert_eq!(wall_face_signatures.len(), wall_face_ids.len());
+                assert_eq!(bottom_face_signatures.len(), bottom_face_ids.len());
+                assert_eq!(
+                    doc.tnp_face_refs.get(&fid).map(Vec::len),
+                    Some(wall_face_ids.len() + bottom_face_ids.len())
+                );
+            }
+            other => panic!("expected EditRecognizedHole, got {other:?}"),
+        }
+        let post_out = doc.rebuild(0.2);
+        assert!(!post_out.has_errors(), "{:?}", post_out.diagnostics);
+        let _ = std::fs::remove_file(&step_path);
     }
 }

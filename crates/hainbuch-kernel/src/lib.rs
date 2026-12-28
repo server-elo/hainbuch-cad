@@ -479,6 +479,49 @@ mod ffi {
         error: String,
     }
 
+    #[derive(Debug, Clone)]
+    struct BrepHoleFfi {
+        classification: u8,
+        wall_face_ids: Vec<u32>,
+        bottom_face_ids: Vec<u32>,
+        all_face_ids: Vec<u32>,
+        radius_mm: f64,
+        diameter_mm: f64,
+        depth_mm: f64,
+        cyl_depth_mm: f64,
+        axis_origin_x: f64,
+        axis_origin_y: f64,
+        axis_origin_z: f64,
+        axis_dir_x: f64,
+        axis_dir_y: f64,
+        axis_dir_z: f64,
+        entry_x: f64,
+        entry_y: f64,
+        entry_z: f64,
+        bottom_x: f64,
+        bottom_y: f64,
+        bottom_z: f64,
+        coverage_deg: f64,
+        solid_index: u32,
+        solid_count: u32,
+        has_remaining_wall: bool,
+        remaining_wall_mm: f64,
+        editable: bool,
+        edit_blocked_reason: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecognizedHoleEditFfiResult {
+        volume_before_mm3: f64,
+        volume_after_mm3: f64,
+        actual_delta_volume_mm3: f64,
+        expected_delta_volume_mm3: f64,
+        old_diameter_mm: f64,
+        new_diameter_mm: f64,
+        old_depth_mm: f64,
+        new_depth_mm: f64,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -1090,6 +1133,28 @@ mod ffi {
         ) -> Vec<ProjectedCurveFfi>;
 
         fn validate_geometry_report(shape: &ShapeHandle) -> GeometryAuditFfiResult;
+        fn analyze_brep_holes_f64(shape: &ShapeHandle) -> Vec<BrepHoleFfi>;
+        #[allow(clippy::too_many_arguments)]
+        fn edit_recognized_hole_shape(
+            shape: &ShapeHandle,
+            expected_classification: u8,
+            wall_face_ids: &[u32],
+            bottom_face_ids: &[u32],
+            exp_entry_x: f64,
+            exp_entry_y: f64,
+            exp_entry_z: f64,
+            exp_ax_x: f64,
+            exp_ax_y: f64,
+            exp_ax_z: f64,
+            exp_diameter_mm: f64,
+            exp_depth_mm: f64,
+            edit_kind: u8,
+            has_target_diameter: bool,
+            target_diameter_mm: f64,
+            has_target_depth: bool,
+            target_depth_mm: f64,
+            report: &mut RecognizedHoleEditFfiResult,
+        ) -> Result<UniquePtr<ShapeHandle>>;
         fn audit_surface_continuity(shape: &ShapeHandle) -> SurfaceContinuityFfiResult;
         fn get_shape_history(shape: &ShapeHandle) -> ShapeHistoryFfi;
         fn get_edge_face_adjacency(shape: &ShapeHandle) -> Vec<EdgeAdjacencyFfi>;
@@ -1602,7 +1667,9 @@ pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
             "E_INVALID_SHAPE" => Some(KernelErrorCode::InvalidShape),
             "E_NO_SOLID" => Some(KernelErrorCode::NoSolid),
             "E_ZERO_VOLUME" => Some(KernelErrorCode::ZeroVolume),
-            "E_INVALID_INPUT" | "E_INVALID_PARAM" => Some(KernelErrorCode::InvalidInput),
+            "E_INVALID_INPUT" | "E_INVALID_PARAM" | "E_UNSUPPORTED" => {
+                Some(KernelErrorCode::InvalidInput)
+            }
             "E_IO" => Some(KernelErrorCode::Io),
             "E_CANCELLED" => Some(KernelErrorCode::Cancelled),
             "E_OPERATION_FAILED" | "E_OP_FAILED" | "E_BOOLEAN_FAILED" => {
@@ -1965,6 +2032,136 @@ pub enum SurfaceKind {
     BSpline,
     #[default]
     Other,
+}
+
+/// Exact B-Rep hole classification determined in `f64` by [`BrepSolid::analyze_holes_f64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HoleClassification {
+    /// Both ends proven open (`TopAbs_OUT`), full 360° coverage, single solid, unambiguous.
+    Through,
+    /// One end open, opposite end closed by an orthogonal planar floor into solid material (`TopAbs_IN`).
+    BlindFlat,
+    /// One end open, opposite end closed by a coaxial inward-tapering conical drill point in solid material.
+    BlindConical,
+    /// One end open, opposite end closed by a concave spherical rounded bottom (`GeomAbs_Sphere`) in solid material.
+    BlindRoundedSphere,
+    /// One end open, opposite end closed by an inward toroidal bottom fillet (`GeomAbs_Torus`) + planar floor.
+    BlindFilletedFlat,
+    /// Partial cylinder (`< 355°`), stepped/offset bore, cross-drilled, closed cavity, multi-solid, or invalid B-Rep.
+    #[default]
+    Uncertain,
+}
+
+impl HoleClassification {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Through,
+            1 => Self::BlindFlat,
+            2 => Self::BlindConical,
+            3 => Self::BlindRoundedSphere,
+            4 => Self::BlindFilletedFlat,
+            _ => Self::Uncertain,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Through => 0,
+            Self::BlindFlat => 1,
+            Self::BlindConical => 2,
+            Self::BlindRoundedSphere => 3,
+            Self::BlindFilletedFlat => 4,
+            Self::Uncertain => 5,
+        }
+    }
+
+    /// True iff this classification represents a blind hole with a proven closed bottom in material.
+    pub fn is_blind(self) -> bool {
+        matches!(
+            self,
+            Self::BlindFlat
+                | Self::BlindConical
+                | Self::BlindRoundedSphere
+                | Self::BlindFilletedFlat
+        )
+    }
+
+    /// True iff this classification is certified safe for direct [`BrepSolid::edit_recognized_hole`].
+    pub fn supports_direct_edit(self) -> bool {
+        matches!(self, Self::Through | Self::BlindFlat)
+    }
+}
+
+/// Exact `f64` B-Rep hole analysis entry returned by [`BrepSolid::analyze_holes_f64`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrepHoleInfo {
+    pub classification: HoleClassification,
+    pub wall_face_ids: Vec<u32>,
+    pub bottom_face_ids: Vec<u32>,
+    pub all_face_ids: Vec<u32>,
+    pub radius_mm: f64,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+    pub cyl_depth_mm: f64,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub entry_point: [f64; 3],
+    pub bottom_point: [f64; 3],
+    pub coverage_deg: f64,
+    pub solid_index: u32,
+    pub solid_count: u32,
+    pub remaining_wall_mm: Option<f64>,
+    pub editable: bool,
+    pub edit_blocked_reason: Option<String>,
+}
+
+/// Explicit edit operation mode for [`BrepSolid::edit_recognized_hole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecognizedHoleEditKind {
+    /// Modify depth only on a `BlindFlat` hole (rejected on `Through`).
+    DepthOnly,
+    /// Modify diameter only on a `BlindFlat` or `Through` hole.
+    DiameterOnly,
+    /// Atomically modify both diameter and depth on a `BlindFlat` hole (rejected on `Through`).
+    DiameterAndDepth,
+}
+
+impl RecognizedHoleEditKind {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::DepthOnly => 0,
+            Self::DiameterOnly => 1,
+            Self::DiameterAndDepth => 2,
+        }
+    }
+}
+
+/// Specification for direct, fail-closed editing of a recognized B-Rep hole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecognizedHoleEditSpec {
+    pub expected_classification: HoleClassification,
+    pub wall_face_ids: Vec<u32>,
+    pub bottom_face_ids: Vec<u32>,
+    pub expected_entry_point: [f64; 3],
+    pub expected_axis_dir: [f64; 3],
+    pub expected_diameter_mm: f64,
+    pub expected_depth_mm: f64,
+    pub edit_kind: RecognizedHoleEditKind,
+    pub target_diameter_mm: Option<f64>,
+    pub target_depth_mm: Option<f64>,
+}
+
+/// Post-op verified metrics returned by [`BrepSolid::edit_recognized_hole`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizedHoleEditResult {
+    pub volume_before_mm3: f64,
+    pub volume_after_mm3: f64,
+    pub actual_delta_volume_mm3: f64,
+    pub expected_delta_volume_mm3: f64,
+    pub old_diameter_mm: f64,
+    pub new_diameter_mm: f64,
+    pub old_depth_mm: f64,
+    pub new_depth_mm: f64,
 }
 
 impl SurfaceKind {
@@ -4127,6 +4324,96 @@ impl BrepSolid {
     /// and external cylindrical faces, shrinks internal holes); negative pulls inward.
     pub fn move_face(&self, face_id: u32, offset_mm: f64) -> Result<Self, KernelError> {
         Self::from_raw(ffi::move_face_shape(&self.inner, face_id, offset_mm)?)
+    }
+
+    /// Analyzes all internal cylindrical holes directly on the OpenCASCADE `TopoDS_Shape` in
+    /// full `f64` precision (zero `f32` quantization even at `750 m` coordinates), using true
+    /// B-Rep edge adjacency, solid ownership, and `BRepClass3d_SolidClassifier` void/material
+    /// continuity probes.
+    pub fn analyze_holes_f64(&self) -> Vec<BrepHoleInfo> {
+        ffi::analyze_brep_holes_f64(&self.inner)
+            .into_iter()
+            .map(|raw| BrepHoleInfo {
+                classification: HoleClassification::from_u8(raw.classification),
+                wall_face_ids: raw.wall_face_ids,
+                bottom_face_ids: raw.bottom_face_ids,
+                all_face_ids: raw.all_face_ids,
+                radius_mm: raw.radius_mm,
+                diameter_mm: raw.diameter_mm,
+                depth_mm: raw.depth_mm,
+                cyl_depth_mm: raw.cyl_depth_mm,
+                axis_origin: [raw.axis_origin_x, raw.axis_origin_y, raw.axis_origin_z],
+                axis_dir: [raw.axis_dir_x, raw.axis_dir_y, raw.axis_dir_z],
+                entry_point: [raw.entry_x, raw.entry_y, raw.entry_z],
+                bottom_point: [raw.bottom_x, raw.bottom_y, raw.bottom_z],
+                coverage_deg: raw.coverage_deg,
+                solid_index: raw.solid_index,
+                solid_count: raw.solid_count,
+                remaining_wall_mm: raw.has_remaining_wall.then_some(raw.remaining_wall_mm),
+                editable: raw.editable,
+                edit_blocked_reason: (!raw.edit_blocked_reason.is_empty())
+                    .then_some(raw.edit_blocked_reason),
+            })
+            .collect()
+    }
+
+    /// Directly and locally edits a single FeatureWorks-recognized `BlindFlat` or `Through`
+    /// cylindrical hole on a single watertight B-Rep solid with strict pre-op drift/breakthrough
+    /// guards and post-op `BRepCheck_Analyzer` + analytical `DeltaV` verification (fail-closed).
+    pub fn edit_recognized_hole(
+        &self,
+        spec: &RecognizedHoleEditSpec,
+    ) -> Result<(Self, RecognizedHoleEditResult), KernelError> {
+        let mut raw = ffi::RecognizedHoleEditFfiResult {
+            volume_before_mm3: 0.0,
+            volume_after_mm3: 0.0,
+            actual_delta_volume_mm3: 0.0,
+            expected_delta_volume_mm3: 0.0,
+            old_diameter_mm: 0.0,
+            new_diameter_mm: 0.0,
+            old_depth_mm: 0.0,
+            new_depth_mm: 0.0,
+        };
+        let (has_d, val_d) = match spec.target_diameter_mm {
+            Some(v) => (true, v),
+            None => (false, 0.0),
+        };
+        let (has_h, val_h) = match spec.target_depth_mm {
+            Some(v) => (true, v),
+            None => (false, 0.0),
+        };
+        let inner = ffi::edit_recognized_hole_shape(
+            &self.inner,
+            spec.expected_classification.to_u8(),
+            &spec.wall_face_ids,
+            &spec.bottom_face_ids,
+            spec.expected_entry_point[0],
+            spec.expected_entry_point[1],
+            spec.expected_entry_point[2],
+            spec.expected_axis_dir[0],
+            spec.expected_axis_dir[1],
+            spec.expected_axis_dir[2],
+            spec.expected_diameter_mm,
+            spec.expected_depth_mm,
+            spec.edit_kind.to_u8(),
+            has_d,
+            val_d,
+            has_h,
+            val_h,
+            &mut raw,
+        )?;
+        let solid = Self::from_raw(inner)?;
+        let result = RecognizedHoleEditResult {
+            volume_before_mm3: raw.volume_before_mm3,
+            volume_after_mm3: raw.volume_after_mm3,
+            actual_delta_volume_mm3: raw.actual_delta_volume_mm3,
+            expected_delta_volume_mm3: raw.expected_delta_volume_mm3,
+            old_diameter_mm: raw.old_diameter_mm,
+            new_diameter_mm: raw.new_diameter_mm,
+            old_depth_mm: raw.old_depth_mm,
+            new_depth_mm: raw.new_depth_mm,
+        };
+        Ok((solid, result))
     }
 
     /// Direct editing: splits the target face along its intersection with `plane` while keeping
@@ -14216,5 +14503,60 @@ END-ISO-10303-21;
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn v19_25_f64_hole_analyzer_and_local_hole_editor_kernel_gate() {
+        // Verify E_UNSUPPORTED error code mapping
+        let e_unsup = parse_kernel_message("E_UNSUPPORTED|Rundboden (E_UNSUPPORTED)");
+        assert_eq!(e_unsup.code, KernelErrorCode::InvalidInput);
+        assert!(e_unsup.message.contains("E_UNSUPPORTED"));
+
+        // 21 mm block with two opposing coaxial Ø10x10 blind holes (1.0 mm web)
+        let blk = BrepSolid::make_box([40.0, 21.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+        let c1 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, 11.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let part = blk.cut(&c1).expect("cut1").cut(&c2).expect("cut2");
+
+        let holes = part.analyze_holes_f64();
+        assert_eq!(holes.len(), 2);
+        let h1 = holes
+            .iter()
+            .find(|h| h.entry_point[1].abs() < 0.1)
+            .expect("h1");
+        assert_eq!(h1.classification, HoleClassification::BlindFlat);
+        assert!(h1.editable);
+        assert!((h1.remaining_wall_mm.expect("web") - 1.0).abs() < 1e-4);
+
+        let (edited, rep) = part
+            .edit_recognized_hole(&RecognizedHoleEditSpec {
+                expected_classification: HoleClassification::BlindFlat,
+                wall_face_ids: h1.wall_face_ids.clone(),
+                bottom_face_ids: h1.bottom_face_ids.clone(),
+                expected_entry_point: h1.entry_point,
+                expected_axis_dir: h1.axis_dir,
+                expected_diameter_mm: h1.diameter_mm,
+                expected_depth_mm: h1.depth_mm,
+                edit_kind: RecognizedHoleEditKind::DepthOnly,
+                target_diameter_mm: None,
+                target_depth_mm: Some(9.0),
+            })
+            .expect("edit blind depth 10->9");
+        assert!((rep.actual_delta_volume_mm3 - std::f64::consts::PI * 25.0).abs() < 1e-3);
+        let post = edited.analyze_holes_f64();
+        assert_eq!(post.len(), 2);
+        let p1 = post
+            .iter()
+            .find(|h| h.entry_point[1].abs() < 0.1)
+            .expect("p1");
+        let p2 = post
+            .iter()
+            .find(|h| (h.entry_point[1] - 21.0).abs() < 0.1)
+            .expect("p2");
+        assert!((p1.depth_mm - 9.0).abs() < 1e-4);
+        assert!((p2.depth_mm - 10.0).abs() < 1e-4);
+        assert!((p1.remaining_wall_mm.expect("web2") - 2.0).abs() < 1e-4);
     }
 }

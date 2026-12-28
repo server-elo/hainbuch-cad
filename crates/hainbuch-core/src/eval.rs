@@ -12,8 +12,9 @@ use crate::params::{eval_expression, resolve_parameters};
 use crate::threads::{self, lookup_thread_spec, DetectedKnurl, DetectedThread};
 use crate::{FeatureId, RefPlaneDef, ResolvedRefPlane};
 use hainbuch_kernel::{
-    BrepSolid, DeepHealReport, GeometryAuditReport, KernelError, KernelErrorCode, MassProperties,
-    PlaneFrame, RenderMesh, SeamContinuityLevel, SeamContinuityTolerances, SurfaceKind,
+    BrepSolid, DeepHealReport, GeometryAuditReport, HoleClassification, KernelError,
+    KernelErrorCode, MassProperties, PlaneFrame, RecognizedHoleEditKind, RecognizedHoleEditSpec,
+    RenderMesh, SeamContinuityLevel, SeamContinuityTolerances, SurfaceKind,
     SurfaceSeamContinuityReport,
 };
 use hainbuch_sketch::{
@@ -4983,6 +4984,191 @@ impl EvalState {
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
+                }
+            }
+            FeatureKind::EditRecognizedHole {
+                classification,
+                edit_kind,
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                expected_entry_point_f64,
+                expected_axis_dir_f64,
+                original_diameter_mm,
+                original_depth_mm,
+                target_diameter_mm,
+                target_depth_mm,
+            } => {
+                if !classification.supports_direct_edit() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::UnsupportedProfile,
+                        format!(
+                            "Nicht unterstuetzte Bohrungsgeometrie (E_UNSUPPORTED): {:?} wird nicht direkt bearbeitet",
+                            classification
+                        ),
+                    ));
+                    return;
+                }
+                if *classification == HoleClassification::Through
+                    && matches!(
+                        edit_kind,
+                        RecognizedHoleEditKind::DepthOnly
+                            | RecognizedHoleEditKind::DiameterAndDepth
+                    )
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Tiefenaenderung auf einer Durchgangsbohrung ist nicht zulaessig (fail-closed)",
+                    ));
+                    return;
+                }
+                if wall_face_ids.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Bohrungsbearbeitung erfordert mindestens eine Wandflaechen-Referenz",
+                    ));
+                    return;
+                }
+                if *classification == HoleClassification::BlindFlat && bottom_face_ids.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Sackloch-Bearbeitung (BlindFlat) erfordert eine Bodenflaechen-Referenz",
+                    ));
+                    return;
+                }
+                if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                    return;
+                }
+
+                let wall_count = wall_face_ids.len();
+                let bot_count = bottom_face_ids.len();
+                let total_refs = wall_count + bot_count;
+                let mut combined_ids = Vec::with_capacity(total_refs);
+                combined_ids.extend(wall_face_ids.iter().copied());
+                combined_ids.extend(bottom_face_ids.iter().copied());
+
+                let mut combined_sigs =
+                    Vec::with_capacity(wall_face_signatures.len() + bottom_face_signatures.len());
+                combined_sigs.extend(wall_face_signatures.iter().cloned());
+                combined_sigs.extend(bottom_face_signatures.iter().cloned());
+
+                let tnp_keys_len = self
+                    .tnp_face_refs
+                    .get(&feat.id)
+                    .map_or(0, std::vec::Vec::len);
+                let has_tnp = tnp_keys_len > 0;
+                if has_tnp && tnp_keys_len != total_refs {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::MissingReference,
+                        format!(
+                            "TNP-Referenzanzahl ({tnp_keys_len}) stimmt nicht mit erwarteten Bohrungsflaechen ({total_refs}) ueberein (fail-closed)"
+                        ),
+                    ));
+                    return;
+                }
+
+                let resolved_all: Vec<u32> = if has_tnp || !combined_sigs.is_empty() {
+                    if !has_tnp && combined_sigs.len() != total_refs {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Unvollstaendige Flaechen-Signaturen ({}/{total_refs}) fuer Bohrungsbearbeitung (fail-closed)",
+                                combined_sigs.len()
+                            ),
+                        ));
+                        return;
+                    }
+                    let res =
+                        self.resolve_faces_for_feature(feat.id, &combined_ids, &combined_sigs);
+                    if let Some(&idx) = res.ambiguous.first() {
+                        let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::AmbiguousReference,
+                            format!(
+                                "Bohrungsflaechen-Referenz #{idx}{key_lbl} mehrdeutig – bitte neu auswaehlen"
+                            ),
+                        ));
+                        return;
+                    }
+                    if let Some(&idx) = res.missing.first() {
+                        let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Bohrungsflaechen-Referenz #{idx}{key_lbl} nicht mehr gefunden (fail-closed)"
+                            ),
+                        ));
+                        return;
+                    }
+                    if res.ids.len() != total_refs {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Nur {}/{total_refs} eindeutige Bohrungsflaechen aufgeloest (fail-closed)",
+                                res.ids.len()
+                            ),
+                        ));
+                        return;
+                    }
+                    for (idx, diff) in res.uncertain {
+                        self.diagnostics.push(FeatureDiagnostic::warning(
+                            feat.id,
+                            DiagCode::ReferenceUncertain,
+                            format!(
+                                "Bohrungsflaechen-Referenz #{idx} unsicher (Abweichung {diff:.1})"
+                            ),
+                        ));
+                    }
+                    res.ids
+                } else {
+                    if combined_ids.contains(&0) {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Flaechen-IDs muessen 1-basiert sein",
+                        ));
+                        return;
+                    }
+                    combined_ids
+                };
+
+                let resolved_wall_ids = resolved_all[..wall_count].to_vec();
+                let resolved_bottom_ids = resolved_all[wall_count..].to_vec();
+                let spec = RecognizedHoleEditSpec {
+                    expected_classification: *classification,
+                    wall_face_ids: resolved_wall_ids,
+                    bottom_face_ids: resolved_bottom_ids,
+                    expected_entry_point: *expected_entry_point_f64,
+                    expected_axis_dir: *expected_axis_dir_f64,
+                    expected_diameter_mm: *original_diameter_mm,
+                    expected_depth_mm: *original_depth_mm,
+                    edit_kind: *edit_kind,
+                    target_diameter_mm: *target_diameter_mm,
+                    target_depth_mm: *target_depth_mm,
+                };
+                let Some(base) = self.current_solid.as_ref() else {
+                    return;
+                };
+                match base.edit_recognized_hole(&spec) {
+                    Ok((edited, _rep)) => self.set_solid(Some(edited)),
+                    Err(e) => self
+                        .diagnostics
+                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
                 }
             }
             FeatureKind::SplitFace {

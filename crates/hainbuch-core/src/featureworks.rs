@@ -6,12 +6,13 @@
 
 use crate::threads::{recognize_threads_from_mesh, DetectedThread};
 use hainbuch_kernel::{
-    BrepSolid, EdgeInfo, FaceInfo, GeometryAuditReport, RenderMesh, SurfaceKind,
+    BrepHoleInfo, BrepSolid, EdgeInfo, FaceInfo, GeometryAuditReport, HoleClassification,
+    RenderMesh, SurfaceKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// A recognized cylindrical hole (through or blind) from B-Rep topology.
+/// A recognized cylindrical hole (through, blind, or uncertain) from exact `f64` B-Rep topology.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecognizedHole {
     pub face_ids: Vec<u32>,
@@ -21,6 +22,32 @@ pub struct RecognizedHole {
     pub axis_dir: [f64; 3],
     pub is_through: bool,
     pub label_de: String,
+    #[serde(default)]
+    pub classification: HoleClassification,
+    #[serde(default)]
+    pub wall_face_ids: Vec<u32>,
+    #[serde(default)]
+    pub bottom_face_ids: Vec<u32>,
+    #[serde(default)]
+    pub all_face_ids: Vec<u32>,
+    #[serde(default)]
+    pub entry_point_f64: [f64; 3],
+    #[serde(default)]
+    pub bottom_point_f64: [f64; 3],
+    #[serde(default)]
+    pub cyl_depth_mm: f64,
+    #[serde(default)]
+    pub coverage_deg: f64,
+    #[serde(default)]
+    pub solid_index: u32,
+    #[serde(default)]
+    pub solid_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_wall_mm: Option<f64>,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_blocked_reason: Option<String>,
 }
 
 /// A recognized cylindrical or toroidal blend fillet face.
@@ -60,6 +87,8 @@ pub struct RecognizedPocket {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureWorksReport {
     pub holes: Vec<RecognizedHole>,
+    #[serde(default)]
+    pub uncertain_holes: Vec<RecognizedHole>,
     pub threads: Vec<DetectedThread>,
     pub fillets: Vec<RecognizedFillet>,
     pub chamfers: Vec<RecognizedChamfer>,
@@ -165,59 +194,77 @@ fn face_span_along(mesh: &RenderMesh, f: &FaceInfo, dir: [f64; 3]) -> f64 {
     (hi - lo).max(0.0)
 }
 
-/// Computes `(min_radial, max_radial)` of a face's mesh vertices from axis `(axis_ref, axis_dir)`.
-fn face_radial_range_from_axis(
-    mesh: &RenderMesh,
-    f: &FaceInfo,
-    axis_ref: [f64; 3],
-    axis_dir: [f64; 3],
-) -> Option<(f64, f64)> {
-    if mesh.positions.is_empty() || mesh.positions.len() != mesh.vert_face_ids.len() {
-        return None;
-    }
-    let mut r_min = f64::INFINITY;
-    let mut r_max = f64::NEG_INFINITY;
-    let mut count = 0usize;
-    for (pos, &fid) in mesh.positions.iter().zip(mesh.vert_face_ids.iter()) {
-        if fid == f.id {
-            let r = point_to_line_dist(f32_to_f64_3(*pos), axis_ref, axis_dir);
-            if r < r_min {
-                r_min = r;
-            }
-            if r > r_max {
-                r_max = r;
-            }
-            count += 1;
+fn recognized_hole_from_brep(h: BrepHoleInfo) -> RecognizedHole {
+    let is_through = h.classification == HoleClassification::Through;
+    let label_de = match h.classification {
+        HoleClassification::Through => {
+            format!(
+                "Durchgangsbohrung Ø{:.1} × {:.1} mm",
+                h.diameter_mm, h.depth_mm
+            )
         }
-    }
-    if count >= 2 && r_min.is_finite() && r_max.is_finite() {
-        Some((r_min, r_max))
-    } else {
-        None
+        HoleClassification::BlindFlat => {
+            format!("Sackloch Ø{:.1} × {:.1} mm", h.diameter_mm, h.depth_mm)
+        }
+        HoleClassification::BlindConical => {
+            format!(
+                "Sackloch (konisch) Ø{:.1} × {:.1} mm",
+                h.diameter_mm, h.depth_mm
+            )
+        }
+        HoleClassification::BlindRoundedSphere => {
+            format!(
+                "Sackloch (Rundboden) Ø{:.1} × {:.1} mm",
+                h.diameter_mm, h.depth_mm
+            )
+        }
+        HoleClassification::BlindFilletedFlat => {
+            format!(
+                "Sackloch (Boden verrundet) Ø{:.1} × {:.1} mm",
+                h.diameter_mm, h.depth_mm
+            )
+        }
+        HoleClassification::Uncertain => {
+            format!(
+                "Unsichere Bohrung Ø{:.1} × {:.1} mm",
+                h.diameter_mm, h.depth_mm
+            )
+        }
+    };
+    RecognizedHole {
+        face_ids: h.wall_face_ids.clone(),
+        diameter_mm: h.diameter_mm,
+        depth_mm: h.depth_mm,
+        axis_origin: h.axis_origin,
+        axis_dir: h.axis_dir,
+        is_through,
+        label_de,
+        classification: h.classification,
+        wall_face_ids: h.wall_face_ids,
+        bottom_face_ids: h.bottom_face_ids,
+        all_face_ids: h.all_face_ids,
+        entry_point_f64: h.entry_point,
+        bottom_point_f64: h.bottom_point,
+        cyl_depth_mm: h.cyl_depth_mm,
+        coverage_deg: h.coverage_deg,
+        solid_index: h.solid_index,
+        solid_count: h.solid_count,
+        remaining_wall_mm: h.remaining_wall_mm,
+        editable: h.editable,
+        edit_blocked_reason: h.edit_blocked_reason,
     }
 }
 
-fn point_to_line_dist(p: [f64; 3], line_origin: [f64; 3], line_dir: [f64; 3]) -> f64 {
-    let rel = sub3(p, line_origin);
-    let proj = dot3(rel, line_dir);
-    let perp = [
-        rel[0] - line_dir[0] * proj,
-        rel[1] - line_dir[1] * proj,
-        rel[2] - line_dir[2] * proj,
-    ];
-    norm3(perp)
-}
-
-fn canonicalize_dir(d: [f64; 3]) -> [f64; 3] {
-    let n = normalize3(d);
-    if n[0] < -1e-6
-        || (n[0].abs() <= 1e-6 && n[1] < -1e-6)
-        || (n[0].abs() <= 1e-6 && n[1].abs() <= 1e-6 && n[2] < 0.0)
-    {
-        [-n[0], -n[1], -n[2]]
-    } else {
-        n
-    }
+fn sort_recognized_holes(list: &mut [RecognizedHole]) {
+    list.sort_by(|a, b| {
+        b.diameter_mm
+            .total_cmp(&a.diameter_mm)
+            .then_with(|| a.solid_index.cmp(&b.solid_index))
+            .then_with(|| a.entry_point_f64[0].total_cmp(&b.entry_point_f64[0]))
+            .then_with(|| a.entry_point_f64[1].total_cmp(&b.entry_point_f64[1]))
+            .then_with(|| a.entry_point_f64[2].total_cmp(&b.entry_point_f64[2]))
+            .then_with(|| a.wall_face_ids.cmp(&b.wall_face_ids))
+    });
 }
 
 /// Runs automatic B-Rep FeatureWorks recognition on `solid` and `mesh`, integrating
@@ -348,173 +395,28 @@ pub fn recognize_brep_features(
     }
 
     // -------------------------------------------------------------------------
-    // 2. Internal Cylindrical Hole Recognition (grouped coaxial bores)
+    // 2. Internal Cylindrical Hole Recognition (exact f64 OCCT B-Rep topology)
     // -------------------------------------------------------------------------
-    struct HoleGroup {
-        face_ids: Vec<u32>,
-        radius_mm: f64,
-        axis_dir: [f64; 3],
-        axis_ref: [f64; 3],
-        t_min: f64,
-        t_max: f64,
-        total_area: f64,
-    }
-
-    let mut hole_groups: Vec<HoleGroup> = Vec::new();
-    for face in &mesh.faces {
-        if !face.is_cylindrical
-            || !face.is_internal
-            || fillet_face_ids.contains(&face.id)
-            || !face.radius_mm.is_finite()
-            || face.radius_mm < 0.25
+    let mut holes: Vec<RecognizedHole> = Vec::new();
+    let mut uncertain_holes: Vec<RecognizedHole> = Vec::new();
+    for raw_hole in solid.analyze_holes_f64() {
+        if !raw_hole.wall_face_ids.is_empty()
+            && raw_hole
+                .wall_face_ids
+                .iter()
+                .all(|fid| fillet_face_ids.contains(fid))
         {
             continue;
         }
-        let axis_dir = canonicalize_dir(f32_to_f64_3(face.normal));
-        let axis_ref = f32_to_f64_3(face.axis_origin);
-        let (t_lo, t_hi) = face_projection_range(mesh, face, axis_ref, axis_dir);
-        let span = (t_hi - t_lo).max(0.0);
-        if span < 0.1 {
-            continue;
-        }
-
-        // Try merging with an existing coaxial hole group of matching radius
-        let mut merged = false;
-        for grp in &mut hole_groups {
-            let parallel = dot3(grp.axis_dir, axis_dir).abs() > 0.99;
-            let same_rad = (grp.radius_mm - face.radius_mm).abs() < 0.08;
-            let same_axis = point_to_line_dist(axis_ref, grp.axis_ref, grp.axis_dir) < 0.15;
-            if parallel && same_rad && same_axis {
-                let (gt_lo, gt_hi) = face_projection_range(mesh, face, grp.axis_ref, grp.axis_dir);
-                let contiguous = gt_lo <= grp.t_max + 2.0 && gt_hi >= grp.t_min - 2.0;
-                if contiguous {
-                    grp.face_ids.push(face.id);
-                    grp.t_min = grp.t_min.min(gt_lo);
-                    grp.t_max = grp.t_max.max(gt_hi);
-                    grp.total_area += face.area_mm2;
-                    merged = true;
-                    break;
-                }
-            }
-        }
-        if !merged {
-            hole_groups.push(HoleGroup {
-                face_ids: vec![face.id],
-                radius_mm: face.radius_mm,
-                axis_dir,
-                axis_ref,
-                t_min: t_lo,
-                t_max: t_hi,
-                total_area: face.area_mm2,
-            });
-        }
-    }
-
-    let mut holes: Vec<RecognizedHole> = Vec::new();
-    for grp in hole_groups {
-        let depth_mm = (grp.t_max - grp.t_min).max(0.0);
-        if depth_mm < 0.2 {
-            continue;
-        }
-        let sweep_rad = grp.total_area / (grp.radius_mm * depth_mm);
-        // Require at least ~170 degrees of cylindrical coverage so stray partial arcs aren't called holes.
-        if sweep_rad < 2.95 {
-            continue;
-        }
-
-        // Determine through vs blind: check if any adjacent planar or conical bottom cap
-        // closes one end of the cylindrical bore. Distinguish true blind-hole bottoms cleanly
-        // from thin-walled sleeve annular end faces via:
-        // 1) radial extent staying strictly inside the bore radius (not extending out to R_outer),
-        // 2) outward normal pointing INTO the bore toward its midpoint (not outward into air).
-        let t_mid = 0.5 * (grp.t_min + grp.t_max);
-        let bore_mid = [
-            grp.axis_ref[0] + grp.axis_dir[0] * t_mid,
-            grp.axis_ref[1] + grp.axis_dir[1] * t_mid,
-            grp.axis_ref[2] + grp.axis_dir[2] * t_mid,
-        ];
-        let mut has_bottom_cap = false;
-        let cap_area_limit = std::f64::consts::PI * grp.radius_mm * grp.radius_mm * 1.35 + 1.0;
-        let mut checked_neighbors: HashSet<u32> = HashSet::new();
-        for &fid in &grp.face_ids {
-            if let Some(nbs) = adj_faces.get(&fid) {
-                for &nb_id in nbs {
-                    if grp.face_ids.contains(&nb_id) || !checked_neighbors.insert(nb_id) {
-                        continue;
-                    }
-                    let Some(nb) = face_by_id.get(&nb_id) else {
-                        continue;
-                    };
-                    let nb_c = f32_to_f64_3(nb.centroid);
-                    let radial = point_to_line_dist(nb_c, grp.axis_ref, grp.axis_dir);
-                    let fits_inside_bore = if let Some((_r_min, r_max)) =
-                        face_radial_range_from_axis(mesh, nb, grp.axis_ref, grp.axis_dir)
-                    {
-                        r_max <= grp.radius_mm + 0.35
-                    } else {
-                        // Metadata-only fallback: reject if any circular edge has radius > bore radius
-                        let max_edge_r = face_edges
-                            .get(&nb_id)
-                            .map(|es| {
-                                es.iter()
-                                    .filter(|e| e.is_circular && e.radius_mm.is_finite())
-                                    .map(|e| e.radius_mm)
-                                    .fold(0.0_f64, f64::max)
-                            })
-                            .unwrap_or(0.0);
-                        max_edge_r <= grp.radius_mm + 0.25
-                    };
-                    if !fits_inside_bore {
-                        continue;
-                    }
-                    if nb.is_planar {
-                        let nb_n = normalize3(f32_to_f64_3(nb.normal));
-                        let perp_to_axis = dot3(nb_n, grp.axis_dir).abs() > 0.95;
-                        let faces_into_bore = dot3(nb_n, sub3(bore_mid, nb_c)) > 0.0;
-                        if perp_to_axis
-                            && faces_into_bore
-                            && radial <= grp.radius_mm * 0.5 + 0.5
-                            && nb.area_mm2 <= cap_area_limit
-                        {
-                            has_bottom_cap = true;
-                        }
-                    } else if nb.surface_type == SurfaceKind::Cone {
-                        let nb_ax = normalize3(f32_to_f64_3(nb.normal));
-                        if dot3(nb_ax, grp.axis_dir).abs() > 0.95
-                            && radial <= grp.radius_mm * 0.5 + 0.5
-                            && nb.area_mm2 <= cap_area_limit * 2.5
-                        {
-                            has_bottom_cap = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        let is_through = !has_bottom_cap;
-        let axis_origin = bore_mid;
-        let diameter_mm = 2.0 * grp.radius_mm;
-        let label_de = if is_through {
-            format!("Durchgangsbohrung Ø{diameter_mm:.1} × {depth_mm:.1} mm")
+        let rec = recognized_hole_from_brep(raw_hole);
+        if rec.classification == HoleClassification::Uncertain {
+            uncertain_holes.push(rec);
         } else {
-            format!("Sackloch Ø{diameter_mm:.1} × {depth_mm:.1} mm")
-        };
-
-        holes.push(RecognizedHole {
-            face_ids: grp.face_ids,
-            diameter_mm,
-            depth_mm,
-            axis_origin,
-            axis_dir: grp.axis_dir,
-            is_through,
-            label_de,
-        });
+            holes.push(rec);
+        }
     }
-    holes.sort_by(|a, b| {
-        b.diameter_mm
-            .partial_cmp(&a.diameter_mm)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sort_recognized_holes(&mut holes);
+    sort_recognized_holes(&mut uncertain_holes);
 
     // -------------------------------------------------------------------------
     // 3. Chamfer Recognition (narrow planar bevel faces angled ~25°-65°, + conical chamfers)
@@ -769,9 +671,15 @@ pub fn recognize_brep_features(
     } else {
         "Fehler erkannt"
     };
+    let uncertain_suffix = if uncertain_holes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} unsicher)", uncertain_holes.len())
+    };
     let summary_de = format!(
-        "Feature-Erkennung: {} Bohrung(en), {} Gewinde, {} Verrundung(en), {} Fase(n), {} Tasche(n)/Nut(en) | Geometrie: {}",
+        "Feature-Erkennung: {} Bohrung(en){}, {} Gewinde, {} Verrundung(en), {} Fase(n), {} Tasche(n)/Nut(en) | Geometrie: {}",
         holes.len(),
+        uncertain_suffix,
         threads.len(),
         fillets.len(),
         chamfers.len(),
@@ -781,6 +689,7 @@ pub fn recognize_brep_features(
 
     FeatureWorksReport {
         holes,
+        uncertain_holes,
         threads,
         fillets,
         chamfers,

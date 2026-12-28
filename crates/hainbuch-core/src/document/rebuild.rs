@@ -1800,6 +1800,18 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
         (FeatureKind::Groove { width_mm, .. }, "width_mm") => *width_mm = val,
         (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = val,
+        (
+            FeatureKind::EditRecognizedHole {
+                target_diameter_mm, ..
+            },
+            "target_diameter_mm" | "diameter_mm",
+        ) => *target_diameter_mm = Some(val),
+        (
+            FeatureKind::EditRecognizedHole {
+                target_depth_mm, ..
+            },
+            "target_depth_mm" | "depth_mm",
+        ) => *target_depth_mm = Some(val),
         (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = val,
         (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = val,
         (FeatureKind::TextEngrave { height_mm, .. }, "height_mm") => *height_mm = val,

@@ -11,8 +11,9 @@ use hainbuch_core::threads::{
 use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::{
     BasePlane, BooleanOp, BoundaryPatchMode, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
-    KnurlPattern, PartDocument, PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane,
-    SheetMetalPart, Sketch3D, SurfaceGuideRef, SurfaceProfileRef, SurfaceSeamContinuityReport,
+    HoleClassification, KnurlPattern, PartDocument, PlaneRef, RebuildCache, RecognizedHole,
+    RecognizedHoleEditKind, RefPlaneDef, ResolvedRefPlane, SheetMetalPart, Sketch3D,
+    SurfaceGuideRef, SurfaceProfileRef, SurfaceSeamContinuityReport,
 };
 #[cfg(test)]
 use hainbuch_kernel::MassProperties;
@@ -109,6 +110,7 @@ pub enum PendingFeatureType {
     Groove,
     DeleteFace,
     MoveFace,
+    EditRecognizedHole,
     SplitFace,
     DeepHeal,
     RefPlane,
@@ -157,6 +159,7 @@ impl PendingFeatureType {
             PendingFeatureType::Groove => "EINSTICH / FREISTICH",
             PendingFeatureType::DeleteFace => "FLAECHE LOESCHEN (DEFEATURING)",
             PendingFeatureType::MoveFace => "FLAECHE VERSCHIEBEN",
+            PendingFeatureType::EditRecognizedHole => "BOHRUNG BEARBEITEN (FEATUREWORKS)",
             PendingFeatureType::SplitFace => "FLAECHE TEILEN",
             PendingFeatureType::DeepHeal => "GEOMETRIE HEILEN (DEEP HEAL)",
             PendingFeatureType::RefPlane => "REFERENZEBENE",
@@ -276,6 +279,8 @@ pub struct PendingFeatureCmd {
     pub preview_elapsed_ms: f64,
     pub hole_pick_stage: Option<HolePickStage>,
     pub hole_hover_world: Option<[f64; 3]>,
+    /// Optional remaining-wall / web thickness readout (mm) captured from `RecognizedHole` for UI transparency.
+    pub recognized_hole_remaining_wall_mm: Option<f64>,
     request_generation: u64,
     current_identity: Option<PreviewRequestIdentity>,
     mesh_identity: Option<PreviewRequestIdentity>,
@@ -716,6 +721,23 @@ impl PendingFeatureCmd {
                     },
                 )
             }
+            PendingFeatureType::EditRecognizedHole => (
+                "Bohrung bearbeiten".into(),
+                FeatureKind::EditRecognizedHole {
+                    classification: HoleClassification::Uncertain,
+                    edit_kind: RecognizedHoleEditKind::DiameterOnly,
+                    wall_face_ids: Vec::new(),
+                    bottom_face_ids: Vec::new(),
+                    wall_face_signatures: Vec::new(),
+                    bottom_face_signatures: Vec::new(),
+                    expected_entry_point_f64: [0.0; 3],
+                    expected_axis_dir_f64: [0.0, 1.0, 0.0],
+                    original_diameter_mm: 0.0,
+                    original_depth_mm: 0.0,
+                    target_diameter_mm: None,
+                    target_depth_mm: None,
+                },
+            ),
             PendingFeatureType::SplitFace => {
                 let face_id = selected_faces.last().copied().unwrap_or(0);
                 let face_info = mesh.and_then(|m| m.faces.iter().find(|f| f.id == face_id));
@@ -1067,6 +1089,7 @@ impl PendingFeatureCmd {
             preview_elapsed_ms: 0.0,
             hole_pick_stage,
             hole_hover_world: None,
+            recognized_hole_remaining_wall_mm: None,
             request_generation: 1,
             current_identity: None,
             mesh_identity: None,
@@ -1140,6 +1163,7 @@ impl PendingFeatureCmd {
             preview_elapsed_ms: 0.0,
             hole_pick_stage: None,
             hole_hover_world: None,
+            recognized_hole_remaining_wall_mm: None,
             request_generation: 1,
             current_identity: None,
             mesh_identity: None,
@@ -1150,6 +1174,288 @@ impl PendingFeatureCmd {
             rebuild_cache: RebuildCache::default(),
             async_worker: None,
         }
+    }
+
+    /// Checked fail-closed constructor for direct reversible editing of a FeatureWorks-recognized
+    /// `BlindFlat` or `Through` hole on a single watertight B-Rep solid.
+    pub fn try_start_edit_recognized_hole(
+        hole: &RecognizedHole,
+        mesh: Option<&RenderMesh>,
+    ) -> Result<Self, String> {
+        if !hole.editable || !hole.classification.supports_direct_edit() {
+            return Err(hole.edit_blocked_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Bohrung ({:?}) wird nicht direkt unterstuetzt (E_UNSUPPORTED).",
+                    hole.classification
+                )
+            }));
+        }
+        if hole.solid_count > 1 {
+            return Err(format!(
+                "Mehrkoerper-Bauteil (solid_count={}) — direkte Bohrungsbearbeitung erfordert exakt 1 Solid (fail-closed).",
+                hole.solid_count
+            ));
+        }
+        let wall_face_ids = if !hole.wall_face_ids.is_empty() {
+            hole.wall_face_ids.clone()
+        } else {
+            hole.face_ids.clone()
+        };
+        if wall_face_ids.is_empty() || wall_face_ids.contains(&0) {
+            return Err(
+                "Bohrungsbearbeitung erfordert gueltige Wandflaechen-IDs (fail-closed).".into(),
+            );
+        }
+        let bottom_face_ids = hole.bottom_face_ids.clone();
+        if hole.classification == HoleClassification::BlindFlat
+            && (bottom_face_ids.is_empty() || bottom_face_ids.contains(&0))
+        {
+            return Err(
+                "Flaches Sackloch (BlindFlat) erfordert eine gueltige Bodenflaechen-Referenz (fail-closed)."
+                    .into(),
+            );
+        }
+        if hole.classification == HoleClassification::Through && !bottom_face_ids.is_empty() {
+            return Err(
+                "Durchgangsbohrung (Through) darf keine Bodenflaechen-Referenz enthalten (fail-closed)."
+                    .into(),
+            );
+        }
+        let collect_sigs = |ids: &[u32]| -> Result<Vec<FaceSignature>, String> {
+            match mesh {
+                Some(m) => {
+                    let mut sigs = Vec::with_capacity(ids.len());
+                    for &fid in ids {
+                        let Some(f) = m.faces.iter().find(|f| f.id == fid) else {
+                            return Err(format!(
+                                "Bohrungsflaeche #{fid} im aktuellen Mesh nicht gefunden (Bericht veraltet — bitte neu analysieren)."
+                            ));
+                        };
+                        sigs.push(FaceSignature::from(f));
+                    }
+                    Ok(sigs)
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        let wall_face_signatures = collect_sigs(&wall_face_ids)?;
+        let bottom_face_signatures = collect_sigs(&bottom_face_ids)?;
+        let edit_kind = match hole.classification {
+            HoleClassification::Through => RecognizedHoleEditKind::DiameterOnly,
+            HoleClassification::BlindFlat => RecognizedHoleEditKind::DepthOnly,
+            _ => RecognizedHoleEditKind::DiameterOnly,
+        };
+        let target_depth_mm = if hole.classification == HoleClassification::BlindFlat {
+            Some(hole.depth_mm)
+        } else {
+            None
+        };
+        let name = format!("Bohrung Ø{:.1} bearbeiten", hole.diameter_mm);
+        Ok(Self {
+            cmd_type: PendingFeatureType::EditRecognizedHole,
+            name,
+            kind: FeatureKind::EditRecognizedHole {
+                classification: hole.classification,
+                edit_kind,
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                expected_entry_point_f64: hole.entry_point_f64,
+                expected_axis_dir_f64: hole.axis_dir,
+                original_diameter_mm: hole.diameter_mm,
+                original_depth_mm: hole.depth_mm,
+                target_diameter_mm: Some(hole.diameter_mm),
+                target_depth_mm,
+            },
+            edit_index: None,
+            preview_enabled: true,
+            preview_dirty: true,
+            preview_stale: true,
+            preview_mesh: None,
+            preview_plane_frame: None,
+            preview_heal_report: None,
+            preview_surface_continuity: None,
+            show_surface_zebra_diagnostic: false,
+            #[cfg(test)]
+            preview_mass_props: None,
+            #[cfg(test)]
+            preview_brep_sha256: None,
+            #[cfg(test)]
+            preview_tnp_registry: None,
+            preview_revision: 500_000,
+            preview_error: None,
+            preview_warning: None,
+            preview_failure_report: None,
+            preview_elapsed_ms: 0.0,
+            hole_pick_stage: None,
+            hole_hover_world: None,
+            recognized_hole_remaining_wall_mm: hole.remaining_wall_mm,
+            request_generation: 1,
+            current_identity: None,
+            mesh_identity: None,
+            mesh_generation: 0,
+            dispatched_generation: 0,
+            dirty_since: None,
+            has_initial_preview: false,
+            rebuild_cache: RebuildCache::default(),
+            async_worker: None,
+        })
+    }
+
+    /// Synchronizes `edit_kind` on `BlindFlat` `FeatureKind::EditRecognizedHole` from target
+    /// diameter/depth without silently stripping an illegal depth target on `Through` holes
+    /// (so `Through` + depth stays strictly fail-closed).
+    pub fn normalize_edit_recognized_hole_kind(kind: &mut FeatureKind) {
+        if let FeatureKind::EditRecognizedHole {
+            classification,
+            edit_kind,
+            original_diameter_mm,
+            original_depth_mm,
+            target_diameter_mm,
+            target_depth_mm,
+            ..
+        } = kind
+        {
+            if *classification == HoleClassification::BlindFlat {
+                let dia_changed = target_diameter_mm
+                    .is_some_and(|d| !d.is_finite() || (d - *original_diameter_mm).abs() >= 2e-4);
+                let depth_changed = target_depth_mm
+                    .is_some_and(|h| !h.is_finite() || (h - *original_depth_mm).abs() >= 1e-4);
+                *edit_kind = match (dia_changed, depth_changed) {
+                    (true, true) => RecognizedHoleEditKind::DiameterAndDepth,
+                    (true, false) => RecognizedHoleEditKind::DiameterOnly,
+                    (false, true) => RecognizedHoleEditKind::DepthOnly,
+                    (false, false) => RecognizedHoleEditKind::DepthOnly,
+                };
+            }
+        }
+    }
+
+    /// Strict fail-closed input validation for `FeatureKind::EditRecognizedHole` (used in instant
+    /// preview gating, PropertyManager OK gating, and atomic commit).
+    pub fn validate_edit_recognized_hole_kind(kind: &FeatureKind) -> Result<(), String> {
+        let FeatureKind::EditRecognizedHole {
+            classification,
+            edit_kind,
+            wall_face_ids,
+            bottom_face_ids,
+            original_diameter_mm,
+            original_depth_mm,
+            target_diameter_mm,
+            target_depth_mm,
+            ..
+        } = kind
+        else {
+            return Ok(());
+        };
+        if !classification.supports_direct_edit() {
+            return Err(format!(
+                "Nicht unterstuetzte Bohrungsgeometrie (E_UNSUPPORTED): {:?} wird nicht direkt bearbeitet.",
+                classification
+            ));
+        }
+        if wall_face_ids.is_empty() || wall_face_ids.contains(&0) {
+            return Err(
+                "Bohrungsbearbeitung erfordert mindestens eine gueltige Wandflaechen-Referenz."
+                    .into(),
+            );
+        }
+        if bottom_face_ids.contains(&0) {
+            return Err("Ungueltige Bodenflaechen-ID #0 in Bohrungsreferenz.".into());
+        }
+        if *classification == HoleClassification::BlindFlat && bottom_face_ids.is_empty() {
+            return Err(
+                "Sackloch-Bearbeitung (BlindFlat) erfordert eine Bodenflaechen-Referenz.".into(),
+            );
+        }
+        if *classification == HoleClassification::Through {
+            if !bottom_face_ids.is_empty() {
+                return Err(
+                    "Durchgangsbohrung (Through) darf keine Bodenflaechen-Referenz enthalten."
+                        .into(),
+                );
+            }
+            if target_depth_mm.is_some()
+                || matches!(
+                    edit_kind,
+                    RecognizedHoleEditKind::DepthOnly | RecognizedHoleEditKind::DiameterAndDepth
+                )
+            {
+                return Err(
+                    "Tiefenaenderung auf einer Durchgangsbohrung ist nicht zulaessig (fail-closed)."
+                        .into(),
+                );
+            }
+        }
+        if let Some(d) = *target_diameter_mm {
+            if !d.is_finite() || d <= 0.1 || d > 1e5 {
+                return Err(
+                    "Ziel-Durchmesser muss endlich und groesser als 0,1 mm (<= 100000 mm) sein."
+                        .into(),
+                );
+            }
+        }
+        if let Some(h) = *target_depth_mm {
+            if !h.is_finite() || h <= 0.1 || h > 1e5 {
+                return Err(
+                    "Ziel-Tiefe muss endlich und groesser als 0,1 mm (<= 100000 mm) sein.".into(),
+                );
+            }
+        }
+        let dia_changed =
+            target_diameter_mm.is_some_and(|d| (d - *original_diameter_mm).abs() >= 2e-4);
+        let depth_changed = *classification == HoleClassification::BlindFlat
+            && target_depth_mm.is_some_and(|h| (h - *original_depth_mm).abs() >= 1e-4);
+        if !dia_changed && !depth_changed {
+            return Err(if *classification == HoleClassification::Through {
+                "Keine Aenderung (No-op): Bitte Ziel-Durchmesser aendern.".into()
+            } else {
+                "Keine Aenderung (No-op): Bitte Ziel-Durchmesser oder Ziel-Tiefe aendern.".into()
+            });
+        }
+        let wants_dia = matches!(
+            edit_kind,
+            RecognizedHoleEditKind::DiameterOnly | RecognizedHoleEditKind::DiameterAndDepth
+        );
+        let wants_depth = matches!(
+            edit_kind,
+            RecognizedHoleEditKind::DepthOnly | RecognizedHoleEditKind::DiameterAndDepth
+        );
+        if wants_dia && target_diameter_mm.is_none() {
+            return Err("Ziel-Durchmesser fehlt fuer Durchmesseraenderung.".into());
+        }
+        if wants_depth && target_depth_mm.is_none() {
+            return Err("Ziel-Tiefe fehlt fuer Tiefenaenderung.".into());
+        }
+        Ok(())
+    }
+
+    /// Fail-closed UI OK-button readiness check for `EditRecognizedHole`: OK is enabled ONLY when
+    /// inputs are valid AND a fresh, error-free Async-`f64` preview exists for the exact current state.
+    pub fn edit_recognized_hole_ok_block_reason(&self) -> Option<String> {
+        if !matches!(self.kind, FeatureKind::EditRecognizedHole { .. }) {
+            return None;
+        }
+        if let Err(err) = Self::validate_edit_recognized_hole_kind(&self.kind) {
+            return Some(err);
+        }
+        if !self.preview_enabled {
+            return Some(
+                "Bitte 3D-Vorschau aktivieren — OK erfordert eine frische, gueltige Async-f64-Vorschau."
+                    .into(),
+            );
+        }
+        if let Some(ref err) = self.preview_error {
+            return Some(err.clone());
+        }
+        if !self.is_preview_current() || self.current_preview_mesh_if_fresh().is_none() {
+            return Some(
+                "Async-f64-Vorschau wird berechnet oder ist veraltet — OK erst nach gueltiger Vorschau aktiv."
+                    .into(),
+            );
+        }
+        None
     }
 
     /// Solves for an exact `PlaneRef` seated flush on a clicked planar 3D face (cardinal OR
@@ -1941,6 +2247,7 @@ impl PendingFeatureCmd {
     /// `request_generation`, cancels/invalidates any superseded background worker job,
     /// clears stale preview output, and sets `preview_dirty = true` / `preview_stale = true`.
     pub fn mark_dirty(&mut self) {
+        Self::normalize_edit_recognized_hole_kind(&mut self.kind);
         self.request_generation = self.request_generation.saturating_add(1);
         self.preview_dirty = true;
         self.preview_stale = true;
@@ -2451,6 +2758,7 @@ impl PendingFeatureCmd {
             self.cancel_preview();
             return false;
         }
+        Self::normalize_edit_recognized_hole_kind(&mut self.kind);
 
         let live_id = self.compute_preview_request_identity(
             doc,
@@ -2813,6 +3121,9 @@ impl PendingFeatureCmd {
             FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => Some(
                 "Bitte eine 3D-Flaeche zum Teilen auswaehlen (kein automatischer Fallback)".into(),
             ),
+            FeatureKind::EditRecognizedHole { .. } => {
+                Self::validate_edit_recognized_hole_kind(&self.kind).err()
+            }
             FeatureKind::ThickenSurface {
                 face_id,
                 thickness_mm,
@@ -2919,6 +3230,7 @@ impl PendingFeatureCmd {
             self.cancel_preview();
             return false;
         }
+        Self::normalize_edit_recognized_hole_kind(&mut self.kind);
 
         // Step 1: Compute live immutable PreviewRequestIdentity BEFORE touching worker results!
         let live_id = self.compute_preview_request_identity(
@@ -3114,6 +3426,9 @@ impl PendingFeatureCmd {
             FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => Err(
                 "Flaeche teilen erfordert eine ausgewaehlte Flaeche im 3D-Viewport.".into(),
             ),
+            FeatureKind::EditRecognizedHole { .. } => {
+                Self::validate_edit_recognized_hole_kind(&self.kind)
+            }
             FeatureKind::Sketch3D { sketch } if sketch.sample_spine_polylines(12).is_empty() => {
                 Err("3D-Skizze erfordert mindestens eine gueltige 3D-Kurve (Helix, Spline oder Linienzug).".into())
             }
@@ -3181,6 +3496,7 @@ impl PendingFeatureCmd {
             )
         }
 
+        Self::normalize_edit_recognized_hole_kind(&mut self.kind);
         self.validate_before_commit()?;
         // Stop any active background preview worker BEFORE touching OCCT on commit so the worker
         // never contends for `g_occt_kernel_mutex` during staged rebuild.
@@ -3236,6 +3552,77 @@ impl PendingFeatureCmd {
                             if s.is_none() {
                                 *s = Some(sig);
                             }
+                        }
+                    }
+                }
+                id
+            }
+            FeatureKind::EditRecognizedHole {
+                classification,
+                edit_kind,
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                expected_entry_point_f64,
+                expected_axis_dir_f64,
+                original_diameter_mm,
+                original_depth_mm,
+                target_diameter_mm,
+                target_depth_mm,
+            } => {
+                let mut all_face_ids =
+                    Vec::with_capacity(wall_face_ids.len() + bottom_face_ids.len());
+                all_face_ids.extend(wall_face_ids.iter().copied());
+                all_face_ids.extend(bottom_face_ids.iter().copied());
+                all_face_ids.sort_unstable();
+                all_face_ids.dedup();
+                let hole_proxy = RecognizedHole {
+                    face_ids: wall_face_ids.clone(),
+                    diameter_mm: original_diameter_mm,
+                    depth_mm: original_depth_mm,
+                    axis_origin: expected_entry_point_f64,
+                    axis_dir: expected_axis_dir_f64,
+                    is_through: classification == HoleClassification::Through,
+                    label_de: self.name.clone(),
+                    classification,
+                    wall_face_ids: wall_face_ids.clone(),
+                    bottom_face_ids: bottom_face_ids.clone(),
+                    all_face_ids,
+                    entry_point_f64: expected_entry_point_f64,
+                    bottom_point_f64: expected_entry_point_f64,
+                    cyl_depth_mm: original_depth_mm,
+                    coverage_deg: 360.0,
+                    solid_index: 0,
+                    solid_count: 1,
+                    remaining_wall_mm: self.recognized_hole_remaining_wall_mm,
+                    editable: classification.supports_direct_edit(),
+                    edit_blocked_reason: None,
+                };
+                let id = candidate.add_edit_recognized_hole(
+                    self.name,
+                    &hole_proxy,
+                    edit_kind,
+                    target_diameter_mm,
+                    target_depth_mm,
+                    mesh_ref,
+                );
+                if let Some(node) = candidate.feature_mut(id) {
+                    if let FeatureKind::EditRecognizedHole {
+                        wall_face_signatures: ref mut ws,
+                        bottom_face_signatures: ref mut bs,
+                        ..
+                    } = node.kind
+                    {
+                        if ws.len() != wall_face_ids.len()
+                            && wall_face_signatures.len() == wall_face_ids.len()
+                        {
+                            *ws = wall_face_signatures;
+                        }
+                        if bs.len() != bottom_face_ids.len()
+                            && bottom_face_signatures.len() == bottom_face_ids.len()
+                        {
+                            *bs = bottom_face_signatures;
                         }
                     }
                 }
@@ -6569,5 +6956,73 @@ mod tests {
         assert!(bp_cmd
             .current_preview_surface_continuity_if_fresh()
             .is_none());
+    }
+
+    #[test]
+    fn c19_edit_recognized_hole_cmd_validation_and_ok_gating_fail_closed() {
+        let blk = BrepSolid::make_box([40.0, 21.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+        let c1 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(5.0, 11.0, [0.0, 11.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let solid = blk.cut(&c1).expect("c1").cut(&c2).expect("c2");
+        let mesh = solid.tessellate(0.2, 0.25);
+        let rep = hainbuch_core::recognize_brep_features(&solid, &mesh, &[]);
+        assert_eq!(rep.holes.len(), 2);
+        let h1 = &rep.holes[0];
+
+        // Unsupported classification & multi-solid rejected at construction
+        let mut unsupported = h1.clone();
+        unsupported.classification = HoleClassification::BlindRoundedSphere;
+        unsupported.editable = false;
+        assert!(
+            PendingFeatureCmd::try_start_edit_recognized_hole(&unsupported, Some(&mesh)).is_err()
+        );
+
+        let mut multi = h1.clone();
+        multi.solid_count = 2;
+        assert!(PendingFeatureCmd::try_start_edit_recognized_hole(&multi, Some(&mesh)).is_err());
+
+        // Valid BlindFlat construction starts as No-op with OK blocked
+        let mut cmd =
+            PendingFeatureCmd::try_start_edit_recognized_hole(h1, Some(&mesh)).expect("start");
+        assert!(cmd.validate_before_commit().is_err());
+        assert!(cmd.edit_recognized_hole_ok_block_reason().is_some());
+
+        // Invalid values (NaN, 0.0, 0.05) fail closed immediately
+        for bad in [f64::NAN, 0.0, 0.05, -2.0] {
+            if let FeatureKind::EditRecognizedHole {
+                target_depth_mm, ..
+            } = &mut cmd.kind
+            {
+                *target_depth_mm = Some(bad);
+            }
+            cmd.mark_dirty();
+            assert!(
+                cmd.validate_before_commit().is_err(),
+                "depth={bad} must fail closed"
+            );
+            assert!(cmd.edit_recognized_hole_ok_block_reason().is_some());
+        }
+
+        // Valid change sets edit_kind = DepthOnly, still blocks OK until preview is fresh!
+        if let FeatureKind::EditRecognizedHole {
+            target_depth_mm, ..
+        } = &mut cmd.kind
+        {
+            *target_depth_mm = Some(9.0);
+        }
+        cmd.mark_dirty();
+        assert!(cmd.validate_before_commit().is_ok());
+        assert!(
+            cmd.edit_recognized_hole_ok_block_reason().is_some(),
+            "OK must stay blocked until a fresh preview is available"
+        );
+        match &cmd.kind {
+            FeatureKind::EditRecognizedHole { edit_kind, .. } => {
+                assert_eq!(*edit_kind, RecognizedHoleEditKind::DepthOnly);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

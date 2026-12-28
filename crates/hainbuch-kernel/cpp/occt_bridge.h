@@ -44,6 +44,8 @@ struct PmiDatumFfi;
 struct PmiGdtFfi;
 struct MeshFaceCheckFfi;
 struct MeshBrepAuditFfi;
+struct BrepHoleFfi;
+struct RecognizedHoleEditFfiResult;
 
 struct FaceHistoryRecordCpp {
     uint32_t out_face_id = 0;
@@ -524,6 +526,20 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
     double nx, double ny, double nz);
 
 GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape);
+rust::Vec<BrepHoleFfi> analyze_brep_holes_f64(const ShapeHandle& shape);
+std::unique_ptr<ShapeHandle> edit_recognized_hole_shape(
+    const ShapeHandle& shape,
+    uint8_t expected_classification,
+    rust::Slice<const uint32_t> wall_face_ids,
+    rust::Slice<const uint32_t> bottom_face_ids,
+    double exp_entry_x, double exp_entry_y, double exp_entry_z,
+    double exp_ax_x, double exp_ax_y, double exp_ax_z,
+    double exp_diameter_mm,
+    double exp_depth_mm,
+    uint8_t edit_kind,
+    bool has_target_diameter, double target_diameter_mm,
+    bool has_target_depth, double target_depth_mm,
+    RecognizedHoleEditFfiResult& report);
 SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape);
 ShapeHistoryFfi get_shape_history(const ShapeHandle& shape);
 rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape);

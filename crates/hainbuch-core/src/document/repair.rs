@@ -607,6 +607,36 @@ impl PartDocument {
                 *face_ids = replacement_face_ids.to_vec();
                 face_signatures.clear();
             }
+            FeatureKind::EditRecognizedHole {
+                classification,
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } => {
+                if *classification == HoleClassification::BlindFlat {
+                    if replacement_face_ids.len() < 2 {
+                        return Err(
+                            "Bitte Wandflaeche(n) und Bodenflaeche (mindestens 2 Flaechen) fuer Sackloch-Bearbeitung waehlen"
+                                .into(),
+                        );
+                    }
+                    let split_at = replacement_face_ids.len() - 1;
+                    *wall_face_ids = replacement_face_ids[..split_at].to_vec();
+                    *bottom_face_ids = replacement_face_ids[split_at..].to_vec();
+                } else {
+                    if replacement_face_ids.is_empty() {
+                        return Err(
+                            "Bitte mindestens 1 Bohrungswand-Flaeche im 3D-Viewport waehlen".into(),
+                        );
+                    }
+                    *wall_face_ids = replacement_face_ids.to_vec();
+                    bottom_face_ids.clear();
+                }
+                wall_face_signatures.clear();
+                bottom_face_signatures.clear();
+            }
             FeatureKind::SketchOnFace {
                 face_id,
                 face_signature,
@@ -1017,6 +1047,53 @@ impl PartDocument {
                 *face_ids = replacement_face_ids.to_vec();
                 *face_signatures = sigs;
                 expected_face_keys = replacement_face_ids.len();
+            }
+            FeatureKind::EditRecognizedHole {
+                classification,
+                wall_face_ids,
+                bottom_face_ids,
+                wall_face_signatures,
+                bottom_face_signatures,
+                ..
+            } => {
+                if *classification == HoleClassification::BlindFlat {
+                    if replacement_face_ids.len() < 2 {
+                        return Err(
+                            "Bitte Wandflaeche(n) und Bodenflaeche (mindestens 2 Flaechen) im Upstream-Koerper waehlen"
+                                .into(),
+                        );
+                    }
+                    let mut sigs = Vec::with_capacity(replacement_face_ids.len());
+                    for &fid in replacement_face_ids {
+                        let (sig, klbl) = verify_upstream_face(fid)?;
+                        sigs.push(sig);
+                        bound_key_labels.push(klbl);
+                    }
+                    let split_at = replacement_face_ids.len() - 1;
+                    *wall_face_ids = replacement_face_ids[..split_at].to_vec();
+                    *bottom_face_ids = replacement_face_ids[split_at..].to_vec();
+                    *wall_face_signatures = sigs[..split_at].to_vec();
+                    *bottom_face_signatures = sigs[split_at..].to_vec();
+                    expected_face_keys = replacement_face_ids.len();
+                } else {
+                    if replacement_face_ids.is_empty() {
+                        return Err(
+                            "Bitte mindestens 1 Bohrungswand-Flaeche im Upstream-Koerper waehlen"
+                                .into(),
+                        );
+                    }
+                    let mut sigs = Vec::with_capacity(replacement_face_ids.len());
+                    for &fid in replacement_face_ids {
+                        let (sig, klbl) = verify_upstream_face(fid)?;
+                        sigs.push(sig);
+                        bound_key_labels.push(klbl);
+                    }
+                    *wall_face_ids = replacement_face_ids.to_vec();
+                    bottom_face_ids.clear();
+                    *wall_face_signatures = sigs;
+                    bottom_face_signatures.clear();
+                    expected_face_keys = replacement_face_ids.len();
+                }
             }
             FeatureKind::SketchOnFace {
                 face_id,
