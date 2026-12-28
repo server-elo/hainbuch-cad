@@ -15,12 +15,25 @@ pub use sketch3d::{evaluate_spline_3d, Sketch3D, Sketch3DEntity};
 use ad::{Dual, Real, NV};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type EntityId = u32;
 pub type ConstraintId = u32;
 
+/// Minimum valid positive linear/diameter dimension in mm (`1 µm` = `0.001 mm`),
+/// chosen with a `10×` safety margin above OCCT `Precision::Confusion()` (`1e-4 mm`).
+pub const MIN_SKETCH_DIM_MM: f64 = 1e-3;
+/// Minimum valid circle/arc radius in mm (`0.5 µm` = `0.0005 mm`, corresponding to `Ø0.001 mm`).
+pub const MIN_SKETCH_RADIUS_MM: f64 = 5e-4;
 /// Maximum valid coordinate/dimension magnitude in mm (1 km). Prevents floating-point blowups.
 pub const MAX_SKETCH_DIM_MM: f64 = 1_000_000.0;
+
+static SOLVE_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the monotonic count of `Sketch2D::solve()` invocations in this process.
+pub fn global_solve_call_count() -> u64 {
+    SOLVE_CALL_COUNT.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SolveStatus {
@@ -439,6 +452,12 @@ pub struct Sketch2D {
     next_entity_id: EntityId,
     #[serde(default = "default_next_id")]
     next_constraint_id: ConstraintId,
+    /// Dimensional constraint IDs marked as non-driving reference dimensions ("Referenzmass").
+    /// Excluded from solver equations and DOF rank calculations; their values are synchronized
+    /// from the solved geometry on every `solve()`. Existing `.hcad` files without this field
+    /// deserialize cleanly with all constraints driving (`driven_constraints` empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    driven_constraints: Vec<ConstraintId>,
 }
 
 impl Default for Sketch2D {
@@ -454,7 +473,671 @@ impl Sketch2D {
             constraints: Vec::new(),
             next_entity_id: 1,
             next_constraint_id: 1,
+            driven_constraints: Vec::new(),
         }
+    }
+
+    /// Returns `true` if `c` is a dimensional constraint that may be toggled between
+    /// driving and non-driving reference ("Referenzmass") mode.
+    pub fn is_dimensional_constraint(c: &SketchConstraint) -> bool {
+        matches!(
+            c,
+            SketchConstraint::Distance { .. }
+                | SketchConstraint::HorizontalDistance { .. }
+                | SketchConstraint::VerticalDistance { .. }
+                | SketchConstraint::Radius { .. }
+                | SketchConstraint::Angle { .. }
+                | SketchConstraint::EllipseRadii { .. }
+        )
+    }
+
+    /// Returns `true` when constraint `cid` is marked as a non-driving reference dimension.
+    pub fn is_constraint_driven(&self, cid: ConstraintId) -> bool {
+        self.driven_constraints.contains(&cid)
+    }
+
+    /// Returns the sorted slice of constraint IDs currently marked as non-driving reference dimensions.
+    pub fn driven_constraint_ids(&self) -> &[ConstraintId] {
+        &self.driven_constraints
+    }
+
+    /// Marks an existing dimensional constraint as driven/reference (`driven = true`) or
+    /// driving (`driven = false`). Returns `false` if `cid` does not exist or is non-dimensional.
+    pub fn set_constraint_driven(&mut self, cid: ConstraintId, driven: bool) -> bool {
+        let Some(c) = self.constraints.iter().find(|c| c.id() == cid) else {
+            return false;
+        };
+        if !Self::is_dimensional_constraint(c) {
+            return false;
+        }
+        if driven {
+            if !self.driven_constraints.contains(&cid) {
+                self.driven_constraints.push(cid);
+                self.driven_constraints.sort_unstable();
+            }
+            self.sync_driven_dimensions();
+        } else {
+            self.driven_constraints.retain(|&id| id != cid);
+        }
+        true
+    }
+
+    /// Adds a dimensional constraint immediately marked as a non-driving reference dimension
+    /// and synchronizes its value from the current geometry. Returns `None` for non-dimensional
+    /// constraint variants.
+    pub fn add_reference_constraint(&mut self, c: SketchConstraint) -> Option<ConstraintId> {
+        if !Self::is_dimensional_constraint(&c) {
+            return None;
+        }
+        let cid = self.add_constraint(c);
+        self.set_constraint_driven(cid, true);
+        Some(cid)
+    }
+
+    /// Synchronizes the stored numeric values of all non-driving reference dimensions
+    /// (`driven_constraints`) from the current solved geometry.
+    pub fn sync_driven_dimensions(&mut self) {
+        if self.driven_constraints.is_empty() {
+            return;
+        }
+        let mut pts: HashMap<EntityId, [f64; 2]> = HashMap::new();
+        let mut circles: HashMap<EntityId, f64> = HashMap::new();
+        let mut ellipses: HashMap<EntityId, (f64, f64)> = HashMap::new();
+        let mut lines: HashMap<EntityId, (EntityId, EntityId)> = HashMap::new();
+        for e in &self.entities {
+            match *e {
+                SketchEntity::Point { id, x, y, .. } => {
+                    pts.insert(id, [x, y]);
+                }
+                SketchEntity::Circle { id, radius, .. } => {
+                    circles.insert(id, radius);
+                }
+                SketchEntity::Ellipse { id, rx, ry, .. } => {
+                    ellipses.insert(id, (rx, ry));
+                }
+                SketchEntity::Line { id, start, end, .. } => {
+                    lines.insert(id, (start, end));
+                }
+                _ => {}
+            }
+        }
+        for c in &mut self.constraints {
+            if !self.driven_constraints.contains(&c.id()) {
+                continue;
+            }
+            match c {
+                SketchConstraint::Distance { a, b, value, .. } => {
+                    if let (Some(&pa), Some(&pb)) = (pts.get(a), pts.get(b)) {
+                        let d = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                        if d.is_finite() {
+                            *value = d;
+                        }
+                    }
+                }
+                SketchConstraint::HorizontalDistance { a, b, value, .. } => {
+                    if let (Some(&pa), Some(&pb)) = (pts.get(a), pts.get(b)) {
+                        let dx = pb[0] - pa[0];
+                        if dx.is_finite() {
+                            *value = dx;
+                        }
+                    }
+                }
+                SketchConstraint::VerticalDistance { a, b, value, .. } => {
+                    if let (Some(&pa), Some(&pb)) = (pts.get(a), pts.get(b)) {
+                        let dy = pb[1] - pa[1];
+                        if dy.is_finite() {
+                            *value = dy;
+                        }
+                    }
+                }
+                SketchConstraint::Radius { circle, value, .. } => {
+                    if let Some(&r) = circles.get(circle) {
+                        if r.is_finite() {
+                            *value = r;
+                        }
+                    } else if let Some(&(rx, _)) = ellipses.get(circle) {
+                        if rx.is_finite() {
+                            *value = rx;
+                        }
+                    }
+                }
+                SketchConstraint::Angle {
+                    line_a,
+                    line_b,
+                    angle_deg,
+                    ..
+                } => {
+                    if let (Some(&(a0, a1)), Some(&(b0, b1))) =
+                        (lines.get(line_a), lines.get(line_b))
+                    {
+                        if let (Some(&pa0), Some(&pa1), Some(&pb0), Some(&pb1)) =
+                            (pts.get(&a0), pts.get(&a1), pts.get(&b0), pts.get(&b1))
+                        {
+                            let ux = pa1[0] - pa0[0];
+                            let uy = pa1[1] - pa0[1];
+                            let vx = pb1[0] - pb0[0];
+                            let vy = pb1[1] - pb0[1];
+                            if ux.hypot(uy) > 1e-12 && vx.hypot(vy) > 1e-12 {
+                                let cross = ux * vy - uy * vx;
+                                let dot = ux * vx + uy * vy;
+                                let deg = cross.atan2(dot).to_degrees();
+                                if deg.is_finite() {
+                                    *angle_deg = deg;
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchConstraint::EllipseRadii {
+                    ellipse, rx, ry, ..
+                } => {
+                    if let Some(&(erx, ery)) = ellipses.get(ellipse) {
+                        if erx.is_finite() && ery.is_finite() {
+                            *rx = erx;
+                            *ry = ery;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Computes a deterministic zero-allocation 128-bit state fingerprint covering every entity
+    /// coordinate/flag, constraint value/id, driven-dimension flag, and ID allocator counter.
+    /// Used to key UI solver caches so any mutation, drag, Undo/Redo, or reload invalidates
+    /// immediately with zero risk of stale DOF/conflict reports.
+    pub fn state_fingerprint(&self) -> u128 {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        let mut mix = |v: u64| {
+            h1 ^= v;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_add(v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            h2 ^= h2 >> 30;
+            h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        };
+        let canon_f64 = |v: f64| -> u64 {
+            if v.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else if v == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+
+        mix(self.entities.len() as u64);
+        for ent in &self.entities {
+            match ent {
+                SketchEntity::Point {
+                    id,
+                    x,
+                    y,
+                    fixed,
+                    construction,
+                } => {
+                    mix(1);
+                    mix(u64::from(*id));
+                    mix(canon_f64(*x));
+                    mix(canon_f64(*y));
+                    mix(u64::from(*fixed) | (u64::from(*construction) << 1));
+                }
+                SketchEntity::Line {
+                    id,
+                    start,
+                    end,
+                    construction,
+                } => {
+                    mix(2);
+                    mix(u64::from(*id));
+                    mix(u64::from(*start));
+                    mix(u64::from(*end));
+                    mix(u64::from(*construction));
+                }
+                SketchEntity::Circle {
+                    id,
+                    center,
+                    radius,
+                    construction,
+                } => {
+                    mix(3);
+                    mix(u64::from(*id));
+                    mix(u64::from(*center));
+                    mix(canon_f64(*radius));
+                    mix(u64::from(*construction));
+                }
+                SketchEntity::Arc {
+                    id,
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    construction,
+                } => {
+                    mix(4);
+                    mix(u64::from(*id));
+                    mix(u64::from(*center));
+                    mix(u64::from(*start));
+                    mix(u64::from(*end));
+                    mix(u64::from(*ccw) | (u64::from(*construction) << 1));
+                }
+                SketchEntity::Rectangle {
+                    id,
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    construction,
+                } => {
+                    mix(5);
+                    mix(u64::from(*id));
+                    mix(canon_f64(*cx));
+                    mix(canon_f64(*cy));
+                    mix(canon_f64(*width));
+                    mix(canon_f64(*height));
+                    mix(u64::from(*construction));
+                }
+                SketchEntity::Slot {
+                    id,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    construction,
+                } => {
+                    mix(6);
+                    mix(u64::from(*id));
+                    mix(canon_f64(*x1));
+                    mix(canon_f64(*y1));
+                    mix(canon_f64(*x2));
+                    mix(canon_f64(*y2));
+                    mix(canon_f64(*width));
+                    mix(u64::from(*construction));
+                }
+                SketchEntity::Ellipse {
+                    id,
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    construction,
+                } => {
+                    mix(7);
+                    mix(u64::from(*id));
+                    mix(u64::from(*center));
+                    mix(canon_f64(*rx));
+                    mix(canon_f64(*ry));
+                    mix(canon_f64(*rotation_rad));
+                    mix(u64::from(*construction));
+                }
+                SketchEntity::Spline {
+                    id,
+                    control_points,
+                    closed,
+                    construction,
+                } => {
+                    mix(8);
+                    mix(u64::from(*id));
+                    mix(control_points.len() as u64);
+                    for &pid in control_points {
+                        mix(u64::from(pid));
+                    }
+                    mix(u64::from(*closed) | (u64::from(*construction) << 1));
+                }
+            }
+        }
+
+        mix(self.constraints.len() as u64);
+        for c in &self.constraints {
+            match *c {
+                SketchConstraint::Fixed { id, point, x, y } => {
+                    mix(101);
+                    mix(u64::from(id));
+                    mix(u64::from(point));
+                    mix(canon_f64(x));
+                    mix(canon_f64(y));
+                }
+                SketchConstraint::Coincident { id, a, b } => {
+                    mix(102);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                }
+                SketchConstraint::Horizontal { id, a, b } => {
+                    mix(103);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                }
+                SketchConstraint::Vertical { id, a, b } => {
+                    mix(104);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                }
+                SketchConstraint::Distance { id, a, b, value } => {
+                    mix(105);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                    mix(canon_f64(value));
+                }
+                SketchConstraint::HorizontalDistance { id, a, b, value } => {
+                    mix(106);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                    mix(canon_f64(value));
+                }
+                SketchConstraint::VerticalDistance { id, a, b, value } => {
+                    mix(107);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                    mix(canon_f64(value));
+                }
+                SketchConstraint::Radius { id, circle, value } => {
+                    mix(108);
+                    mix(u64::from(id));
+                    mix(u64::from(circle));
+                    mix(canon_f64(value));
+                }
+                SketchConstraint::Parallel { id, line_a, line_b } => {
+                    mix(109);
+                    mix(u64::from(id));
+                    mix(u64::from(line_a));
+                    mix(u64::from(line_b));
+                }
+                SketchConstraint::Perpendicular { id, line_a, line_b } => {
+                    mix(110);
+                    mix(u64::from(id));
+                    mix(u64::from(line_a));
+                    mix(u64::from(line_b));
+                }
+                SketchConstraint::EqualLength { id, line_a, line_b } => {
+                    mix(111);
+                    mix(u64::from(id));
+                    mix(u64::from(line_a));
+                    mix(u64::from(line_b));
+                }
+                SketchConstraint::EqualRadius {
+                    id,
+                    circle_a,
+                    circle_b,
+                } => {
+                    mix(112);
+                    mix(u64::from(id));
+                    mix(u64::from(circle_a));
+                    mix(u64::from(circle_b));
+                }
+                SketchConstraint::Concentric {
+                    id,
+                    circle_a,
+                    circle_b,
+                } => {
+                    mix(113);
+                    mix(u64::from(id));
+                    mix(u64::from(circle_a));
+                    mix(u64::from(circle_b));
+                }
+                SketchConstraint::TangentLineCircle { id, line, circle } => {
+                    mix(114);
+                    mix(u64::from(id));
+                    mix(u64::from(line));
+                    mix(u64::from(circle));
+                }
+                SketchConstraint::Symmetric {
+                    id,
+                    a,
+                    b,
+                    axis_line,
+                } => {
+                    mix(115);
+                    mix(u64::from(id));
+                    mix(u64::from(a));
+                    mix(u64::from(b));
+                    mix(u64::from(axis_line));
+                }
+                SketchConstraint::Angle {
+                    id,
+                    line_a,
+                    line_b,
+                    angle_deg,
+                } => {
+                    mix(116);
+                    mix(u64::from(id));
+                    mix(u64::from(line_a));
+                    mix(u64::from(line_b));
+                    mix(canon_f64(angle_deg));
+                }
+                SketchConstraint::EllipseRadii {
+                    id,
+                    ellipse,
+                    rx,
+                    ry,
+                } => {
+                    mix(117);
+                    mix(u64::from(id));
+                    mix(u64::from(ellipse));
+                    mix(canon_f64(rx));
+                    mix(canon_f64(ry));
+                }
+            }
+        }
+
+        mix(self.driven_constraints.len() as u64);
+        for &cid in &self.driven_constraints {
+            mix(u64::from(cid));
+        }
+        mix(u64::from(self.next_entity_id));
+        mix(u64::from(self.next_constraint_id));
+        ((h1 as u128) << 64) | (h2 as u128)
+    }
+
+    /// Validates that a single candidate `SketchConstraint` references existing entities of the
+    /// exact required kinds and has finite, physically valid parameter values.
+    pub fn validate_constraint_targets(&self, c: &SketchConstraint) -> Result<(), String> {
+        let is_point = |eid: EntityId| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Point { id, .. } if *id == eid))
+        };
+        let is_line = |eid: EntityId| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Line { id, .. } if *id == eid))
+        };
+        let is_circle = |eid: EntityId| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Circle { id, .. } if *id == eid))
+        };
+        let is_arc = |eid: EntityId| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Arc { id, .. } if *id == eid))
+        };
+        let is_ellipse = |eid: EntityId| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Ellipse { id, .. } if *id == eid))
+        };
+
+        match *c {
+            SketchConstraint::Fixed { point, x, y, .. } => {
+                if !is_point(point) {
+                    return Err(format!("Punkt #{point} fehlt oder ist kein Skizzenpunkt"));
+                }
+                if !is_valid_coord(x) || !is_valid_coord(y) {
+                    return Err(format!("Ungueltige Fix-Koordinaten ({x}, {y})"));
+                }
+            }
+            SketchConstraint::Coincident { a, b, .. }
+            | SketchConstraint::Horizontal { a, b, .. }
+            | SketchConstraint::Vertical { a, b, .. } => {
+                if !is_point(a) || !is_point(b) {
+                    return Err(format!(
+                        "Zielpunkte #{a} / #{b} fehlen oder sind keine Skizzenpunkte"
+                    ));
+                }
+                if a == b {
+                    return Err(format!(
+                        "Relation benoetigt zwei verschiedene Punkte (beide #{a})"
+                    ));
+                }
+            }
+            SketchConstraint::Distance { a, b, value, .. } => {
+                if !is_point(a) || !is_point(b) {
+                    return Err(format!(
+                        "Abstand benoetigt zwei gueltige Punkte (#{a}, #{b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if a == b {
+                    return Err(format!(
+                        "Abstand benoetigt zwei verschiedene Punkte (beide #{a})"
+                    ));
+                }
+                if !value.is_finite() || !(MIN_SKETCH_DIM_MM..=MAX_SKETCH_DIM_MM).contains(&value) {
+                    return Err(format!(
+                        "Ungueltiger Abstand {value} mm (erlaubt: {MIN_SKETCH_DIM_MM}..={MAX_SKETCH_DIM_MM} mm)"
+                    ));
+                }
+            }
+            SketchConstraint::HorizontalDistance { a, b, value, .. }
+            | SketchConstraint::VerticalDistance { a, b, value, .. } => {
+                if !is_point(a) || !is_point(b) {
+                    return Err(format!(
+                        "Achsenabstand benoetigt zwei gueltige Punkte (#{a}, #{b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if a == b {
+                    return Err(format!(
+                        "Achsenabstand benoetigt zwei verschiedene Punkte (beide #{a})"
+                    ));
+                }
+                if !is_valid_coord(value) {
+                    return Err(format!(
+                        "Ungueltiger Achsenabstand {value} mm (erlaubt: ±{MAX_SKETCH_DIM_MM} mm)"
+                    ));
+                }
+            }
+            SketchConstraint::Radius { circle, value, .. } => {
+                if is_circle(circle) {
+                    if !value.is_finite()
+                        || !(MIN_SKETCH_RADIUS_MM..=MAX_SKETCH_DIM_MM).contains(&value)
+                    {
+                        return Err(format!(
+                            "Ungueltiger Radius {value} mm (erlaubt: {MIN_SKETCH_RADIUS_MM}..={MAX_SKETCH_DIM_MM} mm)"
+                        ));
+                    }
+                } else if is_ellipse(circle) {
+                    if !is_valid_ellipse_radius(value) {
+                        return Err(format!(
+                            "Ungueltige Ellipsen-Halbachse {value} mm (erlaubt: > 0.001..={MAX_SKETCH_DIM_MM} mm)"
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "Radius-Bedingung erfordert Kreis/Ellipse (Element #{circle} fehlt oder falscher Typ)"
+                    ));
+                }
+            }
+            SketchConstraint::Parallel { line_a, line_b, .. }
+            | SketchConstraint::Perpendicular { line_a, line_b, .. }
+            | SketchConstraint::EqualLength { line_a, line_b, .. } => {
+                if !is_line(line_a) || !is_line(line_b) {
+                    return Err(format!(
+                        "Linien-Relation erfordert zwei Linien (#{line_a}, #{line_b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if line_a == line_b {
+                    return Err(format!(
+                        "Linien-Relation erfordert zwei verschiedene Linien (beide #{line_a})"
+                    ));
+                }
+            }
+            SketchConstraint::EqualRadius {
+                circle_a, circle_b, ..
+            } => {
+                if !is_circle(circle_a) || !is_circle(circle_b) {
+                    return Err(format!(
+                        "Gleicher Radius erfordert zwei Kreise (#{circle_a}, #{circle_b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if circle_a == circle_b {
+                    return Err(format!(
+                        "Gleicher Radius erfordert zwei verschiedene Kreise (beide #{circle_a})"
+                    ));
+                }
+            }
+            SketchConstraint::Concentric {
+                circle_a, circle_b, ..
+            } => {
+                let ok_a = is_circle(circle_a) || is_arc(circle_a) || is_ellipse(circle_a);
+                let ok_b = is_circle(circle_b) || is_arc(circle_b) || is_ellipse(circle_b);
+                if !ok_a || !ok_b {
+                    return Err(format!(
+                        "Konzentrisch erfordert Kreis/Bogen/Ellipse (#{circle_a}, #{circle_b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if circle_a == circle_b {
+                    return Err(format!(
+                        "Konzentrisch erfordert zwei verschiedene Elemente (beide #{circle_a})"
+                    ));
+                }
+            }
+            SketchConstraint::TangentLineCircle { line, circle, .. } => {
+                if !is_line(line) || !is_circle(circle) {
+                    return Err(format!(
+                        "Tangential erfordert Linie #{line} und Kreis #{circle} (fehlt oder falscher Typ)"
+                    ));
+                }
+            }
+            SketchConstraint::Symmetric {
+                a, b, axis_line, ..
+            } => {
+                if !is_point(a) || !is_point(b) || !is_line(axis_line) {
+                    return Err(format!(
+                        "Symmetrisch erfordert zwei Punkte (#{a}, #{b}) und eine Achslinie (#{axis_line})"
+                    ));
+                }
+            }
+            SketchConstraint::Angle {
+                line_a,
+                line_b,
+                angle_deg,
+                ..
+            } => {
+                if !is_line(line_a) || !is_line(line_b) {
+                    return Err(format!(
+                        "Winkel erfordert zwei Linien (#{line_a}, #{line_b} fehlen oder falscher Typ)"
+                    ));
+                }
+                if line_a == line_b {
+                    return Err(format!(
+                        "Winkel erfordert zwei verschiedene Linien (beide #{line_a})"
+                    ));
+                }
+                if !angle_deg.is_finite() || angle_deg.abs() > 360.0 {
+                    return Err(format!("Ungueltiger Winkel {angle_deg}°"));
+                }
+            }
+            SketchConstraint::EllipseRadii {
+                ellipse, rx, ry, ..
+            } => {
+                if !is_ellipse(ellipse) {
+                    return Err(format!(
+                        "EllipseRadii erfordert Ellipse (#{ellipse} fehlt oder falscher Typ)"
+                    ));
+                }
+                if !is_valid_ellipse_radius(rx) || !is_valid_ellipse_radius(ry) {
+                    return Err(format!("Ungueltige Ellipsen-Halbachsen ({rx}, {ry}) mm"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn alloc_entity_id(&mut self) -> EntityId {
@@ -536,7 +1219,7 @@ impl Sketch2D {
         let center = self.add_point(cx, cy, false);
         let id = self.alloc_entity_id();
         let r = if radius.is_finite() {
-            radius.max(0.05)
+            radius.max(MIN_SKETCH_RADIUS_MM)
         } else {
             radius
         };
@@ -579,12 +1262,12 @@ impl Sketch2D {
     ) -> EntityId {
         let id = self.alloc_entity_id();
         let w = if width.is_finite() {
-            width.max(0.1)
+            width.max(MIN_SKETCH_DIM_MM)
         } else {
             width
         };
         let h = if height.is_finite() {
-            height.max(0.1)
+            height.max(MIN_SKETCH_DIM_MM)
         } else {
             height
         };
@@ -610,7 +1293,7 @@ impl Sketch2D {
     ) -> EntityId {
         let id = self.alloc_entity_id();
         let w = if width.is_finite() {
-            width.max(0.2)
+            width.max(MIN_SKETCH_DIM_MM)
         } else {
             width
         };
@@ -1604,6 +2287,8 @@ impl Sketch2D {
         self.entities.retain(|e| !removed_ids.contains(&e.id()));
         self.constraints
             .retain(|c| !removed_ids.iter().any(|&rid| constraint_refs(c, rid)));
+        self.driven_constraints
+            .retain(|cid| self.constraints.iter().any(|c| c.id() == *cid));
 
         if !candidate_orphan_pts.is_empty() {
             let orphan_pts: HashSet<EntityId> = candidate_orphan_pts
@@ -1782,7 +2467,7 @@ impl Sketch2D {
         construction: bool,
     ) -> Option<EntityId> {
         let ([cx, cy], r, ccw) = circumcircle_3pt([x1, y1], [xm, ym], [x2, y2])?;
-        if !r.is_finite() || !(0.05..=50_000.0).contains(&r) {
+        if !r.is_finite() || !(MIN_SKETCH_RADIUS_MM..=MAX_SKETCH_DIM_MM).contains(&r) {
             return None;
         }
         let pc = self.add_point(cx, cy, false);
@@ -1795,14 +2480,16 @@ impl Sketch2D {
     pub fn remove_constraint(&mut self, cid: ConstraintId) -> bool {
         let before = self.constraints.len();
         self.constraints.retain(|c| c.id() != cid);
+        self.driven_constraints.retain(|&id| id != cid);
         self.constraints.len() < before
     }
 
     /// Updates a dimensional constraint's target value (Distance, HorizontalDistance, VerticalDistance, Radius, Angle).
     /// Rejects non-finite values (`NaN`, `±Inf`), negative values for `Distance`, non-positive values
-    /// for `Radius` (`> 1e-3` on `Ellipse`, `> 1e-4` on `Circle`), and out-of-range coordinates or angles.
+    /// for `Radius` (`> 1e-3` on `Ellipse`, `> 1e-4` on `Circle`), driven reference dimensions,
+    /// and out-of-range coordinates or angles.
     pub fn update_dimension_value(&mut self, cid: ConstraintId, new_value: f64) -> bool {
-        if !new_value.is_finite() {
+        if !new_value.is_finite() || self.is_constraint_driven(cid) {
             return false;
         }
         let entities = &self.entities;
@@ -1857,6 +2544,9 @@ impl Sketch2D {
     /// Validated dimensional constraint update for parametric global-parameter bindings.
     /// Rejects non-finite, negative (for Distance), non-positive (for Radius), or out-of-range values.
     pub fn set_constraint_value(&mut self, cid: ConstraintId, value: f64) -> bool {
+        if self.is_constraint_driven(cid) {
+            return false;
+        }
         let entities = &self.entities;
         for c in &mut self.constraints {
             if c.id() != cid {
@@ -3710,6 +4400,9 @@ impl Sketch2D {
 
         for c in &self.constraints {
             let cid = c.id();
+            if self.is_constraint_driven(cid) {
+                continue;
+            }
             let kind_opt = match *c {
                 SketchConstraint::Fixed { point, x, y, .. } => {
                     resolve_pt(point).map(|p| CC::Fixed { point: p, x, y })
@@ -3982,6 +4675,7 @@ impl Sketch2D {
     /// using exact forward-mode AD sparse Jacobians, Householder QR least squares (no `J^T J`
     /// condition squaring), and QR rank-based DOF classification.
     pub fn solve(&mut self) -> SolveReport {
+        SOLVE_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
         let validation_errors = self.validate_inputs();
         let sys = self.build_system();
         let mut x_vec = sys.x0.clone();
@@ -4138,6 +4832,9 @@ impl Sketch2D {
             }
         }
         for c in &self.constraints {
+            if self.is_constraint_driven(c.id()) {
+                continue;
+            }
             let (is_non_finite, is_bad_finite) = match *c {
                 SketchConstraint::Fixed { x, y, .. } => (
                     !x.is_finite() || !y.is_finite(),
@@ -5127,6 +5824,10 @@ impl Sketch2D {
                     _ => {}
                 }
             }
+        }
+
+        if !any_non_finite_residual && !has_structural_validation_err {
+            self.sync_driven_dimensions();
         }
 
         let m = total_equations;
@@ -9194,3 +9895,206 @@ fn solve_component_homotopy(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cycle14_tests {
+    use super::*;
+
+    #[test]
+    fn driven_reference_dimensions_serde_backwards_compat_and_live_sync() {
+        // 1. Legacy JSON without `driven_constraints` deserializes with all constraints driving
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        let json_default = serde_json::to_string(&sk).expect("serialize");
+        assert!(
+            !json_default.contains("driven_constraints"),
+            "empty driven_constraints must be omitted for backwards-compatible JSON"
+        );
+        let decoded: Sketch2D = serde_json::from_str(&json_default).expect("deserialize legacy");
+        assert!(decoded.driven_constraint_ids().is_empty());
+
+        // 2. Add a consistent redundant 40 mm dimension on bottom edge (p0-p1) -> OverDefined
+        let p0 = sk.entities[0].id();
+        let p1 = sk.entities[1].id();
+        let dup_cid = sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 40.0,
+        });
+        let rep_over = sk.solve();
+        assert_eq!(rep_over.status, SolveStatus::OverDefined);
+        assert!(rep_over.conflicting_constraints.is_empty());
+        assert!(rep_over.max_residual <= 1e-6);
+
+        // 3. Mark redundant dimension as non-driving reference -> returns to FullyDefined (0 DOF)!
+        assert!(sk.set_constraint_driven(dup_cid, true));
+        assert!(sk.is_constraint_driven(dup_cid));
+        let rep_full = sk.solve();
+        assert_eq!(rep_full.status, SolveStatus::FullyDefined);
+        assert_eq!(rep_full.degrees_of_freedom, 0);
+        assert_eq!(rep_full.redundant_equations, 0);
+
+        // 4. Driven dimension rejects direct driving value edit and auto-syncs when driving dim changes!
+        assert!(!sk.update_dimension_value(dup_cid, 99.0));
+        let hdist_cid = sk
+            .constraints
+            .iter()
+            .find_map(|c| match *c {
+                SketchConstraint::HorizontalDistance { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("HorizontalDistance");
+        assert!(sk.update_dimension_value(hdist_cid, 55.0));
+        let rep_55 = sk
+            .solve_with_policy(BranchPolicy::Preserve)
+            .expect("solve 55");
+        assert_eq!(rep_55.status, SolveStatus::FullyDefined);
+        let synced_val = sk
+            .constraints
+            .iter()
+            .find_map(|c| match *c {
+                SketchConstraint::Distance { id, value, .. } if id == dup_cid => Some(value),
+                _ => None,
+            })
+            .expect("driven distance");
+        assert!(
+            (synced_val - 55.0).abs() < 1e-9,
+            "driven reference dimension must live-track solved geometry (got {synced_val})"
+        );
+
+        // 5. JSON round-trip preserves driven_constraints
+        let json_driven = serde_json::to_string(&sk).expect("serialize driven");
+        assert!(json_driven.contains("driven_constraints"));
+        let rt: Sketch2D = serde_json::from_str(&json_driven).expect("deserialize driven");
+        assert!(rt.is_constraint_driven(dup_cid));
+        assert_eq!(rt.clone().solve().status, SolveStatus::FullyDefined);
+    }
+
+    #[test]
+    fn micro_precision_002mm_and_5um_step_solve_and_extract_profiles() {
+        // 0.02 mm x 0.02 mm micro-rectangle + 5 um (0.005 mm) step edit -> 0.025 mm
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 0.020, 0.020);
+        let rep0 = sk
+            .solve_with_policy(BranchPolicy::Preserve)
+            .expect("0.020 rect");
+        assert_eq!(rep0.status, SolveStatus::FullyDefined);
+        assert!(rep0.max_residual < 1e-12);
+        assert_eq!(sk.extract_profiles().len(), 1);
+
+        let hcid = sk
+            .constraints
+            .iter()
+            .find_map(|c| match *c {
+                SketchConstraint::HorizontalDistance { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("HorizontalDistance");
+        assert!(sk.update_dimension_value(hcid, 0.025));
+        let rep1 = sk
+            .solve_with_policy(BranchPolicy::Preserve)
+            .expect("0.025 rect");
+        assert_eq!(rep1.status, SolveStatus::FullyDefined);
+        assert!(rep1.max_residual < 1e-12);
+        let p1 = sk.point_coords(sk.entities[1].id()).expect("p1");
+        assert!((p1[0] - 0.025).abs() < 1e-12);
+        assert!(((p1[0] - 0.020) - 0.005).abs() < 1e-12);
+
+        // Ø0.02 mm (R=0.01 mm) micro-circle must NOT be silently inflated to R=0.05 mm!
+        let mut sk_c = Sketch2D::new();
+        let cid = sk_c.add_circle(0.0, 0.0, 0.01, false);
+        if let Some(SketchEntity::Circle { center, .. }) =
+            sk_c.entities.iter().find(|e| e.id() == cid).cloned()
+        {
+            sk_c.set_point_fixed(center, true);
+        }
+        sk_c.add_constraint(SketchConstraint::Radius {
+            id: 0,
+            circle: cid,
+            value: 0.01,
+        });
+        let rep_c = sk_c
+            .solve_with_policy(BranchPolicy::Preserve)
+            .expect("micro circle");
+        assert_eq!(rep_c.status, SolveStatus::FullyDefined);
+        match sk_c.extract_profiles().as_slice() {
+            [ClosedProfile2D::Circle { radius, .. }] => {
+                assert!(
+                    (*radius - 0.01).abs() < 1e-12,
+                    "radius must stay 0.01 mm (Ø0.02 mm)"
+                );
+            }
+            other => panic!("expected 1 micro Circle profile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn state_fingerprint_detects_all_mutations_and_validate_targets_rejects_wrong_kinds() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(20.0, 0.0, false);
+        let line = sk.add_line(p0, p1, false);
+
+        let fp0 = sk.state_fingerprint();
+        assert_eq!(fp0, sk.state_fingerprint());
+
+        assert!(sk.set_point_coords(p1, 20.001, 0.0));
+        let fp1 = sk.state_fingerprint();
+        assert_ne!(fp0, fp1, "coordinate change must alter fingerprint");
+
+        let dcid = sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 20.0,
+        });
+        let fp2 = sk.state_fingerprint();
+        assert_ne!(fp1, fp2, "constraint addition must alter fingerprint");
+
+        assert!(sk.set_constraint_driven(dcid, true));
+        let fp3 = sk.state_fingerprint();
+        assert_ne!(fp2, fp3, "driven flag toggle must alter fingerprint");
+
+        // Wrong entity kinds and invalid bounds must be rejected by validate_constraint_targets
+        assert!(sk
+            .validate_constraint_targets(&SketchConstraint::Radius {
+                id: 0,
+                circle: line,
+                value: 5.0,
+            })
+            .is_err());
+        assert!(sk
+            .validate_constraint_targets(&SketchConstraint::Distance {
+                id: 0,
+                a: p0,
+                b: 9999,
+                value: 10.0,
+            })
+            .is_err());
+        assert!(sk
+            .validate_constraint_targets(&SketchConstraint::Distance {
+                id: 0,
+                a: p0,
+                b: p0,
+                value: 10.0,
+            })
+            .is_err());
+        assert!(sk
+            .validate_constraint_targets(&SketchConstraint::Distance {
+                id: 0,
+                a: p0,
+                b: p1,
+                value: f64::NAN,
+            })
+            .is_err());
+        assert!(sk
+            .validate_constraint_targets(&SketchConstraint::Distance {
+                id: 0,
+                a: p0,
+                b: p1,
+                value: 0.0001,
+            })
+            .is_err());
+    }
+}

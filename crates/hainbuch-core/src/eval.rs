@@ -15,7 +15,9 @@ use hainbuch_kernel::{
     BrepSolid, DeepHealReport, GeometryAuditReport, KernelError, KernelErrorCode, MassProperties,
     PlaneFrame, RenderMesh, SurfaceKind,
 };
-use hainbuch_sketch::{ClosedProfile2D, Sketch3D, Sketch3DEntity, SolveReport, SolveStatus};
+use hainbuch_sketch::{
+    ClosedProfile2D, Sketch2D, Sketch3D, Sketch3DEntity, SolveReport, SolveStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -180,6 +182,9 @@ impl RebuildOutput {
 }
 
 pub(crate) const CACHE_FORMAT: u64 = 3;
+/// Maximum residual tolerated before a solved sketch is rejected as non-converged and
+/// prevented from emitting downstream B-Rep profiles.
+pub(crate) const SKETCH_PROFILE_MAX_RESIDUAL: f64 = 1e-6;
 pub(crate) const MAX_CACHE_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
@@ -1384,44 +1389,49 @@ impl EvalState {
                 symmetric,
                 reverse,
             } => {
-                if let Some(hit) = cache.get_branch_solid(feat.id) {
-                    if hit.dag_hash == bh {
-                        let cloned_solids: Result<Vec<(BrepSolid, crate::tnp::TnpRegistry)>, _> =
-                            hit.solids
+                if !self.failed_sketches.contains(sketch_id) {
+                    if let Some(hit) = cache.get_branch_solid(feat.id) {
+                        if hit.dag_hash == bh {
+                            let cloned_solids: Result<
+                                Vec<(BrepSolid, crate::tnp::TnpRegistry)>,
+                                _,
+                            > = hit
+                                .solids
                                 .iter()
                                 .map(|(s, tnp)| s.deep_copy().map(|cs| (cs, tnp.clone())))
                                 .collect();
-                        if let Ok(solids) = cloned_solids {
-                            self.last_evaluated_id = Some(feat.id);
-                            self.diagnostics.extend(hit.diagnostics.iter().cloned());
-                            for (part, part_tnp) in solids {
-                                match self.take_solid() {
-                                    None => {
-                                        self.tnp_registry = part_tnp;
-                                        self.tnp_advanced_inline = true;
-                                        self.set_solid(Some(part));
-                                    }
-                                    Some(prev) => match prev.fuse(&part) {
-                                        Ok(fused) => {
-                                            self.tnp_registry =
-                                                crate::tnp::TnpRegistry::propagate_operation(
-                                                    feat.id,
-                                                    &self.tnp_registry,
-                                                    Some(&part_tnp),
-                                                    &fused,
-                                                );
+                            if let Ok(solids) = cloned_solids {
+                                self.last_evaluated_id = Some(feat.id);
+                                self.diagnostics.extend(hit.diagnostics.iter().cloned());
+                                for (part, part_tnp) in solids {
+                                    match self.take_solid() {
+                                        None => {
+                                            self.tnp_registry = part_tnp;
                                             self.tnp_advanced_inline = true;
-                                            self.set_solid(Some(fused));
+                                            self.set_solid(Some(part));
                                         }
-                                        Err(e) => {
-                                            self.diagnostics
-                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                            self.restore_solid_unchanged(prev);
-                                        }
-                                    },
+                                        Some(prev) => match prev.fuse(&part) {
+                                            Ok(fused) => {
+                                                self.tnp_registry =
+                                                    crate::tnp::TnpRegistry::propagate_operation(
+                                                        feat.id,
+                                                        &self.tnp_registry,
+                                                        Some(&part_tnp),
+                                                        &fused,
+                                                    );
+                                                self.tnp_advanced_inline = true;
+                                                self.set_solid(Some(fused));
+                                            }
+                                            Err(e) => {
+                                                self.diagnostics
+                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                                self.restore_solid_unchanged(prev);
+                                            }
+                                        },
+                                    }
                                 }
+                                return true;
                             }
-                            return true;
                         }
                     }
                 }
@@ -1576,75 +1586,7 @@ impl EvalState {
 
                 let mut sk = sketch.clone();
                 let report = sk.solve();
-                let status = report.status;
-                let redundant = report.redundant_equations;
-                let max_res = report.max_residual;
-                let conflicts = report.conflicting_constraints.clone();
-                let red_ids = report.redundant_constraints.clone();
-                let branch_flips = report.branch_flips_detected;
-                let branch_ok = report.branch_preserved;
-                self.sketch_reports.insert(feat.id, report);
-                if !branch_ok || branch_flips > 0 {
-                    self.diagnostics.push(FeatureDiagnostic::warning(
-                        feat.id,
-                        DiagCode::InvalidParameter,
-                        format!(
-                            "Skizze meldet {branch_flips} Lösungszweig-Umkehrung(en) (Branch-Flip) — bitte Geometrieausrichtung prüfen."
-                        ),
-                    ));
-                }
-
-                match status {
-                    SolveStatus::Inconsistent => {
-                        let cids: Vec<String> = conflicts.iter().map(|c| format!("#{c}")).collect();
-                        self.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::SketchInconsistent,
-                            format!(
-                                "Skizze widersprüchlich (Bedingungen: {})",
-                                if cids.is_empty() {
-                                    "-".to_string()
-                                } else {
-                                    cids.join(", ")
-                                }
-                            ),
-                        ));
-                        self.failed_sketches.insert(feat.id);
-                    }
-                    SolveStatus::NotConverged => {
-                        self.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::SketchNotConverged,
-                            format!(
-                                "Skizzen-Solver nicht konvergiert (Restfehler {:.4})",
-                                max_res
-                            ),
-                        ));
-                        self.failed_sketches.insert(feat.id);
-                    }
-                    SolveStatus::OverDefined => {
-                        let red_suffix = if red_ids.is_empty() {
-                            String::new()
-                        } else {
-                            let list: Vec<String> =
-                                red_ids.iter().map(|id| format!("#{id}")).collect();
-                            format!(" ({})", list.join(", "))
-                        };
-                        self.diagnostics.push(FeatureDiagnostic::warning(
-                            feat.id,
-                            DiagCode::SketchRedundant,
-                            format!(
-                                "Skizze enthält {redundant} redundante Bedingung(en){red_suffix}"
-                            ),
-                        ));
-                        let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (resolved_frame, profiles));
-                    }
-                    SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
-                        let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (resolved_frame, profiles));
-                    }
-                }
+                self.record_sketch_solve_outcome(feat.id, "Skizze", resolved_frame, &sk, report);
             }
             FeatureKind::ExtrudeBoss {
                 sketch_id,
@@ -3842,8 +3784,10 @@ impl EvalState {
             }
             FeatureKind::MultiSketchLoft { sketch_ids, ruled } => {
                 let mut sections: Vec<Vec<[f64; 3]>> = Vec::new();
+                let mut any_sketch_failed = false;
                 for sid in sketch_ids {
                     if self.failed_sketches.contains(sid) {
+                        any_sketch_failed = true;
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::MissingReference,
@@ -3853,6 +3797,7 @@ impl EvalState {
                         ));
                     } else if let Some((frame, profs)) = self.sketches.get(sid) {
                         if profs.is_empty() {
+                            any_sketch_failed = true;
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::NoClosedProfiles,
@@ -3876,9 +3821,12 @@ impl EvalState {
                                 .collect();
                             if pts_3d.len() >= 3 {
                                 sections.push(pts_3d);
+                            } else {
+                                any_sketch_failed = true;
                             }
                         }
                     } else {
+                        any_sketch_failed = true;
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::MissingReference,
@@ -3886,7 +3834,9 @@ impl EvalState {
                         ));
                     }
                 }
-                if sections.len() >= 2 {
+                if any_sketch_failed {
+                    // Fail closed: do NOT generate a partial loft when any referenced sketch failed.
+                } else if sections.len() >= 2 {
                     match BrepSolid::loft_polygons(&sections, *ruled) {
                         Ok(loft) => self.apply_boolean_or_restore(feat.id, loft, false),
                         Err(e) => self
@@ -4098,74 +4048,7 @@ impl EvalState {
 
                 let mut sk = sketch.clone();
                 let report = sk.solve();
-                let status = report.status;
-                let redundant = report.redundant_equations;
-                let max_res = report.max_residual;
-                let conflicts = report.conflicting_constraints.clone();
-                let red_ids = report.redundant_constraints.clone();
-                let branch_flips = report.branch_flips_detected;
-                let branch_ok = report.branch_preserved;
-                self.sketch_reports.insert(feat.id, report);
-                if !branch_ok || branch_flips > 0 {
-                    self.diagnostics.push(FeatureDiagnostic::warning(
-                        feat.id,
-                        DiagCode::InvalidParameter,
-                        format!(
-                            "Skizze auf Fläche meldet {branch_flips} Lösungszweig-Umkehrung(en) (Branch-Flip) — bitte Geometrieausrichtung prüfen."
-                        ),
-                    ));
-                }
-                match status {
-                    SolveStatus::Inconsistent => {
-                        let cids: Vec<String> = conflicts.iter().map(|c| format!("#{c}")).collect();
-                        self.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::SketchInconsistent,
-                            format!(
-                                "Skizze auf Fläche widersprüchlich (Bedingungen: {})",
-                                if cids.is_empty() {
-                                    "-".to_string()
-                                } else {
-                                    cids.join(", ")
-                                }
-                            ),
-                        ));
-                        self.failed_sketches.insert(feat.id);
-                    }
-                    SolveStatus::NotConverged => {
-                        self.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::SketchNotConverged,
-                            format!(
-                                "Skizze auf Fläche nicht konvergiert (Restfehler {:.4})",
-                                max_res
-                            ),
-                        ));
-                        self.failed_sketches.insert(feat.id);
-                    }
-                    SolveStatus::OverDefined => {
-                        let red_suffix = if red_ids.is_empty() {
-                            String::new()
-                        } else {
-                            let list: Vec<String> =
-                                red_ids.iter().map(|id| format!("#{id}")).collect();
-                            format!(" ({})", list.join(", "))
-                        };
-                        self.diagnostics.push(FeatureDiagnostic::warning(
-                            feat.id,
-                            DiagCode::SketchRedundant,
-                            format!(
-                                "Skizze auf Fläche enthält {redundant} redundante Bedingung(en){red_suffix}"
-                            ),
-                        ));
-                        let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (frame, profiles));
-                    }
-                    SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
-                        let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (frame, profiles));
-                    }
-                }
+                self.record_sketch_solve_outcome(feat.id, "Skizze auf Fläche", frame, &sk, report);
             }
             FeatureKind::AsymmetricChamfer {
                 edge_ids,
@@ -6776,4 +6659,404 @@ pub fn collect_resolved_explicit_threads_and_knurls_with_tnp(
         }
     }
     (threads, knurls)
+}
+
+impl EvalState {
+    /// Fail-closed gate between 2D sketch solver reports and downstream 3D B-Rep profile emission.
+    ///
+    /// Guarantees that `Inconsistent`, `NotConverged`, non-finite, non-converged (`max_residual >
+    /// SKETCH_PROFILE_MAX_RESIDUAL`), or conflicting (`!conflicting_constraints.is_empty()`)
+    /// sketches — including conflicting/non-converged `OverDefined` reports — NEVER emit closed
+    /// profiles into `self.sketches` and are always registered in `self.failed_sketches`.
+    pub(crate) fn record_sketch_solve_outcome(
+        &mut self,
+        feat_id: FeatureId,
+        context_label: &str,
+        frame: PlaneFrame,
+        sk: &Sketch2D,
+        report: SolveReport,
+    ) {
+        let status = report.status;
+        let redundant = report.redundant_equations;
+        let max_res = report.max_residual;
+        let has_non_finite = report.has_non_finite;
+        let conflicts = report.conflicting_constraints.clone();
+        let red_ids = report.redundant_constraints.clone();
+        let branch_flips = report.branch_flips_detected;
+        let branch_ok = report.branch_preserved;
+        self.sketch_reports.insert(feat_id, report);
+
+        if !branch_ok || branch_flips > 0 {
+            self.diagnostics.push(FeatureDiagnostic::warning(
+                feat_id,
+                DiagCode::InvalidParameter,
+                format!(
+                    "{context_label} meldet {branch_flips} Lösungszweig-Umkehrung(en) (Branch-Flip) — bitte Geometrieausrichtung prüfen."
+                ),
+            ));
+        }
+
+        let format_conflict_ids = || -> String {
+            if conflicts.is_empty() {
+                "-".to_string()
+            } else {
+                conflicts
+                    .iter()
+                    .map(|c| format!("#{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        let residual_invalid =
+            has_non_finite || !max_res.is_finite() || max_res > SKETCH_PROFILE_MAX_RESIDUAL;
+        let has_conflicts = !conflicts.is_empty();
+
+        match status {
+            SolveStatus::Inconsistent => {
+                self.diagnostics.push(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::SketchInconsistent,
+                    format!(
+                        "{context_label} widersprüchlich (Bedingungen: {})",
+                        format_conflict_ids()
+                    ),
+                ));
+                self.sketches.remove(&feat_id);
+                self.failed_sketches.insert(feat_id);
+            }
+            SolveStatus::NotConverged => {
+                self.diagnostics.push(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::SketchNotConverged,
+                    format!(
+                        "{context_label} nicht konvergiert (Restfehler {:.4})",
+                        max_res
+                    ),
+                ));
+                self.sketches.remove(&feat_id);
+                self.failed_sketches.insert(feat_id);
+            }
+            SolveStatus::OverDefined => {
+                if has_conflicts {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::SketchInconsistent,
+                        format!(
+                            "{context_label} überbestimmt mit Konflikt (Bedingungen: {}, Restfehler {:.6})",
+                            format_conflict_ids(),
+                            max_res
+                        ),
+                    ));
+                    self.sketches.remove(&feat_id);
+                    self.failed_sketches.insert(feat_id);
+                } else if residual_invalid {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::SketchNotConverged,
+                        format!(
+                            "{context_label} überbestimmt und nicht konvergiert (Restfehler {:.6})",
+                            max_res
+                        ),
+                    ));
+                    self.sketches.remove(&feat_id);
+                    self.failed_sketches.insert(feat_id);
+                } else {
+                    let red_suffix = if red_ids.is_empty() {
+                        String::new()
+                    } else {
+                        let list: Vec<String> = red_ids.iter().map(|id| format!("#{id}")).collect();
+                        format!(" ({})", list.join(", "))
+                    };
+                    self.diagnostics.push(FeatureDiagnostic::warning(
+                        feat_id,
+                        DiagCode::SketchRedundant,
+                        format!(
+                            "{context_label} enthält {redundant} redundante Bedingung(en){red_suffix}"
+                        ),
+                    ));
+                    let profiles = sk.extract_profiles();
+                    self.sketches.insert(feat_id, (frame, profiles));
+                }
+            }
+            SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
+                if has_conflicts {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::SketchInconsistent,
+                        format!(
+                            "{context_label} meldet Konfliktbedingungen ({}) trotz Status {status:?}",
+                            format_conflict_ids()
+                        ),
+                    ));
+                    self.sketches.remove(&feat_id);
+                    self.failed_sketches.insert(feat_id);
+                } else if residual_invalid {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::SketchNotConverged,
+                        format!(
+                            "{context_label} überschreitet Konvergenztoleranz (Restfehler {:.6})",
+                            max_res
+                        ),
+                    ));
+                    self.sketches.remove(&feat_id);
+                    self.failed_sketches.insert(feat_id);
+                } else {
+                    let profiles = sk.extract_profiles();
+                    self.sketches.insert(feat_id, (frame, profiles));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod invalid_sketch_gating_tests {
+    use super::*;
+    use crate::{BasePlane, PlaneRef};
+    use hainbuch_sketch::SketchConstraint;
+
+    fn rect_40x20() -> Sketch2D {
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 20.0, false);
+        sk
+    }
+
+    fn base_report(status: SolveStatus) -> SolveReport {
+        SolveReport {
+            status,
+            degrees_of_freedom: 0,
+            max_residual: 0.0,
+            iterations: 1,
+            entity_status: HashMap::new(),
+            rank: 4,
+            num_variables: 4,
+            num_equations: 4,
+            redundant_equations: 0,
+            conflicting_constraints: Vec::new(),
+            redundant_constraints: Vec::new(),
+            has_non_finite: false,
+            branch_flips_detected: 0,
+            branch_preserved: true,
+        }
+    }
+
+    #[test]
+    fn record_sketch_solve_outcome_blocks_invalid_and_conflicting_overdefined_reports() {
+        let sk = rect_40x20();
+        let frame = PlaneFrame::top();
+
+        // 1. Inconsistent -> blocked, no profiles
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::Inconsistent);
+        rep.conflicting_constraints = vec![10, 11];
+        rep.max_residual = 5.0;
+        st.record_sketch_solve_outcome(1, "Skizze", frame, &sk, rep);
+        assert!(st.failed_sketches.contains(&1));
+        assert!(!st.sketches.contains_key(&1));
+        assert!(st
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchInconsistent));
+
+        // 2. NotConverged -> blocked, no profiles
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::NotConverged);
+        rep.max_residual = 0.25;
+        st.record_sketch_solve_outcome(2, "Skizze", frame, &sk, rep);
+        assert!(st.failed_sketches.contains(&2));
+        assert!(!st.sketches.contains_key(&2));
+        assert!(st
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchNotConverged));
+
+        // 3. OverDefined with max_residual > 1e-6 -> blocked fail-closed!
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::OverDefined);
+        rep.redundant_equations = 1;
+        rep.max_residual = 2e-5;
+        st.record_sketch_solve_outcome(3, "Skizze", frame, &sk, rep);
+        assert!(st.failed_sketches.contains(&3));
+        assert!(!st.sketches.contains_key(&3));
+        assert!(st
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchNotConverged));
+
+        // 4. OverDefined with non-empty conflicting_constraints -> blocked fail-closed!
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::OverDefined);
+        rep.redundant_equations = 1;
+        rep.max_residual = 0.0;
+        rep.conflicting_constraints = vec![7, 8];
+        st.record_sketch_solve_outcome(4, "Skizze auf Fläche", frame, &sk, rep);
+        assert!(st.failed_sketches.contains(&4));
+        assert!(!st.sketches.contains_key(&4));
+        assert!(st.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.code == DiagCode::SketchInconsistent
+                && d.message.contains("#7")
+                && d.message.contains("#8")
+        }));
+
+        // 5. OverDefined with non-finite residual -> blocked fail-closed!
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::OverDefined);
+        rep.has_non_finite = true;
+        st.record_sketch_solve_outcome(5, "Skizze", frame, &sk, rep);
+        assert!(st.failed_sketches.contains(&5));
+        assert!(!st.sketches.contains_key(&5));
+
+        // 6. Consistent OverDefined (residual <= 1e-6, no conflicts, finite) -> emits profiles + Warning!
+        let mut st = EvalState::new(HashMap::new(), HashMap::new());
+        let mut rep = base_report(SolveStatus::OverDefined);
+        rep.redundant_equations = 1;
+        rep.redundant_constraints = vec![9];
+        rep.max_residual = 1e-9;
+        st.record_sketch_solve_outcome(6, "Skizze", frame, &sk, rep);
+        assert!(!st.failed_sketches.contains(&6));
+        assert!(st.sketches.get(&6).is_some_and(|(_, p)| !p.is_empty()));
+        assert!(st
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning && d.code == DiagCode::SketchRedundant));
+    }
+
+    #[test]
+    fn inconsistent_second_sketch_blocks_extrude_cut_and_multisketch_loft_cleanly() {
+        // Build valid 40x20x10 base box (8000 mm^3)
+        let mut doc = PartDocument::empty("InvalidCutGate");
+        let sk1_id = doc.push_feature(
+            "BasisSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: rect_40x20(),
+            },
+        );
+        doc.push_feature(
+            "Quader",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Build contradictory second sketch (same edge constrained to 10 mm AND 25 mm)
+        let mut bad_sk = Sketch2D::new();
+        let p1 = bad_sk.add_point(5.0, 5.0, false);
+        let p2 = bad_sk.add_point(15.0, 5.0, false);
+        let p3 = bad_sk.add_point(15.0, 15.0, false);
+        let p4 = bad_sk.add_point(5.0, 15.0, false);
+        bad_sk.add_line(p1, p2, false);
+        bad_sk.add_line(p2, p3, false);
+        bad_sk.add_line(p3, p4, false);
+        bad_sk.add_line(p4, p1, false);
+        bad_sk.add_constraint(SketchConstraint::Fixed {
+            id: 0,
+            point: p1,
+            x: 5.0,
+            y: 5.0,
+        });
+        bad_sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p1,
+            b: p2,
+        });
+        bad_sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 10.0,
+        });
+        bad_sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 25.0,
+        });
+        let sk2_id = doc.push_feature(
+            "FehlerSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: bad_sk,
+            },
+        );
+        let cut_id = doc.push_feature(
+            "SchnittFehler",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk2_id,
+                depth_mm: 10.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let out = doc.rebuild(0.2);
+        assert!(out.has_errors());
+        assert!(out.diagnostics.iter().any(|d| {
+            d.feature_id == sk2_id
+                && d.severity == Severity::Error
+                && d.code == DiagCode::SketchInconsistent
+        }));
+        assert!(out.diagnostics.iter().any(|d| {
+            d.feature_id == cut_id
+                && d.severity == Severity::Error
+                && d.code == DiagCode::MissingReference
+        }));
+        // The invalid cut must NOT have modified the base 8000 mm^3 box volume.
+        assert!(
+            (out.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2,
+            "invalid ExtrudeCut must be skipped cleanly, got vol={}",
+            out.mass_props.volume_mm3
+        );
+
+        // Also test MultiSketchLoft with 2 valid + 1 invalid sketch -> must NOT emit partial loft!
+        let mut loft_doc = PartDocument::empty("InvalidLoftGate");
+        let s_a = loft_doc.push_feature(
+            "S_A",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: rect_40x20(),
+            },
+        );
+        let s_b = loft_doc.push_feature(
+            "S_B",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 20.0),
+                plane_feature_id: None,
+                sketch: rect_40x20(),
+            },
+        );
+        let s_bad = loft_doc.push_feature(
+            "S_Bad",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 40.0),
+                plane_feature_id: None,
+                sketch: match &doc.feature(sk2_id).expect("sk2").kind {
+                    FeatureKind::Sketch { sketch, .. } => sketch.clone(),
+                    _ => Sketch2D::new(),
+                },
+            },
+        );
+        loft_doc.push_feature(
+            "Loft",
+            FeatureKind::MultiSketchLoft {
+                sketch_ids: vec![s_a, s_b, s_bad],
+                ruled: true,
+            },
+        );
+        let loft_out = loft_doc.rebuild(0.2);
+        assert!(loft_out.has_errors());
+        assert!(
+            loft_out.solid.is_none(),
+            "MultiSketchLoft must fail closed and emit NO partial solid when any referenced sketch is invalid"
+        );
+    }
 }

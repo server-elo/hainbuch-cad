@@ -63,6 +63,53 @@ impl UnitSystem {
         }
     }
 
+    /// Formats a 2D sketch dimension with adjustable metric precision (default `3` decimals =
+    /// `0.001 mm` / `1 µm` in MMGS, `4` decimals = `0.0001 in` in IPS) without truncating
+    /// micron-scale values (`0.020 mm`, `0.005 mm`).
+    pub fn format_sketch_length_with_decimals(self, mm: f64, decimals_mm: usize) -> String {
+        let dec_mm = decimals_mm.clamp(1, 6);
+        let v = self.display_from_mm(mm);
+        match self {
+            UnitSystem::Mm => format!("{v:.dec_mm$} mm"),
+            UnitSystem::Inch => {
+                let dec_in = dec_mm + 1;
+                format!("{v:.dec_in$} in")
+            }
+        }
+    }
+
+    /// Formats a 2D sketch dimension at default `0.001 mm` (`3` mm / `4` in decimals).
+    pub fn format_sketch_length(self, mm: f64) -> String {
+        self.format_sketch_length_with_decimals(mm, 3)
+    }
+
+    /// Formats an editable sketch dimension value in `self` (without unit suffix) while preserving
+    /// full `f64` sub-micron precision if the stored value has more significant decimals than `decimals_mm`.
+    pub fn format_sketch_edit_value(self, mm: f64, decimals_mm: usize) -> String {
+        let dec_mm = decimals_mm.clamp(1, 6);
+        let dec = match self {
+            UnitSystem::Mm => dec_mm,
+            UnitSystem::Inch => dec_mm + 1,
+        };
+        let v = self.display_from_mm(mm);
+        if !v.is_finite() {
+            return format!("{v}");
+        }
+        let base = format!("{v:.dec$}");
+        let parsed_base = base.parse::<f64>().unwrap_or(v);
+        if (parsed_base - v).abs() <= 1e-12 * v.abs().max(1.0) {
+            base
+        } else {
+            let precise = format!("{v:.9}");
+            let trimmed = precise.trim_end_matches('0').trim_end_matches('.');
+            if trimmed.is_empty() || trimmed == "-0" {
+                base
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+
     /// High-resolution measurement length formatter preserving sub-micron (`0.0001 mm` / `µm`)
     /// precision for the interactive 3D Measure tool without altering coarse general UI labels.
     pub fn format_length_measure(self, mm: f64) -> String {
@@ -259,11 +306,146 @@ pub fn t(de: &'static str, en: &'static str) -> &'static str {
     tr(active_language(), de, en)
 }
 
+/// Structured validation error for strict manual sketch dimension input (never silently clamps or drops).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LengthParseError {
+    Empty,
+    NonFinite,
+    InvalidSyntax,
+    NonPositive(f64),
+    BelowMinimum { value_mm: f64, min_mm: f64 },
+    AboveMaximum { value_mm: f64, max_mm: f64 },
+}
+
+impl LengthParseError {
+    /// Human-readable bilingual (`DE` / `EN`) diagnostic message for UI banners & tests.
+    pub fn message(&self, lang: UiLanguage, unit: UnitSystem) -> String {
+        match *self {
+            LengthParseError::Empty => tr(
+                lang,
+                "Eingabe leer - bitte gueltiges positives Mass eingeben.",
+                "Input is empty - please enter a valid positive dimension.",
+            )
+            .to_string(),
+            LengthParseError::NonFinite => tr(
+                lang,
+                "Ungueltiger Zahlenwert (NaN / Unendlich nicht zulaessig).",
+                "Invalid numeric value (NaN / Infinity is not allowed).",
+            )
+            .to_string(),
+            LengthParseError::InvalidSyntax => tr(
+                lang,
+                "Mass konnte nicht gelesen werden (z. B. 40.000 mm, 0.020, 1.5 in, 3/8 in).",
+                "Could not parse dimension (e.g. 40.000 mm, 0.020, 1.5 in, 3/8 in).",
+            )
+            .to_string(),
+            LengthParseError::NonPositive(v) => match lang {
+                UiLanguage::De => format!(
+                    "Mass muss groesser als 0 sein (eingegeben: {}).",
+                    unit.format_sketch_length(v)
+                ),
+                UiLanguage::En => format!(
+                    "Dimension must be strictly positive (entered: {}).",
+                    unit.format_sketch_length(v)
+                ),
+            },
+            LengthParseError::BelowMinimum { value_mm, min_mm } => match lang {
+                UiLanguage::De => format!(
+                    "Mass {value_mm:.6} mm liegt unter der Minimalgrenze ({min_mm:.3} mm / 1 um) - nicht still geklemmt.",
+                ),
+                UiLanguage::En => format!(
+                    "Dimension {value_mm:.6} mm is below the minimum limit ({min_mm:.3} mm / 1 um) - not silently clamped.",
+                ),
+            },
+            LengthParseError::AboveMaximum { value_mm, max_mm } => match lang {
+                UiLanguage::De => format!(
+                    "Mass {value_mm:.3} mm ueberschreitet das Maximum ({max_mm:.0} mm) - nicht still geklemmt.",
+                ),
+                UiLanguage::En => format!(
+                    "Dimension {value_mm:.3} mm exceeds the maximum limit ({max_mm:.0} mm) - not silently clamped.",
+                ),
+            },
+        }
+    }
+}
+
+/// Validates a canonical millimeter `f64` value strictly against `[min_mm, max_mm]` without clamping.
+pub fn validate_positive_length_mm(
+    mm: f64,
+    min_mm: f64,
+    max_mm: f64,
+) -> Result<f64, LengthParseError> {
+    if !mm.is_finite() {
+        return Err(LengthParseError::NonFinite);
+    }
+    if mm <= 0.0 {
+        return Err(LengthParseError::NonPositive(mm));
+    }
+    if mm < min_mm {
+        return Err(LengthParseError::BelowMinimum {
+            value_mm: mm,
+            min_mm,
+        });
+    }
+    if mm > max_mm {
+        return Err(LengthParseError::AboveMaximum {
+            value_mm: mm,
+            max_mm,
+        });
+    }
+    Ok(mm)
+}
+
+/// Strictly parses a user-typed positive length string into canonical `f64` millimeters.
+/// Rejects empty strings, `NaN`/`±Infinity`, syntax errors, `<= 0`, `< min_mm`, and `> max_mm`
+/// with an explicit [`LengthParseError`] — NEVER silently clamps or drops input.
+pub fn parse_positive_length_strict_mm(
+    raw: &str,
+    default_unit: UnitSystem,
+    min_mm: f64,
+    max_mm: f64,
+) -> Result<f64, LengthParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LengthParseError::Empty);
+    }
+    let norm = trimmed.replace(',', ".");
+    let lower = norm.to_ascii_lowercase();
+    let stripped_unit = lower
+        .strip_suffix("mm")
+        .or_else(|| lower.strip_suffix("cm"))
+        .or_else(|| lower.strip_suffix("um"))
+        .or_else(|| lower.strip_suffix("µm"))
+        .or_else(|| lower.strip_suffix("in"))
+        .or_else(|| lower.strip_suffix('"'))
+        .or_else(|| lower.strip_suffix('m'))
+        .unwrap_or(lower.as_str())
+        .trim();
+    let core_no_sign = stripped_unit
+        .strip_prefix('+')
+        .or_else(|| stripped_unit.strip_prefix('-'))
+        .unwrap_or(stripped_unit)
+        .trim();
+    if matches!(core_no_sign, "nan" | "inf" | "infinity") {
+        return Err(LengthParseError::NonFinite);
+    }
+    if let Ok(raw_f) = stripped_unit.parse::<f64>() {
+        if !raw_f.is_finite() {
+            return Err(LengthParseError::NonFinite);
+        }
+    }
+    let Some(mm) = parse_length_to_mm(trimmed, default_unit) else {
+        return Err(LengthParseError::InvalidSyntax);
+    };
+    validate_positive_length_mm(mm, min_mm, max_mm)
+}
+
 /// Parses a user-typed length string into canonical millimeters.
 ///
 /// Supports explicit unit suffixes regardless of active unit system:
 /// - `"10 in"`, `"10in"`, `"10\""`, `"3/8 in"`, `"1-1/2 in"` -> inches (`* 25.4`)
 /// - `"25.4 mm"`, `"25,4mm"` -> millimeters (`* 1.0`)
+/// - `"5 um"`, `"5 µm"` -> micrometers (`* 0.001`)
 /// - `"2.5 cm"` -> centimeters (`* 10.0`)
 /// - `"0.1 m"` -> meters (`* 1000.0`)
 /// - Plain numbers (with `.` or German `,`) -> interpreted in `default_unit`.
@@ -275,6 +457,11 @@ pub fn parse_length_to_mm(raw: &str, default_unit: UnitSystem) -> Option<f64> {
     let lower = s.to_ascii_lowercase();
     let (num_part, factor_to_mm, is_inch) = if let Some(p) = lower.strip_suffix("mm") {
         (p.trim(), 1.0, false)
+    } else if let Some(p) = lower
+        .strip_suffix("um")
+        .or_else(|| lower.strip_suffix("µm"))
+    {
+        (p.trim(), 0.001, false)
     } else if let Some(p) = lower.strip_suffix("cm") {
         (p.trim(), 10.0, false)
     } else if let Some(p) = lower.strip_suffix("in") {
@@ -585,5 +772,84 @@ mod tests {
         set_active_language(UiLanguage::De);
         assert_eq!(t("Eigenschaften", "Properties"), "Eigenschaften");
         assert_eq!(en.toggle(), UiLanguage::De);
+    }
+
+    #[test]
+    fn sketch_precision_formatting_and_strict_length_parser_reject_bad_inputs_without_clamping() {
+        assert_eq!(UnitSystem::Mm.format_sketch_length(40.0), "40.000 mm");
+        assert_eq!(UnitSystem::Mm.format_sketch_length(0.02), "0.020 mm");
+        assert_eq!(UnitSystem::Mm.format_sketch_length(0.005), "0.005 mm");
+        assert_eq!(UnitSystem::Inch.format_sketch_length(25.4), "1.0000 in");
+        assert_eq!(UnitSystem::Mm.format_sketch_edit_value(40.0, 3), "40.000");
+        assert_eq!(
+            UnitSystem::Mm.format_sketch_edit_value(0.00125, 3),
+            "0.00125"
+        );
+
+        let min_mm = 1e-3;
+        let max_mm = 1_000_000.0;
+        assert!(
+            (parse_positive_length_strict_mm("0.02", UnitSystem::Mm, min_mm, max_mm).unwrap()
+                - 0.02)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (parse_positive_length_strict_mm("5 um", UnitSystem::Mm, min_mm, max_mm).unwrap()
+                - 0.005)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (parse_positive_length_strict_mm("5 µm", UnitSystem::Mm, min_mm, max_mm).unwrap()
+                - 0.005)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (parse_positive_length_strict_mm("1.0", UnitSystem::Inch, min_mm, max_mm).unwrap()
+                - 25.4)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (parse_positive_length_strict_mm("1000000 mm", UnitSystem::Mm, min_mm, max_mm)
+                .unwrap()
+                - 1_000_000.0)
+                .abs()
+                < 1e-9
+        );
+
+        assert_eq!(
+            parse_positive_length_strict_mm("", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::Empty)
+        );
+        for bad_nf in ["NaN", "-nan", "Inf", "+infinity", "-inf", "1e400"] {
+            let err = parse_positive_length_strict_mm(bad_nf, UnitSystem::Mm, min_mm, max_mm)
+                .unwrap_err();
+            assert_eq!(err, LengthParseError::NonFinite, "input '{bad_nf}'");
+            assert!(!err.message(UiLanguage::De, UnitSystem::Mm).is_empty());
+            assert!(!err.message(UiLanguage::En, UnitSystem::Inch).is_empty());
+        }
+        assert!(matches!(
+            parse_positive_length_strict_mm("0", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::NonPositive(_))
+        ));
+        assert!(matches!(
+            parse_positive_length_strict_mm("-5.0", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::NonPositive(_))
+        ));
+        assert!(matches!(
+            parse_positive_length_strict_mm("0.0005", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::BelowMinimum { .. })
+        ));
+        assert!(matches!(
+            parse_positive_length_strict_mm("1000001", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::AboveMaximum { .. })
+        ));
+        assert_eq!(
+            parse_positive_length_strict_mm("abc", UnitSystem::Mm, min_mm, max_mm),
+            Err(LengthParseError::InvalidSyntax)
+        );
     }
 }

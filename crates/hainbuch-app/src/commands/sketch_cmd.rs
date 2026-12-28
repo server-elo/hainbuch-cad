@@ -3,8 +3,14 @@
 //! 3-Point Arc, 3-Click Ellipse, Multi-Click B-Spline, Slot, Regular Polygon, Point,
 //! Smart Dimension, Power Trim, Extend, Split, Drag-Solve, and automatic H/V inference.
 
+use crate::ui::i18n::{
+    active_language, active_unit_system, parse_positive_length_strict_mm, tr,
+    validate_positive_length_mm, UiLanguage, UnitSystem,
+};
 use hainbuch_sketch::{
-    evaluate_spline_2d, sample_ellipse_points, EntityId, Sketch2D, SketchConstraint, SketchEntity,
+    evaluate_spline_2d, sample_ellipse_points, BranchPolicy, ConflictAnalysis, ConstraintId,
+    EntityId, Sketch2D, SketchConstraint, SketchEntity, SketchRepairSuggestion, SolveReport,
+    SolveStatus, MAX_SKETCH_DIM_MM, MIN_SKETCH_DIM_MM, MIN_SKETCH_RADIUS_MM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,49 @@ pub struct SnapResult {
     pub point_id: Option<EntityId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchFeedbackKind {
+    Notice,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SketchFeedback {
+    pub kind: SketchFeedbackKind,
+    pub message: String,
+    pub conflicting_constraints: Vec<ConstraintId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimEditMode {
+    Text,
+    Drag,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveDimEdit {
+    pub constraint_id: ConstraintId,
+    pub is_diameter: bool,
+    pub pre_snapshot: Sketch2D,
+    pub original_value_mm: f64,
+    pub initial_text: String,
+    pub draft_text: String,
+    pub mode: DimEditMode,
+    pub just_opened: bool,
+    pub has_mutated: bool,
+    pub drag_accum_px: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSolveEntry {
+    fingerprint: u128,
+    branch_policy: BranchPolicy,
+    report: SolveReport,
+    conflict_analysis: Option<ConflictAnalysis>,
+    repair_suggestions: Vec<SketchRepairSuggestion>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SmartDimPrompt {
     pub title: String,
@@ -102,6 +151,45 @@ pub struct SmartDimPrompt {
     pub entity_b: Option<EntityId>,
     pub is_radius: bool,
     pub value_mm: f64,
+    /// Editable text buffer displayed in the Smart Dimension prompt (strictly parsed on commit).
+    pub input_text: String,
+    /// True once the user typed into `input_text` (so commit parses `input_text` strictly).
+    pub input_text_dirty: bool,
+    /// Unit system used when `input_text` was formatted from `value_mm`.
+    pub formatted_unit: UnitSystem,
+    /// Optional checkbox to insert the dimension directly as a non-driving reference ("Referenzmass").
+    pub as_reference: bool,
+    /// True on the first frame the prompt opens (focus + select-all).
+    pub just_opened: bool,
+    /// Inline error message shown when an Apply attempt is rejected.
+    pub error_msg: Option<String>,
+}
+
+impl SmartDimPrompt {
+    pub fn new(
+        title: String,
+        entity_a: EntityId,
+        entity_b: Option<EntityId>,
+        is_radius: bool,
+        value_mm: f64,
+        decimals_mm: usize,
+    ) -> Self {
+        let unit = active_unit_system();
+        let input_text = unit.format_sketch_edit_value(value_mm, decimals_mm);
+        Self {
+            title,
+            entity_a,
+            entity_b,
+            is_radius,
+            value_mm,
+            input_text,
+            input_text_dirty: false,
+            formatted_unit: unit,
+            as_reference: false,
+            just_opened: true,
+            error_msg: None,
+        }
+    }
 }
 
 pub struct SketchEditorState {
@@ -109,6 +197,10 @@ pub struct SketchEditorState {
     pub grid_snap_enabled: bool,
     pub grid_step_mm: f64,
     pub auto_relations: bool,
+    /// Adjustable decimal precision for manual 2D sketch dimensions (`1..=6`, default `3` = `0.001 mm` / `4` in inch).
+    pub dim_decimals_mm: usize,
+    /// Expands the active constraints bar beyond the compact limit (24) on very large sketches.
+    pub show_all_dimensions: bool,
 
     pub zoom: f32,
     pub pan: egui::Vec2,
@@ -127,6 +219,9 @@ pub struct SketchEditorState {
     /// Optional inline numeric popup for Smart Dimension entry.
     pub dim_prompt: Option<SmartDimPrompt>,
 
+    /// Active coalesced dimension edit transaction (text typing or drag on existing `D#id`/`Ø#id`).
+    pub active_dim_edit: Option<ActiveDimEdit>,
+
     /// Parameters for quick polygon/offset/fillet/chamfer ops.
     pub poly_sides: usize,
     pub poly_radius_mm: f64,
@@ -137,13 +232,21 @@ pub struct SketchEditorState {
     /// Local per-action Undo/Redo stacks while `CenterMode::Sketch2D` is active.
     pub sketch_undo_stack: Vec<Sketch2D>,
     pub sketch_redo_stack: Vec<Sketch2D>,
-    /// Pre-drag snapshot captured at drag start and pushed to `sketch_undo_stack` on first actual drag motion.
+    /// Pre-drag snapshot captured at drag start and committed as 1 Undo snapshot ONLY on drag stop if changed.
     pub drag_pre_snapshot: Option<Sketch2D>,
-    pub drag_undo_committed: bool,
+    pub drag_has_moved: bool,
     /// Active solution-branch preservation policy for interactive parametric dimension edits.
-    pub branch_policy: hainbuch_sketch::BranchPolicy,
+    pub branch_policy: BranchPolicy,
     /// Last user-visible warning when `BranchPolicy::Preserve` rejected an unintended mirror flip.
     pub last_branch_flip_warning: Option<String>,
+    /// Structured user-visible feedback for validation errors, conflict rollbacks, or redundancy notices.
+    pub last_feedback: Option<SketchFeedback>,
+
+    /// Fingerprint-keyed solver cache eliminating redundant idle `sk.solve()` calls while never going stale.
+    pub(crate) cached_solve: Option<CachedSolveEntry>,
+    pub(crate) solve_calls_total: u64,
+    pub(crate) cache_hits_total: u64,
+    pub(crate) last_frame_solve_calls: u32,
 }
 
 impl Default for SketchEditorState {
@@ -153,6 +256,8 @@ impl Default for SketchEditorState {
             grid_snap_enabled: true,
             grid_step_mm: 2.0,
             auto_relations: true,
+            dim_decimals_mm: 3,
+            show_all_dimensions: false,
             zoom: 3.4,
             pan: egui::Vec2::ZERO,
             draft_pts: Vec::new(),
@@ -161,6 +266,7 @@ impl Default for SketchEditorState {
             dragging_entity: None,
             drag_last_mm: None,
             dim_prompt: None,
+            active_dim_edit: None,
             poly_sides: 6,
             poly_radius_mm: 25.0,
             fillet_r_mm: 4.0,
@@ -169,9 +275,14 @@ impl Default for SketchEditorState {
             sketch_undo_stack: Vec::new(),
             sketch_redo_stack: Vec::new(),
             drag_pre_snapshot: None,
-            drag_undo_committed: false,
-            branch_policy: hainbuch_sketch::BranchPolicy::Preserve,
+            drag_has_moved: false,
+            branch_policy: BranchPolicy::Preserve,
             last_branch_flip_warning: None,
+            last_feedback: None,
+            cached_solve: None,
+            solve_calls_total: 0,
+            cache_hits_total: 0,
+            last_frame_solve_calls: 0,
         }
     }
 }
@@ -186,15 +297,196 @@ impl SketchEditorState {
         self.dragging_entity = None;
         self.drag_last_mm = None;
         self.dim_prompt = None;
+        self.active_dim_edit = None;
         self.last_branch_flip_warning = None;
+        self.last_feedback = None;
+        self.show_all_dimensions = false;
         self.clear_history();
+        self.invalidate_solve_cache();
     }
 
     pub fn clear_history(&mut self) {
         self.sketch_undo_stack.clear();
         self.sketch_redo_stack.clear();
         self.drag_pre_snapshot = None;
-        self.drag_undo_committed = false;
+        self.drag_has_moved = false;
+        self.active_dim_edit = None;
+    }
+
+    /// Invalidates the cached `SolveReport` (fingerprint matching also prevents staleness automatically).
+    pub fn invalidate_solve_cache(&mut self) {
+        self.cached_solve = None;
+    }
+
+    /// Resets the per-frame solve call counter at the start of a UI frame.
+    pub fn begin_frame_metrics(&mut self) {
+        self.last_frame_solve_calls = 0;
+    }
+
+    /// Total solver invocations routed through this editor state.
+    pub fn solve_calls_total(&self) -> u64 {
+        self.solve_calls_total
+    }
+
+    /// Total idle/unchanged cache hits avoiding redundant `sk.solve()` calls.
+    pub fn cache_hits_total(&self) -> u64 {
+        self.cache_hits_total
+    }
+
+    /// Number of solver evaluations executed during the most recent `ui_sketch_canvas` frame.
+    pub fn last_frame_solve_calls(&self) -> u32 {
+        self.last_frame_solve_calls
+    }
+
+    /// Returns the cached `SolveReport` if populated and current, or solves `sk` once and caches
+    /// `(state_fingerprint, branch_policy, SolveReport, ConflictAnalysis, SketchRepairSuggestions)`.
+    /// Idle frames with unchanged sketch state incur **0** `sk.solve()` calls and **0** `sk.clone()`s.
+    pub fn cached_or_solve(&mut self, sk: &mut Sketch2D) -> &SolveReport {
+        let fp = sk.state_fingerprint();
+        let hit = self
+            .cached_solve
+            .as_ref()
+            .is_some_and(|e| e.fingerprint == fp && e.branch_policy == self.branch_policy);
+        if hit {
+            self.cache_hits_total = self.cache_hits_total.saturating_add(1);
+        } else {
+            let report = sk.solve();
+            self.solve_calls_total = self.solve_calls_total.saturating_add(1);
+            self.last_frame_solve_calls = self.last_frame_solve_calls.saturating_add(1);
+            let fp_after = sk.state_fingerprint();
+            self.store_solve_cache_entry(sk, fp_after, report);
+        }
+        // Guaranteed populated in both branches above; avoid unwrap per Zero-Panic Policy.
+        static FALLBACK_REPORT: std::sync::OnceLock<SolveReport> = std::sync::OnceLock::new();
+        self.cached_solve
+            .as_ref()
+            .map(|e| &e.report)
+            .unwrap_or_else(|| {
+                FALLBACK_REPORT.get_or_init(|| SolveReport {
+                    status: SolveStatus::UnderDefined,
+                    degrees_of_freedom: 0,
+                    max_residual: 0.0,
+                    iterations: 0,
+                    entity_status: std::collections::HashMap::new(),
+                    rank: 0,
+                    num_variables: 0,
+                    num_equations: 0,
+                    redundant_equations: 0,
+                    conflicting_constraints: Vec::new(),
+                    redundant_constraints: Vec::new(),
+                    has_non_finite: false,
+                    branch_flips_detected: 0,
+                    branch_preserved: true,
+                })
+            })
+    }
+
+    /// Updates the cached `SolveReport` directly after an already-executed transactional solve
+    /// so the remainder of the current frame reuses the report with 0 duplicate solves.
+    pub fn update_solve_cache(&mut self, sk: &Sketch2D, report: SolveReport, count_as_solve: bool) {
+        if count_as_solve {
+            self.solve_calls_total = self.solve_calls_total.saturating_add(1);
+            self.last_frame_solve_calls = self.last_frame_solve_calls.saturating_add(1);
+        }
+        let fp = sk.state_fingerprint();
+        self.store_solve_cache_entry(sk, fp, report);
+    }
+
+    fn store_solve_cache_entry(&mut self, sk: &Sketch2D, fp: u128, report: SolveReport) {
+        let is_conflict = matches!(
+            report.status,
+            SolveStatus::Inconsistent | SolveStatus::NotConverged
+        );
+        let is_unhealthy = is_conflict || report.status == SolveStatus::OverDefined;
+        let conflict_analysis = if is_conflict {
+            Some(sk.analyze_conflicts())
+        } else {
+            None
+        };
+        let repair_suggestions = if is_unhealthy {
+            sk.suggest_repairs(3)
+        } else {
+            Vec::new()
+        };
+        self.cached_solve = Some(CachedSolveEntry {
+            fingerprint: fp,
+            branch_policy: self.branch_policy,
+            report,
+            conflict_analysis,
+            repair_suggestions,
+        });
+    }
+
+    /// Read-only accessor for the cached `SolveReport` when matching `sk`'s current fingerprint.
+    #[cfg(test)]
+    pub fn cached_solve_report_for(&self, sk: &Sketch2D) -> Option<&SolveReport> {
+        let fp = sk.state_fingerprint();
+        self.cached_solve
+            .as_ref()
+            .filter(|e| e.fingerprint == fp && e.branch_policy == self.branch_policy)
+            .map(|e| &e.report)
+    }
+
+    /// Read-only accessor for cached `ConflictAnalysis` (only populated for `Inconsistent`/`NotConverged`).
+    pub fn cached_conflict_analysis(&self) -> Option<&ConflictAnalysis> {
+        self.cached_solve
+            .as_ref()
+            .and_then(|e| e.conflict_analysis.as_ref())
+    }
+
+    /// Read-only accessor for cached SketchXpert repair suggestions.
+    pub fn cached_repair_suggestions(&self) -> &[SketchRepairSuggestion] {
+        self.cached_solve
+            .as_ref()
+            .map(|e| e.repair_suggestions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `sk` currently has an invalid/unsolved solver state
+    /// (`Inconsistent`, `NotConverged`, or `OverDefined` with `max_residual > 1e-6` or conflicts).
+    #[cfg(test)]
+    pub fn sketch_is_invalid(&mut self, sk: &mut Sketch2D) -> bool {
+        let rep = self.cached_or_solve(sk);
+        is_report_invalid(rep)
+    }
+
+    /// Returns a concise, user-facing German/English conflict summary (with conflicting constraint IDs)
+    /// when `sk` is currently invalid/conflicting, or `None` when `sk` is geometrically valid.
+    pub fn active_conflict_summary(&mut self, sk: &mut Sketch2D) -> Option<String> {
+        let lang = active_language();
+        let rep = self.cached_or_solve(sk).clone();
+        if !is_report_invalid(&rep) {
+            return None;
+        }
+        let ids = extract_conflict_ids(&rep, self.cached_conflict_analysis());
+        Some(format_conflict_summary(lang, &rep, &ids))
+    }
+
+    /// Cancels any active dimension text edit, dimension drag, canvas entity drag, or SmartDim prompt,
+    /// restoring the exact pre-edit `Sketch2D` snapshot with **0** Undo snapshots pushed.
+    pub fn cancel_pending_edits(&mut self, sk: &mut Sketch2D) -> bool {
+        let mut restored = false;
+        if let Some(edit) = self.active_dim_edit.take() {
+            if edit.has_mutated {
+                *sk = edit.pre_snapshot;
+                restored = true;
+            }
+        }
+        if let Some(pre) = self.drag_pre_snapshot.take() {
+            if self.drag_has_moved {
+                *sk = pre;
+                restored = true;
+            }
+        }
+        self.dragging_entity = None;
+        self.drag_last_mm = None;
+        self.drag_has_moved = false;
+        self.dim_prompt = None;
+        self.draft_pts.clear();
+        if restored {
+            self.invalidate_solve_cache();
+        }
+        restored
     }
 
     pub fn push_undo_snapshot(&mut self, before: Sketch2D) {
@@ -222,9 +514,12 @@ impl SketchEditorState {
         self.sketch_redo_stack.push(sk.clone());
         *sk = prev;
         self.cancel_draft();
+        self.last_feedback = None;
+        self.last_branch_flip_warning = None;
         self.selected_entities
             .retain(|id| sk.entities.iter().any(|e| e.id() == *id));
-        sk.solve();
+        let rep = sk.solve();
+        self.update_solve_cache(sk, rep, true);
         true
     }
 
@@ -236,9 +531,12 @@ impl SketchEditorState {
         self.sketch_undo_stack.push(sk.clone());
         *sk = next;
         self.cancel_draft();
+        self.last_feedback = None;
+        self.last_branch_flip_warning = None;
         self.selected_entities
             .retain(|id| sk.entities.iter().any(|e| e.id() == *id));
-        sk.solve();
+        let rep = sk.solve();
+        self.update_solve_cache(sk, rep, true);
         true
     }
 
@@ -248,7 +546,8 @@ impl SketchEditorState {
         self.dragging_entity = None;
         self.drag_last_mm = None;
         self.drag_pre_snapshot = None;
-        self.drag_undo_committed = false;
+        self.drag_has_moved = false;
+        self.active_dim_edit = None;
     }
 
     pub fn cancel_draft(&mut self) {
@@ -256,8 +555,9 @@ impl SketchEditorState {
         self.dragging_entity = None;
         self.drag_last_mm = None;
         self.dim_prompt = None;
+        self.active_dim_edit = None;
         self.drag_pre_snapshot = None;
-        self.drag_undo_committed = false;
+        self.drag_has_moved = false;
     }
 
     /// Intelligent CAD Snap Engine: Origin > Existing Point/Center > Line Midpoint > H/V Inference > Grid.
@@ -571,7 +871,7 @@ impl SketchEditorState {
             SketchTool::Line | SketchTool::Centerline => {
                 let is_const = self.tool == SketchTool::Centerline;
                 if let Some(&(p0_xy, p0_id)) = self.draft_pts.last() {
-                    if (snap.x - p0_xy[0]).hypot(snap.y - p0_xy[1]) < 0.2 {
+                    if (snap.x - p0_xy[0]).hypot(snap.y - p0_xy[1]) < MIN_SKETCH_DIM_MM {
                         return false;
                     }
                     let start_id = p0_id.unwrap_or_else(|| {
@@ -628,7 +928,7 @@ impl SketchEditorState {
                 if let Some(&(p0_xy, _)) = self.draft_pts.first() {
                     let w = (snap.x - p0_xy[0]).abs();
                     let h = (snap.y - p0_xy[1]).abs();
-                    if w > 0.3 && h > 0.3 {
+                    if w >= MIN_SKETCH_DIM_MM && h >= MIN_SKETCH_DIM_MM {
                         let x0 = p0_xy[0].min(snap.x);
                         let y0 = p0_xy[1].min(snap.y);
                         // Build 4 connected points + 4 lines + H/V relations so Smart Dimensions & Trim work seamlessly!
@@ -676,7 +976,7 @@ impl SketchEditorState {
             SketchTool::CircleCenterRadius => {
                 if let Some(&(c_xy, _)) = self.draft_pts.first() {
                     let r = (snap.x - c_xy[0]).hypot(snap.y - c_xy[1]);
-                    if r > 0.25 {
+                    if r >= MIN_SKETCH_RADIUS_MM {
                         let cid = sk.add_circle(c_xy[0], c_xy[1], r, false);
                         if c_xy[0].hypot(c_xy[1]) < 1e-4 {
                             if let Some(SketchEntity::Circle { center, .. }) =
@@ -754,7 +1054,8 @@ impl SketchEditorState {
                                 }
                             }
                             self.selected_entities = vec![eid];
-                            sk.solve();
+                            let rep = sk.solve();
+                            self.update_solve_cache(sk, rep, true);
                             return true;
                         }
                     }
@@ -818,7 +1119,8 @@ impl SketchEditorState {
                         }
                         self.selected_entities = lines;
                         self.draft_pts.clear();
-                        sk.solve();
+                        let rep = sk.solve();
+                        self.update_solve_cache(sk, rep, true);
                         return true;
                     }
                     self.draft_pts.clear();
@@ -832,36 +1134,40 @@ impl SketchEditorState {
                 let pid = sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin);
                 self.selected_entities = vec![pid];
                 self.draft_pts.clear();
-                sk.solve();
+                let rep = sk.solve();
+                self.update_solve_cache(sk, rep, true);
                 true
             }
             SketchTool::SmartDimension => {
                 if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.25) {
                     if let Some(ent) = sk.entities.iter().find(|e| e.id() == eid).cloned() {
-                        let sfx = crate::ui::i18n::active_unit_system().length_suffix();
+                        let sfx = active_unit_system().length_suffix();
+                        let dec = self.dim_decimals_mm;
                         match ent {
                             SketchEntity::Line { start, end, .. } => {
                                 if let (Some(a), Some(b)) =
                                     (sk.point_coords(start), sk.point_coords(end))
                                 {
                                     let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-                                    self.dim_prompt = Some(SmartDimPrompt {
-                                        title: format!("Laenge Linie #{eid} ({sfx})"),
-                                        entity_a: start,
-                                        entity_b: Some(end),
-                                        is_radius: false,
-                                        value_mm: (len * 100.0).round() / 100.0,
-                                    });
+                                    self.dim_prompt = Some(SmartDimPrompt::new(
+                                        format!("Laenge Linie #{eid} ({sfx})"),
+                                        start,
+                                        Some(end),
+                                        false,
+                                        len,
+                                        dec,
+                                    ));
                                 }
                             }
                             SketchEntity::Circle { radius, .. } => {
-                                self.dim_prompt = Some(SmartDimPrompt {
-                                    title: format!("Durchmesser Kreis #{eid} ({sfx})"),
-                                    entity_a: eid,
-                                    entity_b: None,
-                                    is_radius: true,
-                                    value_mm: (radius * 2.0 * 100.0).round() / 100.0,
-                                });
+                                self.dim_prompt = Some(SmartDimPrompt::new(
+                                    format!("Durchmesser Kreis #{eid} ({sfx})"),
+                                    eid,
+                                    None,
+                                    true,
+                                    radius * 2.0,
+                                    dec,
+                                ));
                             }
                             SketchEntity::Point { id, .. } => {
                                 if let Some(&prev_pt) = self.selected_entities.first() {
@@ -870,15 +1176,14 @@ impl SketchEditorState {
                                             (sk.point_coords(prev_pt), sk.point_coords(id))
                                         {
                                             let dist = (b[0] - a[0]).hypot(b[1] - a[1]);
-                                            self.dim_prompt = Some(SmartDimPrompt {
-                                                title: format!(
-                                                    "Abstand P#{prev_pt} - P#{id} ({sfx})"
-                                                ),
-                                                entity_a: prev_pt,
-                                                entity_b: Some(id),
-                                                is_radius: false,
-                                                value_mm: (dist * 100.0).round() / 100.0,
-                                            });
+                                            self.dim_prompt = Some(SmartDimPrompt::new(
+                                                format!("Abstand P#{prev_pt} - P#{id} ({sfx})"),
+                                                prev_pt,
+                                                Some(id),
+                                                false,
+                                                dist,
+                                                dec,
+                                            ));
                                             self.selected_entities.clear();
                                         }
                                     }
@@ -936,39 +1241,520 @@ impl SketchEditorState {
         match sk.add_spline(&pts, closed, false) {
             Ok(sid) => {
                 self.selected_entities = vec![sid];
-                sk.solve();
+                let rep = sk.solve();
+                self.update_solve_cache(sk, rep, true);
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// Commits the open Smart Dimension prompt into a real `SketchConstraint` and solves.
+    /// Transactionally validates and commits the open Smart Dimension prompt into `sk`.
+    /// - Strictly validates finite positive bounds (`[MIN_SKETCH_DIM_MM, MAX_SKETCH_DIM_MM]`)
+    ///   without silently dropping or silently clamping user input.
+    /// - Validates target entity existence & kind (`Radius` on Circle/Ellipse, `Distance` on 2 Points).
+    /// - Evaluates on a clone via `solve_with_policy(self.branch_policy)` BEFORE mutating `sk`:
+    ///   - Contradictory (`Inconsistent`/`NotConverged`/residual `> 1e-6`/branch flip): fail-closed
+    ///     rollback with visible conflict IDs & reason, **0** Undo pushed, prompt kept open for correction.
+    ///   - Consistent redundant (`OverDefined`, residual `<= 1e-6`, no conflicts): distinguished from
+    ///     contradiction with an explicit notice offering 1-click conversion to a non-driving reference dimension.
+    ///   - Reference (`as_reference == true`): inserts as a driven non-driving reference dimension.
     pub fn apply_dim_prompt(&mut self, sk: &mut Sketch2D) -> bool {
-        let Some(p) = self.dim_prompt.take() else {
+        let Some(mut p) = self.dim_prompt.take() else {
             return false;
         };
-        if p.value_mm <= 0.05 {
-            return false;
-        }
-        let before = sk.clone();
-        if p.is_radius {
-            sk.add_constraint(SketchConstraint::Radius {
+        let unit = active_unit_system();
+        let lang = active_language();
+
+        let parsed_mm = if p.input_text_dirty {
+            parse_positive_length_strict_mm(
+                &p.input_text,
+                unit,
+                MIN_SKETCH_DIM_MM,
+                MAX_SKETCH_DIM_MM,
+            )
+        } else {
+            validate_positive_length_mm(p.value_mm, MIN_SKETCH_DIM_MM, MAX_SKETCH_DIM_MM)
+        };
+        let val_mm = match parsed_mm {
+            Ok(v) => {
+                p.value_mm = v;
+                v
+            }
+            Err(err) => {
+                let msg = err.message(lang, unit);
+                p.error_msg = Some(msg.clone());
+                self.last_feedback = Some(SketchFeedback {
+                    kind: SketchFeedbackKind::Error,
+                    message: msg,
+                    conflicting_constraints: Vec::new(),
+                });
+                self.dim_prompt = Some(p);
+                return false;
+            }
+        };
+
+        let cand = if p.is_radius {
+            SketchConstraint::Radius {
                 id: 0,
                 circle: p.entity_a,
-                value: p.value_mm * 0.5,
-            });
+                value: val_mm * 0.5,
+            }
         } else if let Some(eb) = p.entity_b {
-            sk.add_constraint(SketchConstraint::Distance {
+            SketchConstraint::Distance {
                 id: 0,
                 a: p.entity_a,
                 b: eb,
-                value: p.value_mm,
+                value: val_mm,
+            }
+        } else {
+            let msg = tr(
+                lang,
+                "Abstandsmass abgelehnt: zweiter Zielpunkt fehlt.",
+                "Distance dimension rejected: missing second target point.",
+            )
+            .to_string();
+            p.error_msg = Some(msg.clone());
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: msg,
+                conflicting_constraints: Vec::new(),
             });
+            self.dim_prompt = Some(p);
+            return false;
+        };
+
+        if let Err(target_err) = sk.validate_constraint_targets(&cand) {
+            p.error_msg = Some(target_err.clone());
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: target_err,
+                conflicting_constraints: Vec::new(),
+            });
+            self.dim_prompt = Some(p);
+            return false;
         }
-        self.push_undo_snapshot(before);
-        sk.solve();
-        true
+
+        if p.as_reference {
+            let before = sk.clone();
+            if let Some(cid) = sk.add_reference_constraint(cand) {
+                let rep = sk.solve();
+                self.update_solve_cache(sk, rep, true);
+                self.push_undo_snapshot(before);
+                self.last_branch_flip_warning = None;
+                self.last_feedback = Some(SketchFeedback {
+                    kind: SketchFeedbackKind::Notice,
+                    message: match lang {
+                        UiLanguage::De => {
+                            format!("Referenzmass #{cid} (nicht treibend) hinzugefuegt.")
+                        }
+                        UiLanguage::En => {
+                            format!("Reference dimension #{cid} (driven / non-driving) added.")
+                        }
+                    },
+                    conflicting_constraints: Vec::new(),
+                });
+                return true;
+            }
+            self.dim_prompt = Some(p);
+            return false;
+        }
+
+        let mut trial = sk.clone();
+        let new_cid = trial.add_constraint(cand);
+        match trial.solve_with_policy(self.branch_policy) {
+            Ok(rep) => {
+                let before = std::mem::replace(sk, trial);
+                self.push_undo_snapshot(before);
+                self.last_branch_flip_warning = None;
+                if rep.status == SolveStatus::OverDefined {
+                    self.last_feedback = Some(SketchFeedback {
+                        kind: SketchFeedbackKind::Notice,
+                        message: match lang {
+                            UiLanguage::De => format!(
+                                "Konsistent ueberbestimmt (redundant, kein Widerspruch): Mass #{new_cid} passt zur Geometrie und kann als Referenzmass markiert werden."
+                            ),
+                            UiLanguage::En => format!(
+                                "Consistently over-defined (redundant, no conflict): dimension #{new_cid} matches current geometry and can be marked as a reference dimension."
+                            ),
+                        },
+                        conflicting_constraints: Vec::new(),
+                    });
+                } else {
+                    self.last_feedback = None;
+                }
+                self.update_solve_cache(sk, rep, true);
+                true
+            }
+            Err(err_rep) => {
+                let feedback = build_solve_rejection_feedback(lang, &trial, &err_rep);
+                if !err_rep.branch_preserved {
+                    self.last_branch_flip_warning = Some(feedback.message.clone());
+                }
+                p.error_msg = Some(feedback.message.clone());
+                self.last_feedback = Some(feedback);
+                self.dim_prompt = Some(p);
+                false
+            }
+        }
+    }
+
+    /// Transactionally updates an existing dimensional constraint value on a clone before committing.
+    /// When `push_undo` is `true`, pushes `pre_snapshot` as a single coalesced Undo entry on commit.
+    /// On validation error, contradiction, non-convergence, or branch flip: rolls back cleanly
+    /// leaving `sk` untouched and pushing **0** Undo snapshots.
+    pub fn apply_dimension_edit_transactional(
+        &mut self,
+        sk: &mut Sketch2D,
+        cid: ConstraintId,
+        target_constraint_val: f64,
+        pre_snapshot: Option<Sketch2D>,
+    ) -> bool {
+        let lang = active_language();
+        let unit = active_unit_system();
+
+        let Some(existing) = sk.constraints.iter().find(|c| c.id() == cid).cloned() else {
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: match lang {
+                    UiLanguage::De => format!("Bedingung #{cid} nicht mehr vorhanden."),
+                    UiLanguage::En => format!("Constraint #{cid} no longer exists."),
+                },
+                conflicting_constraints: Vec::new(),
+            });
+            return false;
+        };
+
+        if sk.is_constraint_driven(cid) {
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Notice,
+                message: match lang {
+                    UiLanguage::De => format!(
+                        "Mass #{cid} ist ein Referenzmass (nicht treibend) - erst auf 'Treibend' umschalten."
+                    ),
+                    UiLanguage::En => format!(
+                        "Dimension #{cid} is a reference dimension (driven) - switch to Driving first."
+                    ),
+                },
+                conflicting_constraints: Vec::new(),
+            });
+            return false;
+        }
+
+        // Strict finite/bounds check matching the constraint type (never silently clamp)
+        let bounds_res = match existing {
+            SketchConstraint::Distance { .. } => validate_positive_length_mm(
+                target_constraint_val,
+                MIN_SKETCH_DIM_MM,
+                MAX_SKETCH_DIM_MM,
+            ),
+            SketchConstraint::Radius { .. } => validate_positive_length_mm(
+                target_constraint_val,
+                MIN_SKETCH_RADIUS_MM,
+                MAX_SKETCH_DIM_MM,
+            ),
+            SketchConstraint::HorizontalDistance { .. }
+            | SketchConstraint::VerticalDistance { .. } => {
+                if !target_constraint_val.is_finite() {
+                    Err(crate::ui::i18n::LengthParseError::NonFinite)
+                } else if target_constraint_val.abs() > MAX_SKETCH_DIM_MM {
+                    Err(crate::ui::i18n::LengthParseError::AboveMaximum {
+                        value_mm: target_constraint_val.abs(),
+                        max_mm: MAX_SKETCH_DIM_MM,
+                    })
+                } else {
+                    Ok(target_constraint_val)
+                }
+            }
+            _ => Ok(target_constraint_val),
+        };
+        if let Err(err) = bounds_res {
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: err.message(lang, unit),
+                conflicting_constraints: Vec::new(),
+            });
+            return false;
+        }
+
+        let mut trial = sk.clone();
+        if !trial.update_dimension_value(cid, target_constraint_val) {
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: match lang {
+                    UiLanguage::De => {
+                        format!("Mass #{cid} konnte nicht aktualisiert werden (ungueltiger Wert oder Typ).")
+                    }
+                    UiLanguage::En => {
+                        format!("Could not update dimension #{cid} (invalid value or target kind).")
+                    }
+                },
+                conflicting_constraints: Vec::new(),
+            });
+            return false;
+        }
+        if let Some(updated_c) = trial.constraints.iter().find(|c| c.id() == cid).cloned() {
+            if let Err(target_err) = trial.validate_constraint_targets(&updated_c) {
+                self.last_feedback = Some(SketchFeedback {
+                    kind: SketchFeedbackKind::Error,
+                    message: target_err,
+                    conflicting_constraints: Vec::new(),
+                });
+                return false;
+            }
+        }
+
+        match trial.solve_with_policy(self.branch_policy) {
+            Ok(rep) => {
+                *sk = trial;
+                if let Some(snap) = pre_snapshot {
+                    self.push_undo_snapshot(snap);
+                }
+                self.last_branch_flip_warning = None;
+                if rep.status == SolveStatus::OverDefined {
+                    self.last_feedback = Some(SketchFeedback {
+                        kind: SketchFeedbackKind::Notice,
+                        message: match lang {
+                            UiLanguage::De => format!(
+                                "Skizze konsistent ueberbestimmt (redundant, kein Widerspruch) nach Aenderung von Mass #{cid}."
+                            ),
+                            UiLanguage::En => format!(
+                                "Sketch consistently over-defined (redundant, no conflict) after editing dimension #{cid}."
+                            ),
+                        },
+                        conflicting_constraints: Vec::new(),
+                    });
+                } else {
+                    self.last_feedback = None;
+                }
+                self.update_solve_cache(sk, rep, true);
+                true
+            }
+            Err(err_rep) => {
+                let feedback = build_solve_rejection_feedback(lang, &trial, &err_rep);
+                if !err_rep.branch_preserved {
+                    self.last_branch_flip_warning = Some(feedback.message.clone());
+                }
+                self.last_feedback = Some(feedback);
+                false
+            }
+        }
+    }
+
+    /// Transactionally validates and adds a geometric relation constraint (`H`, `V`, `Coincident`,
+    /// `Parallel`, `Perpendicular`, `EqualLength`, `EqualRadius`, `Concentric`, `TangentLineCircle`),
+    /// rolling back fail-closed with conflict IDs & reason if inconsistent or non-convergent.
+    pub fn apply_transactional_constraint(
+        &mut self,
+        sk: &mut Sketch2D,
+        c: SketchConstraint,
+    ) -> bool {
+        let lang = active_language();
+        if let Err(target_err) = sk.validate_constraint_targets(&c) {
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Error,
+                message: target_err,
+                conflicting_constraints: Vec::new(),
+            });
+            return false;
+        }
+        let mut trial = sk.clone();
+        let new_cid = trial.add_constraint(c);
+        match trial.solve_with_policy(self.branch_policy) {
+            Ok(rep) => {
+                let before = std::mem::replace(sk, trial);
+                self.push_undo_snapshot(before);
+                self.last_branch_flip_warning = None;
+                if rep.status == SolveStatus::OverDefined {
+                    self.last_feedback = Some(SketchFeedback {
+                        kind: SketchFeedbackKind::Notice,
+                        message: match lang {
+                            UiLanguage::De => format!(
+                                "Relation #{new_cid} hinzugefuegt (konsistent ueberbestimmt / redundant, kein Widerspruch)."
+                            ),
+                            UiLanguage::En => format!(
+                                "Relation #{new_cid} added (consistently over-defined / redundant, no conflict)."
+                            ),
+                        },
+                        conflicting_constraints: Vec::new(),
+                    });
+                } else {
+                    self.last_feedback = None;
+                }
+                self.update_solve_cache(sk, rep, true);
+                true
+            }
+            Err(err_rep) => {
+                let feedback = build_solve_rejection_feedback(lang, &trial, &err_rep);
+                if !err_rep.branch_preserved {
+                    self.last_branch_flip_warning = Some(feedback.message.clone());
+                }
+                self.last_feedback = Some(feedback);
+                false
+            }
+        }
+    }
+
+    /// Converts a dimensional constraint between driving (`driven = false`) and non-driving
+    /// reference (`driven = true`) as a single atomic Undo step. Converting to driving is
+    /// verified transactionally so it cannot introduce a silent contradiction.
+    pub fn set_constraint_driven_transactional(
+        &mut self,
+        sk: &mut Sketch2D,
+        cid: ConstraintId,
+        driven: bool,
+    ) -> bool {
+        let lang = active_language();
+        if driven {
+            let before = sk.clone();
+            if !sk.set_constraint_driven(cid, true) {
+                return false;
+            }
+            let rep = sk.solve();
+            self.push_undo_snapshot(before);
+            self.last_branch_flip_warning = None;
+            self.last_feedback = Some(SketchFeedback {
+                kind: SketchFeedbackKind::Notice,
+                message: match lang {
+                    UiLanguage::De => {
+                        format!("Mass #{cid} als nicht-treibendes Referenzmass markiert.")
+                    }
+                    UiLanguage::En => {
+                        format!("Dimension #{cid} marked as non-driving reference dimension.")
+                    }
+                },
+                conflicting_constraints: Vec::new(),
+            });
+            self.update_solve_cache(sk, rep, true);
+            true
+        } else {
+            let mut trial = sk.clone();
+            if !trial.set_constraint_driven(cid, false) {
+                return false;
+            }
+            match trial.solve_with_policy(self.branch_policy) {
+                Ok(rep) => {
+                    let before = std::mem::replace(sk, trial);
+                    self.push_undo_snapshot(before);
+                    self.last_branch_flip_warning = None;
+                    self.last_feedback = None;
+                    self.update_solve_cache(sk, rep, true);
+                    true
+                }
+                Err(err_rep) => {
+                    let feedback = build_solve_rejection_feedback(lang, &trial, &err_rep);
+                    self.last_feedback = Some(feedback);
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn is_report_invalid(rep: &SolveReport) -> bool {
+    matches!(
+        rep.status,
+        SolveStatus::Inconsistent | SolveStatus::NotConverged
+    ) || !rep.max_residual.is_finite()
+        || rep.max_residual > 1e-6
+        || !rep.conflicting_constraints.is_empty()
+}
+
+fn extract_conflict_ids(
+    rep: &SolveReport,
+    analysis: Option<&ConflictAnalysis>,
+) -> Vec<ConstraintId> {
+    let mut ids = match analysis {
+        Some(
+            ConflictAnalysis::VerifiedMinimalCore(v)
+            | ConflictAnalysis::SuspectedConflict(v)
+            | ConflictAnalysis::BudgetExceeded(v),
+        ) if !v.is_empty() => v.clone(),
+        _ => rep.conflicting_constraints.clone(),
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn format_conflict_summary(lang: UiLanguage, rep: &SolveReport, ids: &[ConstraintId]) -> String {
+    let id_str = if ids.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+        match lang {
+            UiLanguage::De => format!(" | Konflikt-IDs: [{}]", joined.join(", ")),
+            UiLanguage::En => format!(" | Conflict IDs: [{}]", joined.join(", ")),
+        }
+    };
+    match rep.status {
+        SolveStatus::Inconsistent => match lang {
+            UiLanguage::De => format!(
+                "Widerspruechliche Skizzenbedingungen (Residuum {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+            UiLanguage::En => format!(
+                "Contradictory sketch constraints (residual {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+        },
+        SolveStatus::NotConverged => match lang {
+            UiLanguage::De => format!(
+                "Skizzenloeser nicht konvergiert (Residuum {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+            UiLanguage::En => format!(
+                "Sketch solver did not converge (residual {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+        },
+        _ => match lang {
+            UiLanguage::De => format!(
+                "Skizzenkonflikt erkannt (Residuum {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+            UiLanguage::En => format!(
+                "Sketch conflict detected (residual {:.2e} mm){id_str}",
+                rep.max_residual
+            ),
+        },
+    }
+}
+
+fn build_solve_rejection_feedback(
+    lang: UiLanguage,
+    trial: &Sketch2D,
+    err_rep: &SolveReport,
+) -> SketchFeedback {
+    if !err_rep.branch_preserved {
+        let flips = err_rep.branch_flips_detected.max(1);
+        let msg = match lang {
+            UiLanguage::De => format!(
+                "[!] Aenderung wegen Zweig-Umkehrung ({flips}) zurueckgerollt - gueltiger Zustand erhalten."
+            ),
+            UiLanguage::En => format!(
+                "[!] Edit rolled back due to geometric branch inversion ({flips}) - valid state preserved."
+            ),
+        };
+        return SketchFeedback {
+            kind: SketchFeedbackKind::Warning,
+            message: msg,
+            conflicting_constraints: Vec::new(),
+        };
+    }
+    let analysis = trial.analyze_conflicts();
+    let ids = extract_conflict_ids(err_rep, Some(&analysis));
+    let summary = format_conflict_summary(lang, err_rep, &ids);
+    let msg = match lang {
+        UiLanguage::De => {
+            format!("{summary} - Aenderung zurueckgerollt, gueltiger Zustand erhalten.")
+        }
+        UiLanguage::En => format!("{summary} - edit rolled back, valid state preserved."),
+    };
+    SketchFeedback {
+        kind: SketchFeedbackKind::Error,
+        message: msg,
+        conflicting_constraints: ids,
     }
 }
 
@@ -1390,5 +2176,213 @@ mod tests {
         assert_eq!(sk.entities.len(), after_circle);
         assert!(ed.redo(&mut sk));
         assert_eq!(sk.entities.len(), after_pt);
+    }
+
+    #[test]
+    fn cycle14_smart_dim_transactional_conflict_redundancy_reference_and_validation() {
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        sk.solve();
+        let p0 = sk.entities[0].id();
+        let p1 = sk.entities[1].id();
+        let line0 = sk.entities[4].id();
+        let mut ed = SketchEditorState::default();
+
+        // 1. NaN, ±Inf, <= 0, < MIN_SKETCH_DIM_MM, > MAX_SKETCH_DIM_MM, wrong entity kind rejected fail-closed (0 Undo)
+        let orig_fp = sk.state_fingerprint();
+        for &bad_v in &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -10.0,
+            0.0001,
+            2_000_000.0,
+        ] {
+            ed.dim_prompt = Some(SmartDimPrompt::new(
+                "Bad".into(),
+                p0,
+                Some(p1),
+                false,
+                bad_v,
+                3,
+            ));
+            assert!(!ed.apply_dim_prompt(&mut sk), "bad value {bad_v} must fail");
+            assert_eq!(sk.state_fingerprint(), orig_fp);
+            assert_eq!(ed.sketch_undo_stack.len(), 0);
+            assert!(matches!(
+                ed.last_feedback.as_ref().map(|f| f.kind),
+                Some(SketchFeedbackKind::Error)
+            ));
+        }
+
+        // Wrong entity kind: Radius on a Line entity -> rejected with clear error, 0 Undo
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "WrongKind".into(),
+            line0,
+            None,
+            true,
+            10.0,
+            3,
+        ));
+        assert!(!ed.apply_dim_prompt(&mut sk));
+        assert_eq!(sk.state_fingerprint(), orig_fp);
+        assert_eq!(ed.sketch_undo_stack.len(), 0);
+        assert!(ed.last_feedback.as_ref().unwrap().message.contains("Kreis"));
+
+        // Missing entity ID: Distance with missing point -> rejected, 0 Undo
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "MissingPt".into(),
+            p0,
+            Some(9999),
+            false,
+            25.0,
+            3,
+        ));
+        assert!(!ed.apply_dim_prompt(&mut sk));
+        assert_eq!(sk.state_fingerprint(), orig_fp);
+        assert_eq!(ed.sketch_undo_stack.len(), 0);
+
+        // 2. Contradictory 60 mm second driving dimension on 40 mm edge -> fail-closed rollback + conflict IDs!
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "Contradiction".into(),
+            p0,
+            Some(p1),
+            false,
+            60.0,
+            3,
+        ));
+        assert!(
+            !ed.apply_dim_prompt(&mut sk),
+            "contradictory 60 mm on 40 mm edge must roll back fail-closed"
+        );
+        assert_eq!(sk.state_fingerprint(), orig_fp);
+        assert_eq!(ed.sketch_undo_stack.len(), 0);
+        assert!(!ed.sketch_is_invalid(&mut sk));
+        let fb = ed.last_feedback.as_ref().expect("conflict feedback");
+        assert_eq!(fb.kind, SketchFeedbackKind::Error);
+        assert!(
+            !fb.conflicting_constraints.is_empty(),
+            "conflict feedback must surface conflicting constraint IDs"
+        );
+
+        // 3. Consistent redundant 40 mm dimension -> distinguished from contradiction (OverDefined, NOT Inconsistent!)
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "Redundant".into(),
+            p0,
+            Some(p1),
+            false,
+            40.0,
+            3,
+        ));
+        assert!(
+            ed.apply_dim_prompt(&mut sk),
+            "consistent redundant 40 mm dimension must not be confused with contradiction"
+        );
+        assert_eq!(ed.sketch_undo_stack.len(), 1);
+        let over_rep = ed.cached_or_solve(&mut sk).clone();
+        assert_eq!(over_rep.status, SolveStatus::OverDefined);
+        assert!(over_rep.conflicting_constraints.is_empty());
+        assert!(over_rep.max_residual <= 1e-6);
+        assert_eq!(
+            ed.last_feedback.as_ref().map(|f| f.kind),
+            Some(SketchFeedbackKind::Notice)
+        );
+        let dup_cid = sk.constraints.last().expect("redundant dim").id();
+
+        // 4. Convert redundant dimension into non-driving reference -> FullyDefined (0 DOF) without deleting!
+        let c_count = sk.constraints.len();
+        assert!(ed.set_constraint_driven_transactional(&mut sk, dup_cid, true));
+        assert_eq!(
+            sk.constraints.len(),
+            c_count,
+            "never silently delete constraints"
+        );
+        assert!(sk.is_constraint_driven(dup_cid));
+        let full_rep = ed.cached_or_solve(&mut sk).clone();
+        assert_eq!(full_rep.status, SolveStatus::FullyDefined);
+        assert_eq!(full_rep.degrees_of_freedom, 0);
+
+        // 5. Undo restores OverDefined, second Undo restores original FullyDefined
+        assert!(ed.undo(&mut sk));
+        assert!(!sk.is_constraint_driven(dup_cid));
+        assert_eq!(ed.cached_or_solve(&mut sk).status, SolveStatus::OverDefined);
+        assert!(ed.undo(&mut sk));
+        assert_eq!(sk.state_fingerprint(), orig_fp);
+    }
+
+    #[test]
+    fn cycle14_micro_precision_underdefined_and_cache_invalidation_work() {
+        // Under-defined sketch + 0.02 mm micro dimension + 0.005 mm (5 um) step difference
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(0.020, 0.0, false);
+        let _l0 = sk.add_line(p0, p1, false);
+        let circ = sk.add_circle(1.0, 1.0, 0.010, false);
+        let mut ed = SketchEditorState::default();
+
+        // UnderDefined sketch is 100% allowed and editable
+        assert_eq!(
+            ed.cached_or_solve(&mut sk).status,
+            SolveStatus::UnderDefined
+        );
+        assert!(!ed.sketch_is_invalid(&mut sk));
+
+        // Add 0.02 mm line distance via SmartDimPrompt
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "MicroLine".into(),
+            p0,
+            Some(p1),
+            false,
+            0.020,
+            3,
+        ));
+        assert!(ed.apply_dim_prompt(&mut sk));
+        let d_cid = sk.constraints.last().expect("micro distance").id();
+        let len_after_002 = sk.point_coords(p1).unwrap()[0].hypot(sk.point_coords(p1).unwrap()[1]);
+        assert!((len_after_002 - 0.020).abs() < 1e-9);
+
+        // Edit by +5 um (0.005 mm -> 0.025 mm)
+        let snap = sk.clone();
+        assert!(ed.apply_dimension_edit_transactional(&mut sk, d_cid, 0.025, Some(snap)));
+        let len_after_0025 = sk.point_coords(p1).unwrap()[0].hypot(sk.point_coords(p1).unwrap()[1]);
+        assert!((len_after_0025 - 0.025).abs() < 1e-9);
+        assert!(((len_after_0025 - len_after_002) - 0.005).abs() < 1e-9);
+
+        // Add Ø0.02 mm diameter on micro circle (r = 0.01 mm)
+        ed.dim_prompt = Some(SmartDimPrompt::new(
+            "MicroDia".into(),
+            circ,
+            None,
+            true,
+            0.020,
+            3,
+        ));
+        assert!(ed.apply_dim_prompt(&mut sk));
+        let circ_r = sk
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Circle { id, radius, .. } if id == circ => Some(radius),
+                _ => None,
+            })
+            .expect("circle radius");
+        assert!((circ_r - 0.010).abs() < 1e-9);
+
+        // Cache hit vs external mutation invalidation
+        let s0 = ed.solve_calls_total();
+        let _ = ed.cached_or_solve(&mut sk);
+        assert_eq!(
+            ed.solve_calls_total(),
+            s0,
+            "unchanged sketch must hit cache"
+        );
+        assert!(ed.cached_solve_report_for(&sk).is_some());
+
+        // Mutate sketch externally -> cache MUST invalidate immediately (never stale!)
+        sk.set_point_fixed(p1, true);
+        assert!(ed.cached_solve_report_for(&sk).is_none());
+        let _ = ed.cached_or_solve(&mut sk);
+        assert_eq!(ed.solve_calls_total(), s0 + 1);
     }
 }

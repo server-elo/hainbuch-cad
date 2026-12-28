@@ -2,14 +2,19 @@
 //! Eliminates silent hardcoded default creation: every 3D modeling feature opens in the
 //! PropertyManager first, renders a live translucent preview, and only commits 1 Undo step on OK.
 
+use crate::commands::preview_worker::AsyncPreviewWorker;
+pub use crate::commands::preview_worker::PreviewRequestIdentity;
 use crate::document::DocumentController;
 use hainbuch_core::threads::{
     cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
 };
+use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
     PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane, SheetMetalPart, Sketch3D,
 };
+#[cfg(test)]
+use hainbuch_kernel::MassProperties;
 use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -240,11 +245,25 @@ pub struct PendingFeatureCmd {
     pub cmd_type: PendingFeatureType,
     pub name: String,
     pub kind: FeatureKind,
+    /// Optional feature-tree index when editing an existing feature (hashed into [`PreviewRequestIdentity`]).
+    pub edit_index: Option<usize>,
     pub preview_enabled: bool,
     pub preview_dirty: bool,
+    /// Explicit staleness flag: `true` whenever inputs changed, preview is debouncing/computing,
+    /// or preview was cancelled/invalidated so the UI never displays an outdated ghost as current.
+    pub preview_stale: bool,
     pub preview_mesh: Option<Arc<RenderMesh>>,
     pub preview_plane_frame: Option<PlaneFrame>,
     pub preview_heal_report: Option<DeepHealReport>,
+    /// Analytical OCCT B-Rep mass properties matching the current fresh preview (cleared when stale/error).
+    #[cfg(test)]
+    pub preview_mass_props: Option<MassProperties>,
+    /// Canonical OCCT B-Rep SHA-256 of the current fresh preview solid (cleared when stale/error).
+    #[cfg(test)]
+    pub preview_brep_sha256: Option<String>,
+    /// Post-preview TNP registry of the current fresh preview solid (cleared when stale/error).
+    #[cfg(test)]
+    pub preview_tnp_registry: Option<TnpRegistry>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
     pub preview_warning: Option<String>,
@@ -252,10 +271,15 @@ pub struct PendingFeatureCmd {
     pub preview_elapsed_ms: f64,
     pub hole_pick_stage: Option<HolePickStage>,
     pub hole_hover_world: Option<[f64; 3]>,
+    request_generation: u64,
+    current_identity: Option<PreviewRequestIdentity>,
+    mesh_identity: Option<PreviewRequestIdentity>,
+    mesh_generation: u64,
+    dispatched_generation: u64,
     dirty_since: Option<Instant>,
     has_initial_preview: bool,
     rebuild_cache: RebuildCache,
-    async_worker: Option<crate::commands::preview_worker::AsyncPreviewWorker>,
+    async_worker: Option<AsyncPreviewWorker>,
 }
 
 impl PendingFeatureCmd {
@@ -933,11 +957,19 @@ impl PendingFeatureCmd {
             cmd_type,
             name,
             kind,
+            edit_index: None,
             preview_enabled: true,
             preview_dirty: true,
+            preview_stale: true,
             preview_mesh: None,
             preview_plane_frame: None,
             preview_heal_report: None,
+            #[cfg(test)]
+            preview_mass_props: None,
+            #[cfg(test)]
+            preview_brep_sha256: None,
+            #[cfg(test)]
+            preview_tnp_registry: None,
             preview_revision: 500_000,
             preview_error: None,
             preview_warning: None,
@@ -945,6 +977,11 @@ impl PendingFeatureCmd {
             preview_elapsed_ms: 0.0,
             hole_pick_stage,
             hole_hover_world: None,
+            request_generation: 1,
+            current_identity: None,
+            mesh_identity: None,
+            mesh_generation: 0,
+            dispatched_generation: 0,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
@@ -967,7 +1004,7 @@ impl PendingFeatureCmd {
         self.kind = FeatureKind::Sketch3D {
             sketch: mode.build_default_sketch(),
         };
-        self.preview_dirty = true;
+        self.mark_dirty();
     }
 
     /// Starts a RefPlane PropertyManager command pre-configured as an offset from a standard or user plane.
@@ -991,11 +1028,19 @@ impl PendingFeatureCmd {
                 }),
                 visible: true,
             },
+            edit_index: None,
             preview_enabled: true,
             preview_dirty: true,
+            preview_stale: true,
             preview_mesh: None,
             preview_plane_frame: None,
             preview_heal_report: None,
+            #[cfg(test)]
+            preview_mass_props: None,
+            #[cfg(test)]
+            preview_brep_sha256: None,
+            #[cfg(test)]
+            preview_tnp_registry: None,
             preview_revision: 500_000,
             preview_error: None,
             preview_warning: None,
@@ -1003,6 +1048,11 @@ impl PendingFeatureCmd {
             preview_elapsed_ms: 0.0,
             hole_pick_stage: None,
             hole_hover_world: None,
+            request_generation: 1,
+            current_identity: None,
+            mesh_identity: None,
+            mesh_generation: 0,
+            dispatched_generation: 0,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
@@ -1124,9 +1174,7 @@ impl PendingFeatureCmd {
             *y_mm = cy;
             self.hole_pick_stage = Some(HolePickStage::PlacePoint { face_id: face.id });
             self.hole_hover_world = None;
-            self.preview_mesh = None;
-            self.preview_error = None;
-            self.preview_dirty = false;
+            self.cancel_preview();
             return Ok(format!(
                 "Bohrung Schritt 2/2: Flaeche F{} ({}) gewaehlt - jetzt Punkt auf der Flaeche anklicken",
                 face.id,
@@ -1177,7 +1225,7 @@ impl PendingFeatureCmd {
             *x_mm = u;
             *y_mm = v;
             self.hole_pick_stage = Some(HolePickStage::PointPlaced { face_id });
-            self.preview_dirty = true;
+            self.mark_dirty();
             self.has_initial_preview = false;
             return Ok((u, v));
         }
@@ -1189,9 +1237,7 @@ impl PendingFeatureCmd {
         if self.cmd_type == PendingFeatureType::HoleWizard {
             self.hole_pick_stage = Some(HolePickStage::SelectFace);
             self.hole_hover_world = None;
-            self.preview_mesh = None;
-            self.preview_error = None;
-            self.preview_dirty = false;
+            self.cancel_preview();
         }
     }
 
@@ -1237,12 +1283,222 @@ impl PendingFeatureCmd {
         }
     }
 
-    /// Returns the cached live 3D preview `PlaneFrame` without re-evaluating OCCT per frame.
+    /// Returns the cached live 3D preview `PlaneFrame` ONLY when preview is enabled and fresh.
     pub fn cached_ref_plane_frame(&self) -> Option<PlaneFrame> {
-        if !self.preview_enabled {
+        self.current_ref_plane_frame_if_fresh()
+    }
+
+    /// Returns the live 3D preview `PlaneFrame` ONLY when the preview is enabled and matches
+    /// the current `(request_generation, current_identity)`.
+    pub fn current_ref_plane_frame_if_fresh(&self) -> Option<PlaneFrame> {
+        if !self.preview_enabled || !self.is_preview_current() {
             return None;
         }
         self.preview_plane_frame
+    }
+
+    fn hole_pick_stage_tag(&self) -> Option<&'static str> {
+        match self.hole_pick_stage {
+            None => None,
+            Some(HolePickStage::SelectFace) => Some("SelectFace"),
+            Some(HolePickStage::PlacePoint { .. }) => Some("PlacePoint"),
+            Some(HolePickStage::PointPlaced { .. }) => Some("PointPlaced"),
+        }
+    }
+
+    fn clear_stale_preview_output(&mut self) {
+        self.preview_mesh = None;
+        self.preview_plane_frame = None;
+        self.preview_heal_report = None;
+        #[cfg(test)]
+        {
+            self.preview_mass_props = None;
+            self.preview_brep_sha256 = None;
+            self.preview_tnp_registry = None;
+        }
+        self.preview_error = None;
+        self.preview_warning = None;
+        self.preview_failure_report = None;
+        self.mesh_identity = None;
+        self.mesh_generation = 0;
+    }
+
+    /// Computes the immutable cryptographic [`PreviewRequestIdentity`] for the current
+    /// document, resolved planes, active solid, optional mesh/TNP registry, and command parameters.
+    pub fn compute_preview_request_identity(
+        &self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+    ) -> PreviewRequestIdentity {
+        PreviewRequestIdentity::compute(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+            &self.name,
+            &self.kind,
+            self.edit_index,
+            self.hole_pick_stage_tag(),
+        )
+    }
+
+    /// Marks the command dirty immediately (pre-debounce): monotonically increments
+    /// `request_generation`, cancels/invalidates any superseded background worker job,
+    /// clears stale preview output, and sets `preview_dirty = true` / `preview_stale = true`.
+    pub fn mark_dirty(&mut self) {
+        self.request_generation = self.request_generation.saturating_add(1);
+        self.preview_dirty = true;
+        self.preview_stale = true;
+        self.clear_stale_preview_output();
+        if let Some(ref mut worker) = self.async_worker {
+            worker.invalidate_before_generation(self.request_generation);
+        }
+    }
+
+    /// Immediately invalidates the active preview after an external document change (Undo/Redo,
+    /// parameter edit, document open, or file switch). Clears any stale Ghost mesh, bumps
+    /// `request_generation`, cancels superseded worker jobs, and triggers an immediate rebuild
+    /// on the next poll (without waiting for the 60ms slider debounce).
+    pub fn invalidate_for_external_change(&mut self) {
+        self.request_generation = self.request_generation.saturating_add(1);
+        self.current_identity = None;
+        self.clear_stale_preview_output();
+        self.preview_dirty = true;
+        self.preview_stale = true;
+        self.dirty_since = None;
+        self.has_initial_preview = false;
+        if let Some(ref mut worker) = self.async_worker {
+            worker.invalidate_before_generation(self.request_generation);
+        }
+    }
+
+    /// Returns `true` ONLY when the displayed preview output (mesh, plane frame, or diagnostic)
+    /// was computed for the exact active `(request_generation, current_identity)` and is neither
+    /// dirty, stale, nor superseded by an active background computation.
+    pub fn is_preview_current(&self) -> bool {
+        self.preview_enabled
+            && !self.preview_dirty
+            && !self.preview_stale
+            && self.current_identity.is_some()
+            && self.mesh_identity == self.current_identity
+            && self.mesh_generation == self.request_generation
+            && !self.is_preview_computing()
+    }
+
+    /// Returns the live 3D ghost mesh ONLY when [`Self::is_preview_current`] is `true` and
+    /// interactive face/point picking is not hiding the ghost. Stale meshes are NEVER returned.
+    pub fn current_preview_mesh_if_fresh(&self) -> Option<&Arc<RenderMesh>> {
+        if !self.is_preview_current() {
+            return None;
+        }
+        if matches!(
+            self.hole_pick_stage,
+            Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
+        ) {
+            return None;
+        }
+        self.preview_mesh.as_ref()
+    }
+
+    /// Returns `true` when preview is enabled and is currently dirty, debouncing, computing,
+    /// or waiting for an up-to-date result (so the UI can display an explicit pending/stale state).
+    pub fn preview_is_stale_or_computing(&self) -> bool {
+        self.preview_enabled
+            && (self.preview_dirty
+                || self.preview_stale
+                || self.is_preview_computing()
+                || !self.is_preview_current())
+    }
+
+    /// Current monotonic request generation owned by this command (incremented pre-debounce).
+    #[cfg(test)]
+    pub fn request_generation(&self) -> u64 {
+        self.request_generation
+    }
+
+    /// Generation that produced the currently installed preview output (`0` if none/stale).
+    #[cfg(test)]
+    pub fn mesh_generation(&self) -> u64 {
+        self.mesh_generation
+    }
+
+    /// Current observed [`PreviewRequestIdentity`] for this command's live inputs.
+    #[cfg(test)]
+    pub fn current_identity(&self) -> Option<&PreviewRequestIdentity> {
+        self.current_identity.as_ref()
+    }
+
+    /// [`PreviewRequestIdentity`] that produced the currently installed preview output.
+    #[cfg(test)]
+    pub fn mesh_identity(&self) -> Option<&PreviewRequestIdentity> {
+        self.mesh_identity.as_ref()
+    }
+
+    /// Total count of stale or identity-mismatched background results rejected fail-closed.
+    #[cfg(test)]
+    pub fn stale_results_discarded(&self) -> u64 {
+        self.async_worker
+            .as_ref()
+            .map_or(0, AsyncPreviewWorker::stale_discarded_count)
+    }
+
+    /// Concise human-readable status string explicitly distinguishing fresh, stale/pending,
+    /// computing, errored, and disabled preview states (and noting preview is NOT a release).
+    pub fn preview_status_summary(&self) -> &'static str {
+        if !self.preview_enabled {
+            "3D-Vorschau deaktiviert"
+        } else if self.is_preview_computing() {
+            "3D-Vorschau rechnet..."
+        } else if !self.is_preview_current() {
+            "3D-Vorschau veraltet (Aktualisierung ausstehend)"
+        } else if self.preview_error.is_some() {
+            "3D-Vorschau fehlerhaft"
+        } else {
+            "3D-Vorschau aktuell (keine Fertigungsfreigabe)"
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ensure_async_worker_for_test(&mut self) -> &mut AsyncPreviewWorker {
+        self.async_worker
+            .get_or_insert_with(AsyncPreviewWorker::new)
+    }
+
+    /// Pre-debounce invalidation gate shared by async and sync preview paths.
+    /// Runs BEFORE harvesting any worker result and BEFORE the 60ms debounce window.
+    fn reconcile_live_identity_pre_debounce(&mut self, live_id: &PreviewRequestIdentity) {
+        let identity_changed = self.current_identity.as_ref() != Some(live_id);
+        let needs_generation_bump = if self.current_identity.is_some() {
+            identity_changed
+                || (self.preview_dirty
+                    && (self.mesh_generation == self.request_generation
+                        || self.dispatched_generation == self.request_generation))
+        } else {
+            self.mesh_generation == self.request_generation
+                || self.dispatched_generation == self.request_generation
+        };
+
+        if needs_generation_bump {
+            self.request_generation = self.request_generation.saturating_add(1);
+        }
+
+        if identity_changed || needs_generation_bump || self.preview_dirty {
+            self.current_identity = Some(live_id.clone());
+            if let Some(ref mut worker) = self.async_worker {
+                worker.invalidate_before_generation(self.request_generation);
+            }
+            if self.mesh_identity.as_ref() != Some(live_id)
+                || self.mesh_generation != self.request_generation
+            {
+                self.clear_stale_preview_output();
+            }
+            self.preview_stale = true;
+            self.preview_dirty = true;
+        }
     }
 
     pub fn ghost_color(&self) -> [f32; 4] {
@@ -1257,13 +1513,14 @@ impl PendingFeatureCmd {
 
     /// Synchronizes viewport multi-selection (edges or faces) into edge/face-based commands.
     pub fn sync_viewport_selection(&mut self, edges: &[u32], faces: &[u32], mesh: &RenderMesh) {
+        let mut changed = false;
         match &mut self.kind {
             FeatureKind::Fillet { edge_ids, .. }
             | FeatureKind::Chamfer { edge_ids, .. }
             | FeatureKind::AsymmetricChamfer { edge_ids, .. } => {
                 if *edge_ids != edges {
                     *edge_ids = edges.to_vec();
-                    self.preview_dirty = true;
+                    changed = true;
                 }
             }
             FeatureKind::Shell {
@@ -1278,7 +1535,7 @@ impl PendingFeatureCmd {
                         .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
                         .map(FaceSignature::from)
                         .collect();
-                    self.preview_dirty = true;
+                    changed = true;
                 }
             }
             FeatureKind::RefPlane {
@@ -1295,7 +1552,7 @@ impl PendingFeatureCmd {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_planar) {
                             *face_id = fid;
                             *face_signature = FaceSignature::from(fm);
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1322,7 +1579,7 @@ impl PendingFeatureCmd {
                         *face1_signature = FaceSignature::from(f1);
                         *face2_id = f2.id;
                         *face2_signature = FaceSignature::from(f2);
-                        self.preview_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -1342,7 +1599,7 @@ impl PendingFeatureCmd {
                         {
                             *face_id = fid;
                             *face_signature = FaceSignature::from(fm);
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1385,7 +1642,7 @@ impl PendingFeatureCmd {
                                 *nominal_dia_mm = spec.nominal_dia_mm;
                                 *pitch_mm = spec.pitch_mm;
                             }
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1411,7 +1668,7 @@ impl PendingFeatureCmd {
                                     *length_mm = (span * 10.0).round() / 10.0;
                                 }
                             }
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1430,7 +1687,7 @@ impl PendingFeatureCmd {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
                             *is_internal = fm.is_internal;
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1446,7 +1703,7 @@ impl PendingFeatureCmd {
                         .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
                         .map(FaceSignature::from)
                         .collect();
-                    self.preview_dirty = true;
+                    changed = true;
                 }
             }
             FeatureKind::MoveFace {
@@ -1463,7 +1720,7 @@ impl PendingFeatureCmd {
                         {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1478,7 +1735,7 @@ impl PendingFeatureCmd {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid) {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1493,7 +1750,7 @@ impl PendingFeatureCmd {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_planar) {
                             *face_id = Some(fid);
                             *face_signature = Some(FaceSignature::from(fm));
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -1513,20 +1770,25 @@ impl PendingFeatureCmd {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid) {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
-                            self.preview_dirty = true;
+                            changed = true;
                         }
                     }
                 }
             }
             _ => {}
         }
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     /// Recomputes live 3D Ghost Preview mesh or cached `RefPlane` frame ONLY when `preview_dirty`
-    /// is true, with a 60ms debounce cooldown during rapid slider/gizmo dragging and an internal
-    /// incremental `RebuildCache` (never mutates `doc`, never cold-rebuilds upstream features!).
+    /// is true or the live [`PreviewRequestIdentity`] changed, with a 60ms debounce cooldown
+    /// during rapid slider/gizmo dragging and an internal incremental `RebuildCache`
+    /// (never mutates `doc`, never cold-rebuilds upstream features!).
     ///
     /// Returns `true` if a debounced preview rebuild is still pending (caller should schedule a short repaint).
+    #[cfg(test)]
     pub fn update_preview_if_needed(
         &mut self,
         doc: &PartDocument,
@@ -1534,12 +1796,80 @@ impl PendingFeatureCmd {
         solid: Option<&BrepSolid>,
         existing_mesh: Option<&RenderMesh>,
     ) -> bool {
+        self.update_preview_if_needed_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            None,
+            Instant::now(),
+        )
+    }
+
+    /// Same as [`Self::update_preview_if_needed`] with explicit TNP registry provenance binding.
+    pub fn update_preview_if_needed_with_tnp(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+    ) -> bool {
+        self.update_preview_if_needed_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+            Instant::now(),
+        )
+    }
+
+    /// Same as [`Self::update_preview_if_needed`] with an injectable clock (`now`) for deterministic testing.
+    #[cfg(test)]
+    pub fn update_preview_if_needed_at(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        now: Instant,
+    ) -> bool {
+        self.update_preview_if_needed_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            None,
+            now,
+        )
+    }
+
+    /// Full synchronous preview update accepting optional [`TnpRegistry`] provenance and an
+    /// injectable clock `now` (never relies on sleeping for debounce tests).
+    pub fn update_preview_if_needed_with_tnp_at(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+        now: Instant,
+    ) -> bool {
         if !self.preview_enabled {
-            self.preview_mesh = None;
-            self.preview_plane_frame = None;
-            self.dirty_since = None;
+            self.cancel_preview();
             return false;
         }
+
+        let live_id = self.compute_preview_request_identity(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+        );
+        self.reconcile_live_identity_pre_debounce(&live_id);
+
         if !self.preview_dirty {
             self.dirty_since = None;
             return false;
@@ -1550,66 +1880,100 @@ impl PendingFeatureCmd {
             plane, definition, ..
         } = &self.kind
         {
-            self.preview_dirty = false;
-            self.dirty_since = None;
-            self.preview_error = None;
-            self.preview_mesh = None;
-            self.has_initial_preview = true;
-            self.preview_plane_frame = match definition {
+            let resolved_frame = match definition {
                 Some(def) => def.resolve_preview_with_mesh(resolved_planes, solid, existing_mesh),
                 None => Some(plane.to_frame()),
             };
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.clear_stale_preview_output();
+            self.has_initial_preview = true;
+            self.preview_plane_frame = resolved_frame;
             if self.preview_plane_frame.is_none() {
                 self.preview_error =
                     Some("Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)".into());
             }
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
             return false;
         }
 
-        // RefAxis / RefPoint preview is non-mesh metadata - validate cleanly in O(1)
+        // RefAxis / RefPoint / Sketch3D previews are O(1) non-mesh metadata
         if let FeatureKind::RefAxis { direction, .. } = &self.kind {
-            self.preview_dirty = false;
-            self.dirty_since = None;
-            self.preview_mesh = None;
-            self.preview_plane_frame = None;
-            self.has_initial_preview = true;
             let len_sq = direction[0] * direction[0]
                 + direction[1] * direction[1]
                 + direction[2] * direction[2];
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.clear_stale_preview_output();
+            self.has_initial_preview = true;
             self.preview_error = if len_sq < 1e-12 {
                 Some("Richtungsvektor darf nicht (0, 0, 0) sein".into())
             } else {
                 None
             };
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
             return false;
         }
         if matches!(self.kind, FeatureKind::RefPoint { .. }) {
             self.preview_dirty = false;
             self.dirty_since = None;
-            self.preview_mesh = None;
-            self.preview_plane_frame = None;
-            self.preview_error = None;
+            self.clear_stale_preview_output();
             self.has_initial_preview = true;
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
             return false;
         }
         if let FeatureKind::Sketch3D { sketch } = &self.kind {
+            let polylines = sketch.sample_spine_polylines(24);
             self.preview_dirty = false;
             self.dirty_since = None;
-            self.preview_mesh = None;
-            self.preview_plane_frame = None;
+            self.clear_stale_preview_output();
             self.has_initial_preview = true;
-            let polylines = sketch.sample_spine_polylines(24);
             self.preview_error = if polylines.is_empty() {
                 Some("3D-Skizze enthaelt keine gueltige 3D-Leitkurve (Parameter pruefen)".into())
             } else {
                 None
             };
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
+            return false;
+        }
+
+        // Interactive 2-step HoleWizard picking hides ghost until point is placed
+        if matches!(
+            self.hole_pick_stage,
+            Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
+        ) {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.clear_stale_preview_output();
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
+            return false;
+        }
+
+        // Instant O(1) prerequisite validation runs immediately without waiting for debounce
+        if let Some(err_msg) = self.instant_prerequisite_validation_error() {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.clear_stale_preview_output();
+            self.has_initial_preview = true;
+            self.preview_error = Some(err_msg);
+            self.mesh_identity = Some(live_id);
+            self.mesh_generation = self.request_generation;
+            self.preview_stale = false;
             return false;
         }
 
         // 60ms debounce for interactive dragging after initial preview has rendered
         if self.has_initial_preview {
-            let now = Instant::now();
             match self.dirty_since {
                 None => {
                     self.dirty_since = Some(now);
@@ -1624,117 +1988,8 @@ impl PendingFeatureCmd {
 
         self.preview_dirty = false;
         self.dirty_since = None;
-        self.preview_error = None;
-        self.preview_warning = None;
-        self.preview_failure_report = None;
+        self.clear_stale_preview_output();
         self.has_initial_preview = true;
-
-        if let FeatureKind::Shell {
-            remove_face_ids, ..
-        } = &self.kind
-        {
-            if remove_face_ids.is_empty() {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some(
-                    "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken (kein automatischer Fallback)"
-                        .into(),
-                );
-                return false;
-            }
-        }
-
-        if let FeatureKind::DeleteFace { face_ids, .. } = &self.kind {
-            if face_ids.is_empty() {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some(
-                    "Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen auswaehlen (kein automatischer Fallback)"
-                        .into(),
-                );
-                return false;
-            }
-        }
-        if let FeatureKind::MoveFace {
-            face_id, offset_mm, ..
-        } = &self.kind
-        {
-            if *face_id == 0 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some(
-                    "Bitte eine planare oder zylindrische Flaeche im 3D-Viewport auswaehlen (kein automatischer Fallback)"
-                        .into(),
-                );
-                return false;
-            }
-            if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some("Versatz muss ungleich 0 mm sein".into());
-                return false;
-            }
-        }
-        if let FeatureKind::SplitFace { face_id, .. } = &self.kind {
-            if *face_id == 0 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some(
-                    "Bitte eine 3D-Flaeche zum Teilen auswaehlen (kein automatischer Fallback)"
-                        .into(),
-                );
-                return false;
-            }
-        }
-        if let FeatureKind::ThickenSurface {
-            face_id,
-            thickness_mm,
-            ..
-        } = &self.kind
-        {
-            if *face_id == 0 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error =
-                    Some("Bitte eine 3D-Flaeche zum Aufdicken im Viewport auswaehlen.".into());
-                return false;
-            }
-            if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some("Wanddicke muss > 0,0001 mm sein.".into());
-                return false;
-            }
-        }
-        if let FeatureKind::SheetMetal { part } = &self.kind {
-            if let Err(err) = hainbuch_core::sheet_metal::validate_sheet_metal_part(part) {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some(err);
-                return false;
-            }
-        }
-        if let FeatureKind::FillPatch {
-            boundary_3d,
-            thickness_mm,
-        } = &self.kind
-        {
-            if boundary_3d.len() < 3 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some("Randkurve benoetigt mindestens 3 3D-Eckpunkte.".into());
-                return false;
-            }
-            if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
-                self.preview_mesh = None;
-                self.preview_plane_frame = None;
-                self.preview_error = Some("Patch-Dicke muss > 0,0001 mm sein.".into());
-                return false;
-            }
-        }
-
-        self.preview_plane_frame = None;
-        self.preview_heal_report = None;
 
         // Fast direct-editing & DeepHeal live ghost preview directly on the active B-Rep solid
         if let Some(s) = solid {
@@ -1743,6 +1998,11 @@ impl PendingFeatureCmd {
                     match s.delete_faces(face_ids) {
                         Ok(res) => {
                             let m = res.tessellate(0.28, 0.35);
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = Some(res.mass_properties());
+                                self.preview_brep_sha256 = res.canonical_brep_sha256().ok();
+                            }
                             if !m.positions.is_empty() {
                                 self.preview_mesh = Some(Arc::new(m));
                                 self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -1755,6 +2015,9 @@ impl PendingFeatureCmd {
                             self.preview_mesh = None;
                         }
                     }
+                    self.mesh_identity = Some(live_id);
+                    self.mesh_generation = self.request_generation;
+                    self.preview_stale = false;
                     return false;
                 }
                 FeatureKind::MoveFace {
@@ -1763,6 +2026,11 @@ impl PendingFeatureCmd {
                     match s.move_face(*face_id, *offset_mm) {
                         Ok(res) => {
                             let m = res.tessellate(0.28, 0.35);
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = Some(res.mass_properties());
+                                self.preview_brep_sha256 = res.canonical_brep_sha256().ok();
+                            }
                             if !m.positions.is_empty() {
                                 self.preview_mesh = Some(Arc::new(m));
                                 self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -1775,6 +2043,9 @@ impl PendingFeatureCmd {
                             self.preview_mesh = None;
                         }
                     }
+                    self.mesh_identity = Some(live_id);
+                    self.mesh_generation = self.request_generation;
+                    self.preview_stale = false;
                     return false;
                 }
                 FeatureKind::SplitFace {
@@ -1790,6 +2061,9 @@ impl PendingFeatureCmd {
                                 self.preview_error =
                                     Some(format!("Bezugsebene #{pid} nicht aufgeloest"));
                                 self.preview_mesh = None;
+                                self.mesh_identity = Some(live_id);
+                                self.mesh_generation = self.request_generation;
+                                self.preview_stale = false;
                                 return false;
                             }
                         }
@@ -1799,6 +2073,11 @@ impl PendingFeatureCmd {
                     match s.split_face(*face_id, &frame) {
                         Ok(res) => {
                             let m = res.tessellate(0.28, 0.35);
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = Some(res.mass_properties());
+                                self.preview_brep_sha256 = res.canonical_brep_sha256().ok();
+                            }
                             if !m.positions.is_empty() {
                                 self.preview_mesh = Some(Arc::new(m));
                                 self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -1811,12 +2090,20 @@ impl PendingFeatureCmd {
                             self.preview_mesh = None;
                         }
                     }
+                    self.mesh_identity = Some(live_id);
+                    self.mesh_generation = self.request_generation;
+                    self.preview_stale = false;
                     return false;
                 }
                 FeatureKind::DeepHeal => {
                     match s.deep_heal() {
                         Ok((healed, report)) => {
                             self.preview_heal_report = Some(report);
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = Some(healed.mass_properties());
+                                self.preview_brep_sha256 = healed.canonical_brep_sha256().ok();
+                            }
                             let m = healed.tessellate(0.28, 0.35);
                             if !m.positions.is_empty() {
                                 self.preview_mesh = Some(Arc::new(m));
@@ -1830,22 +2117,13 @@ impl PendingFeatureCmd {
                             self.preview_mesh = None;
                         }
                     }
+                    self.mesh_identity = Some(live_id);
+                    self.mesh_generation = self.request_generation;
+                    self.preview_stale = false;
                     return false;
                 }
                 _ => {}
             }
-        }
-
-        if matches!(
-            self.hole_pick_stage,
-            Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
-        ) {
-            self.preview_dirty = false;
-            self.preview_mesh = None;
-            self.preview_error = None;
-            self.preview_warning = None;
-            self.preview_failure_report = None;
-            return false;
         }
 
         let mut scratch = doc.clone();
@@ -1877,6 +2155,12 @@ impl PendingFeatureCmd {
             self.preview_warning = None;
             self.preview_failure_report = diag.failure_report.clone();
             self.preview_mesh = None;
+            #[cfg(test)]
+            {
+                self.preview_mass_props = None;
+                self.preview_brep_sha256 = None;
+                self.preview_tnp_registry = None;
+            }
         } else {
             self.preview_error = None;
             if let Some(wdiag) = warn_diag {
@@ -1886,6 +2170,15 @@ impl PendingFeatureCmd {
                 self.preview_warning = None;
                 self.preview_failure_report = None;
             }
+            #[cfg(test)]
+            {
+                self.preview_mass_props = out.solid.as_ref().map(|_| out.mass_props);
+                self.preview_brep_sha256 = out
+                    .solid
+                    .as_ref()
+                    .and_then(|s| s.canonical_brep_sha256().ok());
+                self.preview_tnp_registry = Some(out.tnp_registry);
+            }
             if !out.mesh.positions.is_empty() {
                 self.preview_mesh = Some(Arc::new(out.mesh));
                 self.preview_revision = self.preview_revision.wrapping_add(1);
@@ -1893,15 +2186,80 @@ impl PendingFeatureCmd {
                 self.preview_mesh = None;
             }
         }
+        self.mesh_identity = Some(live_id);
+        self.mesh_generation = self.request_generation;
+        self.preview_stale = false;
         false
+    }
+
+    fn instant_prerequisite_validation_error(&self) -> Option<String> {
+        match &self.kind {
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } if remove_face_ids.is_empty() => Some(
+                "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken (kein automatischer Fallback)"
+                    .into(),
+            ),
+            FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => Some(
+                "Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen auswaehlen (kein automatischer Fallback)"
+                    .into(),
+            ),
+            FeatureKind::MoveFace {
+                face_id, offset_mm, ..
+            } => {
+                if *face_id == 0 {
+                    Some(
+                        "Bitte eine planare oder zylindrische Flaeche im 3D-Viewport auswaehlen (kein automatischer Fallback)"
+                            .into(),
+                    )
+                } else if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
+                    Some("Versatz muss ungleich 0 mm sein".into())
+                } else {
+                    None
+                }
+            }
+            FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => Some(
+                "Bitte eine 3D-Flaeche zum Teilen auswaehlen (kein automatischer Fallback)".into(),
+            ),
+            FeatureKind::ThickenSurface {
+                face_id,
+                thickness_mm,
+                ..
+            } => {
+                if *face_id == 0 {
+                    Some("Bitte eine 3D-Flaeche zum Aufdicken im Viewport auswaehlen.".into())
+                } else if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                    Some("Wanddicke muss > 0,0001 mm sein.".into())
+                } else {
+                    None
+                }
+            }
+            FeatureKind::SheetMetal { part } => {
+                hainbuch_core::sheet_metal::validate_sheet_metal_part(part).err()
+            }
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            } => {
+                if boundary_3d.len() < 3 {
+                    Some("Randkurve benoetigt mindestens 3 3D-Eckpunkte.".into())
+                } else if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                    Some("Patch-Dicke muss > 0,0001 mm sein.".into())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Non-blocking asynchronous 3D feature preview dispatcher for the 60 FPS interactive UI loop.
     ///
-    /// Fast `O(1)` previews (`RefPlane`, `RefAxis`, `RefPoint`, `Sketch3D`) and input validation
-    /// complete immediately without spawning work, while all OCCT B-Rep rebuilds run on a dedicated
-    /// reusable [`crate::commands::preview_worker::AsyncPreviewWorker`] with latest-wins coalescing
-    /// and instant cancellation. Returns `true` while a debounced or background preview is active.
+    /// Computes the live [`PreviewRequestIdentity`] and performs pre-debounce invalidation FIRST
+    /// (BEFORE harvesting any worker result and BEFORE the 60ms debounce window) so stale ghosts,
+    /// errors, or warnings from earlier inputs, Undo/Redo, cancel, or document switches can NEVER
+    /// overwrite newer edits or bump `preview_revision`.
+    #[cfg(test)]
     pub fn poll_or_dispatch_async_preview(
         &mut self,
         doc: &PartDocument,
@@ -1909,38 +2267,120 @@ impl PendingFeatureCmd {
         solid: Option<&BrepSolid>,
         existing_mesh: Option<&RenderMesh>,
     ) -> bool {
-        // 1. Always check busy BEFORE polling (linearizable with publish-then-clear-busy in worker)
-        //    so a finished job can never slip between `poll_result()` and `is_preview_computing()`.
-        let mut harvested = false;
-        let still_busy = self.is_preview_computing();
-        if let Some(ref worker) = self.async_worker {
-            if let Some(res) = worker.poll_result() {
-                harvested = true;
-                self.preview_elapsed_ms = res.elapsed_ms;
-                self.preview_heal_report = res.heal_report;
-                self.preview_error = res.error;
-                self.preview_warning = res.warning;
-                self.preview_failure_report = res.failure_report;
-                if let Some(m) = res.mesh {
-                    self.preview_mesh = Some(m);
-                    self.preview_revision = self.preview_revision.wrapping_add(1);
-                } else {
-                    self.preview_mesh = None;
-                }
-            }
-        }
+        self.poll_or_dispatch_async_preview_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            None,
+            Instant::now(),
+        )
+    }
 
+    /// Same as [`Self::poll_or_dispatch_async_preview`] with explicit live [`TnpRegistry`] binding.
+    pub fn poll_or_dispatch_async_preview_with_tnp(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+    ) -> bool {
+        self.poll_or_dispatch_async_preview_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+            Instant::now(),
+        )
+    }
+
+    /// Same as [`Self::poll_or_dispatch_async_preview`] with an injectable clock `now` for
+    /// 100% deterministic debounce testing (zero `thread::sleep` dependency).
+    #[cfg(test)]
+    pub fn poll_or_dispatch_async_preview_at(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        now: Instant,
+    ) -> bool {
+        self.poll_or_dispatch_async_preview_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            None,
+            now,
+        )
+    }
+
+    /// Full non-blocking async preview dispatcher accepting optional [`TnpRegistry`] provenance
+    /// and an injectable clock `now`.
+    pub fn poll_or_dispatch_async_preview_with_tnp_at(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+        now: Instant,
+    ) -> bool {
         if !self.preview_enabled {
             self.cancel_preview();
-            self.preview_mesh = None;
-            self.preview_plane_frame = None;
-            self.preview_warning = None;
-            self.preview_failure_report = None;
-            self.dirty_since = None;
             return false;
         }
 
+        // Step 1: Compute live immutable PreviewRequestIdentity BEFORE touching worker results!
+        let live_id = self.compute_preview_request_identity(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+        );
+
+        // Step 2: Pre-debounce change detection & immediate invalidation!
+        // Any edit (`preview_dirty`) OR external context/doc/TNP/solid/kind change bumps
+        // `request_generation`, cancels superseded worker jobs `< request_generation`, and clears
+        // stale preview output BEFORE harvesting or waiting on the 60ms debounce.
+        self.reconcile_live_identity_pre_debounce(&live_id);
+
+        // Step 3: Safe fail-closed harvesting!
+        // ONLY harvest when `!self.preview_dirty` AND the result matches BOTH exact
+        // `self.request_generation` AND exact `live_id`.
         if !self.preview_dirty {
+            let mut harvested = false;
+            // Always check busy BEFORE polling (linearizable with publish-then-clear-busy in worker)
+            // so a finished job can never slip between `poll_result_for()` and `is_preview_computing()`.
+            let still_busy = self.is_preview_computing();
+            if let Some(ref worker) = self.async_worker {
+                if let Some(res) = worker.poll_result_for(self.request_generation, &live_id) {
+                    harvested = true;
+                    self.preview_elapsed_ms = res.elapsed_ms;
+                    self.preview_heal_report = res.heal_report;
+                    self.preview_error = res.error;
+                    self.preview_warning = res.warning;
+                    self.preview_failure_report = res.failure_report;
+                    #[cfg(test)]
+                    {
+                        self.preview_mass_props = res.mass_props;
+                        self.preview_brep_sha256 = res.brep_sha256;
+                        self.preview_tnp_registry = res.tnp_registry;
+                    }
+                    if let Some(m) = res.mesh {
+                        self.preview_mesh = Some(m);
+                        self.preview_revision = self.preview_revision.wrapping_add(1);
+                    } else {
+                        self.preview_mesh = None;
+                    }
+                    self.mesh_identity = Some(res.identity);
+                    self.mesh_generation = res.generation;
+                    self.preview_stale = false;
+                }
+            }
             self.dirty_since = None;
             return if harvested {
                 self.is_preview_computing()
@@ -1949,7 +2389,13 @@ impl PendingFeatureCmd {
             };
         }
 
-        // 2. Instant O(1) metadata/plane previews & prerequisite validation stay immediate
+        // While `preview_dirty == true` (e.g. during 60ms debounce), NEVER harvest a late result as
+        // current; drain any stale older/mismatched results fail-closed without disturbing newer jobs.
+        if let Some(ref worker) = self.async_worker {
+            let _ = worker.discard_stale_results(self.request_generation, Some(&live_id));
+        }
+
+        // Step 4: Instant O(1) metadata/plane previews & prerequisite validation stay immediate
         let is_instant = matches!(
             self.kind,
             FeatureKind::RefPlane { .. }
@@ -1959,42 +2405,24 @@ impl PendingFeatureCmd {
         ) || matches!(
             self.hole_pick_stage,
             Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
-        ) || match &self.kind {
-            FeatureKind::Shell {
-                remove_face_ids, ..
-            } => remove_face_ids.is_empty(),
-            FeatureKind::DeleteFace { face_ids, .. } => face_ids.is_empty(),
-            FeatureKind::MoveFace {
-                face_id, offset_mm, ..
-            } => *face_id == 0 || !offset_mm.is_finite() || offset_mm.abs() < 1e-4,
-            FeatureKind::SplitFace { face_id, .. } => *face_id == 0,
-            FeatureKind::ThickenSurface {
-                face_id,
-                thickness_mm,
-                ..
-            } => *face_id == 0 || !thickness_mm.is_finite() || *thickness_mm <= 1e-4,
-            FeatureKind::FillPatch {
-                boundary_3d,
-                thickness_mm,
-            } => boundary_3d.len() < 3 || !thickness_mm.is_finite() || *thickness_mm <= 1e-4,
-            FeatureKind::SheetMetal { part } => {
-                hainbuch_core::sheet_metal::validate_sheet_metal_part(part).is_err()
-            }
-            _ => false,
-        };
+        ) || self.instant_prerequisite_validation_error().is_some();
         if is_instant {
-            // Cancel any superseded background worker job WITHOUT clearing `preview_dirty` so
-            // `update_preview_if_needed` actually runs the instant plane/validation update!
             if let Some(ref mut worker) = self.async_worker {
-                worker.cancel_current();
+                worker.invalidate_before_generation(self.request_generation);
             }
             self.dirty_since = None;
-            return self.update_preview_if_needed(doc, resolved_planes, solid, existing_mesh);
+            return self.update_preview_if_needed_with_tnp_at(
+                doc,
+                resolved_planes,
+                solid,
+                existing_mesh,
+                tnp_registry,
+                now,
+            );
         }
 
-        // 3. 60ms debounce during continuous slider/gizmo drag after first preview
+        // Step 5: 60ms debounce during continuous slider/gizmo drag after first preview
         if self.has_initial_preview {
-            let now = Instant::now();
             match self.dirty_since {
                 None => {
                     self.dirty_since = Some(now);
@@ -2010,31 +2438,45 @@ impl PendingFeatureCmd {
         self.preview_dirty = false;
         self.dirty_since = None;
         self.has_initial_preview = true;
+        self.preview_stale = true;
         self.preview_plane_frame = None;
         self.preview_failure_report = None;
+        self.dispatched_generation = self.request_generation;
 
-        // 4. Dispatch non-blocking OCCT rebuild to reusable background worker (cancels any superseded preview!)
+        // Step 6: Dispatch non-blocking OCCT rebuild stamped with `(request_generation, live_id)`
+        let dispatch_gen = self.request_generation;
         let worker = self
             .async_worker
-            .get_or_insert_with(crate::commands::preview_worker::AsyncPreviewWorker::new);
-        let _ = worker.submit(doc.clone(), self.name.clone(), self.kind.clone());
+            .get_or_insert_with(AsyncPreviewWorker::new);
+        let _ = worker.submit_with_generation(
+            dispatch_gen,
+            live_id,
+            doc.clone(),
+            self.name.clone(),
+            self.kind.clone(),
+        );
         true
     }
 
-    /// Cancels any active or queued background preview job immediately (< 1 us).
+    /// Cancels any active or queued background preview job immediately (< 1 us), bumps
+    /// `request_generation`, and clears any stale preview mesh/diagnostics so a late result
+    /// from the cancelled job can NEVER resurface.
     pub fn cancel_preview(&mut self) {
+        self.request_generation = self.request_generation.saturating_add(1);
         if let Some(ref mut worker) = self.async_worker {
-            worker.cancel_current();
+            worker.invalidate_before_generation(self.request_generation);
         }
+        self.clear_stale_preview_output();
         self.preview_dirty = false;
+        self.preview_stale = true;
         self.dirty_since = None;
     }
 
-    /// Returns `true` while an asynchronous OCCT preview rebuild is currently running.
+    /// Returns `true` while a non-superseded asynchronous OCCT preview rebuild is currently running.
     pub fn is_preview_computing(&self) -> bool {
         self.async_worker
             .as_ref()
-            .is_some_and(crate::commands::preview_worker::AsyncPreviewWorker::is_busy)
+            .is_some_and(AsyncPreviewWorker::is_busy)
     }
 
     /// Validates strict face / parameter prerequisites before committing to the document.
@@ -3713,5 +4155,1230 @@ mod tests {
         assert_eq!(ctrl.mesh_revision, before_mesh_rev);
         assert!((ctrl.mass_props.volume_mm3 - before_vol).abs() < 1e-6);
         assert_eq!(ctrl.diagnostics.len(), before_diag_len);
+    }
+
+    fn make_40x20_sketch_doc(name: &str) -> (PartDocument, FeatureId) {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        (doc, sk_id)
+    }
+
+    fn make_40x20x20_box_ctrl(name: &str) -> (DocumentController, FeatureId) {
+        let (mut doc, sk_id) = make_40x20_sketch_doc(name);
+        doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        (DocumentController::new(doc), sk_id)
+    }
+
+    fn run_async_preview_to_completion_deterministic(
+        cmd: &mut PendingFeatureCmd,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+        tnp_registry: Option<&TnpRegistry>,
+        t_start: Instant,
+    ) {
+        let mut now = t_start;
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+            now,
+        );
+        if cmd.preview_dirty {
+            now += Duration::from_millis(80);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                doc,
+                resolved_planes,
+                solid,
+                existing_mesh,
+                tnp_registry,
+                now,
+            );
+        }
+        let target_gen = cmd.request_generation();
+        if cmd.is_preview_computing() {
+            assert!(
+                cmd.ensure_async_worker_for_test()
+                    .wait_until_generation_settled_for_test(target_gen, Duration::from_secs(45)),
+                "generation {target_gen} must settle deterministically via Condvar"
+            );
+        }
+        now += Duration::from_millis(5);
+        let still_busy = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            doc,
+            resolved_planes,
+            solid,
+            existing_mesh,
+            tnp_registry,
+            now,
+        );
+        assert!(
+            !still_busy,
+            "preview must be idle immediately after settled generation {target_gen} is harvested"
+        );
+    }
+
+    #[test]
+    fn deterministic_debounce_race_extrude_10_to_20_rejects_stale_ghost_a_without_sleep() {
+        let (doc, sk_id) = make_40x20_sketch_doc("DebounceExtrudeRace");
+        let mut cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk_id), &[], &[]);
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+            *depth_mm = 10.0;
+        }
+
+        let t0 = Instant::now();
+        let rev_initial = cmd.preview_revision;
+        let id_a = cmd.compute_preview_request_identity(&doc, &[], None, None, None);
+
+        // Hold Job A (gen 1) right after OCCT completes and right before publish using Condvar barrier
+        let gen_a = cmd.request_generation();
+        assert_eq!(gen_a, 1);
+        let gate_a = cmd
+            .ensure_async_worker_for_test()
+            .install_publish_gate_for_test(gen_a);
+
+        assert!(cmd.poll_or_dispatch_async_preview_at(&doc, &[], None, None, t0));
+        assert!(
+            gate_a.wait_until_arrived(Duration::from_secs(30)),
+            "Job A (Extrude 10 mm) must reach publish barrier deterministically"
+        );
+
+        // User edits Extrude 10 mm -> 20 mm BEFORE debounce expires (even without explicit mark_dirty)
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+            *depth_mm = 20.0;
+        }
+        cmd.preview_dirty = true;
+        let id_b = cmd.compute_preview_request_identity(&doc, &[], None, None, None);
+        assert_ne!(id_a, id_b);
+
+        // Poll at t0 + 15ms (inside 60ms debounce window): must bump generation IMMEDIATELY!
+        let pending = cmd.poll_or_dispatch_async_preview_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(15),
+        );
+        assert!(pending, "must remain pending during 60ms debounce");
+        let gen_b = cmd.request_generation();
+        assert!(
+            gen_b > gen_a,
+            "request_generation must increment pre-debounce ({gen_a} -> {gen_b})"
+        );
+        assert!(!cmd.is_preview_current());
+        assert!(cmd.preview_stale);
+        assert!(cmd.preview_is_stale_or_computing());
+        assert!(cmd.current_preview_mesh_if_fresh().is_none());
+        assert_eq!(cmd.preview_revision, rev_initial);
+
+        // Release Job A right in the middle of the 60ms debounce window
+        gate_a.release();
+        assert!(
+            gate_a.wait_until_finished(Duration::from_secs(10)),
+            "gated Job A must complete its drop cleanly"
+        );
+
+        // Poll at t0 + 30ms (still inside 60ms debounce): Job A must NOT be installed!
+        assert!(cmd.poll_or_dispatch_async_preview_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(30),
+        ));
+        assert!(
+            cmd.preview_mesh.is_none(),
+            "stale Ghost A must NOT be installed"
+        );
+        assert!(cmd.current_preview_mesh_if_fresh().is_none());
+        assert!(!cmd.is_preview_current());
+        assert_eq!(
+            cmd.preview_revision, rev_initial,
+            "stale Result A must NEVER bump preview_revision"
+        );
+        assert!(cmd.preview_error.is_none());
+        assert!(cmd.preview_warning.is_none());
+        assert!(cmd.stale_results_discarded() >= 1);
+
+        // Also inject a late completed Result A directly into the worker mailbox during debounce
+        let stale_discards_before = cmd.stale_results_discarded();
+        cmd.ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen_a,
+                identity: id_a,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: Some("stale error from A".into()),
+                warning: Some("stale warning from A".into()),
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        assert!(cmd.poll_or_dispatch_async_preview_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(45),
+        ));
+        assert!(cmd.preview_mesh.is_none());
+        assert!(cmd.preview_error.is_none());
+        assert!(cmd.preview_warning.is_none());
+        assert_eq!(cmd.preview_revision, rev_initial);
+        assert!(cmd.stale_results_discarded() > stale_discards_before);
+
+        // Advance injectable clock past 60ms debounce (t0 + 80ms) -> dispatches Job B (depth 20 mm)
+        assert!(cmd.poll_or_dispatch_async_preview_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(80),
+        ));
+        assert!(
+            cmd.ensure_async_worker_for_test()
+                .wait_until_generation_settled_for_test(gen_b, Duration::from_secs(30)),
+            "Job B (Extrude 20 mm) must complete deterministically"
+        );
+        assert!(!cmd.poll_or_dispatch_async_preview_at(
+            &doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(85),
+        ));
+
+        // Finalized preview must match exact Extrude 20 mm (40x20x20 = 16000 mm^3, NOT 8000 mm^3)
+        assert!(cmd.is_preview_current());
+        assert!(!cmd.preview_stale);
+        assert!(!cmd.preview_is_stale_or_computing());
+        assert_eq!(cmd.mesh_generation(), gen_b);
+        assert_eq!(cmd.mesh_identity(), Some(&id_b));
+        assert_eq!(cmd.preview_revision, rev_initial + 1);
+        let mesh_b = cmd
+            .current_preview_mesh_if_fresh()
+            .expect("fresh Ghost B mesh");
+        let y_max = mesh_b
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (y_max - 20.0).abs() < 0.05,
+            "fresh preview must be 20.0 mm tall (not stale 10.0 mm), got {y_max}"
+        );
+        let vol_b = cmd.preview_mass_props.expect("mass props B").volume_mm3;
+        assert!(
+            (vol_b - 16_000.0).abs() < 1.0,
+            "fresh preview volume must be 16000 mm^3, got {vol_b}"
+        );
+    }
+
+    #[test]
+    fn deterministic_debounce_race_fillet_r1_to_r2_and_invalid_r999_preserves_newer_job() {
+        let (ctrl, _sk_id) = make_40x20x20_box_ctrl("DebounceFilletRace");
+        let first_edge = ctrl.mesh.edges[0].id;
+
+        // Part A: Valid Fillet R1 -> Valid Fillet R2 (late R1 during debounce rejected, newer R2 preserved)
+        let mut cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[first_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+            *radius_mm = 1.0;
+        }
+        let t0 = Instant::now();
+        let rev0 = cmd.preview_revision;
+        let gen_a = cmd.request_generation();
+        let gate_a = cmd
+            .ensure_async_worker_for_test()
+            .install_publish_gate_for_test(gen_a);
+
+        assert!(cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0,
+        ));
+        assert!(gate_a.wait_until_arrived(Duration::from_secs(30)));
+
+        // Mutate Fillet R1 -> R2 during debounce
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+            *radius_mm = 2.0;
+        }
+        cmd.mark_dirty();
+        assert!(cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(10),
+        ));
+        let gen_b = cmd.request_generation();
+        assert!(gen_b > gen_a);
+
+        // Release R1 during debounce -> rejected fail-closed!
+        gate_a.release();
+        assert!(gate_a.wait_until_finished(Duration::from_secs(10)));
+        assert!(cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(30),
+        ));
+        assert!(cmd.preview_mesh.is_none());
+        assert_eq!(cmd.preview_revision, rev0);
+        assert!(cmd.stale_results_discarded() >= 1);
+
+        // Advance past debounce -> dispatches R2 (gen_b)
+        assert!(cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(80),
+        ));
+        assert!(cmd
+            .ensure_async_worker_for_test()
+            .wait_until_generation_settled_for_test(gen_b, Duration::from_secs(30)));
+
+        // Calling discard_stale_results for gen_a must NEVER delete newer completed Job B (gen_b)!
+        let dropped_newer = cmd
+            .ensure_async_worker_for_test()
+            .discard_stale_results(gen_a, None);
+        assert_eq!(
+            dropped_newer, 0,
+            "older discard check must NEVER delete newer Job B result"
+        );
+
+        assert!(!cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(90),
+        ));
+        assert!(cmd.is_preview_current());
+        assert!(cmd.preview_error.is_none());
+        assert!(cmd.current_preview_mesh_if_fresh().is_some());
+        let vol_r2 = cmd.preview_mass_props.expect("R2 mass props").volume_mm3;
+        assert!(
+            vol_r2 < 16_000.0 - 15.0,
+            "Fillet R2 must remove > 15 mm^3 (R1 would only remove ~4-8 mm^3), got vol={vol_r2}"
+        );
+
+        // Part B: Valid Fillet R1 -> Impossible Fillet R999 (late valid R1 rejected during debounce!)
+        let mut cmd2 = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[first_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd2.kind {
+            *radius_mm = 1.0;
+        }
+        let t1 = Instant::now();
+        let rev2_init = cmd2.preview_revision;
+        let gen2_a = cmd2.request_generation();
+        let id2_a = cmd2.compute_preview_request_identity(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+        );
+        let gate2_a = cmd2
+            .ensure_async_worker_for_test()
+            .install_publish_gate_for_test(gen2_a);
+
+        assert!(cmd2.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t1,
+        ));
+        assert!(gate2_a.wait_until_arrived(Duration::from_secs(30)));
+
+        // Mutate to impossible Fillet R999
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd2.kind {
+            *radius_mm = 999.0;
+        }
+        cmd2.preview_dirty = true;
+        assert!(cmd2.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t1 + Duration::from_millis(10),
+        ));
+        let gen2_b = cmd2.request_generation();
+        assert!(gen2_b > gen2_a);
+
+        // Release valid R1 during debounce AND inject a late R1 result with warning
+        gate2_a.release();
+        assert!(gate2_a.wait_until_finished(Duration::from_secs(10)));
+        cmd2.ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen2_a,
+                identity: id2_a,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: Some("stale R1 warning".into()),
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        assert!(cmd2.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t1 + Duration::from_millis(30),
+        ));
+        assert!(
+            cmd2.preview_mesh.is_none(),
+            "stale valid R1 ghost must NEVER be shown while R999 is pending"
+        );
+        assert!(cmd2.preview_warning.is_none());
+        assert_eq!(cmd2.preview_revision, rev2_init);
+
+        // Advance past debounce -> R999 runs and surfaces a real OCCT error (no mesh, no rev bump)
+        assert!(cmd2.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t1 + Duration::from_millis(80),
+        ));
+        assert!(cmd2
+            .ensure_async_worker_for_test()
+            .wait_until_generation_settled_for_test(gen2_b, Duration::from_secs(30)));
+        assert!(!cmd2.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t1 + Duration::from_millis(90),
+        ));
+        assert!(cmd2.is_preview_current());
+        assert!(
+            cmd2.preview_error.is_some(),
+            "impossible Fillet R999 must surface a real OCCT preview error"
+        );
+        assert!(cmd2.preview_mesh.is_none());
+        assert!(cmd2.current_preview_mesh_if_fresh().is_none());
+        assert_eq!(cmd2.preview_revision, rev2_init);
+    }
+
+    #[test]
+    fn late_result_rejected_after_cancel_doc_switch_undo_redo_and_identity_mismatch() {
+        let (doc1, sk1) = make_40x20_sketch_doc("PartAlpha");
+        let t0 = Instant::now();
+
+        // 1. Late Result A arriving after cancel_preview() -> rejected fail-closed!
+        let mut cancel_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk1), &[], &[]);
+        let gen1 = cancel_cmd.request_generation();
+        let id1 = cancel_cmd.compute_preview_request_identity(&doc1, &[], None, None, None);
+        let gate = cancel_cmd
+            .ensure_async_worker_for_test()
+            .install_publish_gate_for_test(gen1);
+        assert!(cancel_cmd.poll_or_dispatch_async_preview_at(&doc1, &[], None, None, t0));
+        assert!(gate.wait_until_arrived(Duration::from_secs(30)));
+
+        let rev_before_cancel = cancel_cmd.preview_revision;
+        cancel_cmd.cancel_preview();
+        assert!(!cancel_cmd.is_preview_computing());
+        assert!(!cancel_cmd.is_preview_current());
+        assert!(cancel_cmd.preview_stale);
+        assert!(cancel_cmd.current_preview_mesh_if_fresh().is_none());
+
+        gate.release();
+        assert!(gate.wait_until_finished(Duration::from_secs(10)));
+        cancel_cmd
+            .ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen1,
+                identity: id1.clone(),
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: None,
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        assert!(!cancel_cmd.poll_or_dispatch_async_preview_at(
+            &doc1,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(15),
+        ));
+        assert!(cancel_cmd.preview_mesh.is_none());
+        assert!(cancel_cmd.current_preview_mesh_if_fresh().is_none());
+        assert_eq!(cancel_cmd.preview_revision, rev_before_cancel);
+        assert!(cancel_cmd.stale_results_discarded() >= 1);
+
+        // 2. Document switch (doc_name + doc_content_hash change) WITHOUT calling mark_dirty()
+        let mut switch_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk1), &[], &[]);
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut switch_cmd.kind {
+            *depth_mm = 10.0;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut switch_cmd,
+            &doc1,
+            &[],
+            None,
+            None,
+            None,
+            t0,
+        );
+        assert!(switch_cmd.is_preview_current());
+        assert!(!switch_cmd.preview_dirty);
+        let id_doc1 = switch_cmd.mesh_identity().expect("doc1 identity").clone();
+        let gen_doc1 = switch_cmd.mesh_generation();
+        let rev_doc1 = switch_cmd.preview_revision;
+        assert_eq!(id_doc1.doc_name, "PartAlpha");
+
+        // Switch to PartBeta (80x20 rectangle) WITHOUT calling mark_dirty()!
+        let mut doc2 = PartDocument::empty("PartBeta");
+        let mut sk2 = hainbuch_sketch::Sketch2D::new();
+        sk2.add_rectangle(0.0, 0.0, 80.0, 20.0, false);
+        let _ = doc2.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        let t_sw = t0 + Duration::from_millis(200);
+        // Must IMMEDIATELY detect doc switch, invalidate old PartAlpha ghost, and enter debounce!
+        assert!(switch_cmd.poll_or_dispatch_async_preview_at(&doc2, &[], None, None, t_sw));
+        assert!(!switch_cmd.is_preview_current());
+        assert!(switch_cmd.preview_stale);
+        assert!(
+            switch_cmd.preview_mesh.is_none(),
+            "old PartAlpha ghost must be cleared immediately on doc switch"
+        );
+        assert!(switch_cmd.current_preview_mesh_if_fresh().is_none());
+
+        // Inject late Result for PartAlpha during debounce -> rejected fail-closed!
+        switch_cmd
+            .ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen_doc1,
+                identity: id_doc1,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: None,
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        assert!(switch_cmd.poll_or_dispatch_async_preview_at(
+            &doc2,
+            &[],
+            None,
+            None,
+            t_sw + Duration::from_millis(20),
+        ));
+        assert!(switch_cmd.preview_mesh.is_none());
+        assert_eq!(switch_cmd.preview_revision, rev_doc1);
+
+        // Complete preview for PartBeta -> fresh mesh has 80x20x10 = 16000 mm^3!
+        run_async_preview_to_completion_deterministic(
+            &mut switch_cmd,
+            &doc2,
+            &[],
+            None,
+            None,
+            None,
+            t_sw + Duration::from_millis(80),
+        );
+        assert!(switch_cmd.is_preview_current());
+        assert_eq!(
+            switch_cmd.mesh_identity().expect("doc2 identity").doc_name,
+            "PartBeta"
+        );
+        let vol_beta = switch_cmd
+            .preview_mass_props
+            .expect("doc2 mass props")
+            .volume_mm3;
+        assert!((vol_beta - 16_000.0).abs() < 1.0);
+
+        // 3. Undo/Redo on DocumentController invalidates preview automatically + via explicit hook!
+        let (mut ctrl, _sk_id) = make_40x20x20_box_ctrl("UndoRedoPreviewPart");
+        let mut hole_commit =
+            PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        if let FeatureKind::HoleWizard {
+            diameter_mm,
+            through_all,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
+            ..
+        } = &mut hole_commit.kind
+        {
+            *diameter_mm = 8.0;
+            *through_all = true;
+            *counterbore_dia_mm = 0.0;
+            *counterbore_depth_mm = 0.0;
+        }
+        hole_commit.commit(&mut ctrl).expect("commit hole");
+
+        let edge_id = ctrl.mesh.edges[0].id;
+        let mut undo_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[edge_id],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        run_async_preview_to_completion_deterministic(
+            &mut undo_cmd,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(400),
+        );
+        assert!(undo_cmd.is_preview_current());
+        let id_pre_undo = undo_cmd.mesh_identity().expect("pre-undo id").clone();
+        let gen_pre_undo = undo_cmd.mesh_generation();
+        let rev_pre_undo = undo_cmd.preview_revision;
+
+        // Undo hole WITHOUT calling mark_dirty() -> must detect doc+B-Rep+TNP change immediately!
+        assert!(ctrl.undo_step());
+        let t_undo = t0 + Duration::from_millis(500);
+        assert!(undo_cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t_undo,
+        ));
+        assert!(!undo_cmd.is_preview_current());
+        assert!(undo_cmd.preview_mesh.is_none());
+        let id_post_undo = undo_cmd
+            .current_identity()
+            .expect("post-undo identity")
+            .clone();
+        assert_ne!(id_pre_undo.doc_content_hash, id_post_undo.doc_content_hash);
+        assert_ne!(
+            id_pre_undo.brep_solid_sha256,
+            id_post_undo.brep_solid_sha256
+        );
+        assert_ne!(
+            id_pre_undo.tnp_fingerprint_sha256,
+            id_post_undo.tnp_fingerprint_sha256
+        );
+
+        // Late pre-Undo result injected after Undo -> rejected fail-closed!
+        undo_cmd
+            .ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen_pre_undo,
+                identity: id_pre_undo,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: None,
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        assert!(undo_cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t_undo + Duration::from_millis(15),
+        ));
+        assert!(undo_cmd.preview_mesh.is_none());
+        assert_eq!(undo_cmd.preview_revision, rev_pre_undo);
+
+        // Redo + explicit invalidate_for_external_change() -> rebuilds immediately without 60ms wait!
+        assert!(ctrl.redo_step());
+        undo_cmd.invalidate_for_external_change();
+        assert!(!undo_cmd.is_preview_current());
+        assert!(undo_cmd.preview_dirty);
+        assert!(undo_cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t_undo + Duration::from_millis(20),
+        ));
+        assert!(
+            !undo_cmd.preview_dirty,
+            "invalidate_for_external_change must dispatch immediately without 60ms drag debounce"
+        );
+        let redo_gen = undo_cmd.request_generation();
+        assert!(undo_cmd
+            .ensure_async_worker_for_test()
+            .wait_until_generation_settled_for_test(redo_gen, Duration::from_secs(30)));
+        assert!(!undo_cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t_undo + Duration::from_millis(25),
+        ));
+        assert!(undo_cmd.is_preview_current());
+
+        // 4. Matching generation with mismatched PreviewRequestIdentity (including edit_index!) -> rejected fail-closed!
+        let mut mismatch_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk1), &[], &[]);
+        let t_mm = t0 + Duration::from_millis(700);
+        let id_live = mismatch_cmd.compute_preview_request_identity(&doc1, &[], None, None, None);
+        let mut forged_id = id_live.clone();
+        mismatch_cmd.edit_index = Some(42);
+        let id_with_edit_index =
+            mismatch_cmd.compute_preview_request_identity(&doc1, &[], None, None, None);
+        assert_ne!(
+            id_live.feature_kind_sha256, id_with_edit_index.feature_kind_sha256,
+            "edit_index must change feature_kind_sha256"
+        );
+        mismatch_cmd.edit_index = None;
+        forged_id.feature_kind_sha256 = id_with_edit_index.feature_kind_sha256;
+        forged_id.combined_sha256 = id_with_edit_index.combined_sha256;
+
+        // Prime mismatch_cmd so current_identity == Some(id_live), preview_dirty == false, active gen == G
+        let gen_mm = mismatch_cmd.request_generation();
+        let gate_mm = mismatch_cmd
+            .ensure_async_worker_for_test()
+            .install_publish_gate_for_test(gen_mm);
+        assert!(mismatch_cmd.poll_or_dispatch_async_preview_at(&doc1, &[], None, None, t_mm));
+        assert!(gate_mm.wait_until_arrived(Duration::from_secs(30)));
+        let rev_mm = mismatch_cmd.preview_revision;
+        let discards_mm = mismatch_cmd.stale_results_discarded();
+
+        // Inject result with EXACT matching generation `gen_mm`, but forged/mismatched identity!
+        mismatch_cmd
+            .ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: gen_mm,
+                identity: forged_id,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: None,
+                failure_report: None,
+                heal_report: None,
+                elapsed_ms: 1.0,
+            });
+        let _ = mismatch_cmd.poll_or_dispatch_async_preview_at(
+            &doc1,
+            &[],
+            None,
+            None,
+            t_mm + Duration::from_millis(5),
+        );
+        assert!(
+            mismatch_cmd.preview_mesh.is_none(),
+            "matching generation with mismatched PreviewRequestIdentity must NEVER be accepted"
+        );
+        assert!(!mismatch_cmd.is_preview_current());
+        assert_eq!(mismatch_cmd.preview_revision, rev_mm);
+        assert!(mismatch_cmd.stale_results_discarded() > discards_mm);
+
+        // Clean up gate before drop
+        gate_mm.release();
+        let _ = gate_mm.wait_until_finished(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn preview_vs_commit_real_occt_parity_extrude_cut_fillet_chamfer_and_impossible_fillet_rollback(
+    ) {
+        fn assert_preview_matches_committed_brep(
+            label: &str,
+            preview_mp: MassProperties,
+            preview_brep_sha: &str,
+            preview_mesh: &RenderMesh,
+            preview_tnp: &TnpRegistry,
+            ctrl: &DocumentController,
+        ) {
+            let committed_solid = ctrl.solid.as_ref().expect("committed solid");
+            let committed_mp = ctrl.mass_props;
+            let committed_brep_sha = committed_solid
+                .canonical_brep_sha256()
+                .expect("committed canonical brep sha256");
+
+            assert!(
+                (preview_mp.volume_mm3 - committed_mp.volume_mm3).abs() < 1e-4,
+                "{label}: preview analytical volume ({:.6}) must match committed ({:.6})",
+                preview_mp.volume_mm3,
+                committed_mp.volume_mm3
+            );
+            assert!(
+                (preview_mp.surface_area_mm2 - committed_mp.surface_area_mm2).abs() < 1e-4,
+                "{label}: preview surface area ({:.6}) must match committed ({:.6})",
+                preview_mp.surface_area_mm2,
+                committed_mp.surface_area_mm2
+            );
+            for axis in 0..3 {
+                assert!(
+                    (preview_mp.bbox_min[axis] - committed_mp.bbox_min[axis]).abs() < 1e-4,
+                    "{label}: bbox_min[{axis}] mismatch: preview={} vs committed={}",
+                    preview_mp.bbox_min[axis],
+                    committed_mp.bbox_min[axis]
+                );
+                assert!(
+                    (preview_mp.bbox_max[axis] - committed_mp.bbox_max[axis]).abs() < 1e-4,
+                    "{label}: bbox_max[{axis}] mismatch: preview={} vs committed={}",
+                    preview_mp.bbox_max[axis],
+                    committed_mp.bbox_max[axis]
+                );
+            }
+            assert_eq!(
+                preview_mp.num_faces, committed_mp.num_faces,
+                "{label}: num_faces parity"
+            );
+            assert_eq!(
+                preview_mp.num_edges, committed_mp.num_edges,
+                "{label}: num_edges parity"
+            );
+            assert_eq!(
+                preview_brep_sha, committed_brep_sha,
+                "{label}: canonical B-Rep SHA-256 must match identically between preview and commit"
+            );
+
+            let mut preview_face_ids: Vec<u32> = preview_mesh.faces.iter().map(|f| f.id).collect();
+            let mut committed_face_ids: Vec<u32> = ctrl.mesh.faces.iter().map(|f| f.id).collect();
+            preview_face_ids.sort_unstable();
+            committed_face_ids.sort_unstable();
+            assert_eq!(
+                preview_face_ids, committed_face_ids,
+                "{label}: Face IDs must match identically between preview and commit"
+            );
+            assert_eq!(
+                preview_tnp.face_id_to_key, ctrl.tnp_registry.face_id_to_key,
+                "{label}: TNP face_id_to_key bindings must match identically"
+            );
+            assert_eq!(
+                preview_tnp.edge_id_to_key, ctrl.tnp_registry.edge_id_to_key,
+                "{label}: TNP edge_id_to_key bindings must match identically"
+            );
+        }
+
+        let (base_doc, sk_id) = make_40x20_sketch_doc("PreviewCommitParityPart");
+        let mut ctrl = DocumentController::new(base_doc);
+        let t0 = Instant::now();
+
+        // 1. ExtrudeBoss: 40 x 20 x 10 mm -> exact analytical volume = 8,000.0 mm^3
+        let mut ext_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk_id), &[], &[]);
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut ext_cmd.kind {
+            *depth_mm = 10.0;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut ext_cmd,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0,
+        );
+        assert!(ext_cmd.is_preview_current());
+        assert!(
+            ext_cmd
+                .preview_status_summary()
+                .contains("keine Fertigungsfreigabe"),
+            "preview status must explicitly state preview is NOT a manufacturing release"
+        );
+        let ext_mp = ext_cmd
+            .preview_mass_props
+            .expect("extrude preview mass props");
+        let ext_sha = ext_cmd
+            .preview_brep_sha256
+            .clone()
+            .expect("extrude preview brep sha");
+        let ext_mesh = ext_cmd
+            .current_preview_mesh_if_fresh()
+            .expect("extrude preview mesh")
+            .clone();
+        let ext_tnp = ext_cmd
+            .preview_tnp_registry
+            .clone()
+            .expect("extrude preview tnp");
+        assert!((ext_mp.volume_mm3 - 8_000.0).abs() < 0.5);
+
+        let _ext_fid = ext_cmd.commit(&mut ctrl).expect("commit ExtrudeBoss");
+        assert_preview_matches_committed_brep(
+            "ExtrudeBoss",
+            ext_mp,
+            &ext_sha,
+            &ext_mesh,
+            &ext_tnp,
+            &ctrl,
+        );
+
+        // 2. ExtrudeCut: through-circle Ø10 mm (R=5) -> analytical remaining volume = 8000 - pi*25*10 = 7214.602 mm^3
+        let mut cut_sk = hainbuch_sketch::Sketch2D::new();
+        cut_sk.add_circle(0.0, 0.0, 5.0, false);
+        let cut_sk_id = ctrl.doc.push_feature(
+            "CutHoleSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 10.0),
+                plane_feature_id: None,
+                sketch: cut_sk,
+            },
+        );
+        ctrl.rebuild_no_autosave();
+
+        let mut cut_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeCut, Some(cut_sk_id), &[], &[]);
+        if let FeatureKind::ExtrudeCut {
+            depth_mm,
+            through_all,
+            reverse,
+            ..
+        } = &mut cut_cmd.kind
+        {
+            *depth_mm = 10.0;
+            *through_all = true;
+            *reverse = true;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut cut_cmd,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(cut_cmd.is_preview_current());
+        let cut_mp = cut_cmd.preview_mass_props.expect("cut preview mass props");
+        let cut_sha = cut_cmd
+            .preview_brep_sha256
+            .clone()
+            .expect("cut preview brep sha");
+        let cut_mesh = cut_cmd
+            .current_preview_mesh_if_fresh()
+            .expect("cut preview mesh")
+            .clone();
+        let cut_tnp = cut_cmd
+            .preview_tnp_registry
+            .clone()
+            .expect("cut preview tnp");
+        let expected_after_cut = 8_000.0 - std::f64::consts::PI * 25.0 * 10.0;
+        assert!(
+            (cut_mp.volume_mm3 - expected_after_cut).abs() < 1.0,
+            "ExtrudeCut analytical volume mismatch: got {:.3}, expected {:.3}",
+            cut_mp.volume_mm3,
+            expected_after_cut
+        );
+
+        let _cut_fid = cut_cmd.commit(&mut ctrl).expect("commit ExtrudeCut");
+        assert_preview_matches_committed_brep(
+            "ExtrudeCut",
+            cut_mp,
+            &cut_sha,
+            &cut_mesh,
+            &cut_tnp,
+            &ctrl,
+        );
+
+        // 3. Fillet: R = 2.0 mm on top long straight edge (z = +10, y = 10, len = 40 mm)
+        let fillet_edge = ctrl
+            .mesh
+            .edges
+            .iter()
+            .find(|e| {
+                !e.is_circular
+                    && (e.midpoint[1] - 10.0).abs() < 0.2
+                    && e.midpoint[2] > 9.5
+                    && (e.length_mm - 40.0).abs() < 0.5
+            })
+            .expect("top +Z 40 mm straight edge for Fillet")
+            .id;
+        let mut fil_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[fillet_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut fil_cmd.kind {
+            *radius_mm = 2.0;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut fil_cmd,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(fil_cmd.is_preview_current());
+        let fil_mp = fil_cmd
+            .preview_mass_props
+            .expect("fillet preview mass props");
+        let fil_sha = fil_cmd
+            .preview_brep_sha256
+            .clone()
+            .expect("fillet preview brep sha");
+        let fil_mesh = fil_cmd
+            .current_preview_mesh_if_fresh()
+            .expect("fillet preview mesh")
+            .clone();
+        let fil_tnp = fil_cmd
+            .preview_tnp_registry
+            .clone()
+            .expect("fillet preview tnp");
+        let expected_after_fillet = expected_after_cut - (4.0 - std::f64::consts::PI) * 40.0;
+        assert!(
+            (fil_mp.volume_mm3 - expected_after_fillet).abs() < 1.0,
+            "Fillet R2 analytical volume mismatch: got {:.3}, expected {:.3}",
+            fil_mp.volume_mm3,
+            expected_after_fillet
+        );
+
+        let fil_fid = fil_cmd.commit(&mut ctrl).expect("commit Fillet");
+        assert!(
+            ctrl.doc.tnp_edge_refs.contains_key(&fil_fid),
+            "committed Fillet must carry TNP edge bindings"
+        );
+        assert_preview_matches_committed_brep(
+            "Fillet", fil_mp, &fil_sha, &fil_mesh, &fil_tnp, &ctrl,
+        );
+
+        // 4. Chamfer: d = 1.5 mm on opposite top long straight edge (z = -10, y = 10, len = 40 mm)
+        let chamfer_edge = ctrl
+            .mesh
+            .edges
+            .iter()
+            .find(|e| {
+                !e.is_circular
+                    && (e.midpoint[1] - 10.0).abs() < 0.2
+                    && e.midpoint[2] < -9.5
+                    && (e.length_mm - 40.0).abs() < 0.5
+            })
+            .expect("top -Z 40 mm straight edge for Chamfer")
+            .id;
+        let mut ch_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Chamfer,
+            None,
+            &[chamfer_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Chamfer { distance_mm, .. } = &mut ch_cmd.kind {
+            *distance_mm = 1.5;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut ch_cmd,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(300),
+        );
+        assert!(ch_cmd.is_preview_current());
+        let ch_mp = ch_cmd
+            .preview_mass_props
+            .expect("chamfer preview mass props");
+        let ch_sha = ch_cmd
+            .preview_brep_sha256
+            .clone()
+            .expect("chamfer preview brep sha");
+        let ch_mesh = ch_cmd
+            .current_preview_mesh_if_fresh()
+            .expect("chamfer preview mesh")
+            .clone();
+        let ch_tnp = ch_cmd
+            .preview_tnp_registry
+            .clone()
+            .expect("chamfer preview tnp");
+        let expected_after_chamfer = expected_after_fillet - 0.5 * 1.5 * 1.5 * 40.0;
+        assert!(
+            (ch_mp.volume_mm3 - expected_after_chamfer).abs() < 1.0,
+            "Chamfer 1.5 mm analytical volume mismatch: got {:.3}, expected {:.3}",
+            ch_mp.volume_mm3,
+            expected_after_chamfer
+        );
+
+        let ch_fid = ch_cmd.commit(&mut ctrl).expect("commit Chamfer");
+        assert!(
+            ctrl.doc.tnp_edge_refs.contains_key(&ch_fid),
+            "committed Chamfer must carry TNP edge bindings"
+        );
+        assert_preview_matches_committed_brep("Chamfer", ch_mp, &ch_sha, &ch_mesh, &ch_tnp, &ctrl);
+
+        // 5. Impossible Fillet (R = 999 mm) preview & commit rollback must leave doc, Undo/Redo,
+        //    and active B-Rep solid 100% unchanged!
+        let rp = PendingFeatureCmd::start_ref_plane_offset(BasePlane::Top, None, "Oben", 35.0);
+        rp.commit(&mut ctrl)
+            .expect("commit RefPlane for redo stack");
+        assert!(ctrl.undo_step(), "populate both undo and redo stacks");
+        assert!(ctrl.undo.can_undo());
+        assert!(ctrl.undo.can_redo());
+
+        let before_doc_json = serde_json::to_string(&ctrl.doc).expect("doc json before");
+        let before_solid_sha = ctrl
+            .solid
+            .as_ref()
+            .expect("solid before")
+            .canonical_brep_sha256()
+            .expect("brep sha before");
+        let before_vol = ctrl.mass_props.volume_mm3;
+        let before_undo = ctrl.undo_labels.clone();
+        let before_redo = ctrl.redo_labels.clone();
+        let before_rev = ctrl.mesh_revision;
+        let any_edge = ctrl.mesh.edges[0].id;
+
+        let mut bad_fillet = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[any_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut bad_fillet.kind {
+            *radius_mm = 999.0;
+        }
+        run_async_preview_to_completion_deterministic(
+            &mut bad_fillet,
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+            Some(&ctrl.tnp_registry),
+            t0 + Duration::from_millis(400),
+        );
+        assert!(bad_fillet.is_preview_current());
+        assert!(bad_fillet.preview_error.is_some());
+        assert!(bad_fillet.preview_mesh.is_none());
+        assert!(bad_fillet.current_preview_mesh_if_fresh().is_none());
+        assert!(bad_fillet.preview_mass_props.is_none());
+        assert!(bad_fillet.preview_brep_sha256.is_none());
+
+        assert!(
+            bad_fillet.commit(&mut ctrl).is_err(),
+            "impossible Fillet R999 commit must fail closed and roll back atomically"
+        );
+        assert_eq!(
+            serde_json::to_string(&ctrl.doc).expect("doc json after"),
+            before_doc_json
+        );
+        assert_eq!(
+            ctrl.solid
+                .as_ref()
+                .expect("solid after")
+                .canonical_brep_sha256()
+                .expect("brep sha after"),
+            before_solid_sha
+        );
+        assert!((ctrl.mass_props.volume_mm3 - before_vol).abs() < 1e-6);
+        assert_eq!(ctrl.undo_labels, before_undo);
+        assert_eq!(ctrl.redo_labels, before_redo);
+        assert!(ctrl.undo.can_undo());
+        assert!(ctrl.undo.can_redo());
+        assert_eq!(ctrl.mesh_revision, before_rev);
+    }
+
+    #[test]
+    fn sync_update_preview_if_needed_at_tracks_identity_and_pre_debounce_staleness() {
+        let (doc1, sk1) = make_40x20_sketch_doc("SyncPreviewDocA");
+        let mut cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk1), &[], &[]);
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+            *depth_mm = 10.0;
+        }
+        let t0 = Instant::now();
+        assert!(!cmd.update_preview_if_needed_at(&doc1, &[], None, None, t0));
+        assert!(cmd.is_preview_current());
+        assert!(!cmd.preview_stale);
+        assert!(cmd.current_preview_mesh_if_fresh().is_some());
+        let gen1 = cmd.mesh_generation();
+
+        // Mutate depth 10 -> 25 mm WITHOUT setting preview_dirty manually -> detected & debounced!
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+            *depth_mm = 25.0;
+        }
+        assert!(
+            cmd.update_preview_if_needed_at(&doc1, &[], None, None, t0 + Duration::from_millis(10)),
+            "sync path must enter 60ms debounce after initial preview"
+        );
+        assert!(!cmd.is_preview_current());
+        assert!(cmd.preview_stale);
+        assert!(cmd.current_preview_mesh_if_fresh().is_none());
+        assert!(cmd.request_generation() > gen1);
+
+        // Advance injectable clock past 60ms debounce -> completes fresh 25 mm preview!
+        assert!(!cmd.update_preview_if_needed_at(
+            &doc1,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(80),
+        ));
+        assert!(cmd.is_preview_current());
+        assert_eq!(cmd.mesh_generation(), cmd.request_generation());
+        let vol = cmd.preview_mass_props.expect("sync mass props").volume_mm3;
+        assert!((vol - 40.0 * 20.0 * 25.0).abs() < 1.0);
     }
 }

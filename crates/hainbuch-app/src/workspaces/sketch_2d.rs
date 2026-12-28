@@ -5,17 +5,25 @@
 //! - Power Trim, Extend, Split, Fillet, Chamfer, Offset, Mirror, Smart Dimension & Click Constraints
 //! - Hainbuch CAD Color Coding: Black=Fully Defined, Blue=Under-Defined, Red=Over/Conflict, Dashed=Construction
 
-use crate::commands::sketch_cmd::toggle_construction_for_entities;
+use crate::commands::sketch_cmd::{
+    toggle_construction_for_entities, ActiveDimEdit, DimEditMode, SketchFeedback,
+    SketchFeedbackKind,
+};
 use crate::commands::{SketchEditorState, SketchTool, SnapKind};
+use crate::ui::i18n::{
+    active_language, active_unit_system, parse_length_to_mm, parse_positive_length_strict_mm, t, tr,
+};
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, CadIcon};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
 use hainbuch_kernel::{BrepSolid, PlaneFrame, ProjectedCurve2D, RenderMesh};
 use hainbuch_sketch::{
-    evaluate_spline_2d, sample_ellipse_points, ConflictAnalysis, EntityId, ProjectedInput2D,
-    Sketch2D, SketchConstraint, SketchEntity, SolveStatus,
+    evaluate_spline_2d, sample_ellipse_points, ConflictAnalysis, ConstraintId, EntityId,
+    ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity, SolveStatus, MAX_SKETCH_DIM_MM,
+    MIN_SKETCH_DIM_MM,
 };
+use std::collections::{HashMap, HashSet};
 
 /// Projects 3D B-Rep face boundary or selected edges onto `frame` and imports them into `sk`
 /// via `Sketch2D::add_projected_entities` (Hainbuch CAD "Elemente uebernehmen" / Convert Entities).
@@ -155,7 +163,10 @@ pub fn ui_sketch_canvas(
         _ => return false,
     };
 
-    let report = sk.solve();
+    state.begin_frame_metrics();
+    let report = state.cached_or_solve(sk).clone();
+    let active_unit = active_unit_system();
+    let active_lang = active_language();
 
     // Row 1: Status & Interactive Tool Bar
     ui.horizontal_wrapped(|ui| {
@@ -168,16 +179,26 @@ pub fn ui_sketch_canvas(
             );
         }
         let (st_lbl, st_col) = match report.status {
-            SolveStatus::FullyDefined => ("Voll bestimmt (0 DOF)", CAD_GREEN),
-            SolveStatus::UnderDefined => ("Unterbestimmt", CAD_BLUE),
-            SolveStatus::OverDefined => ("Ueberbestimmt", CAD_AMBER),
-            SolveStatus::Inconsistent => ("Widerspruechlich!", HAINBUCH_RED),
-            SolveStatus::NotConverged => ("Nicht konvergiert", HAINBUCH_RED),
+            SolveStatus::FullyDefined => (t("Voll bestimmt (0 DOF)", "Fully Defined (0 DOF)"), CAD_GREEN),
+            SolveStatus::UnderDefined => (t("Unterbestimmt", "Under-Defined"), CAD_BLUE),
+            SolveStatus::OverDefined => (
+                t("Ueberbestimmt (redundant)", "Over-Defined (redundant)"),
+                CAD_AMBER,
+            ),
+            SolveStatus::Inconsistent => (t("Widerspruechlich!", "Contradictory!"), HAINBUCH_RED),
+            SolveStatus::NotConverged => (t("Nicht konvergiert", "Not Converged"), HAINBUCH_RED),
         };
         ui.colored_label(
             st_col,
             RichText::new(format!("{st_lbl} | DOF: {}", report.degrees_of_freedom)).strong(),
-        );
+        )
+        .on_hover_text(format!(
+            "Solver-Cache: {} Aufrufe, {} Cache-Hits, letzter Frame: {} | Residuum: {:.2e} mm",
+            state.solve_calls_total(),
+            state.cache_hits_total(),
+            state.last_frame_solve_calls(),
+            report.max_residual
+        ));
         ui.separator();
         let preserve_on = state.branch_policy == hainbuch_sketch::BranchPolicy::Preserve;
         let pol_lbl = if preserve_on {
@@ -241,7 +262,7 @@ pub fn ui_sketch_canvas(
         }
         ui.separator();
 
-        for t in [
+        for t_tool in [
             SketchTool::SelectDrag,
             SketchTool::Line,
             SketchTool::Centerline,
@@ -260,16 +281,16 @@ pub fn ui_sketch_canvas(
         ] {
             if draw_icon_button(
                 ui,
-                cad_icon_for_sketch_tool(t),
-                t.label_de(),
-                state.tool == t,
+                cad_icon_for_sketch_tool(t_tool),
+                t_tool.label_de(),
+                state.tool == t_tool,
                 false,
                 true,
             )
-            .on_hover_text(t.tooltip_de())
+            .on_hover_text(t_tool.tooltip_de())
             .clicked()
             {
-                state.set_tool(t);
+                state.set_tool(t_tool);
             }
         }
         if state.tool == SketchTool::Polygon {
@@ -307,6 +328,15 @@ pub fn ui_sketch_canvas(
         ui.separator();
         ui.checkbox(&mut state.grid_snap_enabled, "Rasterfang");
         ui.checkbox(&mut state.auto_relations, "Auto-Rel.");
+        ui.add(
+            egui::DragValue::new(&mut state.dim_decimals_mm)
+                .prefix("Nachk.: ")
+                .range(1..=6),
+        )
+        .on_hover_text(t(
+            "Anzeige-Nachkommastellen in mm (Standard 3 = 0.001 mm, in Inch +1; Eingaben behalten volle f64-Praezision)",
+            "Display decimal places in mm (default 3 = 0.001 mm, +1 in inch; typed entries keep full f64 precision)",
+        ));
     });
 
     // Row 2: Mouse-Selection Constraints & Quick Sketch Modifications
@@ -342,10 +372,10 @@ pub fn ui_sketch_canvas(
             .clicked()
         {
             if let Some((a, b)) = resolve_point_pair(sk, &sel) {
-                changed |= record_sketch_mutation(state, sk, |sk| {
-                    sk.add_constraint(SketchConstraint::Horizontal { id: 0, a, b });
-                    true
-                });
+                changed |= state.apply_transactional_constraint(
+                    sk,
+                    SketchConstraint::Horizontal { id: 0, a, b },
+                );
             }
         }
         if ui
@@ -354,102 +384,100 @@ pub fn ui_sketch_canvas(
             .clicked()
         {
             if let Some((a, b)) = resolve_point_pair(sk, &sel) {
-                changed |= record_sketch_mutation(state, sk, |sk| {
-                    sk.add_constraint(SketchConstraint::Vertical { id: 0, a, b });
-                    true
-                });
+                changed |= state.apply_transactional_constraint(
+                    sk,
+                    SketchConstraint::Vertical { id: 0, a, b },
+                );
             }
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Koinzident").small())
             .clicked()
         {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                sk.add_constraint(SketchConstraint::Coincident {
+            changed |= state.apply_transactional_constraint(
+                sk,
+                SketchConstraint::Coincident {
                     id: 0,
                     a: sel[0],
                     b: sel[1],
-                });
-                true
-            });
+                },
+            );
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Parallel").small())
             .clicked()
         {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                sk.add_constraint(SketchConstraint::Parallel {
+            changed |= state.apply_transactional_constraint(
+                sk,
+                SketchConstraint::Parallel {
                     id: 0,
                     line_a: sel[0],
                     line_b: sel[1],
-                });
-                true
-            });
+                },
+            );
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Senkrecht").small())
             .clicked()
         {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                sk.add_constraint(SketchConstraint::Perpendicular {
+            changed |= state.apply_transactional_constraint(
+                sk,
+                SketchConstraint::Perpendicular {
                     id: 0,
                     line_a: sel[0],
                     line_b: sel[1],
-                });
-                true
-            });
+                },
+            );
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Gleich").small())
             .clicked()
         {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                let a_is_circle = matches!(
-                    sk.entities.iter().find(|e| e.id() == sel[0]),
-                    Some(SketchEntity::Circle { .. })
-                );
-                if a_is_circle {
-                    sk.add_constraint(SketchConstraint::EqualRadius {
-                        id: 0,
-                        circle_a: sel[0],
-                        circle_b: sel[1],
-                    });
-                } else {
-                    sk.add_constraint(SketchConstraint::EqualLength {
-                        id: 0,
-                        line_a: sel[0],
-                        line_b: sel[1],
-                    });
+            let a_is_circle = matches!(
+                sk.entities.iter().find(|e| e.id() == sel[0]),
+                Some(SketchEntity::Circle { .. })
+            );
+            let cand = if a_is_circle {
+                SketchConstraint::EqualRadius {
+                    id: 0,
+                    circle_a: sel[0],
+                    circle_b: sel[1],
                 }
-                true
-            });
+            } else {
+                SketchConstraint::EqualLength {
+                    id: 0,
+                    line_a: sel[0],
+                    line_b: sel[1],
+                }
+            };
+            changed |= state.apply_transactional_constraint(sk, cand);
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Konzentrisch").small())
             .clicked()
         {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                sk.add_constraint(SketchConstraint::Concentric {
+            changed |= state.apply_transactional_constraint(
+                sk,
+                SketchConstraint::Concentric {
                     id: 0,
                     circle_a: sel[0],
                     circle_b: sel[1],
-                });
-                true
-            });
+                },
+            );
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Tangential").small())
             .clicked()
         {
             if let Some((line_id, circle_id)) = resolve_tangent_line_circle_pair(sk, &sel) {
-                changed |= record_sketch_mutation(state, sk, |sk| {
-                    sk.add_constraint(SketchConstraint::TangentLineCircle {
+                changed |= state.apply_transactional_constraint(
+                    sk,
+                    SketchConstraint::TangentLineCircle {
                         id: 0,
                         line: line_id,
                         circle: circle_id,
-                    });
-                    true
-                });
+                    },
+                );
             }
         }
         ui.separator();
@@ -491,19 +519,13 @@ pub fn ui_sketch_canvas(
             .clicked()
             {
                 changed |= record_sketch_mutation(state, sk, |sk| {
-                    if convert_entities_into_sketch(
+                    convert_entities_into_sketch(
                         sk,
                         s,
                         convert_frame,
                         convert_face_id,
                         selected_edges,
                     ) > 0
-                    {
-                        sk.solve();
-                        true
-                    } else {
-                        false
-                    }
                 });
             }
         }
@@ -594,7 +616,33 @@ pub fn ui_sketch_canvas(
         }
     });
 
-    // SketchXpert Auto-Repair Banner whenever sketch is OverDefined, Inconsistent, or NotConverged
+    // Transaction / Validation Feedback Banner (validation rejection, conflict rollback with IDs, or redundancy notice)
+    if let Some(fb) = state.last_feedback.clone() {
+        let (bg, accent) = match fb.kind {
+            SketchFeedbackKind::Error => (Color32::from_rgb(254, 242, 242), HAINBUCH_RED),
+            SketchFeedbackKind::Warning => (Color32::from_rgb(255, 251, 235), CAD_AMBER),
+            SketchFeedbackKind::Notice => (Color32::from_rgb(239, 246, 255), CAD_BLUE),
+        };
+        let mut dismiss_fb = false;
+        egui::Frame::group(ui.style())
+            .fill(bg)
+            .stroke(Stroke::new(1.0_f32, accent))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&fb.message).small().strong().color(accent));
+                    if ui.small_button("×").clicked() {
+                        dismiss_fb = true;
+                    }
+                });
+            });
+        if dismiss_fb {
+            state.last_feedback = None;
+        }
+    }
+
+    // SketchXpert Auto-Repair Banner whenever sketch is OverDefined, Inconsistent, or NotConverged.
+    // Uses cached ConflictAnalysis & SketchRepairSuggestions so idle frames perform ZERO solves!
+    let report = state.cached_or_solve(sk).clone();
     if matches!(
         report.status,
         SolveStatus::OverDefined | SolveStatus::Inconsistent | SolveStatus::NotConverged
@@ -609,14 +657,28 @@ pub fn ui_sketch_canvas(
             Color32::from_rgb(255, 251, 235)
         };
         let accent = if is_conflict { HAINBUCH_RED } else { CAD_AMBER };
-        let conflict_analysis = if is_conflict {
-            Some(sk.analyze_conflicts())
+        let conflict_analysis = state.cached_conflict_analysis().cloned();
+        let suggestions = state.cached_repair_suggestions().to_vec();
+        let redundant_dim_ids: Vec<ConstraintId> = if !is_conflict {
+            report
+                .redundant_constraints
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    !sk.is_constraint_driven(cid)
+                        && sk
+                            .constraints
+                            .iter()
+                            .find(|c| c.id() == cid)
+                            .is_some_and(Sketch2D::is_dimensional_constraint)
+                })
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        let suggestions = sk.suggest_repairs(3);
         let mut apply_auto = false;
         let mut apply_cids: Option<Vec<u32>> = None;
+        let mut make_ref_cid: Option<ConstraintId> = None;
 
         egui::Frame::group(ui.style())
             .fill(bg)
@@ -624,13 +686,21 @@ pub fn ui_sketch_canvas(
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let hdr = match report.status {
-                        SolveStatus::Inconsistent => {
-                            "Skizzen-Diagnose: Widerspruechliche Bedingungen erkannt!"
-                        }
-                        SolveStatus::NotConverged => {
-                            "Skizzen-Diagnose: Solver nicht konvergiert (numerische Pruefung)!"
-                        }
-                        _ => "Skizzen-Diagnose: Ueberbestimmte (redundante) Skizze erkannt!",
+                        SolveStatus::Inconsistent => tr(
+                            active_lang,
+                            "Skizzen-Diagnose: Widerspruechliche Bedingungen erkannt!",
+                            "Sketch Diagnostics: Contradictory constraints detected!",
+                        ),
+                        SolveStatus::NotConverged => tr(
+                            active_lang,
+                            "Skizzen-Diagnose: Solver nicht konvergiert (numerische Pruefung)!",
+                            "Sketch Diagnostics: Solver did not converge (numerical check)!",
+                        ),
+                        _ => tr(
+                            active_lang,
+                            "Skizzen-Diagnose: Konsistent ueberbestimmt (redundant, kein Widerspruch) - Referenzmass moeglich!",
+                            "Sketch Diagnostics: Consistently over-defined (redundant, no conflict) - can convert to Reference!",
+                        ),
                     };
                     ui.label(RichText::new(hdr).strong().color(accent));
                     if ui
@@ -644,6 +714,27 @@ pub fn ui_sketch_canvas(
                         apply_auto = true;
                     }
                 });
+                if !redundant_dim_ids.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr(
+                                active_lang,
+                                "Redundante Masse als nicht-treibendes Referenzmass markieren:",
+                                "Convert redundant dimension to non-driving reference:",
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                        for &rcid in &redundant_dim_ids {
+                            if ui
+                                .small_button(format!("#{rcid} -> Referenzmass"))
+                                .clicked()
+                            {
+                                make_ref_cid = Some(rcid);
+                            }
+                        }
+                    });
+                }
                 if let Some(ref ca) = conflict_analysis {
                     let msg = match ca {
                         ConflictAnalysis::VerifiedMinimalCore(ids) => format!(
@@ -682,7 +773,9 @@ pub fn ui_sketch_canvas(
                 }
             });
 
-        if apply_auto {
+        if let Some(rcid) = make_ref_cid {
+            changed |= state.set_constraint_driven_transactional(sk, rcid, true);
+        } else if apply_auto {
             changed |= record_sketch_mutation(state, sk, |sk| sk.auto_repair().is_some());
         } else if let Some(cids) = apply_cids {
             changed |= record_sketch_mutation(state, sk, |sk| {
@@ -690,140 +783,471 @@ pub fn ui_sketch_canvas(
                 for cid in cids {
                     rm |= sk.remove_constraint(cid);
                 }
-                if rm {
-                    sk.solve();
-                }
                 rm
             });
         }
     }
 
-    // Smart Dimension inline edit prompt bar (when user clicked an entity with SmartDimension)
+    // Smart Dimension inline edit prompt bar (strict unclamped f64 text input + Reference option)
     if state.dim_prompt.is_some() {
         let mut commit_dim = false;
         let mut cancel_dim = false;
+        let dec_mm = state.dim_decimals_mm;
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(240, 247, 255))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(ref mut p) = state.dim_prompt {
+                        if !p.input_text_dirty && p.formatted_unit != active_unit {
+                            p.input_text = active_unit.format_sketch_edit_value(p.value_mm, dec_mm);
+                            p.formatted_unit = active_unit;
+                        }
                         ui.strong(&p.title);
-                        crate::ui::i18n::drag_length_mm(ui, &mut p.value_mm, 0.5, 0.1..=2000.0);
+                        let te_out = egui::TextEdit::singleline(&mut p.input_text)
+                            .id_salt("smart_dim_prompt_input")
+                            .desired_width(110.0)
+                            .hint_text(active_unit.length_suffix())
+                            .show(ui);
+                        if p.just_opened {
+                            te_out.response.request_focus();
+                            let char_len = p.input_text.chars().count();
+                            let mut te_state = te_out.state;
+                            te_state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(char_len),
+                                )));
+                            te_state.store(ui.ctx(), te_out.response.id);
+                            p.just_opened = false;
+                        }
+                        if te_out.response.changed() {
+                            p.input_text_dirty = true;
+                            p.error_msg = None;
+                        }
+                        ui.label(
+                            RichText::new(active_unit.length_suffix())
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                        ui.checkbox(&mut p.as_reference, t("Referenzmass", "Reference"))
+                            .on_hover_text(t(
+                                "Als nicht-treibendes Referenzmass (geklammert) einfuegen",
+                                "Insert as non-driving reference dimension (in parentheses)",
+                            ));
                     }
                     if ui
-                        .button(
-                            RichText::new(crate::ui::i18n::t("[OK] Uebernehmen", "[OK] Apply"))
-                                .color(CAD_GREEN),
-                        )
+                        .button(RichText::new(t("[OK] Uebernehmen", "[OK] Apply")).color(CAD_GREEN))
                         .clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         commit_dim = true;
                     }
-                    if ui
-                        .button(crate::ui::i18n::t("Abbrechen", "Cancel"))
-                        .clicked()
+                    if ui.button(t("Abbrechen", "Cancel")).clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
                         cancel_dim = true;
                     }
                 });
+                if let Some(ref p) = state.dim_prompt {
+                    if let Some(ref err_msg) = p.error_msg {
+                        ui.label(RichText::new(err_msg).small().strong().color(HAINBUCH_RED));
+                    }
+                }
             });
         if commit_dim {
             changed |= state.apply_dim_prompt(sk);
         } else if cancel_dim {
             state.dim_prompt = None;
+            state.last_feedback = None;
         }
     }
 
-    // Active constraints compact bar (allows live editing & deleting existing dimensions)
+    // Active constraints compact bar:
+    // - True 1-Transaction = 1-Undo coalesced editing (click-to-type TextEdit OR smooth drag)
+    // - Zero silent clamping, full f64 precision, Escape rollback (0 Undo), No-op (0 Undo)
+    // - Driven/Reference dimension toggle + pagination (>24 dims) for 1000-entity responsiveness
     if !sk.constraints.is_empty() {
-        let mut rm_cid = None;
-        let mut upd_dim: Option<(u32, f64)> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Masse/Rel.:").small().color(CAD_MUTED));
-            for c in &sk.constraints {
-                match *c {
-                    SketchConstraint::Distance { id, value, .. }
-                    | SketchConstraint::HorizontalDistance { id, value, .. }
-                    | SketchConstraint::VerticalDistance { id, value, .. } => {
-                        let mut v = value;
-                        let prefix = format!("D#{id}=");
-                        let r = crate::ui::i18n::drag_length_mm_prefixed(
-                            ui,
-                            &mut v,
-                            &prefix,
-                            0.5,
-                            0.1..=2000.0,
-                        );
-                        if r.changed() {
-                            upd_dim = Some((id, v));
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Constraint entfernen")
-                            .clicked()
+        let mut rm_cid: Option<ConstraintId> = None;
+        let mut toggle_driven_req: Option<(ConstraintId, bool)> = None;
+        let mut start_edit_req: Option<ActiveDimEdit> = None;
+        let mut commit_text_edit: Option<(bool, bool)> = None; // (is_enter, is_escape)
+        let mut drag_step_req: Option<(ConstraintId, f64)> = None;
+        let mut drag_finish_req = false;
+        let mut drag_cancel_req = false;
+
+        let dim_constraints: Vec<(ConstraintId, &'static str, f64, bool, bool)> = sk
+            .constraints
+            .iter()
+            .filter_map(|c| match *c {
+                SketchConstraint::Distance { id, value, .. } => {
+                    Some((id, "D", value, false, false))
+                }
+                SketchConstraint::HorizontalDistance { id, value, .. } => {
+                    Some((id, "D", value, false, true))
+                }
+                SketchConstraint::VerticalDistance { id, value, .. } => {
+                    Some((id, "D", value, false, true))
+                }
+                SketchConstraint::Radius { id, value, .. } => {
+                    Some((id, "Ø", value * 2.0, true, false))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if !dim_constraints.is_empty() {
+            const COMPACT_DIM_LIMIT: usize = 24;
+            let total_dims = dim_constraints.len();
+            let active_edit_cid = state.active_dim_edit.as_ref().map(|e| e.constraint_id);
+            let visible_dims: Vec<(ConstraintId, &'static str, f64, bool, bool)> =
+                if total_dims <= COMPACT_DIM_LIMIT || state.show_all_dimensions {
+                    dim_constraints
+                } else {
+                    let mut picked: Vec<(ConstraintId, &'static str, f64, bool, bool)> =
+                        Vec::with_capacity(COMPACT_DIM_LIMIT);
+                    let mut picked_ids: HashSet<ConstraintId> = HashSet::new();
+                    for item in &dim_constraints {
+                        let cid = item.0;
+                        let is_priority = active_edit_cid == Some(cid)
+                            || report.conflicting_constraints.contains(&cid)
+                            || report.redundant_constraints.contains(&cid);
+                        if is_priority && picked.len() < COMPACT_DIM_LIMIT && picked_ids.insert(cid)
                         {
-                            rm_cid = Some(id);
+                            picked.push(*item);
                         }
                     }
-                    SketchConstraint::Radius { id, value, .. } => {
-                        let mut dia = value * 2.0;
-                        let prefix = format!("Ø#{id}=");
-                        let r = crate::ui::i18n::drag_length_mm_prefixed(
-                            ui,
-                            &mut dia,
-                            &prefix,
-                            0.5,
-                            0.2..=2000.0,
-                        );
-                        if r.changed() {
-                            upd_dim = Some((id, dia * 0.5));
+                    for item in &dim_constraints {
+                        if picked.len() >= COMPACT_DIM_LIMIT {
+                            break;
                         }
-                        if ui.small_button("×").clicked() {
-                            rm_cid = Some(id);
+                        if picked_ids.insert(item.0) {
+                            picked.push(*item);
                         }
                     }
-                    _ => {}
+                    picked
+                };
+
+            let dec_mm = state.dim_decimals_mm;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Masse/Rel.:").small().color(CAD_MUTED));
+                for (cid, sym, disp_mm, is_dia, is_signed) in visible_dims {
+                    let is_driven = sk.is_constraint_driven(cid);
+                    let is_conflicting = report.conflicting_constraints.contains(&cid);
+                    let is_redundant = report.redundant_constraints.contains(&cid);
+
+                    ui.push_id(("sketch_dim_item", cid), |ui| {
+                        if is_driven {
+                            let lbl = format!(
+                                "({sym}#{cid}={}) [REF]",
+                                active_unit.format_sketch_length_with_decimals(disp_mm, dec_mm)
+                            );
+                            ui.label(RichText::new(lbl).small().color(CAD_MUTED));
+                            if ui
+                                .push_id("dim_drive_btn", |ui| {
+                                    ui.small_button(t("Treibend", "Drive")).on_hover_text(t(
+                                        "Referenzmass wieder in treibendes Mass umwandeln",
+                                        "Convert reference dimension back to driving dimension",
+                                    ))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                toggle_driven_req = Some((cid, false));
+                            }
+                            if ui
+                                .push_id("dim_del_btn", |ui| {
+                                    ui.small_button("×").on_hover_text("Constraint entfernen")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                rm_cid = Some(cid);
+                            }
+                            return;
+                        }
+
+                        let is_text_editing_this = state.active_dim_edit.as_ref().is_some_and(|e| {
+                            e.constraint_id == cid && e.mode == DimEditMode::Text
+                        });
+
+                        if is_text_editing_this {
+                            ui.label(RichText::new(format!("{sym}#{cid}=")).small().strong());
+                            if let Some(ref mut edit) = state.active_dim_edit {
+                                let te_out = egui::TextEdit::singleline(&mut edit.draft_text)
+                                    .id_salt(("dim_text_edit", cid))
+                                    .desired_width(86.0)
+                                    .show(ui);
+                                if edit.just_opened {
+                                    te_out.response.request_focus();
+                                    let char_len = edit.draft_text.chars().count();
+                                    let mut te_state = te_out.state;
+                                    te_state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(char_len),
+                                        ),
+                                    ));
+                                    te_state.store(ui.ctx(), te_out.response.id);
+                                    edit.just_opened = false;
+                                }
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if esc {
+                                    commit_text_edit = Some((false, true));
+                                } else if enter {
+                                    commit_text_edit = Some((true, false));
+                                } else if te_out.response.lost_focus() {
+                                    commit_text_edit = Some((false, false));
+                                }
+                            }
+                            ui.label(
+                                RichText::new(active_unit.length_suffix())
+                                    .small()
+                                    .color(CAD_MUTED),
+                            );
+                        } else {
+                            let chip_txt = format!(
+                                "{sym}#{cid}={}",
+                                active_unit.format_sketch_length_with_decimals(disp_mm, dec_mm)
+                            );
+                            let chip_col = if is_conflicting {
+                                HAINBUCH_RED
+                            } else if is_redundant {
+                                CAD_AMBER
+                            } else {
+                                CAD_NAVY
+                            };
+                            let chip_resp = ui
+                                .push_id("dim_chip_btn", |ui| {
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new(chip_txt).small().color(chip_col),
+                                        )
+                                        .sense(Sense::click_and_drag()),
+                                    )
+                                    .on_hover_text(t(
+                                        "Klicken zum praezisen Eingeben (Enter/Esc) oder horizontal ziehen (1 Undo-Transaktion)",
+                                        "Click for exact text entry (Enter/Esc) or drag horizontally (1 coalesced Undo)",
+                                    ))
+                                })
+                                .inner;
+
+                            if chip_resp.clicked() {
+                                let initial_text =
+                                    active_unit.format_sketch_edit_value(disp_mm, dec_mm);
+                                start_edit_req = Some(ActiveDimEdit {
+                                    constraint_id: cid,
+                                    is_diameter: is_dia,
+                                    pre_snapshot: sk.clone(),
+                                    original_value_mm: disp_mm,
+                                    initial_text: initial_text.clone(),
+                                    draft_text: initial_text,
+                                    mode: DimEditMode::Text,
+                                    just_opened: true,
+                                    has_mutated: false,
+                                    drag_accum_px: 0.0,
+                                });
+                            } else if chip_resp.drag_started() {
+                                let initial_text =
+                                    active_unit.format_sketch_edit_value(disp_mm, dec_mm);
+                                start_edit_req = Some(ActiveDimEdit {
+                                    constraint_id: cid,
+                                    is_diameter: is_dia,
+                                    pre_snapshot: sk.clone(),
+                                    original_value_mm: disp_mm,
+                                    initial_text: initial_text.clone(),
+                                    draft_text: initial_text,
+                                    mode: DimEditMode::Drag,
+                                    just_opened: false,
+                                    has_mutated: false,
+                                    drag_accum_px: 0.0,
+                                });
+                            } else if chip_resp.dragged() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    drag_cancel_req = true;
+                                } else if let Some(ref mut edit) = state.active_dim_edit {
+                                    if edit.constraint_id == cid && edit.mode == DimEditMode::Drag {
+                                        let dx_px = chip_resp.drag_delta().x;
+                                        if dx_px.abs() > 1e-4 {
+                                            edit.drag_accum_px += dx_px;
+                                            let step_mm = (edit.original_value_mm.abs() * 0.005)
+                                                .clamp(0.001, 0.5);
+                                            let raw_cand = edit.original_value_mm
+                                                + (edit.drag_accum_px as f64) * step_mm;
+                                            let cand_mm =
+                                                if is_signed && edit.original_value_mm < 0.0 {
+                                                    raw_cand
+                                                        .clamp(-MAX_SKETCH_DIM_MM, MAX_SKETCH_DIM_MM)
+                                                } else {
+                                                    raw_cand
+                                                        .clamp(MIN_SKETCH_DIM_MM, MAX_SKETCH_DIM_MM)
+                                                };
+                                            let target_val =
+                                                if is_dia { cand_mm * 0.5 } else { cand_mm };
+                                            drag_step_req = Some((cid, target_val));
+                                        }
+                                    }
+                                }
+                            } else if chip_resp.drag_stopped() {
+                                drag_finish_req = true;
+                            }
+
+                            if is_redundant
+                                && ui
+                                    .push_id("dim_ref_btn", |ui| {
+                                        ui.small_button("Ref").on_hover_text(t(
+                                            "Als nicht-treibendes Referenzmass markieren",
+                                            "Mark as non-driving reference dimension",
+                                        ))
+                                    })
+                                    .inner
+                                    .clicked()
+                            {
+                                toggle_driven_req = Some((cid, true));
+                            }
+                            if ui
+                                .push_id("dim_del_btn", |ui| {
+                                    ui.small_button("×").on_hover_text("Constraint entfernen")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                rm_cid = Some(cid);
+                            }
+                        }
+                    });
+                }
+
+                if total_dims > COMPACT_DIM_LIMIT {
+                    let toggle_lbl = if state.show_all_dimensions {
+                        t("Weniger anzeigen", "Show fewer").to_string()
+                    } else {
+                        format!("+ {} weitere", total_dims - COMPACT_DIM_LIMIT)
+                    };
+                    if ui.small_button(toggle_lbl).clicked() {
+                        state.show_all_dimensions = !state.show_all_dimensions;
+                    }
+                }
+            });
+        }
+
+        if let Some(new_edit) = start_edit_req {
+            // If an earlier unsaved drag/edit existed, cancel it cleanly before starting a new one.
+            state.cancel_pending_edits(sk);
+            state.active_dim_edit = Some(new_edit);
+            ui.ctx().request_repaint();
+        }
+
+        if drag_cancel_req {
+            if state.cancel_pending_edits(sk) {
+                changed = false;
+            }
+        } else if let Some((cid, target_val)) = drag_step_req {
+            if state.apply_dimension_edit_transactional(sk, cid, target_val, None) {
+                if let Some(ref mut edit) = state.active_dim_edit {
+                    if edit.constraint_id == cid && edit.mode == DimEditMode::Drag {
+                        edit.has_mutated = true;
+                    }
+                }
+                changed = true;
+            }
+        } else if drag_finish_req {
+            if let Some(edit) = state.active_dim_edit.take() {
+                if edit.mode == DimEditMode::Drag
+                    && edit.has_mutated
+                    && sk.state_fingerprint() != edit.pre_snapshot.state_fingerprint()
+                {
+                    state.push_undo_snapshot(edit.pre_snapshot);
+                    changed = true;
                 }
             }
-        });
-        if let Some((cid, nv)) = upd_dim {
-            let policy = state.branch_policy;
-            let mut flip_warn: Option<String> = None;
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                let saved = sk.clone();
-                if sk.update_dimension_value(cid, nv) {
-                    match sk.solve_with_policy(policy) {
-                        Ok(_) => true,
-                        Err(err_rep) if !err_rep.branch_preserved => {
-                            *sk = saved;
-                            flip_warn = Some(format!(
-                                "[!] Mass-Aenderung wegen Zweig-Umkehrung ({}) zurueckgerollt",
-                                err_rep.branch_flips_detected.max(1)
-                            ));
-                            false
+        }
+
+        if let Some((is_enter, is_escape)) = commit_text_edit {
+            ui.ctx().request_repaint();
+            if let Some(edit) = state.active_dim_edit.take() {
+                if is_escape {
+                    if edit.has_mutated {
+                        *sk = edit.pre_snapshot;
+                        state.invalidate_solve_cache();
+                    }
+                    state.last_feedback = None;
+                } else if edit.draft_text.trim() == edit.initial_text.trim() {
+                    // Exact no-op: 0 mutations, 0 Undo snapshots, 0 solver calls!
+                } else {
+                    let allow_signed_negative = edit.original_value_mm < 0.0 && !edit.is_diameter;
+                    let parsed_res = if allow_signed_negative {
+                        match parse_length_to_mm(&edit.draft_text, active_unit) {
+                            Some(v) if v.is_finite() && v.abs() <= MAX_SKETCH_DIM_MM => Ok(v),
+                            Some(v) if !v.is_finite() => {
+                                Err(crate::ui::i18n::LengthParseError::NonFinite
+                                    .message(active_lang, active_unit))
+                            }
+                            Some(v) => Err(crate::ui::i18n::LengthParseError::AboveMaximum {
+                                value_mm: v.abs(),
+                                max_mm: MAX_SKETCH_DIM_MM,
+                            }
+                            .message(active_lang, active_unit)),
+                            None => Err(crate::ui::i18n::LengthParseError::InvalidSyntax
+                                .message(active_lang, active_unit)),
                         }
-                        Err(_) => {
-                            sk.solve();
-                            true
+                    } else {
+                        parse_positive_length_strict_mm(
+                            &edit.draft_text,
+                            active_unit,
+                            MIN_SKETCH_DIM_MM,
+                            MAX_SKETCH_DIM_MM,
+                        )
+                        .map_err(|e| e.message(active_lang, active_unit))
+                    };
+
+                    match parsed_res {
+                        Ok(parsed_mm) => {
+                            if (parsed_mm - edit.original_value_mm).abs() <= 1e-12 {
+                                // Numeric no-op (e.g. typed "40" for "40.000"): 0 Undo, 0 mutation!
+                            } else {
+                                let target_val = if edit.is_diameter {
+                                    parsed_mm * 0.5
+                                } else {
+                                    parsed_mm
+                                };
+                                let ok = state.apply_dimension_edit_transactional(
+                                    sk,
+                                    edit.constraint_id,
+                                    target_val,
+                                    Some(edit.pre_snapshot.clone()),
+                                );
+                                if ok {
+                                    changed = true;
+                                } else if is_enter {
+                                    // Keep edit open on Enter so the user can fix or press Escape
+                                    state.active_dim_edit = Some(edit);
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            state.last_feedback = Some(SketchFeedback {
+                                kind: SketchFeedbackKind::Error,
+                                message: msg,
+                                conflicting_constraints: Vec::new(),
+                            });
+                            if is_enter {
+                                state.active_dim_edit = Some(edit);
+                            }
                         }
                     }
-                } else {
-                    false
                 }
-            });
-            state.last_branch_flip_warning = flip_warn;
+            }
+        }
+
+        if let Some((cid, driven)) = toggle_driven_req {
+            state.cancel_pending_edits(sk);
+            changed |= state.set_constraint_driven_transactional(sk, cid, driven);
         }
         if let Some(cid) = rm_cid {
-            changed |= record_sketch_mutation(state, sk, |sk| {
-                if sk.remove_constraint(cid) {
-                    sk.solve();
-                    true
-                } else {
-                    false
-                }
-            });
+            state.cancel_pending_edits(sk);
+            changed |= record_sketch_mutation(state, sk, |sk| sk.remove_constraint(cid));
         }
     }
 
@@ -849,6 +1273,7 @@ pub fn ui_sketch_canvas(
         }
     }
     if state.dim_prompt.is_none()
+        && state.active_dim_edit.is_none()
         && state.tool == SketchTool::Spline
         && state.draft_pts.len() >= 2
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -857,9 +1282,10 @@ pub fn ui_sketch_canvas(
         changed = true;
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.cancel_draft();
+        state.cancel_pending_edits(sk);
     }
     if state.dim_prompt.is_none()
+        && state.active_dim_edit.is_none()
         && !ui.ctx().wants_keyboard_input()
         && !state.selected_entities.is_empty()
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
@@ -870,9 +1296,6 @@ pub fn ui_sketch_canvas(
             for eid in &ids_to_del {
                 any_del |= sk.trim_entity(*eid);
             }
-            if any_del {
-                sk.solve();
-            }
             any_del
         }) {
             state.selected_entities.clear();
@@ -881,7 +1304,7 @@ pub fn ui_sketch_canvas(
     }
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
     if resp.hovered() && scroll.abs() > 0.1 {
-        state.zoom = (state.zoom * (1.0 + scroll * 0.002)).clamp(0.4, 30.0);
+        state.zoom = (state.zoom * (1.0 + scroll * 0.002)).clamp(0.05, 5000.0);
     }
 
     let origin = rect.center() + state.pan;
@@ -901,13 +1324,13 @@ pub fn ui_sketch_canvas(
     let snap = hover_mm.map(|(x, y)| state.find_snap(sk, x, y, hit_tol_mm));
     state.hover_entity = hover_mm.and_then(|(x, y)| state.hit_test_entity(sk, x, y, hit_tol_mm));
 
-    // Primary mouse interactions on canvas
+    // Primary mouse interactions on canvas (coalesced 1-Transaction = 1-Undo + Escape rollback)
     if state.tool == SketchTool::SelectDrag {
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some((mx, my)) = resp.interact_pointer_pos().map(to_mm) {
                 state.dragging_entity = state.hit_test_entity(sk, mx, my, hit_tol_mm);
                 state.drag_last_mm = Some([mx, my]);
-                state.drag_undo_committed = false;
+                state.drag_has_moved = false;
                 if let Some(eid) = state.dragging_entity {
                     state.selected_entities = vec![eid];
                     state.drag_pre_snapshot = Some(sk.clone());
@@ -925,29 +1348,34 @@ pub fn ui_sketch_canvas(
                 let dx = mx - last[0];
                 let dy = my - last[1];
                 if dx.hypot(dy) > 1e-4 {
-                    if !state.drag_undo_committed {
-                        let pre = state.drag_pre_snapshot.take().unwrap_or_else(|| sk.clone());
-                        if sk.move_entity_delta(eid, dx, dy) {
-                            state.push_undo_snapshot(pre);
-                            state.drag_undo_committed = true;
-                            sk.solve();
-                            changed = true;
-                        } else {
-                            state.drag_pre_snapshot = Some(pre);
+                    let mut trial = sk.clone();
+                    if trial.move_entity_delta(eid, dx, dy) {
+                        match trial.solve_with_policy(state.branch_policy) {
+                            Ok(rep) => {
+                                *sk = trial;
+                                state.update_solve_cache(sk, rep, true);
+                                state.drag_has_moved = true;
+                                changed = true;
+                            }
+                            Err(_) => {
+                                // Fail-closed during drag: preserve last valid state without flipping/corrupting.
+                            }
                         }
-                    } else if sk.move_entity_delta(eid, dx, dy) {
-                        sk.solve();
-                        changed = true;
                     }
                     state.drag_last_mm = Some([mx, my]);
                 }
             }
         }
         if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(pre) = state.drag_pre_snapshot.take() {
+                if state.drag_has_moved && sk.state_fingerprint() != pre.state_fingerprint() {
+                    state.push_undo_snapshot(pre);
+                    changed = true;
+                }
+            }
             state.dragging_entity = None;
             state.drag_last_mm = None;
-            state.drag_pre_snapshot = None;
-            state.drag_undo_committed = false;
+            state.drag_has_moved = false;
         }
     }
 
@@ -956,7 +1384,7 @@ pub fn ui_sketch_canvas(
             let additive =
                 ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
             if state.handle_click(sk, mx, my, hit_tol_mm, additive) {
-                sk.solve();
+                let _ = state.cached_or_solve(sk);
                 changed = true;
             }
         }
@@ -1003,13 +1431,40 @@ pub fn ui_sketch_canvas(
         Stroke::new(1.3_f32, HAINBUCH_RED),
     );
 
-    // Recompute solver status after any interactive drag/click for accurate Hainbuch CAD coloring
-    let live_rep = sk.solve();
+    // Reuse cached solver status (0 solves on idle frames, 0 duplicate solves after mutations/drags!)
+    let live_rep = state.cached_or_solve(sk).clone();
+    let dec_mm = state.dim_decimals_mm;
+
+    // Pre-index entity coordinates & endpoints once per frame in O(N) instead of O(N²) linear scans.
+    let mut pt_map: HashMap<EntityId, [f64; 2]> = HashMap::with_capacity(sk.entities.len());
+    let mut line_map: HashMap<EntityId, (EntityId, EntityId)> = HashMap::new();
+    let mut circle_map: HashMap<EntityId, (EntityId, f64)> = HashMap::new();
+    let mut ellipse_center_map: HashMap<EntityId, EntityId> = HashMap::new();
+    for ent in &sk.entities {
+        match *ent {
+            SketchEntity::Point { id, x, y, .. } => {
+                pt_map.insert(id, [x, y]);
+            }
+            SketchEntity::Line { id, start, end, .. } => {
+                line_map.insert(id, (start, end));
+            }
+            SketchEntity::Circle {
+                id, center, radius, ..
+            } => {
+                circle_map.insert(id, (center, radius));
+            }
+            SketchEntity::Ellipse { id, center, .. } => {
+                ellipse_center_map.insert(id, center);
+            }
+            _ => {}
+        }
+    }
+    let selected_set: HashSet<EntityId> = state.selected_entities.iter().copied().collect();
 
     // Draw all Sketch Entities with Hainbuch CAD Status Color Coding
     for ent in &sk.entities {
         let eid = ent.id();
-        let is_sel = state.selected_entities.contains(&eid);
+        let is_sel = selected_set.contains(&eid);
         let is_hov = state.hover_entity == Some(eid);
         let ent_col = if is_sel {
             CAD_GREEN
@@ -1027,9 +1482,8 @@ pub fn ui_sketch_canvas(
             {
                 SolveStatus::FullyDefined => Color32::from_rgb(16, 22, 32), // Crisp Black
                 SolveStatus::UnderDefined => CAD_BLUE,                      // CAD Blue
-                SolveStatus::OverDefined
-                | SolveStatus::Inconsistent
-                | SolveStatus::NotConverged => HAINBUCH_RED, // Alert Red
+                SolveStatus::OverDefined => CAD_AMBER, // Consistent OverDefined (amber, distinct from Red conflict)
+                SolveStatus::Inconsistent | SolveStatus::NotConverged => HAINBUCH_RED, // Alert Red
             }
         };
         let stroke_w: f32 = if is_sel || is_hov {
@@ -1091,7 +1545,7 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let (Some(a), Some(b)) = (sk.point_coords(*start), sk.point_coords(*end)) {
+                if let (Some(&a), Some(&b)) = (pt_map.get(start), pt_map.get(end)) {
                     let pa = to_scr(a[0], a[1]);
                     let pb = to_scr(b[0], b[1]);
                     if *construction {
@@ -1107,7 +1561,7 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let Some(c) = sk.point_coords(*center) {
+                if let Some(&c) = pt_map.get(center) {
                     if *construction {
                         let segs = 48usize;
                         let mut pts = Vec::with_capacity(segs + 1);
@@ -1194,11 +1648,9 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let (Some(c), Some(a), Some(b)) = (
-                    sk.point_coords(*center),
-                    sk.point_coords(*start),
-                    sk.point_coords(*end),
-                ) {
+                if let (Some(&c), Some(&a), Some(&b)) =
+                    (pt_map.get(center), pt_map.get(start), pt_map.get(end))
+                {
                     let r = (a[0] - c[0]).hypot(a[1] - c[1]);
                     let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
                     let mut a1 = (b[1] - c[1]).atan2(b[0] - c[0]);
@@ -1233,7 +1685,7 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let Some(c) = sk.point_coords(*center) {
+                if let Some(&c) = pt_map.get(center) {
                     let sampled = sample_ellipse_points(c[0], c[1], *rx, *ry, *rotation_rad, 64);
                     if sampled.len() >= 3 {
                         let mut scr_pts: Vec<Pos2> =
@@ -1268,7 +1720,7 @@ pub fn ui_sketch_canvas(
             } => {
                 let ctrl: Vec<[f64; 2]> = control_points
                     .iter()
-                    .filter_map(|&pid| sk.point_coords(pid))
+                    .filter_map(|pid| pt_map.get(pid).copied())
                     .collect();
                 let sampled = evaluate_spline_2d(&ctrl, *closed, 14);
                 if sampled.len() >= 2 {
@@ -1324,30 +1776,37 @@ pub fn ui_sketch_canvas(
         }
     }
 
-    // Draw Constraint Relation Badges for ALL constraint variants (H, V, =, ||, _|_, T, O, SYM, FIX, COI, R, D, <)
+    // Draw Constraint Relation Badges for ALL constraint variants (O(1) map lookups!)
     let line_mid_mm = |lid: EntityId| -> Option<[f64; 2]> {
-        let (s, e) = sk.line_endpoints(lid)?;
-        let pa = sk.point_coords(s)?;
-        let pb = sk.point_coords(e)?;
+        let &(s, e) = line_map.get(&lid)?;
+        let &pa = pt_map.get(&s)?;
+        let &pb = pt_map.get(&e)?;
         Some([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])])
     };
     let circle_center_rad = |cid: EntityId| -> Option<([f64; 2], f64)> {
-        sk.entities.iter().find_map(|e| match *e {
-            SketchEntity::Circle {
-                id, center, radius, ..
-            } if id == cid => Some((sk.point_coords(center)?, radius)),
-            _ => None,
-        })
+        let &(center, radius) = circle_map.get(&cid)?;
+        let &c_xy = pt_map.get(&center)?;
+        Some((c_xy, radius))
     };
 
-    let active_unit = crate::ui::i18n::active_unit_system();
+    let conflicting_set: HashSet<ConstraintId> =
+        live_rep.conflicting_constraints.iter().copied().collect();
+    let redundant_set: HashSet<ConstraintId> =
+        live_rep.redundant_constraints.iter().copied().collect();
+    let driven_set: HashSet<ConstraintId> = sk.driven_constraint_ids().iter().copied().collect();
+
     for c in &sk.constraints {
         let cid = c.id();
-        let is_bad = live_rep.conflicting_constraints.contains(&cid)
-            || live_rep.redundant_constraints.contains(&cid);
+        let is_conflict = conflicting_set.contains(&cid);
+        let is_redundant = redundant_set.contains(&cid);
+        let is_driven = driven_set.contains(&cid);
         let badge_col = |default_col: Color32| -> Color32 {
-            if is_bad {
+            if is_conflict {
                 HAINBUCH_RED
+            } else if is_redundant {
+                CAD_AMBER
+            } else if is_driven {
+                CAD_MUTED
             } else {
                 default_col
             }
@@ -1355,7 +1814,7 @@ pub fn ui_sketch_canvas(
 
         match *c {
             SketchConstraint::Fixed { point, .. } => {
-                if let Some(p) = sk.point_coords(point) {
+                if let Some(&p) = pt_map.get(&point) {
                     draw_rel_badge(
                         &painter,
                         to_scr(p[0], p[1]) + Vec2::new(14.0, -10.0),
@@ -1365,7 +1824,7 @@ pub fn ui_sketch_canvas(
                 }
             }
             SketchConstraint::Coincident { a, .. } => {
-                if let Some(pa) = sk.point_coords(a) {
+                if let Some(&pa) = pt_map.get(&a) {
                     draw_rel_badge(
                         &painter,
                         to_scr(pa[0], pa[1]) + Vec2::new(-14.0, -10.0),
@@ -1375,7 +1834,7 @@ pub fn ui_sketch_canvas(
                 }
             }
             SketchConstraint::Horizontal { a, b, .. } => {
-                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                if let (Some(&pa), Some(&pb)) = (pt_map.get(&a), pt_map.get(&b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
                     draw_rel_badge(
                         &painter,
@@ -1386,7 +1845,7 @@ pub fn ui_sketch_canvas(
                 }
             }
             SketchConstraint::Vertical { a, b, .. } => {
-                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                if let (Some(&pa), Some(&pb)) = (pt_map.get(&a), pt_map.get(&b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
                     draw_rel_badge(
                         &painter,
@@ -1399,18 +1858,24 @@ pub fn ui_sketch_canvas(
             SketchConstraint::Distance { a, b, value, .. }
             | SketchConstraint::HorizontalDistance { a, b, value, .. }
             | SketchConstraint::VerticalDistance { a, b, value, .. } => {
-                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                if let (Some(&pa), Some(&pb)) = (pt_map.get(&a), pt_map.get(&b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
                     draw_rel_badge(
                         &painter,
                         mid + Vec2::new(-24.0, -14.0),
-                        "D",
+                        if is_driven { "REF" } else { "D" },
                         badge_col(CAD_BLUE),
                     );
+                    let formatted = active_unit.format_sketch_length_with_decimals(value, dec_mm);
+                    let label = if is_driven {
+                        format!("({formatted})")
+                    } else {
+                        formatted
+                    };
                     painter.text(
-                        mid + Vec2::new(6.0, -14.0),
+                        mid + Vec2::new(10.0, -14.0),
                         egui::Align2::CENTER_CENTER,
-                        active_unit.format_length(value),
+                        label,
                         FontId::proportional(11.0),
                         badge_col(CAD_NAVY),
                     );
@@ -1419,11 +1884,23 @@ pub fn ui_sketch_canvas(
             SketchConstraint::Radius { circle, value, .. } => {
                 if let Some((center, _)) = circle_center_rad(circle) {
                     let p = to_scr(center[0] + value * 0.72, center[1] + value * 0.72);
-                    draw_rel_badge(&painter, p + Vec2::new(0.0, -8.0), "R", badge_col(CAD_BLUE));
+                    draw_rel_badge(
+                        &painter,
+                        p + Vec2::new(0.0, -8.0),
+                        if is_driven { "REF" } else { "R" },
+                        badge_col(CAD_BLUE),
+                    );
+                    let formatted =
+                        active_unit.format_sketch_length_with_decimals(value * 2.0, dec_mm);
+                    let label = if is_driven {
+                        format!("(Ø {formatted})")
+                    } else {
+                        format!("Ø {formatted}")
+                    };
                     painter.text(
-                        p + Vec2::new(14.0, -8.0),
+                        p + Vec2::new(16.0, -8.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("Ø {}", active_unit.format_length(value * 2.0)),
+                        label,
                         FontId::proportional(11.0),
                         badge_col(CAD_NAVY),
                     );
@@ -1505,7 +1982,7 @@ pub fn ui_sketch_canvas(
                 }
             }
             SketchConstraint::Symmetric { a, b, .. } => {
-                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                if let (Some(&pa), Some(&pb)) = (pt_map.get(&a), pt_map.get(&b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
                     draw_rel_badge(
                         &painter,
@@ -1526,13 +2003,18 @@ pub fn ui_sketch_canvas(
                     draw_rel_badge(
                         &painter,
                         mid + Vec2::new(-16.0, 0.0),
-                        "<",
+                        if is_driven { "REF" } else { "<" },
                         badge_col(CAD_AMBER),
                     );
+                    let lbl = if is_driven {
+                        format!("({angle_deg:.2}°)")
+                    } else {
+                        format!("{angle_deg:.2}°")
+                    };
                     painter.text(
-                        mid + Vec2::new(10.0, 0.0),
+                        mid + Vec2::new(12.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("{angle_deg:.1}°"),
+                        lbl,
                         FontId::proportional(11.0),
                         badge_col(CAD_NAVY),
                     );
@@ -1541,19 +2023,16 @@ pub fn ui_sketch_canvas(
             SketchConstraint::EllipseRadii {
                 ellipse, rx, ry, ..
             } => {
-                if let Some(center) = sk.entities.iter().find_map(|e| match *e {
-                    SketchEntity::Ellipse { id, center, .. } if id == ellipse => Some(center),
-                    _ => None,
-                }) {
-                    if let Some(pc) = sk.point_coords(center) {
+                if let Some(&center) = ellipse_center_map.get(&ellipse) {
+                    if let Some(&pc) = pt_map.get(&center) {
                         let p = to_scr(pc[0], pc[1]);
                         draw_rel_badge(
                             &painter,
                             p + Vec2::new(0.0, -14.0),
                             &format!(
                                 "Rx{}/Ry{}",
-                                active_unit.format_length(rx),
-                                active_unit.format_length(ry)
+                                active_unit.format_sketch_length_with_decimals(rx, dec_mm),
+                                active_unit.format_sketch_length_with_decimals(ry, dec_mm)
                             ),
                             badge_col(CAD_BLUE),
                         );
@@ -1908,6 +2387,7 @@ fn record_sketch_mutation(
     let before = sk.clone();
     if f(sk) {
         state.push_undo_snapshot(before);
+        let _ = state.cached_or_solve(sk);
         true
     } else {
         false
@@ -2246,5 +2726,1101 @@ mod tests {
             resolve_tangent_line_circle_pair(&sk, &[circ_id, arc_id]),
             None
         );
+    }
+
+    fn build_bench_sketch(target_entities: usize) -> (Sketch2D, EntityId) {
+        let mut sk = Sketch2D::new();
+        // 7 entities: draggable 1-DOF articulated mechanism
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(40.0, 0.0, false);
+        let p2 = sk.add_point(40.0, 20.0, false);
+        let p3 = sk.add_point(75.0, 20.0, false);
+        let _l0 = sk.add_line(p0, p1, false);
+        let _l1 = sk.add_line(p1, p2, false);
+        let _l2 = sk.add_line(p2, p3, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p0,
+            b: p1,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 40.0,
+        });
+        sk.add_constraint(SketchConstraint::Vertical {
+            id: 0,
+            a: p1,
+            b: p2,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 20.0,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p2,
+            b: p3,
+            value: 35.0,
+        });
+
+        let add_chain = |sk: &mut Sketch2D, y_off: f64, segs: usize| {
+            let mut prev = sk.add_point(-100.0, y_off, true);
+            for s in 1..=segs {
+                let cur = sk.add_point(-100.0 + (s as f64) * 5.0, y_off, false);
+                sk.add_line(prev, cur, false);
+                sk.add_constraint(SketchConstraint::Horizontal {
+                    id: 0,
+                    a: prev,
+                    b: cur,
+                });
+                sk.add_constraint(SketchConstraint::Distance {
+                    id: 0,
+                    a: prev,
+                    b: cur,
+                    value: 5.0,
+                });
+                prev = cur;
+            }
+        };
+
+        if target_entities >= 500 {
+            for c in 0..3 {
+                add_chain(&mut sk, -60.0 - (c as f64) * 8.0, 50);
+            }
+            for c in 0..20 {
+                add_chain(&mut sk, 40.0 + (c as f64) * 6.0, 10);
+            }
+        } else {
+            for c in 0..3 {
+                add_chain(&mut sk, -40.0 - (c as f64) * 8.0, 10);
+            }
+        }
+
+        let mut circ_idx = 0usize;
+        while sk.entities.len() + 2 <= target_entities {
+            let cx = -80.0 + ((circ_idx % 20) as f64) * 12.0;
+            let cy = -100.0 - ((circ_idx / 20) as f64) * 12.0;
+            let cid = sk.add_circle(cx, cy, 4.0, false);
+            if let Some(SketchEntity::Circle { center, .. }) =
+                sk.entities.iter().find(|e| e.id() == cid).cloned()
+            {
+                sk.set_point_fixed(center, true);
+            }
+            sk.add_constraint(SketchConstraint::Radius {
+                id: 0,
+                circle: cid,
+                value: 4.0,
+            });
+            circ_idx += 1;
+        }
+        while sk.entities.len() < target_entities {
+            sk.add_point(-150.0, 0.0, true);
+        }
+        assert_eq!(sk.entities.len(), target_entities);
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::UnderDefined);
+        assert_eq!(rep.degrees_of_freedom, 1);
+        (sk, p3)
+    }
+
+    fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+        let mut s = samples.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((s.len() as f64 - 1.0) * p)
+            .round()
+            .clamp(0.0, (s.len() - 1) as f64) as usize;
+        s[idx]
+    }
+
+    #[test]
+    fn cycle14_perf_idle_zero_solve_and_drag_100_1000_entities() {
+        use std::time::Instant;
+
+        for &n_ent in &[100usize, 1000usize] {
+            let (sk_bench, drag_pt) = build_bench_sketch(n_ent);
+            let n_constraints = sk_bench.constraints.len();
+            let mut doc = PartDocument::empty("Bench");
+            let fid = doc.push_feature(
+                "BenchSketch",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk_bench,
+                },
+            );
+            let mut state = SketchEditorState {
+                tool: SketchTool::SelectDrag,
+                ..Default::default()
+            };
+            let mesh = RenderMesh::default();
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+            // Warmup 5 frames (frame 1 populates cache with 1 solve; frames 2..5 hit cache with 0 solves)
+            for _ in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_sketch_canvas(
+                            &mut state,
+                            ui,
+                            &mut doc,
+                            Some(fid),
+                            None,
+                            &[],
+                            &mesh,
+                            &[],
+                            &[],
+                        );
+                    });
+                });
+            }
+            assert_eq!(state.solve_calls_total(), 1, "only 1 warmup solve expected");
+
+            // 120 idle frames -> MUST perform ZERO solves!
+            let solves_before_idle = state.solve_calls_total();
+            let hits_before_idle = state.cache_hits_total();
+            let mut idle_ms = Vec::with_capacity(120);
+            for _ in 0..120 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_sketch_canvas(
+                            &mut state,
+                            ui,
+                            &mut doc,
+                            Some(fid),
+                            None,
+                            &[],
+                            &mesh,
+                            &[],
+                            &[],
+                        );
+                    });
+                });
+                idle_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(
+                    state.last_frame_solve_calls(),
+                    0,
+                    "idle frame must execute 0 sk.solve() calls"
+                );
+            }
+            let idle_solves = state.solve_calls_total() - solves_before_idle;
+            let idle_hits = state.cache_hits_total() - hits_before_idle;
+            assert_eq!(idle_solves, 0, "120 idle frames must run 0 solves");
+            assert!(
+                idle_hits >= 120,
+                "cache hits must cover all 120 idle frames"
+            );
+
+            // 30 interactive drag frames -> MUST perform EXACTLY 1 solve per frame (30 total)!
+            let solves_before_drag = state.solve_calls_total();
+            let mut drag_ms = Vec::with_capacity(30);
+            for step in 0..30 {
+                let angle = (step as f64 + 1.0) * 0.05;
+                if let Some(node) = doc.feature_mut(fid) {
+                    if let FeatureKind::Sketch { sketch, .. } = &mut node.kind {
+                        let nx = 40.0 + 35.0 * angle.cos();
+                        let ny = 20.0 + 35.0 * angle.sin();
+                        sketch.set_point_coords(drag_pt, nx, ny);
+                    }
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui_sketch_canvas(
+                            &mut state,
+                            ui,
+                            &mut doc,
+                            Some(fid),
+                            None,
+                            &[],
+                            &mesh,
+                            &[],
+                            &[],
+                        );
+                    });
+                });
+                drag_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(
+                    state.last_frame_solve_calls(),
+                    1,
+                    "mutated drag frame must execute exactly 1 sk.solve() call"
+                );
+            }
+            let drag_solves = state.solve_calls_total() - solves_before_drag;
+            assert_eq!(
+                drag_solves, 30,
+                "30 drag frames must execute exactly 30 solves"
+            );
+
+            println!(
+                "CYCLE14_AFTER entities={n_ent} constraints={n_constraints} | idle120 p50={:.3}ms p95={:.3}ms ({idle_solves} solves / 120 frames = 0/frame) | drag30 p50={:.3}ms p95={:.3}ms ({drag_solves} solves / 30 frames = 1/frame)",
+                percentile_ms(&idle_ms, 0.50),
+                percentile_ms(&idle_ms, 0.95),
+                percentile_ms(&drag_ms, 0.50),
+                percentile_ms(&drag_ms, 0.95),
+            );
+        }
+    }
+
+    fn collect_painted_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn walk(s: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    acc.push((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk(c, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut acc);
+        }
+        acc
+    }
+
+    fn run_sketch_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        state: &mut SketchEditorState,
+        doc: &mut PartDocument,
+        fid: FeatureId,
+        mesh: &RenderMesh,
+    ) -> (bool, egui::FullOutput) {
+        let mut changed = false;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = ui_sketch_canvas(state, ui, doc, Some(fid), None, &[], mesh, &[], &[]);
+            });
+        });
+        (changed, out)
+    }
+
+    fn screen_raw(screen: Rect) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        }
+    }
+
+    fn click_raw(screen: Rect, pos: Pos2) -> egui::RawInput {
+        let mut raw = screen_raw(screen);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn key_raw(screen: Rect, key: egui::Key) -> egui::RawInput {
+        let mut raw = screen_raw(screen);
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn rect_width_from_doc(doc: &PartDocument, fid: FeatureId) -> f64 {
+        let node = doc.feature(fid).expect("sketch feature");
+        let FeatureKind::Sketch { sketch, .. } = &node.kind else {
+            panic!("expected sketch");
+        };
+        let p0 = sketch.point_coords(sketch.entities[0].id()).expect("p0");
+        let p1 = sketch.point_coords(sketch.entities[1].id()).expect("p1");
+        (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+    }
+
+    #[test]
+    fn cycle14_ui_multiframe_dim_text_edit_drag_escape_and_noop_single_undo() {
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Mm);
+        crate::ui::i18n::set_active_language(crate::ui::i18n::UiLanguage::De);
+
+        let mut doc = PartDocument::empty("TxRect");
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        sk.solve();
+        let fid = doc.push_feature(
+            "Skizze 1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let mut state = SketchEditorState::default();
+        let mesh = RenderMesh::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Frame 0: render to find D#5=40.000 mm chip
+        let (_, out0) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let texts0 = collect_painted_texts(&out0);
+        let chip_pos = texts0
+            .iter()
+            .find(|(t, _)| t.starts_with("D#5="))
+            .expect("D#5= chip must be rendered")
+            .1
+            .center();
+
+        // 1. Multi-frame typing 40 -> "5" -> "0" -> Enter = EXACTLY 1 Undo snapshot!
+        let _ = run_sketch_frame(
+            &ctx,
+            click_raw(screen, chip_pos),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(state.active_dim_edit.is_some());
+        // Focus frame (select-all)
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        for ch in ["5", "0"] {
+            let mut raw = screen_raw(screen);
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = run_sketch_frame(&ctx, raw, &mut state, &mut doc, fid, &mesh);
+            // Mid-typing: live sketch MUST stay untouched at 40 mm with 0 Undo entries!
+            assert!((rect_width_from_doc(&doc, fid) - 40.0).abs() < 1e-9);
+            assert_eq!(state.sketch_undo_stack.len(), 0);
+        }
+        let (committed, _) = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Enter),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(committed);
+        assert!((rect_width_from_doc(&doc, fid) - 50.0).abs() < 1e-9);
+        assert_eq!(state.sketch_undo_stack.len(), 1, "1 text edit = 1 Undo");
+
+        // Undo -> 40.0 mm, Redo -> 50.0 mm
+        {
+            let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(fid).unwrap().kind else {
+                panic!("sketch");
+            };
+            assert!(state.undo(sketch));
+        }
+        assert!((rect_width_from_doc(&doc, fid) - 40.0).abs() < 1e-9);
+        {
+            let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(fid).unwrap().kind else {
+                panic!("sketch");
+            };
+            assert!(state.redo(sketch));
+        }
+        assert!((rect_width_from_doc(&doc, fid) - 50.0).abs() < 1e-9);
+        // Return to 40.0 mm for next checks
+        {
+            let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(fid).unwrap().kind else {
+                panic!("sketch");
+            };
+            assert!(state.undo(sketch));
+        }
+        assert_eq!(state.sketch_undo_stack.len(), 0);
+
+        // 2. Escape during typing -> 0 Undo, exact 40.0 mm preserved
+        let (_, out_esc) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let pos_esc = collect_painted_texts(&out_esc)
+            .iter()
+            .find(|(t, _)| t.starts_with("D#5="))
+            .unwrap()
+            .1
+            .center();
+        let _ = run_sketch_frame(
+            &ctx,
+            click_raw(screen, pos_esc),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let mut raw_99 = screen_raw(screen);
+        raw_99.events.push(egui::Event::Text("99".into()));
+        let _ = run_sketch_frame(&ctx, raw_99, &mut state, &mut doc, fid, &mesh);
+        let _ = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Escape),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(state.active_dim_edit.is_none());
+        assert!((rect_width_from_doc(&doc, fid) - 40.0).abs() < 1e-9);
+        assert_eq!(state.sketch_undo_stack.len(), 0, "Escape must push 0 Undo");
+
+        // 3. No-op Enter & No-op Blur -> 0 Undo
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let (c1, _) = run_sketch_frame(
+            &ctx,
+            click_raw(screen, pos_esc),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        let opened_noop = state.active_dim_edit.is_some();
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let (c2, _) = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Enter),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(opened_noop, "clicking D#5= should open text edit");
+        assert_eq!(
+            state.sketch_undo_stack.len(),
+            0,
+            "No-op Enter must push 0 Undo (c1={c1}, c2={c2}, w={}, fb={:?})",
+            rect_width_from_doc(&doc, fid),
+            state.last_feedback
+        );
+
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let _ = run_sketch_frame(
+            &ctx,
+            click_raw(screen, pos_esc),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        // Click outside to blur
+        let _ = run_sketch_frame(
+            &ctx,
+            click_raw(screen, Pos2::new(900.0, 500.0)),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert_eq!(
+            state.sketch_undo_stack.len(),
+            0,
+            "No-op Blur must push 0 Undo"
+        );
+
+        // 4. Multi-frame drag on D#5= across 5 frames -> EXACTLY 1 coalesced Undo snapshot!
+        let (_, out_drag) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let drag_start = collect_painted_texts(&out_drag)
+            .iter()
+            .find(|(t, _)| t.starts_with("D#5="))
+            .unwrap()
+            .1
+            .center();
+        let mut raw_down = screen_raw(screen);
+        raw_down.events.push(egui::Event::PointerMoved(drag_start));
+        raw_down.events.push(egui::Event::PointerButton {
+            pos: drag_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, raw_down, &mut state, &mut doc, fid, &mesh);
+        for step in 1..=5 {
+            let mut raw_mv = screen_raw(screen);
+            raw_mv.events.push(egui::Event::PointerMoved(
+                drag_start + Vec2::new(step as f32 * 8.0, 0.0),
+            ));
+            let _ = run_sketch_frame(&ctx, raw_mv, &mut state, &mut doc, fid, &mesh);
+            assert_eq!(
+                state.sketch_undo_stack.len(),
+                0,
+                "mid-drag must NOT push Undo yet"
+            );
+        }
+        let mut raw_up = screen_raw(screen);
+        raw_up.events.push(egui::Event::PointerButton {
+            pos: drag_start + Vec2::new(40.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, raw_up, &mut state, &mut doc, fid, &mesh);
+        assert!(rect_width_from_doc(&doc, fid) > 40.5);
+        assert_eq!(
+            state.sketch_undo_stack.len(),
+            1,
+            "5-frame dimension drag must coalesce into EXACTLY 1 Undo snapshot"
+        );
+    }
+
+    #[test]
+    fn cycle14_ui_real_text_input_precision_unit_roundtrip_and_invalid_rejections() {
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Mm);
+        crate::ui::i18n::set_active_language(crate::ui::i18n::UiLanguage::De);
+
+        let mut doc = PartDocument::empty("MicroUI");
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        let circ = sk.add_circle(80.0, 10.0, 5.0, false);
+        if let Some(SketchEntity::Circle { center, .. }) =
+            sk.entities.iter().find(|e| e.id() == circ).cloned()
+        {
+            sk.set_point_fixed(center, true);
+        }
+        sk.add_constraint(SketchConstraint::Radius {
+            id: 0,
+            circle: circ,
+            value: 5.0,
+        });
+        sk.solve();
+        let fid = doc.push_feature(
+            "MicroSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let mut state = SketchEditorState::default();
+        let mesh = RenderMesh::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Helper to click a dimension chip by prefix, type text, press Enter, and return output
+        let type_into_chip = |ctx: &egui::Context,
+                              state: &mut SketchEditorState,
+                              doc: &mut PartDocument,
+                              prefix: &str,
+                              text: &str|
+         -> (bool, egui::FullOutput) {
+            let (_, out_find) = run_sketch_frame(ctx, screen_raw(screen), state, doc, fid, &mesh);
+            let pos = collect_painted_texts(&out_find)
+                .iter()
+                .find(|(t, _)| t.starts_with(prefix))
+                .unwrap_or_else(|| panic!("chip '{prefix}' not found"))
+                .1
+                .center();
+            let _ = run_sketch_frame(ctx, click_raw(screen, pos), state, doc, fid, &mesh);
+            let _ = run_sketch_frame(ctx, screen_raw(screen), state, doc, fid, &mesh);
+            let mut raw_txt = screen_raw(screen);
+            raw_txt.events.push(egui::Event::Text(text.to_string()));
+            let _ = run_sketch_frame(ctx, raw_txt, state, doc, fid, &mesh);
+            let (changed, _) = run_sketch_frame(
+                ctx,
+                key_raw(screen, egui::Key::Enter),
+                state,
+                doc,
+                fid,
+                &mesh,
+            );
+            // Settle frame to paint feedback banner
+            let (_, out_post) = run_sketch_frame(ctx, screen_raw(screen), state, doc, fid, &mesh);
+            (changed, out_post)
+        };
+
+        // 1. Real UI text entry of 0.02 mm width and 0.025 mm (+5 um = 0.005 mm step!)
+        let (ok_002, _) = type_into_chip(&ctx, &mut state, &mut doc, "D#5=", "0.02");
+        assert!(
+            ok_002,
+            "0.02 mm must be accepted without clamping to 0.1 mm"
+        );
+        assert!((rect_width_from_doc(&doc, fid) - 0.020).abs() < 1e-9);
+
+        let (ok_0025, _) = type_into_chip(&ctx, &mut state, &mut doc, "D#5=", "0.025");
+        assert!(ok_0025, "0.025 mm (+5 um step) must be accepted precisely");
+        assert!((rect_width_from_doc(&doc, fid) - 0.025).abs() < 1e-9);
+
+        // 2. Real UI text entry of Ø0.02 mm circle diameter (NOT clamped to 0.2 mm!)
+        let (ok_dia, _) = type_into_chip(&ctx, &mut state, &mut doc, "Ø#7=", "0.02");
+        assert!(
+            ok_dia,
+            "Ø0.02 mm must be accepted without clamping to 0.2 mm"
+        );
+        {
+            let FeatureKind::Sketch { sketch, .. } = &doc.feature(fid).unwrap().kind else {
+                panic!("sketch");
+            };
+            let r = sketch
+                .entities
+                .iter()
+                .find_map(|e| match *e {
+                    SketchEntity::Circle { id, radius, .. } if id == circ => Some(radius),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((r - 0.01).abs() < 1e-9, "Ø0.02 mm must store r=0.01 mm");
+        }
+
+        // 3. Inch unit system round-trip via real UI text input ("1.5" in -> 38.1 mm)
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Inch);
+        let (ok_in, _) = type_into_chip(&ctx, &mut state, &mut doc, "D#5=", "1.5");
+        assert!(ok_in);
+        assert!((rect_width_from_doc(&doc, fid) - 38.1).abs() < 1e-9);
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Mm);
+
+        // 4. Reject NaN, Inf, -5, 0, 0.0001 (< 1 um), 2000000 (> 1 km) via real UI text input!
+        let undo_before = state.sketch_undo_stack.len();
+        for bad_txt in ["NaN", "Inf", "-5", "0", "0.0001", "2000000"] {
+            let (changed, out_err) = type_into_chip(&ctx, &mut state, &mut doc, "D#5=", bad_txt);
+            assert!(!changed, "invalid text '{bad_txt}' must be rejected");
+            assert!((rect_width_from_doc(&doc, fid) - 38.1).abs() < 1e-9);
+            assert_eq!(state.sketch_undo_stack.len(), undo_before);
+            assert_eq!(
+                state.last_feedback.as_ref().map(|f| f.kind),
+                Some(SketchFeedbackKind::Error),
+                "rejection of '{bad_txt}' must surface explicit Error feedback"
+            );
+            let painted = collect_painted_texts(&out_err);
+            let fb_msg = &state.last_feedback.as_ref().unwrap().message;
+            assert!(
+                painted
+                    .iter()
+                    .any(|(t, _)| t.contains(&fb_msg[..fb_msg.len().min(18)])),
+                "error feedback for '{bad_txt}' must be painted in UI"
+            );
+            // Dismiss edit with Escape before next bad input
+            let _ = run_sketch_frame(
+                &ctx,
+                key_raw(screen, egui::Key::Escape),
+                &mut state,
+                &mut doc,
+                fid,
+                &mesh,
+            );
+        }
+    }
+
+    #[test]
+    fn cycle14_ui_contradictory_vs_redundant_reference_and_loaded_invalid_sketch() {
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Mm);
+        crate::ui::i18n::set_active_language(crate::ui::i18n::UiLanguage::De);
+
+        let mut doc = PartDocument::empty("ConflictUI");
+        let mut sk = Sketch2D::new();
+        let _ = sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        sk.solve();
+        let p0 = sk.entities[0].id();
+        let p1 = sk.entities[1].id();
+        let fid = doc.push_feature(
+            "Skizze 1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let mut state = SketchEditorState::default();
+        let mesh = RenderMesh::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // 1. Contradictory 60 mm Smart Dimension via real UI TextEdit + Enter -> rejected, conflict IDs shown!
+        state.dim_prompt = Some(crate::commands::sketch_cmd::SmartDimPrompt::new(
+            "Laenge Linie #5 (mm)".into(),
+            p0,
+            Some(p1),
+            false,
+            40.0,
+            3,
+        ));
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let mut raw_60 = screen_raw(screen);
+        raw_60.events.push(egui::Event::Text("60".into()));
+        let _ = run_sketch_frame(&ctx, raw_60, &mut state, &mut doc, fid, &mesh);
+        let (changed_60, _) = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Enter),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(
+            !changed_60,
+            "contradictory 60 mm must roll back fail-closed"
+        );
+        assert_eq!(state.sketch_undo_stack.len(), 0);
+        assert!((rect_width_from_doc(&doc, fid) - 40.0).abs() < 1e-9);
+        assert!(!state
+            .last_feedback
+            .as_ref()
+            .expect("conflict feedback")
+            .conflicting_constraints
+            .is_empty());
+
+        // Cancel prompt via Escape
+        let _ = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Escape),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(state.dim_prompt.is_none());
+
+        // 2. Consistent redundant 40 mm Smart Dimension -> OverDefined (NOT Inconsistent!), then click "#7 -> Referenzmass"!
+        state.dim_prompt = Some(crate::commands::sketch_cmd::SmartDimPrompt::new(
+            "Laenge Linie #5 (mm)".into(),
+            p0,
+            Some(p1),
+            false,
+            40.0,
+            3,
+        ));
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let (changed_40, _) = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Enter),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(
+            changed_40,
+            "consistent redundant 40 mm must commit as OverDefined"
+        );
+        let (_, out_over) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let texts_over = collect_painted_texts(&out_over);
+        let ref_btn = texts_over
+            .iter()
+            .find(|(t, _)| t.contains("-> Referenzmass"))
+            .expect("OverDefined banner must offer 1-click Reference conversion button")
+            .1
+            .center();
+        let (converted, _) = run_sketch_frame(
+            &ctx,
+            click_raw(screen, ref_btn),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(converted);
+        let (_, out_ref) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let texts_ref = collect_painted_texts(&out_ref);
+        assert!(
+            texts_ref.iter().any(|(t, _)| t.contains("Voll bestimmt")),
+            "converting redundant dimension to reference must restore FullyDefined"
+        );
+        assert!(
+            texts_ref.iter().any(|(t, _)| t.contains("[REF]")),
+            "reference dimension must be visibly badged [REF]"
+        );
+
+        // 3. Loaded invalid sketch displays conflict IDs without silently deleting any constraint
+        let mut bad_sk = Sketch2D::new();
+        let _ = bad_sk.add_constrained_rect(0.0, 0.0, 40.0, 20.0);
+        let bp0 = bad_sk.entities[0].id();
+        let bp1 = bad_sk.entities[1].id();
+        bad_sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: bp0,
+            b: bp1,
+            value: 60.0,
+        });
+        let orig_c_len = bad_sk.constraints.len();
+        let bad_fid = doc.push_feature(
+            "InvalidLoaded",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: bad_sk,
+            },
+        );
+        let mut bad_state = SketchEditorState::default();
+        let (_, out_bad) = run_sketch_frame(
+            &ctx,
+            screen_raw(screen),
+            &mut bad_state,
+            &mut doc,
+            bad_fid,
+            &mesh,
+        );
+        let bad_texts = collect_painted_texts(&out_bad);
+        assert!(
+            bad_texts
+                .iter()
+                .any(|(t, _)| t.contains("Widerspruechlich")),
+            "loaded invalid sketch must display Widerspruechlich status"
+        );
+        assert!(
+            bad_texts.iter().any(|(t, _)| t.contains("MUS")),
+            "loaded invalid sketch must display MUS conflict IDs"
+        );
+        if let FeatureKind::Sketch { sketch, .. } = &doc.feature(bad_fid).unwrap().kind {
+            assert_eq!(
+                sketch.constraints.len(),
+                orig_c_len,
+                "rendering an invalid sketch must NEVER silently delete constraints"
+            );
+        }
+    }
+
+    #[test]
+    fn cycle14_ui_canvas_drag_coalescing_escape_delete_undo_and_branch_flip_rollback() {
+        crate::ui::i18n::set_active_unit_system(crate::ui::i18n::UnitSystem::Mm);
+        crate::ui::i18n::set_active_language(crate::ui::i18n::UiLanguage::De);
+
+        // 1. Canvas drag coalescing on under-defined point + Escape rollback + FullyDefined drag No-op
+        let mut doc = PartDocument::empty("CanvasDrag");
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(40.0, 0.0, false);
+        let _l0 = sk.add_line(p0, p1, false);
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 40.0,
+        });
+        sk.solve();
+        let fid = doc.push_feature(
+            "DragSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let mut state = SketchEditorState {
+            tool: SketchTool::SelectDrag,
+            zoom: 3.4,
+            ..Default::default()
+        };
+        let mesh = RenderMesh::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        // Render once to compute exact canvas center/origin
+        let _ = run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        // Query painted canvas rect indirectly via origin: test pointer drag on p1=(40,0)
+        // Find canvas center by rendering and checking where (0,0) circle is painted:
+        let (_, out0) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let origin_scr = out0
+            .shapes
+            .iter()
+            .find_map(|cs| {
+                fn find_origin_circle(s: &egui::Shape) -> Option<Pos2> {
+                    match s {
+                        egui::Shape::Circle(c)
+                            if (c.radius - 4.5).abs() < 0.2 && c.stroke.color == HAINBUCH_RED =>
+                        {
+                            Some(c.center)
+                        }
+                        egui::Shape::Vec(v) => v.iter().find_map(find_origin_circle),
+                        _ => None,
+                    }
+                }
+                find_origin_circle(&cs.shape)
+            })
+            .expect("origin marker circle");
+        let p1_scr = Pos2::new(origin_scr.x + 40.0 * state.zoom, origin_scr.y);
+
+        // 1a. Multi-frame canvas drag across 5 frames -> EXACTLY 1 Undo snapshot!
+        let mut r_dn = screen_raw(screen);
+        r_dn.events.push(egui::Event::PointerMoved(p1_scr));
+        r_dn.events.push(egui::Event::PointerButton {
+            pos: p1_scr,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, r_dn, &mut state, &mut doc, fid, &mesh);
+        for step in 1..=5 {
+            let mut r_mv = screen_raw(screen);
+            r_mv.events.push(egui::Event::PointerMoved(
+                p1_scr + Vec2::new(0.0, -(step as f32) * 8.0),
+            ));
+            let _ = run_sketch_frame(&ctx, r_mv, &mut state, &mut doc, fid, &mesh);
+            assert_eq!(
+                state.sketch_undo_stack.len(),
+                0,
+                "mid canvas drag must not push Undo yet"
+            );
+        }
+        let mut r_up = screen_raw(screen);
+        r_up.events.push(egui::Event::PointerButton {
+            pos: p1_scr + Vec2::new(0.0, -40.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, r_up, &mut state, &mut doc, fid, &mesh);
+        assert_eq!(
+            state.sketch_undo_stack.len(),
+            1,
+            "5-frame canvas drag = 1 Undo"
+        );
+        let moved_y = match &doc.feature(fid).unwrap().kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.point_coords(p1).unwrap()[1],
+            _ => 0.0,
+        };
+        assert!(
+            moved_y > 1.0,
+            "dragged point should have moved upward along arc (y={moved_y})"
+        );
+
+        // Undo restores y == 0.0
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(fid).unwrap().kind {
+            assert!(state.undo(sketch));
+            assert!(sketch.point_coords(p1).unwrap()[1].abs() < 1e-6);
+        }
+
+        // 1b. Escape mid-drag restores exact pre-drag state with 0 Undo!
+        let mut r_dn2 = screen_raw(screen);
+        r_dn2.events.push(egui::Event::PointerMoved(p1_scr));
+        r_dn2.events.push(egui::Event::PointerButton {
+            pos: p1_scr,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, r_dn2, &mut state, &mut doc, fid, &mesh);
+        let mut r_mv2 = screen_raw(screen);
+        r_mv2
+            .events
+            .push(egui::Event::PointerMoved(p1_scr + Vec2::new(0.0, -30.0)));
+        let _ = run_sketch_frame(&ctx, r_mv2, &mut state, &mut doc, fid, &mesh);
+        let _ = run_sketch_frame(
+            &ctx,
+            key_raw(screen, egui::Key::Escape),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        let mut r_up2 = screen_raw(screen);
+        r_up2.events.push(egui::Event::PointerButton {
+            pos: p1_scr + Vec2::new(0.0, -30.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_sketch_frame(&ctx, r_up2, &mut state, &mut doc, fid, &mesh);
+        assert_eq!(
+            state.sketch_undo_stack.len(),
+            0,
+            "Escape mid-drag must push 0 Undo"
+        );
+        if let FeatureKind::Sketch { sketch, .. } = &doc.feature(fid).unwrap().kind {
+            assert!(sketch.point_coords(p1).unwrap()[1].abs() < 1e-6);
+        }
+
+        // 2. Constraint delete via UI '×' button + Undo restore
+        let (_, out_del) =
+            run_sketch_frame(&ctx, screen_raw(screen), &mut state, &mut doc, fid, &mesh);
+        let del_pos = collect_painted_texts(&out_del)
+            .iter()
+            .find(|(t, _)| t == "×")
+            .expect("constraint delete button")
+            .1
+            .center();
+        let (deleted, _) = run_sketch_frame(
+            &ctx,
+            click_raw(screen, del_pos),
+            &mut state,
+            &mut doc,
+            fid,
+            &mesh,
+        );
+        assert!(deleted);
+        if let FeatureKind::Sketch { sketch, .. } = &doc.feature(fid).unwrap().kind {
+            assert!(sketch.constraints.is_empty());
+        }
+        assert_eq!(state.sketch_undo_stack.len(), 1);
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(fid).unwrap().kind {
+            assert!(state.undo(sketch));
+            assert_eq!(
+                sketch.constraints.len(),
+                1,
+                "Undo must restore deleted constraint"
+            );
+        }
+
+        // 3. Branch-flip rollback under BranchPolicy::Preserve (triangle apex forced across base)
+        let mut sk_tri = Sketch2D::new();
+        let ta = sk_tri.add_point(0.0, 0.0, true);
+        let tb = sk_tri.add_point(20.0, 0.0, true);
+        let tc = sk_tri.add_point(10.0, 12.0, false);
+        let _ = sk_tri.add_line(ta, tb, false);
+        let _ = sk_tri.add_line(ta, tc, false);
+        let _ = sk_tri.add_line(tb, tc, false);
+        let _ = sk_tri.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: ta,
+            b: tc,
+            value: (10.0_f64).hypot(12.0),
+        });
+        let _ = sk_tri.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: tb,
+            b: tc,
+            value: (10.0_f64).hypot(12.0),
+        });
+        let vdist_cid = sk_tri.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: ta,
+            b: tc,
+            value: 12.0,
+        });
+        sk_tri.solve();
+        let orig_tri_fp = sk_tri.state_fingerprint();
+        let mut tri_ed = SketchEditorState {
+            branch_policy: hainbuch_sketch::BranchPolicy::Preserve,
+            ..Default::default()
+        };
+        // Attempt flipping apex from y=+12 to y=-12 under BranchPolicy::Preserve -> MUST roll back!
+        let tri_snap = sk_tri.clone();
+        let flipped = tri_ed.apply_dimension_edit_transactional(
+            &mut sk_tri,
+            vdist_cid,
+            -12.0,
+            Some(tri_snap),
+        );
+        assert!(
+            !flipped,
+            "forced mirror flip under BranchPolicy::Preserve must roll back fail-closed"
+        );
+        assert_eq!(sk_tri.state_fingerprint(), orig_tri_fp);
+        assert_eq!(tri_ed.sketch_undo_stack.len(), 0);
+        assert!(tri_ed.last_branch_flip_warning.is_some());
     }
 }

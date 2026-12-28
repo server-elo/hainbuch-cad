@@ -715,7 +715,7 @@ impl HainbuchCadApp {
         self.visual_diff = None;
         self.task_pane.reset_pdm_state();
         self.section.clear();
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.measure_picks.clear();
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
@@ -768,8 +768,86 @@ impl HainbuchCadApp {
         }
     }
 
+    /// Returns a human-readable summary of all active invalid-sketch diagnostics
+    /// (`SketchInconsistent`, `SketchNotConverged`, or `Severity::Error` on an active
+    /// `Sketch`/`SketchOnFace` feature) so downstream FEM, Evidence, 2D Drawing, and production
+    /// exports fail closed until the sketch is repaired.
+    pub(crate) fn active_invalid_sketch_gate_reason(&self) -> Option<String> {
+        let mut reasons: Vec<String> = Vec::new();
+        for d in &self.ctrl.diagnostics {
+            if d.severity != hainbuch_core::eval::Severity::Error {
+                continue;
+            }
+            let is_sketch_error = matches!(
+                d.code,
+                hainbuch_core::eval::DiagCode::SketchInconsistent
+                    | hainbuch_core::eval::DiagCode::SketchNotConverged
+            ) || self.ctrl.doc.feature(d.feature_id).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            });
+            if is_sketch_error {
+                reasons.push(format!("Skizze #{}: {}", d.feature_id, d.message));
+            }
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(" | "))
+        }
+    }
+
+    /// Returns an error summary for a specific sketch feature `sid` when it has any active
+    /// `Severity::Error` diagnostic (including solver conflict constraint IDs and residual details).
+    fn sketch_error_summary(&self, sid: FeatureId) -> Option<String> {
+        let msgs: Vec<String> = self
+            .ctrl
+            .diagnostics
+            .iter()
+            .filter(|d| d.feature_id == sid && d.severity == hainbuch_core::eval::Severity::Error)
+            .map(|d| d.message.clone())
+            .collect();
+        if msgs.is_empty() {
+            None
+        } else {
+            Some(msgs.join(" | "))
+        }
+    }
+
+    /// Unified fail-closed gate for production CAD exports (STEP, STL, IGES, BREP, OBJ, glTF,
+    /// 3MF, STEP AP242). Refuses export whenever no valid solid exists, geometry is stale, or any
+    /// active sketch is invalid (`Inconsistent`, `NotConverged`, or conflicting `OverDefined`).
+    pub(crate) fn export_production_cad_gate(&mut self, format_label: &str) -> Result<(), String> {
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg = format!(
+                "{format_label}-Export blockiert (fehlerhafte Skizze — keine Datei geschrieben): {reason}"
+            );
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        if self.ctrl.geometry_stale {
+            let msg = format!(
+                "{format_label}-Export blockiert (Geometrie veraltet/blockiert — keine Datei geschrieben)"
+            );
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        if self.ctrl.solid.is_none() {
+            let msg =
+                format!("{format_label}-Export blockiert: Kein gueltiger 3D-Koerper vorhanden");
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        Ok(())
+    }
+
     fn live_fem_binding(&mut self) -> Option<hainbuch_core::fem::FemModelBindingContext> {
-        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+        if self.ctrl.solid.is_none()
+            || self.ctrl.geometry_stale
+            || self.active_invalid_sketch_gate_reason().is_some()
+        {
             self.cached_fem_binding = None;
             return None;
         }
@@ -885,7 +963,10 @@ impl HainbuchCadApp {
         }
         fem_cfg.material = self.ctrl.doc.material;
         let build = self.build_live_rebuild_output();
-        if build.solid.is_none() || build.geometry_stale {
+        if build.solid.is_none()
+            || build.geometry_stale
+            || self.active_invalid_sketch_gate_reason().is_some()
+        {
             return;
         }
         let scenario = self.build_evidence_scenario();
@@ -940,10 +1021,11 @@ impl HainbuchCadApp {
     /// parameter/feature/material/load/BC/mesh-config/cancel mutation).
     fn sync_fem_and_evidence_freshness(&mut self) {
         self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
+        let invalid_sketch_reason = self.active_invalid_sketch_gate_reason();
         self.last_fem_sync_watermark = (
             self.ctrl.mesh_revision,
             self.ctrl.doc.material,
-            self.ctrl.geometry_stale,
+            self.ctrl.geometry_stale || invalid_sketch_reason.is_some(),
         );
         let live_pair = self.live_fem_identity();
         let live_binding = live_pair.as_ref().map(|(b, _)| b.clone());
@@ -993,13 +1075,18 @@ impl HainbuchCadApp {
             return;
         }
 
-        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale || invalid_sketch_reason.is_some()
+        {
             if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
                 graph.invalidate_nodes(&[hainbuch_core::evidence::NODE_GEOMETRY]);
                 let decision = graph.evaluate_release(&policy);
                 self.workspaces.optimize.release_decision = Some(decision);
                 self.workspaces.optimize.last_refresh_summary =
-                    Some("Geometrie fehlt/veraltet -> Evidence Graph Stale".into());
+                    Some(if let Some(ref reason) = invalid_sketch_reason {
+                        format!("Fehlerhafte Skizze ({reason}) -> Evidence Graph Stale")
+                    } else {
+                        "Geometrie fehlt/veraltet -> Evidence Graph Stale".into()
+                    });
             }
             self.workspaces.fem.clear_stress_overlay();
             return;
@@ -1085,6 +1172,11 @@ impl HainbuchCadApp {
     /// immutable composite [`FemWorkspaceIdentity`], and captured [`FemConfig`]. Fails closed
     /// without spawning a worker if no valid current 3D solid or live identity exists.
     fn submit_async_fem_analysis(&mut self) -> Result<u64, String> {
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg = format!("3D-FEM blockiert (fehlerhafte Skizze): {reason}");
+            self.status_toast = format!("FEM-Startfehler: {msg}");
+            return Err(msg);
+        }
         if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
             let msg = "Kein gueltiger aktueller 3D-Koerper fuer 3D-FEM vorhanden".to_string();
             self.status_toast = format!("FEM-Startfehler: {msg}");
@@ -1297,7 +1389,10 @@ impl HainbuchCadApp {
     pub(crate) fn live_drawing_identity(
         &self,
     ) -> Option<hainbuch_core::drawing::DrawingStateIdentity> {
-        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+        if self.ctrl.solid.is_none()
+            || self.ctrl.geometry_stale
+            || self.active_invalid_sketch_gate_reason().is_some()
+        {
             return None;
         }
         let cfg = self.effective_drawing_cfg_for_identity();
@@ -1351,6 +1446,11 @@ impl HainbuchCadApp {
     /// Submits a background OCCT HLR drawing generation job stamped with a monotonic
     /// `drawing_job_generation` token and the exact captured composite `DrawingStateIdentity`.
     pub(crate) fn submit_async_drawing_hlr(&mut self) -> Result<u64, String> {
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg = format!("2D-Zeichnung (HLR) blockiert (fehlerhafte Skizze): {reason}");
+            self.status_toast = format!("Async-HLR Fehler: {msg}");
+            return Err(msg);
+        }
         if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
             let msg = "Kein gueltiger aktueller 3D-Koerper fuer Async-HLR vorhanden".to_string();
             self.status_toast = format!("Async-HLR Fehler: {msg}");
@@ -1512,6 +1612,16 @@ impl HainbuchCadApp {
         self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
         self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
 
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg = format!(
+                "{}-Export blockiert (fehlerhafte Skizze — keine Datei geschrieben): {reason}",
+                format.label()
+            );
+            self.workspaces.drawing.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+
         let Some(mut live_id) = self.live_drawing_identity() else {
             let msg = format!(
                 "{}-Export blockiert: Kein gueltiger aktueller 3D-Koerper vorhanden",
@@ -1631,13 +1741,15 @@ impl HainbuchCadApp {
         self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
         self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
         let mut outcome = crate::workspaces::drawing::DrawingUiOutcome::default();
+        let effective_geom_stale =
+            self.ctrl.geometry_stale || self.active_invalid_sketch_gate_reason().is_some();
         egui::CentralPanel::default().show(ctx, |ui| {
             outcome = crate::workspaces::drawing::ui_drawing(
                 &mut self.workspaces.drawing,
                 ui,
                 &self.ctrl.doc,
                 self.ctrl.solid.as_ref(),
-                self.ctrl.geometry_stale,
+                effective_geom_stale,
                 &self.ctrl.mesh,
                 self.ctrl.mesh_revision,
                 &self.ctrl.mass_props,
@@ -1721,6 +1833,9 @@ impl HainbuchCadApp {
                 self.ctrl
                     .push_undo_snapshot_labeled(pre_snapshot, commit.undo_label);
                 self.ctrl.doc = commit.staged_doc;
+                if let Some(ref mut cmd) = self.pending_cmd {
+                    cmd.invalidate_for_external_change();
+                }
                 self.ctrl.rebuild();
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.sync_pmi_from_part_to_drawing();
@@ -1923,7 +2038,10 @@ impl HainbuchCadApp {
                 let _ = self.submit_async_fem_analysis();
             }
             FemAction::RunConvergence => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("FEM-Netzkonvergenz blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     match self.worker.submit_fem_convergence(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -1943,7 +2061,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunAdaptiveConvergence => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Adaptive FEM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     match self.worker.submit_fem_adaptive_convergence(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -1962,7 +2083,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunModal => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Modalanalyse blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     match self.worker.submit_fem_modal(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -1982,7 +2106,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunThermal => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Thermik-FEM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
                     match self.worker.submit_fem_thermal(
                         self.ctrl.doc.name.clone(),
@@ -2004,7 +2131,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunThermoMechanical => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Thermo-Mechanik blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
                     let alpha = self.ctrl.doc.material.thermal_expansion_per_k();
                     match self.worker.submit_fem_thermomechanical(
@@ -2030,7 +2160,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunElastoplastic => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Elastoplastizitaet blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     let et_mpa = self.ctrl.doc.material.youngs_modulus_mpa()
                         * self.workspaces.fem.tangent_modulus_ratio;
                     match self.worker.submit_fem_elastoplastic(
@@ -2055,7 +2188,9 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunNlgeom => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast = format!("NLGEOM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     match self.worker.submit_fem_nlgeom(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -2075,7 +2210,10 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunBuckling => {
-                if let Some(ref solid) = self.ctrl.solid {
+                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                    self.status_toast =
+                        format!("Beulanalyse blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Some(ref solid) = self.ctrl.solid {
                     match self.worker.submit_fem_buckling(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -2162,6 +2300,9 @@ impl HainbuchCadApp {
         res: hainbuch_core::optimizer::OptimizationActionResult,
     ) {
         if res.applied {
+            if let Some(ref mut cmd) = self.pending_cmd {
+                cmd.invalidate_for_external_change();
+            }
             self.ctrl
                 .push_undo_snapshot_labeled(pre_snap, format!("Optimierer: {}", res.action_name));
             self.ctrl.rebuild();
@@ -2477,12 +2618,14 @@ impl HainbuchCadApp {
             })
             .unwrap_or(false);
         if undone {
+            self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
             } else {
                 self.ctrl.dirty = true;
                 self.ctrl.rebuild();
             }
+            self.sync_fem_and_evidence_freshness();
             self.status_toast = "Skizzen-Schritt rueckgaengig (Ctrl+Z)".into();
         } else {
             self.status_toast =
@@ -2507,12 +2650,14 @@ impl HainbuchCadApp {
             })
             .unwrap_or(false);
         if redone {
+            self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
             } else {
                 self.ctrl.dirty = true;
                 self.ctrl.rebuild();
             }
+            self.sync_fem_and_evidence_freshness();
             self.status_toast = "Skizzen-Schritt wiederhergestellt (Ctrl+Y)".into();
         }
         redone
@@ -2533,12 +2678,14 @@ impl HainbuchCadApp {
             }
         }
         if done > 0 {
+            self.workspaces.sketch.invalidate_solve_cache();
             if self.ctrl.in_transaction() {
                 self.ctrl.mark_tx_modified_and_rebuild();
             } else {
                 self.ctrl.dirty = true;
                 self.ctrl.rebuild();
             }
+            self.sync_fem_and_evidence_freshness();
             self.status_toast = format!("{done} Skizzen-Schritt(e) rueckgaengig gemacht");
         }
         done
@@ -2550,7 +2697,7 @@ impl HainbuchCadApp {
         };
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.ctrl
             .begin_transaction(format!("Skizze bearbeiten: {name}"), Some(fid));
         self.workspaces
@@ -2568,19 +2715,62 @@ impl HainbuchCadApp {
 
     fn finish_active_sketch(&mut self) -> Option<FeatureId> {
         let sid = self.active_sketch_id.take()?;
+        let was_new = self.active_sketch_is_new;
         self.active_sketch_is_new = false;
+        let sketch_conflict_summary =
+            self.ctrl
+                .doc
+                .feature_mut(sid)
+                .and_then(|f| match &mut f.kind {
+                    FeatureKind::Sketch { sketch, .. }
+                    | FeatureKind::SketchOnFace { sketch, .. } => {
+                        self.workspaces.sketch.active_conflict_summary(sketch)
+                    }
+                    _ => None,
+                });
         self.workspaces.sketch.clear_history();
-        if self.ctrl.in_transaction() {
-            self.ctrl.commit_transaction();
+        self.workspaces.sketch.invalidate_solve_cache();
+        let committed_label = if self.ctrl.in_transaction() {
+            let is_noop_existing = !was_new
+                && self.ctrl.active_tx.as_ref().is_some_and(|tx| {
+                    !tx.modified
+                        || hainbuch_core::evidence::ContentHash::from_json(&self.ctrl.doc)
+                            == hainbuch_core::evidence::ContentHash::from_json(&tx.snapshot)
+                });
+            if is_noop_existing {
+                // Closing an existing sketch with zero net document delta (including edit -> local
+                // sketch Undo -> Finish) must push ZERO CAD Undo entries.
+                self.ctrl.rollback_transaction();
+                None
+            } else {
+                self.ctrl.commit_transaction()
+            }
         } else {
             self.ctrl.rebuild();
-        }
+            None
+        };
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        self.sync_pmi_from_part_to_drawing();
+        self.workspaces.optimize.force_resync();
+        self.sync_fem_and_evidence_freshness();
         self.center_mode = CenterMode::Viewport3D;
         self.ribbon_tab = RibbonTab::Features;
         self.tree_state.selected_feature = Some(sid);
-        self.status_toast = format!(
-            "Skizze #{sid} beendet - waehle jetzt 'Austragen' oder 'Schnitt' im Reiter Features"
-        );
+        if let Some(err_summary) = self
+            .sketch_error_summary(sid)
+            .or(sketch_conflict_summary)
+            .or_else(|| self.active_invalid_sketch_gate_reason())
+        {
+            self.status_toast = format!(
+                "WARNUNG: Skizze #{sid} beendet, aber fehlerhaft ({err_summary}) — FEM, 2D-Zeichnung & Export blockiert"
+            );
+        } else if committed_label.is_none() && !was_new {
+            self.status_toast = format!("Skizze #{sid} unveraendert geschlossen");
+        } else {
+            self.status_toast = format!(
+                "Skizze #{sid} beendet - waehle jetzt 'Austragen' oder 'Schnitt' im Reiter Features"
+            );
+        }
         Some(sid)
     }
 
@@ -2590,13 +2780,25 @@ impl HainbuchCadApp {
         };
         let was_new = self.active_sketch_is_new;
         self.active_sketch_is_new = false;
+        if let Some(f) = self.ctrl.doc.feature_mut(sid) {
+            if let FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } =
+                &mut f.kind
+            {
+                let _ = self.workspaces.sketch.cancel_pending_edits(sketch);
+            }
+        }
         self.workspaces.sketch.clear_history();
+        self.workspaces.sketch.invalidate_solve_cache();
         if self.ctrl.in_transaction() {
             self.ctrl.rollback_transaction();
         } else if was_new {
             let _ = self.ctrl.doc.delete_feature_checked(sid);
             self.ctrl.rebuild();
         }
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        self.sync_pmi_from_part_to_drawing();
+        self.workspaces.optimize.force_resync();
+        self.sync_fem_and_evidence_freshness();
         self.tree_state.selected_feature = None;
         self.center_mode = CenterMode::Viewport3D;
         self.status_toast = "Skizzenbearbeitung abgebrochen (Bauteil unveraendert)".into();
@@ -2628,15 +2830,48 @@ impl HainbuchCadApp {
         self.ctrl.refresh_provenance_hashes_after_visual_edit();
     }
 
+    /// Cancels and clears any active pending feature command when no `egui::Context` is available
+    /// (stopping its background preview worker immediately so no late stale job can survive).
+    fn cancel_pending_cmd_headless(&mut self) {
+        if let Some(mut cmd) = self.pending_cmd.take() {
+            cmd.invalidate_for_external_change();
+            cmd.cancel_preview();
+        }
+    }
+
     /// Cancels and clears any active pending feature command (stopping its background preview
     /// worker and wiping leaked On-Canvas gizmo inline-edit state).
     fn cancel_pending_cmd(&mut self, ctx: &egui::Context) {
         if let Some(mut cmd) = self.pending_cmd.take() {
+            cmd.invalidate_for_external_change();
             cmd.cancel_preview();
             for gizmo_kind in 0u8..8u8 {
                 let gizmo_id = format!("cad_active_gizmo_v4_{gizmo_kind}_{}", cmd.name);
                 crate::viewport::gizmos::clear_drag_gizmo_inline_state(ctx, &gizmo_id);
             }
+        }
+    }
+
+    /// Returns the 3D ghost preview mesh ONLY when the active `PendingFeatureCmd` preview is
+    /// strictly fresh for the live document/B-Rep/TNP identity (`current_preview_mesh_if_fresh`).
+    /// Stale, debouncing, computing, cancelled, or error previews NEVER return a ghost mesh.
+    pub(crate) fn viewport_ghost_preview(
+        &self,
+    ) -> (
+        Option<std::sync::Arc<hainbuch_kernel::RenderMesh>>,
+        u64,
+        [f32; 4],
+    ) {
+        match &self.pending_cmd {
+            Some(cmd) => match cmd.current_preview_mesh_if_fresh() {
+                Some(mesh) => (
+                    Some(std::sync::Arc::clone(mesh)),
+                    cmd.preview_revision,
+                    cmd.ghost_color(),
+                ),
+                None => (None, 0, [0.14, 0.72, 0.46, 0.42]),
+            },
+            None => (None, 0, [0.14, 0.72, 0.46, 0.42]),
         }
     }
 
@@ -2664,7 +2899,7 @@ impl HainbuchCadApp {
         self.camera.align_normal_to_frame(&plane.frame());
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.active_sketch_id = Some(id);
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
@@ -2720,7 +2955,7 @@ impl HainbuchCadApp {
         }
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.active_sketch_id = Some(id);
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
@@ -3016,7 +3251,7 @@ impl HainbuchCadApp {
         }
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.active_sketch_id = Some(id);
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
@@ -3052,7 +3287,7 @@ impl HainbuchCadApp {
             self.active_sketch_id = None;
             self.active_sketch_is_new = false;
         }
-        self.pending_cmd = None;
+        self.cancel_pending_cmd_headless();
         self.awaiting_sketch_plane = false;
         self.pending_sketch_tool = None;
         self.banner_hover_plane = None;
@@ -3221,6 +3456,9 @@ impl HainbuchCadApp {
 
         self.ctrl
             .push_undo_snapshot_labeled(pre_snapshot, format!("Skizzenebene aendern (#{fid})"));
+        if let Some(ref mut cmd) = self.pending_cmd {
+            cmd.invalidate_for_external_change();
+        }
         self.ctrl.rebuild();
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
@@ -3312,11 +3550,12 @@ impl HainbuchCadApp {
                 return;
             }
         };
-        cmd.update_preview_if_needed(
+        cmd.update_preview_if_needed_with_tnp(
             &self.ctrl.doc,
             &self.ctrl.resolved_planes,
             self.ctrl.solid.as_ref(),
             Some(&self.ctrl.mesh),
+            Some(&self.ctrl.tnp_registry),
         );
         self.status_toast = match cmd.hole_pick_stage {
             Some(HolePickStage::SelectFace) => {
@@ -3341,6 +3580,7 @@ impl HainbuchCadApp {
         if self.panels.unified_left_tabs {
             self.panels.select_left_tab(LeftManagerTab::PropertyManager);
         }
+        self.cancel_pending_cmd_headless();
         self.pending_cmd = Some(cmd);
     }
 
@@ -3360,6 +3600,10 @@ impl HainbuchCadApp {
             Ok(fid) => {
                 self.tree_state.selected_feature = Some(fid);
                 self.featureworks_report = None;
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.sync_pmi_from_part_to_drawing();
+                self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
                 if is_deep_heal {
                     if let Some(ref hr) = self.ctrl.last_heal_report {
                         self.status_toast = format!(
@@ -3401,7 +3645,7 @@ impl HainbuchCadApp {
             if is_planar_selected {
                 self.create_sketch_on_face_id(primary_f);
             } else {
-                self.pending_cmd = None;
+                self.cancel_pending_cmd_headless();
                 self.center_mode = CenterMode::Viewport3D;
                 self.ribbon_tab = RibbonTab::Sketch;
                 self.awaiting_sketch_plane = true;
@@ -3503,8 +3747,13 @@ impl HainbuchCadApp {
                 if let Some(&last_id) = fids.last() {
                     self.tree_state.selected_feature = Some(last_id);
                 }
+                self.cancel_pending_cmd_headless();
                 self.ctrl.rebuild();
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.featureworks_report = None;
+                self.sync_pmi_from_part_to_drawing();
+                self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
                 self.status_toast = format!(
                     "Norm-Baustein '{item_id}' eingefuegt ({} Feature(s))",
                     fids.len()
@@ -3870,11 +4119,7 @@ impl HainbuchCadApp {
         p: &std::path::Path,
         allow_lossy: bool,
     ) -> Result<hainbuch_core::drawing::StepPmiExportReport, String> {
-        if self.ctrl.solid.is_none() {
-            let msg = "Kein gueltiger 3D-Koerper fuer STEP-AP242-Export vorhanden".to_string();
-            self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {msg}");
-            return Err(msg);
-        }
+        self.export_production_cad_gate("STEP AP242")?;
         self.ctrl
             .doc
             .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
@@ -4075,7 +4320,7 @@ impl HainbuchCadApp {
         }
     }
 
-    fn handle_property_action(&mut self, prop_act: PropertyAction) {
+    fn handle_property_action(&mut self, ctx: &egui::Context, prop_act: PropertyAction) {
         match prop_act {
             PropertyAction::None => {}
             PropertyAction::CommitPendingFeature => {
@@ -4085,7 +4330,7 @@ impl HainbuchCadApp {
                 }
             }
             PropertyAction::CancelPendingFeature => {
-                self.pending_cmd = None;
+                self.cancel_pending_cmd(ctx);
                 if self.panels.unified_left_tabs {
                     self.panels.active_left_tab = LeftManagerTab::FeatureManager;
                 }
@@ -4371,6 +4616,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportStep => {
+                if self.export_production_cad_gate("STEP").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4414,6 +4662,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportStl => {
+                if self.export_production_cad_gate("STL").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4428,6 +4679,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportIges => {
+                if self.export_production_cad_gate("IGES").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4442,6 +4696,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportBrep => {
+                if self.export_production_cad_gate("BREP").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4456,6 +4713,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportObj => {
+                if self.export_production_cad_gate("OBJ").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4470,6 +4730,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportGltf => {
+                if self.export_production_cad_gate("glTF").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4486,6 +4749,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::Export3mf => {
+                if self.export_production_cad_gate("3MF").is_err() {
+                    return;
+                }
                 if let (Some(solid), Some(p)) = (
                     &self.ctrl.solid,
                     rfd::FileDialog::new()
@@ -4512,6 +4778,9 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportStepAp242 => {
+                if self.export_production_cad_gate("STEP AP242").is_err() {
+                    return;
+                }
                 if self.ctrl.solid.is_some() {
                     if let Some(p) = rfd::FileDialog::new()
                         .set_file_name(format!("{}_ap242.step", self.ctrl.doc.name))
@@ -4807,7 +5076,10 @@ impl HainbuchCadApp {
             RibbonAction::Rebuild => {
                 self.cancel_pending_cmd(ctx);
                 self.ctrl.rebuild();
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.featureworks_report = None;
+                self.sync_pmi_from_part_to_drawing();
+                self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
                 self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
             }
@@ -4880,11 +5152,12 @@ impl HainbuchCadApp {
 
         // Update live Ghost Preview asynchronously on background worker (never blocks 60 FPS UI!)
         if let Some(ref mut cmd) = self.pending_cmd {
-            let async_active = cmd.poll_or_dispatch_async_preview(
+            let async_active = cmd.poll_or_dispatch_async_preview_with_tnp(
                 &self.ctrl.doc,
                 &self.ctrl.resolved_planes,
                 self.ctrl.solid.as_ref(),
                 Some(&self.ctrl.mesh),
+                Some(&self.ctrl.tnp_registry),
             );
             if async_active {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -5474,11 +5747,12 @@ impl HainbuchCadApp {
                                             if let Some(ref mut cmd) = self.pending_cmd {
                                                 match cmd.place_hole_point(wpt, alt_mod) {
                                                     Ok((ux, vy)) => {
-                                                        cmd.update_preview_if_needed(
+                                                        cmd.update_preview_if_needed_with_tnp(
                                                             &self.ctrl.doc,
                                                             &self.ctrl.resolved_planes,
                                                             self.ctrl.solid.as_ref(),
                                                             Some(&self.ctrl.mesh),
+                                                            Some(&self.ctrl.tnp_registry),
                                                         );
                                                         let unit =
                                                             crate::ui::i18n::active_unit_system();
@@ -5956,12 +6230,13 @@ impl HainbuchCadApp {
                             }),
                             visible: true,
                         };
-                        cmd.preview_dirty = true;
-                        cmd.update_preview_if_needed(
+                        cmd.mark_dirty();
+                        cmd.update_preview_if_needed_with_tnp(
                             &self.ctrl.doc,
                             &self.ctrl.resolved_planes,
                             self.ctrl.solid.as_ref(),
                             Some(&self.ctrl.mesh),
+                            Some(&self.ctrl.tnp_registry),
                         );
                     }
                 }
@@ -5987,12 +6262,13 @@ impl HainbuchCadApp {
                             }),
                             visible: true,
                         };
-                        cmd.preview_dirty = true;
-                        cmd.update_preview_if_needed(
+                        cmd.mark_dirty();
+                        cmd.update_preview_if_needed_with_tnp(
                             &self.ctrl.doc,
                             &self.ctrl.resolved_planes,
                             self.ctrl.solid.as_ref(),
                             Some(&self.ctrl.mesh),
+                            Some(&self.ctrl.tnp_registry),
                         );
                     }
                 }
@@ -6037,7 +6313,7 @@ impl HainbuchCadApp {
                     });
                 }
                 if let Some(ref cmd) = self.pending_cmd {
-                    if let Some(pf) = cmd.cached_ref_plane_frame() {
+                    if let Some(pf) = cmd.current_ref_plane_frame_if_fresh() {
                         plane_items.push(PlaneRenderItem {
                             frame: pf,
                             color: [0.96, 0.62, 0.04],
@@ -6050,24 +6326,11 @@ impl HainbuchCadApp {
                 let render_planes = !plane_items.is_empty();
 
                 // Render 3D scene + dynamic planes + live Ghost Preview via native wgpu callback
+                // STRICT: only strictly fresh preview meshes (`current_preview_mesh_if_fresh`) are
+                // rendered as 3D ghosts; stale/debouncing/computing ghosts are never shown as current.
                 let aspect = rect.width() / rect.height().max(1.0);
                 let view_proj = self.camera.view_proj(aspect);
-                let (ghost_mesh, ghost_rev, ghost_color) = match &self.pending_cmd {
-                    Some(cmd)
-                        if cmd.preview_enabled
-                            && !matches!(
-                                cmd.hole_pick_stage,
-                                Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
-                            ) =>
-                    {
-                        (
-                            cmd.preview_mesh.clone(),
-                            cmd.preview_revision,
-                            cmd.ghost_color(),
-                        )
-                    }
-                    _ => (None, 0, [0.14, 0.72, 0.46, 0.42]),
-                };
+                let (ghost_mesh, ghost_rev, ghost_color) = self.viewport_ghost_preview();
                 if self.visual_diff.is_some()
                     && self.visual_diff_mesh_rev != self.ctrl.mesh_revision
                 {
@@ -6599,7 +6862,7 @@ impl HainbuchCadApp {
                                         | FeatureKind::ExtrudeCut { depth_mm, .. } => {
                                             *depth_mm =
                                                 clean_val(*depth_mm + delta_mm).clamp(0.1, 2000.0);
-                                            cmd.preview_dirty = true;
+                                            cmd.mark_dirty();
                                         }
                                         _ => {}
                                     }
@@ -6616,12 +6879,12 @@ impl HainbuchCadApp {
                                                 *offset_mm = clean_val(*offset_mm + delta_mm)
                                                     .clamp(-2000.0, 2000.0);
                                                 plane.offset_mm = *offset_mm;
-                                                cmd.preview_dirty = true;
+                                                cmd.mark_dirty();
                                             }
                                             Some(RefPlaneDef::ParallelToFace { offset_mm, .. }) => {
                                                 *offset_mm = clean_val(*offset_mm + delta_mm)
                                                     .clamp(-2000.0, 2000.0);
-                                                cmd.preview_dirty = true;
+                                                cmd.mark_dirty();
                                             }
                                             _ => {}
                                         }
@@ -6638,7 +6901,7 @@ impl HainbuchCadApp {
                                     if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
                                         *offset_mm =
                                             clean_val(*offset_mm + delta_mm).clamp(-500.0, 500.0);
-                                        cmd.preview_dirty = true;
+                                        cmd.mark_dirty();
                                     }
                                 }
                             }
@@ -6647,7 +6910,7 @@ impl HainbuchCadApp {
                                     if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
                                         *radius_mm =
                                             clean_val(*radius_mm + delta_mm).clamp(0.01, 250.0);
-                                        cmd.preview_dirty = true;
+                                        cmd.mark_dirty();
                                     }
                                 }
                             }
@@ -6657,7 +6920,7 @@ impl HainbuchCadApp {
                                     {
                                         *distance_mm =
                                             clean_val(*distance_mm + delta_mm).clamp(0.01, 250.0);
-                                        cmd.preview_dirty = true;
+                                        cmd.mark_dirty();
                                     }
                                 }
                             }
@@ -6668,7 +6931,7 @@ impl HainbuchCadApp {
                                     {
                                         *dist1_mm =
                                             clean_val(*dist1_mm + delta_mm).clamp(0.01, 250.0);
-                                        cmd.preview_dirty = true;
+                                        cmd.mark_dirty();
                                     }
                                 }
                             }
@@ -6677,7 +6940,7 @@ impl HainbuchCadApp {
                                     if let FeatureKind::Shell { thickness_mm, .. } = &mut cmd.kind {
                                         *thickness_mm =
                                             clean_val(*thickness_mm + delta_mm).clamp(0.05, 250.0);
-                                        cmd.preview_dirty = true;
+                                        cmd.mark_dirty();
                                     }
                                 }
                             }
@@ -6763,17 +7026,21 @@ impl HainbuchCadApp {
                             match triad_mode {
                                 0 => {
                                     if let Some(ref mut cmd) = self.pending_cmd {
+                                        let mut updated_pos: Option<[f64; 3]> = None;
                                         if let FeatureKind::RefPoint { position } = &mut cmd.kind {
                                             position[0] += d.x as f64;
                                             position[1] += d.y as f64;
                                             position[2] += d.z as f64;
-                                            cmd.preview_dirty = true;
+                                            updated_pos = Some(*position);
+                                        }
+                                        if let Some(pos) = updated_pos {
+                                            cmd.mark_dirty();
                                             self.status_toast = format!(
                                                 "Ref-Punkt Triade {}: ({}, {}, {}) (Raster {})",
                                                 delta.axis.short_label(),
-                                                gizmo_unit.format_length(position[0]),
-                                                gizmo_unit.format_length(position[1]),
-                                                gizmo_unit.format_length(position[2]),
+                                                gizmo_unit.format_length(pos[0]),
+                                                gizmo_unit.format_length(pos[1]),
+                                                gizmo_unit.format_length(pos[2]),
                                                 gizmo_unit.format_length(delta.snap_step_mm)
                                             );
                                         }
@@ -6818,16 +7085,21 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Async 3D preview computing pill (rendered regardless of active drag gizmo or tool)
-                let preview_busy = self
-                    .pending_cmd
-                    .as_ref()
-                    .is_some_and(PendingFeatureCmd::is_preview_computing);
-                if preview_busy {
+                // Async / stale 3D preview status pill (clearly indicates computing or pending/stale
+                // state whenever a ghost preview is not strictly fresh — never presenting an old
+                // ghost as current).
+                let preview_pill = self.pending_cmd.as_ref().and_then(|cmd| {
+                    if cmd.preview_is_stale_or_computing() {
+                        Some((cmd.is_preview_computing(), cmd.preview_status_summary()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((preview_busy, status_summary)) = preview_pill {
                     let mut cancel_preview_clicked = false;
                     egui::Area::new(egui::Id::new("async_preview_busy_pill"))
                         .order(egui::Order::Foreground)
-                        .fixed_pos(egui::pos2(rect.center().x - 115.0, rect.top() + 44.0))
+                        .fixed_pos(egui::pos2(rect.center().x - 135.0, rect.top() + 44.0))
                         .constrain_to(rect)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::new()
@@ -6837,9 +7109,11 @@ impl HainbuchCadApp {
                                 .inner_margin(egui::Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spinner();
+                                        if preview_busy {
+                                            ui.spinner();
+                                        }
                                         ui.label(
-                                            egui::RichText::new("3D-Vorschau rechnet...")
+                                            egui::RichText::new(status_summary)
                                                 .small()
                                                 .strong()
                                                 .color(tk_vp.text_primary),
@@ -6859,35 +7133,42 @@ impl HainbuchCadApp {
                 }
 
                 // Visual 3D On-Canvas Error Recovery Callout (anchored directly to failing edge/face;
-                // rendered outside the gizmo_spec/Select branch so it stays visible during live edits)
+                // rendered outside the gizmo_spec/Select branch so it stays visible during live edits,
+                // gated on non-stale preview state so superseded failure callouts never linger)
                 let active_callout: Option<(
                     Option<FeatureId>,
                     hainbuch_core::failure::GeometryFit,
                     Option<hainbuch_core::failure::RepairProvenance>,
                     ViewportErrorCallout,
                 )> = if let Some(ref cmd) = self.pending_cmd {
-                    cmd.preview_failure_report.as_ref().and_then(|rep| {
-                        let fit = rep.fit?;
-                        let anchor = self.anchor_for_geometry_fit(&fit)?;
-                        let repair_button_label = fit.suggested_repair_value().map(|v| {
-                            format!(
-                                "Uebernehmen ({} {})",
-                                hainbuch_core::failure::GeometryFit::format_size_value(v),
-                                fit.measure.unit()
-                            )
-                        });
-                        Some((
-                            None,
-                            fit,
-                            rep.provenance.clone(),
-                            ViewportErrorCallout {
-                                anchor_world: anchor,
-                                title: format!("Geometrie-Grenze: {}", rep.code.call),
-                                detail: fit.format_bound_de(),
-                                repair_button_label,
-                            },
-                        ))
-                    })
+                    let failure_is_fresh = cmd.is_preview_current()
+                        || (!cmd.preview_is_stale_or_computing() && cmd.preview_error.is_some());
+                    if failure_is_fresh {
+                        cmd.preview_failure_report.as_ref().and_then(|rep| {
+                            let fit = rep.fit?;
+                            let anchor = self.anchor_for_geometry_fit(&fit)?;
+                            let repair_button_label = fit.suggested_repair_value().map(|v| {
+                                format!(
+                                    "Uebernehmen ({} {})",
+                                    hainbuch_core::failure::GeometryFit::format_size_value(v),
+                                    fit.measure.unit()
+                                )
+                            });
+                            Some((
+                                None,
+                                fit,
+                                rep.provenance.clone(),
+                                ViewportErrorCallout {
+                                    anchor_world: anchor,
+                                    title: format!("Geometrie-Grenze: {}", rep.code.call),
+                                    detail: fit.format_bound_de(),
+                                    repair_button_label,
+                                },
+                            ))
+                        })
+                    } else {
+                        None
+                    }
                 } else if let Some(sel_fid) = self.tree_state.selected_feature {
                     self.ctrl
                         .diagnostics
@@ -6967,7 +7248,7 @@ impl HainbuchCadApp {
                                 Ok(summary) => {
                                     cmd.preview_failure_report = None;
                                     cmd.preview_error = None;
-                                    cmd.preview_dirty = true;
+                                    cmd.mark_dirty();
                                     self.status_toast = format!("Vorschau angepasst: {summary}");
                                 }
                                 Err(err) => {
@@ -7895,7 +8176,7 @@ impl HainbuchCadApp {
                 } else if hole_banner_commit {
                     self.commit_pending_feature();
                 } else if hole_banner_cancel {
-                    self.pending_cmd = None;
+                    self.cancel_pending_cmd(ctx);
                     self.status_toast = "Bohrungsassistent abgebrochen".into();
                 }
 
@@ -8268,8 +8549,13 @@ impl HainbuchCadApp {
                         self.tree_state.selected_feature = None;
                     }
                 }
+                self.cancel_pending_cmd_headless();
                 self.ctrl.rebuild();
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                 self.featureworks_report = None;
+                self.sync_pmi_from_part_to_drawing();
+                self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
                 self.status_toast = if deleted.len() == 1 && errors.is_empty() {
                     format!("Feature #{} geloescht", deleted[0])
                 } else if errors.is_empty() {
@@ -8694,6 +8980,34 @@ impl HainbuchCadApp {
             }
         }
     }
+
+    fn show_invalid_sketch_banner(&mut self, ctx: &egui::Context) {
+        if self.center_mode == CenterMode::Sketch2D {
+            return;
+        }
+        let Some(reason) = self.active_invalid_sketch_gate_reason() else {
+            return;
+        };
+        let accent = HAINBUCH_RED;
+        let bg = Color32::from_rgb(254, 236, 236);
+        let banner_frame = egui::Frame::NONE
+            .fill(bg)
+            .stroke(Stroke::new(1.5_f32, accent))
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        egui::TopBottomPanel::top("invalid_sketch_downstream_gate_banner_v1")
+            .frame(banner_frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "[Skizzen-Fehler — FEM / 2D-Zeichnung / Export blockiert] {reason}"
+                        ))
+                        .strong()
+                        .color(accent),
+                    );
+                });
+            });
+    }
 }
 
 impl eframe::App for HainbuchCadApp {
@@ -9049,6 +9363,8 @@ impl eframe::App for HainbuchCadApp {
 
         // 2b. Visible file/project crash-recovery / integrity-rejection banner (never silently hidden)
         self.show_project_open_notice_banner(ctx);
+        // 2c. Visible invalid-sketch downstream gate banner (blocks FEM / 2D Drawing / Export)
+        self.show_invalid_sketch_banner(ctx);
 
         // Auto-switch unified left Manager tab when pending_cmd transitions None <-> Some
         let pending_now = self.pending_cmd.is_some();
@@ -9075,7 +9391,7 @@ impl eframe::App for HainbuchCadApp {
                 &mut self.dimxpert,
             );
             self.handle_tree_action(mgr_out.tree_action);
-            self.handle_property_action(mgr_out.prop_action);
+            self.handle_property_action(ctx, mgr_out.prop_action);
             match mgr_out.config_action {
                 ConfigManagerAction::None => {}
                 ConfigManagerAction::Activated(name) => {
@@ -9342,7 +9658,7 @@ impl eframe::App for HainbuchCadApp {
                 &mut self.section,
                 &mut self.panels.show_property_manager,
             );
-            self.handle_property_action(prop_act);
+            self.handle_property_action(ctx, prop_act);
         }
 
         // 5. Center Workspace / 3D Viewport
@@ -9370,6 +9686,7 @@ impl eframe::App for HainbuchCadApp {
                         self.ctrl.dirty = true;
                         self.ctrl.rebuild();
                     }
+                    self.sync_fem_and_evidence_freshness();
                 }
             }
             CenterMode::Parameters => {
@@ -9662,10 +9979,12 @@ impl eframe::App for HainbuchCadApp {
 
         // Guarantee FEM freshness & Evidence Graph sync after ANY document/material/feature edit
         // from any panel, dialog, gizmo, sketch, or repair path on this frame.
+        let effective_geom_stale =
+            self.ctrl.geometry_stale || self.active_invalid_sketch_gate_reason().is_some();
         let current_watermark = (
             self.ctrl.mesh_revision,
             self.ctrl.doc.material,
-            self.ctrl.geometry_stale,
+            effective_geom_stale,
         );
         if current_watermark != self.last_fem_sync_watermark {
             self.sync_fem_and_evidence_freshness();
@@ -15204,6 +15523,1547 @@ mod tests {
                 "{label}: active assembly must remain intact on failed open"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Helper: builds a fully-defined 40x20 mm rectangle sketch (0 DOF) anchored at (0,0) and
+    /// returns `(sketch, width_constraint_id, bottom_p1, bottom_p2)` for Cycle 14 integration tests.
+    fn c14_make_40x20_rect_sketch() -> (Sketch2D, u32, u32, u32) {
+        use hainbuch_sketch::SketchConstraint;
+
+        let mut sk = Sketch2D::new();
+        let p1 = sk.add_point(0.0, 0.0, false);
+        let p2 = sk.add_point(40.0, 0.0, false);
+        let p3 = sk.add_point(40.0, 20.0, false);
+        let p4 = sk.add_point(0.0, 20.0, false);
+        sk.add_line(p1, p2, false);
+        sk.add_line(p2, p3, false);
+        sk.add_line(p3, p4, false);
+        sk.add_line(p4, p1, false);
+        sk.add_constraint(SketchConstraint::Fixed {
+            id: 0,
+            point: p1,
+            x: 0.0,
+            y: 0.0,
+        });
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p1,
+            b: p2,
+        });
+        sk.add_constraint(SketchConstraint::Vertical {
+            id: 0,
+            a: p2,
+            b: p3,
+        });
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p3,
+            b: p4,
+        });
+        sk.add_constraint(SketchConstraint::Vertical {
+            id: 0,
+            a: p4,
+            b: p1,
+        });
+        let width_cid = sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 40.0,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p2,
+            b: p3,
+            value: 20.0,
+        });
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert_eq!(rep.degrees_of_freedom, 0);
+        (sk, width_cid, p1, p2)
+    }
+
+    #[test]
+    fn c14_app_sketch_finish_atomic_undo_noop_cancel_and_invalid_sketch_downstream_gate() {
+        use crate::workspaces::optimize::EvidencePolicyChoice;
+        use hainbuch_core::drawing::{DrawingExportFormat, DrawingExportPolicy};
+        use hainbuch_core::evidence::{EvidenceStatus, NODE_GEOMETRY, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+        use hainbuch_sketch::SketchConstraint;
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c14_app_sketch_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // Build 40x20x10 mm box = 8,000.0 mm^3
+        let (sk_rect, width_cid, p1, p2) = c14_make_40x20_rect_sketch();
+        let mut doc = PartDocument::empty("C14_SketchGateBox");
+        let sk1_id = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_rect,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(app.active_invalid_sketch_gate_reason().is_none());
+
+        // 1. Open existing sketch -> NO changes (No-op) -> Finish => ZERO CAD Undo entries!
+        app.open_existing_sketch_for_edit(sk1_id);
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            0,
+            "No-op sketch open + finish must push ZERO CAD Undo entries"
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+
+        // 2. Open existing sketch -> edit -> local Sketch Undo back to original -> Finish => ZERO CAD Undo entries!
+        app.open_existing_sketch_for_edit(sk1_id);
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            let before = sketch.clone();
+            assert!(sketch.set_constraint_value(width_cid, 55.0));
+            let _ = sketch.solve();
+            app.workspaces.sketch.push_undo_snapshot(before);
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        assert!((app.ctrl.mass_props.volume_mm3 - 11_000.0).abs() < 1e-2);
+        assert!(app.undo_active_sketch());
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            0,
+            "Edit + local sketch Undo back to identical state + Finish must push ZERO CAD Undo entries"
+        );
+
+        // 3. Open existing sketch -> make edits -> Cancel => rolls back with ZERO CAD Undo entries & unchanged 8,000 mm^3!
+        app.open_existing_sketch_for_edit(sk1_id);
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            let before = sketch.clone();
+            assert!(sketch.set_constraint_value(width_cid, 65.0));
+            let _ = sketch.solve();
+            app.workspaces.sketch.push_undo_snapshot(before);
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        assert!((app.ctrl.mass_props.volume_mm3 - 13_000.0).abs() < 1e-2);
+        app.handle_ribbon_action(&ctx, RibbonAction::CancelActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            0,
+            "CancelActiveSketch must push ZERO CAD Undo entries"
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2,
+            "CancelActiveSketch must restore exact 8,000 mm^3 volume"
+        );
+
+        // 4. Open existing sketch -> edit width 40 -> 50 mm -> Finish => EXACTLY ONE atomic CAD Undo/Redo step!
+        app.open_existing_sketch_for_edit(sk1_id);
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            let before = sketch.clone();
+            assert!(sketch.set_constraint_value(width_cid, 50.0));
+            let rep = sketch.solve();
+            assert_eq!(rep.status, SolveStatus::FullyDefined);
+            app.workspaces.sketch.push_undo_snapshot(before);
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            1,
+            "Sketch edit 40 -> 50 mm + Finish must push EXACTLY ONE atomic CAD Undo step"
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - 10_000.0).abs() < 1e-2);
+
+        // 1 CAD Undo restores BOTH sketch (40 mm) AND B-Rep (8,000 mm^3)!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert_eq!(app.ctrl.redo_labels.len(), 1);
+
+        // 1 CAD Redo restores BOTH sketch (50 mm) AND B-Rep (10,000 mm^3)!
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.mass_props.volume_mm3 - 10_000.0).abs() < 1e-2);
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+
+        // 5. Establish valid FEM + Evidence Graph + 2D Drawing on the valid 50x20x10 mm box first
+        app.workspaces.fem.fem_cfg = FemConfig {
+            grid_resolution: 5,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -2500.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.fem_job_generation = 1;
+        let (_, live_fem_id) = app.live_fem_identity().expect("valid live fem identity");
+        let fem_snap = app.ctrl.capture_fem_snapshot().expect("fem snapshot");
+        let fem_res = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &fem_snap,
+            &app.workspaces.fem.fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("voxel fem solve on valid box");
+        assert_eq!(fem_res.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(
+            1,
+            Some(live_fem_id),
+            app.workspaces.fem.fem_cfg.clone(),
+            fem_res,
+        ));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        let drw_rep = crate::workspaces::drawing::regenerate_drawing_for_state(
+            &mut app.workspaces.drawing,
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            Some(&app.ctrl.tnp_registry),
+        )
+        .expect("valid drawing generation");
+        assert!(drw_rep.is_exportable_regular);
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+
+        // 6. Now add a SECOND contradictory sketch + dependent ExtrudeCut on top of the valid solid:
+        //    even though base ExtrudeBoss 1 still has a pre-cut solid, the invalid sketch MUST:
+        //    - surface conflict constraint IDs in toast & visible red banner
+        //    - immediately invalidate FEM, Evidence Graph, and 2D Drawing freshness
+        //    - block FEM solve, async HLR, Drawing export, STEP AP242, and production CAD exports!
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        let bad_sk_id = app.active_sketch_id.expect("bad sketch id");
+        let conflict_cid = if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(bad_sk_id).expect("bad sk").kind
+        {
+            let q1 = sketch.add_point(5.0, 5.0, false);
+            let q2 = sketch.add_point(15.0, 5.0, false);
+            let q3 = sketch.add_point(15.0, 15.0, false);
+            let q4 = sketch.add_point(5.0, 15.0, false);
+            sketch.add_line(q1, q2, false);
+            sketch.add_line(q2, q3, false);
+            sketch.add_line(q3, q4, false);
+            sketch.add_line(q4, q1, false);
+            sketch.add_constraint(SketchConstraint::Fixed {
+                id: 0,
+                point: q1,
+                x: 5.0,
+                y: 5.0,
+            });
+            sketch.add_constraint(SketchConstraint::Horizontal {
+                id: 0,
+                a: q1,
+                b: q2,
+            });
+            sketch.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: q1,
+                b: q2,
+                value: 10.0,
+            });
+            sketch.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: q1,
+                b: q2,
+                value: 30.0,
+            })
+        } else {
+            panic!("expected Sketch");
+        };
+        app.ctrl.mark_tx_modified_and_rebuild();
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+
+        assert!(
+            app.status_toast.contains("WARNUNG")
+                && app.status_toast.contains(&format!("#{conflict_cid}")),
+            "finishing invalid sketch must surface conflict ID #{conflict_cid} & warning in toast, got: {}",
+            app.status_toast
+        );
+        assert!(app.active_invalid_sketch_gate_reason().is_some());
+
+        // Visible red invalid-sketch banner must paint in multi-frame egui!
+        let out_banner = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_status_bar(ctx);
+            app.show_invalid_sketch_banner(ctx);
+        });
+        let painted: Vec<String> = collect_painted_texts(&out_banner)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            painted
+                .iter()
+                .any(|t| t.contains("Skizzen-Fehler") && t.contains(&format!("#{conflict_cid}"))),
+            "invalid sketch banner must paint conflict IDs visibly, got: {painted:?}"
+        );
+
+        // FEM, Evidence Graph, Drawing, and Production Exports MUST ALL fail closed!
+        assert!(
+            !app.workspaces.fem.freshness.is_current_verified(),
+            "FEM freshness must immediately become non-current on invalid sketch"
+        );
+        assert!(app.live_fem_binding().is_none());
+        assert!(app.submit_async_fem_analysis().is_err());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_GEOMETRY))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Stale),
+            "Evidence Graph NODE_GEOMETRY must be Stale while any active sketch is invalid"
+        );
+        assert!(
+            app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .is_some_and(|d| !d.release_allowed),
+            "Release decision must be blocked while any active sketch is invalid"
+        );
+        assert!(app.live_drawing_identity().is_none());
+        assert!(app.workspaces.drawing.last_freshness.is_none());
+        assert!(app.submit_async_drawing_hlr().is_err());
+        let blocked_svg = tmp.join("blocked_drawing.svg");
+        assert!(app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                true,
+                &blocked_svg,
+            )
+            .is_err());
+        assert!(
+            !blocked_svg.exists(),
+            "blocked drawing export must NOT write any file"
+        );
+        let blocked_ap242 = tmp.join("blocked_ap242.step");
+        assert!(app
+            .export_step_ap242_to_path(&blocked_ap242, false)
+            .is_err());
+        assert!(!blocked_ap242.exists());
+        assert!(app.export_production_cad_gate("STEP").is_err());
+        assert!(app.export_production_cad_gate("STL").is_err());
+
+        // 7. Also verify corrupting base Sketch 1 clears solid to None cleanly!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo); // remove bad_sk_id cleanly
+        assert!(app.active_invalid_sketch_gate_reason().is_none());
+        app.open_existing_sketch_for_edit(sk1_id);
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            let before = sketch.clone();
+            sketch.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: p1,
+                b: p2,
+                value: 99.0, // contradicts 50.0 mm
+            });
+            app.workspaces.sketch.push_undo_snapshot(before);
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert!(
+            app.ctrl.solid.is_none(),
+            "invalid base sketch must prevent ExtrudeBoss from emitting any solid"
+        );
+        assert!(app.active_invalid_sketch_gate_reason().is_some());
+        assert!(app.export_production_cad_gate("STEP").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c14_app_preview_ghost_freshness_invalidation_and_click_to_commit_parity() {
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c14_app_preview_parity_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // Start with valid 40x20 mm sketch (no solid yet)
+        let (sk_rect, _, _, _) = c14_make_40x20_rect_sketch();
+        let mut doc = PartDocument::empty("C14_PreviewParity");
+        let sk1_id = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_rect,
+            },
+        );
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        assert!(app.ctrl.solid.is_none());
+
+        // 1. Start ExtrudeBoss (10 mm): verify fresh ghost mesh & exact Preview-vs-Commit parity!
+        app.start_feature_command(PendingFeatureType::ExtrudeBoss);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+                *depth_mm = 10.0;
+            }
+            cmd.mark_dirty();
+            // Immediately after mark_dirty(), stale ghost MUST NEVER be returned!
+            assert!(!cmd.is_preview_current());
+            assert!(cmd.preview_is_stale_or_computing());
+        }
+        assert!(
+            app.viewport_ghost_preview().0.is_none(),
+            "viewport_ghost_preview must NEVER expose a stale/dirty ghost"
+        );
+
+        // Finalize preview deterministically across the 60ms debounce window (zero sleep!)
+        if let Some(ref mut cmd) = app.pending_cmd {
+            let t0 = std::time::Instant::now();
+            let debouncing = cmd.update_preview_if_needed_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t0,
+            );
+            if debouncing {
+                assert!(!cmd.is_preview_current());
+                let _ = cmd.update_preview_if_needed_with_tnp_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    Some(&app.ctrl.tnp_registry),
+                    t0 + std::time::Duration::from_millis(80),
+                );
+            }
+            assert!(cmd.is_preview_current());
+        }
+        let (fresh_ghost, _, _) = app.viewport_ghost_preview();
+        assert!(fresh_ghost.is_some(), "fresh preview must yield ghost mesh");
+        let preview_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("preview mass_props");
+        let preview_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("preview brep sha256");
+        let preview_face_ids: Vec<u32> = fresh_ghost
+            .as_ref()
+            .expect("ghost")
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let preview_tnp_count = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_tnp_registry.as_ref())
+            .map(|r| r.face_fingerprints.len())
+            .unwrap_or(0);
+
+        // Commit ExtrudeBoss -> exact OCCT B-Rep parity with Preview!
+        app.commit_pending_feature();
+        assert!(app.pending_cmd.is_none());
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        assert!((app.ctrl.mass_props.volume_mm3 - preview_mp.volume_mm3).abs() < 1e-3);
+        for axis in 0..3 {
+            assert!((app.ctrl.mass_props.bbox_min[axis] - preview_mp.bbox_min[axis]).abs() < 1e-3);
+            assert!((app.ctrl.mass_props.bbox_max[axis] - preview_mp.bbox_max[axis]).abs() < 1e-3);
+        }
+        let committed_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("committed solid")
+            .canonical_brep_sha256()
+            .expect("canonical brep sha");
+        assert_eq!(
+            committed_sha, preview_sha,
+            "Extrude Preview vs Commit B-Rep SHA must match"
+        );
+        let committed_face_ids: Vec<u32> = app.ctrl.mesh.faces.iter().map(|f| f.id).collect();
+        assert_eq!(
+            committed_face_ids, preview_face_ids,
+            "FaceIDs must match preview"
+        );
+        assert_eq!(
+            app.ctrl.tnp_registry.face_fingerprints.len(),
+            preview_tnp_count,
+            "TNP face fingerprint count must match preview"
+        );
+
+        // 2. Preview cancellation & invalidation on Cancel, Escape, Undo, Redo, and File Switch!
+        app.start_feature_command(PendingFeatureType::Chamfer);
+        assert!(app.pending_cmd.is_some());
+        app.handle_property_action(&ctx, PropertyAction::CancelPendingFeature);
+        assert!(app.pending_cmd.is_none());
+
+        app.start_feature_command(PendingFeatureType::Fillet);
+        assert!(app.pending_cmd.is_some());
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(
+            app.pending_cmd.is_none(),
+            "Undo must immediately cancel any active pending_cmd"
+        );
+        assert!(app.ctrl.solid.is_none());
+
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+
+        // Save valid part to temp .hcad, start a pending command, then open file -> pending_cmd cleared!
+        let saved_hcad = tmp.join("parity_box.hcad");
+        app.save_hcad_to_path(&saved_hcad).expect("save hcad");
+        app.start_feature_command(PendingFeatureType::Fillet);
+        assert!(app.pending_cmd.is_some());
+        app.open_part_or_project_path(&saved_hcad);
+        assert!(
+            app.pending_cmd.is_none(),
+            "Document switch / open must immediately cancel active pending_cmd"
+        );
+
+        // 3. Impossible Fillet (R50 mm on 40x20x10 mm box) -> click-to-commit fails closed,
+        //    atomic rollback leaves doc, Undo/Redo stacks, mesh_revision, and solid 100% untouched!
+        let pre_doc_hash = hainbuch_core::evidence::ContentHash::from_json(&app.ctrl.doc).0;
+        let pre_undo_labels = app.ctrl.undo_labels.clone();
+        let pre_redo_labels = app.ctrl.redo_labels.clone();
+        let pre_mesh_rev = app.ctrl.mesh_revision;
+        let pre_vol = app.ctrl.mass_props.volume_mm3;
+        let pre_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid")
+            .canonical_brep_sha256()
+            .expect("sha");
+
+        let all_edges: Vec<u32> = app.ctrl.mesh.edges.iter().map(|e| e.id).collect();
+        app.selection.selected_edges = vec![all_edges[0]];
+        app.start_feature_command(PendingFeatureType::Fillet);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+                *radius_mm = 50.0; // impossible on 10 mm thick box!
+            }
+            cmd.mark_dirty();
+            // Even without waiting for async preview to settle, clicking OK MUST fail closed!
+            assert!(cmd.preview_is_stale_or_computing());
+        }
+        app.commit_pending_feature();
+        assert!(app.pending_cmd.is_none());
+        assert!(
+            app.status_toast.contains("atomarer Rollback")
+                || app.status_toast.contains("konnte nicht"),
+            "impossible Fillet commit must report clear rollback error, got: {}",
+            app.status_toast
+        );
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&app.ctrl.doc).0,
+            pre_doc_hash,
+            "impossible Fillet rollback must leave ctrl.doc 100% untouched"
+        );
+        assert_eq!(app.ctrl.undo_labels, pre_undo_labels);
+        assert_eq!(app.ctrl.redo_labels, pre_redo_labels);
+        assert_eq!(app.ctrl.mesh_revision, pre_mesh_rev);
+        assert!((app.ctrl.mass_props.volume_mm3 - pre_vol).abs() < 1e-6);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            pre_sha
+        );
+
+        // 4. Valid Fillet R2 mm committed WHILE preview is still dirty/pending -> commits exact
+        //    OCCT B-Rep matching a fresh preview (analytical volume, bounds, FaceIDs, TNP)!
+        app.start_feature_command(PendingFeatureType::Fillet);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+                *radius_mm = 2.0;
+            }
+            cmd.mark_dirty();
+            let t0 = std::time::Instant::now();
+            if cmd.update_preview_if_needed_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t0,
+            ) {
+                let _ = cmd.update_preview_if_needed_with_tnp_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    Some(&app.ctrl.tnp_registry),
+                    t0 + std::time::Duration::from_millis(80),
+                );
+            }
+            assert!(cmd.is_preview_current());
+        }
+        let fil_preview_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("fillet preview mass_props");
+        let fil_preview_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("fillet preview sha");
+        let fil_preview_faces: Vec<u32> = app
+            .viewport_ghost_preview()
+            .0
+            .expect("fresh fillet ghost")
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        // Mark dirty again right before clicking OK to simulate mid-debounce click-to-commit!
+        if let Some(ref mut cmd) = app.pending_cmd {
+            cmd.mark_dirty();
+        }
+        assert!(app.viewport_ghost_preview().0.is_none());
+        app.commit_pending_feature();
+        assert!((app.ctrl.mass_props.volume_mm3 - fil_preview_mp.volume_mm3).abs() < 1e-3);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("filleted solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            fil_preview_sha
+        );
+        assert_eq!(
+            app.ctrl.mesh.faces.iter().map(|f| f.id).collect::<Vec<_>>(),
+            fil_preview_faces
+        );
+        // Reference sk1_id cleanly to verify original sketch remains intact
+        assert!(app.ctrl.doc.feature(sk1_id).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Helper: executes a single headless `egui::Context::run` frame of the Sketch2D workspace
+    /// through the exact same CentralPanel wiring used by `HainbuchCadApp::update`.
+    fn c14_run_sketch2d_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut changed = false;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = crate::workspaces::sketch_2d::ui_sketch_canvas(
+                    &mut app.workspaces.sketch,
+                    ui,
+                    &mut app.ctrl.doc,
+                    app.active_sketch_id,
+                    app.ctrl.solid.as_ref(),
+                    &app.ctrl.resolved_planes,
+                    &app.ctrl.mesh,
+                    &app.selection.selected_faces,
+                    &app.selection.selected_edges,
+                );
+            });
+            app.show_status_bar(ctx);
+        });
+        if changed {
+            if app.ctrl.in_transaction() {
+                app.ctrl.mark_tx_modified_and_rebuild();
+            } else {
+                app.ctrl.dirty = true;
+                app.ctrl.rebuild();
+            }
+            app.sync_fem_and_evidence_freshness();
+        }
+        out
+    }
+
+    /// Helper: executes a single headless `egui::Context::run` frame of the unified Left Manager
+    /// (FeatureManager / PropertyManager) + Status Bar + Banners to drive real PropertyManager OK /
+    /// Cancel / Uebernehmen buttons without needing GPU wgpu context.
+    fn c14_run_property_manager_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut tree_act = FeatureTreeAction::None;
+        let mut prop_act = PropertyAction::None;
+        let out = ctx.run(raw, |ctx| {
+            app.handle_shortcuts(ctx);
+            app.show_status_bar(ctx);
+            app.show_project_open_notice_banner(ctx);
+            app.show_invalid_sketch_banner(ctx);
+            let mgr_out = draw_left_manager_panel(
+                ctx,
+                &mut app.ctrl,
+                &mut app.panels,
+                &mut app.tree_state,
+                &mut app.pending_cmd,
+                &app.selection,
+                &mut app.section,
+                &mut app.config_state,
+                &mut app.dimxpert,
+            );
+            tree_act = mgr_out.tree_action;
+            prop_act = mgr_out.prop_action;
+        });
+        app.handle_tree_action(tree_act);
+        app.handle_property_action(ctx, prop_act);
+        out
+    }
+
+    /// Helper: hashes all files in `examples/` (read-only) to prove zero mutations to repository examples.
+    fn c14_snapshot_examples_sha256() -> std::collections::BTreeMap<String, String> {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let examples_dir = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("examples");
+        let mut map = std::collections::BTreeMap::new();
+        let entries = std::fs::read_dir(&examples_dir).expect("read examples dir");
+        for entry in entries {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).expect("read example file");
+                let digest = hainbuch_core::evidence::ContentHash::from_bytes(&bytes).0;
+                let fname = entry.file_name().to_string_lossy().to_string();
+                map.insert(fname, digest);
+            }
+        }
+        assert!(
+            !map.is_empty(),
+            "examples directory must exist and contain read-only reference parts"
+        );
+        map
+    }
+
+    /// Cycle 14 Priority 4 — Full Integrated Normal Manual CAD Workflow (Real Multi-Frame
+    /// `egui::Context::run`, ZERO AI/MCP!):
+    /// Empty PartDocument -> Sketch on Top plane (40x20 mm FullyDefined, 0 DOF, 1 atomic Undo) ->
+    /// Extrude 10 mm (8,000 mm^3, 40x20x10 mm bounds, Preview vs Commit parity) ->
+    /// Re-open Sketch (No-op=0 Undo, Escape=0 Undo, contradictory dim rejected, multi-frame 40->50 mm
+    /// edit -> 10,000 mm^3, 1 CAD Undo -> 8,000 mm^3, Redo -> 10,000 mm^3) ->
+    /// Second Sketch Ø10 mm through-cut (exact analytical 9,214.60 mm^3 & TNP continuity) ->
+    /// Fillet R2 mm on all 4 vertical corners (Preview vs Commit parity + analytical 9,180.27 mm^3) +
+    /// Impossible Fillet R50 mm fail-closed rollback + Escape cancel of pending Chamfer ->
+    /// Upstream Extrude depth edit 10 -> 14 mm (TNP survival of Cut & Fillet, analytical 12,852.37 mm^3,
+    /// Undo/Redo round-trip) -> Cycle 13 safe Save/Reopen to disposable .hcad & .hcproj +
+    /// read-only `examples/` SHA-256 invariance + real multi-frame widget/keyboard/error-banner checks.
+    #[test]
+    fn c14_p4_integrated_manual_cad_workflow_multiframe_egui_e2e() {
+        let examples_before = c14_snapshot_examples_sha256();
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c14_p4_manual_cad_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cycle14_Platte"));
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        assert!(app.ctrl.solid.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+
+        // ------------------------------------------------------------------
+        // STEP 1: New Sketch on Top plane -> 40x20 mm Rectangle -> Smart Dim
+        //         via real multi-frame egui -> FullyDefined (0 DOF) -> Finish (1 Undo)
+        // ------------------------------------------------------------------
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        let sk1_id = app.active_sketch_id.expect("sk1 id");
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            app.workspaces.sketch.set_tool(SketchTool::Rectangle2Pt);
+            assert!(!app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 0.0, 0.0, 1.5, false));
+            assert!(app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 35.0, 18.0, 1.5, false));
+            app.workspaces.sketch.set_tool(SketchTool::SmartDimension);
+            // Click bottom edge -> opens SmartDimPrompt
+            app.workspaces
+                .sketch
+                .handle_click(sketch, 17.5, 0.0, 2.5, false);
+        }
+        assert!(app.workspaces.sketch.dim_prompt.is_some());
+        // Multi-frame egui: focus opens -> type "4", "0" -> press Enter!
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        for ch in ["4", "0"] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = c14_run_sketch2d_frame(&ctx, &mut app, raw);
+        }
+        let mut enter_raw = egui::RawInput::default();
+        enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, enter_raw);
+        assert!(app.workspaces.sketch.dim_prompt.is_none());
+
+        // Click right edge -> SmartDimPrompt -> type "2", "0" -> Enter!
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            app.workspaces
+                .sketch
+                .handle_click(sketch, 40.0, 9.0, 2.5, false);
+        }
+        assert!(app.workspaces.sketch.dim_prompt.is_some());
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        for ch in ["2", "0"] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = c14_run_sketch2d_frame(&ctx, &mut app, raw);
+        }
+        let mut enter_raw = egui::RawInput::default();
+        enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, enter_raw);
+        assert!(app.workspaces.sketch.dim_prompt.is_none());
+
+        let width_cid =
+            if let FeatureKind::Sketch { sketch, .. } =
+                &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+            {
+                let rep = sketch.solve();
+                assert_eq!(rep.status, SolveStatus::FullyDefined);
+                assert_eq!(rep.degrees_of_freedom, 0);
+                sketch
+                    .constraints
+                    .iter()
+                    .find_map(|c| match *c {
+                        hainbuch_sketch::SketchConstraint::Distance { id, value, .. }
+                        | hainbuch_sketch::SketchConstraint::HorizontalDistance {
+                            id, value, ..
+                        } if (value - 40.0).abs() < 1e-6 => Some(id),
+                        _ => None,
+                    })
+                    .expect("40 mm width constraint id")
+            } else {
+                panic!("expected Sketch");
+            };
+
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            1,
+            "Finishing new 40x20 sketch must push EXACTLY 1 atomic CAD Undo"
+        );
+
+        // ------------------------------------------------------------------
+        // STEP 2: ExtrudeBoss 10 mm -> 8,000.0 mm^3 & 40x20x10 mm bounds ->
+        //         Preview vs Commit parity + click real OK button in egui
+        // ------------------------------------------------------------------
+        app.start_feature_command(PendingFeatureType::ExtrudeBoss);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut cmd.kind {
+                *depth_mm = 10.0;
+            }
+            cmd.mark_dirty();
+            let t0 = std::time::Instant::now();
+            if cmd.update_preview_if_needed_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t0,
+            ) {
+                let _ = cmd.update_preview_if_needed_with_tnp_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    Some(&app.ctrl.tnp_registry),
+                    t0 + std::time::Duration::from_millis(80),
+                );
+            }
+            assert!(cmd.is_preview_current());
+        }
+        let extrude_preview_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("extrude preview mass_props");
+        let extrude_preview_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("extrude preview sha");
+        let extrude_preview_faces: Vec<u32> = app
+            .viewport_ghost_preview()
+            .0
+            .expect("fresh extrude ghost")
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let extrude_preview_tnp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_tnp_registry.as_ref())
+            .map(|r| r.face_fingerprints.len())
+            .unwrap_or(0);
+
+        // Click real "OK" button inside PropertyManager via egui::Context::run!
+        let out_pm = c14_run_property_manager_frame(&ctx, &mut app, egui::RawInput::default());
+        let ok_rect = find_button_rect(&out_pm, "OK");
+        let _ = c14_run_property_manager_frame(&ctx, &mut app, click_raw_input(ok_rect.center()));
+        assert!(
+            app.pending_cmd.is_none(),
+            "clicking OK must commit pending ExtrudeBoss"
+        );
+        let boss_fid = app
+            .tree_state
+            .selected_feature
+            .expect("committed ExtrudeBoss fid");
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        assert!((app.ctrl.mass_props.volume_mm3 - extrude_preview_mp.volume_mm3).abs() < 1e-3);
+        let mut sorted_dims = [
+            app.ctrl.mass_props.bbox_max[0] - app.ctrl.mass_props.bbox_min[0],
+            app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1],
+            app.ctrl.mass_props.bbox_max[2] - app.ctrl.mass_props.bbox_min[2],
+        ];
+        sorted_dims.sort_by(f64::total_cmp);
+        assert!((sorted_dims[0] - 10.0).abs() < 1e-3);
+        assert!((sorted_dims[1] - 20.0).abs() < 1e-3);
+        assert!((sorted_dims[2] - 40.0).abs() < 1e-3);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("extrude solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            extrude_preview_sha
+        );
+        assert_eq!(
+            app.ctrl.mesh.faces.iter().map(|f| f.id).collect::<Vec<_>>(),
+            extrude_preview_faces
+        );
+        assert_eq!(
+            app.ctrl.tnp_registry.face_fingerprints.len(),
+            extrude_preview_tnp
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 2);
+
+        // ------------------------------------------------------------------
+        // STEP 3: Re-open Sketch1 -> No-op=0 Undo -> Escape=0 Undo ->
+        //         Contradictory dim rejected -> Multi-frame egui 40 -> 50 mm ->
+        //         Finish -> 10,000 mm^3 -> 1 CAD Undo (8,000) -> Redo (10,000)
+        // ------------------------------------------------------------------
+        // 3a. No-op open + idle frame + Finish => 0 extra Undo!
+        app.open_existing_sketch_for_edit(sk1_id);
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            2,
+            "No-op re-open + finish must push 0 CAD Undo entries"
+        );
+
+        // 3b. Re-open Sketch1 -> click dimension chip "D#{width_cid}=40.000 mm" -> type "9","9" -> Escape!
+        app.open_existing_sketch_for_edit(sk1_id);
+        let out_sk0 = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        let chip_prefix = format!("D#{width_cid}=");
+        let chip_rect = collect_painted_texts(&out_sk0)
+            .into_iter()
+            .find(|(t, _)| t.starts_with(&chip_prefix))
+            .unwrap_or_else(|| panic!("dimension chip '{chip_prefix}...' not painted"))
+            .1;
+        // Click chip to begin inline text edit
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, click_raw_input(chip_rect.center()));
+        // Render frame so TextEdit focuses & selects all text
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        for ch in ["9", "9"] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = c14_run_sketch2d_frame(&ctx, &mut app, raw);
+        }
+        let mut esc_raw = egui::RawInput::default();
+        esc_raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, esc_raw);
+        assert!(app.workspaces.sketch.active_dim_edit.is_none());
+        assert!(
+            !app.workspaces.sketch.can_undo(),
+            "Escape during multi-frame dimension edit must push 0 local sketch Undo"
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2,
+            "Escape during dimension edit must keep 8,000 mm^3 untouched"
+        );
+
+        // 3c. Contradictory second driving dimension (60 mm on 40 mm edge) via SmartDimension -> rejected!
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk1_id).expect("sk1").kind
+        {
+            app.workspaces.sketch.set_tool(SketchTool::SmartDimension);
+            app.workspaces
+                .sketch
+                .handle_click(sketch, 20.0, 0.0, 2.5, false);
+        }
+        assert!(app.workspaces.sketch.dim_prompt.is_some());
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        for ch in ["6", "0"] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = c14_run_sketch2d_frame(&ctx, &mut app, raw);
+        }
+        let mut enter_raw = egui::RawInput::default();
+        enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out_conflict = c14_run_sketch2d_frame(&ctx, &mut app, enter_raw);
+        assert!(
+            app.workspaces
+                .sketch
+                .dim_prompt
+                .as_ref()
+                .and_then(|p| p.error_msg.as_ref())
+                .is_some()
+                || app.workspaces.sketch.last_feedback.is_some(),
+            "contradictory 60 mm dimension on 40 mm edge must be rejected with clear feedback"
+        );
+        // Dismiss rejected prompt with Escape and verify valid 40 mm state preserved with 0 local Undo
+        let mut esc_prompt = egui::RawInput::default();
+        esc_prompt.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, esc_prompt);
+        let _ = out_conflict;
+        assert!(!app.workspaces.sketch.can_undo());
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+
+        // 3d. Real multi-frame edit width 40 -> 50 mm + Enter -> Finish -> 10,000 mm^3!
+        let out_sk1 = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        let chip_rect_2 = collect_painted_texts(&out_sk1)
+            .into_iter()
+            .find(|(t, _)| t.starts_with(&chip_prefix))
+            .expect("width chip before 50 mm edit")
+            .1;
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, click_raw_input(chip_rect_2.center()));
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, egui::RawInput::default());
+        for ch in ["5", "0"] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let _ = c14_run_sketch2d_frame(&ctx, &mut app, raw);
+        }
+        let mut enter_50 = egui::RawInput::default();
+        enter_50.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_sketch2d_frame(&ctx, &mut app, enter_50);
+        assert!(app.workspaces.sketch.active_dim_edit.is_none());
+        assert!(app.workspaces.sketch.can_undo());
+
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            3,
+            "Multi-frame 40->50 mm sketch edit + Finish must add EXACTLY 1 atomic CAD Undo"
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - 10_000.0).abs() < 1e-2,
+            "expected 10,000 mm^3 after 40->50 mm edit, got {}",
+            app.ctrl.mass_props.volume_mm3
+        );
+
+        // 1 CAD Undo -> 8,000 mm^3; 1 CAD Redo -> 10,000 mm^3!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.mass_props.volume_mm3 - 8_000.0).abs() < 1e-2);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.mass_props.volume_mm3 - 10_000.0).abs() < 1e-2);
+
+        // ------------------------------------------------------------------
+        // STEP 4: Second Sketch Ø10 mm centered at (25, 10) + ExtrudeCut Through-All ->
+        //         Exact analytical cut volume (10,000 - pi*5^2*10 ~= 9,214.60 mm^3) & TNP
+        // ------------------------------------------------------------------
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        let sk2_id = app.active_sketch_id.expect("sk2 id");
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk2_id).expect("sk2").kind
+        {
+            let c_id = sketch.add_circle(25.0, 10.0, 5.0, false);
+            let center_id = sketch
+                .entities
+                .iter()
+                .find_map(|e| match e {
+                    hainbuch_sketch::SketchEntity::Circle { id, center, .. } if *id == c_id => {
+                        Some(*center)
+                    }
+                    _ => None,
+                })
+                .expect("circle center");
+            sketch.add_constraint(hainbuch_sketch::SketchConstraint::Fixed {
+                id: 0,
+                point: center_id,
+                x: 25.0,
+                y: 10.0,
+            });
+            sketch.add_constraint(hainbuch_sketch::SketchConstraint::Radius {
+                id: 0,
+                circle: c_id,
+                value: 5.0,
+            });
+            let rep = sketch.solve();
+            assert_eq!(rep.status, SolveStatus::FullyDefined);
+            assert_eq!(rep.degrees_of_freedom, 0);
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+
+        app.start_feature_command(PendingFeatureType::ExtrudeCut);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::ExtrudeCut {
+                sketch_id,
+                through_all,
+                ..
+            } = &mut cmd.kind
+            {
+                *sketch_id = sk2_id;
+                *through_all = true;
+            }
+            cmd.mark_dirty();
+            let t0 = std::time::Instant::now();
+            if cmd.update_preview_if_needed_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t0,
+            ) {
+                let _ = cmd.update_preview_if_needed_with_tnp_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    Some(&app.ctrl.tnp_registry),
+                    t0 + std::time::Duration::from_millis(80),
+                );
+            }
+            assert!(cmd.is_preview_current());
+        }
+        let cut_preview_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("cut preview mass_props");
+        let cut_preview_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("cut preview sha");
+        let out_cut_pm = c14_run_property_manager_frame(&ctx, &mut app, egui::RawInput::default());
+        let ok_cut_rect = find_button_rect(&out_cut_pm, "OK");
+        let _ =
+            c14_run_property_manager_frame(&ctx, &mut app, click_raw_input(ok_cut_rect.center()));
+        assert!(app.pending_cmd.is_none());
+
+        let expected_cut_vol = 10_000.0 - std::f64::consts::PI * 25.0 * 10.0;
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - expected_cut_vol).abs() < 0.05,
+            "expected analytical through-hole volume {expected_cut_vol:.3}, got {:.3}",
+            app.ctrl.mass_props.volume_mm3
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - cut_preview_mp.volume_mm3).abs() < 1e-3);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("cut solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            cut_preview_sha
+        );
+        assert!(
+            app.ctrl
+                .mesh
+                .faces
+                .iter()
+                .any(|f| f.is_cylindrical && (f.radius_mm - 5.0).abs() < 1e-2),
+            "Ø10 mm cylindrical bore face must be present with R=5 mm"
+        );
+        assert_eq!(app.ctrl.mesh.faces.len(), 7); // 6 outer box faces + 1 cylindrical bore face
+
+        // ------------------------------------------------------------------
+        // STEP 5: Fillet R2 mm on all 4 vertical corner edges -> Preview vs Commit
+        //         parity + exact analytical volume + Impossible Fillet R50 mm rollback
+        //         + Escape cancel on pending Chamfer
+        // ------------------------------------------------------------------
+        let vertical_corner_edges: Vec<u32> = app
+            .ctrl
+            .mesh
+            .edges
+            .iter()
+            .filter(|e| !e.is_circular && (e.length_mm - 10.0).abs() < 0.05)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            vertical_corner_edges.len(),
+            4,
+            "50x20x10 plate must have exactly 4 vertical outer corner edges of length 10 mm"
+        );
+        app.selection.selected_edges = vertical_corner_edges.clone();
+        app.start_feature_command(PendingFeatureType::Fillet);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+                *radius_mm = 2.0;
+            }
+            cmd.mark_dirty();
+            let t0 = std::time::Instant::now();
+            if cmd.update_preview_if_needed_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t0,
+            ) {
+                let _ = cmd.update_preview_if_needed_with_tnp_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    Some(&app.ctrl.tnp_registry),
+                    t0 + std::time::Duration::from_millis(80),
+                );
+            }
+            assert!(cmd.is_preview_current());
+        }
+        let fil_preview_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("fillet preview mass_props");
+        let fil_preview_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("fillet preview sha");
+        let fil_preview_faces: Vec<u32> = app
+            .viewport_ghost_preview()
+            .0
+            .expect("fresh fillet ghost")
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let fil_preview_tnp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_tnp_registry.as_ref())
+            .map(|r| r.face_fingerprints.len())
+            .unwrap_or(0);
+
+        let out_fil_pm = c14_run_property_manager_frame(&ctx, &mut app, egui::RawInput::default());
+        let ok_fil_rect = find_button_rect(&out_fil_pm, "OK");
+        let _ =
+            c14_run_property_manager_frame(&ctx, &mut app, click_raw_input(ok_fil_rect.center()));
+        assert!(app.pending_cmd.is_none());
+
+        let expected_fillet_vol_10 = expected_cut_vol - 4.0 * (4.0 - std::f64::consts::PI) * 10.0;
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - expected_fillet_vol_10).abs() < 0.05,
+            "expected analytical filleted volume {expected_fillet_vol_10:.3}, got {:.3}",
+            app.ctrl.mass_props.volume_mm3
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - fil_preview_mp.volume_mm3).abs() < 1e-3);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("fillet solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            fil_preview_sha
+        );
+        assert_eq!(
+            app.ctrl.mesh.faces.iter().map(|f| f.id).collect::<Vec<_>>(),
+            fil_preview_faces
+        );
+        assert_eq!(
+            app.ctrl.tnp_registry.face_fingerprints.len(),
+            fil_preview_tnp
+        );
+        assert!(app.ctrl.diagnostics.is_empty());
+
+        // Impossible Fillet R50 mm -> real PropertyManager OK click -> fail-closed rollback!
+        let pre_fail_hash = hainbuch_core::evidence::ContentHash::from_json(&app.ctrl.doc).0;
+        let pre_fail_undo = app.ctrl.undo_labels.clone();
+        let pre_fail_redo = app.ctrl.redo_labels.clone();
+        let pre_fail_rev = app.ctrl.mesh_revision;
+        let pre_fail_vol = app.ctrl.mass_props.volume_mm3;
+        app.selection.selected_edges = vec![app.ctrl.mesh.edges[0].id];
+        app.start_feature_command(PendingFeatureType::Fillet);
+        if let Some(ref mut cmd) = app.pending_cmd {
+            if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+                *radius_mm = 50.0;
+            }
+            cmd.mark_dirty();
+        }
+        let out_bad_fil = c14_run_property_manager_frame(&ctx, &mut app, egui::RawInput::default());
+        let ok_bad_rect = find_button_rect(&out_bad_fil, "OK");
+        let _ =
+            c14_run_property_manager_frame(&ctx, &mut app, click_raw_input(ok_bad_rect.center()));
+        assert!(app.pending_cmd.is_none());
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&app.ctrl.doc).0,
+            pre_fail_hash
+        );
+        assert_eq!(app.ctrl.undo_labels, pre_fail_undo);
+        assert_eq!(app.ctrl.redo_labels, pre_fail_redo);
+        assert_eq!(app.ctrl.mesh_revision, pre_fail_rev);
+        assert!((app.ctrl.mass_props.volume_mm3 - pre_fail_vol).abs() < 1e-6);
+
+        // Escape shortcut cancels a pending Chamfer command cleanly via real egui frame!
+        app.start_feature_command(PendingFeatureType::Chamfer);
+        assert!(app.pending_cmd.is_some());
+        let mut esc_cmd_raw = egui::RawInput::default();
+        esc_cmd_raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = c14_run_property_manager_frame(&ctx, &mut app, esc_cmd_raw);
+        assert!(
+            app.pending_cmd.is_none(),
+            "Escape key in egui must cancel active pending feature command"
+        );
+        assert!(app.status_toast.contains("abgebrochen"));
+
+        // ------------------------------------------------------------------
+        // STEP 6: Edit upstream ExtrudeBoss depth 10 -> 14 mm -> downstream Cut
+        //         & Fillet survive via TNP, exact analytical volume + Undo/Redo
+        // ------------------------------------------------------------------
+        let pre_step6_undo_len = app.ctrl.undo_labels.len();
+        app.tree_state.selected_feature = Some(boss_fid);
+        app.panels.select_left_tab(LeftManagerTab::PropertyManager);
+        app.ctrl
+            .begin_transaction("Bearbeiten: Austragen", Some(boss_fid));
+        if let Some(node) = app.ctrl.doc.feature_mut(boss_fid) {
+            if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut node.kind {
+                *depth_mm = 14.0;
+            }
+        }
+        app.ctrl.mark_tx_modified_and_rebuild();
+        // Click real "Uebernehmen" transaction button in PropertyManager via egui!
+        let out_tx = c14_run_property_manager_frame(&ctx, &mut app, egui::RawInput::default());
+        let apply_tx_rect = find_button_rect(&out_tx, "Uebernehmen");
+        let _ =
+            c14_run_property_manager_frame(&ctx, &mut app, click_raw_input(apply_tx_rect.center()));
+        assert!(
+            !app.ctrl.has_modified_transaction(),
+            "clicking 'Uebernehmen' must commit the modified transaction cleanly"
+        );
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            pre_step6_undo_len + 1,
+            "committing upstream ExtrudeBoss edit must push EXACTLY 1 atomic CAD Undo"
+        );
+
+        let expected_vol_14 =
+            (50.0 * 20.0 - std::f64::consts::PI * 25.0 - 4.0 * (4.0 - std::f64::consts::PI)) * 14.0;
+        assert!(
+            app.ctrl.diagnostics.is_empty(),
+            "downstream Cut & Fillet must survive upstream Extrude depth edit via TNP with 0 errors, got: {:?}",
+            app.ctrl.diagnostics
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - expected_vol_14).abs() < 0.08,
+            "expected analytical h=14 mm volume {expected_vol_14:.3}, got {:.3}",
+            app.ctrl.mass_props.volume_mm3
+        );
+        assert_eq!(app.ctrl.mesh.faces.len(), 11); // 6 box + 1 bore + 4 corner fillets
+
+        // Undo/Redo round-trip restores 10 mm and 14 mm volumes identically!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.mass_props.volume_mm3 - expected_fillet_vol_10).abs() < 0.08);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.mass_props.volume_mm3 - expected_vol_14).abs() < 0.08);
+
+        let final_vol = app.ctrl.mass_props.volume_mm3;
+        let final_faces = app.ctrl.mass_props.num_faces;
+        let final_edges = app.ctrl.mass_props.num_edges;
+        let final_feat_count = app.ctrl.doc.features.len();
+        let final_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("final solid")
+            .canonical_brep_sha256()
+            .expect("final sha");
+
+        // ------------------------------------------------------------------
+        // STEP 7: Save & Reopen via Cycle 13 safe I/O to disposable .hcad AND .hcproj
+        //         + verify read-only `examples/` untouched
+        // ------------------------------------------------------------------
+        let hcad_path = tmp.join("Cycle14_Platte.hcad");
+        let hcproj_path = tmp.join("Cycle14_Platte.hcproj");
+        app.save_hcad_to_path(&hcad_path).expect("safe save .hcad");
+        app.save_hcproj_to_path(&hcproj_path)
+            .expect("safe save .hcproj");
+
+        let mut app_hcad = HainbuchCadApp::new_headless_for_test(PartDocument::empty("ReopenHcad"));
+        app_hcad.open_part_or_project_path(&hcad_path);
+        assert!(app_hcad.ctrl.diagnostics.is_empty());
+        assert_eq!(app_hcad.ctrl.doc.features.len(), final_feat_count);
+        assert_eq!(app_hcad.ctrl.mass_props.num_faces, final_faces);
+        assert_eq!(app_hcad.ctrl.mass_props.num_edges, final_edges);
+        assert!((app_hcad.ctrl.mass_props.volume_mm3 - final_vol).abs() < 1e-3);
+        assert_eq!(
+            app_hcad
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("reopened hcad solid")
+                .canonical_brep_sha256()
+                .expect("hcad sha"),
+            final_sha
+        );
+
+        let mut app_hcproj =
+            HainbuchCadApp::new_headless_for_test(PartDocument::empty("ReopenHcproj"));
+        app_hcproj.open_part_or_project_path(&hcproj_path);
+        assert!(app_hcproj.ctrl.diagnostics.is_empty());
+        assert_eq!(app_hcproj.ctrl.doc.features.len(), final_feat_count);
+        assert_eq!(app_hcproj.ctrl.mass_props.num_faces, final_faces);
+        assert_eq!(app_hcproj.ctrl.mass_props.num_edges, final_edges);
+        assert!((app_hcproj.ctrl.mass_props.volume_mm3 - final_vol).abs() < 1e-3);
+        assert_eq!(
+            app_hcproj
+                .ctrl
+                .solid
+                .as_ref()
+                .expect("reopened hcproj solid")
+                .canonical_brep_sha256()
+                .expect("hcproj sha"),
+            final_sha
+        );
+
+        // ------------------------------------------------------------------
+        // STEP 8: Multi-frame status-bar & error-banner check + `examples/` invariance
+        // ------------------------------------------------------------------
+        let corrupt_path = tmp.join("corrupt_check.hcad");
+        std::fs::write(&corrupt_path, "{broken json").expect("write corrupt");
+        app_hcproj.open_part_or_project_path(&corrupt_path);
+        let out_err =
+            c14_run_property_manager_frame(&ctx, &mut app_hcproj, egui::RawInput::default());
+        let err_texts: Vec<String> = collect_painted_texts(&out_err)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            err_texts.iter().any(|t| t.contains("abgelehnt")),
+            "error banner must render clearly in multi-frame egui"
+        );
+        let close_btn = find_button_rect(&out_err, "Schliessen");
+        let _ = c14_run_property_manager_frame(
+            &ctx,
+            &mut app_hcproj,
+            click_raw_input(close_btn.center()),
+        );
+        assert!(app_hcproj.project_open_notice.is_none());
+        assert!((app_hcproj.ctrl.mass_props.volume_mm3 - final_vol).abs() < 1e-3);
+
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(
+            examples_before, examples_after,
+            "examples/ must remain 100% read-only and byte-identical"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
