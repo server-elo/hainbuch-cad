@@ -33,7 +33,9 @@ pub struct ValidationPolicy {
     /// Require an HMAC-SHA256 cryptographic signature (`certificate_hmac_sha256`) on the graph.
     #[serde(default)]
     pub require_signed_certificate: bool,
-    /// Require a cryptographically revision-bound `ManufacturerSpecBinding` on the graph.
+    /// Require a cryptographically revision-bound `ManufacturerSpecBinding` backed by a verified
+    /// external source document (`ManufacturerSpecProvenance::VerifiedSourceDocument` with real
+    /// 64-hex file SHA-256 and matching product/revision metadata).
     #[serde(default)]
     pub require_manufacturer_spec: bool,
     /// Require every `PhysicallyValidated` node to carry a validated, non-expired `PhysicalCalibrationCertificate`.
@@ -169,8 +171,9 @@ impl ValidationPolicy {
     }
 
     /// Accredited production release: combines `safety_critical_production`, HMAC-SHA256 signing,
-    /// revision-bound `ManufacturerSpecBinding`, AND mandatory non-expired calibration certificates
-    /// (`PhysicalCalibrationCertificate`) with raw sample data on every `PhysicallyValidated` node.
+    /// verified external-source `ManufacturerSpecBinding` (`VerifiedSourceDocument`), AND mandatory
+    /// non-expired calibration certificates (`PhysicalCalibrationCertificate`) with raw sample data
+    /// on every `PhysicallyValidated` node.
     pub fn accredited_production_release() -> Self {
         Self {
             name: "accredited_production_release".into(),
@@ -218,7 +221,8 @@ impl ValidationPolicy {
     }
 
     /// Full Digital Twin release policy: requires `IndependentlyBenchmarked` rigor, keyed
-    /// HMAC-SHA256 certificate verification, AND a revision-bound [`ManufacturerSpecBinding`].
+    /// HMAC-SHA256 certificate verification, AND a verified external-source
+    /// [`ManufacturerSpecBinding`] (`VerifiedSourceDocument`).
     pub fn digital_twin_release() -> Self {
         Self {
             name: "digital_twin_release".into(),
@@ -244,6 +248,20 @@ impl ValidationPolicy {
             require_verified_contact_fem: false,
             require_verified_nlgeom_fem: false,
         }
+    }
+
+    /// Deterministic canonical SHA-256 digest covering the policy name and every governance rule.
+    pub fn policy_digest_sha256(&self) -> String {
+        #[derive(Serialize)]
+        struct PolicyDigestPayload<'a> {
+            domain: &'static str,
+            policy: &'a ValidationPolicy,
+        }
+        super::ContentHash::from_json(&PolicyDigestPayload {
+            domain: "hainbuch-validation-policy-v1",
+            policy: self,
+        })
+        .0
     }
 }
 

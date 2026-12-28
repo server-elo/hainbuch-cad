@@ -1181,6 +1181,9 @@ fn val13_v17_5_fem_3grid_gci_wall_brep_disproof_and_spec_sha256_integrity() {
         max_clamping_force_n: Some(ForceN(180_000.0)),
         min_workpiece_od_mm: Some(LengthMm(4.0)),
         max_workpiece_od_mm: Some(LengthMm(65.0)),
+        provenance: hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+            fixture_id: "val13-canonical-tamper-fixture".into(),
+        },
     }
     .with_computed_hash();
     assert!(
@@ -5862,6 +5865,10 @@ fn val26_v19_2_1_evidence_command_step_job_and_tolerance_scan_hardening() {
             min_workpiece_od_mm: Some(LengthMm(4.0)),
             max_workpiece_od_mm: Some(LengthMm(65.0)),
             spec_sha256: String::new(),
+            provenance:
+                hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                    fixture_id: "val26-evidence-fixture".into(),
+                },
         }
         .with_computed_hash();
         let mut sc = EngineeringScenario {
@@ -6321,20 +6328,27 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
     let build_chuck = doc_chuck.rebuild(0.2);
     let sc = EngineeringScenario {
         manufacturer_spec: Some(
-            ManufacturerSpecBinding {
-                manufacturer: "HAINBUCH GmbH".into(),
-                product_family: "TOPlus".into(),
-                product_code: "TOPlus-mini-65".into(),
-                product_revision: "Rev.2026".into(),
-                datasheet_ref: "DS-TOPLUS-65-2026".into(),
-                spec_sha256: String::new(),
-                max_rpm: Rpm(8_000.0),
-                max_axial_draw_force_n: ForceN(55_000.0),
-                max_clamping_force_n: Some(ForceN(180_000.0)),
-                min_workpiece_od_mm: Some(LengthMm(4.0)),
-                max_workpiece_od_mm: Some(LengthMm(65.0)),
-            }
-            .with_computed_hash(),
+            ManufacturerSpecBinding::from_verified_source_bytes(
+                b"SYNTHETIC-TEST-FIXTURE: independent_validation_lab-accred-prod",
+                "synthetic_val_accred_prod_fixture.txt",
+                hainbuch_core::engineering::ManufacturerSpecDraft {
+                    manufacturer: "HAINBUCH GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TOPlus-mini-65".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                    source_media_type: "text/plain".into(),
+                    source_units: "SI (mm, N, rpm)".into(),
+                    verified_by: "synthetic-test-harness".into(),
+                    verified_date_iso: "2026-12-28".into(),
+                    max_rpm: Rpm(8_000.0),
+                    max_axial_draw_force_n: ForceN(55_000.0),
+                    max_clamping_force_n: Some(ForceN(180_000.0)),
+                    min_workpiece_od_mm: Some(LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(LengthMm(65.0)),
+                },
+            )
+            .expect("synthetic verified test fixture"),
         ),
         ..Default::default()
     };
@@ -6984,20 +6998,27 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
     let chuck_build = chuck_doc.rebuild(0.2);
     let sc = EngineeringScenario {
         manufacturer_spec: Some(
-            ManufacturerSpecBinding {
-                manufacturer: "HAINBUCH GmbH".into(),
-                product_family: "TOPlus".into(),
-                product_code: "TOPlus-mini-65".into(),
-                product_revision: "Rev.2026".into(),
-                datasheet_ref: "DS-TOPLUS-65-2026".into(),
-                spec_sha256: String::new(),
-                max_rpm: Rpm(8_000.0),
-                max_axial_draw_force_n: ForceN(55_000.0),
-                max_clamping_force_n: Some(ForceN(180_000.0)),
-                min_workpiece_od_mm: Some(LengthMm(4.0)),
-                max_workpiece_od_mm: Some(LengthMm(65.0)),
-            }
-            .with_computed_hash(),
+            ManufacturerSpecBinding::from_verified_source_bytes(
+                b"SYNTHETIC-TEST-FIXTURE: independent_validation_lab-lab-signed",
+                "synthetic_val_lab_signed_fixture.txt",
+                hainbuch_core::engineering::ManufacturerSpecDraft {
+                    manufacturer: "HAINBUCH GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TOPlus-mini-65".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                    source_media_type: "text/plain".into(),
+                    source_units: "SI (mm, N, rpm)".into(),
+                    verified_by: "synthetic-test-harness".into(),
+                    verified_date_iso: "2026-12-28".into(),
+                    max_rpm: Rpm(8_000.0),
+                    max_axial_draw_force_n: ForceN(55_000.0),
+                    max_clamping_force_n: Some(ForceN(180_000.0)),
+                    min_workpiece_od_mm: Some(LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(LengthMm(65.0)),
+                },
+            )
+            .expect("synthetic verified test fixture"),
         ),
         ..Default::default()
     };

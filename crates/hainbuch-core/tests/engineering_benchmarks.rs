@@ -7078,20 +7078,27 @@ fn bench39_v17_3_deep_audit_12_regression_gates() {
     // Gate 15 (P1): Revision-bound ManufacturerSpecBinding sealed in EngineeringEvidenceGraph
     {
         use hainbuch_core::engineering::{ForceN, LengthMm, ManufacturerSpecBinding, Rpm};
-        let spec_rev_a = ManufacturerSpecBinding {
-            manufacturer: "Hainbuch GmbH".into(),
-            product_family: "TOPlus mini".into(),
-            product_code: "TOPlus-mini-65".into(),
-            product_revision: "Rev. 2026-A".into(),
-            datasheet_ref: "HB-DS-TOPLUS-65-2026A".into(),
-            spec_sha256: String::new(),
-            max_rpm: Rpm(8_000.0),
-            max_axial_draw_force_n: ForceN(55_000.0),
-            max_clamping_force_n: Some(ForceN(160_000.0)),
-            min_workpiece_od_mm: Some(LengthMm(4.0)),
-            max_workpiece_od_mm: Some(LengthMm(65.0)),
-        }
-        .with_computed_hash();
+        let spec_rev_a = ManufacturerSpecBinding::from_verified_source_bytes(
+            b"SYNTHETIC-TEST-FIXTURE: bench39-gate15-rev-a",
+            "synthetic_bench39_rev_a.txt",
+            hainbuch_core::engineering::ManufacturerSpecDraft {
+                manufacturer: "Hainbuch GmbH".into(),
+                product_family: "TOPlus mini".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev. 2026-A".into(),
+                datasheet_ref: "HB-DS-TOPLUS-65-2026A".into(),
+                source_media_type: "text/plain".into(),
+                source_units: "SI (mm, N, rpm)".into(),
+                verified_by: "synthetic-test-harness".into(),
+                verified_date_iso: "2026-12-28".into(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(160_000.0)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            },
+        )
+        .expect("synthetic verified spec rev A");
 
         let dt_pol = ValidationPolicy::digital_twin_release();
         // Without bound spec -> digital_twin_release MUST emit MANUFACTURER_SPEC_MISSING
@@ -7136,6 +7143,12 @@ fn bench39_v17_3_deep_audit_12_regression_gates() {
         // Legitimate product revision update invalidates dependent nodes and updates certificate
         let mut spec_rev_b = spec_rev_a;
         spec_rev_b.product_revision = "Rev. 2026-B".into();
+        if let hainbuch_core::engineering::ManufacturerSpecProvenance::VerifiedSourceDocument(
+            ref mut doc,
+        ) = spec_rev_b.provenance
+        {
+            doc.product_revision = "Rev. 2026-B".into();
+        }
         spec_rev_b = spec_rev_b.with_computed_hash();
         sc_dt.manufacturer_spec = Some(spec_rev_b);
         let rev_refresh = dt_eg.refresh_incremental(&flange, &fbuild, &sc_dt);
@@ -7239,6 +7252,10 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
             max_clamping_force_n: Some(ForceN(100_000.0)),
             min_workpiece_od_mm: Some(LengthMm(f64::NAN)),
             max_workpiece_od_mm: None,
+            provenance:
+                hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                    fixture_id: "bench40-nan-od".into(),
+                },
         }
         .with_computed_hash();
         assert!(
@@ -7260,6 +7277,10 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
             max_clamping_force_n: Some(ForceN(40_000.0)), // Exceeded by 44 kN draw -> ~140 kN radial peak!
             min_workpiece_od_mm: Some(LengthMm(4.0)),
             max_workpiece_od_mm: Some(LengthMm(65.0)),
+            provenance:
+                hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                    fixture_id: "bench40-strict-force".into(),
+                },
         }
         .with_computed_hash();
         let sc = EngineeringScenario {
@@ -7308,6 +7329,10 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
                     max_clamping_force_n: Some(ForceN(220_000.0)),
                     min_workpiece_od_mm: Some(LengthMm(4.0)),
                     max_workpiece_od_mm: Some(LengthMm(65.0)),
+                    provenance:
+                        hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                            fixture_id: "bench40-gate4-wh".into(),
+                        },
                 }
                 .with_computed_hash(),
             ),
@@ -7615,6 +7640,10 @@ fn bench41_v17_5_stability_assembly_safety_and_perf_gates() {
             max_clamping_force_n: Some(ForceN(180_000.0)),
             min_workpiece_od_mm: Some(LengthMm(4.0)),
             max_workpiece_od_mm: Some(LengthMm(65.0)),
+            provenance:
+                hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                    fixture_id: "bench41-gate4-tamper".into(),
+                },
         }
         .with_computed_hash();
         assert!(spec.validate_integrity().is_empty());
@@ -9475,6 +9504,22 @@ fn bench55_v19_3_industrial_validation_tnp_transaction_and_perf_report() {
                 max_clamping_force_n: Some(ForceN(180_000.0)),
                 min_workpiece_od_mm: Some(LengthMm(4.0)),
                 max_workpiece_od_mm: Some(LengthMm(65.0)),
+                provenance:
+                    hainbuch_core::engineering::ManufacturerSpecProvenance::VerifiedSourceDocument(
+                        hainbuch_core::engineering::VerifiedManufacturerDocument {
+                            source_document_sha256: hainbuch_core::drawing::sha256_hex(
+                                b"SYNTHETIC-TEST-FIXTURE: bench55-accred-prod",
+                            ),
+                            source_uri_or_filename: "synthetic_bench55_fixture.txt".into(),
+                            source_media_type: "text/plain".into(),
+                            source_units: "SI (mm, N, rpm)".into(),
+                            product_family: "TOPlus".into(),
+                            product_code: "TOPlus-mini-65".into(),
+                            product_revision: "Rev.2026".into(),
+                            verified_by: "synthetic-test-harness".into(),
+                            verified_date_iso: "2026-12-28".into(),
+                        },
+                    ),
             }
             .with_computed_hash(),
         ),

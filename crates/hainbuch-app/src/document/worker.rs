@@ -4,8 +4,14 @@
 use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use crate::workspaces::fem::FemWorkspaceIdentity;
+use crate::workspaces::optimize::EvidencePolicyChoice;
 use hainbuch_core::drawing::{
     generate_drawing_with_tnp, DrawingDocument, DrawingOutput, DrawingStateIdentity,
+};
+use hainbuch_core::engineering::EngineeringScenario;
+use hainbuch_core::evidence::{
+    EngineeringEvidenceGraph, EvidenceStatus, ReleaseDecision, ValidationPolicy,
+    NODE_STRUCTURAL_FEM,
 };
 use hainbuch_core::fem::{
     run_adaptive_mesh_convergence, run_buckling_analysis_on_snapshot,
@@ -27,6 +33,9 @@ use hainbuch_core::fem_physics::{
 };
 use hainbuch_core::job::JobContext;
 use hainbuch_core::tnp::TnpRegistry;
+use hainbuch_core::workholding::{
+    optimize_workholding_system_cancellable, WorkholdingOptimizationReport, WorkholdingRequirements,
+};
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::path::PathBuf;
@@ -207,6 +216,23 @@ pub enum BackgroundResult {
         doc_name: String,
         mesh_revision: u64,
         result: Result<VisualDiffState, String>,
+    },
+    EvidenceGraphRefresh {
+        doc_name: String,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        scenario_sha256: String,
+        policy_choice: EvidencePolicyChoice,
+        graph: Box<EngineeringEvidenceGraph>,
+        decision: ReleaseDecision,
+        refresh_note: String,
+    },
+    WorkholdingOptimization {
+        doc_name: String,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        result: Result<Box<WorkholdingOptimizationReport>, String>,
     },
     WorkerAborted {
         label: String,
@@ -1084,6 +1110,149 @@ impl BackgroundWorker {
                 result,
             })
         })
+    }
+
+    /// Rebuilds/synchronizes the active document's [`EngineeringEvidenceGraph`] off the UI thread,
+    /// stamped with a monotonic `job_generation`, `captured_identity_sha256`, `scenario_sha256`,
+    /// and `policy_choice`. Reuses unaffected valid nodes (including `NODE_STRUCTURAL_FEM`) via
+    /// incremental sync and attaches an already-verified active FEM solve when present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_evidence_graph_refresh(
+        &mut self,
+        doc: PartDocument,
+        deflection_mm: f64,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        scenario: EngineeringScenario,
+        policy_choice: EvidencePolicyChoice,
+        existing_graph: Option<EngineeringEvidenceGraph>,
+        expected_fem_cfg: Option<FemConfig>,
+        active_verified_fem: Option<(FemResult, FemConfig)>,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let doc_name = doc.name.clone();
+        let scenario_sha256 = scenario.scenario_digest_sha256();
+        let policy = policy_choice.to_policy();
+        self.spawn_job(
+            "Evidence Graph (Inkrementell + SHA-256)".into(),
+            move |job_ctx| {
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.10);
+                let build = doc.rebuild(deflection_mm);
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.35);
+                let (mut graph, mut refresh_note) = match existing_graph {
+                    Some(mut existing) if existing.part_name == doc.name => {
+                        let outcome = existing.sync_fem_evidence_for_live_model(
+                            &doc,
+                            &build,
+                            expected_fem_cfg.as_ref(),
+                            &scenario,
+                            &policy,
+                        );
+                        (
+                            existing,
+                            format!("Inkrementell synchronisiert ({:?})", outcome.status),
+                        )
+                    }
+                    _ => (
+                        EngineeringEvidenceGraph::build(&doc, &build, &scenario),
+                        "Erstaufbau abgeschlossen".to_string(),
+                    ),
+                };
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.80);
+                if let Some((fem_res, mut fem_cfg)) = active_verified_fem {
+                    let already_valid = graph
+                        .nodes
+                        .get(NODE_STRUCTURAL_FEM)
+                        .is_some_and(|n| n.status == EvidenceStatus::Valid);
+                    if !already_valid && build.solid.is_some() && !build.geometry_stale {
+                        fem_cfg.material = doc.material;
+                        match graph.attach_fem_evidence_to_ledger(
+                            &doc, &build, &fem_res, &fem_cfg, 1.5,
+                        ) {
+                            Ok(rev_key) => {
+                                let short_rev =
+                                    &rev_key.model_hash.0[..rev_key.model_hash.0.len().min(12)];
+                                refresh_note = format!(
+                                    "{refresh_note} | FEM-Nachweis fuer Revision {short_rev} verankert"
+                                );
+                            }
+                            Err(err) => {
+                                refresh_note =
+                                    format!("{refresh_note} | FEM-Attach blockiert: {err}");
+                            }
+                        }
+                    }
+                }
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                let decision = graph.evaluate_release(&policy);
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::EvidenceGraphRefresh {
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity_sha256,
+                    scenario_sha256,
+                    policy_choice,
+                    graph: Box::new(graph),
+                    decision,
+                    refresh_note,
+                })
+            },
+        )
+    }
+
+    /// Runs the 3-stage multi-fidelity precision workholding optimization funnel off the UI thread,
+    /// cooperatively observing [`JobContext::cancellation`] and stamping the result with a monotonic
+    /// `job_generation` and `captured_identity_sha256`.
+    pub fn submit_workholding_optimization(
+        &mut self,
+        doc_name: String,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        req: WorkholdingRequirements,
+        policy: ValidationPolicy,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        self.spawn_job(
+            "Multi-Fidelity Spannmittel-Optimierung".into(),
+            move |job_ctx| {
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.15);
+                let res = optimize_workholding_system_cancellable(
+                    &req,
+                    &policy,
+                    Some(&job_ctx.cancellation),
+                );
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::WorkholdingOptimization {
+                    doc_name,
+                    job_generation,
+                    captured_identity_sha256,
+                    result: res.map(Box::new),
+                })
+            },
+        )
     }
 
     /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess,
@@ -2036,5 +2205,178 @@ mod tests {
             }
             _ => panic!("expected stamped BackgroundResult::FemAnalysis"),
         }
+    }
+
+    #[test]
+    fn worker_stamps_evidence_graph_refresh_and_cancels_cleanly() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let scenario = EngineeringScenario::default();
+        let expected_scenario_sha = scenario.scenario_digest_sha256();
+        let mut worker = BackgroundWorker::default();
+
+        // 1. Submit & immediately cancel -> non-blocking, not busy, no stale result delivered
+        worker
+            .submit_evidence_graph_refresh(
+                doc.clone(),
+                0.45,
+                1,
+                101,
+                "id-cancel".into(),
+                scenario.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                None,
+                None,
+            )
+            .expect("submit evidence cancel");
+        assert!(worker.is_busy());
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        assert!(worker.poll_result().is_none());
+
+        // 2. Submit fresh stamped job and verify all stamped fields & intact graph certificate
+        worker
+            .submit_evidence_graph_refresh(
+                doc.clone(),
+                0.45,
+                2,
+                102,
+                "id-fresh-evidence".into(),
+                scenario,
+                EvidencePolicyChoice::ConceptDesign,
+                None,
+                None,
+                None,
+            )
+            .expect("submit evidence fresh");
+        let mut got = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        match got {
+            Some(BackgroundResult::EvidenceGraphRefresh {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity_sha256,
+                scenario_sha256,
+                policy_choice,
+                graph,
+                decision,
+                refresh_note,
+            }) => {
+                assert_eq!(doc_name, doc.name);
+                assert_eq!(mesh_revision, 2);
+                assert_eq!(job_generation, 102);
+                assert_eq!(captured_identity_sha256, "id-fresh-evidence");
+                assert_eq!(scenario_sha256, expected_scenario_sha);
+                assert_eq!(policy_choice, EvidencePolicyChoice::ConceptDesign);
+                assert!(graph.verify_certificate_integrity());
+                assert_eq!(graph.scenario_sha256, expected_scenario_sha);
+                assert_eq!(decision.policy_report.policy_name, "concept_design");
+                assert!(!refresh_note.is_empty());
+            }
+            _ => panic!("expected stamped BackgroundResult::EvidenceGraphRefresh"),
+        }
+    }
+
+    #[test]
+    fn worker_stamps_workholding_optimization_cancel_and_error_payloads() {
+        let mut worker = BackgroundWorker::default();
+        let req = WorkholdingRequirements {
+            max_brep_finalists: 2,
+            ..WorkholdingRequirements::default()
+        };
+        let policy = ValidationPolicy::concept_design();
+
+        // 1. Submit & cancel cooperatively
+        worker
+            .submit_workholding_optimization(
+                "DocCancel".into(),
+                201,
+                "wh-id-cancel".into(),
+                req.clone(),
+                policy.clone(),
+            )
+            .expect("submit workholding cancel");
+        assert!(worker.is_busy());
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        assert!(worker.poll_result().is_none());
+
+        // 2. Submit valid job -> delivers Ok(report) stamped with exact generation & identity
+        worker
+            .submit_workholding_optimization(
+                "DocFresh".into(),
+                202,
+                "wh-id-fresh".into(),
+                req.clone(),
+                policy.clone(),
+            )
+            .expect("submit workholding fresh");
+        let mut got_ok = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                got_ok = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        match got_ok {
+            Some(BackgroundResult::WorkholdingOptimization {
+                doc_name,
+                job_generation,
+                captured_identity_sha256,
+                result: Ok(rep),
+            }) => {
+                assert_eq!(doc_name, "DocFresh");
+                assert_eq!(job_generation, 202);
+                assert_eq!(captured_identity_sha256, "wh-id-fresh");
+                assert_eq!(rep.requirements_sha256, req.compute_digest_sha256());
+                assert!(!rep.finalists.is_empty());
+            }
+            _ => panic!("expected Ok BackgroundResult::WorkholdingOptimization"),
+        }
+
+        // 3. Submit invalid requirements -> cleanly delivers Err(...) payload (not WorkerAborted)
+        let bad_req = WorkholdingRequirements {
+            operating_rpm: hainbuch_core::engineering::Rpm(-500.0),
+            ..WorkholdingRequirements::default()
+        };
+        worker
+            .submit_workholding_optimization(
+                "DocErr".into(),
+                203,
+                "wh-id-err".into(),
+                bad_req,
+                policy,
+            )
+            .expect("submit invalid workholding");
+        let mut got_err = None;
+        let deadline_err = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline_err {
+            if let Some(res) = worker.poll_result() {
+                got_err = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            matches!(
+                got_err,
+                Some(BackgroundResult::WorkholdingOptimization {
+                    job_generation: 203,
+                    result: Err(_),
+                    ..
+                })
+            ),
+            "invalid workholding requirements must cleanly deliver Err payload"
+        );
     }
 }

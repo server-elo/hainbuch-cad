@@ -2232,20 +2232,27 @@ fn cycle1_e2e_fem_stress_uncertainty_guard_band_and_policy_enforcement() {
     let chuck_build = chuck_doc.rebuild(0.25);
     let chuck_sc = EngineeringScenario {
         manufacturer_spec: Some(
-            ManufacturerSpecBinding {
-                manufacturer: "HAINBUCH GmbH".into(),
-                product_family: "TOPlus".into(),
-                product_code: "TOPlus-mini-65".into(),
-                product_revision: "Rev.2026".into(),
-                datasheet_ref: "DS-TOPLUS-65-2026".into(),
-                spec_sha256: String::new(),
-                max_rpm: Rpm(8_000.0),
-                max_axial_draw_force_n: ForceN(55_000.0),
-                max_clamping_force_n: Some(ForceN(180_000.0)),
-                min_workpiece_od_mm: Some(LengthMm(4.0)),
-                max_workpiece_od_mm: Some(LengthMm(65.0)),
-            }
-            .with_computed_hash(),
+            ManufacturerSpecBinding::from_verified_source_bytes(
+                b"SYNTHETIC-TEST-FIXTURE: fem_model_binding_lab-chuck-policy",
+                "synthetic_fem_binding_chuck_fixture.txt",
+                hainbuch_core::engineering::ManufacturerSpecDraft {
+                    manufacturer: "HAINBUCH GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TOPlus-mini-65".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                    source_media_type: "text/plain".into(),
+                    source_units: "SI (mm, N, rpm)".into(),
+                    verified_by: "synthetic-test-harness".into(),
+                    verified_date_iso: "2026-12-28".into(),
+                    max_rpm: Rpm(8_000.0),
+                    max_axial_draw_force_n: ForceN(55_000.0),
+                    max_clamping_force_n: Some(ForceN(180_000.0)),
+                    min_workpiece_od_mm: Some(LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(LengthMm(65.0)),
+                },
+            )
+            .expect("synthetic verified test fixture"),
         ),
         ..Default::default()
     };
@@ -4101,6 +4108,10 @@ fn cycle2b_e2e_clamping_gum_rss_vs_deterministic_worst_case_report_and_release()
                 max_clamping_force_n: Some(ForceN(fmax_gap)),
                 min_workpiece_od_mm: Some(LengthMm(4.0)),
                 max_workpiece_od_mm: Some(LengthMm(65.0)),
+                provenance:
+                    hainbuch_core::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                        fixture_id: "fem_model_binding_lab-force-gap".into(),
+                    },
             }
             .with_computed_hash(),
         ),

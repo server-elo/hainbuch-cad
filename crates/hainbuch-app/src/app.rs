@@ -42,7 +42,9 @@ use crate::workspaces::drawing::{regenerate_drawing_for_state, DrawingUiAction};
 use crate::workspaces::fem::{FemAction, FemWorkspaceIdentity};
 use crate::workspaces::metrology::MetrologyAction;
 use crate::workspaces::openfoam_lab::OpenFoamLabAction;
-use crate::workspaces::optimize::OptimizeAction;
+use crate::workspaces::optimize::{
+    EvidencePolicyChoice, OptimizeAction, OptimizeEvidenceIdentity, WorkholdingRunIdentity,
+};
 use crate::workspaces::parameters::ParameterAction;
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -108,6 +110,12 @@ pub struct HainbuchCadApp {
     drawing_job_generation: u64,
     in_flight_drawing_job: Option<InFlightDrawingJob>,
     last_drawing_identity_sha256: Option<String>,
+    evidence_job_generation: u64,
+    in_flight_evidence_job: Option<InFlightEvidenceJob>,
+    last_evidence_identity_sha256: Option<String>,
+    workholding_job_generation: u64,
+    in_flight_workholding_job: Option<InFlightWorkholdingJob>,
+    last_workholding_identity_sha256: Option<String>,
     live_sync: LiveSyncBridge,
     last_published_mesh_rev: u64,
     last_published_asm_rev: u64,
@@ -198,6 +206,19 @@ fn fem_configs_equivalent(
 struct InFlightDrawingJob {
     generation: u64,
     identity: hainbuch_core::drawing::DrawingStateIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightEvidenceJob {
+    generation: u64,
+    identity: OptimizeEvidenceIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightWorkholdingJob {
+    generation: u64,
+    doc_name: String,
+    identity: WorkholdingRunIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +507,12 @@ impl HainbuchCadApp {
             drawing_job_generation: 0,
             in_flight_drawing_job: None,
             last_drawing_identity_sha256: None,
+            evidence_job_generation: 0,
+            in_flight_evidence_job: None,
+            last_evidence_identity_sha256: None,
+            workholding_job_generation: 0,
+            in_flight_workholding_job: None,
+            last_workholding_identity_sha256: None,
             live_sync,
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -595,6 +622,12 @@ impl HainbuchCadApp {
             drawing_job_generation: 0,
             in_flight_drawing_job: None,
             last_drawing_identity_sha256: None,
+            evidence_job_generation: 0,
+            in_flight_evidence_job: None,
+            last_evidence_identity_sha256: None,
+            workholding_job_generation: 0,
+            in_flight_workholding_job: None,
+            last_workholding_identity_sha256: None,
             live_sync: LiveSyncBridge::noop_for_test(),
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -688,6 +721,12 @@ impl HainbuchCadApp {
         self.drawing_job_generation = self.drawing_job_generation.wrapping_add(1).max(1);
         self.in_flight_drawing_job = None;
         self.last_drawing_identity_sha256 = None;
+        self.evidence_job_generation = self.evidence_job_generation.wrapping_add(1).max(1);
+        self.in_flight_evidence_job = None;
+        self.last_evidence_identity_sha256 = None;
+        self.workholding_job_generation = self.workholding_job_generation.wrapping_add(1).max(1);
+        self.in_flight_workholding_job = None;
+        self.last_workholding_identity_sha256 = None;
         self.worker.cancel_current();
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
@@ -893,37 +932,20 @@ impl HainbuchCadApp {
         Some((binding, identity))
     }
 
-    fn build_evidence_scenario(&self) -> hainbuch_core::engineering::EngineeringScenario {
-        let opt = &self.workspaces.optimize;
-        let req = &opt.workholding_req;
-        let mfr_spec = if opt.use_manufacturer_spec {
-            Some(
-                hainbuch_core::engineering::ManufacturerSpecBinding {
-                    manufacturer: opt.mfr_vendor.clone(),
-                    product_family: "TOPlus".into(),
-                    product_code: opt.mfr_catalog_id.clone(),
-                    product_revision: "Rev. 2026".into(),
-                    datasheet_ref: format!("DS-{}", opt.mfr_catalog_id),
-                    spec_sha256: String::new(),
-                    max_rpm: req.manufacturer_max_rpm,
-                    max_axial_draw_force_n: hainbuch_core::engineering::ForceN(
-                        opt.mfr_max_force_kn * 400.0,
-                    ),
-                    max_clamping_force_n: Some(hainbuch_core::engineering::ForceN(
-                        opt.mfr_max_force_kn * 1000.0,
-                    )),
-                    min_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(4.0)),
-                    max_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(120.0)),
-                }
-                .with_computed_hash(),
-            )
-        } else {
-            None
-        };
+    fn build_evidence_scenario(
+        &self,
+    ) -> Result<hainbuch_core::engineering::EngineeringScenario, String> {
+        self.workspaces.optimize.build_engineering_scenario()
+    }
+
+    fn build_fallback_evidence_scenario_without_oem(
+        &self,
+    ) -> hainbuch_core::engineering::EngineeringScenario {
+        let req = &self.workspaces.optimize.workholding_req;
         hainbuch_core::engineering::EngineeringScenario {
             operating_rpm: req.operating_rpm,
             manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
-            manufacturer_spec: mfr_spec,
+            manufacturer_spec: None,
             delta_temp_k: req.delta_temp_k,
             cutting_torque: req.cutting_torque,
             workpiece_od: req.workpiece_od,
@@ -936,6 +958,114 @@ impl HainbuchCadApp {
             bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
             ..Default::default()
         }
+    }
+
+    fn active_verified_fem_cert_sha256(&self) -> Option<String> {
+        if !self.workspaces.fem.freshness.is_current_verified() {
+            return None;
+        }
+        self.workspaces
+            .fem
+            .fem_out
+            .as_ref()
+            .and_then(|r| r.integrity.as_ref())
+            .map(|c| c.certificate_sha256.clone())
+    }
+
+    fn bump_evidence_job_generation_and_cancel_if_active(&mut self) {
+        self.evidence_job_generation = self.evidence_job_generation.wrapping_add(1).max(1);
+        if self.in_flight_evidence_job.take().is_some() {
+            self.worker.cancel_current();
+            self.workspaces.optimize.mark_evidence_job_cancelled(
+                "Hintergrund-Evidence-Pruefung wegen Aenderung abgebrochen.",
+            );
+        } else if self.workspaces.optimize.evidence_job_running {
+            self.workspaces.optimize.evidence_job_running = false;
+        }
+    }
+
+    fn bump_workholding_job_generation_and_cancel_if_active(&mut self) {
+        self.workholding_job_generation = self.workholding_job_generation.wrapping_add(1).max(1);
+        if self.in_flight_workholding_job.take().is_some() {
+            self.worker.cancel_current();
+            self.workspaces.optimize.mark_workholding_job_cancelled(
+                "Hintergrund-Spannmittel-Optimierung wegen Aenderung abgebrochen.",
+            );
+        } else if self.workspaces.optimize.workholding_job_running {
+            self.workspaces.optimize.workholding_job_running = false;
+        }
+    }
+
+    /// Evaluates live Frame-0 freshness for BOTH the active document's Evidence Graph and the
+    /// separate Workholding Optimization report, selectively invalidating ONLY scenario-dependent
+    /// graph nodes (preserving `NODE_STRUCTURAL_FEM` `Valid`!) when only scenario/OEM inputs
+    /// changed, and immediately bumping generations + cancelling superseded async jobs.
+    pub(crate) fn sync_optimize_freshness(
+        &mut self,
+    ) -> crate::workspaces::optimize::OptimizeFreshnessSummary {
+        let fem_cert = self.active_verified_fem_cert_sha256();
+        let mut summary = self
+            .workspaces
+            .optimize
+            .evaluate_live_freshness(&self.ctrl, fem_cert.as_deref());
+
+        let ev_sha = summary.live_evidence_identity.combined_sha256.clone();
+        let ev_drifted_from_watermark = self
+            .last_evidence_identity_sha256
+            .as_deref()
+            .is_some_and(|prev| prev != ev_sha);
+        let ev_drifted_from_in_flight = self
+            .in_flight_evidence_job
+            .as_ref()
+            .is_some_and(|job| job.identity.combined_sha256 != ev_sha);
+        if ev_drifted_from_watermark || ev_drifted_from_in_flight {
+            self.bump_evidence_job_generation_and_cancel_if_active();
+        }
+        self.last_evidence_identity_sha256 = Some(ev_sha);
+
+        if summary.evidence_scenario_only_drifted && !summary.evidence_is_fresh {
+            let reason = if self.workspaces.optimize.evidence_stale_reasons.is_empty() {
+                "Betriebsszenario oder OEM-Spezifikation geaendert".to_string()
+            } else {
+                self.workspaces.optimize.evidence_stale_reasons.join(" | ")
+            };
+            if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
+                let needs_scenario_invalidation = graph.scenario_sha256
+                    != summary.live_evidence_identity.scenario_sha256
+                    || graph.release_allowed
+                    || graph
+                        .nodes
+                        .get(hainbuch_core::evidence::NODE_CLAMPING)
+                        .is_some_and(|n| {
+                            n.status != hainbuch_core::evidence::EvidenceStatus::Stale
+                        });
+                if needs_scenario_invalidation {
+                    let _ = graph.invalidate_scenario_dependent_nodes(&reason);
+                    self.workspaces.optimize.last_refresh_summary = Some(format!(
+                        "STALE (Szenario/OEM geaendert, NODE_STRUCTURAL_FEM erhalten): {reason}"
+                    ));
+                }
+            }
+            summary = self
+                .workspaces
+                .optimize
+                .evaluate_live_freshness(&self.ctrl, fem_cert.as_deref());
+        }
+
+        let wh_sha = summary.live_workholding_identity.combined_sha256.clone();
+        let wh_drifted_from_watermark = self
+            .last_workholding_identity_sha256
+            .as_deref()
+            .is_some_and(|prev| prev != wh_sha);
+        let wh_drifted_from_in_flight = self
+            .in_flight_workholding_job
+            .as_ref()
+            .is_some_and(|job| job.identity.combined_sha256 != wh_sha);
+        if wh_drifted_from_watermark || wh_drifted_from_in_flight {
+            self.bump_workholding_job_generation_and_cancel_if_active();
+        }
+        self.last_workholding_identity_sha256 = Some(wh_sha);
+        summary
     }
 
     fn build_live_rebuild_output(&mut self) -> hainbuch_core::eval::RebuildOutput {
@@ -969,7 +1099,13 @@ impl HainbuchCadApp {
         {
             return;
         }
-        let scenario = self.build_evidence_scenario();
+        let (scenario, scenario_err) = match self.build_evidence_scenario() {
+            Ok(sc) => (sc, None),
+            Err(err) => (
+                self.build_fallback_evidence_scenario_without_oem(),
+                Some(err),
+            ),
+        };
         let policy = self.workspaces.optimize.selected_validation_policy();
         let graph = match self.workspaces.optimize.evidence_graph.as_mut() {
             Some(existing) if existing.part_name == self.ctrl.doc.name => {
@@ -997,22 +1133,65 @@ impl HainbuchCadApp {
                 }
             }
         };
-        match graph.attach_fem_evidence_to_ledger(&self.ctrl.doc, &build, &fem_res, &fem_cfg, 1.5) {
+        let attach_ok = match graph.attach_fem_evidence_to_ledger(
+            &self.ctrl.doc,
+            &build,
+            &fem_res,
+            &fem_cfg,
+            1.5,
+        ) {
             Ok(rev_key) => {
+                if let Some(ref err) = scenario_err {
+                    let _ = graph.invalidate_scenario_dependent_nodes(&format!(
+                        "OEM/Szenario unvollstaendig: {err}"
+                    ));
+                }
                 let decision = graph.evaluate_release(&policy);
                 self.workspaces.optimize.release_decision = Some(decision);
                 let short_rev = &rev_key.model_hash.0[..rev_key.model_hash.0.len().min(12)];
-                self.workspaces.optimize.last_refresh_summary = Some(format!(
-                    "FEM-Nachweis fuer Revision {short_rev} im Evidence Graph verankert"
-                ));
+                self.workspaces.optimize.last_refresh_summary = Some(
+                    if let Some(ref err) = scenario_err {
+                        format!(
+                        "FEM-Nachweis fuer Revision {short_rev} verankert (Szenario/OEM STALE: {err})"
+                    )
+                    } else {
+                        format!(
+                            "FEM-Nachweis fuer Revision {short_rev} im Evidence Graph verankert"
+                        )
+                    },
+                );
+                true
             }
             Err(err) => {
                 let decision = graph.evaluate_release(&policy);
                 self.workspaces.optimize.release_decision = Some(decision);
                 self.workspaces.optimize.last_refresh_summary =
                     Some(format!("FEM-Attach blockiert: {err}"));
+                false
+            }
+        };
+        if attach_ok && scenario_err.is_none() {
+            let any_stale = self
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .is_some_and(|g| {
+                    g.nodes
+                        .values()
+                        .any(|n| n.status == hainbuch_core::evidence::EvidenceStatus::Stale)
+                });
+            if !any_stale {
+                let fem_cert = self.active_verified_fem_cert_sha256();
+                let live_id = self
+                    .workspaces
+                    .optimize
+                    .compute_live_evidence_identity(&self.ctrl, fem_cert.as_deref());
+                self.last_evidence_identity_sha256 = Some(live_id.combined_sha256.clone());
+                self.workspaces.optimize.evidence_captured_identity = Some(live_id);
             }
         }
+        self.sync_optimize_freshness();
     }
 
     /// Re-evaluates FEM freshness, cancels any superseded in-flight FEM job, hides stale 3D
@@ -1059,6 +1238,7 @@ impl HainbuchCadApp {
 
         let has_graph = self.workspaces.optimize.evidence_graph.is_some();
         if !has_graph {
+            self.sync_optimize_freshness();
             return;
         }
 
@@ -1072,6 +1252,7 @@ impl HainbuchCadApp {
                     Some("FEM-Auftrag abgebrochen -> NODE_STRUCTURAL_FEM Stale".into());
             }
             self.workspaces.fem.clear_stress_overlay();
+            self.sync_optimize_freshness();
             return;
         }
 
@@ -1089,22 +1270,35 @@ impl HainbuchCadApp {
                     });
             }
             self.workspaces.fem.clear_stress_overlay();
+            self.sync_optimize_freshness();
             return;
         }
 
         let build = self.build_live_rebuild_output();
-        let scenario = self.build_evidence_scenario();
+        let (scenario, scenario_err) = match self.build_evidence_scenario() {
+            Ok(sc) => (sc, None),
+            Err(err) => (
+                self.build_fallback_evidence_scenario_without_oem(),
+                Some(err),
+            ),
+        };
         let mut expected_cfg = self.workspaces.fem.fem_cfg.clone();
         expected_cfg.material = self.ctrl.doc.material;
         let outcome = if let Some(ref mut graph) = self.workspaces.optimize.evidence_graph {
             if graph.part_name == self.ctrl.doc.name {
-                Some(graph.sync_fem_evidence_for_live_model(
+                let out = graph.sync_fem_evidence_for_live_model(
                     &self.ctrl.doc,
                     &build,
                     Some(&expected_cfg),
                     &scenario,
                     &policy,
-                ))
+                );
+                if let Some(ref err) = scenario_err {
+                    let _ = graph.invalidate_scenario_dependent_nodes(&format!(
+                        "OEM/Szenario unvollstaendig: {err}"
+                    ));
+                }
+                Some(out)
             } else {
                 graph.invalidate_nodes(&[hainbuch_core::evidence::NODE_GEOMETRY]);
                 let decision = graph.evaluate_release(&policy);
@@ -1165,7 +1359,36 @@ impl HainbuchCadApp {
                 }
                 hainbuch_core::evidence::FemSyncStatus::NoFemEvidence => {}
             }
+            if scenario_err.is_none()
+                && !matches!(
+                    outcome.status,
+                    hainbuch_core::evidence::FemSyncStatus::Stale
+                )
+            {
+                let graph_clean =
+                    self.workspaces
+                        .optimize
+                        .evidence_graph
+                        .as_ref()
+                        .is_some_and(|g| {
+                            g.part_name == self.ctrl.doc.name
+                                && g.verify_certificate_integrity()
+                                && !g.nodes.values().any(|n| {
+                                    n.status == hainbuch_core::evidence::EvidenceStatus::Stale
+                                })
+                        });
+                if graph_clean {
+                    let fem_cert = self.active_verified_fem_cert_sha256();
+                    let live_ev_id = self
+                        .workspaces
+                        .optimize
+                        .compute_live_evidence_identity(&self.ctrl, fem_cert.as_deref());
+                    self.last_evidence_identity_sha256 = Some(live_ev_id.combined_sha256.clone());
+                    self.workspaces.optimize.evidence_captured_identity = Some(live_ev_id);
+                }
+            }
         }
+        self.sync_optimize_freshness();
     }
 
     /// Submits a background static 3D FEM job stamped with a monotonic `fem_job_generation`,
@@ -1866,6 +2089,7 @@ impl HainbuchCadApp {
             .optimize
             .evidence_graph
             .as_ref()
+            .filter(|g| g.part_name == self.ctrl.doc.name)
             .map(|g| g.to_persisted_envelope())
     }
 
@@ -2272,8 +2496,842 @@ impl HainbuchCadApp {
         }
     }
 
+    /// Verifies and binds a real local manufacturer datasheet file via SHA-256 without touching
+    /// the open CAD document or Undo/Redo stacks. Immediately resynchronizes Optimize freshness.
+    pub(crate) fn bind_oem_datasheet_file_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<hainbuch_core::engineering::ManufacturerSpecBinding, String> {
+        let res = self
+            .workspaces
+            .optimize
+            .bind_verified_oem_datasheet_file(path);
+        self.sync_optimize_freshness();
+        match res {
+            Ok(binding) => {
+                let sha_short = match &binding.provenance {
+                    hainbuch_core::engineering::ManufacturerSpecProvenance::VerifiedSourceDocument(
+                        doc,
+                    ) => doc
+                        .source_document_sha256
+                        .get(..12)
+                        .unwrap_or(doc.source_document_sha256.as_str()),
+                    _ => "-",
+                };
+                self.status_toast = format!(
+                    "Hersteller-Datenblatt verifiziert gebunden ({} {} Rev. {}, SHA:{sha_short}...)",
+                    binding.manufacturer, binding.product_code, binding.product_revision
+                );
+                Ok(binding)
+            }
+            Err(err) => {
+                self.status_toast = format!("Datenblatt-Bindung abgelehnt: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    /// Submits an off-UI-thread incremental Engineering Evidence Graph refresh stamped with a
+    /// monotonic `evidence_job_generation` and exact live `OptimizeEvidenceIdentity`.
+    pub(crate) fn submit_async_evidence_graph_refresh(&mut self) -> Result<u64, String> {
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg = format!("Evidence-Graph-Pruefung blockiert (fehlerhafte Skizze): {reason}");
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            let msg =
+                "Evidence-Graph-Pruefung blockiert: Kein gueltiger aktueller 3D-Koerper vorhanden"
+                    .to_string();
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let scenario = match self.build_evidence_scenario() {
+            Ok(sc) => sc,
+            Err(err) => {
+                let msg = format!("Evidence-Graph-Pruefung blockiert (OEM/Szenario): {err}");
+                self.workspaces.optimize.last_error = Some(msg.clone());
+                self.status_toast = msg.clone();
+                return Err(msg);
+            }
+        };
+        let fem_cert = self.active_verified_fem_cert_sha256();
+        let captured_id = self
+            .workspaces
+            .optimize
+            .compute_live_evidence_identity(&self.ctrl, fem_cert.as_deref());
+        let mut expected_fem_cfg = self.workspaces.fem.fem_cfg.clone();
+        expected_fem_cfg.material = self.ctrl.doc.material;
+        let active_verified_fem = if self.workspaces.fem.freshness.is_current_verified() {
+            self.workspaces.fem.fem_out.clone().map(|res| {
+                let mut cfg = self
+                    .workspaces
+                    .fem
+                    .solved_cfg
+                    .clone()
+                    .unwrap_or_else(|| expected_fem_cfg.clone());
+                cfg.material = self.ctrl.doc.material;
+                (res, cfg)
+            })
+        } else {
+            None
+        };
+        let existing_graph = self
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .filter(|g| g.part_name == self.ctrl.doc.name)
+            .cloned();
+        let next_gen = self.evidence_job_generation.wrapping_add(1).max(1);
+        match self.worker.submit_evidence_graph_refresh(
+            self.ctrl.doc.clone(),
+            self.ctrl.mesh_quality_preset.deflection_mm(),
+            self.ctrl.mesh_revision,
+            next_gen,
+            captured_id.combined_sha256.clone(),
+            scenario,
+            self.workspaces.optimize.policy_choice,
+            existing_graph,
+            Some(expected_fem_cfg),
+            active_verified_fem,
+        ) {
+            Ok(()) => {
+                self.evidence_job_generation = next_gen;
+                self.last_evidence_identity_sha256 = Some(captured_id.combined_sha256.clone());
+                self.in_flight_evidence_job = Some(InFlightEvidenceJob {
+                    generation: next_gen,
+                    identity: captured_id,
+                });
+                self.workspaces.optimize.evidence_job_running = true;
+                self.workspaces.optimize.last_error = None;
+                self.status_toast =
+                    format!("Evidence Graph (Gen #{next_gen}) im Hintergrund gestartet...");
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.workspaces.optimize.evidence_job_running = false;
+                self.status_toast = format!("Evidence-Startfehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Fail-closed harvest gate for completed background Evidence Graph refreshes.
+    /// Rejects stale, cancelled, superseded, cross-document, same-name-different-model,
+    /// scenario-drifted, or policy-drifted results WITHOUT overwriting newer state or consuming
+    /// a newer in-flight job.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_evidence_graph_result(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        scenario_sha256: String,
+        policy_choice: EvidencePolicyChoice,
+        graph: hainbuch_core::evidence::EngineeringEvidenceGraph,
+        decision: hainbuch_core::evidence::ReleaseDecision,
+        refresh_note: String,
+    ) -> bool {
+        if self
+            .in_flight_evidence_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            let tracked = self.in_flight_evidence_job.take();
+            self.workspaces.optimize.evidence_job_running = false;
+            if let Some(tracked) = tracked {
+                if tracked.identity.combined_sha256 != captured_identity_sha256 {
+                    let notice =
+                        "Veraltetes Evidence-Ergebnis verworfen (In-Flight-Job-Identitaet weicht ab)."
+                            .to_string();
+                    self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+            }
+        }
+        if job_generation != self.evidence_job_generation {
+            let notice = format!(
+                "Veraltetes Evidence-Ergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.evidence_job_generation
+            );
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if doc_name != self.ctrl.doc.name || mesh_revision != self.ctrl.mesh_revision {
+            let notice = format!(
+                "Veraltetes Evidence-Ergebnis ('{doc_name}' rev {mesh_revision} != '{}' rev {}) verworfen.",
+                self.ctrl.doc.name, self.ctrl.mesh_revision
+            );
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if self.ctrl.solid.is_none()
+            || self.ctrl.geometry_stale
+            || self.active_invalid_sketch_gate_reason().is_some()
+        {
+            let notice =
+                "Evidence-Ergebnis verworfen (kein gueltiger aktueller 3D-Koerper / fehlerhafte Skizze)."
+                    .to_string();
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if self.build_evidence_scenario().is_err() {
+            let notice =
+                "Evidence-Ergebnis verworfen (aktuelles Szenario/OEM-Formular ist ungueltig)."
+                    .to_string();
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let fem_cert = self.active_verified_fem_cert_sha256();
+        let live_id = self
+            .workspaces
+            .optimize
+            .compute_live_evidence_identity(&self.ctrl, fem_cert.as_deref());
+        if captured_identity_sha256 != live_id.combined_sha256
+            || scenario_sha256 != live_id.scenario_sha256
+            || policy_choice != self.workspaces.optimize.policy_choice
+            || graph.part_name != self.ctrl.doc.name
+            || graph.fem_brep_solid_sha256 != live_id.brep_solid_sha256
+            || graph.scenario_sha256 != live_id.scenario_sha256
+            || !graph.verify_certificate_integrity()
+        {
+            let notice =
+                "Veraltetes Evidence-Ergebnis verworfen (Modell, B-Rep, FEM, Szenario, OEM oder Policy zwischenzeitlich geaendert)."
+                    .to_string();
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let live_policy = policy_choice.to_policy();
+        let verified_decision = if decision.policy_report.policy_name == live_policy.name {
+            decision
+        } else {
+            graph.evaluate_release(&live_policy)
+        };
+        let verdict = graph.overall_verdict;
+        let allowed = verified_decision.release_allowed;
+        self.workspaces.optimize.install_evidence_graph(
+            graph,
+            verified_decision,
+            live_id.clone(),
+            refresh_note.clone(),
+        );
+        self.last_evidence_identity_sha256 = Some(live_id.combined_sha256);
+        let status_label = if !allowed {
+            "BLOCKIERT"
+        } else if policy_choice == EvidencePolicyChoice::ConceptDesign {
+            "KONZEPT / ENTWURF (keine Fertigungsfreigabe)"
+        } else {
+            "POLICY ERFUELLT"
+        };
+        self.status_toast = format!(
+            "Evidence Graph: {:?} | Policy '{}': {status_label} ({refresh_note})",
+            verdict, live_policy.name
+        );
+        true
+    }
+
+    /// Submits an off-UI-thread 3-stage multi-fidelity workholding optimization run built from
+    /// the unified validated `effective_workholding_requirements()` (including OEM binding) and
+    /// stamped with a monotonic `workholding_job_generation` + `WorkholdingRunIdentity`.
+    pub(crate) fn submit_async_workholding_optimization(&mut self) -> Result<u64, String> {
+        let req = match self
+            .workspaces
+            .optimize
+            .effective_workholding_requirements()
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = format!("Spannmittel-Optimierung blockiert: {err}");
+                self.workspaces
+                    .optimize
+                    .clear_workholding_report_on_error(msg.clone());
+                self.status_toast = msg.clone();
+                return Err(msg);
+            }
+        };
+        let policy = self.workspaces.optimize.selected_validation_policy();
+        let captured_id = self.workspaces.optimize.compute_live_workholding_identity();
+        if captured_id.requirements_sha256 != req.compute_digest_sha256() {
+            let msg = "Spannmittel-Anforderungs-Digest inkonsistent (Start fail-closed blockiert)."
+                .to_string();
+            self.workspaces
+                .optimize
+                .clear_workholding_report_on_error(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let next_gen = self.workholding_job_generation.wrapping_add(1).max(1);
+        let doc_name = self.ctrl.doc.name.clone();
+        match self.worker.submit_workholding_optimization(
+            doc_name.clone(),
+            next_gen,
+            captured_id.combined_sha256.clone(),
+            req,
+            policy,
+        ) {
+            Ok(()) => {
+                self.workholding_job_generation = next_gen;
+                self.last_workholding_identity_sha256 = Some(captured_id.combined_sha256.clone());
+                self.in_flight_workholding_job = Some(InFlightWorkholdingJob {
+                    generation: next_gen,
+                    doc_name,
+                    identity: captured_id,
+                });
+                self.workspaces.optimize.workholding_job_running = true;
+                self.workspaces.optimize.last_error = None;
+                self.status_toast = format!(
+                    "Multi-Fidelity Spannmittel-Optimierung (Gen #{next_gen}) im Hintergrund gestartet..."
+                );
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.workspaces.optimize.workholding_job_running = false;
+                self.status_toast = format!("Spannmittel-Startfehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Fail-closed harvest gate for completed background Multi-Fidelity Workholding runs.
+    /// NEVER overwrites the active document's `self.workspaces.optimize.evidence_graph`!
+    /// On `Err(e)`, clears any stale prior report/winner so outdated finalists can never be loaded.
+    pub(crate) fn deliver_workholding_report_result(
+        &mut self,
+        doc_name: String,
+        job_generation: u64,
+        captured_identity_sha256: String,
+        result: Result<hainbuch_core::workholding::WorkholdingOptimizationReport, String>,
+    ) -> bool {
+        if self
+            .in_flight_workholding_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            let tracked = self.in_flight_workholding_job.take();
+            self.workspaces.optimize.workholding_job_running = false;
+            if let Some(tracked) = tracked {
+                if tracked.identity.combined_sha256 != captured_identity_sha256
+                    || tracked.doc_name != doc_name
+                {
+                    let notice =
+                        "Veralteter Spannmittel-Bericht verworfen (In-Flight-Job-Identitaet weicht ab)."
+                            .to_string();
+                    self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+            }
+        }
+        if job_generation != self.workholding_job_generation {
+            let notice = format!(
+                "Veralteter Spannmittel-Bericht (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.workholding_job_generation
+            );
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if doc_name != self.ctrl.doc.name {
+            let notice = format!(
+                "Veralteter Spannmittel-Bericht fuer Dokument '{doc_name}' (aktiv: '{}') verworfen.",
+                self.ctrl.doc.name
+            );
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let live_id = self.workspaces.optimize.compute_live_workholding_identity();
+        if captured_identity_sha256 != live_id.combined_sha256 {
+            let notice =
+                "Veralteter Spannmittel-Bericht verworfen (Anforderungen, OEM-Bindung oder Policy zwischenzeitlich geaendert)."
+                    .to_string();
+            self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        match result {
+            Ok(report) => {
+                let live_policy_digest = self
+                    .workspaces
+                    .optimize
+                    .selected_validation_policy()
+                    .policy_digest_sha256();
+                if report.requirements_sha256 != live_id.requirements_sha256
+                    || (!report.policy_digest_sha256.is_empty()
+                        && report.policy_digest_sha256 != live_policy_digest)
+                {
+                    let notice =
+                        "Spannmittel-Bericht verworfen (Anforderungs- oder Policy-Digest stimmt nicht mit aktuellem Stand ueberein)."
+                            .to_string();
+                    self.workspaces.optimize.last_discarded_stale_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+                let summary = report.summary_de.clone();
+                // CRITICAL: candidate graphs stay strictly inside `workholding_report.finalists`;
+                // NEVER overwrite the active document's `self.workspaces.optimize.evidence_graph`!
+                self.workspaces
+                    .optimize
+                    .install_workholding_report(report, live_id.clone());
+                self.last_workholding_identity_sha256 = Some(live_id.combined_sha256);
+                self.status_toast = summary;
+                true
+            }
+            Err(err) => {
+                self.workspaces
+                    .optimize
+                    .clear_workholding_report_on_error(err.clone());
+                self.status_toast = format!("Spannmittel-Optimierung fehlgeschlagen: {err}");
+                false
+            }
+        }
+    }
+
+    /// Adopts a specific validated candidate ID from the current fresh Workholding Optimization
+    /// report via off-live OCCT B-Rep staging (`stage_workholding_candidate_off_live`) BEFORE
+    /// mutating `self.ctrl.doc` or pushing Undo:
+    /// - Rejects fail-closed on missing/stale report, active background job, inconsistent ID,
+    ///   changed requirements/OEM/policy, or failed off-live B-Rep geometry/mass verification
+    ///   with ZERO mutations to `self.ctrl.doc`, Undo/Redo, active `evidence_graph`, or FEM/Drawing.
+    /// - Explicitly allows loading a valid concept/draft candidate even without industrial
+    ///   manufacturing release, clearly labeling it as concept/draft in the toast.
+    /// - No-op when the identical `ContentHash` is already active (`0` Undo pushed).
+    /// - Atomic **EXACTLY ONE** Undo snapshot on success + full rebuild/BVH/PMI/freshness resync.
+    pub(crate) fn load_workholding_candidate(&mut self, candidate_id: &str) -> Result<(), String> {
+        let summary = self.sync_optimize_freshness();
+        if self.workspaces.optimize.workholding_job_running {
+            let msg = "Uebernahme blockiert: Spannmittel-Optimierung laeuft noch im Hintergrund."
+                .to_string();
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        if !summary.workholding_is_fresh
+            || !self
+                .workspaces
+                .optimize
+                .workholding_stale_reasons
+                .is_empty()
+        {
+            let reason = if self
+                .workspaces
+                .optimize
+                .workholding_stale_reasons
+                .is_empty()
+            {
+                "Kein aktueller Spannmittel-Bericht vorhanden".to_string()
+            } else {
+                self.workspaces
+                    .optimize
+                    .workholding_stale_reasons
+                    .join(" | ")
+            };
+            let msg = format!("Uebernahme fail-closed blockiert (Bericht veraltet): {reason}");
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let live_req = self
+            .workspaces
+            .optimize
+            .effective_workholding_requirements()
+            .map_err(|e| {
+                let msg = format!("Uebernahme blockiert (Anforderungen/OEM ungueltig): {e}");
+                self.workspaces.optimize.last_error = Some(msg.clone());
+                self.status_toast = msg.clone();
+                msg
+            })?;
+        let live_wh_id = self.workspaces.optimize.compute_live_workholding_identity();
+        if self
+            .workspaces
+            .optimize
+            .workholding_captured_identity
+            .as_ref()
+            != Some(&live_wh_id)
+        {
+            let msg =
+                "Uebernahme fail-closed blockiert: Spannmittel-Bericht stimmt nicht mit der aktuellen Lauf-Identitaet ueberein."
+                    .to_string();
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let Some(report) = self.workspaces.optimize.workholding_report.as_ref() else {
+            let msg =
+                "Uebernahme blockiert: Kein aktueller Spannmittel-Bericht vorhanden.".to_string();
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let target_id = if candidate_id.trim().is_empty() {
+            match report.best_candidate_id.as_deref() {
+                Some(best_id) => best_id.to_string(),
+                None => {
+                    let msg =
+                        "Uebernahme blockiert: Kein gueltiger Best-Kandidat im Bericht vorhanden."
+                            .to_string();
+                    self.workspaces.optimize.last_error = Some(msg.clone());
+                    self.status_toast = msg.clone();
+                    return Err(msg);
+                }
+            }
+        } else {
+            candidate_id.trim().to_string()
+        };
+        let Some(finalist) = report.find_finalist(&target_id) else {
+            let msg = format!(
+                "Uebernahme fail-closed blockiert: Kandidat '{target_id}' existiert nicht im aktuellen Bericht."
+            );
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let finalist_release_allowed = finalist.release_allowed;
+        let finalist_fem_verified = finalist.fem_verified;
+
+        // Off-live OCCT B-Rep staging BEFORE touching live document or Undo stack!
+        let deflection = self.ctrl.mesh_quality_preset.deflection_mm();
+        let staged = hainbuch_core::workholding::stage_workholding_candidate_off_live(
+            report, &target_id, &live_req, deflection,
+        )
+        .map_err(|err| {
+            let msg = format!("Off-Live-Staging fuer Kandidat '{target_id}' fehlgeschlagen: {err}");
+            self.workspaces.optimize.last_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            msg
+        })?;
+
+        // No-op check: identical ContentHash already active -> 0 Undo pushed, untouched state!
+        let current_hash = hainbuch_core::evidence::ContentHash::from_json(&self.ctrl.doc);
+        let staged_hash = hainbuch_core::evidence::ContentHash::from_json(&staged.doc);
+        if current_hash == staged_hash && self.ctrl.solid.is_some() && !self.ctrl.geometry_stale {
+            self.workspaces.optimize.last_error = None;
+            self.status_toast = format!(
+                "Konzept-Kandidat {} ist bereits aktiv (keine Aenderung, 0 Undo).",
+                staged.candidate_id
+            );
+            return Ok(());
+        }
+
+        // Atomic 1-Undo adoption of verified off-live staged candidate
+        self.cancel_pending_cmd_headless();
+        let pre_snap = self.ctrl.doc.clone();
+        self.ctrl.push_undo_snapshot_labeled(
+            pre_snap,
+            format!("Spannmittel Konzept-Kandidat {}", staged.candidate_id),
+        );
+        self.ctrl.doc = staged.doc;
+        self.ctrl.rebuild();
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        self.sync_pmi_from_part_to_drawing();
+        self.workspaces.optimize.force_resync();
+        self.refresh_optimize_snapshot();
+        self.sync_fem_and_evidence_freshness();
+        self.workspaces.optimize.last_error = None;
+        self.status_toast = if finalist_release_allowed && finalist_fem_verified {
+            format!(
+                "Spannfutter-Kandidat {} ({:.3} kg) atomar als 3D-Modell uebernommen (1 Undo-Schritt)",
+                staged.candidate_id, staged.exact_mass_kg
+            )
+        } else {
+            format!(
+                "Konzept-/Entwurfs-Kandidat {} ({:.3} kg, ohne Fertigungsfreigabe / FEM nicht verifiziert) atomar als 3D-Modell uebernommen (1 Undo-Schritt)",
+                staged.candidate_id, staged.exact_mass_kg
+            )
+        };
+        Ok(())
+    }
+
+    /// Polls the non-blocking background engineering worker once and routes any completed
+    /// FEM, HLR drawing, 3D diff, Evidence Graph, or Workholding Optimization result through
+    /// its fail-closed delivery gate. Returns `true` when a result message was processed.
+    pub(crate) fn poll_background_worker_once(&mut self) -> bool {
+        let Some(bg_res) = self.worker.poll_result() else {
+            return false;
+        };
+        match bg_res {
+            BackgroundResult::FemAnalysis {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                job_cfg,
+                result: res,
+            } => {
+                let _ = self.handle_polled_fem_analysis_result(
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity,
+                    job_cfg,
+                    *res,
+                );
+            }
+            BackgroundResult::FemConvergence {
+                doc_name,
+                mesh_revision,
+                report: conv,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.workspaces.fem.fem_conv = Some(conv);
+                    self.status_toast = "Netzkonvergenzstudie abgeschlossen".into();
+                }
+            }
+            BackgroundResult::FemAdaptiveConvergence {
+                doc_name,
+                mesh_revision,
+                report: arep,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = arep.summary_de.clone();
+                    if let Some(ref fres) = arep.final_result {
+                        if let Some((_, live_id)) = self.live_fem_identity() {
+                            let cfg = self.workspaces.fem.fem_cfg.clone();
+                            self.workspaces
+                                .fem
+                                .apply_verified_result(fres.clone(), live_id, cfg);
+                        }
+                    }
+                    self.workspaces.fem.adaptive_conv = Some(*arep);
+                }
+            }
+            BackgroundResult::FemModal {
+                doc_name,
+                mesh_revision,
+                result: mres,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    let ok = mres.status == hainbuch_core::fem::FemStatus::Valid;
+                    let f1_msg = mres
+                        .modes
+                        .first()
+                        .map(|m| format!("f1 = {:.2} Hz", m.frequency_hz))
+                        .unwrap_or_default();
+                    self.workspaces
+                        .fem
+                        .apply_modal_result_for_revision(mres, Some(mesh_revision));
+                    self.status_toast = if ok {
+                        format!("Modalanalyse abgeschlossen ({f1_msg} | 3D-Amplitude aktiv)")
+                    } else {
+                        "Modalanalyse mit Fehler/Warnung beendet".into()
+                    };
+                } else {
+                    self.status_toast =
+                        "Veraltetes Modalanalyse-Ergebnis verworfen (Bauteil geaendert)".into();
+                }
+            }
+            BackgroundResult::FemThermal {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = match &result {
+                        Ok(t) => format!(
+                            "3D-Thermik fertig: {:.1}..{:.1} C | q_max={:.0} W/m2",
+                            t.min_temp_c, t.max_temp_c, t.max_heat_flux_w_m2
+                        ),
+                        Err(e) => format!("Thermik-Fehler: {e}"),
+                    };
+                    self.workspaces.fem.thermal_out = Some(result);
+                }
+            }
+            BackgroundResult::FemThermoMechanical {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = match &result {
+                        Ok(tm) => format!(
+                            "Thermo-Mechanik fertig: u_max={:.4} mm | s_vM={:.1} MPa | SF={:.2}x",
+                            tm.max_displacement_mm, tm.max_von_mises_mpa, tm.min_safety_factor
+                        ),
+                        Err(e) => format!("Thermo-Mechanik-Fehler: {e}"),
+                    };
+                    self.workspaces.fem.thermomech_out = Some(result);
+                }
+            }
+            BackgroundResult::FemBuckling {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = match &result {
+                        Ok(b) => format!(
+                            "Beulanalyse fertig: lambda_cr={:.2} ({})",
+                            b.critical_load_factor,
+                            if b.buckling_safe {
+                                "SICHER"
+                            } else {
+                                "KRITISCH"
+                            }
+                        ),
+                        Err(e) => format!("Beulanalyse-Fehler: {e}"),
+                    };
+                    self.workspaces.fem.buckling_out = Some(result);
+                }
+            }
+            BackgroundResult::FemElastoplastic {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = match &result {
+                        Ok(ep) => format!(
+                            "J2-Elastoplastizitaet fertig: u_max={:.4} mm | eps_p={:.5} | {}/{} Elem. plast.",
+                            ep.max_displacement_mm,
+                            ep.max_equiv_plastic_strain,
+                            ep.yielded_element_count,
+                            ep.total_element_count
+                        ),
+                        Err(e) => format!("Elastoplastizitaet-Fehler: {e}"),
+                    };
+                    self.workspaces.fem.elastoplastic_out = Some(result);
+                }
+            }
+            BackgroundResult::FemNlgeom {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    self.status_toast = match &result {
+                        Ok(nl) => format!(
+                            "NLGEOM fertig: u_NL={:.4} mm vs u_lin={:.4} mm (Faktor {:.3}x)",
+                            nl.max_displacement_mm,
+                            nl.linear_max_displacement_mm,
+                            nl.geometric_stiffening_ratio
+                        ),
+                        Err(e) => format!("NLGEOM-Fehler: {e}"),
+                    };
+                    self.workspaces.fem.nlgeom_out = Some(result);
+                }
+            }
+            BackgroundResult::DrawingGeneration {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                output,
+            } => {
+                let _ = self.deliver_drawing_generation_result(
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity,
+                    *output,
+                );
+            }
+            BackgroundResult::Visual3dDiff {
+                doc_name,
+                mesh_revision,
+                result,
+            } => {
+                if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                    match result {
+                        Ok(diff) => {
+                            let unit = self.panels.unit_system;
+                            let sign_mass = if diff.delta_mass_grams >= 0.0 {
+                                "+"
+                            } else {
+                                ""
+                            };
+                            self.status_toast = format!(
+                                "3D-Diff gegen '{}': +{} (Gruen) / -{} (Rot) | Delta={}{}",
+                                diff.baseline_label,
+                                unit.format_volume_mm3(diff.added_volume_mm3),
+                                unit.format_volume_mm3(diff.removed_volume_mm3),
+                                sign_mass,
+                                unit.format_mass_grams(diff.delta_mass_grams)
+                            );
+                            self.visual_diff_mesh_rev = mesh_revision;
+                            self.visual_diff = Some(diff);
+                            self.center_mode = CenterMode::Viewport3D;
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("3D-Diff Fehler: {e}");
+                        }
+                    }
+                }
+            }
+            BackgroundResult::EvidenceGraphRefresh {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity_sha256,
+                scenario_sha256,
+                policy_choice,
+                graph,
+                decision,
+                refresh_note,
+            } => {
+                let _ = self.deliver_evidence_graph_result(
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity_sha256,
+                    scenario_sha256,
+                    policy_choice,
+                    *graph,
+                    decision,
+                    refresh_note,
+                );
+            }
+            BackgroundResult::WorkholdingOptimization {
+                doc_name,
+                job_generation,
+                captured_identity_sha256,
+                result,
+            } => {
+                let _ = self.deliver_workholding_report_result(
+                    doc_name,
+                    job_generation,
+                    captured_identity_sha256,
+                    result.map(|b| *b),
+                );
+            }
+            BackgroundResult::WorkerAborted { label } => {
+                let abort_msg =
+                    format!("Hintergrund-Job '{label}' unerwartet abgebrochen (Worker-Fehler).");
+                if self.in_flight_evidence_job.take().is_some() {
+                    self.workspaces.optimize.evidence_job_running = false;
+                    self.workspaces.optimize.last_error = Some(abort_msg.clone());
+                }
+                if self.in_flight_workholding_job.take().is_some() {
+                    self.workspaces
+                        .optimize
+                        .clear_workholding_report_on_error(abort_msg.clone());
+                }
+                if self.in_flight_fem_job.take().is_some() {
+                    self.workspaces.fem.mark_cancelled();
+                }
+                if self.in_flight_drawing_job.take().is_some() {
+                    self.workspaces.drawing.last_discarded_stale_job_notice =
+                        Some(abort_msg.clone());
+                }
+                self.status_toast = abort_msg;
+            }
+        }
+        true
+    }
+
     fn show_optimize_panel(&mut self, ctx: &egui::Context) {
-        let prev_policy = self.workspaces.optimize.policy_choice;
+        // Frame-0 pre-check: detect any scenario/OEM/policy/model/FEM drift BEFORE painting widgets!
+        self.sync_optimize_freshness();
+        let fem_cert = self.active_verified_fem_cert_sha256();
         let mut opt_act = OptimizeAction::None;
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2282,15 +3340,13 @@ impl HainbuchCadApp {
                     ui,
                     &self.ctrl,
                     self.workspaces.calculix_lab.scan_report.as_ref(),
+                    fem_cert.as_deref(),
                 );
             });
         });
-        if self.workspaces.optimize.policy_choice != prev_policy {
-            let policy = self.workspaces.optimize.selected_validation_policy();
-            if let Some(ref graph) = self.workspaces.optimize.evidence_graph {
-                self.workspaces.optimize.release_decision = Some(graph.evaluate_release(&policy));
-            }
-        }
+        // Frame-0 post-check: immediately selectively invalidate & cancel superseded jobs if any
+        // scenario/OEM/policy widget changed on this frame!
+        self.sync_optimize_freshness();
         self.handle_optimize_action(ctx, opt_act);
     }
 
@@ -2454,125 +3510,70 @@ impl HainbuchCadApp {
                     }
                 }
             }
-            OptimizeAction::RefreshEvidenceGraph => {
-                let build = self.build_live_rebuild_output();
-                let scenario = self.build_evidence_scenario();
-                let policy = self.workspaces.optimize.selected_validation_policy();
-                let mut expected_cfg = self.workspaces.fem.fem_cfg.clone();
-                expected_cfg.material = self.ctrl.doc.material;
-
-                let refresh_note =
-                    if let Some(ref mut existing) = self.workspaces.optimize.evidence_graph {
-                        if existing.part_name == self.ctrl.doc.name {
-                            let outcome = existing.sync_fem_evidence_for_live_model(
-                                &self.ctrl.doc,
-                                &build,
-                                Some(&expected_cfg),
-                                &scenario,
-                                &policy,
-                            );
-                            format!("Inkrementell synchronisiert ({:?})", outcome.status)
-                        } else {
-                            *existing = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                                &self.ctrl.doc,
-                                &build,
-                                &scenario,
-                            );
-                            "Vollstaendig neu aufgebaut".into()
-                        }
+            OptimizeAction::BindOemDatasheetFile(opt_path) => match opt_path {
+                Some(path_str) => {
+                    let trimmed = path_str.trim();
+                    if trimmed.is_empty() {
+                        let msg = "Kein lokaler Datenblatt-Dateipfad angegeben.".to_string();
+                        self.workspaces.optimize.oem_verification_error = Some(msg.clone());
+                        self.status_toast = msg;
                     } else {
-                        self.workspaces.optimize.evidence_graph =
-                            Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                                &self.ctrl.doc,
-                                &build,
-                                &scenario,
-                            ));
-                        "Erstaufbau abgeschlossen".into()
-                    };
-
-                // If a fresh current FEM solve already exists in the FEM workspace and is not yet
-                // attached to this revision, attach it cleanly into the Evidence Graph & ledger.
-                if self.workspaces.fem.freshness.is_current_verified() {
-                    let already_valid = self
-                        .workspaces
-                        .optimize
-                        .evidence_graph
-                        .as_ref()
-                        .and_then(|g| g.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM))
-                        .is_some_and(|n| {
-                            n.status == hainbuch_core::evidence::EvidenceStatus::Valid
-                        });
-                    if !already_valid {
-                        self.attach_active_fem_to_evidence_graph();
+                        let _ = self.bind_oem_datasheet_file_path(std::path::Path::new(trimmed));
                     }
                 }
-
-                if let Some(ref graph) = self.workspaces.optimize.evidence_graph {
-                    let decision = graph.evaluate_release(&policy);
-                    self.status_toast = format!(
-                        "Evidence Graph: {:?} | Policy '{}': {} ({refresh_note})",
-                        graph.overall_verdict,
-                        policy.name,
-                        if decision.release_allowed {
-                            "FREIGEGEBEN"
-                        } else {
-                            "BLOCKIERT"
-                        }
-                    );
-                    self.workspaces.optimize.release_decision = Some(decision);
+                None => {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Hersteller-Datenblatt auswaehlen (SHA-256 Bindung)")
+                        .pick_file()
+                    {
+                        let _ = self.bind_oem_datasheet_file_path(&p);
+                    }
                 }
-                self.workspaces.optimize.last_refresh_summary = Some(refresh_note);
-                self.workspaces.optimize.last_error = None;
+            },
+            OptimizeAction::ReverifyOemDatasheetFile => {
+                let res = self.workspaces.optimize.reverify_bound_oem_datasheet_file();
+                self.sync_optimize_freshness();
+                match res {
+                    Ok(()) => {
+                        self.status_toast =
+                            "Gebundenes Hersteller-Datenblatt erfolgreich per Datei-SHA-256 erneut verifiziert"
+                                .into();
+                    }
+                    Err(err) => {
+                        self.status_toast =
+                            format!("Datenblatt-Nachpruefung fehlgeschlagen: {err}");
+                    }
+                }
+            }
+            OptimizeAction::RefreshEvidenceGraph => {
+                let _ = self.submit_async_evidence_graph_refresh();
+            }
+            OptimizeAction::CancelBackgroundEvidence => {
+                self.evidence_job_generation = self.evidence_job_generation.wrapping_add(1).max(1);
+                if self.in_flight_evidence_job.take().is_some() {
+                    self.worker.cancel_current();
+                }
+                self.workspaces.optimize.mark_evidence_job_cancelled(
+                    "Evidence-Graph-Pruefung abgebrochen (bestehender Zustand bleibt unveraendert).",
+                );
+                self.status_toast = "Hintergrund-Evidence-Pruefung abgebrochen".into();
             }
             OptimizeAction::RunWorkholdingMultiFidelity => {
-                let req = self.workspaces.optimize.workholding_req.clone();
-                match hainbuch_core::workholding::optimize_workholding_system(&req) {
-                    Ok(rep) => {
-                        self.status_toast = rep.summary_de.clone();
-                        if let Some(best) = rep.finalists.first() {
-                            self.workspaces.optimize.evidence_graph =
-                                Some(best.evidence_graph.clone());
-                        }
-                        self.workspaces.optimize.workholding_report = Some(rep);
-                        self.workspaces.optimize.last_error = None;
-                    }
-                    Err(e) => {
-                        self.workspaces.optimize.last_error = Some(e.clone());
-                        self.status_toast = format!("Spannmittel-Optimierung Fehler: {e}");
-                    }
-                }
+                let _ = self.submit_async_workholding_optimization();
             }
-            OptimizeAction::LoadBestWorkholdingCandidate => {
-                let winner = self
-                    .workspaces
-                    .optimize
-                    .workholding_report
-                    .as_ref()
-                    .and_then(|rep| {
-                        rep.finalists
-                            .iter()
-                            .find(|f| f.release_allowed)
-                            .map(|f| (f.params.clone(), rep.requirements.chuck_material))
-                    });
-                if let Some((params, mat)) = winner {
-                    let pre_snap = self.ctrl.doc.clone();
-                    self.ctrl.push_undo_snapshot_labeled(
-                        pre_snap,
-                        format!("Multi-Fidelity Spannfutter {}", params.candidate_id),
-                    );
-                    self.ctrl.doc =
-                        hainbuch_core::workholding::build_workholding_part_document(&params, mat);
-                    self.ctrl.rebuild();
-                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                    self.sync_pmi_from_part_to_drawing();
-                    self.workspaces.optimize.force_resync();
-                    self.refresh_optimize_snapshot();
-                    self.sync_fem_and_evidence_freshness();
-                    self.status_toast = format!(
-                        "Sieger-Spannfutter {} als 3D-Modell uebernommen",
-                        params.candidate_id
-                    );
+            OptimizeAction::CancelBackgroundWorkholding => {
+                self.workholding_job_generation =
+                    self.workholding_job_generation.wrapping_add(1).max(1);
+                if self.in_flight_workholding_job.take().is_some() {
+                    self.worker.cancel_current();
                 }
+                self.workspaces.optimize.mark_workholding_job_cancelled(
+                    "Multi-Fidelity Spannmittel-Optimierung abgebrochen.",
+                );
+                self.status_toast = "Hintergrund-Spannmittel-Optimierung abgebrochen".into();
+            }
+            OptimizeAction::LoadWorkholdingCandidate(candidate_id) => {
+                let _ = self.load_workholding_candidate(&candidate_id);
             }
         }
     }
@@ -9055,225 +10056,8 @@ impl eframe::App for HainbuchCadApp {
             Some(&self.workspaces.drawing.drawing_cfg),
         );
 
-        // Poll non-blocking background engineering worker (FEM / Mesh Convergence)
-        if let Some(bg_res) = self.worker.poll_result() {
-            match bg_res {
-                BackgroundResult::FemAnalysis {
-                    doc_name,
-                    mesh_revision,
-                    job_generation,
-                    captured_identity,
-                    job_cfg,
-                    result: res,
-                } => {
-                    let _ = self.handle_polled_fem_analysis_result(
-                        doc_name,
-                        mesh_revision,
-                        job_generation,
-                        captured_identity,
-                        job_cfg,
-                        *res,
-                    );
-                }
-                BackgroundResult::FemConvergence {
-                    doc_name,
-                    mesh_revision,
-                    report: conv,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.workspaces.fem.fem_conv = Some(conv);
-                        self.status_toast = "Netzkonvergenzstudie abgeschlossen".into();
-                    }
-                }
-                BackgroundResult::FemAdaptiveConvergence {
-                    doc_name,
-                    mesh_revision,
-                    report: arep,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = arep.summary_de.clone();
-                        if let Some(ref fres) = arep.final_result {
-                            if let Some((_, live_id)) = self.live_fem_identity() {
-                                let cfg = self.workspaces.fem.fem_cfg.clone();
-                                self.workspaces.fem.apply_verified_result(
-                                    fres.clone(),
-                                    live_id,
-                                    cfg,
-                                );
-                            }
-                        }
-                        self.workspaces.fem.adaptive_conv = Some(*arep);
-                    }
-                }
-                BackgroundResult::FemModal {
-                    doc_name,
-                    mesh_revision,
-                    result: mres,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        let ok = mres.status == hainbuch_core::fem::FemStatus::Valid;
-                        let f1_msg = mres
-                            .modes
-                            .first()
-                            .map(|m| format!("f1 = {:.2} Hz", m.frequency_hz))
-                            .unwrap_or_default();
-                        self.workspaces
-                            .fem
-                            .apply_modal_result_for_revision(mres, Some(mesh_revision));
-                        self.status_toast = if ok {
-                            format!("Modalanalyse abgeschlossen ({f1_msg} | 3D-Amplitude aktiv)")
-                        } else {
-                            "Modalanalyse mit Fehler/Warnung beendet".into()
-                        };
-                    } else {
-                        self.status_toast =
-                            "Veraltetes Modalanalyse-Ergebnis verworfen (Bauteil geaendert)".into();
-                    }
-                }
-                BackgroundResult::FemThermal {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = match &result {
-                            Ok(t) => format!(
-                                "3D-Thermik fertig: {:.1}..{:.1} C | q_max={:.0} W/m2",
-                                t.min_temp_c, t.max_temp_c, t.max_heat_flux_w_m2
-                            ),
-                            Err(e) => format!("Thermik-Fehler: {e}"),
-                        };
-                        self.workspaces.fem.thermal_out = Some(result);
-                    }
-                }
-                BackgroundResult::FemThermoMechanical {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = match &result {
-                            Ok(tm) => format!(
-                                "Thermo-Mechanik fertig: u_max={:.4} mm | s_vM={:.1} MPa | SF={:.2}x",
-                                tm.max_displacement_mm, tm.max_von_mises_mpa, tm.min_safety_factor
-                            ),
-                            Err(e) => format!("Thermo-Mechanik-Fehler: {e}"),
-                        };
-                        self.workspaces.fem.thermomech_out = Some(result);
-                    }
-                }
-                BackgroundResult::FemBuckling {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = match &result {
-                            Ok(b) => format!(
-                                "Beulanalyse fertig: lambda_cr={:.2} ({})",
-                                b.critical_load_factor,
-                                if b.buckling_safe {
-                                    "SICHER"
-                                } else {
-                                    "KRITISCH"
-                                }
-                            ),
-                            Err(e) => format!("Beulanalyse-Fehler: {e}"),
-                        };
-                        self.workspaces.fem.buckling_out = Some(result);
-                    }
-                }
-                BackgroundResult::FemElastoplastic {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = match &result {
-                            Ok(ep) => format!(
-                                "J2-Elastoplastizitaet fertig: u_max={:.4} mm | eps_p={:.5} | {}/{} Elem. plast.",
-                                ep.max_displacement_mm,
-                                ep.max_equiv_plastic_strain,
-                                ep.yielded_element_count,
-                                ep.total_element_count
-                            ),
-                            Err(e) => format!("Elastoplastizitaet-Fehler: {e}"),
-                        };
-                        self.workspaces.fem.elastoplastic_out = Some(result);
-                    }
-                }
-                BackgroundResult::FemNlgeom {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.status_toast = match &result {
-                            Ok(nl) => format!(
-                                "NLGEOM fertig: u_NL={:.4} mm vs u_lin={:.4} mm (Faktor {:.3}x)",
-                                nl.max_displacement_mm,
-                                nl.linear_max_displacement_mm,
-                                nl.geometric_stiffening_ratio
-                            ),
-                            Err(e) => format!("NLGEOM-Fehler: {e}"),
-                        };
-                        self.workspaces.fem.nlgeom_out = Some(result);
-                    }
-                }
-                BackgroundResult::DrawingGeneration {
-                    doc_name,
-                    mesh_revision,
-                    job_generation,
-                    captured_identity,
-                    output,
-                } => {
-                    let _ = self.deliver_drawing_generation_result(
-                        doc_name,
-                        mesh_revision,
-                        job_generation,
-                        captured_identity,
-                        *output,
-                    );
-                }
-                BackgroundResult::Visual3dDiff {
-                    doc_name,
-                    mesh_revision,
-                    result,
-                } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        match result {
-                            Ok(diff) => {
-                                let unit = self.panels.unit_system;
-                                let sign_mass = if diff.delta_mass_grams >= 0.0 {
-                                    "+"
-                                } else {
-                                    ""
-                                };
-                                self.status_toast = format!(
-                                    "3D-Diff gegen '{}': +{} (Gruen) / -{} (Rot) | Delta={}{}",
-                                    diff.baseline_label,
-                                    unit.format_volume_mm3(diff.added_volume_mm3),
-                                    unit.format_volume_mm3(diff.removed_volume_mm3),
-                                    sign_mass,
-                                    unit.format_mass_grams(diff.delta_mass_grams)
-                                );
-                                self.visual_diff_mesh_rev = mesh_revision;
-                                self.visual_diff = Some(diff);
-                                self.center_mode = CenterMode::Viewport3D;
-                            }
-                            Err(e) => {
-                                self.status_toast = format!("3D-Diff Fehler: {e}");
-                            }
-                        }
-                    }
-                }
-                BackgroundResult::WorkerAborted { label } => {
-                    self.status_toast = format!(
-                        "Hintergrund-Job '{label}' unerwartet abgebrochen (Worker-Fehler)."
-                    );
-                }
-            }
-        }
+        // Poll non-blocking background engineering worker (FEM / Drawing / Evidence / Workholding)
+        let _ = self.poll_background_worker_once();
         if self.worker.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -9988,6 +10772,9 @@ impl eframe::App for HainbuchCadApp {
         );
         if current_watermark != self.last_fem_sync_watermark {
             self.sync_fem_and_evidence_freshness();
+        } else if self.in_flight_evidence_job.is_some() || self.in_flight_workholding_job.is_some()
+        {
+            self.sync_optimize_freshness();
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
@@ -11311,11 +12098,13 @@ mod tests {
                         );
                     }
                     CenterMode::Optimize => {
+                        let fem_cert = app.active_verified_fem_cert_sha256();
                         let _ = crate::workspaces::optimize::ui_optimize_lab(
                             &mut app.workspaces.optimize,
                             ui,
                             &app.ctrl,
                             app.workspaces.calculix_lab.scan_report.as_ref(),
+                            fem_cert.as_deref(),
                         );
                     }
                     _ => {}
@@ -17059,6 +17848,919 @@ mod tests {
         assert!(app_hcproj.project_open_notice.is_none());
         assert!((app_hcproj.ctrl.mass_props.volume_mm3 - final_vol).abs() < 1e-3);
 
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(
+            examples_before, examples_after,
+            "examples/ must remain 100% read-only and byte-identical"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn c15_wait_for_worker_poll(app: &mut HainbuchCadApp, timeout_secs: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        while std::time::Instant::now() < deadline {
+            if app.poll_background_worker_once() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        false
+    }
+
+    /// Cycle 15 Priorities 2 & 3 — Baseline-Coverage Frame-0 Staleness, Selective FEM Preservation,
+    /// Deterministic Async Race Guards & Off-Live Staging Fail-Closed Suite.
+    #[test]
+    fn c15_p2_p3_frame0_scenario_staleness_selective_fem_preservation_and_async_race_guards() {
+        use crate::workspaces::optimize::{EvidenceBannerStatus, OemSpecMode};
+        use hainbuch_core::engineering::{LengthMm, Rpm, TemperatureDeltaK, TorqueNm};
+        use hainbuch_core::evidence::{
+            ContentHash, EvidenceStatus, NODE_CLAMPING, NODE_RELEASE_GATE, NODE_STRUCTURAL_FEM,
+        };
+        use hainbuch_core::fem::{BoundarySide, FemConfig, FemMesherKind, FemStatus};
+        use hainbuch_core::MaterialKind;
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.center_mode = CenterMode::Optimize;
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.workspaces.optimize.workholding_req.operating_rpm = Rpm(30.0);
+        app.workspaces.optimize.workholding_req.max_runout_um = 18.0;
+        app.workspaces
+            .optimize
+            .workholding_req
+            .min_wall_thickness_mm = LengthMm(2.0);
+        app.workspaces.optimize.workholding_req.workpiece_id = LengthMm(0.0);
+        app.workspaces.optimize.workholding_req.delta_temp_k = TemperatureDeltaK(15.0);
+        app.workspaces.optimize.workholding_req.max_brep_finalists = 2;
+
+        // 1. Solve & attach a real bound Schema v3 FEM so NODE_STRUCTURAL_FEM == Valid!
+        let fem_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [4000.0, -6000.0, 2000.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = fem_cfg.clone();
+        app.fem_job_generation = 1;
+        let (_, live_fem_id) = app.live_fem_identity().expect("live fem id");
+        let snap = app.ctrl.capture_fem_snapshot().expect("fem snapshot");
+        let fem_res = hainbuch_core::fem::run_fem_analysis_on_snapshot(
+            &snap,
+            &fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("run voxel fem");
+        assert_eq!(fem_res.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(1, Some(live_fem_id), fem_cfg.clone(), fem_res));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        let initial_ev_cert = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("ev graph")
+            .graph_certificate_sha256
+            .clone();
+
+        // 2. Run a real async Workholding optimization job -> MUST NOT overwrite active evidence_graph!
+        let wh_gen_1 = app
+            .submit_async_workholding_optimization()
+            .expect("submit workholding 1");
+        assert!(app.workspaces.optimize.workholding_job_running);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 45),
+            "workholding 1 completed"
+        );
+        assert!(!app.workspaces.optimize.workholding_job_running);
+        assert!(app.workspaces.optimize.workholding_report.is_some());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("ev graph after wh")
+                .graph_certificate_sha256,
+            initial_ev_cert,
+            "RunWorkholdingMultiFidelity must NEVER overwrite active document's evidence_graph"
+        );
+        let baseline_report = app
+            .workspaces
+            .optimize
+            .workholding_report
+            .clone()
+            .expect("baseline workholding report");
+        let baseline_wh_id = app
+            .workspaces
+            .optimize
+            .workholding_captured_identity
+            .clone()
+            .expect("baseline wh id");
+        let baseline_ev_graph = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .clone()
+            .expect("baseline ev graph");
+        let baseline_ev_id = app
+            .workspaces
+            .optimize
+            .evidence_captured_identity
+            .clone()
+            .expect("baseline ev id");
+        let baseline_decision = app
+            .workspaces
+            .optimize
+            .release_decision
+            .clone()
+            .expect("baseline decision");
+        let baseline_mesh_rev = app.ctrl.mesh_revision;
+
+        // 3. Multi-frame Frame-0 staleness across ALL scenario/OEM/policy edits WITHOUT mesh change:
+        //    proves zero stale green frame, Load immediately disabled, AND NODE_STRUCTURAL_FEM preserved!
+        type ScenarioMutator = fn(&mut HainbuchCadApp);
+        let scenario_mutations: [(&str, ScenarioMutator); 10] = [
+            ("operating_rpm", |a| {
+                a.workspaces.optimize.workholding_req.operating_rpm = Rpm(6500.0);
+            }),
+            ("cutting_torque", |a| {
+                a.workspaces.optimize.workholding_req.cutting_torque = TorqueNm(145.0);
+            }),
+            ("delta_temp_k", |a| {
+                a.workspaces.optimize.workholding_req.delta_temp_k = TemperatureDeltaK(35.0);
+            }),
+            ("workpiece_friction_mu", |a| {
+                a.workspaces.optimize.workholding_req.workpiece_friction_mu = 0.14;
+            }),
+            ("friction_uncertainty_pct", |a| {
+                a.workspaces
+                    .optimize
+                    .workholding_req
+                    .friction_uncertainty_pct = 25.0;
+            }),
+            ("workpiece_od", |a| {
+                a.workspaces.optimize.workholding_req.workpiece_od = LengthMm(52.0);
+            }),
+            ("workpiece_material", |a| {
+                a.workspaces.optimize.workholding_req.workpiece_material =
+                    MaterialKind::Aluminum6061;
+            }),
+            ("min_wall_thickness_mm", |a| {
+                a.workspaces.optimize.workholding_req.min_wall_thickness_mm = LengthMm(4.0);
+            }),
+            ("max_runout_um", |a| {
+                a.workspaces.optimize.workholding_req.max_runout_um = 6.0;
+            }),
+            ("oem_spec_mode", |a| {
+                a.workspaces.optimize.oem_spec_mode = OemSpecMode::ManualAssumption;
+                a.workspaces.optimize.oem_vendor = "TestOEM".into();
+                a.workspaces.optimize.oem_product_family = "ManualSeries".into();
+                a.workspaces.optimize.oem_product_code = "MS-65".into();
+                a.workspaces.optimize.oem_product_revision = "Rev-A".into();
+                a.workspaces.optimize.oem_max_rpm = 7500.0;
+                a.workspaces.optimize.oem_max_axial_draw_force_kn = 45.0;
+                a.workspaces.optimize.oem_assumption_note = "Nur Konzeptannahme".into();
+            }),
+        ];
+
+        for (label, mutate) in scenario_mutations {
+            // Reset to exact clean baseline before each mutation probe
+            app.workspaces.optimize.workholding_req.operating_rpm = Rpm(30.0);
+            app.workspaces.optimize.workholding_req.cutting_torque = TorqueNm(100.0);
+            app.workspaces.optimize.workholding_req.delta_temp_k = TemperatureDeltaK(15.0);
+            app.workspaces
+                .optimize
+                .workholding_req
+                .workpiece_friction_mu = 0.22;
+            app.workspaces
+                .optimize
+                .workholding_req
+                .friction_uncertainty_pct = 15.0;
+            app.workspaces.optimize.workholding_req.workpiece_od = LengthMm(40.0);
+            app.workspaces.optimize.workholding_req.workpiece_id = LengthMm(0.0);
+            app.workspaces.optimize.workholding_req.workpiece_material =
+                MaterialKind::AlloySteel42CrMo4;
+            app.workspaces
+                .optimize
+                .workholding_req
+                .min_wall_thickness_mm = LengthMm(2.0);
+            app.workspaces.optimize.workholding_req.max_runout_um = 18.0;
+            app.workspaces.optimize.oem_spec_mode = OemSpecMode::None;
+            app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+            app.workspaces.optimize.install_evidence_graph(
+                baseline_ev_graph.clone(),
+                baseline_decision.clone(),
+                baseline_ev_id.clone(),
+                "Baseline",
+            );
+            app.workspaces
+                .optimize
+                .install_workholding_report(baseline_report.clone(), baseline_wh_id.clone());
+
+            mutate(&mut app);
+            assert_eq!(
+                app.ctrl.mesh_revision, baseline_mesh_rev,
+                "scenario edit '{label}' must not touch mesh_revision"
+            );
+
+            // Frame 0 render: MUST immediately show STALE, NEVER green, Load disabled, FEM preserved!
+            let out_f0 = ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_optimize_panel(ctx)
+            });
+            let texts_f0: Vec<String> = collect_painted_texts(&out_f0)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(
+                texts_f0.iter().any(|t| t.contains("STALE / VERALTET")),
+                "Frame 0 after '{label}' mutation must paint STALE banner immediately"
+            );
+            assert!(
+                !texts_f0
+                    .iter()
+                    .any(|t| t.contains("AKTUELL / POLICY ERFUELLT")),
+                "Frame 0 after '{label}' mutation must NEVER paint green AKTUELL banner"
+            );
+            assert!(
+                !app.workspaces
+                    .optimize
+                    .release_decision
+                    .as_ref()
+                    .expect("release decision")
+                    .release_allowed,
+                "release_decision must be blocked on Frame 0 after '{label}'"
+            );
+            assert!(
+                app.workspaces
+                    .optimize
+                    .can_load_selected_workholding_candidate()
+                    .is_err(),
+                "Load candidate must be disabled on Frame 0 after '{label}'"
+            );
+            let eg = app
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("eg present");
+            assert_eq!(
+                eg.nodes.get(NODE_STRUCTURAL_FEM).map(|n| n.status),
+                Some(EvidenceStatus::Valid),
+                "selective scenario invalidation for '{label}' MUST preserve NODE_STRUCTURAL_FEM Valid!"
+            );
+            assert_eq!(
+                eg.nodes.get(NODE_CLAMPING).map(|n| n.status),
+                Some(EvidenceStatus::Stale),
+                "scenario-dependent NODE_CLAMPING must flip to Stale on '{label}'"
+            );
+            assert_eq!(
+                eg.nodes.get(NODE_RELEASE_GATE).map(|n| n.status),
+                Some(EvidenceStatus::Stale),
+                "NODE_RELEASE_GATE must flip to Stale on '{label}'"
+            );
+            assert!(
+                eg.verify_certificate_integrity(),
+                "selectively invalidated graph certificate must remain intact for '{label}'"
+            );
+        }
+
+        // Policy switch while ALREADY stale -> MUST stay blocked/stale, NEVER green!
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::IndustrialRelease;
+        let out_pol_stale = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+        let texts_pol_stale: Vec<String> = collect_painted_texts(&out_pol_stale)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(texts_pol_stale
+            .iter()
+            .any(|t| t.contains("STALE / VERALTET")));
+        assert!(
+            !app.workspaces
+                .optimize
+                .release_decision
+                .as_ref()
+                .expect("pol stale dec")
+                .release_allowed
+        );
+
+        // Policy switch from fresh baseline -> Frame-0 stale for both Evidence & Workholding!
+        app.workspaces.optimize.oem_spec_mode = OemSpecMode::None;
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.workspaces.optimize.install_evidence_graph(
+            baseline_ev_graph.clone(),
+            baseline_decision.clone(),
+            baseline_ev_id.clone(),
+            "Baseline",
+        );
+        app.workspaces
+            .optimize
+            .install_workholding_report(baseline_report.clone(), baseline_wh_id.clone());
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::DigitalTwinRelease;
+        let sum_pol = app.sync_optimize_freshness();
+        assert_eq!(
+            sum_pol.evidence_banner_status,
+            Some(EvidenceBannerStatus::StaleNotReleasable)
+        );
+        assert!(!sum_pol.workholding_is_fresh);
+        assert!(app
+            .workspaces
+            .optimize
+            .can_load_selected_workholding_candidate()
+            .is_err());
+
+        // 4. Deterministic Late-Result Races — Evidence Graph (same doc_name, DIFFERENT model + active Job B):
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        let mut alt_doc = PartDocument::sample_hainbuch_flange();
+        alt_doc.set_parameter(
+            "Flansch_H",
+            "22",
+            "mm",
+            "Andere Modellrevision gleicher Name",
+        );
+        let same_name = alt_doc.name.clone();
+        assert_eq!(same_name, baseline_ev_graph.part_name);
+        app.ctrl.doc = alt_doc;
+        app.ctrl.rebuild();
+        let live_mesh_rev_alt = app.ctrl.mesh_revision;
+        let live_ev_gen_alt = app.evidence_job_generation;
+        // Deliver late Result A matching doc_name, mesh_revision, AND job_generation, but old B-Rep/model!
+        assert!(
+            !app.deliver_evidence_graph_result(
+                same_name.clone(),
+                live_mesh_rev_alt,
+                live_ev_gen_alt,
+                baseline_ev_id.combined_sha256.clone(),
+                baseline_ev_id.scenario_sha256.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                baseline_ev_graph.clone(),
+                baseline_decision.clone(),
+                "Late stale same-name result".into(),
+            ),
+            "late Evidence result with SAME doc_name but DIFFERENT model/B-Rep MUST be rejected fail-closed"
+        );
+        assert!(app
+            .workspaces
+            .optimize
+            .last_discarded_stale_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("verworfen")));
+
+        // Active newer Evidence Job B must NOT be consumed by late Result A!
+        let ev_gen_b = app
+            .submit_async_evidence_graph_refresh()
+            .expect("submit evidence job B");
+        assert!(app.in_flight_evidence_job.is_some());
+        assert!(app.workspaces.optimize.evidence_job_running);
+        assert!(
+            !app.deliver_evidence_graph_result(
+                same_name.clone(),
+                live_mesh_rev_alt,
+                ev_gen_b.saturating_sub(1),
+                baseline_ev_id.combined_sha256.clone(),
+                baseline_ev_id.scenario_sha256.clone(),
+                EvidencePolicyChoice::ConceptDesign,
+                baseline_ev_graph.clone(),
+                baseline_decision.clone(),
+                "Late superseded A while B active".into(),
+            ),
+            "late Evidence A must be rejected without consuming active Job B"
+        );
+        assert!(
+            app.in_flight_evidence_job
+                .as_ref()
+                .is_some_and(|j| j.generation == ev_gen_b),
+            "active newer Evidence Job B must stay tracked"
+        );
+        assert!(app.workspaces.optimize.evidence_job_running);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "real async Evidence Job B completed"
+        );
+        assert!(app.in_flight_evidence_job.is_none());
+        assert!(!app.workspaces.optimize.evidence_job_running);
+        let ev_b_cert = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("fresh B graph")
+            .graph_certificate_sha256
+            .clone();
+
+        // 5. Deterministic Late-Result Races — Workholding (changed req, policy switch, active Job B, failed run):
+        let wh_gen_b = app
+            .submit_async_workholding_optimization()
+            .expect("submit workholding job B");
+        assert!(app.in_flight_workholding_job.is_some());
+        assert!(app.workspaces.optimize.workholding_job_running);
+        // Late Result A (old generation) while Job B is in flight -> rejected WITHOUT touching Job B!
+        assert!(
+            !app.deliver_workholding_report_result(
+                app.ctrl.doc.name.clone(),
+                wh_gen_1,
+                baseline_wh_id.combined_sha256.clone(),
+                Ok(baseline_report.clone()),
+            ),
+            "late Workholding A must be rejected while Job B is active"
+        );
+        assert!(
+            app.in_flight_workholding_job
+                .as_ref()
+                .is_some_and(|j| j.generation == wh_gen_b),
+            "active Workholding Job B must remain intact"
+        );
+        assert!(app.workspaces.optimize.workholding_job_running);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 45),
+            "real async Workholding Job B completed"
+        );
+        assert!(!app.workspaces.optimize.workholding_job_running);
+        // Active document's evidence_graph STILL untouched!
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("ev B still intact")
+                .graph_certificate_sha256,
+            ev_b_cert
+        );
+
+        // Policy switch rejects late result with old policy identity
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::IndustrialRelease;
+        let _ = app.sync_optimize_freshness();
+        assert!(
+            !app.deliver_workholding_report_result(
+                app.ctrl.doc.name.clone(),
+                app.workholding_job_generation,
+                baseline_wh_id.combined_sha256.clone(),
+                Ok(baseline_report.clone()),
+            ),
+            "late Workholding result for old policy must be rejected"
+        );
+
+        // Failed workholding run at current gen & identity MUST clear stale winner fail-closed!
+        let cur_wh_id = app.workspaces.optimize.compute_live_workholding_identity();
+        assert!(app.workspaces.optimize.workholding_report.is_some());
+        assert!(!app.deliver_workholding_report_result(
+            app.ctrl.doc.name.clone(),
+            app.workholding_job_generation,
+            cur_wh_id.combined_sha256,
+            Err("Simulierter Optimierer-Fehler".into()),
+        ));
+        assert!(
+            app.workspaces.optimize.workholding_report.is_none(),
+            "failed workholding run MUST clear stale prior report so old winner cannot be loaded"
+        );
+        assert!(app.workspaces.optimize.selected_candidate_id.is_none());
+        assert!(app
+            .workspaces
+            .optimize
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Simulierter Optimierer-Fehler")));
+
+        // 6. Off-Live Staging Fail-Closed (missing ID, stale report) & No-op Protection (0 Undo):
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.workspaces
+            .optimize
+            .install_workholding_report(baseline_report.clone(), baseline_wh_id.clone());
+        let pre_undo_len = app.ctrl.undo_labels.len();
+        let pre_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        assert!(
+            app.load_workholding_candidate("C999_NON_EXISTENT").is_err(),
+            "non-existent candidate ID must fail closed"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), pre_undo_len);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), pre_doc_hash);
+
+        let best_id = baseline_report
+            .best_candidate_id
+            .clone()
+            .expect("best candidate id");
+        // Adopt valid concept candidate -> EXACTLY 1 atomic Undo!
+        app.load_workholding_candidate(&best_id)
+            .expect("off-live staged adoption succeeds");
+        assert_eq!(app.ctrl.undo_labels.len(), pre_undo_len + 1);
+        assert!(app.status_toast.contains("ohne Fertigungsfreigabe"));
+        // Repeat identical adoption -> No-op (0 additional Undo pushed)!
+        app.load_workholding_candidate(&best_id)
+            .expect("identical adoption is clean no-op");
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            pre_undo_len + 1,
+            "re-adopting identical active candidate must push 0 Undo entries"
+        );
+    }
+
+    /// Cycle 15 Priority 4 — Full Integrated Manual Workholding Workflow E2E (`egui::Context::run`,
+    /// disposable copy of `examples/spannflansch_dn110.hcad`, ZERO AI/MCP, read-only `examples/`).
+    #[test]
+    fn c15_p4_integrated_manual_workholding_digital_twin_multiframe_egui_e2e() {
+        use crate::workspaces::optimize::{EvidenceBannerStatus, OemSpecMode};
+        use hainbuch_core::engineering::{
+            LengthMm, ManufacturerSpecProvenance, Rpm, TemperatureDeltaK, TorqueNm,
+        };
+        use hainbuch_core::evidence::ContentHash;
+
+        let examples_before = c14_snapshot_examples_sha256();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle15_workholding_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // 1. Copy read-only example into disposable temp directory and open via Desktop path
+        let src_example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let work_copy = tmp.join("disposable_spannflansch_dn110.hcad");
+        std::fs::copy(&src_example, &work_copy).expect("copy disposable example");
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+        app.open_part_or_project_path(&work_copy);
+        assert!(app.ctrl.solid.is_some());
+        let orig_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let orig_vol = app.ctrl.mass_props.volume_mm3;
+        let orig_name = app.ctrl.doc.name.clone();
+
+        // 2. Open Optimize Studio -> verify honest clean defaults (NO fabricated TOPlus / Rev. 2026)
+        app.center_mode = CenterMode::Optimize;
+        assert_eq!(app.workspaces.optimize.oem_spec_mode, OemSpecMode::None);
+        assert!(app.workspaces.optimize.oem_product_family.is_empty());
+        assert!(app.workspaces.optimize.oem_product_revision.is_empty());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+
+        // 3. Configure manual requirements & ManualAssumption OEM provenance (NOT verified!)
+        app.workspaces.optimize.workholding_req.operating_rpm = Rpm(6_000.0);
+        app.workspaces.optimize.workholding_req.manufacturer_max_rpm = Rpm(8_000.0);
+        app.workspaces.optimize.workholding_req.cutting_torque = TorqueNm(85.0);
+        app.workspaces.optimize.workholding_req.delta_temp_k = TemperatureDeltaK(20.0);
+        app.workspaces.optimize.workholding_req.workpiece_od = LengthMm(40.0);
+        app.workspaces.optimize.workholding_req.workpiece_id = LengthMm(18.0);
+        app.workspaces
+            .optimize
+            .workholding_req
+            .min_clamping_force_kn = 22.0;
+        app.workspaces.optimize.workholding_req.max_mass_kg = 4.5;
+        app.workspaces.optimize.workholding_req.max_brep_finalists = 2;
+
+        app.workspaces.optimize.oem_spec_mode = OemSpecMode::ManualAssumption;
+        app.workspaces.optimize.oem_vendor = "Synthetic Precision GmbH".into();
+        app.workspaces.optimize.oem_product_family = "ColletFixture-Test".into();
+        app.workspaces.optimize.oem_product_code = "CFT-65-SYNTH".into();
+        app.workspaces.optimize.oem_product_revision = "Rev-2026-SYN".into();
+        app.workspaces.optimize.oem_datasheet_ref = "SYN-DS-001".into();
+        app.workspaces.optimize.oem_max_rpm = 8_000.0;
+        app.workspaces.optimize.oem_max_axial_draw_force_kn = 60.0;
+        app.workspaces.optimize.oem_max_clamping_force_kn = 130.0;
+        app.workspaces.optimize.oem_min_workpiece_od_mm = 10.0;
+        app.workspaces.optimize.oem_max_workpiece_od_mm = 65.0;
+        app.workspaces.optimize.oem_assumption_note =
+            "Manuelle Konzeptannahme ohne Quelldatei".into();
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::DigitalTwinRelease;
+
+        // Run async Evidence Graph refresh with ManualAssumption -> DigitalTwinRelease MUST block!
+        app.handle_optimize_action(&ctx, OptimizeAction::RefreshEvidenceGraph);
+        assert!(app.workspaces.optimize.evidence_job_running);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "manual assumption evidence refresh completed"
+        );
+        let rd_manual = app
+            .workspaces
+            .optimize
+            .release_decision
+            .as_ref()
+            .expect("manual assumption release decision");
+        assert!(!rd_manual.release_allowed);
+        assert!(
+            rd_manual
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.code == "MANUFACTURER_SPEC_PROVENANCE_UNVERIFIED"),
+            "ManualAssumption MUST trigger MANUFACTURER_SPEC_PROVENANCE_UNVERIFIED under DigitalTwinRelease, got: {:?}",
+            rd_manual.policy_report.violations
+        );
+
+        // 4. Bind real synthetic local OEM datasheet file via OptimizeAction::BindOemDatasheetFile
+        //    (first test missing file -> fail-closed error, 0 Undo, open model untouched!)
+        let pre_bind_undo = app.ctrl.undo_labels.len();
+        app.workspaces.optimize.oem_verified_by = "Pruefingenieur Cycle15".into();
+        app.workspaces.optimize.oem_verified_date_iso = "2026-12-28".into();
+        app.workspaces.optimize.oem_source_media_type = "text/plain".into();
+        app.workspaces.optimize.oem_source_units = "SI (mm, N, rpm)".into();
+
+        let missing_ds = tmp.join("does_not_exist_datasheet.txt");
+        app.handle_optimize_action(
+            &ctx,
+            OptimizeAction::BindOemDatasheetFile(Some(missing_ds.display().to_string())),
+        );
+        assert!(app.workspaces.optimize.oem_verified_binding.is_none());
+        assert!(app.workspaces.optimize.oem_verification_error.is_some());
+        assert_eq!(app.ctrl.undo_labels.len(), pre_bind_undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+
+        let synth_ds_path = tmp.join("synthetic_oem_datasheet_rev2026syn.txt");
+        let synth_ds_bytes = b"SYNTHETIC TEST FIXTURE DATASHEET\nFamily: ColletFixture-Test\nCode: CFT-65-SYNTH\nRev: Rev-2026-SYN\nMaxRPM: 8000\nMaxAxialDraw_kN: 60\n";
+        std::fs::write(&synth_ds_path, synth_ds_bytes).expect("write synthetic datasheet");
+        let expected_ds_sha = hainbuch_core::drawing::sha256_hex(synth_ds_bytes);
+
+        app.handle_optimize_action(
+            &ctx,
+            OptimizeAction::BindOemDatasheetFile(Some(synth_ds_path.display().to_string())),
+        );
+        let bound_oem = app
+            .workspaces
+            .optimize
+            .oem_verified_binding
+            .clone()
+            .expect("verified OEM datasheet bound");
+        assert!(bound_oem.is_verified_source_document());
+        match &bound_oem.provenance {
+            ManufacturerSpecProvenance::VerifiedSourceDocument(doc) => {
+                assert_eq!(doc.source_document_sha256, expected_ds_sha);
+            }
+            other => panic!("expected VerifiedSourceDocument, got {other:?}"),
+        }
+        assert_eq!(app.ctrl.undo_labels.len(), pre_bind_undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+
+        // Tamper 1 byte on disk -> Reverify fails closed; restore -> Reverify succeeds!
+        let mut tampered_ds = synth_ds_bytes.to_vec();
+        tampered_ds[0] = b'X';
+        std::fs::write(&synth_ds_path, &tampered_ds).expect("write tampered datasheet");
+        app.handle_optimize_action(&ctx, OptimizeAction::ReverifyOemDatasheetFile);
+        assert!(app.workspaces.optimize.oem_verification_error.is_some());
+        std::fs::write(&synth_ds_path, synth_ds_bytes).expect("restore synthetic datasheet");
+        app.handle_optimize_action(&ctx, OptimizeAction::ReverifyOemDatasheetFile);
+        assert!(app.workspaces.optimize.oem_verification_error.is_none());
+
+        // 5. Start async Workholding Optimization & Cancel cleanly via OptimizeAction
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        app.handle_optimize_action(&ctx, OptimizeAction::RunWorkholdingMultiFidelity);
+        assert!(app.workspaces.optimize.workholding_job_running);
+        let out_running = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+        let running_texts: Vec<String> = collect_painted_texts(&out_running)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            running_texts.iter().any(|t| t.contains("Abbrechen")),
+            "running async Workholding UI must render explicit Abbrechen button"
+        );
+        app.handle_optimize_action(&ctx, OptimizeAction::CancelBackgroundWorkholding);
+        assert!(!app.workspaces.optimize.workholding_job_running);
+        assert!(app.workspaces.optimize.workholding_report.is_none());
+
+        // 6. Edit requirements -> verify Frame-0 stale Evidence Graph & blocked Load -> compute fresh Workholding Report
+        app.workspaces.optimize.workholding_req.operating_rpm = Rpm(5_500.0);
+        let out_stale = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+        let stale_texts: Vec<String> = collect_painted_texts(&out_stale)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(stale_texts.iter().any(|t| t.contains("STALE / VERALTET")));
+        assert!(app
+            .workspaces
+            .optimize
+            .can_load_selected_workholding_candidate()
+            .is_err());
+
+        let active_ev_cert_before_wh = app
+            .workspaces
+            .optimize
+            .evidence_graph
+            .as_ref()
+            .expect("active ev before wh")
+            .graph_certificate_sha256
+            .clone();
+        app.handle_optimize_action(&ctx, OptimizeAction::RunWorkholdingMultiFidelity);
+        assert!(app.workspaces.optimize.workholding_job_running);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 60),
+            "fresh workholding optimization completed"
+        );
+        assert!(!app.workspaces.optimize.workholding_job_running);
+
+        // Active document's evidence_graph MUST NOT have been corrupted by workholding run!
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("active ev after wh")
+                .graph_certificate_sha256,
+            active_ev_cert_before_wh
+        );
+        let wr = app
+            .workspaces
+            .optimize
+            .workholding_report
+            .as_ref()
+            .expect("fresh workholding report");
+        assert_eq!(
+            wr.requirements
+                .manufacturer_spec
+                .as_ref()
+                .map(|s| s.field_integrity_sha256()),
+            Some(bound_oem.field_integrity_sha256()),
+            "verified OEM spec must propagate consistently into WorkholdingRequirements"
+        );
+        let best = wr.best_finalist().expect("exact best finalist");
+        let best_id = best.params.candidate_id.clone();
+        let best_mass_kg = best.exact_mass_kg;
+        assert!(best.screening_passed);
+        assert!(
+            !best.fem_verified,
+            "Stage-3 candidate without FEM must honestly flag fem_verified == false"
+        );
+        assert!(best.exact_mass_kg <= app.workspaces.optimize.workholding_req.max_mass_kg);
+        assert!(app
+            .workspaces
+            .optimize
+            .can_load_selected_workholding_candidate()
+            .is_ok());
+
+        let out_fresh_wh = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_optimize_panel(ctx)
+        });
+        let fresh_wh_texts: Vec<String> = collect_painted_texts(&out_fresh_wh)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(fresh_wh_texts.iter().any(|t| t.contains(&best_id)));
+        assert!(fresh_wh_texts
+            .iter()
+            .any(|t| t.contains("nicht verifiziert")));
+
+        // 7. Explicitly adopt concept candidate via OptimizeAction::LoadWorkholdingCandidate(best_id)
+        let undo_before_adopt = app.ctrl.undo_labels.len();
+        app.handle_optimize_action(
+            &ctx,
+            OptimizeAction::LoadWorkholdingCandidate(best_id.clone()),
+        );
+        assert_eq!(app.ctrl.doc.name, format!("Hainbuch_Spannfutter_{best_id}"));
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before_adopt + 1,
+            "off-live staged adoption must push EXACTLY 1 atomic Undo"
+        );
+        assert!(app.status_toast.contains("ohne Fertigungsfreigabe"));
+        let adopted_hash = ContentHash::from_json(&app.ctrl.doc);
+        let adopted_mass_kg = app.ctrl.mass_grams / 1000.0;
+        assert!(
+            (adopted_mass_kg - best_mass_kg).abs() < 0.02,
+            "adopted 3D solid mass {adopted_mass_kg:.4} kg must match finalist {best_mass_kg:.4} kg"
+        );
+        let adopted_brep_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("adopted solid")
+            .canonical_brep_sha256()
+            .expect("adopted brep sha");
+
+        // Undo restores exact original spannflansch_dn110; Redo restores exact adopted candidate!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.ctrl.doc.name, orig_name);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+        assert!((app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-2);
+
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(app.ctrl.doc.name, format!("Hainbuch_Spannfutter_{best_id}"));
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), adopted_hash);
+
+        // 8. Refresh Evidence Graph on adopted candidate (ConceptDesign) -> Save & Reopen .hcad & .hcproj
+        app.handle_optimize_action(&ctx, OptimizeAction::RefreshEvidenceGraph);
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 30),
+            "evidence refresh on adopted candidate completed"
+        );
+        let adopted_sum = app.sync_optimize_freshness();
+        assert!(adopted_sum.evidence_is_fresh);
+        assert_eq!(
+            adopted_sum.evidence_banner_status,
+            Some(EvidenceBannerStatus::ConceptDraftNotReleased)
+        );
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("adopted eg")
+                .part_name,
+            app.ctrl.doc.name
+        );
+
+        let saved_hcad = tmp.join("adopted_workholding.hcad");
+        let saved_hcproj = tmp.join("adopted_workholding.hcproj");
+        app.save_hcad_to_path(&saved_hcad).expect("safe save .hcad");
+        app.save_hcproj_to_path(&saved_hcproj)
+            .expect("safe save .hcproj");
+
+        // Reopen both .hcad & .hcproj in fresh apps -> exact ContentHash, B-Rep, zero stale FEM/Drawing!
+        for (kind, path) in [(".hcad", &saved_hcad), (".hcproj", &saved_hcproj)] {
+            let mut reopened = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Fresh"));
+            reopened.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+            reopened.workspaces.optimize.workholding_req =
+                app.workspaces.optimize.workholding_req.clone();
+            reopened.workspaces.optimize.oem_spec_mode = OemSpecMode::VerifiedSourceDocument;
+            reopened.workspaces.optimize.oem_vendor = app.workspaces.optimize.oem_vendor.clone();
+            reopened.workspaces.optimize.oem_product_family =
+                app.workspaces.optimize.oem_product_family.clone();
+            reopened.workspaces.optimize.oem_product_code =
+                app.workspaces.optimize.oem_product_code.clone();
+            reopened.workspaces.optimize.oem_product_revision =
+                app.workspaces.optimize.oem_product_revision.clone();
+            reopened.workspaces.optimize.oem_datasheet_ref =
+                app.workspaces.optimize.oem_datasheet_ref.clone();
+            reopened.workspaces.optimize.oem_max_rpm = app.workspaces.optimize.oem_max_rpm;
+            reopened.workspaces.optimize.oem_max_axial_draw_force_kn =
+                app.workspaces.optimize.oem_max_axial_draw_force_kn;
+            reopened.workspaces.optimize.oem_max_clamping_force_kn =
+                app.workspaces.optimize.oem_max_clamping_force_kn;
+            reopened.workspaces.optimize.oem_min_workpiece_od_mm =
+                app.workspaces.optimize.oem_min_workpiece_od_mm;
+            reopened.workspaces.optimize.oem_max_workpiece_od_mm =
+                app.workspaces.optimize.oem_max_workpiece_od_mm;
+            reopened.workspaces.optimize.oem_source_media_type =
+                app.workspaces.optimize.oem_source_media_type.clone();
+            reopened.workspaces.optimize.oem_source_units =
+                app.workspaces.optimize.oem_source_units.clone();
+            reopened.workspaces.optimize.oem_verified_by =
+                app.workspaces.optimize.oem_verified_by.clone();
+            reopened.workspaces.optimize.oem_verified_date_iso =
+                app.workspaces.optimize.oem_verified_date_iso.clone();
+            reopened
+                .bind_oem_datasheet_file_path(&synth_ds_path)
+                .expect("rebind synthetic datasheet in fresh session");
+
+            reopened.open_part_or_project_path(path);
+            assert_eq!(
+                ContentHash::from_json(&reopened.ctrl.doc),
+                adopted_hash,
+                "reopened {kind} ContentHash must match adopted candidate"
+            );
+            assert_eq!(
+                reopened
+                    .ctrl
+                    .solid
+                    .as_ref()
+                    .expect("reopened solid")
+                    .canonical_brep_sha256()
+                    .expect("reopened brep sha"),
+                adopted_brep_sha,
+                "reopened {kind} B-Rep SHA-256 must match"
+            );
+            assert!(
+                !reopened.workspaces.fem.show_3d_heatmap
+                    && !reopened.workspaces.fem.freshness.is_stale(),
+                "reopened {kind} must have zero stale FEM overlay"
+            );
+            assert!(
+                reopened.workspaces.drawing.drawing_out.is_none(),
+                "reopened {kind} must have zero stale 2D drawing overlay"
+            );
+            let reopened_eg = reopened
+                .workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .expect("reopened evidence graph");
+            assert!(reopened_eg.verify_certificate_integrity());
+            assert_eq!(reopened_eg.part_name, reopened.ctrl.doc.name);
+            let reopened_sum = reopened.sync_optimize_freshness();
+            assert!(
+                reopened_sum.evidence_is_fresh,
+                "reopened {kind} Evidence Graph must re-validate cleanly (stale={:?})",
+                reopened.workspaces.optimize.evidence_stale_reasons
+            );
+        }
+
+        // 9. Verify read-only `examples/` directory remained 100% byte-identical!
         let examples_after = c14_snapshot_examples_sha256();
         assert_eq!(
             examples_before, examples_after,

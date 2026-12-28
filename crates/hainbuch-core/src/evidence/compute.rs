@@ -413,7 +413,7 @@ pub(super) fn compute_clamping_evidence(
         EvidenceId::new(NODE_CLAMPING_LOADS),
     ];
     let solver = clamping_solver_identity();
-    let assumptions = vec![
+    let mut assumptions = vec![
         ModelAssumption {
             id: "ASM-CLAMP-FRIC".into(),
             description: format!(
@@ -436,6 +436,35 @@ pub(super) fn compute_clamping_evidence(
             conservative: false,
         },
     ];
+    match scenario.manufacturer_spec.as_ref() {
+        None => assumptions.push(ModelAssumption {
+            id: "ASM-OEM-NONE".into(),
+            description:
+                "Keine OEM-Herstellerspezifikation gebunden (nur analytische Konzeptpruefung; keine Hersteller-Freigabe)."
+                    .into(),
+            conservative: false,
+        }),
+        Some(spec) if spec.is_verified_source_document() => assumptions.push(ModelAssumption {
+            id: "ASM-OEM-VERIFIED-DOC".into(),
+            description: format!(
+                "OEM-Grenzen an verifiziertes Quelldokument gebunden ({} {} Rev. {}).",
+                spec.manufacturer.trim(),
+                spec.product_code.trim(),
+                spec.product_revision.trim()
+            ),
+            conservative: true,
+        }),
+        Some(spec) => assumptions.push(ModelAssumption {
+            id: "ASM-OEM-UNVERIFIED".into(),
+            description: format!(
+                "OEM-Grenzen stammen aus '{}' ({} Rev. {}) — KEIN verifiziertes Hersteller-Quelldokument.",
+                spec.provenance_label_de(),
+                spec.product_code.trim(),
+                spec.product_revision.trim()
+            ),
+            conservative: false,
+        }),
+    }
     let eff_mfg_rpm = scenario.effective_manufacturer_max_rpm();
     // Infer actual chuck dimensions, segment mass & CG radius from the live part geometry
     // (matching `evaluate_coupled_engineering_envelope` so both engines agree 100%).

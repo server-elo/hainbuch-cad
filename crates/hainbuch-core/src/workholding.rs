@@ -26,17 +26,21 @@
 use crate::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
 use crate::document::{FeatureKind, PartDocument};
 use crate::engineering::{
-    EngineeringScenario, ForceN, LengthMm, Rpm, TemperatureDeltaK, TorqueNm, VerificationVerdict,
+    EngineeringScenario, ForceN, LengthMm, ManufacturerSpecBinding, Rpm, TemperatureDeltaK,
+    TorqueNm, VerificationVerdict,
 };
+use crate::eval::{RebuildCache, RebuildOutput};
 use crate::evidence::{
-    EngineeringEvidenceGraph, NODE_CLAMPING, NODE_MONTE_CARLO, NODE_ROTORDYNAMICS,
-    NODE_WALL_THICKNESS,
+    ContentHash, EngineeringEvidenceGraph, EvidenceStatus, ValidationPolicy, NODE_CLAMPING,
+    NODE_MONTE_CARLO, NODE_ROTORDYNAMICS, NODE_STRUCTURAL_FEM, NODE_WALL_THICKNESS,
 };
+use crate::job::CancellationToken;
 use crate::metrology::BalancingAxis;
 use crate::{BasePlane, MaterialKind, PlaneRef};
 use hainbuch_sketch::Sketch2D;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt;
 
 /// Explicit engineering requirements for a precision workholding system optimization study.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +92,39 @@ impl Default for WorkholdingRequirements {
     }
 }
 
+impl WorkholdingRequirements {
+    /// Strictest applicable maximum rotational speed (rpm), honoring any bound
+    /// [`ManufacturerSpecBinding::max_rpm`] ceiling alongside `manufacturer_max_rpm`.
+    pub fn effective_max_rpm(&self) -> f64 {
+        match self.manufacturer_spec.as_ref() {
+            Some(spec) if spec.max_rpm.0.is_finite() => {
+                self.manufacturer_max_rpm.0.min(spec.max_rpm.0)
+            }
+            _ => self.manufacturer_max_rpm.0,
+        }
+    }
+
+    /// Deterministic canonical SHA-256 digest over all fields of [`WorkholdingRequirements`]
+    /// (including any bound [`ManufacturerSpecBinding`] and its provenance).
+    pub fn compute_digest_sha256(&self) -> String {
+        #[derive(Serialize)]
+        struct ReqDigestPayload<'a> {
+            domain: &'static str,
+            requirements: &'a WorkholdingRequirements,
+        }
+        ContentHash::from_json(&ReqDigestPayload {
+            domain: "hainbuch-workholding-requirements-v1",
+            requirements: self,
+        })
+        .0
+    }
+
+    /// Fail-closed validation of physical bounds and OEM specification consistency.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_requirements(self)
+    }
+}
+
 /// Parametric geometry & actuation specification of a workholding chuck body candidate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkholdingCandidateParams {
@@ -133,7 +170,25 @@ pub struct WorkholdingFinalist {
     pub min_wall_thickness_mm: f64,
     pub p9973_tir_um: f64,
     pub overall_verdict: VerificationVerdict,
+    /// `true` when Stage-3 OCCT B-Rep solid, exact mass, clamping force, multi-corner worst-case
+    /// safety, OEM numerical bounds, and all 5 analytical/B-Rep Evidence nodes passed (explicitly
+    /// concept/screening level — NEVER implies 3D FEM or industrial manufacturing release!).
+    #[serde(default)]
+    pub screening_passed: bool,
+    /// `true` ONLY when an integrity-verified `NODE_STRUCTURAL_FEM` node is attached and `Valid` / `Pass`.
+    /// Explicitly `false` when `structural_fem_load_case` is `None`.
+    #[serde(default)]
+    pub fem_verified: bool,
+    /// Strictly evaluated against the explicit [`ValidationPolicy`] passed to the optimizer
+    /// (NEVER falsely grants industrial release when FEM or verified OEM source document is missing).
     pub release_allowed: bool,
+    /// Honest German summary of this finalist's verification level (distinguishing concept/analytical
+    /// screening without FEM/OEM proof from policy-checked release status).
+    #[serde(default)]
+    pub verification_level_label_de: String,
+    /// Concrete policy violations blocking `release_allowed` under the evaluated [`ValidationPolicy`].
+    #[serde(default)]
+    pub policy_violations: Vec<String>,
     pub evidence_graph: EngineeringEvidenceGraph,
 }
 
@@ -141,11 +196,24 @@ pub struct WorkholdingFinalist {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkholdingOptimizationReport {
     pub requirements: WorkholdingRequirements,
+    /// Canonical SHA-256 digest of `requirements` at optimization time (for fail-closed staleness checks).
+    #[serde(default)]
+    pub requirements_sha256: String,
+    /// Name of the [`ValidationPolicy`] evaluated on every Stage-3 finalist.
+    #[serde(default)]
+    pub policy_name: String,
+    /// Canonical SHA-256 digest of the evaluated [`ValidationPolicy`].
+    #[serde(default)]
+    pub policy_digest_sha256: String,
     pub stage1_generated: usize,
     pub stage1_passed_geometry: usize,
     pub stage2_passed_physics: usize,
     pub stage3_brep_evaluated: usize,
+    /// Number of Stage-3 finalists satisfying the evaluated [`ValidationPolicy`] (`release_allowed`).
     pub stage3_verified_count: usize,
+    /// Number of Stage-3 finalists passing analytical + B-Rep concept screening (`screening_passed`).
+    #[serde(default)]
+    pub stage3_screening_passed_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_candidate_id: Option<String>,
     /// Candidate IDs lying on the true non-dominated 4-objective Pareto frontier.
@@ -154,6 +222,48 @@ pub struct WorkholdingOptimizationReport {
     pub finalists: Vec<WorkholdingFinalist>,
     pub documented_limitations: Vec<String>,
     pub summary_de: String,
+}
+
+impl WorkholdingOptimizationReport {
+    /// Looks up a Stage-3 finalist by its EXACT `candidate_id`.
+    pub fn find_finalist(&self, candidate_id: &str) -> Option<&WorkholdingFinalist> {
+        self.finalists
+            .iter()
+            .find(|f| f.params.candidate_id == candidate_id)
+    }
+
+    /// Returns the finalist matching the EXACT `best_candidate_id` stamped in this report.
+    /// NEVER falls back to the first `release_allowed` or first entry in `finalists`.
+    pub fn best_finalist(&self) -> Option<&WorkholdingFinalist> {
+        let best_id = self.best_candidate_id.as_deref()?;
+        self.find_finalist(best_id)
+    }
+}
+
+/// Off-live rebuilt and integrity-verified 3D OCCT workholding candidate staged before mutating
+/// any live CAD document or Undo stack.
+pub struct StagedWorkholdingCandidate {
+    pub candidate_id: String,
+    pub doc: PartDocument,
+    pub build: RebuildOutput,
+    pub exact_mass_kg: f64,
+    pub brep_sha256: String,
+    pub model_hash: ContentHash,
+    pub requirements_sha256: String,
+}
+
+impl fmt::Debug for StagedWorkholdingCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedWorkholdingCandidate")
+            .field("candidate_id", &self.candidate_id)
+            .field("doc_name", &self.doc.name)
+            .field("has_solid", &self.build.solid.is_some())
+            .field("exact_mass_kg", &self.exact_mass_kg)
+            .field("brep_sha256", &self.brep_sha256)
+            .field("model_hash", &self.model_hash)
+            .field("requirements_sha256", &self.requirements_sha256)
+            .finish()
+    }
 }
 
 /// Multi-corner perturbed operating envelope evaluation covering BOTH hot (`+10 K`) AND cold
@@ -342,37 +452,113 @@ fn validate_requirements(req: &WorkholdingRequirements) -> Result<(), String> {
     if !req.bearing_stiffness_n_mm.is_finite() || req.bearing_stiffness_n_mm <= 0.0 {
         return Err("bearing_stiffness_n_mm muss endlich und > 0 sein".into());
     }
+    if let Some(ref spec) = req.manufacturer_spec {
+        let spec_errs = spec.validate_integrity();
+        if !spec_errs.is_empty() {
+            return Err(format!(
+                "Ungueltige oder manipulierte Herstellerspezifikation ({} Rev. {}): {}",
+                spec.product_code,
+                spec.product_revision,
+                spec_errs.join("; ")
+            ));
+        }
+        if let Some(dmin) = spec.min_workpiece_od_mm {
+            if req.workpiece_od.0 < dmin.0 - 1e-6 {
+                return Err(format!(
+                    "Widerspruechliche Anforderungen: workpiece_od {:.2} mm < OEM min_workpiece_od_mm {:.2} mm.",
+                    req.workpiece_od.0, dmin.0
+                ));
+            }
+        }
+        if let Some(dmax) = spec.max_workpiece_od_mm {
+            if req.workpiece_od.0 > dmax.0 + 1e-6 {
+                return Err(format!(
+                    "Widerspruechliche Anforderungen: workpiece_od {:.2} mm > OEM max_workpiece_od_mm {:.2} mm.",
+                    req.workpiece_od.0, dmax.0
+                ));
+            }
+        }
+        if let Some(fmax) = spec.max_clamping_force_n {
+            let min_req_n = req.min_clamping_force_kn * 1_000.0;
+            if fmax.0 + 1e-6 < min_req_n {
+                return Err(format!(
+                    "Widerspruechliche Anforderungen: OEM max_clamping_force_n {:.0} N < geforderte min_clamping_force {:.0} N.",
+                    fmax.0, min_req_n
+                ));
+            }
+        }
+    }
+    let eff_max_rpm = req.effective_max_rpm();
+    if !eff_max_rpm.is_finite() || eff_max_rpm <= 0.0 {
+        return Err("Effektive Hersteller-Maximaldrehzahl muss endlich und > 0 sein".into());
+    }
+    if req.operating_rpm.0 > eff_max_rpm + 1e-6 {
+        return Err(format!(
+            "ABGELEHNT: Betriebsdrehzahl {:.0} rpm ueberschreitet effektive Hersteller-Maximaldrehzahl {:.0} rpm.",
+            req.operating_rpm.0, eff_max_rpm
+        ));
+    }
     Ok(())
 }
 
-/// Runs the 3-stage multi-fidelity precision workholding optimization funnel and returns
-/// Evidence-Graph-backed Pareto finalists.
+fn check_workholding_cancelled(cancel: Option<&CancellationToken>) -> Result<(), String> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("Spannmittel-Optimierung wurde durch Benutzer abgebrochen.".into());
+    }
+    Ok(())
+}
+
+/// Runs the 3-stage multi-fidelity precision workholding optimization funnel under
+/// [`ValidationPolicy::concept_design`] and returns Evidence-Graph-backed Pareto finalists.
+///
+/// Backwards-compatible wrapper over [`optimize_workholding_system_cancellable`].
 pub fn optimize_workholding_system(
     req: &WorkholdingRequirements,
 ) -> Result<WorkholdingOptimizationReport, String> {
+    optimize_workholding_system_cancellable(req, &ValidationPolicy::concept_design(), None)
+}
+
+/// Runs the 3-stage multi-fidelity precision workholding optimization funnel with explicit
+/// [`ValidationPolicy`] evaluation and cooperative [`CancellationToken`] support across all
+/// three stages (including Stage-3 OCCT B-Rep rebuilds).
+pub fn optimize_workholding_system_cancellable(
+    req: &WorkholdingRequirements,
+    policy: &ValidationPolicy,
+    cancel: Option<&CancellationToken>,
+) -> Result<WorkholdingOptimizationReport, String> {
+    check_workholding_cancelled(cancel)?;
     validate_requirements(req)?;
 
-    let limitations = vec![
-        "Digitale Multi-Fidelity-Vorauswahl ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinenpruefung (ISO 21940-11) oder Hersteller-Drehzahlfreigabe.".into(),
-        "Finale B-Rep-Kandidaten werden mit Stage-2-Wandstaerkenpruefung, 2-Ebenen-Wuchten, 4-DOF-Campbell, Lamé-Spannkraft und 3D-TIR-Monte-Carlo verifiziert.".into(),
-    ];
+    let requirements_sha256 = req.compute_digest_sha256();
+    let policy_name = policy.name.clone();
+    let policy_digest_sha256 = policy.policy_digest_sha256();
+    let eff_max_rpm = req.effective_max_rpm();
+    let max_axial_draw_n = req
+        .manufacturer_spec
+        .as_ref()
+        .map(|s| s.max_axial_draw_force_n.0);
+    let max_clamping_force_n = req
+        .manufacturer_spec
+        .as_ref()
+        .and_then(|s| s.max_clamping_force_n.map(|f| f.0));
+    let oem_verified = req
+        .manufacturer_spec
+        .as_ref()
+        .is_some_and(ManufacturerSpecBinding::is_verified_source_document);
 
-    // Hard safety gate: never optimize above manufacturer speed limit!
-    if req.operating_rpm.0 > req.manufacturer_max_rpm.0 {
-        return Ok(WorkholdingOptimizationReport {
-            requirements: req.clone(),
-            stage1_generated: 0,
-            stage1_passed_geometry: 0,
-            stage2_passed_physics: 0,
-            stage3_brep_evaluated: 0,
-            stage3_verified_count: 0,
-            best_candidate_id: None,
-            pareto_frontier_ids: Vec::new(),
-            finalists: Vec::new(),
-            documented_limitations: limitations,
-            summary_de: format!(
-                "ABGELEHNT: Betriebsdrehzahl {:.0} rpm ueberschreitet Hersteller-Maximaldrehzahl {:.0} rpm.",
-                req.operating_rpm.0, req.manufacturer_max_rpm.0
+    let mut limitations = vec![
+        "Digitale Multi-Fidelity-Vorauswahl ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinenpruefung (ISO 21940-11) oder Hersteller-Drehzahlfreigabe.".into(),
+        "Finale B-Rep-Kandidaten werden mit Stage-2-Wandstaerkenpruefung, 2-Ebenen-Wuchten, 4-DOF-Campbell, Lamé-Spannkraft und 3D-TIR-Monte-Carlo geprueft; 3D-Struktur-FEM ist in der Vorauswahl NICHT verifiziert (structural_fem_load_case = None).".into(),
+    ];
+    if !oem_verified {
+        limitations.push(match req.manufacturer_spec.as_ref() {
+            None => {
+                "OEM-Datenblatt: Nicht gebunden / nicht verifiziert (Konzept-/Analytik-Screening)."
+                    .into()
+            }
+            Some(spec) => format!(
+                "OEM-Datenblatt: Nicht verifiziert ({}).",
+                spec.provenance_label_de()
             ),
         });
     }
@@ -392,6 +578,7 @@ pub fn optimize_workholding_system(
     let mut stage1_survivors: Vec<(WorkholdingCandidateParams, f64, f64)> = Vec::new();
 
     for &od_off in &od_offsets {
+        check_workholding_cancelled(cancel)?;
         let od = bore_dia + od_off;
         let bolt_circle_dia = 0.5 * (od + bore_dia);
         for &len in &lengths {
@@ -414,6 +601,10 @@ pub fn optimize_workholding_system(
                         || est_mass_kg <= 0.05
                         || est_mass_kg > req.max_mass_kg * 1.02
                     {
+                        continue;
+                    }
+                    // Stage-1 OEM parity: filter draw forces exceeding bound OEM ceiling BEFORE Stage 2!
+                    if max_axial_draw_n.is_some_and(|limit_n| draw_kn * 1_000.0 > limit_n + 1e-6) {
                         continue;
                     }
                     let cid = format!("C{:03}", stage1_generated);
@@ -439,19 +630,21 @@ pub fn optimize_workholding_system(
     }
     let stage1_passed_geometry = stage1_survivors.len();
 
-    // Stage 2: Uncertainty-aware analytical multi-physics screening (nominal + 4-corner worst case)
+    // Stage 2: Uncertainty-aware analytical multi-physics & OEM clamping-force screening
     struct Stage2Candidate {
         params: WorkholdingCandidateParams,
         score: f64,
     }
     let mut stage2_ranked: Vec<Stage2Candidate> = Vec::new();
     for (params, est_mass_kg, min_lig) in stage1_survivors {
+        check_workholding_cancelled(cancel)?;
         let ccfg = ClampingSystemConfig {
             axial_draw_force_n: params.axial_draw_force_kn * 1_000.0,
             cone_half_angle_deg: params.wedge_angle_deg,
             operating_rpm: req.operating_rpm.0,
-            manufacturer_max_rpm: Some(req.manufacturer_max_rpm.0),
-            max_rpm: (req.manufacturer_max_rpm.0 * 1.25).max(req.operating_rpm.0 * 1.5),
+            manufacturer_max_rpm: Some(eff_max_rpm),
+            max_clamping_force_n,
+            max_rpm: (eff_max_rpm * 1.25).max(req.operating_rpm.0 * 1.5),
             workpiece_od_mm: req.workpiece_od.0,
             workpiece_id_mm: req.workpiece_id.0,
             workpiece_friction_mu: req.workpiece_friction_mu,
@@ -468,9 +661,23 @@ pub fn optimize_workholding_system(
         let radial_kn = crep.operating_point.effective_radial_force_n / 1_000.0;
         if crep.verdict != ClampingVerdict::Pass
             || !crep.operating_envelope.has_valid_window
+            || !crep.worst_case_passed
+            || !crep.worst_case_force_limit_passed
             || radial_kn < req.min_clamping_force_kn
         {
             continue;
+        }
+        // Stage-2 OEM parity: reject worst-case static/operating radial force > spec.max_clamping_force_n BEFORE Top-K!
+        if let Some(fmax_n) = max_clamping_force_n {
+            let static_peak_nom_n =
+                (crep.static_radial_force_n + crep.thermal_radial_shift_n).max(0.0);
+            let peak_radial_n = crep
+                .worst_case_static_radial_force_n
+                .max(crep.operating_point.effective_radial_force_n)
+                .max(static_peak_nom_n);
+            if !peak_radial_n.is_finite() || peak_radial_n > fmax_n + 1e-6 {
+                continue;
+            }
         }
 
         // FIX-06: Multi-corner worst-case screening across BOTH +10 K hot AND -15 K cold thermal shifts
@@ -509,14 +716,20 @@ pub fn optimize_workholding_system(
     let top_k = req.max_brep_finalists.clamp(1, 6);
     let mut finalists: Vec<WorkholdingFinalist> = Vec::new();
     for cand in stage2_ranked.into_iter().take(top_k) {
+        check_workholding_cancelled(cancel)?;
         let doc = build_workholding_part_document(&cand.params, req.chuck_material);
-        let build = doc.rebuild(0.2);
+        let mut local_cache = RebuildCache::default();
+        let build = doc.rebuild_incremental_cancellable(&mut local_cache, 0.2, cancel);
+        if build.cancelled {
+            return Err("Spannmittel-Optimierung wurde durch Benutzer abgebrochen.".into());
+        }
+        check_workholding_cancelled(cancel)?;
         let solid_ok = build.solid.is_some() && !build.has_errors();
         let exact_mass_kg = build.mass_props.volume_mm3 * req.chuck_material.density_g_cm3() * 1e-6;
 
         let scenario = EngineeringScenario {
             operating_rpm: req.operating_rpm,
-            manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+            manufacturer_max_rpm: Some(Rpm(eff_max_rpm)),
             manufacturer_spec: req.manufacturer_spec.clone(),
             delta_temp_k: req.delta_temp_k,
             axial_draw_force: ForceN(cand.params.axial_draw_force_kn * 1_000.0),
@@ -536,6 +749,7 @@ pub fn optimize_workholding_system(
             structural_fem_load_case: None,
         };
         let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &scenario);
+        check_workholding_cancelled(cancel)?;
 
         if !solid_ok {
             graph.release_allowed = false;
@@ -603,15 +817,14 @@ pub fn optimize_workholding_system(
         }
 
         // FIX-06: RE-EVALUATE multi-corner worst case directly on the FINAL Stage-3 model & B-Rep wall!
-        // Derive segment mass, CG radius, and clamping length from the actual built Stage-3 B-Rep
-        // geometry via `infer_clamping_config_from_part`, then apply explicit design requirements.
         let inferred_stage3 = crate::clamping::infer_clamping_config_from_part(&doc, &build);
         let stage3_clamping_cfg = ClampingSystemConfig {
             axial_draw_force_n: cand.params.axial_draw_force_kn * 1_000.0,
             cone_half_angle_deg: cand.params.wedge_angle_deg,
             operating_rpm: req.operating_rpm.0,
-            manufacturer_max_rpm: Some(req.manufacturer_max_rpm.0),
-            max_rpm: (req.manufacturer_max_rpm.0 * 1.25).max(req.operating_rpm.0 * 1.5),
+            manufacturer_max_rpm: Some(eff_max_rpm),
+            max_clamping_force_n,
+            max_rpm: (eff_max_rpm * 1.25).max(req.operating_rpm.0 * 1.5),
             workpiece_od_mm: req.workpiece_od.0,
             workpiece_id_mm: req.workpiece_id.0,
             workpiece_friction_mu: req.workpiece_friction_mu,
@@ -659,6 +872,57 @@ pub fn optimize_workholding_system(
             graph.recompute_certificate();
         }
 
+        // Honest separation: Stage-3 concept/analytical screening vs 3D FEM vs strict ValidationPolicy release!
+        let screening_passed =
+            solid_ok && graph.release_allowed && graph.overall_verdict == VerificationVerdict::Pass;
+        let fem_verified = graph.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
+            n.status == EvidenceStatus::Valid && n.verdict == VerificationVerdict::Pass
+        });
+        let policy_decision = graph.evaluate_release(policy);
+        let policy_release_allowed = screening_passed && policy_decision.release_allowed;
+        let policy_violations: Vec<String> = policy_decision
+            .policy_report
+            .violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.code, v.message_de))
+            .collect();
+        let verification_level_label_de = if !screening_passed {
+            "Abgelehnt (Stage-3 Screening / Geometrie / Grenzwerte nicht erfuellt)".into()
+        } else if policy_release_allowed && policy.name == "concept_design" {
+            if !fem_verified && !oem_verified {
+                "Konzept-/Analytik-Screening (FEM/OEM nicht verifiziert)".into()
+            } else if !fem_verified {
+                "Konzept-/Analytik-Screening (FEM nicht verifiziert, OEM-Quelle verifiziert)".into()
+            } else {
+                "Konzept-/Analytik-Screening bestanden (keine Fertigungsfreigabe)".into()
+            }
+        } else if policy_release_allowed {
+            format!(
+                "Policy '{}' erfuellt ({}; physische Endabnahme vorbehalten)",
+                policy.name,
+                if fem_verified {
+                    "FEM verifiziert"
+                } else {
+                    "FEM nicht verifiziert"
+                }
+            )
+        } else {
+            format!(
+                "Konzept-/Analytik-Screening bestanden — Policy '{}' blockiert ({}; {})",
+                policy.name,
+                if fem_verified {
+                    "FEM verifiziert"
+                } else {
+                    "FEM nicht verifiziert"
+                },
+                if oem_verified {
+                    "OEM-Quelle verifiziert"
+                } else {
+                    "OEM nicht verifiziert"
+                }
+            )
+        };
+
         let robustness_margin = (worst_case_grip_sf - 1.25).max(0.0);
         finalists.push(WorkholdingFinalist {
             rank: 0,
@@ -676,22 +940,34 @@ pub fn optimize_workholding_system(
             min_wall_thickness_mm: min_wall_mm,
             p9973_tir_um,
             overall_verdict: graph.overall_verdict,
-            release_allowed: graph.release_allowed,
+            screening_passed,
+            fem_verified,
+            release_allowed: policy_release_allowed,
+            verification_level_label_de,
+            policy_violations,
             evidence_graph: graph,
         });
     }
 
-    // FIX-10: Compute TRUE non-dominated 4-objective Pareto frontier across verified finalists:
+    // FIX-10: Compute TRUE non-dominated 4-objective Pareto frontier across eligible finalists:
     // (1) minimize exact_mass_kg, (2) maximize worst_case_grip_sf,
     // (3) minimize p9973_tir_um, (4) maximize min_wall_thickness_mm.
+    let any_policy_released = finalists.iter().any(|f| f.release_allowed);
+    let pareto_eligible = |f: &WorkholdingFinalist| -> bool {
+        if any_policy_released {
+            f.release_allowed
+        } else {
+            f.screening_passed
+        }
+    };
     let n_fin = finalists.len();
     for i in 0..n_fin {
-        if !finalists[i].release_allowed {
+        if !pareto_eligible(&finalists[i]) {
             continue;
         }
         let a = &finalists[i];
         let dominated = (0..n_fin).any(|j| {
-            if i == j || !finalists[j].release_allowed {
+            if i == j || !pareto_eligible(&finalists[j]) {
                 return false;
             }
             let b = &finalists[j];
@@ -708,10 +984,11 @@ pub fn optimize_workholding_system(
         finalists[i].is_pareto_optimal = !dominated;
     }
 
-    // Rank verified Pareto-optimal finalists first, then by composite score descending
+    // Rank policy-verified first, then screening-passed Pareto-optimal finalists, then composite score
     finalists.sort_by(|a, b| {
         b.release_allowed
             .cmp(&a.release_allowed)
+            .then_with(|| b.screening_passed.cmp(&a.screening_passed))
             .then_with(|| b.is_pareto_optimal.cmp(&a.is_pareto_optimal))
             .then_with(|| b.pareto_score.total_cmp(&a.pareto_score))
     });
@@ -726,45 +1003,179 @@ pub fn optimize_workholding_system(
 
     let stage3_brep_evaluated = finalists.len();
     let stage3_verified_count = finalists.iter().filter(|f| f.release_allowed).count();
+    let stage3_screening_passed_count = finalists.iter().filter(|f| f.screening_passed).count();
     let best_candidate_id = finalists
         .iter()
         .find(|f| f.release_allowed)
+        .or_else(|| finalists.iter().find(|f| f.screening_passed))
         .map(|f| f.params.candidate_id.clone());
 
     let summary_de = if let Some(ref best) = best_candidate_id {
-        let top = &finalists[0];
+        if let Some(top) = finalists.iter().find(|f| f.params.candidate_id == *best) {
+            format!(
+                "Multi-Fidelity-Optimierung abgeschlossen (Policy '{}'): {} -> {} Geometrie -> {} Physik -> {} B-Rep-Finalisten ({} Screening-OK, {} Policy-freigegeben). Top-Kandidat {}: m={:.2} kg, F_rad={:.1} kN, t_min={:.2} mm, TIR_P99.73={:.1} um [{}].",
+                policy_name,
+                stage1_generated,
+                stage1_passed_geometry,
+                stage2_passed_physics,
+                stage3_brep_evaluated,
+                stage3_screening_passed_count,
+                stage3_verified_count,
+                best,
+                top.exact_mass_kg,
+                top.radial_clamping_force_kn,
+                top.min_wall_thickness_mm,
+                top.p9973_tir_um,
+                top.verification_level_label_de,
+            )
+        } else {
+            format!(
+                "Multi-Fidelity-Optimierung abgeschlossen (Policy '{}'): {} -> {} Geometrie -> {} Physik -> {} B-Rep geprueft.",
+                policy_name,
+                stage1_generated,
+                stage1_passed_geometry,
+                stage2_passed_physics,
+                stage3_brep_evaluated
+            )
+        }
+    } else {
         format!(
-            "Multi-Fidelity-Optimierung abgeschlossen: {} -> {} Geometrie -> {} Physik -> {} B-Rep-Finalisten ({} verifiziert). Sieger {}: m={:.2} kg, F_rad={:.1} kN, t_min={:.2} mm, TIR_P99.73={:.1} um.",
+            "Kein geeigneter Spannmittel-Kandidat gefunden (Policy '{}': {} generiert -> {} Geometrie -> {} Physik -> {} B-Rep geprueft).",
+            policy_name,
             stage1_generated,
             stage1_passed_geometry,
             stage2_passed_physics,
-            stage3_brep_evaluated,
-            stage3_verified_count,
-            best,
-            top.exact_mass_kg,
-            top.radial_clamping_force_kn,
-            top.min_wall_thickness_mm,
-            top.p9973_tir_um,
-        )
-    } else {
-        format!(
-            "Kein vollstaendig verifizierter Spannmittel-Kandidat gefunden ({} generiert -> {} Geometrie -> {} Physik -> {} B-Rep geprueft).",
-            stage1_generated, stage1_passed_geometry, stage2_passed_physics, stage3_brep_evaluated
+            stage3_brep_evaluated
         )
     };
 
     Ok(WorkholdingOptimizationReport {
         requirements: req.clone(),
+        requirements_sha256,
+        policy_name,
+        policy_digest_sha256,
         stage1_generated,
         stage1_passed_geometry,
         stage2_passed_physics,
         stage3_brep_evaluated,
         stage3_verified_count,
+        stage3_screening_passed_count,
         best_candidate_id,
         pareto_frontier_ids,
         finalists,
         documented_limitations: limitations,
         summary_de,
+    })
+}
+
+/// Rebuilds and verifies `candidate_id` from `report` strictly off-live against `live_req`,
+/// failing closed BEFORE mutating any live document or Undo stack if:
+/// - `live_req` fails validation or `report.requirements_sha256 != live_req.compute_digest_sha256()`,
+/// - `candidate_id` is absent from `report.finalists` or did not pass Stage-3 screening,
+/// - the finalist's evidence certificate is tampered,
+/// - off-live OCCT B-Rep rebuild produces errors, no solid, or an invalid B-Rep solid,
+/// - exact OCCT mass exceeds `live_req.max_mass_kg` or drifts from the finalist's recorded mass,
+/// - or the off-live B-Rep fingerprint disagrees with the Stage-3 finalist's B-Rep fingerprint.
+pub fn stage_workholding_candidate_off_live(
+    report: &WorkholdingOptimizationReport,
+    candidate_id: &str,
+    live_req: &WorkholdingRequirements,
+    deflection_mm: f64,
+) -> Result<StagedWorkholdingCandidate, String> {
+    if !deflection_mm.is_finite() || deflection_mm <= 0.0 {
+        return Err("Ungueltige Tessellierungs-Deflection fuer Off-Live-Staging.".into());
+    }
+    validate_requirements(live_req)?;
+    let live_req_sha = live_req.compute_digest_sha256();
+    if report.requirements_sha256.is_empty() || report.requirements_sha256 != live_req_sha {
+        return Err(
+            "Spannmittel-Bericht ist veraltet (requirements_sha256 stimmt nicht mit den aktuellen Anforderungen ueberein) — Uebernahme fail-closed blockiert."
+                .into(),
+        );
+    }
+    let Some(finalist) = report.find_finalist(candidate_id) else {
+        return Err(format!(
+            "Kandidat '{candidate_id}' existiert nicht im aktuellen Spannmittel-Bericht (Uebernahme fail-closed blockiert)."
+        ));
+    };
+    if !finalist.screening_passed {
+        return Err(format!(
+            "Kandidat '{candidate_id}' hat das Stage-3 Geometrie-/Analytik-Screening nicht bestanden (Uebernahme blockiert)."
+        ));
+    }
+    if !finalist.evidence_graph.verify_certificate_integrity() {
+        return Err(format!(
+            "Evidenz-Zertifikat fuer Kandidat '{candidate_id}' ist ungueltig oder manipuliert (Uebernahme blockiert)."
+        ));
+    }
+
+    let doc = build_workholding_part_document(&finalist.params, live_req.chuck_material);
+    let build = doc.rebuild(deflection_mm);
+    if build.has_errors() {
+        return Err(format!(
+            "Off-Live B-Rep-Rebuild fuer Kandidat '{candidate_id}' meldete Fehler (Live-Modell bleibt unveraendert)."
+        ));
+    }
+    let Some(ref solid) = build.solid else {
+        return Err(format!(
+            "Off-Live B-Rep-Rebuild fuer Kandidat '{candidate_id}' erzeugte keinen gueltigen 3D-Koerper."
+        ));
+    };
+    let geom_rep = solid.validate_geometry_report();
+    if !geom_rep.is_valid {
+        return Err(format!(
+            "Off-Live B-Rep-Geometriepruefung fuer Kandidat '{candidate_id}' fehlgeschlagen."
+        ));
+    }
+
+    let exact_mass_kg =
+        build.mass_props.volume_mm3 * live_req.chuck_material.density_g_cm3() * 1e-6;
+    if !exact_mass_kg.is_finite() || exact_mass_kg <= 0.0 {
+        return Err(format!(
+            "Off-Live-Masse fuer Kandidat '{candidate_id}' ist ungueltig ({exact_mass_kg})."
+        ));
+    }
+    if exact_mass_kg > live_req.max_mass_kg + 1e-6 {
+        return Err(format!(
+            "Off-Live-Masse {:.3} kg ueberschreitet Zielmasse {:.3} kg (Uebernahme blockiert).",
+            exact_mass_kg, live_req.max_mass_kg
+        ));
+    }
+    let mass_tol = (finalist.exact_mass_kg.abs() * 0.01).max(0.01);
+    if !finalist.exact_mass_kg.is_finite()
+        || (exact_mass_kg - finalist.exact_mass_kg).abs() > mass_tol
+    {
+        return Err(format!(
+            "Off-Live-Masse {:.3} kg weicht von Stage-3 Finalisten-Masse {:.3} kg ab (Inkonsistenz erkannt).",
+            exact_mass_kg, finalist.exact_mass_kg
+        ));
+    }
+
+    let brep_sha256 = crate::fem::compute_brep_solid_fingerprint_v3(solid).map_err(|e| {
+        format!("Off-Live B-Rep-Fingerabdruck fuer Kandidat '{candidate_id}' fehlgeschlagen: {e}")
+    })?;
+    if !finalist.evidence_graph.fem_brep_solid_sha256.is_empty()
+        && brep_sha256 != finalist.evidence_graph.fem_brep_solid_sha256
+    {
+        return Err(format!(
+            "Off-Live B-Rep-Solid fuer Kandidat '{candidate_id}' weicht vom Stage-3 Evidenz-Finalisten ab."
+        ));
+    }
+    let model_hash =
+        crate::evidence::try_compute_document_model_hash(&doc, &build).map_err(|e| {
+            format!(
+                "Off-Live Modell-Fingerabdruck fuer Kandidat '{candidate_id}' fehlgeschlagen: {e}"
+            )
+        })?;
+
+    Ok(StagedWorkholdingCandidate {
+        candidate_id: finalist.params.candidate_id.clone(),
+        doc,
+        build,
+        exact_mass_kg,
+        brep_sha256,
+        model_hash,
+        requirements_sha256: live_req_sha,
     })
 }
 
@@ -822,12 +1233,13 @@ mod tests {
             al_rep.finalists[0].worst_case_corner_label
         );
 
-        // Operating RPM above manufacturer limit MUST reject immediately with 0 verified candidates!
+        // Operating RPM above manufacturer limit MUST fail closed immediately!
         let mut unsafe_req = req;
         unsafe_req.operating_rpm = Rpm(12_000.0);
         unsafe_req.manufacturer_max_rpm = Rpm(10_000.0);
-        let rejected = optimize_workholding_system(&unsafe_req).expect("should return rejection");
-        assert_eq!(rejected.stage3_verified_count, 0);
-        assert!(rejected.best_candidate_id.is_none());
+        assert!(
+            optimize_workholding_system(&unsafe_req).is_err(),
+            "operating_rpm > effective_max_rpm MUST fail closed in validate_requirements"
+        );
     }
 }

@@ -1902,6 +1902,9 @@ pub struct EngineeringEvidenceGraph {
     /// Optional revision-bound manufacturer catalog/datasheet specification sealed into the graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manufacturer_spec: Option<ManufacturerSpecBinding>,
+    /// Deterministic canonical SHA-256 digest of the [`EngineeringScenario`] evaluated by this graph.
+    #[serde(default)]
+    pub scenario_sha256: String,
     /// Deterministic v3 canonical OCCT B-Rep solid SHA-256 of the active model revision.
     #[serde(default)]
     pub fem_brep_solid_sha256: String,
@@ -1976,6 +1979,8 @@ pub const NODE_BALANCING: &str = "analysis.balancing_2plane";
 pub const NODE_ROTORDYNAMICS: &str = "analysis.rotordynamics_campbell";
 pub const NODE_CLAMPING: &str = "analysis.clamping_envelope";
 pub const NODE_MONTE_CARLO: &str = "analysis.tolerance_monte_carlo_3d";
+/// Semantic alias for [`NODE_MONTE_CARLO`] matching scenario invalidation specs.
+pub const NODE_TOLERANCE_MONTE_CARLO: &str = NODE_MONTE_CARLO;
 pub const NODE_STRUCTURAL_FEM: &str = "analysis.structural_fem";
 pub const NODE_THERMAL_FEM: &str = "analysis.thermal_fem";
 pub const NODE_THERMOMECHANICAL_FEM: &str = "analysis.thermomechanical_fem";
@@ -1986,6 +1991,131 @@ pub const NODE_CONTACT_FEM: &str = "analysis.contact_fem";
 pub const NODE_NLGEOM_FEM: &str = "analysis.nlgeom_fem";
 pub const NODE_EXPLORATORY_MULTIPHYSICS_FEM: &str = "analysis.exploratory_multiphysics_fem";
 pub const NODE_RELEASE_GATE: &str = "gate.workholding_release";
+
+/// Authoritative composite identity binding a live CAD document/B-Rep revision, optional active
+/// structural FEM result certificate, live [`EngineeringScenario`], and [`ValidationPolicy`] into
+/// a single deterministic SHA-256 freshness fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceWorkspaceIdentity {
+    pub doc_name: String,
+    pub model_revision_sha256: String,
+    pub brep_solid_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_result_cert_sha256: Option<String>,
+    pub scenario_sha256: String,
+    pub policy_name: String,
+    pub policy_digest_sha256: String,
+    pub combined_sha256: String,
+}
+
+impl EvidenceWorkspaceIdentity {
+    /// Computes a deterministic [`EvidenceWorkspaceIdentity`] from live model/FEM fingerprints,
+    /// [`EngineeringScenario`], and [`ValidationPolicy`].
+    pub fn compute(
+        doc_name: impl Into<String>,
+        model_revision_sha256: impl Into<String>,
+        brep_solid_sha256: impl Into<String>,
+        fem_result_cert_sha256: Option<String>,
+        scenario: &EngineeringScenario,
+        policy: &ValidationPolicy,
+    ) -> Self {
+        let doc_name = doc_name.into();
+        let model_revision_sha256 = model_revision_sha256.into();
+        let brep_solid_sha256 = brep_solid_sha256.into();
+        let scenario_sha256 = scenario.scenario_digest_sha256();
+        let policy_name = policy.name.clone();
+        let policy_digest_sha256 = policy.policy_digest_sha256();
+        let combined_sha256 = compute_evidence_scenario_identity(
+            &doc_name,
+            &model_revision_sha256,
+            &brep_solid_sha256,
+            fem_result_cert_sha256.as_deref(),
+            &scenario_sha256,
+            &policy_name,
+            &policy_digest_sha256,
+        );
+        Self {
+            doc_name,
+            model_revision_sha256,
+            brep_solid_sha256,
+            fem_result_cert_sha256,
+            scenario_sha256,
+            policy_name,
+            policy_digest_sha256,
+            combined_sha256,
+        }
+    }
+
+    /// Returns exact German drift reasons comparing this captured identity against `live`.
+    /// An empty vector means both identities match 100%.
+    pub fn diff_reasons_de(&self, live: &Self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.doc_name != live.doc_name {
+            reasons.push(format!(
+                "Aktives Dokument gewechselt ('{}' -> '{}')",
+                self.doc_name, live.doc_name
+            ));
+        }
+        if self.model_revision_sha256 != live.model_revision_sha256
+            || self.brep_solid_sha256 != live.brep_solid_sha256
+        {
+            reasons.push("3D-Modell oder B-Rep-Geometrie/Werkstoff geaendert".into());
+        }
+        if self.fem_result_cert_sha256 != live.fem_result_cert_sha256 {
+            reasons.push("3D-FEM-Ergebniszertifikat geaendert oder abgeloest".into());
+        }
+        if self.scenario_sha256 != live.scenario_sha256 {
+            reasons.push("Betriebsszenario, Anforderungen oder OEM-Spezifikation geaendert".into());
+        }
+        if self.policy_name != live.policy_name
+            || self.policy_digest_sha256 != live.policy_digest_sha256
+        {
+            reasons.push(format!(
+                "Freigabe-Policy geaendert ('{}' -> '{}')",
+                self.policy_name, live.policy_name
+            ));
+        }
+        if reasons.is_empty() && self.combined_sha256 != live.combined_sha256 {
+            reasons.push("Gesamt-Identitaets-Hash abgewichen".into());
+        }
+        reasons
+    }
+}
+
+/// Computes a deterministic composite SHA-256 freshness digest binding document name, model
+/// revision, B-Rep solid, optional FEM result certificate, scenario digest, and validation policy.
+pub fn compute_evidence_scenario_identity(
+    doc_name: &str,
+    model_revision_sha256: &str,
+    brep_solid_sha256: &str,
+    fem_result_cert_sha256: Option<&str>,
+    scenario_sha256: &str,
+    policy_name: &str,
+    policy_digest_sha256: &str,
+) -> String {
+    #[derive(Serialize)]
+    struct IdentityPayload<'a> {
+        domain: &'static str,
+        doc_name: &'a str,
+        model_revision_sha256: &'a str,
+        brep_solid_sha256: &'a str,
+        fem_result_cert_sha256: Option<&'a str>,
+        scenario_sha256: &'a str,
+        policy_name: &'a str,
+        policy_digest_sha256: &'a str,
+    }
+    ContentHash::from_json(&IdentityPayload {
+        domain: "hainbuch-evidence-workspace-identity-v1",
+        doc_name,
+        model_revision_sha256,
+        brep_solid_sha256,
+        fem_result_cert_sha256,
+        scenario_sha256,
+        policy_name,
+        policy_digest_sha256,
+    })
+    .0
+}
 
 struct RootHashes {
     geometry: ContentHash,
@@ -2633,6 +2763,7 @@ impl EngineeringEvidenceGraph {
             signature_key_id: None,
             artifact_manifest: BTreeMap::new(),
             manufacturer_spec: scenario.manufacturer_spec.clone(),
+            scenario_sha256: scenario.scenario_digest_sha256(),
             fem_brep_solid_sha256: String::new(),
             fem_geometry_sha256: String::new(),
             fem_material_sha256: String::new(),
@@ -2702,6 +2833,177 @@ impl EngineeringEvidenceGraph {
         visited.into_iter().collect()
     }
 
+    /// Selectively invalidates ONLY scenario-dependent nodes (`NODE_THERMAL`, `NODE_KINEMATICS`,
+    /// `NODE_CLAMPING_LOADS`, `NODE_REQUIREMENTS`, `NODE_CLAMPING`, `NODE_WALL_THICKNESS`,
+    /// `NODE_BALANCING`, `NODE_ROTORDYNAMICS`, `NODE_MONTE_CARLO` / `NODE_TOLERANCE_MONTE_CARLO`,
+    /// `NODE_RELEASE_GATE`) while **PRESERVING `NODE_STRUCTURAL_FEM` `Valid`** whenever the
+    /// geometry, B-Rep solid, material, and FEM load case did not change.
+    pub fn invalidate_scenario_dependent_nodes(&mut self, reason: &str) -> Vec<String> {
+        let scenario_roots = [
+            NODE_THERMAL,
+            NODE_KINEMATICS,
+            NODE_CLAMPING_LOADS,
+            NODE_REQUIREMENTS,
+        ];
+        let mut invalidated = self.invalidate_nodes(&scenario_roots);
+        let explicit_targets = [
+            NODE_CLAMPING,
+            NODE_WALL_THICKNESS,
+            NODE_BALANCING,
+            NODE_ROTORDYNAMICS,
+            NODE_MONTE_CARLO,
+            NODE_RELEASE_GATE,
+        ];
+        let mut extra_changed = false;
+        for nid in explicit_targets {
+            if let Some(node) = self.nodes.get_mut(nid) {
+                if node.status != EvidenceStatus::Stale {
+                    node.status = EvidenceStatus::Stale;
+                    extra_changed = true;
+                }
+                if !invalidated.iter().any(|x| x == nid) {
+                    invalidated.push(nid.to_string());
+                }
+            }
+        }
+        let reason_trimmed = reason.trim();
+        if !reason_trimmed.is_empty() {
+            let msg = format!("Szenario-Invalidierung: {reason_trimmed}");
+            if !self.limiting_factors.iter().any(|l| l == &msg) {
+                self.limiting_factors.push(msg);
+                extra_changed = true;
+            }
+            if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
+                gate.summary_de = format!("STALE (Szenario geaendert: {reason_trimmed})");
+                extra_changed = true;
+            }
+        }
+        if !invalidated.is_empty() || extra_changed {
+            self.release_allowed = false;
+            self.overall_verdict = VerificationVerdict::NotVerified;
+            self.recompute_certificate();
+        }
+        invalidated.sort();
+        invalidated.dedup();
+        invalidated
+    }
+
+    /// Deterministically checks whether this graph is cryptographically intact, free of stale
+    /// core nodes, and current for the exact `(doc, solid, scenario)` triple.
+    pub fn is_current_for_scenario(
+        &self,
+        doc: &PartDocument,
+        solid: Option<&hainbuch_kernel::BrepSolid>,
+        scenario: &EngineeringScenario,
+    ) -> bool {
+        if self.part_name != doc.name
+            || self.scenario_sha256.is_empty()
+            || self.scenario_sha256 != scenario.scenario_digest_sha256()
+            || !self.verify_certificate_integrity()
+        {
+            return false;
+        }
+        let Some(solid_ref) = solid else {
+            return false;
+        };
+        let Ok(live_brep_sha) = crate::fem::compute_brep_solid_fingerprint_v3(solid_ref) else {
+            return false;
+        };
+        if self.fem_brep_solid_sha256.is_empty() || self.fem_brep_solid_sha256 != live_brep_sha {
+            return false;
+        }
+        let Ok(live_mat_sha) = crate::fem::compute_fem_material_fingerprint_v2(doc.material) else {
+            return false;
+        };
+        if self.fem_material_sha256.is_empty() || self.fem_material_sha256 != live_mat_sha {
+            return false;
+        }
+        let core_ids = [
+            NODE_GEOMETRY,
+            NODE_MATERIAL,
+            NODE_THERMAL,
+            NODE_KINEMATICS,
+            NODE_CLAMPING_LOADS,
+            NODE_REQUIREMENTS,
+            NODE_WALL_THICKNESS,
+            NODE_BALANCING,
+            NODE_ROTORDYNAMICS,
+            NODE_CLAMPING,
+            NODE_MONTE_CARLO,
+            NODE_RELEASE_GATE,
+        ];
+        core_ids.iter().all(|nid| {
+            self.nodes
+                .get(*nid)
+                .is_some_and(|n| n.status != EvidenceStatus::Stale)
+        })
+    }
+
+    /// Full build-bound freshness check verifying exact `model_hash`, non-stale geometry,
+    /// `scenario_sha256`, certificate integrity, and non-stale core nodes.
+    pub fn is_current_for_build(
+        &self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        scenario: &EngineeringScenario,
+    ) -> bool {
+        if build.geometry_stale
+            || !self.is_current_for_scenario(doc, build.solid.as_ref(), scenario)
+        {
+            return false;
+        }
+        matches!(
+            try_compute_document_model_hash(doc, build),
+            Ok(live_hash) if live_hash == self.model_hash
+        )
+    }
+
+    /// Explicitly summarizes all unverified evidentiary gaps (missing 3D FEM, unverified OEM
+    /// source document, missing physical test-rig calibration) so reports & UIs never imply
+    /// silent approval of absent verification stages.
+    pub fn unverified_verification_gaps_de(&self) -> Vec<String> {
+        let mut gaps = Vec::new();
+        match self.nodes.get(NODE_STRUCTURAL_FEM) {
+            None => gaps.push(
+                "3D-Struktur-FEM (analysis.structural_fem): Nicht verifiziert (kein modellgebundener FEM-Nachweis angehaengt)."
+                    .into(),
+            ),
+            Some(n) if n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass => {
+                gaps.push(format!(
+                    "3D-Struktur-FEM (analysis.structural_fem): Nicht verifiziert (Status {:?} / Verdict {:?}).",
+                    n.status, n.verdict
+                ));
+            }
+            Some(_) => {}
+        }
+        match self.manufacturer_spec.as_ref() {
+            None => gaps.push(
+                "Hersteller-Datenblatt (OEM-Quelle): Nicht verifiziert (keine OEM-Spezifikation gebunden)."
+                    .into(),
+            ),
+            Some(spec) if !spec.is_verified_source_document() => gaps.push(format!(
+                "Hersteller-Datenblatt (OEM-Quelle): Nicht verifiziert ({}).",
+                spec.provenance_label_de()
+            )),
+            Some(_) => {}
+        }
+        let clamp_phys = self
+            .nodes
+            .get(NODE_CLAMPING)
+            .is_some_and(|n| n.validation == ValidationLevel::PhysicallyValidated);
+        let bal_phys = self
+            .nodes
+            .get(NODE_BALANCING)
+            .is_some_and(|n| n.validation == ValidationLevel::PhysicallyValidated);
+        if !clamp_phys || !bal_phys {
+            gaps.push(
+                "Physische Pruefstandsvalidierung (DIN 6386 / ISO 21940-11): Nicht verifiziert (keine vollstaendigen physischen Messreihen hinterlegt)."
+                    .into(),
+            );
+        }
+        gaps
+    }
+
     /// Incrementally updates the Evidence Graph against the latest `(doc, build, scenario)`:
     /// detects which root inputs actually changed, invalidates ONLY transitively dependent
     /// downstream nodes, reuses every valid unaffected node without recomputation, recomputes
@@ -2714,6 +3016,7 @@ impl EngineeringEvidenceGraph {
     ) -> IncrementalRefreshReport {
         self.part_name = doc.name.clone();
         self.manufacturer_spec = scenario.manufacturer_spec.clone();
+        self.scenario_sha256 = scenario.scenario_digest_sha256();
         let roots = compute_root_hashes(doc, build, scenario);
         self.model_hash = roots.geometry.clone();
         self.fem_brep_solid_sha256 = roots.fem_brep_solid_sha256.clone();
@@ -3480,10 +3783,27 @@ impl EngineeringEvidenceGraph {
                         .get(*aid)
                         .is_some_and(|n| n.status == EvidenceStatus::Valid)
                 });
-            let limitations = vec![
+            let mut limitations = vec![
                 "Software-Evidenz (IndependentlyBenchmarked / AnalyticalEstimate) ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinen-Pruefung (ISO 21940-11) oder Herstellerfreigabe.".into(),
                 "4-DOF-Kreiselmodell bildet starren Rotor auf isotroper Lagersteifigkeit ab; flexible Rotor-FEM und anisotrope Spindellager bleiben zusaetzliche Pruefstufen.".into(),
             ];
+            limitations.extend(self.unverified_verification_gaps_de());
+            let fem_tag = if self.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
+                n.status == EvidenceStatus::Valid && n.verdict == VerificationVerdict::Pass
+            }) {
+                "FEM: verifiziert"
+            } else {
+                "FEM: nicht verifiziert"
+            };
+            let oem_tag = if self
+                .manufacturer_spec
+                .as_ref()
+                .is_some_and(ManufacturerSpecBinding::is_verified_source_document)
+            {
+                "OEM-Quelle: verifiziert"
+            } else {
+                "OEM-Quelle: nicht verifiziert"
+            };
             let gate_rec = EvidenceNodeRecord {
                 id: EvidenceId::new(NODE_RELEASE_GATE),
                 input_hash: gate_input,
@@ -3515,15 +3835,15 @@ impl EngineeringEvidenceGraph {
                     limiting.len() as f64,
                 )]),
                 physical_validation: None,
-        physical_validation_history: Vec::new(),
+                physical_validation_history: Vec::new(),
                 summary_de: if release_allowed {
                     format!(
-                        "PASS: Alle 5 Evidenzknoten gueltig (n={:.0} rpm, dT={:+.1} K); physische Endabnahme vorbehalten.",
+                        "PASS: Alle 5 Basis-Evidenzknoten gueltig (n={:.0} rpm, dT={:+.1} K; {fem_tag}, {oem_tag}); Policy- & physische Endabnahme vorbehalten.",
                         scenario.operating_rpm.0, scenario.delta_temp_k.0
                     )
                 } else {
                     format!(
-                        "{:?}: {} Begrenzung(en) blockieren die digitale Freigabe.",
+                        "{:?}: {} Begrenzung(en) blockieren die digitale Freigabe ({fem_tag}, {oem_tag}).",
                         overall_verdict,
                         limiting.len()
                     )
@@ -3585,6 +3905,7 @@ impl EngineeringEvidenceGraph {
             documented_limitations: &'a [String],
             artifact_manifest: &'a BTreeMap<String, ArtifactManifestEntry>,
             manufacturer_spec: &'a Option<ManufacturerSpecBinding>,
+            scenario_sha256: &'a str,
             fem_brep_solid_sha256: &'a str,
             fem_geometry_sha256: &'a str,
             fem_material_sha256: &'a str,
@@ -3645,6 +3966,7 @@ impl EngineeringEvidenceGraph {
             documented_limitations: &self.documented_limitations,
             artifact_manifest: &live_manifest,
             manufacturer_spec: &self.manufacturer_spec,
+            scenario_sha256: &self.scenario_sha256,
             fem_brep_solid_sha256: &self.fem_brep_solid_sha256,
             fem_geometry_sha256: &self.fem_geometry_sha256,
             fem_material_sha256: &self.fem_material_sha256,
@@ -6044,7 +6366,7 @@ impl EngineeringEvidenceGraph {
             violations.push(PolicyViolation {
                 node_id: NODE_RELEASE_GATE.into(),
                 code: "MANUFACTURER_SPEC_MISSING".into(),
-                message_de: "Policy verlangt eine revisionsgebundene Herstellerspezifikation (ManufacturerSpecBinding mit Produktrevision & Datenblatt-SHA256).".into(),
+                message_de: "Policy verlangt eine revisionsgebundene Herstellerspezifikation (ManufacturerSpecBinding mit verifiziertem Quelldokument & Datei-SHA256).".into(),
             });
         }
         if let Some(ref spec) = self.manufacturer_spec {
@@ -6060,6 +6382,23 @@ impl EngineeringEvidenceGraph {
                         spec_errs.join("; ")
                     ),
                 });
+            }
+            if policy.require_manufacturer_spec {
+                let prov_errs = spec.validate_provenance_for_release();
+                if !prov_errs.is_empty() {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_RELEASE_GATE.into(),
+                        code: "MANUFACTURER_SPEC_PROVENANCE_UNVERIFIED".into(),
+                        message_de: format!(
+                            "Policy '{}' verlangt ein verifiziertes Hersteller-Quelldokument (VerifiedSourceDocument mit Datei-SHA256) fuer {} Rev. {} [{}]: {}",
+                            policy.name,
+                            spec.product_code,
+                            spec.product_revision,
+                            spec.provenance_label_de(),
+                            prov_errs.join("; ")
+                        ),
+                    });
+                }
             }
         }
 
@@ -7876,20 +8215,27 @@ mod tests {
         let (doc, build) = build_test_sym_chuck_doc();
         let sc = EngineeringScenario {
             manufacturer_spec: Some(
-                ManufacturerSpecBinding {
-                    manufacturer: "HAINBUCH GmbH".into(),
-                    product_family: "TOPlus".into(),
-                    product_code: "TOPlus-mini-65".into(),
-                    product_revision: "Rev.2026".into(),
-                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
-                    spec_sha256: String::new(),
-                    max_rpm: Rpm(8_000.0),
-                    max_axial_draw_force_n: crate::engineering::ForceN(55_000.0),
-                    max_clamping_force_n: Some(crate::engineering::ForceN(180_000.0)),
-                    min_workpiece_od_mm: Some(crate::engineering::LengthMm(4.0)),
-                    max_workpiece_od_mm: Some(crate::engineering::LengthMm(65.0)),
-                }
-                .with_computed_hash(),
+                ManufacturerSpecBinding::from_verified_source_bytes(
+                    b"SYNTHETIC-TEST-FIXTURE: evidence-mod-repro-fem-policy",
+                    "synthetic_fem_policy_fixture.txt",
+                    crate::engineering::ManufacturerSpecDraft {
+                        manufacturer: "HAINBUCH GmbH".into(),
+                        product_family: "TOPlus".into(),
+                        product_code: "TOPlus-mini-65".into(),
+                        product_revision: "Rev.2026".into(),
+                        datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                        source_media_type: "text/plain".into(),
+                        source_units: "SI (mm, N, rpm)".into(),
+                        verified_by: "synthetic-unit-test".into(),
+                        verified_date_iso: "2026-12-28".into(),
+                        max_rpm: Rpm(8_000.0),
+                        max_axial_draw_force_n: crate::engineering::ForceN(55_000.0),
+                        max_clamping_force_n: Some(crate::engineering::ForceN(180_000.0)),
+                        min_workpiece_od_mm: Some(crate::engineering::LengthMm(4.0)),
+                        max_workpiece_od_mm: Some(crate::engineering::LengthMm(65.0)),
+                    },
+                )
+                .expect("synthetic verified fixture"),
             ),
             ..EngineeringScenario::default()
         };
@@ -8586,6 +8932,10 @@ mod tests {
                     max_clamping_force_n: Some(crate::engineering::ForceN(midpoint_fmax)),
                     min_workpiece_od_mm: Some(crate::engineering::LengthMm(4.0)),
                     max_workpiece_od_mm: Some(crate::engineering::LengthMm(65.0)),
+                    provenance:
+                        crate::engineering::ManufacturerSpecProvenance::SyntheticTestFixture {
+                            fixture_id: "evidence-mod-force-limit-repro".into(),
+                        },
                 }
                 .with_computed_hash(),
             ),

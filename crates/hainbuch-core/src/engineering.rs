@@ -132,19 +132,69 @@ pub fn evaluate_lower_limit(
 // 3. Coupled Engineering Scenario & Joint Operating Envelope Gate
 // ============================================================================
 
-/// Revision-bound manufacturer product specification (e.g. Hainbuch TOPlus mini 65, Rev. 2026-A)
-/// cryptographically binding normative catalog limits (max speed, max axial draw force,
-/// clamping force ceiling, and permissible workpiece diameter range) to a specific product
-/// revision and datasheet SHA-256 hash.
+/// Maximum regular-file byte size accepted when hashing a local OEM source document
+/// via [`ManufacturerSpecBinding::from_verified_source_file`] (`32 MiB`).
+pub const MAX_MANUFACTURER_SOURCE_DOC_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cryptographically bound external manufacturer source document provenance
+/// (e.g. an official OEM PDF/JSON/TXT datasheet or specification file whose exact local bytes
+/// were hashed via bounded regular-file I/O).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedManufacturerDocument {
+    /// 64-hex SHA-256 digest computed over the exact raw bytes of the local source document file.
+    pub source_document_sha256: String,
+    /// Original filename or URI identifying the source document.
+    pub source_uri_or_filename: String,
+    /// Source document media type (e.g. `"application/pdf"`, `"application/json"`, `"text/plain"`).
+    pub source_media_type: String,
+    /// Normative unit system stated in the source document (e.g. `"SI (mm, N, rpm)"`).
+    pub source_units: String,
+    /// Product family stated in the verified source document (must match `ManufacturerSpecBinding::product_family`).
+    pub product_family: String,
+    /// Product code stated in the verified source document (must match `ManufacturerSpecBinding::product_code`).
+    pub product_code: String,
+    /// Product revision stated in the verified source document (must match `ManufacturerSpecBinding::product_revision`).
+    pub product_revision: String,
+    /// Engineer, QA role, or verification authority that extracted and checked the specification.
+    pub verified_by: String,
+    /// ISO-8601 `YYYY-MM-DD` date on which the source document was verified.
+    pub verified_date_iso: String,
+}
+
+/// Explicit provenance classification for [`ManufacturerSpecBinding`], strictly separating
+/// legacy unverified bindings, manual engineering assumptions, synthetic test fixtures, and
+/// real byte-hashed manufacturer source documents.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ManufacturerSpecProvenance {
+    /// Legacy serialized binding without explicit provenance metadata. NEVER auto-re-attested
+    /// and NEVER satisfies OEM-bound release policies (`require_manufacturer_spec == true`).
+    #[default]
+    UnverifiedLegacy,
+    /// User-entered manual engineering assumption — NOT backed by a verified OEM source document.
+    /// Allowed for concept screening only; NEVER satisfies OEM-bound release policies.
+    ManualAssumption { note: String },
+    /// Synthetic test or benchmark fixture — explicitly non-production and NEVER satisfies
+    /// OEM-bound release policies.
+    SyntheticTestFixture { fixture_id: String },
+    /// Backed by a real local OEM source document whose exact raw bytes match
+    /// `source_document_sha256` and whose product family/code/revision match the bound fields.
+    VerifiedSourceDocument(VerifiedManufacturerDocument),
+}
+
+/// Explicit draft inputs paired with a local source document when constructing a
+/// [`ManufacturerSpecBinding`] via [`ManufacturerSpecBinding::from_verified_source_file`] or
+/// [`ManufacturerSpecBinding::from_verified_source_bytes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ManufacturerSpecBinding {
+pub struct ManufacturerSpecDraft {
     pub manufacturer: String,
     pub product_family: String,
     pub product_code: String,
     pub product_revision: String,
     pub datasheet_ref: String,
-    /// 64-hex SHA-256 digest of the authoritative manufacturer specification / datasheet.
-    pub spec_sha256: String,
+    pub source_media_type: String,
+    pub source_units: String,
+    pub verified_by: String,
+    pub verified_date_iso: String,
     pub max_rpm: Rpm,
     pub max_axial_draw_force_n: ForceN,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,33 +205,377 @@ pub struct ManufacturerSpecBinding {
     pub max_workpiece_od_mm: Option<LengthMm>,
 }
 
+fn is_valid_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_iso_date_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return false;
+    }
+    let (Some(ys), Some(ms), Some(ds)) = (s.get(0..4), s.get(5..7), s.get(8..10)) else {
+        return false;
+    };
+    let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<u32>(), ms.parse::<u32>(), ds.parse::<u32>()) else {
+        return false;
+    };
+    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    d <= max_d
+}
+
+/// Revision-bound manufacturer product specification binding normative catalog limits
+/// (max speed, max axial draw force, clamping force ceiling, and permissible workpiece diameter
+/// range) together with an explicit [`ManufacturerSpecProvenance`] and canonical field-integrity
+/// SHA-256 (`spec_sha256`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManufacturerSpecBinding {
+    pub manufacturer: String,
+    pub product_family: String,
+    pub product_code: String,
+    pub product_revision: String,
+    pub datasheet_ref: String,
+    /// 64-hex canonical **field-integrity** SHA-256 over the structured specification fields
+    /// (and `provenance` whenever non-legacy). Kept under JSON name `spec_sha256` for backwards
+    /// compatibility; this is NOT a real OEM file hash — see
+    /// [`VerifiedManufacturerDocument::source_document_sha256`] in `provenance`.
+    pub spec_sha256: String,
+    pub max_rpm: Rpm,
+    pub max_axial_draw_force_n: ForceN,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clamping_force_n: Option<ForceN>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_workpiece_od_mm: Option<LengthMm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workpiece_od_mm: Option<LengthMm>,
+    /// Explicit provenance classification. Legacy JSON lacking this field strictly deserializes
+    /// as [`ManufacturerSpecProvenance::UnverifiedLegacy`] (NEVER auto-re-attested).
+    #[serde(default)]
+    pub provenance: ManufacturerSpecProvenance,
+}
+
 impl ManufacturerSpecBinding {
-    /// Computes a deterministic canonical SHA-256 digest over all normative specification fields.
-    pub fn compute_canonical_spec_sha256(&self) -> String {
-        let payload = serde_json::json!({
-            "manufacturer": self.manufacturer.trim(),
-            "product_family": self.product_family.trim(),
-            "product_code": self.product_code.trim(),
-            "product_revision": self.product_revision.trim(),
-            "datasheet_ref": self.datasheet_ref.trim(),
-            "max_rpm": self.max_rpm.0,
-            "max_axial_draw_force_n": self.max_axial_draw_force_n.0,
-            "max_clamping_force_n": self.max_clamping_force_n.map(|f| f.0),
-            "min_workpiece_od_mm": self.min_workpiece_od_mm.map(|l| l.0),
-            "max_workpiece_od_mm": self.max_workpiece_od_mm.map(|l| l.0),
-        });
+    /// Returns the stored 64-hex canonical field-integrity SHA-256 (`spec_sha256`).
+    pub fn field_integrity_sha256(&self) -> &str {
+        &self.spec_sha256
+    }
+
+    /// Computes the deterministic canonical field-integrity SHA-256 over all structured
+    /// specification fields.
+    ///
+    /// Legacy compatibility: for [`ManufacturerSpecProvenance::UnverifiedLegacy`], the canonical
+    /// payload matches the pre-Cycle-15 10-field schema verbatim so legacy files remain readable
+    /// while remaining strictly flagged as unverified. For all explicit provenance variants,
+    /// `provenance` is sealed directly into the canonical field-integrity hash.
+    pub fn compute_canonical_field_integrity_sha256(&self) -> String {
+        let payload = if matches!(
+            self.provenance,
+            ManufacturerSpecProvenance::UnverifiedLegacy
+        ) {
+            serde_json::json!({
+                "manufacturer": self.manufacturer.trim(),
+                "product_family": self.product_family.trim(),
+                "product_code": self.product_code.trim(),
+                "product_revision": self.product_revision.trim(),
+                "datasheet_ref": self.datasheet_ref.trim(),
+                "max_rpm": self.max_rpm.0,
+                "max_axial_draw_force_n": self.max_axial_draw_force_n.0,
+                "max_clamping_force_n": self.max_clamping_force_n.map(|f| f.0),
+                "min_workpiece_od_mm": self.min_workpiece_od_mm.map(|l| l.0),
+                "max_workpiece_od_mm": self.max_workpiece_od_mm.map(|l| l.0),
+            })
+        } else {
+            let prov_val =
+                serde_json::to_value(&self.provenance).unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "manufacturer": self.manufacturer.trim(),
+                "product_family": self.product_family.trim(),
+                "product_code": self.product_code.trim(),
+                "product_revision": self.product_revision.trim(),
+                "datasheet_ref": self.datasheet_ref.trim(),
+                "max_rpm": self.max_rpm.0,
+                "max_axial_draw_force_n": self.max_axial_draw_force_n.0,
+                "max_clamping_force_n": self.max_clamping_force_n.map(|f| f.0),
+                "min_workpiece_od_mm": self.min_workpiece_od_mm.map(|l| l.0),
+                "max_workpiece_od_mm": self.max_workpiece_od_mm.map(|l| l.0),
+                "provenance": prov_val,
+            })
+        };
         let mut out = String::new();
         crate::cache::write_canonical_json(&payload, &mut out);
         crate::drawing::sha256_hex(out.as_bytes())
     }
 
-    /// Populates `spec_sha256` with [`Self::compute_canonical_spec_sha256`].
+    /// Backwards-compatible alias for [`Self::compute_canonical_field_integrity_sha256`].
+    pub fn compute_canonical_spec_sha256(&self) -> String {
+        self.compute_canonical_field_integrity_sha256()
+    }
+
+    /// Populates `spec_sha256` with [`Self::compute_canonical_field_integrity_sha256`].
     pub fn with_computed_hash(mut self) -> Self {
-        self.spec_sha256 = self.compute_canonical_spec_sha256();
+        self.spec_sha256 = self.compute_canonical_field_integrity_sha256();
         self
     }
 
-    /// Validates structural & provenance integrity of the revision binding itself.
+    /// Sets explicit [`ManufacturerSpecProvenance`] and recomputes the canonical field-integrity hash.
+    pub fn with_provenance(mut self, provenance: ManufacturerSpecProvenance) -> Self {
+        self.provenance = provenance;
+        self.with_computed_hash()
+    }
+
+    /// Constructs a [`ManufacturerSpecBinding`] backed by an exact local regular source document
+    /// file, hashing its actual bytes via Cycle 13 bounded regular-file I/O
+    /// ([`crate::project::read_regular_file_bounded_checked`]) and failing closed on any missing
+    /// or inconsistent product/revision/unit/source metadata.
+    pub fn from_verified_source_file(
+        path: &std::path::Path,
+        draft: ManufacturerSpecDraft,
+    ) -> Result<Self, String> {
+        let bytes = crate::project::read_regular_file_bounded_checked(
+            path,
+            MAX_MANUFACTURER_SOURCE_DOC_BYTES,
+            "Hersteller-Datenblatt",
+        )
+        .map_err(|e| e.to_string())?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        Self::from_verified_source_bytes(&bytes, filename, draft)
+    }
+
+    /// Constructs a [`ManufacturerSpecBinding`] backed by exact in-memory bytes of a verified
+    /// source document, computing the real 64-hex SHA-256 digest of `bytes` and failing closed on
+    /// empty bytes or incomplete/inconsistent metadata.
+    pub fn from_verified_source_bytes(
+        bytes: &[u8],
+        source_uri_or_filename: impl Into<String>,
+        draft: ManufacturerSpecDraft,
+    ) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("Hersteller-Quelldokument ist leer (0 Bytes).".into());
+        }
+        let source_document_sha256 = crate::drawing::sha256_hex(bytes);
+        let source_uri_or_filename = source_uri_or_filename.into().trim().to_string();
+        let product_family = draft.product_family.trim().to_string();
+        let product_code = draft.product_code.trim().to_string();
+        let product_revision = draft.product_revision.trim().to_string();
+        let doc = VerifiedManufacturerDocument {
+            source_document_sha256,
+            source_uri_or_filename,
+            source_media_type: draft.source_media_type.trim().to_string(),
+            source_units: draft.source_units.trim().to_string(),
+            product_family: product_family.clone(),
+            product_code: product_code.clone(),
+            product_revision: product_revision.clone(),
+            verified_by: draft.verified_by.trim().to_string(),
+            verified_date_iso: draft.verified_date_iso.trim().to_string(),
+        };
+        let binding = Self {
+            manufacturer: draft.manufacturer.trim().to_string(),
+            product_family,
+            product_code,
+            product_revision,
+            datasheet_ref: draft.datasheet_ref.trim().to_string(),
+            spec_sha256: String::new(),
+            max_rpm: draft.max_rpm,
+            max_axial_draw_force_n: draft.max_axial_draw_force_n,
+            max_clamping_force_n: draft.max_clamping_force_n,
+            min_workpiece_od_mm: draft.min_workpiece_od_mm,
+            max_workpiece_od_mm: draft.max_workpiece_od_mm,
+            provenance: ManufacturerSpecProvenance::VerifiedSourceDocument(doc),
+        }
+        .with_computed_hash();
+        let mut errs = binding.validate_integrity();
+        for pe in binding.validate_provenance_for_release() {
+            if !errs.contains(&pe) {
+                errs.push(pe);
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
+        Ok(binding)
+    }
+
+    /// Returns `true` ONLY when `self.provenance` is a fully valid, field-intact
+    /// [`ManufacturerSpecProvenance::VerifiedSourceDocument`] matching product family/code/revision.
+    pub fn is_verified_source_document(&self) -> bool {
+        matches!(
+            self.provenance,
+            ManufacturerSpecProvenance::VerifiedSourceDocument(_)
+        ) && self.validate_integrity().is_empty()
+            && self.validate_provenance_for_release().is_empty()
+    }
+
+    /// Honest German UI/report classification of this binding's provenance.
+    pub fn provenance_label_de(&self) -> &'static str {
+        match &self.provenance {
+            ManufacturerSpecProvenance::UnverifiedLegacy => {
+                "Unverifizierte Alt-Bindung (Legacy — NICHT freigabefaehig)"
+            }
+            ManufacturerSpecProvenance::ManualAssumption { .. } => {
+                "Manuelle Hersteller-Annahme (NICHT verifiziert)"
+            }
+            ManufacturerSpecProvenance::SyntheticTestFixture { .. } => {
+                "Synthetisches Test-Fixture (NICHT freigabefaehig)"
+            }
+            ManufacturerSpecProvenance::VerifiedSourceDocument(_) => {
+                if self.validate_integrity().is_empty()
+                    && self.validate_provenance_for_release().is_empty()
+                {
+                    "Verifiziertes Hersteller-Datenblatt (Datei-SHA-256)"
+                } else {
+                    "Fehlerhafte Datenblatt-Bindung (Pruefung fehlgeschlagen)"
+                }
+            }
+        }
+    }
+
+    /// Validates that a `VerifiedManufacturerDocument` carries valid 64-hex file SHA-256, non-empty
+    /// source/unit/verification metadata, and exact product family/code/revision match with `self`.
+    fn validate_verified_document_fields(&self, doc: &VerifiedManufacturerDocument) -> Vec<String> {
+        let mut errs = Vec::new();
+        if !is_valid_hex_sha256(&doc.source_document_sha256) {
+            errs.push(
+                "Ungueltiger source_document_sha256 (erwartet 64 Hex-Zeichen der echten Quelldatei)."
+                    .into(),
+            );
+        }
+        if doc.source_uri_or_filename.trim().is_empty() {
+            errs.push("Quelldateiname/URI (source_uri_or_filename) fehlt.".into());
+        }
+        if doc.source_media_type.trim().is_empty() {
+            errs.push("Dateityp (source_media_type) des Quelldokuments fehlt.".into());
+        }
+        if doc.source_units.trim().is_empty() {
+            errs.push("Einheitensystem (source_units) des Quelldokuments fehlt.".into());
+        }
+        if self.product_family.trim().is_empty() {
+            errs.push("Produktfamilie (product_family) fehlt.".into());
+        }
+        if doc.product_family.trim().is_empty() {
+            errs.push("Produktfamilie im Quelldokument (doc.product_family) fehlt.".into());
+        } else if doc.product_family.trim() != self.product_family.trim() {
+            errs.push(format!(
+                "Produktfamilie weicht vom Quelldokument ab ('{}' vs. '{}').",
+                self.product_family.trim(),
+                doc.product_family.trim()
+            ));
+        }
+        if doc.product_code.trim().is_empty() {
+            errs.push("Produktkennung im Quelldokument (doc.product_code) fehlt.".into());
+        } else if doc.product_code.trim() != self.product_code.trim() {
+            errs.push(format!(
+                "Produktkennung weicht vom Quelldokument ab ('{}' vs. '{}').",
+                self.product_code.trim(),
+                doc.product_code.trim()
+            ));
+        }
+        if doc.product_revision.trim().is_empty() {
+            errs.push("Produktrevision im Quelldokument (doc.product_revision) fehlt.".into());
+        } else if doc.product_revision.trim() != self.product_revision.trim() {
+            errs.push(format!(
+                "Produktrevision weicht vom Quelldokument ab ('{}' vs. '{}').",
+                self.product_revision.trim(),
+                doc.product_revision.trim()
+            ));
+        }
+        if doc.verified_by.trim().is_empty() {
+            errs.push("Pruefer/Freigabestelle (verified_by) fuer das Quelldokument fehlt.".into());
+        }
+        if !is_valid_iso_date_str(doc.verified_date_iso.trim()) {
+            errs.push(format!(
+                "Ungueltiges Pruefdatum verified_date_iso '{}' (erwartet YYYY-MM-DD).",
+                doc.verified_date_iso.trim()
+            ));
+        }
+        errs
+    }
+
+    /// Strict provenance gate required for OEM-bound release policies
+    /// (`policy.require_manufacturer_spec == true`): rejects `UnverifiedLegacy`,
+    /// `ManualAssumption`, `SyntheticTestFixture`, and any incomplete or mismatched
+    /// `VerifiedSourceDocument`.
+    pub fn validate_provenance_for_release(&self) -> Vec<String> {
+        match &self.provenance {
+            ManufacturerSpecProvenance::UnverifiedLegacy => vec![
+                "Alt-Bindung (UnverifiedLegacy) besitzt kein verifiziertes Hersteller-Quelldokument (keine automatische Re-Attestierung erlaubt).".into(),
+            ],
+            ManufacturerSpecProvenance::ManualAssumption { .. } => vec![
+                "Manuelle Hersteller-Annahme (ManualAssumption) ist KEIN verifiziertes Hersteller-Datenblatt und fuer OEM-Freigabepolicies blockiert.".into(),
+            ],
+            ManufacturerSpecProvenance::SyntheticTestFixture { fixture_id } => vec![format!(
+                "Synthetisches Test-Fixture ('{fixture_id}') ist fuer OEM-Freigabepolicies blockiert."
+            )],
+            ManufacturerSpecProvenance::VerifiedSourceDocument(doc) => {
+                self.validate_verified_document_fields(doc)
+            }
+        }
+    }
+
+    /// Verifies this binding's canonical field integrity, release provenance, AND exact raw-byte
+    /// SHA-256 match against `bytes` of the external manufacturer source document.
+    pub fn verify_source_document_bytes(&self, bytes: &[u8]) -> Result<(), Vec<String>> {
+        let mut errs = self.validate_integrity();
+        for pe in self.validate_provenance_for_release() {
+            if !errs.contains(&pe) {
+                errs.push(pe);
+            }
+        }
+        if bytes.is_empty() {
+            errs.push("Hersteller-Quelldokument ist leer (0 Bytes).".into());
+        } else if let ManufacturerSpecProvenance::VerifiedSourceDocument(ref doc) = self.provenance
+        {
+            let actual_sha = crate::drawing::sha256_hex(bytes);
+            if !doc.source_document_sha256.eq_ignore_ascii_case(&actual_sha) {
+                let exp_prefix = doc
+                    .source_document_sha256
+                    .get(..16)
+                    .unwrap_or(doc.source_document_sha256.as_str());
+                let act_prefix = actual_sha.get(..16).unwrap_or(actual_sha.as_str());
+                errs.push(format!(
+                    "Datei-SHA-256 des Hersteller-Quelldokuments '{}' stimmt nicht ueberein (erwartet {exp_prefix}..., gemessen {act_prefix}...) — Quelldatei geaendert oder vertauscht.",
+                    doc.source_uri_or_filename
+                ));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+
+    /// Bounded regular-file variant of [`Self::verify_source_document_bytes`] reusing Cycle 13
+    /// fail-closed regular-file I/O.
+    pub fn verify_source_document_file(&self, path: &std::path::Path) -> Result<(), Vec<String>> {
+        let bytes = crate::project::read_regular_file_bounded_checked(
+            path,
+            MAX_MANUFACTURER_SOURCE_DOC_BYTES,
+            "Hersteller-Datenblatt",
+        )
+        .map_err(|e| vec![e.to_string()])?;
+        self.verify_source_document_bytes(&bytes)
+    }
+
+    /// Validates structural & canonical field-integrity of the specification binding itself.
     pub fn validate_integrity(&self) -> Vec<String> {
         let mut errs = Vec::new();
         if self.manufacturer.trim().is_empty() {
@@ -196,21 +590,26 @@ impl ManufacturerSpecBinding {
         if self.datasheet_ref.trim().is_empty() {
             errs.push("Datenblatt-Referenz (datasheet_ref) fehlt.".into());
         }
-        if self.spec_sha256.len() != 64 || !self.spec_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !is_valid_hex_sha256(&self.spec_sha256) {
             errs.push(
-                "Ungueltiger spec_sha256-Hash (erwartet 64 Hex-Zeichen fuer Herstellerdatenblatt)."
+                "Ungueltiger kanonischer Feld-Integritaets-Hash spec_sha256 (erwartet 64 Hex-Zeichen)."
                     .into(),
             );
         } else {
-            let expected_sha = self.compute_canonical_spec_sha256();
+            let expected_sha = self.compute_canonical_field_integrity_sha256();
             if !self.spec_sha256.eq_ignore_ascii_case(&expected_sha) {
+                let exp_prefix = expected_sha.get(..16).unwrap_or(expected_sha.as_str());
+                let got_prefix = self
+                    .spec_sha256
+                    .get(..16)
+                    .unwrap_or(self.spec_sha256.as_str());
                 errs.push(format!(
-                    "Herstellerspezifikation spec_sha256 stimmt nicht mit den kanonischen Datenblattwerten ueberein (erwartet {}..., erhalten {}...) — Datenblattbindung moeglicherweise manipuliert.",
-                    &expected_sha[..16],
-                    &self.spec_sha256[..16]
+                    "Herstellerspezifikation spec_sha256 stimmt nicht mit dem kanonischen Feld-Integritaets-Hash ueberein (erwartet {exp_prefix}..., erhalten {got_prefix}...) — Spezifikationsbindung moeglicherweise manipuliert."
                 ));
             }
+        }
+        if let ManufacturerSpecProvenance::VerifiedSourceDocument(ref doc) = self.provenance {
+            errs.extend(self.validate_verified_document_fields(doc));
         }
         if !self.max_rpm.0.is_finite() || self.max_rpm.0 <= 0.0 {
             errs.push("Hersteller-Grenzdrehzahl max_rpm muss endlich und > 0 sein.".into());
@@ -353,6 +752,23 @@ impl EngineeringScenario {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    /// Deterministic canonical SHA-256 digest covering EVERY input of this [`EngineeringScenario`]
+    /// (RPM, max RPM, OEM spec + provenance, temperature, draw force, cone angle, torque, cutting
+    /// force, workpiece geometry/material, friction + uncertainty, wall/TIR targets, overhang,
+    /// bearing stiffness, spin axis, and optional 3D structural FEM load case).
+    pub fn scenario_digest_sha256(&self) -> String {
+        #[derive(Serialize)]
+        struct ScenarioDigestPayload<'a> {
+            domain: &'static str,
+            scenario: &'a EngineeringScenario,
+        }
+        crate::evidence::ContentHash::from_json(&ScenarioDigestPayload {
+            domain: "hainbuch-engineering-scenario-v1",
+            scenario: self,
+        })
+        .0
     }
 }
 
