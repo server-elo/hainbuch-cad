@@ -6,8 +6,9 @@ Security fixes and stability updates are provided for the latest minor release s
 
 | Version | Supported |
 | --- | --- |
-| `4.5.x` | Yes |
-| `< 4.5.0` | No (please upgrade to `4.5.x`) |
+| `19.4.x` (Cargo package version on `main`) | Yes |
+| Isolated pre-release development branches (e.g. `fix/v19-21-workholding-evidence-integrity`) | Development candidate only (unreleased) |
+| `< 19.4.0` | No (please upgrade to `19.4.x`) |
 
 ## Reporting a Vulnerability
 
