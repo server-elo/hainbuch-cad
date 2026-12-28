@@ -13,12 +13,242 @@ use crate::{
     legacy_schema_version, BasePlane, CoreError, FeatureId, MaterialKind, PlaneRef, RefPlaneDef,
     ResolvedRefPlane, SavedCameraView, CURRENT_SCHEMA_VERSION,
 };
-use hainbuch_kernel::{BrepSolid, KernelError, KernelErrorCode, MassProperties, RenderMesh};
+use hainbuch_kernel::{
+    BrepSolid, KernelError, KernelErrorCode, MassProperties, RenderMesh, SeamContinuityLevel,
+};
 use hainbuch_sketch::{Sketch2D, Sketch3D};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Persistent reference to a closed 3D surface boundary / profile loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceProfileRef {
+    /// Closed profile from a 2D `Sketch` / `SketchOnFace` or a closed 3D loop in `Sketch3D`.
+    SketchProfile {
+        sketch_id: FeatureId,
+        #[serde(default)]
+        profile_index: usize,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+    /// Exact `f64` outer boundary wire of a B-Rep face (persisted via TNP + `FaceSignature`).
+    FaceOuterLoop {
+        face_id: u32,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+    /// Head-to-tail closed chain of 3D B-Rep edges (persisted via TNP + `EdgeSignature`s).
+    EdgeChain {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+    /// Explicit legacy / manual 3D boundary loop points (never fabricated automatically).
+    ManualPoints3D {
+        points_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+}
+
+impl SurfaceProfileRef {
+    pub fn flip_orientation(&self) -> bool {
+        match self {
+            Self::SketchProfile {
+                flip_orientation, ..
+            }
+            | Self::FaceOuterLoop {
+                flip_orientation, ..
+            }
+            | Self::EdgeChain {
+                flip_orientation, ..
+            }
+            | Self::ManualPoints3D {
+                flip_orientation, ..
+            } => *flip_orientation,
+        }
+    }
+
+    pub fn flip_orientation_mut(&mut self) -> &mut bool {
+        match self {
+            Self::SketchProfile {
+                flip_orientation, ..
+            }
+            | Self::FaceOuterLoop {
+                flip_orientation, ..
+            }
+            | Self::EdgeChain {
+                flip_orientation, ..
+            }
+            | Self::ManualPoints3D {
+                flip_orientation, ..
+            } => flip_orientation,
+        }
+    }
+
+    pub fn referenced_sketch_id(&self) -> Option<FeatureId> {
+        match self {
+            Self::SketchProfile { sketch_id, .. } => Some(*sketch_id),
+            _ => None,
+        }
+    }
+
+    pub fn requires_base_body(&self) -> bool {
+        matches!(self, Self::FaceOuterLoop { .. } | Self::EdgeChain { .. })
+    }
+
+    pub fn has_topological_ref(&self) -> bool {
+        match self {
+            Self::FaceOuterLoop {
+                face_id,
+                face_signature,
+                ..
+            } => *face_id > 0 || face_signature.is_some(),
+            Self::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => !edge_ids.is_empty() || !edge_signatures.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn collect_topo_ids(&self, faces: &mut Vec<u32>, edges: &mut Vec<u32>) {
+        match self {
+            Self::FaceOuterLoop { face_id, .. } if *face_id > 0 => faces.push(*face_id),
+            Self::EdgeChain { edge_ids, .. } => {
+                edges.extend(edge_ids.iter().copied().filter(|&id| id > 0));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Persistent reference to a 3D guide curve (open or closed) for `GuideLoft`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGuideRef {
+    /// Curve entity / spine polyline from a 3D `Sketch3D` or 2D `Sketch` / `SketchOnFace`.
+    SketchCurve {
+        sketch_id: FeatureId,
+        #[serde(default)]
+        entity_index: usize,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+    /// Head-to-tail chain of 3D B-Rep edges (persisted via TNP + `EdgeSignature`s).
+    EdgeChain {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+    /// Explicit legacy / manual 3D guide polyline points (never fabricated automatically).
+    ManualPoints3D {
+        points_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        flip_orientation: bool,
+    },
+}
+
+impl SurfaceGuideRef {
+    pub fn flip_orientation(&self) -> bool {
+        match self {
+            Self::SketchCurve {
+                flip_orientation, ..
+            }
+            | Self::EdgeChain {
+                flip_orientation, ..
+            }
+            | Self::ManualPoints3D {
+                flip_orientation, ..
+            } => *flip_orientation,
+        }
+    }
+
+    pub fn flip_orientation_mut(&mut self) -> &mut bool {
+        match self {
+            Self::SketchCurve {
+                flip_orientation, ..
+            }
+            | Self::EdgeChain {
+                flip_orientation, ..
+            }
+            | Self::ManualPoints3D {
+                flip_orientation, ..
+            } => flip_orientation,
+        }
+    }
+
+    pub fn referenced_sketch_id(&self) -> Option<FeatureId> {
+        match self {
+            Self::SketchCurve { sketch_id, .. } => Some(*sketch_id),
+            _ => None,
+        }
+    }
+
+    pub fn requires_base_body(&self) -> bool {
+        matches!(self, Self::EdgeChain { .. })
+    }
+
+    pub fn has_topological_ref(&self) -> bool {
+        match self {
+            Self::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => !edge_ids.is_empty() || !edge_signatures.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn collect_topo_ids(&self, edges: &mut Vec<u32>) {
+        if let Self::EdgeChain { edge_ids, .. } = self {
+            edges.extend(edge_ids.iter().copied().filter(|&id| id > 0));
+        }
+    }
+}
+
+/// Explicit continuity mode for [`FeatureKind::BoundaryPatchG2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoundaryPatchMode {
+    /// Unconstrained free `GeomAbs_C0` plate-energy patch: achieves G0 only, NEVER claims G1/G2.
+    FreeC0Plate,
+    /// Tangent-continuous (`G1`) patch anchored to a B-Rep support face (fails closed if 0 seams qualify or G1 fails).
+    SupportedG1Tangent,
+    /// Curvature-continuous (`G2`) patch anchored to a B-Rep support face (fails closed if 0 seams qualify or G2 fails).
+    SupportedG2Curvature,
+}
+
+impl BoundaryPatchMode {
+    pub fn requested_continuity(self) -> SeamContinuityLevel {
+        match self {
+            Self::FreeC0Plate => SeamContinuityLevel::G0Position,
+            Self::SupportedG1Tangent => SeamContinuityLevel::G1Tangent,
+            Self::SupportedG2Curvature => SeamContinuityLevel::G2Curvature,
+        }
+    }
+
+    pub fn requires_support_face(self) -> bool {
+        !matches!(self, Self::FreeC0Plate)
+    }
+
+    /// Resolves backward-compatible legacy default for `.hcad` files without `continuity_mode`:
+    /// without support face -> `FreeC0Plate`; with support face -> `SupportedG1Tangent` (NEVER falsely G2!).
+    pub fn effective_for_legacy(mode: Option<Self>, has_support_face: bool) -> Self {
+        mode.unwrap_or(if has_support_face {
+            Self::SupportedG1Tangent
+        } else {
+            Self::FreeC0Plate
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FeatureKind {
@@ -316,7 +546,10 @@ pub enum FeatureKind {
     },
     /// Surface modeling: fill a 3D boundary loop into a thickened surface patch solid.
     FillPatch {
+        #[serde(default)]
         boundary_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        boundary_ref: Option<SurfaceProfileRef>,
         thickness_mm: f64,
     },
     /// Surface modeling: stitch/sew B-Rep faces within `tolerance_mm` into a watertight solid (`BRepBuilderAPI_Sewing`).
@@ -325,8 +558,14 @@ pub enum FeatureKind {
     },
     /// Surface modeling: developable ruled surface solid/shell between two 3D closed profile loops.
     RuledSurface {
+        #[serde(default)]
         loop_a_3d: Vec<[f64; 3]>,
+        #[serde(default)]
         loop_b_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        profile_a_ref: Option<SurfaceProfileRef>,
+        #[serde(default)]
+        profile_b_ref: Option<SurfaceProfileRef>,
         #[serde(default)]
         thickness_mm: f64,
     },
@@ -342,22 +581,39 @@ pub enum FeatureKind {
         face_signature: Option<FaceSignature>,
         distance_mm: f64,
     },
-    /// Surface modeling: curvature-guided (G2/plate-energy) boundary patch solid with interior guide points
-    /// and optional G1-tangent support face (`support_face_id`).
+    /// Surface modeling: boundary patch solid with explicit continuity mode (`FreeC0Plate`,
+    /// `SupportedG1Tangent`, `SupportedG2Curvature`), optional interior guide points, and
+    /// persistent support face (`support_face_id` + `support_face_signature`).
     BoundaryPatchG2 {
+        #[serde(default)]
         boundary_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        boundary_ref: Option<SurfaceProfileRef>,
         #[serde(default)]
         interior_guides_3d: Vec<[f64; 3]>,
         thickness_mm: f64,
         #[serde(default)]
         support_face_id: Option<u32>,
+        #[serde(default)]
+        support_face_signature: Option<FaceSignature>,
+        #[serde(default)]
+        continuity_mode: Option<BoundaryPatchMode>,
     },
     /// Pro Surfacing: smooth guide-curve loft / variable-section sweep morphing `start_loop_3d` into
     /// `end_loop_3d` along a 3D $C^2$ guide rail with optional axial twist.
     GuideLoft {
+        #[serde(default)]
         start_loop_3d: Vec<[f64; 3]>,
+        #[serde(default)]
         end_loop_3d: Vec<[f64; 3]>,
+        #[serde(default)]
         guide_curve_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        start_profile_ref: Option<SurfaceProfileRef>,
+        #[serde(default)]
+        end_profile_ref: Option<SurfaceProfileRef>,
+        #[serde(default)]
+        guide_ref: Option<SurfaceGuideRef>,
         #[serde(default = "default_guide_loft_sections")]
         num_sections: u32,
         #[serde(default)]
@@ -480,6 +736,61 @@ impl FeatureKind {
             | FeatureKind::Groove { face_id, .. } => (vec![*face_id], Vec::new()),
             FeatureKind::TextEngrave { face_id, .. } => {
                 (face_id.iter().copied().collect(), Vec::new())
+            }
+            FeatureKind::FillPatch { boundary_ref, .. } => {
+                let (mut f, mut e) = (Vec::new(), Vec::new());
+                if let Some(r) = boundary_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                (f, e)
+            }
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                let (mut f, mut e) = (Vec::new(), Vec::new());
+                if let Some(r) = profile_a_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                if let Some(r) = profile_b_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                (f, e)
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id,
+                boundary_ref,
+                ..
+            } => {
+                let (mut f, mut e) = (Vec::new(), Vec::new());
+                if let Some(sfid) = *support_face_id {
+                    if sfid > 0 {
+                        f.push(sfid);
+                    }
+                }
+                if let Some(r) = boundary_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                (f, e)
+            }
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                let (mut f, mut e) = (Vec::new(), Vec::new());
+                if let Some(r) = start_profile_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                if let Some(r) = end_profile_ref {
+                    r.collect_topo_ids(&mut f, &mut e);
+                }
+                if let Some(g) = guide_ref {
+                    g.collect_topo_ids(&mut e);
+                }
+                (f, e)
             }
             FeatureKind::RefPlane {
                 definition: Some(def),
@@ -1084,8 +1395,12 @@ impl PartDocument {
             FeatureKind::SketchOnFace { face_id, .. }
             | FeatureKind::MoveFace { face_id, .. }
             | FeatureKind::SplitFace { face_id, .. }
-            | FeatureKind::ThickenSurface { face_id, .. }
-            | FeatureKind::SurfaceExtend { face_id, .. } => {
+            | FeatureKind::ThickenSurface { face_id, .. } => {
+                if let Some(k) = registry.face_id_to_key.get(face_id) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::SurfaceExtend { face_id, .. } if *face_id > 0 => {
                 if let Some(k) = registry.face_id_to_key.get(face_id) {
                     face_keys.push(k.clone());
                 }
@@ -1106,12 +1421,32 @@ impl PartDocument {
                     face_keys.push(k.clone());
                 }
             }
-            FeatureKind::BoundaryPatchG2 {
-                support_face_id: Some(fid),
-                ..
-            } if *fid > 0 => {
-                if let Some(k) = registry.face_id_to_key.get(fid) {
-                    face_keys.push(k.clone());
+            FeatureKind::FillPatch { .. }
+            | FeatureKind::RuledSurface { .. }
+            | FeatureKind::BoundaryPatchG2 { .. }
+            | FeatureKind::GuideLoft { .. } => {
+                let (fids, eids) = node.kind.explicit_topo_ref_ids();
+                if !fids.is_empty() {
+                    let mut collected = Vec::with_capacity(fids.len());
+                    for fid in &fids {
+                        if let Some(k) = registry.face_id_to_key.get(fid) {
+                            collected.push(k.clone());
+                        }
+                    }
+                    if collected.len() == fids.len() {
+                        face_keys.extend(collected);
+                    }
+                }
+                if !eids.is_empty() {
+                    let mut collected = Vec::with_capacity(eids.len());
+                    for eid in &eids {
+                        if let Some(k) = registry.edge_id_to_key.get(eid) {
+                            collected.push(k.clone());
+                        }
+                    }
+                    if collected.len() == eids.len() {
+                        edge_keys.extend(collected);
+                    }
                 }
             }
             FeatureKind::RefPlane {
@@ -1587,6 +1922,7 @@ impl PartDocument {
             name,
             FeatureKind::FillPatch {
                 boundary_3d,
+                boundary_ref: None,
                 thickness_mm,
             },
         )
@@ -1608,6 +1944,8 @@ impl PartDocument {
             FeatureKind::RuledSurface {
                 loop_a_3d,
                 loop_b_3d,
+                profile_a_ref: None,
+                profile_b_ref: None,
                 thickness_mm,
             },
         )
@@ -1656,9 +1994,12 @@ impl PartDocument {
             name,
             FeatureKind::BoundaryPatchG2 {
                 boundary_3d,
+                boundary_ref: None,
                 interior_guides_3d,
                 thickness_mm,
                 support_face_id: None,
+                support_face_signature: None,
+                continuity_mode: None,
             },
         )
     }
@@ -1678,6 +2019,9 @@ impl PartDocument {
                 start_loop_3d,
                 end_loop_3d,
                 guide_curve_3d,
+                start_profile_ref: None,
+                end_profile_ref: None,
+                guide_ref: None,
                 num_sections,
                 twist_deg,
             },

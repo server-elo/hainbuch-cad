@@ -23,11 +23,15 @@ use hainbuch_core::threads::{
     DIN82_PITCHES_MM, ISO_THREAD_SPECS,
 };
 use hainbuch_core::{
-    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PlaneRef,
-    RefPlaneDef,
+    BasePlane, BooleanOp, BoundaryPatchMode, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
+    KnurlPattern, PartDocument, PlaneRef, RefPlaneDef, ResolvedRefPlane, SeamContinuityLevel,
+    SurfaceGuideRef, SurfaceProfileRef, SurfaceSeamContinuityReport,
 };
-use hainbuch_kernel::{DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
-use hainbuch_sketch::{Sketch3D, Sketch3DEntity, SketchEntity};
+use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
+use hainbuch_sketch::{
+    evaluate_spline_2d, sample_ellipse_points, ClosedProfile2D, Sketch3D, Sketch3DEntity,
+    SketchEntity, WireSegment2D,
+};
 
 /// Target plane or planar 3D face when re-hosting an existing sketch via "Skizzenebene aendern".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,31 +193,39 @@ pub fn draw_property_manager_contents(
         );
         ui.add_space(4.0);
 
-        let missing_face_tip: Option<&'static str> = match cmd.hole_pick_stage {
-            Some(HolePickStage::SelectFace) => {
-                Some("Schritt 1/2: Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken.")
-            }
+        let missing_face_tip: Option<String> = match cmd.hole_pick_stage {
+            Some(HolePickStage::SelectFace) => Some(
+                "Schritt 1/2: Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken."
+                    .to_string(),
+            ),
             Some(HolePickStage::PlacePoint { .. }) => Some(
-                "Schritt 2/2: Bitte den Bohrungspunkt auf der Flaeche anklicken (oder X/Y eingeben).",
+                "Schritt 2/2: Bitte den Bohrungspunkt auf der Flaeche anklicken (oder X/Y eingeben)."
+                    .to_string(),
             ),
             _ => match &cmd.kind {
                 FeatureKind::Shell {
                     remove_face_ids, ..
                 } if remove_face_ids.is_empty() => {
-                    Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
+                    Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.".to_string())
                 }
                 FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
-                    Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
+                    Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.".to_string())
                 }
-                FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
-                    Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
-                }
+                FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => Some(
+                    "Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken."
+                        .to_string(),
+                ),
                 FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
-                    Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
+                    Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.".to_string())
                 }
-                FeatureKind::ThickenSurface { face_id, .. } if *face_id == 0 => {
-                    Some("Bitte eine 3D-Flaeche zum Aufdicken im 3D-Viewport anklicken.")
-                }
+                FeatureKind::ThickenSurface { face_id, .. } if *face_id == 0 => Some(
+                    "Bitte eine 3D-Flaeche zum Aufdicken im 3D-Viewport anklicken.".to_string(),
+                ),
+                FeatureKind::FillPatch { .. }
+                | FeatureKind::RuledSurface { .. }
+                | FeatureKind::SurfaceExtend { .. }
+                | FeatureKind::BoundaryPatchG2 { .. }
+                | FeatureKind::GuideLoft { .. } => cmd.validate_before_commit().err(),
                 _ => None,
             },
         };
@@ -235,7 +247,7 @@ pub fn draw_property_manager_contents(
             if ok_btn.clicked() {
                 action = PropertyAction::CommitPendingFeature;
             }
-            if let Some(tip) = missing_face_tip {
+            if let Some(ref tip) = missing_face_tip {
                 ok_btn.on_hover_text(tip);
             }
             if draw_icon_button(
@@ -254,7 +266,11 @@ pub fn draw_property_manager_contents(
                 .checkbox(&mut cmd.preview_enabled, t("Vorschau", "Preview"))
                 .changed()
             {
-                cmd.preview_dirty = true;
+                if cmd.preview_enabled {
+                    cmd.mark_dirty();
+                } else {
+                    cmd.cancel_preview();
+                }
             }
         });
         ui.separator();
@@ -286,6 +302,8 @@ pub fn draw_property_manager_contents(
             .filter(|f| matches!(f.kind, FeatureKind::Sketch3D { .. }))
             .map(|f| (f.id, f.name.clone()))
             .collect();
+        let surface_catalog =
+            SurfacePickerCatalog::build(&ctrl.doc, &ctrl.resolved_planes, &ctrl.mesh, None);
 
         egui::ScrollArea::vertical()
                     .id_salt("pending_prop_scroll")
@@ -412,7 +430,11 @@ pub fn draw_property_manager_contents(
                         } else {
                             None
                         };
-                        let preview_heal = cmd.preview_heal_report.as_ref();
+                        let preview_heal = cmd.preview_heal_report.clone();
+                        let preview_continuity =
+                            cmd.current_preview_surface_continuity_if_fresh().cloned();
+                        let preview_stale_or_computing = cmd.preview_is_stale_or_computing();
+                        let preview_error_snapshot = cmd.preview_error.clone();
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
@@ -420,10 +442,16 @@ pub fn draw_property_manager_contents(
                             &sketches,
                             &sketches_3d,
                             &ref_planes,
+                            &surface_catalog,
+                            ctrl.solid.as_ref(),
                             &ctrl.mesh,
                             &selection.selected_edges,
                             &selection.selected_faces,
-                            preview_heal,
+                            preview_heal.as_ref(),
+                            preview_continuity.as_ref(),
+                            preview_stale_or_computing,
+                            preview_error_snapshot.as_deref(),
+                            Some(&mut cmd.show_surface_zebra_diagnostic),
                         ) {
                             if let (
                                 Some((old_plane, old_x, old_y)),
@@ -452,7 +480,7 @@ pub fn draw_property_manager_contents(
                                     }
                                 }
                             }
-                            cmd.preview_dirty = true;
+                            cmd.mark_dirty();
                         }
 
                         if matches!(cmd.kind, FeatureKind::RefPlane { .. }) {
@@ -500,7 +528,13 @@ pub fn draw_property_manager_contents(
                                 HAINBUCH_RED,
                                 RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
                             );
-                        } else if cmd.preview_enabled && cmd.preview_mesh.is_some() {
+                        } else if cmd.preview_is_stale_or_computing() {
+                            ui.separator();
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(cmd.preview_status_summary()).small(),
+                            );
+                        } else if cmd.preview_enabled && cmd.current_preview_mesh_if_fresh().is_some() {
                             ui.separator();
                             ui.colored_label(
                                 CAD_GREEN,
@@ -555,6 +589,8 @@ pub fn draw_property_manager_contents(
             .filter(|f| matches!(f.kind, FeatureKind::Sketch3D { .. }))
             .map(|f| (f.id, f.name.clone()))
             .collect();
+        let surface_catalog =
+            SurfacePickerCatalog::build(&ctrl.doc, &ctrl.resolved_planes, &ctrl.mesh, Some(fid));
 
         let is_tx_dirty = ctrl
             .active_tx
@@ -1153,6 +1189,7 @@ pub fn draw_property_manager_contents(
             .id_salt("existing_prop_scroll")
             .show(ui, |ui| {
                 let mut refs_changed = false;
+                let solid_ref = ctrl.solid.as_ref();
                 if let Some(node) = ctrl.doc.feature_mut(fid) {
                     ui.horizontal(|ui| {
                         ui.label("Name:");
@@ -1169,10 +1206,16 @@ pub fn draw_property_manager_contents(
                         &sketches,
                         &sketches_3d,
                         &ref_planes,
+                        &surface_catalog,
+                        solid_ref,
                         &mesh_arc,
                         &selection.selected_edges,
                         &selection.selected_faces,
                         last_heal.as_ref(),
+                        None,
+                        false,
+                        None,
+                        None,
                     ) {
                         mutated = true;
                         if node.kind.explicit_topo_ref_ids() != prev_refs {
@@ -1451,10 +1494,16 @@ fn draw_feature_kind_editor(
     sketches: &[(FeatureId, String)],
     sketches_3d: &[(FeatureId, String)],
     ref_planes: &[(FeatureId, String)],
+    surface_catalog: &SurfacePickerCatalog,
+    solid: Option<&BrepSolid>,
     mesh: &RenderMesh,
     selected_edges: &[u32],
     selected_faces: &[u32],
     heal_report: Option<&DeepHealReport>,
+    surface_continuity: Option<&SurfaceSeamContinuityReport>,
+    preview_stale_or_computing: bool,
+    preview_error: Option<&str>,
+    show_surface_zebra_diagnostic: Option<&mut bool>,
 ) -> bool {
     let mut changed = false;
     match kind {
@@ -3952,21 +4001,46 @@ fn draw_feature_kind_editor(
         FeatureKind::RuledSurface {
             loop_a_3d,
             loop_b_3d,
+            profile_a_ref,
+            profile_b_ref,
             thickness_mm,
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Wanddicke (0 = Vollkoerper):", "Thickness (0 = Solid):"));
-                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.0..=200.0).changed();
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.0..=500.0).changed();
             });
-            ui.label(
-                RichText::new(format!(
-                    "Profil A: {} Pkt. | Profil B: {} Pkt.",
-                    loop_a_3d.len(),
-                    loop_b_3d.len()
-                ))
-                .small()
-                .color(CAD_MUTED),
+            ui.add_space(3.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "ruled_prof_a",
+                "Profil A (Start-Kontur)",
+                "Profile A (Start Loop)",
+                profile_a_ref,
+                loop_a_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
             );
+            ui.add_space(4.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "ruled_prof_b",
+                "Profil B (Ziel-Kontur)",
+                "Profile B (End Loop)",
+                profile_b_ref,
+                loop_b_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
+            );
+            if let Some(zebra_flag) = show_surface_zebra_diagnostic {
+                ui.add_space(4.0);
+                draw_surface_zebra_diagnostic_checkbox(ui, zebra_flag);
+            }
         }
         FeatureKind::SurfaceTrim {
             plane_origin_mm,
@@ -4002,82 +4076,314 @@ fn draw_feature_kind_editor(
             face_signature,
             distance_mm,
         } => {
-            ui.horizontal(|ui| {
-                ui.label(format!("Ziel-Flaeche: F{}", *face_id));
-                if !selected_faces.is_empty() && ui.small_button("Auswahl uebernehmen").clicked() {
-                    *face_id = selected_faces[0];
-                    *face_signature = mesh
-                        .faces
-                        .iter()
-                        .find(|f| f.id == *face_id)
-                        .map(FaceSignature::from);
+            let unit = active_unit_system();
+            if *face_id == 0 && face_signature.is_none() {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(255, 244, 244))
+                    .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                    .corner_radius(3.0)
+                    .inner_margin(5.0)
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(t(
+                                "Keine Flaeche gewaehlt — bitte 3D-Flaeche waehlen",
+                                "No face selected — please select a 3D face",
+                            ))
+                            .strong()
+                            .small(),
+                        );
+                    });
+            } else {
+                let face_meta = mesh.faces.iter().find(|f| f.id == *face_id);
+                let kind_lbl = face_meta
+                    .map(|f| surface_kind_label_de(f.surface_type))
+                    .unwrap_or("Flaeche");
+                let area_txt = face_meta
+                    .map(|f| format!(" | {}", unit.format_area_mm2(f.area_mm2)))
+                    .unwrap_or_default();
+                let sig_txt = if face_signature.is_some() {
+                    t("TNP-Signatur gebunden", "TNP signature bound")
+                } else {
+                    t("ohne Signatur", "no signature")
+                };
+                ui.colored_label(
+                    CAD_BLUE,
+                    RichText::new(format!(
+                        "{}: F{} ({kind_lbl}{area_txt})",
+                        t("Ziel-Flaeche", "Target Face"),
+                        *face_id
+                    ))
+                    .strong()
+                    .small(),
+                );
+                ui.label(RichText::new(sig_txt).small().color(CAD_MUTED));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(&sel_f) = selected_faces.last() {
+                    if ui
+                        .small_button(format!(
+                            "{} (F{sel_f})",
+                            t("Auswahl uebernehmen", "Use Selected Face")
+                        ))
+                        .clicked()
+                    {
+                        *face_id = sel_f;
+                        *face_signature = mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == sel_f)
+                            .map(FaceSignature::from);
+                        changed = true;
+                    }
+                }
+                if (*face_id > 0 || face_signature.is_some())
+                    && ui.small_button(t("Loesen", "Clear")).clicked()
+                {
+                    *face_id = 0;
+                    *face_signature = None;
                     changed = true;
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(t("Verlaengerung:", "Extension:"));
-                changed |= drag_length_mm(ui, distance_mm, 0.5, 0.1..=2000.0).changed();
+                changed |= drag_length_mm(ui, distance_mm, 0.5, 0.05..=5000.0).changed();
             });
         }
         FeatureKind::BoundaryPatchG2 {
             boundary_3d,
+            boundary_ref,
             interior_guides_3d,
             thickness_mm,
             support_face_id,
+            support_face_signature,
+            continuity_mode,
         } => {
+            let has_support =
+                support_face_id.is_some_and(|id| id > 0) || support_face_signature.is_some();
+            let mut active_mode =
+                BoundaryPatchMode::effective_for_legacy(*continuity_mode, has_support);
+
+            ui.label(
+                RichText::new(t("Kontinuitaets-Modus:", "Continuity Mode:"))
+                    .strong()
+                    .small(),
+            );
+            let mode_label = |m: BoundaryPatchMode| -> &'static str {
+                match m {
+                    BoundaryPatchMode::FreeC0Plate => t(
+                        "Freie C0-Plattenflaeche (kein G2-Nachweis)",
+                        "Free C0 Plate Surface (no G2 proof)",
+                    ),
+                    BoundaryPatchMode::SupportedG1Tangent => t(
+                        "G1-Tangential an Stuetzflaeche",
+                        "G1 Tangent to Support Face",
+                    ),
+                    BoundaryPatchMode::SupportedG2Curvature => t(
+                        "G2-Kruemmungsstetig an Stuetzflaeche",
+                        "G2 Curvature-Continuous to Support Face",
+                    ),
+                }
+            };
+            egui::ComboBox::from_id_salt(("boundary_patch_mode_cb", current_fid))
+                .selected_text(mode_label(active_mode))
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    for candidate in [
+                        BoundaryPatchMode::FreeC0Plate,
+                        BoundaryPatchMode::SupportedG1Tangent,
+                        BoundaryPatchMode::SupportedG2Curvature,
+                    ] {
+                        if ui
+                            .selectable_value(&mut active_mode, candidate, mode_label(candidate))
+                            .changed()
+                        {
+                            *continuity_mode = Some(active_mode);
+                            if active_mode == BoundaryPatchMode::FreeC0Plate {
+                                *support_face_id = None;
+                                *support_face_signature = None;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+
             ui.horizontal(|ui| {
                 ui.label(t("Patch-Dicke:", "Patch Thickness:"));
-                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=200.0).changed();
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=500.0).changed();
             });
+
+            // Support Face section (captures BOTH support_face_id AND support_face_signature)
+            ui.add_space(3.0);
+            let support_required = active_mode.requires_support_face();
+            let support_border = if support_required && !has_support {
+                HAINBUCH_RED
+            } else if has_support {
+                CAD_BLUE
+            } else {
+                SW_BORDER
+            };
+            egui::Frame::new()
+                .fill(Color32::from_rgb(248, 250, 253))
+                .stroke(Stroke::new(1.0_f32, support_border))
+                .corner_radius(3.0)
+                .inner_margin(5.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(t("Stuetzflaeche (TNP):", "Support Face (TNP):"))
+                            .strong()
+                            .small(),
+                    );
+                    if let Some(sfid) = (*support_face_id).filter(|&id| id > 0) {
+                        let kind_lbl = mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == sfid)
+                            .map(|f| surface_kind_label_de(f.surface_type))
+                            .unwrap_or("Flaeche");
+                        let sig_badge = if support_face_signature.is_some() {
+                            t("TNP-Signatur erfasst", "TNP signature captured")
+                        } else {
+                            t("Signatur wird bei Uebernahme erfasst", "signature pending")
+                        };
+                        ui.colored_label(
+                            CAD_BLUE,
+                            RichText::new(format!("F{sfid} ({kind_lbl}) — {sig_badge}")).small(),
+                        );
+                    } else if support_required {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(t(
+                                "[!] Keine Stuetzflaeche gebunden — fuer G1/G2 bitte 3D-Flaeche waehlen & binden",
+                                "[!] No support face bound — select & bind a 3D face for G1/G2",
+                            ))
+                            .small(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(t(
+                                "Freier C0-Modus (keine Stuetzflaeche, kein G1/G2-Nachweis)",
+                                "Free C0 mode (no support face, no G1/G2 proof)",
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(&sel_f) = selected_faces.last() {
+                            if ui
+                                .small_button(format!(
+                                    "{} (F{sel_f})",
+                                    t("Stuetzflaeche binden", "Bind Support Face")
+                                ))
+                                .clicked()
+                            {
+                                *support_face_id = Some(sel_f);
+                                *support_face_signature = mesh
+                                    .faces
+                                    .iter()
+                                    .find(|f| f.id == sel_f)
+                                    .map(FaceSignature::from);
+                                if active_mode == BoundaryPatchMode::FreeC0Plate {
+                                    *continuity_mode = Some(BoundaryPatchMode::SupportedG1Tangent);
+                                }
+                                changed = true;
+                            }
+                        }
+                        if has_support && ui.small_button(t("Loesen", "Clear")).clicked() {
+                            *support_face_id = None;
+                            *support_face_signature = None;
+                            changed = true;
+                        }
+                    });
+                });
+
+            ui.add_space(4.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "boundary_patch_loop",
+                "Randkurve (3D-Kontur)",
+                "Boundary Loop (3D)",
+                boundary_ref,
+                boundary_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
+            );
+
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let sf_lbl = support_face_id
-                    .map(|f| format!("F{f} (G1)"))
-                    .unwrap_or_else(|| t("Keine (frei G2)", "None (free G2)").to_string());
-                ui.label(format!(
-                    "{}: {sf_lbl}",
-                    t("G1-Stuetzflaeche", "G1 Support Face")
-                ));
-                if !selected_faces.is_empty()
-                    && ui.small_button(t("Flaeche binden", "Bind Face")).clicked()
-                {
-                    *support_face_id = Some(selected_faces[0]);
-                    changed = true;
-                }
-                if support_face_id.is_some() && ui.small_button(t("Loesen", "Clear")).clicked() {
-                    *support_face_id = None;
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({}):",
+                        t("Optionale Innenleitpunkte", "Optional Interior Guides"),
+                        interior_guides_3d.len()
+                    ))
+                    .strong()
+                    .small(),
+                );
+                if ui.small_button(t("+ Leitpunkt", "+ Guide Pt")).clicked() {
+                    let seed = interior_guides_3d
+                        .last()
+                        .copied()
+                        .unwrap_or([0.0, 5.0, 0.0]);
+                    interior_guides_3d.push([seed[0], seed[1], seed[2]]);
                     changed = true;
                 }
             });
-            if let Some(first_guide) = interior_guides_3d.first_mut() {
+            let mut rm_guide: Option<usize> = None;
+            for (idx, pt) in interior_guides_3d.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(t("G2-Kuppelhoehe Y:", "G2 Dome Height Y:"));
+                    ui.label(format!("G{}:", idx + 1));
                     changed |=
-                        drag_length_mm(ui, &mut first_guide[1], 0.5, -200.0..=200.0).changed();
+                        drag_length_mm_prefixed(ui, &mut pt[0], "X ", 0.5, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut pt[1], "Y ", 0.5, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut pt[2], "Z ", 0.5, -10_000.0..=10_000.0)
+                            .changed();
+                    if ui.small_button("-").clicked() {
+                        rm_guide = Some(idx);
+                    }
                 });
             }
-            ui.label(
-                RichText::new(format!(
-                    "{}: {} | {}: {}",
-                    t("Randpunkte", "Boundary pts"),
-                    boundary_3d.len(),
-                    t("G2-Leitpunkte", "G2 guides"),
-                    interior_guides_3d.len()
-                ))
-                .small()
-                .color(CAD_MUTED),
+            if let Some(rm) = rm_guide {
+                interior_guides_3d.remove(rm);
+                changed = true;
+            }
+
+            // Honest Requested vs Achieved Seam Continuity panel
+            ui.add_space(4.0);
+            draw_surface_continuity_report_card(
+                ui,
+                surface_continuity,
+                preview_stale_or_computing,
+                preview_error,
             );
+
+            if let Some(zebra_flag) = show_surface_zebra_diagnostic {
+                ui.add_space(4.0);
+                draw_surface_zebra_diagnostic_checkbox(ui, zebra_flag);
+            }
         }
         FeatureKind::GuideLoft {
             start_loop_3d,
             end_loop_3d,
             guide_curve_3d,
+            start_profile_ref,
+            end_profile_ref,
+            guide_ref,
             num_sections,
             twist_deg,
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Zwischenschnitte:", "Intermediate Sections:"));
-                let mut n = *num_sections as usize;
-                if ui.add(egui::Slider::new(&mut n, 3..=24)).changed() {
+                let mut n = (*num_sections as usize).clamp(2, 32);
+                if ui.add(egui::Slider::new(&mut n, 2..=32)).changed() {
                     *num_sections = n as u32;
                     changed = true;
                 }
@@ -4093,16 +4399,51 @@ fn draw_feature_kind_editor(
                     )
                     .changed();
             });
-            ui.label(
-                RichText::new(format!(
-                    "Start: {} Pkt. | Ende: {} Pkt. | Leitkurve: {} Pkt.",
-                    start_loop_3d.len(),
-                    end_loop_3d.len(),
-                    guide_curve_3d.len()
-                ))
-                .small()
-                .color(CAD_MUTED),
+            ui.add_space(3.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "guide_loft_start",
+                "Start-Profil",
+                "Start Profile",
+                start_profile_ref,
+                start_loop_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
             );
+            ui.add_space(4.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "guide_loft_end",
+                "End-Profil",
+                "End Profile",
+                end_profile_ref,
+                end_loop_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
+            );
+            ui.add_space(4.0);
+            changed |= draw_surface_guide_selector(
+                ui,
+                "guide_loft_rail",
+                "Leitkurve (Guide Curve)",
+                "Guide Curve",
+                guide_ref,
+                guide_curve_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_edges,
+            );
+            if let Some(zebra_flag) = show_surface_zebra_diagnostic {
+                ui.add_space(4.0);
+                draw_surface_zebra_diagnostic_checkbox(ui, zebra_flag);
+            }
         }
         FeatureKind::CurveDrivenPattern {
             curve_3d,
@@ -4235,70 +4576,30 @@ fn draw_feature_kind_editor(
         }
         FeatureKind::FillPatch {
             boundary_3d,
+            boundary_ref,
             thickness_mm,
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Patch-Dicke:", "Patch Thickness:"));
-                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=200.0).changed();
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=500.0).changed();
             });
-            ui.label(RichText::new("3D-Randkurven-Vorlage:").strong().small());
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Rechteck 50x30").clicked() {
-                    *boundary_3d = vec![
-                        [-25.0, 0.0, -15.0],
-                        [25.0, 0.0, -15.0],
-                        [25.0, 0.0, 15.0],
-                        [-25.0, 0.0, 15.0],
-                    ];
-                    changed = true;
-                }
-                if ui.small_button("Sattel (3D)").clicked() {
-                    *boundary_3d = vec![
-                        [-25.0, 0.0, -15.0],
-                        [25.0, 4.0, -15.0],
-                        [25.0, 0.0, 15.0],
-                        [-25.0, 4.0, 15.0],
-                    ];
-                    changed = true;
-                }
-                if ui.small_button("Dreieck").clicked() {
-                    *boundary_3d = vec![[-25.0, 0.0, -15.0], [25.0, 0.0, -15.0], [0.0, 0.0, 22.0]];
-                    changed = true;
-                }
-            });
-            ui.separator();
-            ui.label(
-                RichText::new(format!("Randpunkte 3D ({}):", boundary_3d.len()))
-                    .strong()
-                    .small(),
+            ui.add_space(3.0);
+            changed |= draw_surface_profile_selector(
+                ui,
+                "fill_patch_boundary",
+                "Randkurve (3D-Kontur)",
+                "Boundary Loop (3D)",
+                boundary_ref,
+                boundary_3d,
+                surface_catalog,
+                solid,
+                mesh,
+                selected_faces,
+                selected_edges,
             );
-            let mut rm_pt: Option<usize> = None;
-            let can_rm = boundary_3d.len() > 3;
-            for (idx, pt) in boundary_3d.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("P{}:", idx + 1));
-                    changed |=
-                        drag_length_mm_prefixed(ui, &mut pt[0], "X ", 1.0, -10_000.0..=10_000.0)
-                            .changed();
-                    changed |=
-                        drag_length_mm_prefixed(ui, &mut pt[1], "Y ", 1.0, -10_000.0..=10_000.0)
-                            .changed();
-                    changed |=
-                        drag_length_mm_prefixed(ui, &mut pt[2], "Z ", 1.0, -10_000.0..=10_000.0)
-                            .changed();
-                    if can_rm && ui.small_button("-").clicked() {
-                        rm_pt = Some(idx);
-                    }
-                });
-            }
-            if let Some(rm) = rm_pt {
-                boundary_3d.remove(rm);
-                changed = true;
-            }
-            if ui.small_button("+ Randpunkt").clicked() {
-                let last = boundary_3d.last().copied().unwrap_or([0.0, 0.0, 0.0]);
-                boundary_3d.push([last[0] + 15.0, last[1], last[2] + 15.0]);
-                changed = true;
+            if let Some(zebra_flag) = show_surface_zebra_diagnostic {
+                ui.add_space(4.0);
+                draw_surface_zebra_diagnostic_checkbox(ui, zebra_flag);
             }
         }
         FeatureKind::SheetBaseFlange {
@@ -4702,6 +5003,1603 @@ fn surface_kind_label_de(kind: SurfaceKind) -> &'static str {
         SurfaceKind::Torus => "Torus",
         SurfaceKind::BSpline => "Freiform (BSpline)",
         SurfaceKind::Other => "Flaeche",
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LoopSummary3D {
+    point_count: usize,
+    closed: bool,
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    bbox_min_mm: [f64; 3],
+    bbox_max_mm: [f64; 3],
+    perimeter_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+struct CurveSummary3D {
+    point_count: usize,
+    closed: bool,
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    bbox_min_mm: [f64; 3],
+    bbox_max_mm: [f64; 3],
+    length_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Sketch2DOption {
+    feature_id: FeatureId,
+    name: String,
+    closed_profile_count: usize,
+    open_warning: Option<String>,
+    profile_summaries: Vec<LoopSummary3D>,
+    guide_curve_summaries: Vec<CurveSummary3D>,
+}
+
+#[derive(Debug, Clone)]
+struct Sketch3DOption {
+    feature_id: FeatureId,
+    name: String,
+    closed_loop_count: usize,
+    total_length_mm: f64,
+    curve_summaries: Vec<CurveSummary3D>,
+    closed_loop_summaries: Vec<LoopSummary3D>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SurfacePickerCatalog {
+    sketches_2d: Vec<Sketch2DOption>,
+    sketches_3d: Vec<Sketch3DOption>,
+}
+
+impl SurfacePickerCatalog {
+    fn build(
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        mesh: &RenderMesh,
+        stop_before_fid: Option<FeatureId>,
+    ) -> Self {
+        let mut catalog = Self::default();
+        for feat in &doc.features {
+            if stop_before_fid == Some(feat.id) {
+                break;
+            }
+            match &feat.kind {
+                FeatureKind::Sketch {
+                    plane,
+                    plane_feature_id,
+                    sketch,
+                } => {
+                    let frame = plane_feature_id
+                        .and_then(|pid| {
+                            resolved_planes
+                                .iter()
+                                .find(|rp| rp.feature_id == Some(pid))
+                                .map(|rp| rp.frame)
+                        })
+                        .unwrap_or_else(|| plane.to_frame());
+                    catalog
+                        .sketches_2d
+                        .push(build_sketch_2d_option(feat.id, &feat.name, sketch, &frame));
+                }
+                FeatureKind::SketchOnFace {
+                    face_id, sketch, ..
+                } => {
+                    let frame = mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == *face_id)
+                        .map(plane_frame_from_face_info)
+                        .unwrap_or_else(PlaneFrame::front);
+                    catalog
+                        .sketches_2d
+                        .push(build_sketch_2d_option(feat.id, &feat.name, sketch, &frame));
+                }
+                FeatureKind::Sketch3D { sketch } => {
+                    catalog
+                        .sketches_3d
+                        .push(build_sketch_3d_option(feat.id, &feat.name, sketch));
+                }
+                _ => {}
+            }
+        }
+        catalog
+    }
+}
+
+fn plane_frame_from_face_info(f: &hainbuch_kernel::FaceInfo) -> PlaneFrame {
+    let origin = f.centroid_world_f64();
+    let nx = f64::from(f.normal[0]);
+    let ny = f64::from(f.normal[1]);
+    let nz = f64::from(f.normal[2]);
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+    let normal = if nlen > 1e-9 {
+        [nx / nlen, ny / nlen, nz / nlen]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let ref_v = if normal[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let ux = ref_v[1] * normal[2] - ref_v[2] * normal[1];
+    let uy = ref_v[2] * normal[0] - ref_v[0] * normal[2];
+    let uz = ref_v[0] * normal[1] - ref_v[1] * normal[0];
+    let ulen = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-12);
+    let u_axis = [ux / ulen, uy / ulen, uz / ulen];
+    let v_axis = [
+        normal[1] * u_axis[2] - normal[2] * u_axis[1],
+        normal[2] * u_axis[0] - normal[0] * u_axis[2],
+        normal[0] * u_axis[1] - normal[1] * u_axis[0],
+    ];
+    PlaneFrame {
+        origin,
+        u_axis,
+        v_axis,
+        normal,
+    }
+}
+
+fn map_2d_to_3d(frame: &PlaneFrame, p: [f64; 2]) -> [f64; 3] {
+    [
+        frame.origin[0] + p[0] * frame.u_axis[0] + p[1] * frame.v_axis[0],
+        frame.origin[1] + p[0] * frame.u_axis[1] + p[1] * frame.v_axis[1],
+        frame.origin[2] + p[0] * frame.u_axis[2] + p[1] * frame.v_axis[2],
+    ]
+}
+
+fn dist3_f64_pair(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn summarize_3d_loop(pts: &[[f64; 3]], closed: bool, flip: bool) -> Option<LoopSummary3D> {
+    if pts.is_empty() || !pts.iter().all(|p| p.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let ordered: Vec<[f64; 3]> = if flip {
+        pts.iter().copied().rev().collect()
+    } else {
+        pts.to_vec()
+    };
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for p in &ordered {
+        for axis in 0..3 {
+            bmin[axis] = bmin[axis].min(p[axis]);
+            bmax[axis] = bmax[axis].max(p[axis]);
+        }
+    }
+    let mut perimeter_mm = 0.0_f64;
+    for pair in ordered.windows(2) {
+        perimeter_mm += dist3_f64_pair(pair[0], pair[1]);
+    }
+    if closed && ordered.len() >= 2 {
+        if let (Some(&first), Some(&last)) = (ordered.first(), ordered.last()) {
+            perimeter_mm += dist3_f64_pair(last, first);
+        }
+    }
+    let start_mm = ordered.first().copied().unwrap_or([0.0, 0.0, 0.0]);
+    let end_mm = ordered.last().copied().unwrap_or(start_mm);
+    Some(LoopSummary3D {
+        point_count: ordered.len(),
+        closed,
+        start_mm,
+        end_mm,
+        bbox_min_mm: bmin,
+        bbox_max_mm: bmax,
+        perimeter_mm,
+    })
+}
+
+fn summarize_3d_curve(pts: &[[f64; 3]], closed: bool, flip: bool) -> Option<CurveSummary3D> {
+    if pts.is_empty() || !pts.iter().all(|p| p.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let ordered: Vec<[f64; 3]> = if flip {
+        pts.iter().copied().rev().collect()
+    } else {
+        pts.to_vec()
+    };
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for p in &ordered {
+        for axis in 0..3 {
+            bmin[axis] = bmin[axis].min(p[axis]);
+            bmax[axis] = bmax[axis].max(p[axis]);
+        }
+    }
+    let mut length_mm = 0.0_f64;
+    for pair in ordered.windows(2) {
+        length_mm += dist3_f64_pair(pair[0], pair[1]);
+    }
+    if closed && ordered.len() >= 2 {
+        if let (Some(&first), Some(&last)) = (ordered.first(), ordered.last()) {
+            length_mm += dist3_f64_pair(last, first);
+        }
+    }
+    let start_mm = ordered.first().copied().unwrap_or([0.0, 0.0, 0.0]);
+    let end_mm = ordered.last().copied().unwrap_or(start_mm);
+    Some(CurveSummary3D {
+        point_count: ordered.len(),
+        closed,
+        start_mm,
+        end_mm,
+        bbox_min_mm: bmin,
+        bbox_max_mm: bmax,
+        length_mm,
+    })
+}
+
+fn sample_closed_profile_2d_to_3d(prof: &ClosedProfile2D, frame: &PlaneFrame) -> Vec<[f64; 3]> {
+    match prof {
+        ClosedProfile2D::Circle { cx, cy, radius, .. } => {
+            let n = 24usize;
+            (0..n)
+                .map(|i| {
+                    let ang = std::f64::consts::TAU * (i as f64) / (n as f64);
+                    map_2d_to_3d(frame, [cx + radius * ang.cos(), cy + radius * ang.sin()])
+                })
+                .collect()
+        }
+        ClosedProfile2D::Polygon { points, .. } => {
+            points.iter().map(|&p| map_2d_to_3d(frame, p)).collect()
+        }
+        ClosedProfile2D::WireLoop { segments, .. } => {
+            let mut pts = Vec::new();
+            for seg in segments {
+                match seg {
+                    WireSegment2D::Line { start, .. } => pts.push(map_2d_to_3d(frame, *start)),
+                    WireSegment2D::Arc3Pt { start, mid, .. } => {
+                        pts.push(map_2d_to_3d(frame, *start));
+                        pts.push(map_2d_to_3d(frame, *mid));
+                    }
+                }
+            }
+            pts
+        }
+        ClosedProfile2D::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation_rad,
+            ..
+        } => sample_ellipse_points(*cx, *cy, *rx, *ry, *rotation_rad, 24)
+            .into_iter()
+            .map(|p| map_2d_to_3d(frame, p))
+            .collect(),
+        ClosedProfile2D::BSplineLoop { control_points, .. } => {
+            evaluate_spline_2d(control_points, true, 6)
+                .into_iter()
+                .map(|p| map_2d_to_3d(frame, p))
+                .collect()
+        }
+    }
+}
+
+fn build_sketch_2d_option(
+    feature_id: FeatureId,
+    name: &str,
+    sketch: &hainbuch_sketch::Sketch2D,
+    frame: &PlaneFrame,
+) -> Sketch2DOption {
+    let profiles = sketch.extract_profiles();
+    let profile_summaries: Vec<LoopSummary3D> = profiles
+        .iter()
+        .filter_map(|prof| {
+            let pts = sample_closed_profile_2d_to_3d(prof, frame);
+            summarize_3d_loop(&pts, true, false)
+        })
+        .collect();
+    let mut guide_curve_summaries = Vec::new();
+    for ent in &sketch.entities {
+        if ent.is_construction() {
+            continue;
+        }
+        match ent {
+            SketchEntity::Line { start, end, .. } => {
+                if let (Some(a), Some(b)) = (sketch.point_coords(*start), sketch.point_coords(*end))
+                {
+                    let pts = [map_2d_to_3d(frame, a), map_2d_to_3d(frame, b)];
+                    if let Some(s) = summarize_3d_curve(&pts, false, false) {
+                        guide_curve_summaries.push(s);
+                    }
+                }
+            }
+            SketchEntity::Arc {
+                center, start, end, ..
+            } => {
+                if let (Some(c), Some(a), Some(b)) = (
+                    sketch.point_coords(*center),
+                    sketch.point_coords(*start),
+                    sketch.point_coords(*end),
+                ) {
+                    let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                    let dx = mid[0] - c[0];
+                    let dy = mid[1] - c[1];
+                    let r = ((a[0] - c[0]).hypot(a[1] - c[1])).max(1e-6);
+                    let mlen = dx.hypot(dy);
+                    let arc_mid = if mlen > 1e-9 {
+                        [c[0] + dx / mlen * r, c[1] + dy / mlen * r]
+                    } else {
+                        mid
+                    };
+                    let pts = [
+                        map_2d_to_3d(frame, a),
+                        map_2d_to_3d(frame, arc_mid),
+                        map_2d_to_3d(frame, b),
+                    ];
+                    if let Some(s) = summarize_3d_curve(&pts, false, false) {
+                        guide_curve_summaries.push(s);
+                    }
+                }
+            }
+            SketchEntity::Spline {
+                control_points,
+                closed,
+                ..
+            } => {
+                let coords: Vec<[f64; 2]> = control_points
+                    .iter()
+                    .filter_map(|&pid| sketch.point_coords(pid))
+                    .collect();
+                let sampled: Vec<[f64; 3]> = evaluate_spline_2d(&coords, *closed, 8)
+                    .into_iter()
+                    .map(|p| map_2d_to_3d(frame, p))
+                    .collect();
+                if let Some(s) = summarize_3d_curve(&sampled, *closed, false) {
+                    guide_curve_summaries.push(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    let closed_profile_count = profile_summaries.len();
+    let open_warning = if closed_profile_count == 0 {
+        if sketch.entities.is_empty() {
+            Some(t("Warnung: Skizze ist leer", "Warning: Sketch is empty").to_string())
+        } else {
+            Some(
+                t(
+                    "Warnung: Kein geschlossenes Profil gefunden (Skizze offen/ungueltig)",
+                    "Warning: No closed profile found (sketch open/invalid)",
+                )
+                .to_string(),
+            )
+        }
+    } else {
+        None
+    };
+    Sketch2DOption {
+        feature_id,
+        name: name.to_string(),
+        closed_profile_count,
+        open_warning,
+        profile_summaries,
+        guide_curve_summaries,
+    }
+}
+
+fn build_sketch_3d_option(feature_id: FeatureId, name: &str, sketch: &Sketch3D) -> Sketch3DOption {
+    let polylines = sketch.sample_spine_polylines(24);
+    let mut curve_summaries = Vec::new();
+    let mut closed_loop_summaries = Vec::new();
+    for poly in &polylines {
+        let is_closed = poly.len() >= 3
+            && match (poly.first(), poly.last()) {
+                (Some(&first), Some(&last)) => dist3_f64_pair(first, last) <= 0.05,
+                _ => false,
+            };
+        if let Some(cs) = summarize_3d_curve(poly, is_closed, false) {
+            curve_summaries.push(cs);
+        }
+        if is_closed {
+            if let Some(ls) = summarize_3d_loop(poly, true, false) {
+                closed_loop_summaries.push(ls);
+            }
+        }
+    }
+    Sketch3DOption {
+        feature_id,
+        name: name.to_string(),
+        closed_loop_count: closed_loop_summaries.len(),
+        total_length_mm: sketch.total_length_mm(),
+        curve_summaries,
+        closed_loop_summaries,
+    }
+}
+
+fn format_point_3d_unit(pt: [f64; 3]) -> String {
+    let unit = active_unit_system();
+    let x = unit.display_from_mm(pt[0]);
+    let y = unit.display_from_mm(pt[1]);
+    let z = unit.display_from_mm(pt[2]);
+    let suf = unit.length_suffix();
+    format!("({x:.2}, {y:.2}, {z:.2}) {suf}")
+}
+
+fn draw_loop_summary_readout(ui: &mut egui::Ui, summary: &LoopSummary3D) {
+    let unit = active_unit_system();
+    let closure_txt = if summary.closed {
+        t("Geschlossen", "Closed")
+    } else {
+        t("Offen", "Open")
+    };
+    ui.label(
+        RichText::new(format!(
+            "{} Pkt. | {closure_txt} | {}: {}",
+            summary.point_count,
+            t("Umfang", "Perimeter"),
+            unit.format_length(summary.perimeter_mm)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Start: {} -> {}: {}",
+            format_point_3d_unit(summary.start_mm),
+            t("Ende", "End"),
+            format_point_3d_unit(summary.end_mm)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    let dx = summary.bbox_max_mm[0] - summary.bbox_min_mm[0];
+    let dy = summary.bbox_max_mm[1] - summary.bbox_min_mm[1];
+    let dz = summary.bbox_max_mm[2] - summary.bbox_min_mm[2];
+    ui.label(
+        RichText::new(format!(
+            "Bounds: {} x {} x {}",
+            unit.format_length(dx),
+            unit.format_length(dy),
+            unit.format_length(dz)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+}
+
+fn draw_curve_summary_readout(ui: &mut egui::Ui, summary: &CurveSummary3D) {
+    let unit = active_unit_system();
+    let closure_txt = if summary.closed {
+        t("Geschlossen", "Closed")
+    } else {
+        t("Offen", "Open")
+    };
+    ui.label(
+        RichText::new(format!(
+            "{} Pkt. | {closure_txt} | {}: {}",
+            summary.point_count,
+            t("Laenge", "Length"),
+            unit.format_length(summary.length_mm)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Start: {} -> {}: {}",
+            format_point_3d_unit(summary.start_mm),
+            t("Ende", "End"),
+            format_point_3d_unit(summary.end_mm)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    let dx = summary.bbox_max_mm[0] - summary.bbox_min_mm[0];
+    let dy = summary.bbox_max_mm[1] - summary.bbox_min_mm[1];
+    let dz = summary.bbox_max_mm[2] - summary.bbox_min_mm[2];
+    ui.label(
+        RichText::new(format!(
+            "Bounds: {} x {} x {}",
+            unit.format_length(dx),
+            unit.format_length(dy),
+            unit.format_length(dz)
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+}
+
+fn draw_surface_zebra_diagnostic_checkbox(ui: &mut egui::Ui, flag: &mut bool) {
+    ui.checkbox(
+        flag,
+        RichText::new(t(
+            "Zebra / Kruemmungskamm (nur visuelle Diagnose, kein Nachweis)",
+            "Zebra / Curvature Comb (visual diagnostic only, not a proof)",
+        ))
+        .small(),
+    );
+}
+
+fn draw_surface_continuity_report_card(
+    ui: &mut egui::Ui,
+    report: Option<&SurfaceSeamContinuityReport>,
+    preview_stale_or_computing: bool,
+    preview_error: Option<&str>,
+) {
+    let unit = active_unit_system();
+    if preview_stale_or_computing {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(254, 249, 235))
+            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+            .corner_radius(3.0)
+            .inner_margin(5.0)
+            .show(ui, |ui| {
+                ui.colored_label(
+                    CAD_AMBER,
+                    RichText::new(t(
+                        "Naht-Kontinuitaet: Vorschau wird aktualisiert (veralteter Bericht ausgeblendet)",
+                        "Seam Continuity: Preview updating (stale report hidden)",
+                    ))
+                    .small(),
+                );
+            });
+        return;
+    }
+
+    let Some(rep) = report else {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(248, 249, 251))
+            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .corner_radius(3.0)
+            .inner_margin(5.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(t(
+                        "Naht-Kontinuitaetspruefung: Noch kein aktueller Bericht (Randkurve/Stuetzflaeche konfigurieren)",
+                        "Seam Continuity Verification: No current report yet (configure boundary/support)",
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
+            });
+        return;
+    };
+
+    let is_rejected = !rep.meets_requested || preview_error.is_some();
+    let is_free_c0 = !is_rejected && rep.requested_continuity == SeamContinuityLevel::G0Position;
+    let (badge_txt, border_col, bg_col) = if is_rejected {
+        (
+            t(
+                "ABGELEHNT (Fail-Closed — Soll-Kontinuitaet nicht erreicht)",
+                "REJECTED (Fail-Closed — requested continuity not achieved)",
+            ),
+            HAINBUCH_RED,
+            Color32::from_rgb(255, 244, 244),
+        )
+    } else if is_free_c0 {
+        (
+            t(
+                "Freie C0-Platte (G0 — kein G1/G2-Nachweis)",
+                "Free C0 Plate (G0 — no G1/G2 proof)",
+            ),
+            CAD_BLUE,
+            Color32::from_rgb(242, 247, 255),
+        )
+    } else {
+        (
+            t(
+                "ERFUELLT (B-Rep Naht-Stichprobenpruefung)",
+                "PASSED (B-Rep seam sampling check)",
+            ),
+            CAD_GREEN,
+            Color32::from_rgb(241, 251, 245),
+        )
+    };
+
+    egui::Frame::new()
+        .fill(bg_col)
+        .stroke(Stroke::new(1.1_f32, border_col))
+        .corner_radius(4.0)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(t(
+                    "Naht-Kontinuitaetspruefung (Soll vs. Ist)",
+                    "Seam Continuity Verification (Requested vs. Achieved)",
+                ))
+                .strong()
+                .small()
+                .color(CAD_NAVY),
+            );
+            ui.colored_label(border_col, RichText::new(badge_txt).strong().small());
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}  |  {}: {}",
+                    t("Angefordert (Soll)", "Requested"),
+                    rep.requested_continuity.label_short(),
+                    t("Erreicht (Ist)", "Achieved"),
+                    rep.achieved_continuity.label_short()
+                ))
+                .small()
+                .strong(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}/{} ({} {}/Naht)",
+                    t("Qualifizierte Naehte", "Qualified seams"),
+                    rep.qualified_seam_count,
+                    rep.total_boundary_edge_count,
+                    rep.sample_count_per_seam,
+                    t("Stichproben", "samples")
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Max. G0-Spalt: {} (Tol <= {})",
+                    unit.format_length_measure(rep.max_position_gap_mm),
+                    unit.format_length_measure(rep.pos_tol_mm)
+                ))
+                .small(),
+            );
+            if let Some(ang_deg) = rep.max_normal_angle_deg {
+                ui.label(
+                    RichText::new(format!(
+                        "Max. G1-Normalenwinkel: {:.3} deg (Tol <= {:.2} deg)",
+                        ang_deg, rep.angle_tol_deg
+                    ))
+                    .small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(t(
+                        "Max. G1-Normalenwinkel: — (C0-Modus / keine qualifizierte Naht)",
+                        "Max G1 normal angle: — (C0 mode / no qualified seam)",
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
+            }
+            if rep.requested_continuity == SeamContinuityLevel::G2Curvature {
+                let any_unverified = rep.seam_edges.iter().any(|s| s.curvature_unverified);
+                match rep.max_curvature_diff_inv_mm {
+                    Some(kdiff) if !any_unverified => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Max. G2-Kruemmungsdiff.: {:.4} 1/mm (Tol <= {:.4} 1/mm)",
+                                kdiff, rep.curvature_tol_inv_mm
+                            ))
+                            .small(),
+                        );
+                    }
+                    _ => {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!(
+                                "Max. G2-Kruemmungsdiff.: {} (Tol <= {:.4} 1/mm)",
+                                t(
+                                    "UNVERIFIZIERT (Ableitung nicht verifiziert)",
+                                    "UNVERIFIED (derivative unverified)"
+                                ),
+                                rep.curvature_tol_inv_mm
+                            ))
+                            .small(),
+                        );
+                    }
+                }
+            }
+            if let Some(ref diag) = rep.diagnostic {
+                ui.colored_label(border_col, RichText::new(diag).small());
+            }
+            let caveat = if rep.sampling_caveat.trim().is_empty() {
+                t(
+                    "Hinweis: Diskrete Stichprobenpruefung entlang der Nahtkanten — kein symbolischer Vollbeweis, keine Fertigungsfreigabe.",
+                    "Note: Discrete seam sampling check — not a symbolic proof and not a manufacturing release.",
+                )
+            } else {
+                rep.sampling_caveat.as_str()
+            };
+            ui.label(RichText::new(caveat).small().color(CAD_MUTED));
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_surface_profile_selector(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    slot_label_de: &'static str,
+    slot_label_en: &'static str,
+    profile_ref: &mut Option<SurfaceProfileRef>,
+    legacy_points: &mut Vec<[f64; 3]>,
+    catalog: &SurfacePickerCatalog,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    selected_faces: &[u32],
+    selected_edges: &[u32],
+) -> bool {
+    let mut changed = false;
+    let is_missing = profile_ref.is_none() && legacy_points.is_empty();
+    let border_col = if is_missing { HAINBUCH_RED } else { SW_BORDER };
+
+    egui::Frame::new()
+        .fill(Color32::from_rgb(249, 250, 252))
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .corner_radius(3.0)
+        .inner_margin(5.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(slot_label_de, slot_label_en))
+                        .strong()
+                        .small()
+                        .color(CAD_NAVY),
+                );
+                if (!is_missing) && ui.small_button(t("Loesen", "Clear")).clicked() {
+                    *profile_ref = None;
+                    legacy_points.clear();
+                    changed = true;
+                }
+            });
+
+            // 1. Sketch selector (2D Sketches & 3D Sketches)
+            let active_sketch_id = match profile_ref.as_ref() {
+                Some(SurfaceProfileRef::SketchProfile { sketch_id, .. }) => Some(*sketch_id),
+                _ => None,
+            };
+            let combo_label = if let Some(sid) = active_sketch_id {
+                if let Some(sk2) = catalog.sketches_2d.iter().find(|s| s.feature_id == sid) {
+                    format!("2D #{sid} {} ({} Prof.)", sk2.name, sk2.closed_profile_count)
+                } else if let Some(sk3) = catalog.sketches_3d.iter().find(|s| s.feature_id == sid) {
+                    format!(
+                        "3D #{sid} {} ({} Schleifen)",
+                        sk3.name, sk3.closed_loop_count
+                    )
+                } else {
+                    format!("Skizze #{sid}")
+                }
+            } else {
+                t("2D-/3D-Skizze waehlen...", "Select 2D/3D Sketch...").to_string()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Skizze:", "Sketch:")).small());
+                egui::ComboBox::from_id_salt((id_salt, "sketch_cb"))
+                    .selected_text(combo_label)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for sk2 in &catalog.sketches_2d {
+                            let lbl = if sk2.closed_profile_count > 0 {
+                                format!(
+                                    "2D #{} {} ({} geschl.)",
+                                    sk2.feature_id, sk2.name, sk2.closed_profile_count
+                                )
+                            } else {
+                                format!("2D #{} {} [!] offen/0 Prof.", sk2.feature_id, sk2.name)
+                            };
+                            let is_sel = active_sketch_id == Some(sk2.feature_id);
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                let flip = profile_ref
+                                    .as_ref()
+                                    .is_some_and(SurfaceProfileRef::flip_orientation);
+                                *profile_ref = Some(SurfaceProfileRef::SketchProfile {
+                                    sketch_id: sk2.feature_id,
+                                    profile_index: 0,
+                                    flip_orientation: flip,
+                                });
+                                legacy_points.clear();
+                                changed = true;
+                            }
+                        }
+                        for sk3 in &catalog.sketches_3d {
+                            let lbl = if sk3.closed_loop_count > 0 {
+                                format!(
+                                    "3D #{} {} ({} geschl.)",
+                                    sk3.feature_id, sk3.name, sk3.closed_loop_count
+                                )
+                            } else {
+                                format!("3D #{} {} [!] offen", sk3.feature_id, sk3.name)
+                            };
+                            let is_sel = active_sketch_id == Some(sk3.feature_id);
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                let flip = profile_ref
+                                    .as_ref()
+                                    .is_some_and(SurfaceProfileRef::flip_orientation);
+                                *profile_ref = Some(SurfaceProfileRef::SketchProfile {
+                                    sketch_id: sk3.feature_id,
+                                    profile_index: 0,
+                                    flip_orientation: flip,
+                                });
+                                legacy_points.clear();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            // 2. Direct 3D B-Rep Face Outer Loop, B-Rep Edge Chain, or Manual 3D f64 Points
+            ui.horizontal_wrapped(|ui| {
+                if let Some(&sf) = selected_faces.last() {
+                    if ui
+                        .small_button(format!(
+                            "{} (F{sf})",
+                            t("3D-Flaechenrand binden", "Bind 3D Face Loop")
+                        ))
+                        .clicked()
+                    {
+                        let flip = profile_ref
+                            .as_ref()
+                            .is_some_and(SurfaceProfileRef::flip_orientation);
+                        let sig = mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == sf)
+                            .map(FaceSignature::from);
+                        *profile_ref = Some(SurfaceProfileRef::FaceOuterLoop {
+                            face_id: sf,
+                            face_signature: sig,
+                            flip_orientation: flip,
+                        });
+                        legacy_points.clear();
+                        changed = true;
+                    }
+                }
+                if !selected_edges.is_empty()
+                    && ui
+                        .small_button(format!(
+                            "{} ({})",
+                            t("3D-Kantenkette binden", "Bind 3D Edge Chain"),
+                            selected_edges.len()
+                        ))
+                        .clicked()
+                {
+                    let flip = profile_ref
+                        .as_ref()
+                        .is_some_and(SurfaceProfileRef::flip_orientation);
+                    let sigs: Vec<EdgeSignature> = selected_edges
+                        .iter()
+                        .filter_map(|&eid| mesh.edges.iter().find(|e| e.id == eid))
+                        .map(EdgeSignature::from)
+                        .collect();
+                    let edge_signatures = if sigs.len() == selected_edges.len() {
+                        sigs
+                    } else {
+                        Vec::new()
+                    };
+                    *profile_ref = Some(SurfaceProfileRef::EdgeChain {
+                        edge_ids: selected_edges.to_vec(),
+                        edge_signatures,
+                        flip_orientation: flip,
+                    });
+                    legacy_points.clear();
+                    changed = true;
+                }
+                if !matches!(profile_ref, Some(SurfaceProfileRef::ManualPoints3D { .. }))
+                    && ui
+                        .small_button(t("Manuelle 3D-Punkte", "Manual 3D Points"))
+                        .clicked()
+                {
+                    let pts = std::mem::take(legacy_points);
+                    *profile_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                        points_3d: pts,
+                        flip_orientation: false,
+                    });
+                    changed = true;
+                }
+            });
+
+            // Live chain preview hint when viewport edges are selected
+            if !selected_edges.is_empty() {
+                if let Some(s) = solid {
+                    match s.ordered_edge_chain_points_f64(selected_edges, true, 0.05) {
+                        Ok(pts) => {
+                            ui.colored_label(
+                                CAD_GREEN,
+                                RichText::new(format!(
+                                    "{}: {} ({} Pkt.)",
+                                    t("Viewport-Kantenauswahl", "Viewport edge selection"),
+                                    t("geschlossene Kette gueltig", "closed chain valid"),
+                                    pts.len()
+                                ))
+                                .small(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    t("Viewport-Kantenauswahl", "Viewport edge selection"),
+                                    e
+                                ))
+                                .small(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Active binding details, orientation flip toggle, and f64 geometry readout
+            match profile_ref {
+                Some(SurfaceProfileRef::SketchProfile {
+                    sketch_id,
+                    profile_index,
+                    flip_orientation,
+                }) => {
+                    if let Some(sk2) = catalog.sketches_2d.iter().find(|s| s.feature_id == *sketch_id)
+                    {
+                        if let Some(ref warn) = sk2.open_warning {
+                            ui.colored_label(HAINBUCH_RED, RichText::new(warn).small());
+                        } else {
+                            if sk2.profile_summaries.len() > 1 {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(t("Profil-Nr.:", "Profile #:")).small());
+                                    for idx in 0..sk2.profile_summaries.len() {
+                                        if ui
+                                            .selectable_label(
+                                                *profile_index == idx,
+                                                format!("#{}", idx + 1),
+                                            )
+                                            .clicked()
+                                        {
+                                            *profile_index = idx;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(sum) = sk2.profile_summaries.get(*profile_index) {
+                                let mut oriented = sum.clone();
+                                if *flip_orientation {
+                                    std::mem::swap(&mut oriented.start_mm, &mut oriented.end_mm);
+                                }
+                                draw_loop_summary_readout(ui, &oriented);
+                            } else {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(t(
+                                        "[!] Profil-Index ausserhalb der gueltigen Skizzenprofile",
+                                        "[!] Profile index out of range",
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        }
+                    } else if let Some(sk3) =
+                        catalog.sketches_3d.iter().find(|s| s.feature_id == *sketch_id)
+                    {
+                        if sk3.closed_loop_summaries.is_empty() {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(t(
+                                    "[!] 3D-Skizze enthaelt keine geschlossene Schleife",
+                                    "[!] 3D sketch contains no closed loop",
+                                ))
+                                .small(),
+                            );
+                        } else if let Some(sum) = sk3.closed_loop_summaries.get(*profile_index) {
+                            let mut oriented = sum.clone();
+                            if *flip_orientation {
+                                std::mem::swap(&mut oriented.start_mm, &mut oriented.end_mm);
+                            }
+                            draw_loop_summary_readout(ui, &oriented);
+                        }
+                    } else {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!(
+                                "[!] Referenzierte Skizze #{} nicht gefunden",
+                                *sketch_id
+                            ))
+                            .small(),
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                Some(SurfaceProfileRef::FaceOuterLoop {
+                    face_id,
+                    face_signature,
+                    flip_orientation,
+                }) => {
+                    let sig_txt = if face_signature.is_some() {
+                        t("TNP-Signatur gebunden", "TNP signature bound")
+                    } else {
+                        t("ohne Signatur", "no signature")
+                    };
+                    ui.colored_label(
+                        CAD_BLUE,
+                        RichText::new(format!(
+                            "{}: F{} ({sig_txt})",
+                            t("3D-Flaechenrand", "3D Face Outer Loop"),
+                            *face_id
+                        ))
+                        .small(),
+                    );
+                    if let Some(s) = solid {
+                        match s.face_outer_boundary_points_f64(*face_id, 0.5) {
+                            Ok(pts) => {
+                                if let Some(sum) =
+                                    summarize_3d_loop(&pts, true, *flip_orientation)
+                                {
+                                    draw_loop_summary_readout(ui, &sum);
+                                }
+                            }
+                            Err(e) => {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] Randkontur ungueltig: {e}")).small(),
+                                );
+                            }
+                        }
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                Some(SurfaceProfileRef::EdgeChain {
+                    edge_ids,
+                    edge_signatures,
+                    flip_orientation,
+                }) => {
+                    ui.colored_label(
+                        CAD_BLUE,
+                        RichText::new(format!(
+                            "{}: {:?} ({}/{} TNP-Sign.)",
+                            t("3D-Kantenkette", "3D Edge Chain"),
+                            edge_ids,
+                            edge_signatures.len(),
+                            edge_ids.len()
+                        ))
+                        .small(),
+                    );
+                    if let Some(s) = solid {
+                        match s.ordered_edge_chain_points_f64(edge_ids, true, 0.05) {
+                            Ok(pts) => {
+                                ui.colored_label(
+                                    CAD_GREEN,
+                                    RichText::new(t(
+                                        "Kantenkette geschlossen & eindeutig verkettet",
+                                        "Edge chain closed & uniquely chained",
+                                    ))
+                                    .small(),
+                                );
+                                if let Some(sum) =
+                                    summarize_3d_loop(&pts, true, *flip_orientation)
+                                {
+                                    draw_loop_summary_readout(ui, &sum);
+                                }
+                            }
+                            Err(e) => {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] Kette ungueltig/offen: {e}"))
+                                        .small(),
+                                );
+                            }
+                        }
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d,
+                    flip_orientation,
+                }) => {
+                    changed |= draw_manual_points_3d_editor(ui, points_3d, true);
+                    if let Some(sum) = summarize_3d_loop(points_3d, true, *flip_orientation) {
+                        draw_loop_summary_readout(ui, &sum);
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                None => {
+                    if !legacy_points.is_empty() {
+                        ui.label(
+                            RichText::new(t(
+                                "Legacy 3D-Punkte (manuell editierbar):",
+                                "Legacy 3D points (editable):",
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        changed |= draw_manual_points_3d_editor(ui, legacy_points, true);
+                        if let Some(sum) = summarize_3d_loop(legacy_points, true, false) {
+                            draw_loop_summary_readout(ui, &sum);
+                        }
+                    } else {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(t(
+                                "[!] Pflichteingabe fehlt: Bitte 2D-/3D-Skizze, 3D-Flaechenrand oder geschlossene 3D-Kantenkette waehlen.",
+                                "[!] Required input missing: select a 2D/3D sketch, 3D face outer loop, or closed 3D edge chain.",
+                            ))
+                            .small(),
+                        );
+                    }
+                }
+            }
+        });
+
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_surface_guide_selector(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    slot_label_de: &'static str,
+    slot_label_en: &'static str,
+    guide_ref: &mut Option<SurfaceGuideRef>,
+    legacy_points: &mut Vec<[f64; 3]>,
+    catalog: &SurfacePickerCatalog,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    selected_edges: &[u32],
+) -> bool {
+    let mut changed = false;
+    let is_missing = guide_ref.is_none() && legacy_points.is_empty();
+    let border_col = if is_missing { HAINBUCH_RED } else { SW_BORDER };
+
+    egui::Frame::new()
+        .fill(Color32::from_rgb(249, 250, 252))
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .corner_radius(3.0)
+        .inner_margin(5.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(slot_label_de, slot_label_en))
+                        .strong()
+                        .small()
+                        .color(CAD_NAVY),
+                );
+                if (!is_missing) && ui.small_button(t("Loesen", "Clear")).clicked() {
+                    *guide_ref = None;
+                    legacy_points.clear();
+                    changed = true;
+                }
+            });
+
+            let active_sketch_id = match guide_ref.as_ref() {
+                Some(SurfaceGuideRef::SketchCurve { sketch_id, .. }) => Some(*sketch_id),
+                _ => None,
+            };
+            let combo_label = if let Some(sid) = active_sketch_id {
+                if let Some(sk3) = catalog.sketches_3d.iter().find(|s| s.feature_id == sid) {
+                    format!(
+                        "3D #{sid} {} ({})",
+                        sk3.name,
+                        active_unit_system().format_length(sk3.total_length_mm)
+                    )
+                } else if let Some(sk2) = catalog.sketches_2d.iter().find(|s| s.feature_id == sid) {
+                    format!("2D #{sid} {}", sk2.name)
+                } else {
+                    format!("Skizze #{sid}")
+                }
+            } else {
+                t("3D-/2D-Leitkurve waehlen...", "Select 3D/2D Guide Sketch...").to_string()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Skizze:", "Sketch:")).small());
+                egui::ComboBox::from_id_salt((id_salt, "guide_sketch_cb"))
+                    .selected_text(combo_label)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for sk3 in &catalog.sketches_3d {
+                            let lbl = format!(
+                                "3D #{} {} ({} Kurve(n), {})",
+                                sk3.feature_id,
+                                sk3.name,
+                                sk3.curve_summaries.len(),
+                                active_unit_system().format_length(sk3.total_length_mm)
+                            );
+                            let is_sel = active_sketch_id == Some(sk3.feature_id);
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                let flip = guide_ref
+                                    .as_ref()
+                                    .is_some_and(SurfaceGuideRef::flip_orientation);
+                                *guide_ref = Some(SurfaceGuideRef::SketchCurve {
+                                    sketch_id: sk3.feature_id,
+                                    entity_index: 0,
+                                    flip_orientation: flip,
+                                });
+                                legacy_points.clear();
+                                changed = true;
+                            }
+                        }
+                        for sk2 in &catalog.sketches_2d {
+                            let lbl = format!(
+                                "2D #{} {} ({} Kurve(n))",
+                                sk2.feature_id,
+                                sk2.name,
+                                sk2.guide_curve_summaries.len()
+                            );
+                            let is_sel = active_sketch_id == Some(sk2.feature_id);
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                let flip = guide_ref
+                                    .as_ref()
+                                    .is_some_and(SurfaceGuideRef::flip_orientation);
+                                *guide_ref = Some(SurfaceGuideRef::SketchCurve {
+                                    sketch_id: sk2.feature_id,
+                                    entity_index: 0,
+                                    flip_orientation: flip,
+                                });
+                                legacy_points.clear();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                if !selected_edges.is_empty()
+                    && ui
+                        .small_button(format!(
+                            "{} ({})",
+                            t("3D-Kantenkette binden", "Bind 3D Edge Chain"),
+                            selected_edges.len()
+                        ))
+                        .clicked()
+                {
+                    let flip = guide_ref
+                        .as_ref()
+                        .is_some_and(SurfaceGuideRef::flip_orientation);
+                    let sigs: Vec<EdgeSignature> = selected_edges
+                        .iter()
+                        .filter_map(|&eid| mesh.edges.iter().find(|e| e.id == eid))
+                        .map(EdgeSignature::from)
+                        .collect();
+                    let edge_signatures = if sigs.len() == selected_edges.len() {
+                        sigs
+                    } else {
+                        Vec::new()
+                    };
+                    *guide_ref = Some(SurfaceGuideRef::EdgeChain {
+                        edge_ids: selected_edges.to_vec(),
+                        edge_signatures,
+                        flip_orientation: flip,
+                    });
+                    legacy_points.clear();
+                    changed = true;
+                }
+                if !matches!(guide_ref, Some(SurfaceGuideRef::ManualPoints3D { .. }))
+                    && ui
+                        .small_button(t("Manuelle 3D-Punkte", "Manual 3D Points"))
+                        .clicked()
+                {
+                    let pts = std::mem::take(legacy_points);
+                    *guide_ref = Some(SurfaceGuideRef::ManualPoints3D {
+                        points_3d: pts,
+                        flip_orientation: false,
+                    });
+                    changed = true;
+                }
+            });
+
+            match guide_ref {
+                Some(SurfaceGuideRef::SketchCurve {
+                    sketch_id,
+                    entity_index,
+                    flip_orientation,
+                }) => {
+                    if let Some(sk3) = catalog.sketches_3d.iter().find(|s| s.feature_id == *sketch_id)
+                    {
+                        if sk3.curve_summaries.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t("Kurve:", "Curve:")).small());
+                                for idx in 0..sk3.curve_summaries.len() {
+                                    if ui
+                                        .selectable_label(
+                                            *entity_index == idx,
+                                            format!("#{}", idx + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        *entity_index = idx;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(sum) = sk3.curve_summaries.get(*entity_index) {
+                            let mut oriented = sum.clone();
+                            if *flip_orientation {
+                                std::mem::swap(&mut oriented.start_mm, &mut oriented.end_mm);
+                            }
+                            draw_curve_summary_readout(ui, &oriented);
+                        } else {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(t(
+                                    "[!] 3D-Skizze enthaelt keine gueltige Leitkurve",
+                                    "[!] 3D sketch contains no valid guide curve",
+                                ))
+                                .small(),
+                            );
+                        }
+                    } else if let Some(sk2) =
+                        catalog.sketches_2d.iter().find(|s| s.feature_id == *sketch_id)
+                    {
+                        if sk2.guide_curve_summaries.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t("Kurve:", "Curve:")).small());
+                                for idx in 0..sk2.guide_curve_summaries.len() {
+                                    if ui
+                                        .selectable_label(
+                                            *entity_index == idx,
+                                            format!("#{}", idx + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        *entity_index = idx;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(sum) = sk2.guide_curve_summaries.get(*entity_index) {
+                            let mut oriented = sum.clone();
+                            if *flip_orientation {
+                                std::mem::swap(&mut oriented.start_mm, &mut oriented.end_mm);
+                            }
+                            draw_curve_summary_readout(ui, &oriented);
+                        } else {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(t(
+                                    "[!] 2D-Skizze enthaelt keine Leitkurve",
+                                    "[!] 2D sketch contains no guide curve",
+                                ))
+                                .small(),
+                            );
+                        }
+                    } else {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!(
+                                "[!] Referenzierte Leitkurven-Skizze #{} nicht gefunden",
+                                *sketch_id
+                            ))
+                            .small(),
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                Some(SurfaceGuideRef::EdgeChain {
+                    edge_ids,
+                    edge_signatures,
+                    flip_orientation,
+                }) => {
+                    ui.colored_label(
+                        CAD_BLUE,
+                        RichText::new(format!(
+                            "{}: {:?} ({}/{} TNP-Sign.)",
+                            t("Leit-Kantenkette", "Guide Edge Chain"),
+                            edge_ids,
+                            edge_signatures.len(),
+                            edge_ids.len()
+                        ))
+                        .small(),
+                    );
+                    if let Some(s) = solid {
+                        match s.ordered_edge_chain_points_f64(edge_ids, false, 0.05) {
+                            Ok(pts) => {
+                                let closed = pts.len() >= 3
+                                    && match (pts.first(), pts.last()) {
+                                        (Some(&a), Some(&b)) => dist3_f64_pair(a, b) <= 0.05,
+                                        _ => false,
+                                    };
+                                ui.colored_label(
+                                    CAD_GREEN,
+                                    RichText::new(t(
+                                        "Leit-Kantenkette eindeutig verkettet",
+                                        "Guide edge chain uniquely chained",
+                                    ))
+                                    .small(),
+                                );
+                                if let Some(sum) =
+                                    summarize_3d_curve(&pts, closed, *flip_orientation)
+                                {
+                                    draw_curve_summary_readout(ui, &sum);
+                                }
+                            }
+                            Err(e) => {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] Leitkette ungueltig: {e}")).small(),
+                                );
+                            }
+                        }
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                Some(SurfaceGuideRef::ManualPoints3D {
+                    points_3d,
+                    flip_orientation,
+                }) => {
+                    changed |= draw_manual_points_3d_editor(ui, points_3d, false);
+                    if let Some(sum) = summarize_3d_curve(points_3d, false, *flip_orientation) {
+                        draw_curve_summary_readout(ui, &sum);
+                    }
+                    changed |= ui
+                        .checkbox(
+                            flip_orientation,
+                            t("Orientierung umkehren", "Reverse Orientation"),
+                        )
+                        .changed();
+                }
+                None => {
+                    if !legacy_points.is_empty() {
+                        ui.label(
+                            RichText::new(t(
+                                "Legacy 3D-Leitpunkte (manuell editierbar):",
+                                "Legacy 3D guide points (editable):",
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        changed |= draw_manual_points_3d_editor(ui, legacy_points, false);
+                        if let Some(sum) = summarize_3d_curve(legacy_points, false, false) {
+                            draw_curve_summary_readout(ui, &sum);
+                        }
+                    } else {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(t(
+                                "[!] Pflichteingabe fehlt: Bitte 3D-Skizze, 2D-Skizze oder 3D-Kantenkette als Leitkurve waehlen.",
+                                "[!] Required input missing: select a 3D sketch, 2D sketch, or 3D edge chain as guide curve.",
+                            ))
+                            .small(),
+                        );
+                    }
+                }
+            }
+        });
+
+    changed
+}
+
+fn draw_manual_points_3d_editor(
+    ui: &mut egui::Ui,
+    points: &mut Vec<[f64; 3]>,
+    require_loop: bool,
+) -> bool {
+    let mut changed = false;
+    let min_pts = if require_loop { 3 } else { 2 };
+    if points.len() < min_pts {
+        ui.colored_label(
+            HAINBUCH_RED,
+            RichText::new(format!(
+                "[!] Mindestens {min_pts} 3D-Punkte erforderlich (aktuell: {})",
+                points.len()
+            ))
+            .small(),
+        );
+    }
+    let mut rm_idx: Option<usize> = None;
+    for (idx, pt) in points.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(format!("P{}:", idx + 1));
+            changed |=
+                drag_length_mm_prefixed(ui, &mut pt[0], "X ", 1.0, -10_000.0..=10_000.0).changed();
+            changed |=
+                drag_length_mm_prefixed(ui, &mut pt[1], "Y ", 1.0, -10_000.0..=10_000.0).changed();
+            changed |=
+                drag_length_mm_prefixed(ui, &mut pt[2], "Z ", 1.0, -10_000.0..=10_000.0).changed();
+            if ui.small_button("-").clicked() {
+                rm_idx = Some(idx);
+            }
+        });
+    }
+    if let Some(rm) = rm_idx {
+        points.remove(rm);
+        changed = true;
+    }
+    if ui.small_button(t("+ 3D-Punkt", "+ 3D Point")).clicked() {
+        let last = points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+        points.push([last[0] + 10.0, last[1], last[2]]);
+        changed = true;
+    }
+    changed
+}
+
+fn rebind_surface_profile_ref<F, E>(profile_ref: &mut SurfaceProfileRef, map_face: &F, map_edge: &E)
+where
+    F: Fn(u32) -> (u32, Option<FaceSignature>),
+    E: Fn(u32) -> (u32, Option<EdgeSignature>),
+{
+    match profile_ref {
+        SurfaceProfileRef::FaceOuterLoop {
+            face_id,
+            face_signature,
+            ..
+        } => {
+            if *face_id > 0 {
+                let (pfid, psig) = map_face(*face_id);
+                *face_id = pfid;
+                *face_signature = psig;
+            } else {
+                *face_signature = None;
+            }
+        }
+        SurfaceProfileRef::EdgeChain {
+            edge_ids,
+            edge_signatures,
+            ..
+        } => {
+            let mut new_ids = Vec::with_capacity(edge_ids.len());
+            let mut new_sigs = Vec::with_capacity(edge_ids.len());
+            for &eid in edge_ids.iter() {
+                let (peid, psig) = map_edge(eid);
+                if peid > 0 && !new_ids.contains(&peid) {
+                    new_ids.push(peid);
+                    if let Some(sig) = psig {
+                        new_sigs.push(sig);
+                    }
+                }
+            }
+            *edge_ids = new_ids;
+            *edge_signatures = if new_sigs.len() == edge_ids.len() {
+                new_sigs
+            } else {
+                Vec::new()
+            };
+        }
+        SurfaceProfileRef::SketchProfile { .. } | SurfaceProfileRef::ManualPoints3D { .. } => {}
+    }
+}
+
+fn rebind_surface_guide_ref<E>(guide_ref: &mut SurfaceGuideRef, map_edge: &E)
+where
+    E: Fn(u32) -> (u32, Option<EdgeSignature>),
+{
+    if let SurfaceGuideRef::EdgeChain {
+        edge_ids,
+        edge_signatures,
+        ..
+    } = guide_ref
+    {
+        let mut new_ids = Vec::with_capacity(edge_ids.len());
+        let mut new_sigs = Vec::with_capacity(edge_ids.len());
+        for &eid in edge_ids.iter() {
+            let (peid, psig) = map_edge(eid);
+            if peid > 0 && !new_ids.contains(&peid) {
+                new_ids.push(peid);
+                if let Some(sig) = psig {
+                    new_sigs.push(sig);
+                }
+            }
+        }
+        *edge_ids = new_ids;
+        *edge_signatures = if new_sigs.len() == edge_ids.len() {
+            new_sigs
+        } else {
+            Vec::new()
+        };
     }
 }
 
@@ -5168,11 +7066,58 @@ pub fn rebind_feature_topo_refs_pre_fid(
                 *face_signature = psig;
             }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id: Some(fid_ref),
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
                 ..
-            } if *fid_ref > 0 => {
-                let (pfid, _) = map_face(*fid_ref);
-                *fid_ref = pfid;
+            } => {
+                if let Some(fid_ref) = support_face_id.as_mut() {
+                    if *fid_ref > 0 {
+                        let (pfid, psig) = map_face(*fid_ref);
+                        *fid_ref = pfid;
+                        *support_face_signature = psig;
+                    } else {
+                        *support_face_signature = None;
+                    }
+                } else {
+                    *support_face_signature = None;
+                }
+                if let Some(pref) = boundary_ref.as_mut() {
+                    rebind_surface_profile_ref(pref, &map_face, &map_edge);
+                }
+            }
+            FeatureKind::FillPatch { boundary_ref, .. } => {
+                if let Some(pref) = boundary_ref.as_mut() {
+                    rebind_surface_profile_ref(pref, &map_face, &map_edge);
+                }
+            }
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                if let Some(pa) = profile_a_ref.as_mut() {
+                    rebind_surface_profile_ref(pa, &map_face, &map_edge);
+                }
+                if let Some(pb) = profile_b_ref.as_mut() {
+                    rebind_surface_profile_ref(pb, &map_face, &map_edge);
+                }
+            }
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                if let Some(pa) = start_profile_ref.as_mut() {
+                    rebind_surface_profile_ref(pa, &map_face, &map_edge);
+                }
+                if let Some(pb) = end_profile_ref.as_mut() {
+                    rebind_surface_profile_ref(pb, &map_face, &map_edge);
+                }
+                if let Some(gref) = guide_ref.as_mut() {
+                    rebind_surface_guide_ref(gref, &map_edge);
+                }
             }
             FeatureKind::RefPlane {
                 definition: Some(def),
@@ -5312,6 +7257,25 @@ mod tests {
         let target_fid = out.mesh.faces[0].id;
 
         let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SurfaceExtend, None, &[], &[]);
+        match &cmd.kind {
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                assert_eq!(
+                    *face_id, 0,
+                    "SurfaceExtend must start with face_id=0 (no silent face 1 fallback)"
+                );
+                assert!(face_signature.is_none());
+            }
+            other => panic!("expected SurfaceExtend, got {other:?}"),
+        }
+        assert!(
+            cmd.validate_before_commit().is_err(),
+            "unselected SurfaceExtend must fail closed"
+        );
+
         cmd.sync_viewport_selection(&[], &[target_fid], &out.mesh);
         match &cmd.kind {
             FeatureKind::SurfaceExtend {
@@ -5324,6 +7288,250 @@ mod tests {
             }
             other => panic!("expected SurfaceExtend, got {other:?}"),
         }
+        assert!(cmd.validate_before_commit().is_ok());
+    }
+
+    #[test]
+    fn rebind_feature_topo_refs_pre_fid_preserves_boundary_patch_support_signature() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let out_before = doc.rebuild(0.25);
+        let support_face = out_before.mesh.faces[0].id;
+        let boundary_face = out_before
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id != support_face)
+            .map(|f| f.id)
+            .unwrap_or(support_face);
+
+        let bp_fid = doc.push_feature(
+            "TestBoundaryPatch",
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d: Vec::new(),
+                boundary_ref: Some(SurfaceProfileRef::FaceOuterLoop {
+                    face_id: boundary_face,
+                    face_signature: None,
+                    flip_orientation: false,
+                }),
+                interior_guides_3d: Vec::new(),
+                thickness_mm: 2.0,
+                support_face_id: Some(support_face),
+                support_face_signature: None,
+                continuity_mode: Some(BoundaryPatchMode::SupportedG1Tangent),
+            },
+        );
+        doc.push_feature(
+            "DownstreamRefPlane",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 45.0),
+                definition: None,
+                visible: true,
+            },
+        );
+
+        assert!(rebind_feature_topo_refs_pre_fid(
+            &mut doc,
+            bp_fid,
+            &out_before.mesh
+        ));
+        match &doc.feature(bp_fid).expect("BoundaryPatchG2 feature").kind {
+            FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                ..
+            } => {
+                assert_eq!(*support_face_id, Some(support_face));
+                assert!(
+                    support_face_signature.is_some(),
+                    "rebind_feature_topo_refs_pre_fid MUST preserve & populate support_face_signature"
+                );
+                match boundary_ref {
+                    Some(SurfaceProfileRef::FaceOuterLoop {
+                        face_id,
+                        face_signature,
+                        ..
+                    }) => {
+                        assert_eq!(*face_id, boundary_face);
+                        assert!(
+                            face_signature.is_some(),
+                            "FaceOuterLoop face_signature must be populated on pre-fid rebind"
+                        );
+                    }
+                    other => panic!("expected FaceOuterLoop boundary_ref, got {other:?}"),
+                }
+            }
+            other => panic!("expected BoundaryPatchG2, got {other:?}"),
+        }
+        assert!(
+            doc.tnp_face_refs.contains_key(&bp_fid),
+            "TNP face refs must be bound for BoundaryPatchG2 support & boundary faces"
+        );
+    }
+
+    #[test]
+    fn property_manager_egui_manual_surfacing_ui_honest_continuity_and_visual_zebra() {
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty("PmSurfacingEguiTest");
+        let mut sk_a = Sketch2D::new();
+        let a0 = sk_a.add_point(8.0, -5.0, true);
+        let a1 = sk_a.add_point(48.0, -9.0, true);
+        let a2 = sk_a.add_point(42.0, 21.0, true);
+        let a3 = sk_a.add_point(11.0, 17.0, true);
+        sk_a.add_line(a0, a1, false);
+        sk_a.add_line(a1, a2, false);
+        sk_a.add_line(a2, a3, false);
+        sk_a.add_line(a3, a0, false);
+        let sk_a_id = doc.push_feature(
+            "AsymA",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_a,
+            },
+        );
+        let mut sk_open = Sketch2D::new();
+        let op0 = sk_open.add_point(0.0, 0.0, true);
+        let op1 = sk_open.add_point(25.0, 10.0, true);
+        sk_open.add_line(op0, op1, false);
+        doc.push_feature(
+            "OffeneSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 10.0),
+                plane_feature_id: None,
+                sketch: sk_open,
+            },
+        );
+        let mut sk_base = Sketch2D::new();
+        sk_base.add_rectangle(0.0, 0.0, 50.0, 50.0, false);
+        let base_sk_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_base,
+            },
+        );
+        doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: base_sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut ctrl = DocumentController::new(doc);
+        let mut section = SectionViewManager::default();
+        let mut selection = SelectionEngine::default();
+        let ctx = egui::Context::default();
+
+        // Verify SurfacePickerCatalog distinguishes valid closed sketches vs open warnings
+        let catalog =
+            SurfacePickerCatalog::build(&ctrl.doc, &ctrl.resolved_planes, &ctrl.mesh, None);
+        assert_eq!(catalog.sketches_2d.len(), 3);
+        let asym_opt = catalog
+            .sketches_2d
+            .iter()
+            .find(|s| s.feature_id == sk_a_id)
+            .expect("AsymA in catalog");
+        assert_eq!(asym_opt.closed_profile_count, 1);
+        assert!(asym_opt.open_warning.is_none());
+        let open_opt = catalog
+            .sketches_2d
+            .iter()
+            .find(|s| s.name == "OffeneSkizze")
+            .expect("OffeneSkizze in catalog");
+        assert_eq!(open_opt.closed_profile_count, 0);
+        assert!(open_opt.open_warning.is_some());
+
+        // Multi-frame headless egui rendering across all 5 surfacing commands
+        for cmd_ty in [
+            PendingFeatureType::FillPatch,
+            PendingFeatureType::RuledSurface,
+            PendingFeatureType::SurfaceExtend,
+            PendingFeatureType::BoundaryPatchG2,
+            PendingFeatureType::GuideLoft,
+        ] {
+            let mut pending = Some(PendingFeatureCmd::start_with_mesh(
+                cmd_ty,
+                None,
+                &[],
+                &[],
+                Some(&ctrl.mesh),
+            ));
+            for _frame in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let act = draw_property_manager_contents(
+                            ui,
+                            &mut ctrl,
+                            &mut pending,
+                            None,
+                            &selection,
+                            &mut section,
+                        );
+                        assert!(matches!(act, PropertyAction::None));
+                    });
+                });
+            }
+        }
+
+        // Render BoundaryPatchG2 with a bound FreeC0Plate preview & fresh continuity report,
+        // and verify visual-only Zebra flag does NOT mutate request_generation!
+        let mut bp_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::BoundaryPatchG2,
+            None,
+            &[],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::BoundaryPatchG2 {
+            ref mut boundary_ref,
+            ref mut continuity_mode,
+            ..
+        } = bp_cmd.kind
+        {
+            *boundary_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_a_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *continuity_mode = Some(BoundaryPatchMode::FreeC0Plate);
+        }
+        bp_cmd.mark_dirty();
+        bp_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .is_some());
+        let gen_before_zebra = bp_cmd.request_generation();
+        bp_cmd.show_surface_zebra_diagnostic = true;
+        assert_eq!(
+            bp_cmd.request_generation(),
+            gen_before_zebra,
+            "visual-only Zebra diagnostic toggle must never mutate geometry or request generation"
+        );
+        let mut pending_bp = Some(bp_cmd);
+        selection.selected_faces = vec![ctrl.mesh.faces[0].id];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_property_manager_contents(
+                    ui,
+                    &mut ctrl,
+                    &mut pending_bp,
+                    None,
+                    &selection,
+                    &mut section,
+                );
+            });
+        });
     }
 
     #[test]

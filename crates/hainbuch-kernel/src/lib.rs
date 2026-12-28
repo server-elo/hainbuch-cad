@@ -262,6 +262,54 @@ mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct SeamEdgeContinuityFfi {
+        boundary_edge_index: u32,
+        qualified_on_support: bool,
+        sample_count: u32,
+        valid_normal_samples: u32,
+        valid_curvature_samples: u32,
+        max_position_gap_mm: f64,
+        max_normal_angle_deg: f64,
+        has_curvature_diff: bool,
+        max_curvature_diff_inv_mm: f64,
+        curvature_unverified: bool,
+        achieved_level: u8,
+        diagnostic: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SurfaceSeamContinuityFfiResult {
+        requested_level: u8,
+        achieved_level: u8,
+        qualified_seam_count: u32,
+        total_boundary_edge_count: u32,
+        sample_count_per_seam: u32,
+        pos_tol_mm: f64,
+        angle_tol_deg: f64,
+        curvature_tol_inv_mm: f64,
+        max_position_gap_mm: f64,
+        has_normal_angle: bool,
+        max_normal_angle_deg: f64,
+        has_curvature_diff: bool,
+        max_curvature_diff_inv_mm: f64,
+        seam_edges: Vec<SeamEdgeContinuityFfi>,
+        meets_requested: bool,
+        diagnostic: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CurvatureCombSampleFfi {
+        x: f64,
+        y: f64,
+        z: f64,
+        nx: f64,
+        ny: f64,
+        nz: f64,
+        mean_curvature_inv_mm: f64,
+        gaussian_curvature_inv_mm2: f64,
+    }
+
+    #[derive(Debug, Clone)]
     struct BooleanRecoveryFfi {
         used_boolean: bool,
         stage_used: u32,
@@ -683,6 +731,41 @@ mod ffi {
             guide_xyz: &[f64],
             thickness_mm: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_supported_boundary_patch_verified(
+            shape: &ShapeHandle,
+            support_face_id: u32,
+            boundary_xyz: &[f64],
+            guide_xyz: &[f64],
+            thickness_mm: f64,
+            requested_level: u8,
+            pos_tol_mm: f64,
+            angle_tol_deg: f64,
+            curvature_tol_inv_mm: f64,
+            samples_per_edge: u32,
+            report: &mut SurfaceSeamContinuityFfiResult,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn extract_face_outer_boundary_f64(
+            shape: &ShapeHandle,
+            face_id: u32,
+            max_deflection_mm: f64,
+        ) -> Result<Vec<f64>>;
+
+        fn extract_ordered_edge_chain_f64(
+            shape: &ShapeHandle,
+            edge_ids: &[u32],
+            require_closed: bool,
+            tol_mm: f64,
+        ) -> Result<Vec<f64>>;
+
+        fn sample_face_curvature_comb_f64(
+            shape: &ShapeHandle,
+            face_id: u32,
+            grid_u: u32,
+            grid_v: u32,
+        ) -> Result<Vec<CurvatureCombSampleFfi>>;
 
         fn project_curve_on_face_3d(
             shape: &ShapeHandle,
@@ -5311,8 +5394,13 @@ impl BrepSolid {
         Self::from_raw(ffi::extend_face_solid(&self.inner, face_id, distance_mm)?)
     }
 
-    /// Builds a smooth curvature-guided (`G2`/plate-energy) boundary patch solid spanning
-    /// `boundary_pts` and passing through `interior_guide_pts`, thickened by `thickness_mm`.
+    /// Legacy alias for an unconstrained free `GeomAbs_C0` plate-energy boundary patch solid
+    /// spanning `boundary_pts` and passing through `interior_guide_pts`, thickened by `thickness_mm`.
+    ///
+    /// **Honesty note:** Because no B-Rep support face is bound, this operation achieves **G0 only**
+    /// and does **NOT** prove G1 or G2 seam continuity. Prefer
+    /// [`BrepSolid::make_free_c0_boundary_patch_with_report`] or
+    /// [`BrepSolid::make_supported_boundary_patch_with_report`] for explicit continuity reporting.
     pub fn make_g2_boundary_patch(
         boundary_pts: &[[f64; 3]],
         interior_guide_pts: &[[f64; 3]],
@@ -5329,8 +5417,149 @@ impl BrepSolid {
         Self::from_raw(ffi::make_g2_boundary_patch(&flat_b, &flat_g, thickness_mm)?)
     }
 
+    /// Builds an explicit free `GeomAbs_C0` plate-energy boundary patch (NO support face, NO G1/G2
+    /// claim) and returns an honest [`SurfaceSeamContinuityReport`] reporting `requested = G0Position`
+    /// and `achieved = G0Position`.
+    pub fn make_free_c0_boundary_patch_with_report(
+        boundary_pts: &[[f64; 3]],
+        interior_guide_pts: &[[f64; 3]],
+        thickness_mm: f64,
+        tolerances: SeamContinuityTolerances,
+    ) -> Result<(Self, SurfaceSeamContinuityReport), KernelError> {
+        let solid = Self::make_g2_boundary_patch(boundary_pts, interior_guide_pts, thickness_mm)?;
+        let report = SurfaceSeamContinuityReport {
+            requested_continuity: SeamContinuityLevel::G0Position,
+            achieved_continuity: SeamContinuityLevel::G0Position,
+            qualified_seam_count: 0,
+            total_boundary_edge_count: boundary_pts.len(),
+            sample_count_per_seam: 0,
+            pos_tol_mm: tolerances.pos_tol_mm,
+            angle_tol_deg: tolerances.angle_tol_deg,
+            curvature_tol_inv_mm: tolerances.curvature_tol_inv_mm,
+            max_position_gap_mm: 0.0,
+            max_normal_angle_deg: None,
+            max_curvature_diff_inv_mm: None,
+            seam_edges: Vec::new(),
+            meets_requested: true,
+            sampling_caveat: "Freie C0-Plattenflaeche ohne Stuetzflaechen-Naht: liefert nur G0-Position (kein G1/G2-Nachweis).".to_string(),
+            diagnostic: None,
+        };
+        Ok((solid, report))
+    }
+
+    /// Builds and independently verifies a support-constrained boundary patch anchored to
+    /// `support_face_id` (1-based) requesting `G1Tangent` or `G2Curvature`.
+    ///
+    /// Strictly fails closed (`Ok((None, report))` with `report.meets_requested == false`) whenever
+    /// 0 boundary edges qualify on the trimmed B-Rep support face or measured B-Rep seam deviations
+    /// exceed `tolerances`. NEVER falls back silently to unconstrained C0 plate filling!
+    pub fn build_supported_boundary_patch_verified(
+        &self,
+        support_face_id: u32,
+        boundary_pts: &[[f64; 3]],
+        interior_guide_pts: &[[f64; 3]],
+        thickness_mm: f64,
+        requested: SeamContinuityLevel,
+        tolerances: SeamContinuityTolerances,
+    ) -> Result<(Option<Self>, SurfaceSeamContinuityReport), KernelError> {
+        let req_code: u8 = match requested {
+            SeamContinuityLevel::G1Tangent => 2,
+            SeamContinuityLevel::G2Curvature => 3,
+            SeamContinuityLevel::None | SeamContinuityLevel::G0Position => {
+                return Err(KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message: "Stuetzflaechen-BoundaryPatch erfordert G1Tangent oder G2Curvature (fuer freies C0 bitte FreeC0Plate nutzen)".to_string(),
+                });
+            }
+        };
+        let mut flat_b = Vec::with_capacity(boundary_pts.len() * 3);
+        for p in boundary_pts {
+            flat_b.extend_from_slice(p);
+        }
+        let mut flat_g = Vec::with_capacity(interior_guide_pts.len() * 3);
+        for p in interior_guide_pts {
+            flat_g.extend_from_slice(p);
+        }
+        let mut ffi_rep = ffi::SurfaceSeamContinuityFfiResult {
+            requested_level: req_code,
+            achieved_level: 0,
+            qualified_seam_count: 0,
+            total_boundary_edge_count: 0,
+            sample_count_per_seam: tolerances.samples_per_edge.clamp(17, 41),
+            pos_tol_mm: tolerances.pos_tol_mm,
+            angle_tol_deg: tolerances.angle_tol_deg,
+            curvature_tol_inv_mm: tolerances.curvature_tol_inv_mm,
+            max_position_gap_mm: 0.0,
+            has_normal_angle: false,
+            max_normal_angle_deg: 0.0,
+            has_curvature_diff: false,
+            max_curvature_diff_inv_mm: 0.0,
+            seam_edges: Vec::new(),
+            meets_requested: false,
+            diagnostic: String::new(),
+        };
+        let raw_ptr = ffi::make_supported_boundary_patch_verified(
+            &self.inner,
+            support_face_id,
+            &flat_b,
+            &flat_g,
+            thickness_mm,
+            req_code,
+            tolerances.pos_tol_mm,
+            tolerances.angle_tol_deg,
+            tolerances.curvature_tol_inv_mm,
+            tolerances.samples_per_edge,
+            &mut ffi_rep,
+        )?;
+        let report = SurfaceSeamContinuityReport::from_ffi(ffi_rep);
+        if raw_ptr.is_null() || !report.meets_requested {
+            return Ok((None, report));
+        }
+        let solid = Self::from_raw(raw_ptr)?;
+        Ok((Some(solid), report))
+    }
+
+    /// Builds and verifies a support-constrained boundary patch (`G1Tangent` or `G2Curvature`),
+    /// returning `Ok((solid, report))` ONLY when `report.meets_requested == true` and failing
+    /// closed with `Err(KernelError)` otherwise.
+    pub fn make_supported_boundary_patch_with_report(
+        &self,
+        support_face_id: u32,
+        boundary_pts: &[[f64; 3]],
+        interior_guide_pts: &[[f64; 3]],
+        thickness_mm: f64,
+        requested: SeamContinuityLevel,
+        tolerances: SeamContinuityTolerances,
+    ) -> Result<(Self, SurfaceSeamContinuityReport), KernelError> {
+        let (solid_opt, report) = self.build_supported_boundary_patch_verified(
+            support_face_id,
+            boundary_pts,
+            interior_guide_pts,
+            thickness_mm,
+            requested,
+            tolerances,
+        )?;
+        match solid_opt {
+            Some(solid) if report.meets_requested => Ok((solid, report)),
+            _ => Err(KernelError {
+                code: KernelErrorCode::OperationFailed,
+                message: report.diagnostic.unwrap_or_else(|| {
+                    format!(
+                        "BoundaryPatch Kontinuitaet {} an Stuetzflaeche F{} nicht erreicht (erreicht: {})",
+                        report.requested_continuity.label_short(),
+                        support_face_id,
+                        report.achieved_continuity.label_short()
+                    )
+                }),
+            }),
+        }
+    }
+
     /// Builds a G1-tangent-constrained boundary patch anchored to an existing B-Rep support face
-    /// (`support_face_id`, 1-based), with optional interior G2 guide points.
+    /// (`support_face_id`, 1-based), with optional interior guide points.
+    ///
+    /// Strictly fails closed if 0 boundary edges qualify on the trimmed support face or measured
+    /// G0/G1 seam tolerances are exceeded (no silent fallback to free C0 plate fill).
     pub fn make_g1_boundary_patch_on_face(
         &self,
         support_face_id: u32,
@@ -5353,6 +5582,59 @@ impl BrepSolid {
             &flat_g,
             thickness_mm,
         )?)
+    }
+
+    /// Extracts ordered, closed 3D outer-wire boundary coordinates in exact `f64` from B-Rep face
+    /// `face_id` (1-based). Fails closed if the face is missing, open, or degenerate.
+    pub fn face_outer_boundary_points_f64(
+        &self,
+        face_id: u32,
+        max_deflection_mm: f64,
+    ) -> Result<Vec<[f64; 3]>, KernelError> {
+        let raw = ffi::extract_face_outer_boundary_f64(&self.inner, face_id, max_deflection_mm)?;
+        Ok(raw.as_chunks::<3>().0.to_vec())
+    }
+
+    /// Chains selected 1-based B-Rep `edge_ids` uniquely head-to-tail in exact `f64` coordinates.
+    /// Fails closed on missing/duplicate edges, gaps > `tol_mm`, branching/ambiguity, or open
+    /// chains when `require_closed == true`.
+    pub fn ordered_edge_chain_points_f64(
+        &self,
+        edge_ids: &[u32],
+        require_closed: bool,
+        tol_mm: f64,
+    ) -> Result<Vec<[f64; 3]>, KernelError> {
+        let raw =
+            ffi::extract_ordered_edge_chain_f64(&self.inner, edge_ids, require_closed, tol_mm)?;
+        Ok(raw.as_chunks::<3>().0.to_vec())
+    }
+
+    /// Samples a visual-only curvature comb grid on B-Rep face `face_id` (1-based) in `f64`.
+    ///
+    /// **Disclaimer:** Strictly a visual diagnostic aid — NEVER a mathematical continuity proof.
+    pub fn sample_face_curvature_comb_f64(
+        &self,
+        face_id: u32,
+        grid_u: u32,
+        grid_v: u32,
+    ) -> Result<FaceCurvatureCombVisualDiagnostic, KernelError> {
+        let raw = ffi::sample_face_curvature_comb_f64(&self.inner, face_id, grid_u, grid_v)?;
+        let samples = raw
+            .into_iter()
+            .map(|s| CurvatureCombSample {
+                position_mm: [s.x, s.y, s.z],
+                normal: [s.nx, s.ny, s.nz],
+                mean_curvature_inv_mm: s.mean_curvature_inv_mm,
+                gaussian_curvature_inv_mm2: s.gaussian_curvature_inv_mm2,
+            })
+            .collect();
+        Ok(FaceCurvatureCombVisualDiagnostic {
+            face_id,
+            samples,
+            disclaimer:
+                "Nur visuelle Diagnose (Kruemmungskamm), kein mathematischer Kontinuitaetsnachweis."
+                    .to_string(),
+        })
     }
 
     /// Projects a 3D polyline cleanly onto the analytical surface of B-Rep face `face_id` (1-based)
@@ -6661,6 +6943,172 @@ pub struct SurfaceContinuityReport {
     /// Total number of edge stations evaluated across all interior edges.
     #[serde(default)]
     pub total_samples_evaluated: u32,
+}
+
+/// Discrete continuity level requested or achieved across a B-Rep surface seam.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SeamContinuityLevel {
+    /// Continuity not achieved (0 qualified seams, G0 gap exceeds tolerance, or unverified).
+    #[default]
+    None,
+    /// Positional continuity (G0 / C0): seam position gap within `pos_tol_mm`.
+    G0Position,
+    /// Tangent continuity (G1): G0 plus surface normal angle within `angle_tol_deg`.
+    G1Tangent,
+    /// Curvature continuity (G2): G1 plus verified surface curvature difference within `curvature_tol_inv_mm`.
+    G2Curvature,
+}
+
+impl SeamContinuityLevel {
+    fn from_ffi(code: u8) -> Self {
+        match code {
+            1 => Self::G0Position,
+            2 => Self::G1Tangent,
+            3 => Self::G2Curvature,
+            _ => Self::None,
+        }
+    }
+
+    pub fn label_short(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::G0Position => "G0",
+            Self::G1Tangent => "G1",
+            Self::G2Curvature => "G2",
+        }
+    }
+
+    pub fn meets(self, requested: Self) -> bool {
+        self >= requested
+    }
+}
+
+/// Declared engineering tolerances for deterministic discrete `f64` B-Rep seam verification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SeamContinuityTolerances {
+    /// Maximum allowed 3D position gap along a seam for G0 (mm). Default: `0.02`.
+    pub pos_tol_mm: f64,
+    /// Maximum allowed surface normal angle along a seam for G1 (degrees). Default: `1.0`.
+    pub angle_tol_deg: f64,
+    /// Maximum allowed mean/principal curvature difference along a seam for G2 (`1/mm`). Default: `0.02`.
+    pub curvature_tol_inv_mm: f64,
+    /// Number of deterministic `f64` stations sampled per seam edge (clamped to `17..=41`). Default: `21`.
+    pub samples_per_edge: u32,
+}
+
+impl Default for SeamContinuityTolerances {
+    fn default() -> Self {
+        Self {
+            pos_tol_mm: 0.02,
+            angle_tol_deg: 1.0,
+            curvature_tol_inv_mm: 0.02,
+            samples_per_edge: 21,
+        }
+    }
+}
+
+/// Measured continuity across a single boundary seam edge between a patch face and its B-Rep support face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeamEdgeContinuity {
+    pub boundary_edge_index: usize,
+    pub qualified_on_support: bool,
+    pub sample_count: u32,
+    pub valid_normal_samples: u32,
+    pub valid_curvature_samples: u32,
+    pub max_position_gap_mm: f64,
+    pub max_normal_angle_deg: f64,
+    pub max_curvature_diff_inv_mm: Option<f64>,
+    pub curvature_unverified: bool,
+    pub achieved_continuity: SeamContinuityLevel,
+    pub diagnostic: Option<String>,
+}
+
+/// Honest, measured B-Rep seam continuity verification report for a boundary surface patch.
+///
+/// Note: Discrete `f64` sampling along seam edges is an engineering verification check, NOT a
+/// symbolic all-point mathematical proof (explicitly disclosed in `sampling_caveat`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSeamContinuityReport {
+    pub requested_continuity: SeamContinuityLevel,
+    pub achieved_continuity: SeamContinuityLevel,
+    pub qualified_seam_count: usize,
+    pub total_boundary_edge_count: usize,
+    pub sample_count_per_seam: u32,
+    pub pos_tol_mm: f64,
+    pub angle_tol_deg: f64,
+    pub curvature_tol_inv_mm: f64,
+    pub max_position_gap_mm: f64,
+    pub max_normal_angle_deg: Option<f64>,
+    pub max_curvature_diff_inv_mm: Option<f64>,
+    pub seam_edges: Vec<SeamEdgeContinuity>,
+    pub meets_requested: bool,
+    pub sampling_caveat: String,
+    pub diagnostic: Option<String>,
+}
+
+impl SurfaceSeamContinuityReport {
+    fn from_ffi(r: ffi::SurfaceSeamContinuityFfiResult) -> Self {
+        let seam_edges = r
+            .seam_edges
+            .into_iter()
+            .map(|e| SeamEdgeContinuity {
+                boundary_edge_index: e.boundary_edge_index as usize,
+                qualified_on_support: e.qualified_on_support,
+                sample_count: e.sample_count,
+                valid_normal_samples: e.valid_normal_samples,
+                valid_curvature_samples: e.valid_curvature_samples,
+                max_position_gap_mm: e.max_position_gap_mm,
+                max_normal_angle_deg: e.max_normal_angle_deg,
+                max_curvature_diff_inv_mm: e
+                    .has_curvature_diff
+                    .then_some(e.max_curvature_diff_inv_mm),
+                curvature_unverified: e.curvature_unverified,
+                achieved_continuity: SeamContinuityLevel::from_ffi(e.achieved_level),
+                diagnostic: (!e.diagnostic.is_empty()).then_some(e.diagnostic),
+            })
+            .collect();
+        let n_samples = r.sample_count_per_seam;
+        Self {
+            requested_continuity: SeamContinuityLevel::from_ffi(r.requested_level),
+            achieved_continuity: SeamContinuityLevel::from_ffi(r.achieved_level),
+            qualified_seam_count: r.qualified_seam_count as usize,
+            total_boundary_edge_count: r.total_boundary_edge_count as usize,
+            sample_count_per_seam: n_samples,
+            pos_tol_mm: r.pos_tol_mm,
+            angle_tol_deg: r.angle_tol_deg,
+            curvature_tol_inv_mm: r.curvature_tol_inv_mm,
+            max_position_gap_mm: r.max_position_gap_mm,
+            max_normal_angle_deg: r.has_normal_angle.then_some(r.max_normal_angle_deg),
+            max_curvature_diff_inv_mm: r
+                .has_curvature_diff
+                .then_some(r.max_curvature_diff_inv_mm),
+            seam_edges,
+            meets_requested: r.meets_requested,
+            sampling_caveat: format!(
+                "Diskrete f64-Stichprobe ({n_samples} Stationen/Nahtkante) gegen deklarierte Toleranzen — kein symbolischer Vollbeweis."
+            ),
+            diagnostic: (!r.diagnostic.is_empty()).then_some(r.diagnostic),
+        }
+    }
+}
+
+/// Single visual-only curvature comb whisker on a B-Rep face (`f64`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurvatureCombSample {
+    pub position_mm: [f64; 3],
+    pub normal: [f64; 3],
+    pub mean_curvature_inv_mm: f64,
+    pub gaussian_curvature_inv_mm2: f64,
+}
+
+/// Visual-only curvature comb diagnostic samples on a B-Rep face (NOT a continuity proof).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceCurvatureCombVisualDiagnostic {
+    pub face_id: u32,
+    pub samples: Vec<CurvatureCombSample>,
+    pub disclaimer: String,
 }
 
 /// Structured post-operation B-Rep quality telemetry (topology validity, watertightness, volume
@@ -11346,10 +11794,11 @@ mod tests {
             .find(|f| f.surface_type == SurfaceKind::Cylinder)
             .expect("mirrored cylinder face")
             .id;
-        // Two vertices on the -X outer side of mirrored cylinder (x = -50, y = 12..28, z = 0)
-        // plus three free vertices out at x = -62 (and opposite-Z spread)
-        let g1_patch = mir_cyl
-            .make_g1_boundary_patch_on_face(
+        // 3a. Negative proof: a loop leaving the mirrored cylinder at ~116.5 deg (along -X normal
+        //     instead of the cylinder's x=-50 tangent plane) CANNOT satisfy G1 tangency and must
+        //     fail closed instead of silently succeeding with a 116.5 deg crease!
+        let (bad_solid, bad_rep) = mir_cyl
+            .build_supported_boundary_patch_verified(
                 mir_cyl_fid,
                 &[
                     [-50.0, 12.0, 0.0],
@@ -11360,10 +11809,48 @@ mod tests {
                 ],
                 &[],
                 2.0,
+                SeamContinuityLevel::G1Tangent,
+                SeamContinuityTolerances::default(),
             )
-            .expect("G1 boundary patch on mirrored cylindrical support face");
+            .expect("verified call returns structured report");
+        assert!(bad_solid.is_none());
+        assert!(!bad_rep.meets_requested);
+        assert_eq!(bad_rep.achieved_continuity, SeamContinuityLevel::G0Position);
+        assert!(
+            bad_rep.max_normal_angle_deg.unwrap_or(0.0) > 100.0,
+            "geometrically impossible 116.5 deg crease must be measured honestly, got {:?}",
+            bad_rep.max_normal_angle_deg
+        );
+
+        // 3b. Positive proof: a G1-compatible off-surface wing leaving the reflected (mirrored)
+        //     cylindrical support face tangentially along its x=-50 tangent plane (outward normal
+        //     -X) must pass real G1 verification and thicken outward (never inverted into cylinder).
+        let (g1_patch, g1_rep) = mir_cyl
+            .make_supported_boundary_patch_with_report(
+                mir_cyl_fid,
+                &[
+                    [-50.0, 12.0, 0.0],
+                    [-50.0, 28.0, 0.0],
+                    [-50.0, 26.0, 12.0],
+                    [-51.5, 20.0, 16.0],
+                    [-50.0, 14.0, 12.0],
+                ],
+                &[],
+                2.0,
+                SeamContinuityLevel::G1Tangent,
+                SeamContinuityTolerances::default(),
+            )
+            .expect("G1-compatible tangent wing on mirrored cylindrical support face");
+        assert!(g1_rep.meets_requested);
+        assert_eq!(g1_rep.achieved_continuity, SeamContinuityLevel::G1Tangent);
+        assert_eq!(g1_rep.qualified_seam_count, 1);
         assert!(g1_patch.validate_geometry_report().is_valid);
         assert!(g1_patch.mass_properties().volume_mm3 > 10.0);
+        assert!(
+            g1_patch.mass_properties().bbox_min[0] < -51.5,
+            "thickened patch on mirrored cylinder must extend outward along -X, bbox_min={:?}",
+            g1_patch.mass_properties().bbox_min
+        );
     }
 
     #[test]

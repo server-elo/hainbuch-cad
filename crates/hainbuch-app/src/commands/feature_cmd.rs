@@ -10,8 +10,9 @@ use hainbuch_core::threads::{
 };
 use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::{
-    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
-    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane, SheetMetalPart, Sketch3D,
+    BasePlane, BooleanOp, BoundaryPatchMode, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
+    KnurlPattern, PartDocument, PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane,
+    SheetMetalPart, Sketch3D, SurfaceGuideRef, SurfaceProfileRef, SurfaceSeamContinuityReport,
 };
 #[cfg(test)]
 use hainbuch_kernel::MassProperties;
@@ -169,7 +170,7 @@ impl PendingFeatureType {
             PendingFeatureType::RuledSurface => "REGELFLAECHE (RULED SURFACE)",
             PendingFeatureType::SurfaceTrim => "FLAECHE TRIMMEN (SURFACE TRIM)",
             PendingFeatureType::SurfaceExtend => "FLAECHE VERLAENGERN (EXTEND)",
-            PendingFeatureType::BoundaryPatchG2 => "G2-GRENZFLICKEN (BOUNDARY PATCH)",
+            PendingFeatureType::BoundaryPatchG2 => "GRENZFLICKEN (BOUNDARY PATCH G0/G1/G2)",
             PendingFeatureType::GuideLoft => "LEITKURVEN-LOFT (GUIDE LOFT)",
             PendingFeatureType::CurveDrivenPattern => "KURVENMUSTER (CURVE PATTERN)",
             PendingFeatureType::WeldmentFrame => "SCHWEISSKONSTRUKTION (STAHLPROFIL)",
@@ -255,6 +256,10 @@ pub struct PendingFeatureCmd {
     pub preview_mesh: Option<Arc<RenderMesh>>,
     pub preview_plane_frame: Option<PlaneFrame>,
     pub preview_heal_report: Option<DeepHealReport>,
+    /// Live B-Rep seam continuity verification report for surfacing commands (cleared when stale/dirty).
+    pub preview_surface_continuity: Option<SurfaceSeamContinuityReport>,
+    /// Optional visual-only Zebra / Curvature Comb viewport diagnostic toggle (never alters geometry or proves continuity).
+    pub show_surface_zebra_diagnostic: bool,
     /// Analytical OCCT B-Rep mass properties matching the current fresh preview (cleared when stale/error).
     #[cfg(test)]
     pub preview_mass_props: Option<MassProperties>,
@@ -819,42 +824,80 @@ impl PendingFeatureCmd {
                     },
                 )
             }
-            PendingFeatureType::FillPatch => (
-                "Flaeche fuellen".into(),
-                FeatureKind::FillPatch {
-                    boundary_3d: vec![
-                        [-25.0, 0.0, -15.0],
-                        [25.0, 0.0, -15.0],
-                        [25.0, 0.0, 15.0],
-                        [-25.0, 0.0, 15.0],
-                    ],
-                    thickness_mm: 3.0,
-                },
-            ),
+            PendingFeatureType::FillPatch => {
+                let boundary_ref = if !selected_edges.is_empty() && selected_faces.is_empty() {
+                    let edge_signatures = Self::collect_edge_signatures(mesh, selected_edges);
+                    Some(SurfaceProfileRef::EdgeChain {
+                        edge_ids: selected_edges.to_vec(),
+                        edge_signatures,
+                        flip_orientation: false,
+                    })
+                } else if selected_faces.len() == 1 && selected_edges.is_empty() {
+                    let fid = selected_faces[0];
+                    Some(SurfaceProfileRef::FaceOuterLoop {
+                        face_id: fid,
+                        face_signature: Self::find_face_signature(mesh, fid),
+                        flip_orientation: false,
+                    })
+                } else {
+                    None
+                };
+                (
+                    "Flaeche fuellen".into(),
+                    FeatureKind::FillPatch {
+                        boundary_3d: Vec::new(),
+                        boundary_ref,
+                        thickness_mm: 3.0,
+                    },
+                )
+            }
             PendingFeatureType::SurfaceKnit => (
                 "Flaechen-Knit".into(),
                 FeatureKind::SurfaceKnit {
                     tolerance_mm: 0.001,
                 },
             ),
-            PendingFeatureType::RuledSurface => (
-                "Regelflaeche".into(),
-                FeatureKind::RuledSurface {
-                    loop_a_3d: vec![
-                        [-25.0, 0.0, -20.0],
-                        [25.0, 0.0, -20.0],
-                        [25.0, 0.0, 20.0],
-                        [-25.0, 0.0, 20.0],
-                    ],
-                    loop_b_3d: vec![
-                        [-15.0, 30.0, -12.0],
-                        [15.0, 30.0, -12.0],
-                        [15.0, 30.0, 12.0],
-                        [-15.0, 30.0, 12.0],
-                    ],
-                    thickness_mm: 0.0,
-                },
-            ),
+            PendingFeatureType::RuledSurface => {
+                let (profile_a_ref, profile_b_ref) =
+                    if selected_edges.is_empty() && selected_faces.len() == 2 {
+                        let fa = selected_faces[0];
+                        let fb = selected_faces[1];
+                        (
+                            Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id: fa,
+                                face_signature: Self::find_face_signature(mesh, fa),
+                                flip_orientation: false,
+                            }),
+                            Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id: fb,
+                                face_signature: Self::find_face_signature(mesh, fb),
+                                flip_orientation: false,
+                            }),
+                        )
+                    } else if selected_edges.is_empty() && selected_faces.len() == 1 {
+                        let fa = selected_faces[0];
+                        (
+                            Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id: fa,
+                                face_signature: Self::find_face_signature(mesh, fa),
+                                flip_orientation: false,
+                            }),
+                            None,
+                        )
+                    } else {
+                        (None, None)
+                    };
+                (
+                    "Regelflaeche".into(),
+                    FeatureKind::RuledSurface {
+                        loop_a_3d: Vec::new(),
+                        loop_b_3d: Vec::new(),
+                        profile_a_ref,
+                        profile_b_ref,
+                        thickness_mm: 0.0,
+                    },
+                )
+            }
             PendingFeatureType::SurfaceTrim => (
                 "Flaeche trimmen".into(),
                 FeatureKind::SurfaceTrim {
@@ -863,13 +906,12 @@ impl PendingFeatureCmd {
                 },
             ),
             PendingFeatureType::SurfaceExtend => {
-                let fid = selected_faces.first().copied().unwrap_or(1);
-                let sig = mesh.and_then(|m| {
-                    m.faces
-                        .iter()
-                        .find(|f| f.id == fid)
-                        .map(FaceSignature::from)
-                });
+                let fid = selected_faces.first().copied().unwrap_or(0);
+                let sig = if fid > 0 {
+                    Self::find_face_signature(mesh, fid)
+                } else {
+                    None
+                };
                 (
                     "Flaeche verlaengern".into(),
                     FeatureKind::SurfaceExtend {
@@ -879,40 +921,86 @@ impl PendingFeatureCmd {
                     },
                 )
             }
-            PendingFeatureType::BoundaryPatchG2 => (
-                "G2-Grenzflicken".into(),
-                FeatureKind::BoundaryPatchG2 {
-                    boundary_3d: vec![
-                        [-30.0, 0.0, -20.0],
-                        [30.0, 0.0, -20.0],
-                        [30.0, 0.0, 20.0],
-                        [-30.0, 0.0, 20.0],
-                    ],
-                    interior_guides_3d: vec![[0.0, 10.0, 0.0]],
-                    thickness_mm: 3.0,
-                    support_face_id: selected_faces.first().copied(),
-                },
-            ),
-            PendingFeatureType::GuideLoft => (
-                "Leitkurven-Loft".into(),
-                FeatureKind::GuideLoft {
-                    start_loop_3d: vec![
-                        [-25.0, 0.0, -20.0],
-                        [25.0, 0.0, -20.0],
-                        [25.0, 0.0, 20.0],
-                        [-25.0, 0.0, 20.0],
-                    ],
-                    end_loop_3d: vec![
-                        [-12.0, 0.0, -10.0],
-                        [12.0, 0.0, -10.0],
-                        [12.0, 0.0, 10.0],
-                        [-12.0, 0.0, 10.0],
-                    ],
-                    guide_curve_3d: vec![[0.0, 0.0, 0.0], [18.0, 35.0, 0.0], [0.0, 70.0, 0.0]],
-                    num_sections: 8,
-                    twist_deg: 0.0,
-                },
-            ),
+            PendingFeatureType::BoundaryPatchG2 => {
+                let support_face_id = if selected_faces.len() == 1 {
+                    selected_faces.first().copied().filter(|&id| id > 0)
+                } else {
+                    None
+                };
+                let support_face_signature =
+                    support_face_id.and_then(|fid| Self::find_face_signature(mesh, fid));
+                let continuity_mode = if support_face_id.is_some() {
+                    Some(BoundaryPatchMode::SupportedG1Tangent)
+                } else {
+                    Some(BoundaryPatchMode::FreeC0Plate)
+                };
+                let boundary_ref = if !selected_edges.is_empty() {
+                    let edge_signatures = Self::collect_edge_signatures(mesh, selected_edges);
+                    Some(SurfaceProfileRef::EdgeChain {
+                        edge_ids: selected_edges.to_vec(),
+                        edge_signatures,
+                        flip_orientation: false,
+                    })
+                } else {
+                    None
+                };
+                (
+                    "Grenzflicken".into(),
+                    FeatureKind::BoundaryPatchG2 {
+                        boundary_3d: Vec::new(),
+                        boundary_ref,
+                        interior_guides_3d: Vec::new(),
+                        thickness_mm: 3.0,
+                        support_face_id,
+                        support_face_signature,
+                        continuity_mode,
+                    },
+                )
+            }
+            PendingFeatureType::GuideLoft => {
+                let (start_profile_ref, end_profile_ref) =
+                    if selected_edges.is_empty() && selected_faces.len() == 2 {
+                        let fa = selected_faces[0];
+                        let fb = selected_faces[1];
+                        (
+                            Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id: fa,
+                                face_signature: Self::find_face_signature(mesh, fa),
+                                flip_orientation: false,
+                            }),
+                            Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id: fb,
+                                face_signature: Self::find_face_signature(mesh, fb),
+                                flip_orientation: false,
+                            }),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                let guide_ref = if !selected_edges.is_empty() && selected_faces.is_empty() {
+                    let edge_signatures = Self::collect_edge_signatures(mesh, selected_edges);
+                    Some(SurfaceGuideRef::EdgeChain {
+                        edge_ids: selected_edges.to_vec(),
+                        edge_signatures,
+                        flip_orientation: false,
+                    })
+                } else {
+                    None
+                };
+                (
+                    "Leitkurven-Loft".into(),
+                    FeatureKind::GuideLoft {
+                        start_loop_3d: Vec::new(),
+                        end_loop_3d: Vec::new(),
+                        guide_curve_3d: Vec::new(),
+                        start_profile_ref,
+                        end_profile_ref,
+                        guide_ref,
+                        num_sections: 8,
+                        twist_deg: 0.0,
+                    },
+                )
+            }
             PendingFeatureType::CurveDrivenPattern => (
                 "Kurvenmuster".into(),
                 FeatureKind::CurveDrivenPattern {
@@ -964,6 +1052,8 @@ impl PendingFeatureCmd {
             preview_mesh: None,
             preview_plane_frame: None,
             preview_heal_report: None,
+            preview_surface_continuity: None,
+            show_surface_zebra_diagnostic: false,
             #[cfg(test)]
             preview_mass_props: None,
             #[cfg(test)]
@@ -1035,6 +1125,8 @@ impl PendingFeatureCmd {
             preview_mesh: None,
             preview_plane_frame: None,
             preview_heal_report: None,
+            preview_surface_continuity: None,
+            show_surface_zebra_diagnostic: false,
             #[cfg(test)]
             preview_mass_props: None,
             #[cfg(test)]
@@ -1306,10 +1398,498 @@ impl PendingFeatureCmd {
         }
     }
 
+    fn find_face_signature(mesh: Option<&RenderMesh>, face_id: u32) -> Option<FaceSignature> {
+        if face_id == 0 {
+            return None;
+        }
+        mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        })
+    }
+
+    fn collect_edge_signatures(mesh: Option<&RenderMesh>, edge_ids: &[u32]) -> Vec<EdgeSignature> {
+        let Some(m) = mesh else {
+            return Vec::new();
+        };
+        let mut sigs = Vec::with_capacity(edge_ids.len());
+        for &eid in edge_ids {
+            if let Some(edge) = m.edges.iter().find(|e| e.id == eid) {
+                sigs.push(EdgeSignature::from(edge));
+            }
+        }
+        if sigs.len() == edge_ids.len() {
+            sigs
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn backfill_surface_profile_ref_signatures(
+        profile_ref: &mut SurfaceProfileRef,
+        mesh: Option<&RenderMesh>,
+    ) {
+        match profile_ref {
+            SurfaceProfileRef::FaceOuterLoop {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if face_signature.is_none() && *face_id > 0 {
+                    *face_signature = Self::find_face_signature(mesh, *face_id);
+                }
+            }
+            SurfaceProfileRef::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => {
+                if edge_signatures.len() != edge_ids.len() && !edge_ids.is_empty() {
+                    *edge_signatures = Self::collect_edge_signatures(mesh, edge_ids);
+                }
+            }
+            SurfaceProfileRef::SketchProfile { .. } | SurfaceProfileRef::ManualPoints3D { .. } => {}
+        }
+    }
+
+    fn backfill_surface_guide_ref_signatures(
+        guide_ref: &mut SurfaceGuideRef,
+        mesh: Option<&RenderMesh>,
+    ) {
+        if let SurfaceGuideRef::EdgeChain {
+            edge_ids,
+            edge_signatures,
+            ..
+        } = guide_ref
+        {
+            if edge_signatures.len() != edge_ids.len() && !edge_ids.is_empty() {
+                *edge_signatures = Self::collect_edge_signatures(mesh, edge_ids);
+            }
+        }
+    }
+
+    fn validate_points_3d_loop(label: &str, pts: &[[f64; 3]]) -> Result<(), String> {
+        if pts.len() < 3 {
+            return Err(format!(
+                "{label}: Mindestens 3 3D-Eckpunkte fuer geschlossene Randkurve erforderlich (aktuell: {}) / At least 3 points required.",
+                pts.len()
+            ));
+        }
+        for (idx, p) in pts.iter().enumerate() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return Err(format!(
+                    "{label}: Punkt P{} enthaelt ungueltige (nicht endliche) Koordinaten.",
+                    idx + 1
+                ));
+            }
+        }
+        let mut distinct: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
+        let mut perimeter = 0.0_f64;
+        for (i, &p) in pts.iter().enumerate() {
+            let next = pts[(i + 1) % pts.len()];
+            let dx = next[0] - p[0];
+            let dy = next[1] - p[1];
+            let dz = next[2] - p[2];
+            perimeter += (dx * dx + dy * dy + dz * dz).sqrt();
+            let already_present = distinct.iter().any(|q| {
+                let ex = q[0] - p[0];
+                let ey = q[1] - p[1];
+                let ez = q[2] - p[2];
+                (ex * ex + ey * ey + ez * ez) <= 1e-12
+            });
+            if !already_present {
+                distinct.push(p);
+            }
+        }
+        if distinct.len() < 3 || perimeter <= 1e-4 {
+            return Err(format!(
+                "{label}: Randkurve ist degeneriert (weniger als 3 eindeutige Punkte oder Umfang <= 0,0001 mm)."
+            ));
+        }
+        let p0 = distinct[0];
+        let mut max_area2 = 0.0_f64;
+        for i in 1..distinct.len() {
+            let ax = distinct[i][0] - p0[0];
+            let ay = distinct[i][1] - p0[1];
+            let az = distinct[i][2] - p0[2];
+            for q in distinct.iter().skip(i + 1) {
+                let bx = q[0] - p0[0];
+                let by = q[1] - p0[1];
+                let bz = q[2] - p0[2];
+                let cx = ay * bz - az * by;
+                let cy = az * bx - ax * bz;
+                let cz = ax * by - ay * bx;
+                let cross_norm = (cx * cx + cy * cy + cz * cz).sqrt();
+                if cross_norm > max_area2 {
+                    max_area2 = cross_norm;
+                }
+            }
+        }
+        if max_area2 <= 1e-8 {
+            return Err(format!(
+                "{label}: Randkurve ist kollinear/degeneriert (keine eingeschlossene Flaeche)."
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_points_3d_curve(label: &str, pts: &[[f64; 3]]) -> Result<(), String> {
+        if pts.len() < 2 {
+            return Err(format!(
+                "{label}: Mindestens 2 3D-Punkte fuer Leitkurve erforderlich (aktuell: {}) / At least 2 points required.",
+                pts.len()
+            ));
+        }
+        for (idx, p) in pts.iter().enumerate() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return Err(format!(
+                    "{label}: Leitpunkt P{} enthaelt ungueltige (nicht endliche) Koordinaten.",
+                    idx + 1
+                ));
+            }
+        }
+        let mut length = 0.0_f64;
+        for pair in pts.windows(2) {
+            let dx = pair[1][0] - pair[0][0];
+            let dy = pair[1][1] - pair[0][1];
+            let dz = pair[1][2] - pair[0][2];
+            length += (dx * dx + dy * dy + dz * dz).sqrt();
+        }
+        if length <= 1e-4 {
+            return Err(format!(
+                "{label}: Leitkurve ist degeneriert (Laenge <= 0,0001 mm)."
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_surface_profile_input(
+        label: &str,
+        profile_ref: Option<&SurfaceProfileRef>,
+        legacy_pts: &[[f64; 3]],
+    ) -> Result<(), String> {
+        match profile_ref {
+            Some(SurfaceProfileRef::SketchProfile { sketch_id, .. }) => {
+                if *sketch_id == 0 {
+                    return Err(format!(
+                        "{label}: Bitte eine gueltige 2D-/3D-Skizze auswaehlen / Please select a valid 2D/3D sketch."
+                    ));
+                }
+                Ok(())
+            }
+            Some(SurfaceProfileRef::FaceOuterLoop {
+                face_id,
+                face_signature,
+                ..
+            }) => {
+                if *face_id == 0 && face_signature.is_none() {
+                    return Err(format!(
+                        "{label}: Keine 3D-Flaeche fuer Aussenkontur gebunden / No 3D face bound for outer loop."
+                    ));
+                }
+                Ok(())
+            }
+            Some(SurfaceProfileRef::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                ..
+            }) => {
+                if edge_ids.is_empty() && edge_signatures.is_empty() {
+                    return Err(format!(
+                        "{label}: Kantenkette ist leer — bitte 3D-Kanten waehlen / Edge chain is empty."
+                    ));
+                }
+                if edge_ids.contains(&0) {
+                    return Err(format!(
+                        "{label}: Kantenkette enthaelt ungueltige Kanten-ID #0."
+                    ));
+                }
+                Ok(())
+            }
+            Some(SurfaceProfileRef::ManualPoints3D { points_3d, .. }) => {
+                Self::validate_points_3d_loop(label, points_3d)
+            }
+            None => {
+                if legacy_pts.is_empty() {
+                    return Err(format!(
+                        "{label}: Kein Profil / keine Randkurve gewaehlt — bitte 2D-/3D-Skizze, 3D-Flaeche oder Kantenkette waehlen / Missing required profile or boundary."
+                    ));
+                }
+                Self::validate_points_3d_loop(label, legacy_pts)
+            }
+        }
+    }
+
+    fn validate_surface_guide_input(
+        label: &str,
+        guide_ref: Option<&SurfaceGuideRef>,
+        legacy_pts: &[[f64; 3]],
+    ) -> Result<(), String> {
+        match guide_ref {
+            Some(SurfaceGuideRef::SketchCurve { sketch_id, .. }) => {
+                if *sketch_id == 0 {
+                    return Err(format!(
+                        "{label}: Bitte eine gueltige 3D-/2D-Leitkurvenskizze waehlen / Please select a valid guide sketch."
+                    ));
+                }
+                Ok(())
+            }
+            Some(SurfaceGuideRef::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                ..
+            }) => {
+                if edge_ids.is_empty() && edge_signatures.is_empty() {
+                    return Err(format!(
+                        "{label}: Leitkurven-Kantenkette ist leer / Guide edge chain is empty."
+                    ));
+                }
+                if edge_ids.contains(&0) {
+                    return Err(format!(
+                        "{label}: Leitkurven-Kantenkette enthaelt ungueltige Kanten-ID #0."
+                    ));
+                }
+                Ok(())
+            }
+            Some(SurfaceGuideRef::ManualPoints3D { points_3d, .. }) => {
+                Self::validate_points_3d_curve(label, points_3d)
+            }
+            None => {
+                if legacy_pts.is_empty() {
+                    return Err(format!(
+                        "{label}: Keine Leitkurve gewaehlt — bitte 3D-Skizze, 2D-Skizze oder 3D-Kantenkette waehlen / Missing required guide curve."
+                    ));
+                }
+                Self::validate_points_3d_curve(label, legacy_pts)
+            }
+        }
+    }
+
+    fn profiles_are_identically_bound(
+        a: Option<&SurfaceProfileRef>,
+        b: Option<&SurfaceProfileRef>,
+    ) -> bool {
+        match (a, b) {
+            (
+                Some(SurfaceProfileRef::SketchProfile {
+                    sketch_id: sa,
+                    profile_index: pa,
+                    ..
+                }),
+                Some(SurfaceProfileRef::SketchProfile {
+                    sketch_id: sb,
+                    profile_index: pb,
+                    ..
+                }),
+            ) => *sa > 0 && sa == sb && pa == pb,
+            (
+                Some(SurfaceProfileRef::FaceOuterLoop { face_id: fa, .. }),
+                Some(SurfaceProfileRef::FaceOuterLoop { face_id: fb, .. }),
+            ) => *fa > 0 && fa == fb,
+            _ => false,
+        }
+    }
+
+    fn validate_surfacing_kind(&self) -> Result<(), String> {
+        match &self.kind {
+            FeatureKind::FillPatch {
+                boundary_3d,
+                boundary_ref,
+                thickness_mm,
+            } => {
+                Self::validate_surface_profile_input(
+                    "Flaeche fuellen (Randkurve)",
+                    boundary_ref.as_ref(),
+                    boundary_3d,
+                )?;
+                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 || *thickness_mm > 500.0 {
+                    return Err(
+                        "Flaeche fuellen: Patch-Dicke muss endlich und zwischen 0,0001 und 500 mm liegen."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                profile_a_ref,
+                profile_b_ref,
+                thickness_mm,
+            } => {
+                Self::validate_surface_profile_input(
+                    "Regelflaeche Profil A",
+                    profile_a_ref.as_ref(),
+                    loop_a_3d,
+                )?;
+                Self::validate_surface_profile_input(
+                    "Regelflaeche Profil B",
+                    profile_b_ref.as_ref(),
+                    loop_b_3d,
+                )?;
+                if Self::profiles_are_identically_bound(
+                    profile_a_ref.as_ref(),
+                    profile_b_ref.as_ref(),
+                ) {
+                    return Err(
+                        "Regelflaeche: Profil A und Profil B duerfen nicht identisch sein (keine degenerierte Null-Flaeche)."
+                            .into(),
+                    );
+                }
+                if !thickness_mm.is_finite() || *thickness_mm < 0.0 || *thickness_mm > 500.0 {
+                    return Err(
+                        "Regelflaeche: Wanddicke muss endlich und in [0, 500] mm liegen.".into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                distance_mm,
+            } => {
+                if *face_id == 0 && face_signature.is_none() {
+                    return Err(
+                        "Flaeche verlaengern: Keine Flaeche gewaehlt — bitte 3D-Flaeche im Viewport waehlen (kein automatischer Fallback) / No face selected."
+                            .into(),
+                    );
+                }
+                if !distance_mm.is_finite() || *distance_mm < 0.05 || *distance_mm > 5000.0 {
+                    return Err(
+                        "Flaeche verlaengern: Verlaengerung muss endlich und in [0,05, 5000] mm liegen."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                boundary_ref,
+                interior_guides_3d,
+                thickness_mm,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+            } => {
+                Self::validate_surface_profile_input(
+                    "Grenzflicken (Randkurve)",
+                    boundary_ref.as_ref(),
+                    boundary_3d,
+                )?;
+                for (idx, pt) in interior_guides_3d.iter().enumerate() {
+                    if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
+                        return Err(format!(
+                            "Grenzflicken: Innenleitpunkt #{} enthaelt nicht-endliche Koordinaten.",
+                            idx + 1
+                        ));
+                    }
+                }
+                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 || *thickness_mm > 500.0 {
+                    return Err(
+                        "Grenzflicken: Patch-Dicke muss endlich und zwischen 0,0001 und 500 mm liegen."
+                            .into(),
+                    );
+                }
+                let has_support =
+                    support_face_id.is_some_and(|id| id > 0) || support_face_signature.is_some();
+                let mode = BoundaryPatchMode::effective_for_legacy(*continuity_mode, has_support);
+                if mode.requires_support_face() && !has_support {
+                    let mode_lbl = match mode {
+                        BoundaryPatchMode::SupportedG1Tangent => "G1-Tangential",
+                        BoundaryPatchMode::SupportedG2Curvature => "G2-Kruemmungsstetig",
+                        BoundaryPatchMode::FreeC0Plate => "C0",
+                    };
+                    return Err(format!(
+                        "Grenzflicken ({mode_lbl}): Stuetzflaeche erforderlich — bitte 3D-Stuetzflaeche binden oder Modus auf 'Freie C0-Plattenflaeche' stellen / Support face required."
+                    ));
+                }
+                Ok(())
+            }
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                num_sections,
+                twist_deg,
+            } => {
+                Self::validate_surface_profile_input(
+                    "Leitkurven-Loft Start-Profil",
+                    start_profile_ref.as_ref(),
+                    start_loop_3d,
+                )?;
+                Self::validate_surface_profile_input(
+                    "Leitkurven-Loft End-Profil",
+                    end_profile_ref.as_ref(),
+                    end_loop_3d,
+                )?;
+                if Self::profiles_are_identically_bound(
+                    start_profile_ref.as_ref(),
+                    end_profile_ref.as_ref(),
+                ) {
+                    return Err(
+                        "Leitkurven-Loft: Start- und End-Profil duerfen nicht identisch sein."
+                            .into(),
+                    );
+                }
+                Self::validate_surface_guide_input(
+                    "Leitkurven-Loft Leitkurve",
+                    guide_ref.as_ref(),
+                    guide_curve_3d,
+                )?;
+                if *num_sections < 2 || *num_sections > 64 {
+                    return Err(
+                        "Leitkurven-Loft: Zwischenschnitte muessen zwischen 2 und 64 liegen."
+                            .into(),
+                    );
+                }
+                if !twist_deg.is_finite() || twist_deg.abs() > 720.0 {
+                    return Err(
+                        "Leitkurven-Loft: Torsion muss endlich und in [-720, 720] deg liegen."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::SurfaceKnit { tolerance_mm } => {
+                if !tolerance_mm.is_finite() || *tolerance_mm < 1e-6 || *tolerance_mm > 10.0 {
+                    return Err(
+                        "Flaechen-Knit: Naehtoleranz muss endlich und in [1e-6, 10.0] mm liegen."
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm,
+                plane_normal,
+            } => {
+                if !plane_origin_mm.iter().all(|v| v.is_finite())
+                    || !plane_normal.iter().all(|v| v.is_finite())
+                {
+                    return Err("Flaeche trimmen: Schnittebene enthaelt ungueltige Werte.".into());
+                }
+                let n2 = plane_normal[0] * plane_normal[0]
+                    + plane_normal[1] * plane_normal[1]
+                    + plane_normal[2] * plane_normal[2];
+                if n2 < 1e-12 {
+                    return Err("Flaeche trimmen: Normalenvektor darf nicht (0, 0, 0) sein.".into());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn clear_stale_preview_output(&mut self) {
         self.preview_mesh = None;
         self.preview_plane_frame = None;
         self.preview_heal_report = None;
+        self.preview_surface_continuity = None;
         #[cfg(test)]
         {
             self.preview_mass_props = None;
@@ -1321,6 +1901,17 @@ impl PendingFeatureCmd {
         self.preview_failure_report = None;
         self.mesh_identity = None;
         self.mesh_generation = 0;
+    }
+
+    /// Returns the live B-Rep seam continuity verification report ONLY when the preview is current
+    /// (matches active `(request_generation, current_identity)` and is never stale).
+    pub fn current_preview_surface_continuity_if_fresh(
+        &self,
+    ) -> Option<&SurfaceSeamContinuityReport> {
+        if !self.is_preview_current() {
+            return None;
+        }
+        self.preview_surface_continuity.as_ref()
     }
 
     /// Computes the immutable cryptographic [`PreviewRequestIdentity`] for the current
@@ -2141,6 +2732,7 @@ impl PendingFeatureCmd {
         };
         let out = scratch.rebuild_incremental(&mut self.rebuild_cache, 0.28);
         self.preview_heal_report = out.last_heal_report;
+        self.preview_surface_continuity = out.surface_continuity_reports.get(&fid).cloned();
         let err_diag = out
             .diagnostics
             .iter()
@@ -2237,18 +2829,13 @@ impl PendingFeatureCmd {
             FeatureKind::SheetMetal { part } => {
                 hainbuch_core::sheet_metal::validate_sheet_metal_part(part).err()
             }
-            FeatureKind::FillPatch {
-                boundary_3d,
-                thickness_mm,
-            } => {
-                if boundary_3d.len() < 3 {
-                    Some("Randkurve benoetigt mindestens 3 3D-Eckpunkte.".into())
-                } else if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
-                    Some("Patch-Dicke muss > 0,0001 mm sein.".into())
-                } else {
-                    None
-                }
-            }
+            FeatureKind::FillPatch { .. }
+            | FeatureKind::RuledSurface { .. }
+            | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::BoundaryPatchG2 { .. }
+            | FeatureKind::GuideLoft { .. }
+            | FeatureKind::SurfaceKnit { .. }
+            | FeatureKind::SurfaceTrim { .. } => self.validate_surfacing_kind().err(),
             _ => None,
         }
     }
@@ -2361,6 +2948,7 @@ impl PendingFeatureCmd {
                     harvested = true;
                     self.preview_elapsed_ms = res.elapsed_ms;
                     self.preview_heal_report = res.heal_report;
+                    self.preview_surface_continuity = res.surface_continuity;
                     self.preview_error = res.error;
                     self.preview_warning = res.warning;
                     self.preview_failure_report = res.failure_report;
@@ -2440,6 +3028,7 @@ impl PendingFeatureCmd {
         self.has_initial_preview = true;
         self.preview_stale = true;
         self.preview_plane_frame = None;
+        self.preview_surface_continuity = None;
         self.preview_failure_report = None;
         self.dispatched_generation = self.request_generation;
 
@@ -2564,20 +3153,13 @@ impl PendingFeatureCmd {
                 }
                 Ok(())
             }
-            FeatureKind::FillPatch {
-                boundary_3d,
-                thickness_mm,
-            } => {
-                if boundary_3d.len() < 3 {
-                    return Err(
-                        "Flaeche fuellen erfordert mindestens 3 3D-Eckpunkte.".into(),
-                    );
-                }
-                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
-                    return Err("Flaeche fuellen: Dicke muss > 0 mm sein.".into());
-                }
-                Ok(())
-            }
+            FeatureKind::FillPatch { .. }
+            | FeatureKind::RuledSurface { .. }
+            | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::BoundaryPatchG2 { .. }
+            | FeatureKind::GuideLoft { .. }
+            | FeatureKind::SurfaceKnit { .. }
+            | FeatureKind::SurfaceTrim { .. } => self.validate_surfacing_kind(),
             _ => Ok(()),
         }
     }
@@ -2752,53 +3334,125 @@ impl PendingFeatureCmd {
             }
             FeatureKind::FillPatch {
                 boundary_3d,
+                mut boundary_ref,
                 thickness_mm,
-            } => candidate.add_fill_patch(self.name, boundary_3d, thickness_mm),
+            } => {
+                if let Some(ref mut pref) = boundary_ref {
+                    Self::backfill_surface_profile_ref_signatures(pref, mesh_ref);
+                }
+                candidate.push_feature(
+                    self.name,
+                    FeatureKind::FillPatch {
+                        boundary_3d,
+                        boundary_ref,
+                        thickness_mm,
+                    },
+                )
+            }
             FeatureKind::SurfaceKnit { tolerance_mm } => {
                 candidate.add_surface_knit(self.name, tolerance_mm)
             }
             FeatureKind::RuledSurface {
                 loop_a_3d,
                 loop_b_3d,
+                mut profile_a_ref,
+                mut profile_b_ref,
                 thickness_mm,
-            } => candidate.add_ruled_surface(self.name, loop_a_3d, loop_b_3d, thickness_mm),
+            } => {
+                if let Some(ref mut pa) = profile_a_ref {
+                    Self::backfill_surface_profile_ref_signatures(pa, mesh_ref);
+                }
+                if let Some(ref mut pb) = profile_b_ref {
+                    Self::backfill_surface_profile_ref_signatures(pb, mesh_ref);
+                }
+                candidate.push_feature(
+                    self.name,
+                    FeatureKind::RuledSurface {
+                        loop_a_3d,
+                        loop_b_3d,
+                        profile_a_ref,
+                        profile_b_ref,
+                        thickness_mm,
+                    },
+                )
+            }
             FeatureKind::SurfaceTrim {
                 plane_origin_mm,
                 plane_normal,
             } => candidate.add_surface_trim(self.name, plane_origin_mm, plane_normal),
             FeatureKind::SurfaceExtend {
                 face_id,
-                face_signature,
+                mut face_signature,
                 distance_mm,
-            } => candidate.add_surface_extend(self.name, face_id, face_signature, distance_mm),
+            } => {
+                if face_signature.is_none() && face_id > 0 {
+                    face_signature = Self::find_face_signature(mesh_ref, face_id);
+                }
+                candidate.add_surface_extend(self.name, face_id, face_signature, distance_mm)
+            }
             FeatureKind::BoundaryPatchG2 {
                 boundary_3d,
+                mut boundary_ref,
                 interior_guides_3d,
                 thickness_mm,
                 support_face_id,
-            } => candidate.push_feature(
-                self.name,
-                FeatureKind::BoundaryPatchG2 {
-                    boundary_3d,
-                    interior_guides_3d,
-                    thickness_mm,
-                    support_face_id,
-                },
-            ),
+                mut support_face_signature,
+                continuity_mode,
+            } => {
+                if let Some(ref mut pref) = boundary_ref {
+                    Self::backfill_surface_profile_ref_signatures(pref, mesh_ref);
+                }
+                if support_face_signature.is_none() {
+                    if let Some(sfid) = support_face_id.filter(|&id| id > 0) {
+                        support_face_signature = Self::find_face_signature(mesh_ref, sfid);
+                    }
+                }
+                candidate.push_feature(
+                    self.name,
+                    FeatureKind::BoundaryPatchG2 {
+                        boundary_3d,
+                        boundary_ref,
+                        interior_guides_3d,
+                        thickness_mm,
+                        support_face_id,
+                        support_face_signature,
+                        continuity_mode,
+                    },
+                )
+            }
             FeatureKind::GuideLoft {
                 start_loop_3d,
                 end_loop_3d,
                 guide_curve_3d,
+                mut start_profile_ref,
+                mut end_profile_ref,
+                mut guide_ref,
                 num_sections,
                 twist_deg,
-            } => candidate.add_guide_loft(
-                self.name,
-                start_loop_3d,
-                end_loop_3d,
-                guide_curve_3d,
-                num_sections,
-                twist_deg,
-            ),
+            } => {
+                if let Some(ref mut pa) = start_profile_ref {
+                    Self::backfill_surface_profile_ref_signatures(pa, mesh_ref);
+                }
+                if let Some(ref mut pb) = end_profile_ref {
+                    Self::backfill_surface_profile_ref_signatures(pb, mesh_ref);
+                }
+                if let Some(ref mut gref) = guide_ref {
+                    Self::backfill_surface_guide_ref_signatures(gref, mesh_ref);
+                }
+                candidate.push_feature(
+                    self.name,
+                    FeatureKind::GuideLoft {
+                        start_loop_3d,
+                        end_loop_3d,
+                        guide_curve_3d,
+                        start_profile_ref,
+                        end_profile_ref,
+                        guide_ref,
+                        num_sections,
+                        twist_deg,
+                    },
+                )
+            }
             FeatureKind::CurveDrivenPattern {
                 curve_3d,
                 count,
@@ -3354,9 +4008,52 @@ mod tests {
         assert!(th_ctrl.solid.is_some());
         assert!(th_ctrl.mass_props.volume_mm3 > 100.0);
 
-        // 4. FillPatch on a 3D boundary loop
-        let mut fp_ctrl = DocumentController::new(PartDocument::empty("V5FillPatch"));
+        // 4. FillPatch: empty start MUST fail closed (zero hardcoded rectangle); real asymmetric 2D sketch succeeds!
+        let mut fp_doc = PartDocument::empty("V5FillPatch");
+        let mut fp_sk = hainbuch_sketch::Sketch2D::new();
+        let fp_p0 = fp_sk.add_point(12.0, -4.0, true);
+        let fp_p1 = fp_sk.add_point(58.0, -7.0, true);
+        let fp_p2 = fp_sk.add_point(50.0, 29.0, true);
+        let fp_p3 = fp_sk.add_point(8.0, 21.0, true);
+        fp_sk.add_line(fp_p0, fp_p1, false);
+        fp_sk.add_line(fp_p1, fp_p2, false);
+        fp_sk.add_line(fp_p2, fp_p3, false);
+        fp_sk.add_line(fp_p3, fp_p0, false);
+        let fp_sk_id = fp_doc.push_feature(
+            "AsymFillSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: fp_sk,
+            },
+        );
+        let mut fp_ctrl = DocumentController::new(fp_doc);
+        let mut fp_empty = PendingFeatureCmd::start(PendingFeatureType::FillPatch, None, &[], &[]);
+        assert!(
+            fp_empty.validate_before_commit().is_err(),
+            "empty FillPatch must fail closed without hardcoded default rectangle"
+        );
+        fp_empty.update_preview_if_needed(&fp_ctrl.doc, &fp_ctrl.resolved_planes, None, None);
+        assert!(fp_empty.preview_error.is_some());
+        assert!(fp_empty.preview_mesh.is_none());
+        assert!(fp_empty.commit(&mut fp_ctrl).is_err());
+        assert!(!fp_ctrl.undo.can_undo());
+
         let mut fp_cmd = PendingFeatureCmd::start(PendingFeatureType::FillPatch, None, &[], &[]);
+        if let FeatureKind::FillPatch {
+            ref mut boundary_ref,
+            ref mut thickness_mm,
+            ..
+        } = fp_cmd.kind
+        {
+            *boundary_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: fp_sk_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *thickness_mm = 4.0;
+        }
+        fp_cmd.mark_dirty();
         fp_cmd.update_preview_if_needed(&fp_ctrl.doc, &fp_ctrl.resolved_planes, None, None);
         assert!(
             fp_cmd.preview_error.is_none(),
@@ -3370,13 +4067,83 @@ mod tests {
             FeatureKind::FillPatch { .. }
         ));
         assert!(fp_ctrl.solid.is_some());
-        assert!(fp_ctrl.mass_props.volume_mm3 > 100.0);
+        // Asymmetric quad area ~1332.5 mm^2 * 4.0 mm ~ 5330 mm^3 (NOT hardcoded 50x30x3 = 4500 mm^3!)
+        assert!(
+            fp_ctrl.mass_props.volume_mm3 > 4_800.0 && fp_ctrl.mass_props.volume_mm3 < 6_000.0,
+            "FillPatch volume must match real asymmetric sketch, got {}",
+            fp_ctrl.mass_props.volume_mm3
+        );
 
-        // 5. RuledSurface + SurfaceKnit pending command preview & commit
-        let mut rl_ctrl = DocumentController::new(PartDocument::empty("V81RuledKnit"));
+        // 5. RuledSurface + SurfaceKnit: empty start MUST fail closed; two real asymmetric 2D sketches succeed!
+        let mut rl_doc = PartDocument::empty("V81RuledKnit");
+        let mut sk_a = hainbuch_sketch::Sketch2D::new();
+        let a0 = sk_a.add_point(5.0, -10.0, true);
+        let a1 = sk_a.add_point(65.0, -14.0, true);
+        let a2 = sk_a.add_point(58.0, 26.0, true);
+        let a3 = sk_a.add_point(10.0, 22.0, true);
+        sk_a.add_line(a0, a1, false);
+        sk_a.add_line(a1, a2, false);
+        sk_a.add_line(a2, a3, false);
+        sk_a.add_line(a3, a0, false);
+        let sk_a_id = rl_doc.push_feature(
+            "RuledProfilA",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_a,
+            },
+        );
+        let mut sk_b = hainbuch_sketch::Sketch2D::new();
+        let b0 = sk_b.add_point(18.0, -5.0, true);
+        let b1 = sk_b.add_point(52.0, -8.0, true);
+        let b2 = sk_b.add_point(48.0, 18.0, true);
+        let b3 = sk_b.add_point(20.0, 15.0, true);
+        sk_b.add_line(b0, b1, false);
+        sk_b.add_line(b1, b2, false);
+        sk_b.add_line(b2, b3, false);
+        sk_b.add_line(b3, b0, false);
+        let sk_b_id = rl_doc.push_feature(
+            "RuledProfilB",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 35.0),
+                plane_feature_id: None,
+                sketch: sk_b,
+            },
+        );
+        let mut rl_ctrl = DocumentController::new(rl_doc);
+        let mut rl_empty =
+            PendingFeatureCmd::start(PendingFeatureType::RuledSurface, None, &[], &[]);
+        assert!(rl_empty.validate_before_commit().is_err());
+        rl_empty.update_preview_if_needed(&rl_ctrl.doc, &rl_ctrl.resolved_planes, None, None);
+        assert!(rl_empty.preview_error.is_some());
+        assert!(rl_empty.preview_mesh.is_none());
+        assert!(rl_empty.commit(&mut rl_ctrl).is_err());
+
         let mut rl_cmd = PendingFeatureCmd::start(PendingFeatureType::RuledSurface, None, &[], &[]);
+        if let FeatureKind::RuledSurface {
+            ref mut profile_a_ref,
+            ref mut profile_b_ref,
+            ..
+        } = rl_cmd.kind
+        {
+            *profile_a_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_a_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *profile_b_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_b_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+        }
+        rl_cmd.mark_dirty();
         rl_cmd.update_preview_if_needed(&rl_ctrl.doc, &rl_ctrl.resolved_planes, None, None);
-        assert!(rl_cmd.preview_error.is_none());
+        assert!(
+            rl_cmd.preview_error.is_none(),
+            "RuledSurface preview error: {:?}",
+            rl_cmd.preview_error
+        );
         assert!(rl_cmd.preview_mesh.is_some());
         let rl_fid = rl_cmd.commit(&mut rl_ctrl).expect("commit RuledSurface");
         assert!(matches!(
@@ -3397,7 +4164,11 @@ mod tests {
             FeatureKind::SurfaceKnit { .. }
         ));
         assert!(rl_ctrl.solid.is_some());
-        assert!(rl_ctrl.mass_props.volume_mm3 > 38_000.0);
+        assert!(
+            rl_ctrl.mass_props.volume_mm3 > 30_000.0,
+            "Asymmetric RuledSurface + Knit volume expected > 30000 mm^3, got {}",
+            rl_ctrl.mass_props.volume_mm3
+        );
     }
 
     #[test]
@@ -4335,6 +5106,7 @@ mod tests {
                 warning: Some("stale warning from A".into()),
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         assert!(cmd.poll_or_dispatch_async_preview_at(
@@ -4566,6 +5338,7 @@ mod tests {
                 warning: Some("stale R1 warning".into()),
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         assert!(cmd2.poll_or_dispatch_async_preview_with_tnp_at(
@@ -4651,6 +5424,7 @@ mod tests {
                 warning: None,
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         assert!(!cancel_cmd.poll_or_dispatch_async_preview_at(
@@ -4724,6 +5498,7 @@ mod tests {
                 warning: None,
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         assert!(switch_cmd.poll_or_dispatch_async_preview_at(
@@ -4839,6 +5614,7 @@ mod tests {
                 warning: None,
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         assert!(undo_cmd.poll_or_dispatch_async_preview_with_tnp_at(
@@ -4924,6 +5700,7 @@ mod tests {
                 warning: None,
                 failure_report: None,
                 heal_report: None,
+                surface_continuity: None,
                 elapsed_ms: 1.0,
             });
         let _ = mismatch_cmd.poll_or_dispatch_async_preview_at(
@@ -5380,5 +6157,417 @@ mod tests {
         assert_eq!(cmd.mesh_generation(), cmd.request_generation());
         let vol = cmd.preview_mass_props.expect("sync mass props").volume_mm3;
         assert!((vol - 40.0 * 20.0 * 25.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn surfacing_commands_start_empty_fail_closed_and_preselect_unambiguously() {
+        let (mut ctrl, _sk_id) = make_40x20x20_box_ctrl("SurfacingEmptyFailClosed");
+        let orig_feat_count = ctrl.doc.features.len();
+        let orig_undo = ctrl.undo_labels.len();
+
+        for cmd_ty in [
+            PendingFeatureType::FillPatch,
+            PendingFeatureType::RuledSurface,
+            PendingFeatureType::SurfaceExtend,
+            PendingFeatureType::BoundaryPatchG2,
+            PendingFeatureType::GuideLoft,
+        ] {
+            let mut cmd =
+                PendingFeatureCmd::start_with_mesh(cmd_ty, None, &[], &[], Some(&ctrl.mesh));
+            match &cmd.kind {
+                FeatureKind::FillPatch {
+                    boundary_3d,
+                    boundary_ref,
+                    ..
+                } => {
+                    assert!(boundary_3d.is_empty());
+                    assert!(boundary_ref.is_none());
+                }
+                FeatureKind::RuledSurface {
+                    loop_a_3d,
+                    loop_b_3d,
+                    profile_a_ref,
+                    profile_b_ref,
+                    ..
+                } => {
+                    assert!(loop_a_3d.is_empty());
+                    assert!(loop_b_3d.is_empty());
+                    assert!(profile_a_ref.is_none());
+                    assert!(profile_b_ref.is_none());
+                }
+                FeatureKind::SurfaceExtend {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    assert_eq!(
+                        *face_id, 0,
+                        "SurfaceExtend must NEVER default to face 1 when no face is selected"
+                    );
+                    assert!(face_signature.is_none());
+                }
+                FeatureKind::BoundaryPatchG2 {
+                    boundary_3d,
+                    boundary_ref,
+                    interior_guides_3d,
+                    support_face_id,
+                    support_face_signature,
+                    continuity_mode,
+                    ..
+                } => {
+                    assert!(boundary_3d.is_empty());
+                    assert!(boundary_ref.is_none());
+                    assert!(interior_guides_3d.is_empty());
+                    assert!(support_face_id.is_none());
+                    assert!(support_face_signature.is_none());
+                    assert_eq!(*continuity_mode, Some(BoundaryPatchMode::FreeC0Plate));
+                }
+                FeatureKind::GuideLoft {
+                    start_loop_3d,
+                    end_loop_3d,
+                    guide_curve_3d,
+                    start_profile_ref,
+                    end_profile_ref,
+                    guide_ref,
+                    ..
+                } => {
+                    assert!(start_loop_3d.is_empty());
+                    assert!(end_loop_3d.is_empty());
+                    assert!(guide_curve_3d.is_empty());
+                    assert!(start_profile_ref.is_none());
+                    assert!(end_profile_ref.is_none());
+                    assert!(guide_ref.is_none());
+                }
+                other => panic!("unexpected surfacing variant: {other:?}"),
+            }
+            assert!(
+                cmd.validate_before_commit().is_err(),
+                "{cmd_ty:?} must fail closed before commit when unconfigured"
+            );
+            cmd.update_preview_if_needed(
+                &ctrl.doc,
+                &ctrl.resolved_planes,
+                ctrl.solid.as_ref(),
+                Some(&ctrl.mesh),
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "{cmd_ty:?} must surface instant preview error when unconfigured"
+            );
+            assert!(cmd.preview_mesh.is_none());
+            assert!(cmd.preview_surface_continuity.is_none());
+            assert!(
+                cmd.commit(&mut ctrl).is_err(),
+                "{cmd_ty:?} commit must fail closed with 0 Undo"
+            );
+            assert_eq!(ctrl.doc.features.len(), orig_feat_count);
+            assert_eq!(ctrl.undo_labels.len(), orig_undo);
+        }
+
+        // Pre-selecting 1 face before starting BoundaryPatchG2 binds support_face_id + signature + SupportedG1Tangent
+        // WITHOUT fabricating a fake rectangle!
+        let first_face_id = ctrl.mesh.faces[0].id;
+        let pre_bp = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::BoundaryPatchG2,
+            None,
+            &[],
+            &[first_face_id],
+            Some(&ctrl.mesh),
+        );
+        match &pre_bp.kind {
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                ..
+            } => {
+                assert!(boundary_3d.is_empty());
+                assert!(boundary_ref.is_none());
+                assert_eq!(*support_face_id, Some(first_face_id));
+                assert!(support_face_signature.is_some());
+                assert_eq!(
+                    *continuity_mode,
+                    Some(BoundaryPatchMode::SupportedG1Tangent)
+                );
+            }
+            other => panic!("expected BoundaryPatchG2, got {other:?}"),
+        }
+        assert!(
+            pre_bp.validate_before_commit().is_err(),
+            "BoundaryPatchG2 with support face but no boundary must still fail closed"
+        );
+
+        // SupportedG1Tangent / SupportedG2Curvature with valid boundary but NO support face must fail closed
+        for mode in [
+            BoundaryPatchMode::SupportedG1Tangent,
+            BoundaryPatchMode::SupportedG2Curvature,
+        ] {
+            let mut missing_sf =
+                PendingFeatureCmd::start(PendingFeatureType::BoundaryPatchG2, None, &[], &[]);
+            if let FeatureKind::BoundaryPatchG2 {
+                ref mut boundary_ref,
+                ref mut continuity_mode,
+                ..
+            } = missing_sf.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: vec![[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [15.0, 0.0, 25.0]],
+                    flip_orientation: false,
+                });
+                *continuity_mode = Some(mode);
+            }
+            assert!(
+                missing_sf.validate_before_commit().is_err(),
+                "{mode:?} without support face must fail closed"
+            );
+        }
+
+        // Degenerate/collinear and NaN ManualPoints3D must fail closed
+        let mut degen_fp = PendingFeatureCmd::start(PendingFeatureType::FillPatch, None, &[], &[]);
+        if let FeatureKind::FillPatch {
+            ref mut boundary_ref,
+            ..
+        } = degen_fp.kind
+        {
+            *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                points_3d: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                flip_orientation: false,
+            });
+        }
+        assert!(degen_fp.validate_before_commit().is_err());
+    }
+
+    #[test]
+    fn surfacing_asymmetric_guide_loft_and_boundary_patch_continuity_preview_identity() {
+        use hainbuch_core::SeamContinuityLevel;
+
+        let mut doc = PartDocument::empty("SurfacingAsymmetricCycle18");
+        let mut sk_start = hainbuch_sketch::Sketch2D::new();
+        let s0 = sk_start.add_point(10.0, -6.0, true);
+        let s1 = sk_start.add_point(56.0, -10.0, true);
+        let s2 = sk_start.add_point(48.0, 24.0, true);
+        let s3 = sk_start.add_point(14.0, 18.0, true);
+        sk_start.add_line(s0, s1, false);
+        sk_start.add_line(s1, s2, false);
+        sk_start.add_line(s2, s3, false);
+        sk_start.add_line(s3, s0, false);
+        let sk_start_id = doc.push_feature(
+            "AsymStart",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_start,
+            },
+        );
+
+        let mut sk_end = hainbuch_sketch::Sketch2D::new();
+        let e0 = sk_end.add_point(16.0, -2.0, true);
+        let e1 = sk_end.add_point(44.0, -4.0, true);
+        let e2 = sk_end.add_point(40.0, 16.0, true);
+        let e3 = sk_end.add_point(18.0, 12.0, true);
+        sk_end.add_line(e0, e1, false);
+        sk_end.add_line(e1, e2, false);
+        sk_end.add_line(e2, e3, false);
+        sk_end.add_line(e3, e0, false);
+        let sk_end_id = doc.push_feature(
+            "AsymEnd",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_end,
+            },
+        );
+
+        let mut sk3d = Sketch3D::new();
+        let _ = sk3d.add_spline(
+            &[[32.0, 0.0, 5.0], [46.0, 28.0, 11.0], [36.0, 60.0, 1.0]],
+            false,
+            false,
+        );
+        let guide_id = doc.push_feature("AsymGuide3D", FeatureKind::Sketch3D { sketch: sk3d });
+
+        // 1. GuideLoft with asymmetric 2D profiles + 3D guide curve succeeds and reflects real geometry
+        let mut loft_ctrl = DocumentController::new(doc.clone());
+        let mut loft_cmd = PendingFeatureCmd::start(PendingFeatureType::GuideLoft, None, &[], &[]);
+        if let FeatureKind::GuideLoft {
+            ref mut start_profile_ref,
+            ref mut end_profile_ref,
+            ref mut guide_ref,
+            ..
+        } = loft_cmd.kind
+        {
+            *start_profile_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_start_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *end_profile_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_end_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *guide_ref = Some(SurfaceGuideRef::SketchCurve {
+                sketch_id: guide_id,
+                entity_index: 0,
+                flip_orientation: false,
+            });
+        }
+        loft_cmd.mark_dirty();
+        loft_cmd.update_preview_if_needed(&loft_ctrl.doc, &loft_ctrl.resolved_planes, None, None);
+        assert!(
+            loft_cmd.preview_error.is_none(),
+            "GuideLoft preview error: {:?}",
+            loft_cmd.preview_error
+        );
+        assert!(loft_cmd.preview_mesh.is_some());
+        let loft_preview_vol = loft_cmd
+            .preview_mass_props
+            .expect("GuideLoft preview mass props")
+            .volume_mm3;
+        let loft_fid = loft_cmd.commit(&mut loft_ctrl).expect("commit GuideLoft");
+        assert!(matches!(
+            loft_ctrl.doc.feature(loft_fid).unwrap().kind,
+            FeatureKind::GuideLoft { .. }
+        ));
+        assert!(loft_ctrl.mass_props.volume_mm3 > 10_000.0);
+        assert!(
+            (loft_preview_vol - loft_ctrl.mass_props.volume_mm3).abs() < 1.0,
+            "GuideLoft preview volume ({loft_preview_vol:.3}) must match committed ({:.3})",
+            loft_ctrl.mass_props.volume_mm3
+        );
+        // Verify real asymmetric X offset along user guide rail (min X >= 5.0 mm, max X >= 55.0 mm;
+        // NEVER hardcoded [-25..25] rectangle or [0..18] default guide!)
+        assert!(
+            loft_ctrl.mass_props.bbox_min[0] > 5.0 && loft_ctrl.mass_props.bbox_max[0] > 55.0,
+            "GuideLoft bbox X must reflect user asymmetric profile + guide, got [{}, {}]",
+            loft_ctrl.mass_props.bbox_min[0],
+            loft_ctrl.mass_props.bbox_max[0]
+        );
+
+        // 2. BoundaryPatchG2 in FreeC0Plate mode: honest G0 continuity report (NEVER G2!),
+        // PreviewRequestIdentity changes on field mutations, and mark_dirty clears continuity immediately!
+        let bp_ctrl = DocumentController::new(doc);
+        let mut bp_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::BoundaryPatchG2, None, &[], &[]);
+        if let FeatureKind::BoundaryPatchG2 {
+            ref mut boundary_ref,
+            ref mut continuity_mode,
+            ref mut thickness_mm,
+            ..
+        } = bp_cmd.kind
+        {
+            *boundary_ref = Some(SurfaceProfileRef::SketchProfile {
+                sketch_id: sk_start_id,
+                profile_index: 0,
+                flip_orientation: false,
+            });
+            *continuity_mode = Some(BoundaryPatchMode::FreeC0Plate);
+            *thickness_mm = 3.5;
+        }
+        let id_before_flip =
+            bp_cmd.compute_preview_request_identity(&bp_ctrl.doc, &[], None, None, None);
+        let t0 = Instant::now();
+        assert!(!bp_cmd.update_preview_if_needed_at(&bp_ctrl.doc, &[], None, None, t0));
+        assert!(
+            bp_cmd.preview_error.is_none(),
+            "FreeC0Plate preview error: {:?}",
+            bp_cmd.preview_error
+        );
+        assert!(bp_cmd.is_preview_current());
+        let rep = bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .expect("FreeC0Plate must populate fresh SurfaceSeamContinuityReport");
+        assert_eq!(rep.requested_continuity, SeamContinuityLevel::G0Position);
+        assert_eq!(rep.achieved_continuity, SeamContinuityLevel::G0Position);
+        assert!(rep.meets_requested);
+        assert!(rep.max_curvature_diff_inv_mm.is_none());
+
+        // Flip orientation -> PreviewRequestIdentity MUST change and mark_dirty MUST clear continuity!
+        if let FeatureKind::BoundaryPatchG2 {
+            boundary_ref: Some(ref mut pref),
+            ..
+        } = bp_cmd.kind
+        {
+            *pref.flip_orientation_mut() = true;
+        }
+        let id_after_flip =
+            bp_cmd.compute_preview_request_identity(&bp_ctrl.doc, &[], None, None, None);
+        assert_ne!(
+            id_before_flip.feature_kind_sha256, id_after_flip.feature_kind_sha256,
+            "flip_orientation mutation must change PreviewRequestIdentity"
+        );
+        bp_cmd.mark_dirty();
+        assert!(bp_cmd.preview_surface_continuity.is_none());
+        assert!(bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .is_none());
+
+        // Async preview also harvests SurfaceSeamContinuityReport cleanly
+        run_async_preview_to_completion_deterministic(
+            &mut bp_cmd,
+            &bp_ctrl.doc,
+            &bp_ctrl.resolved_planes,
+            None,
+            None,
+            None,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(bp_cmd.is_preview_current());
+        let async_gen = bp_cmd.mesh_generation();
+        let async_id = bp_cmd
+            .mesh_identity()
+            .expect("async BoundaryPatchG2 identity")
+            .clone();
+        let async_rep = bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .expect("async BoundaryPatchG2 preview must harvest SurfaceSeamContinuityReport")
+            .clone();
+        assert_eq!(
+            async_rep.requested_continuity,
+            SeamContinuityLevel::G0Position
+        );
+        assert_eq!(
+            async_rep.achieved_continuity,
+            SeamContinuityLevel::G0Position
+        );
+
+        // cancel_preview clears continuity report immediately and rejects late stale report fail-closed
+        bp_cmd.cancel_preview();
+        assert!(bp_cmd.preview_surface_continuity.is_none());
+        assert!(bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .is_none());
+        bp_cmd
+            .ensure_async_worker_for_test()
+            .inject_completed_result_for_test(crate::commands::preview_worker::PreviewJobResult {
+                generation: async_gen,
+                identity: async_id,
+                mesh: Some(Arc::new(RenderMesh::default())),
+                mass_props: None,
+                brep_sha256: None,
+                tnp_registry: None,
+                error: None,
+                warning: None,
+                failure_report: None,
+                heal_report: None,
+                surface_continuity: Some(async_rep),
+                elapsed_ms: 1.0,
+            });
+        let _ = bp_cmd.poll_or_dispatch_async_preview_at(
+            &bp_ctrl.doc,
+            &[],
+            None,
+            None,
+            t0 + Duration::from_millis(140),
+        );
+        assert!(
+            bp_cmd.preview_surface_continuity.is_none(),
+            "late cancelled SurfaceSeamContinuityReport must NEVER resurface"
+        );
+        assert!(bp_cmd
+            .current_preview_surface_continuity_if_fresh()
+            .is_none());
     }
 }

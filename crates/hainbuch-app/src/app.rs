@@ -4961,6 +4961,109 @@ impl HainbuchCadApp {
         }
     }
 
+    /// Returns the effective 3D viewport display mode, non-destructively promoting to
+    /// [`DisplayMode::ZebraStripes`] when the active surfacing command's visual-only Zebra /
+    /// Curvature Comb diagnostic toggle is enabled (never mutates geometry or claims continuity proof).
+    pub(crate) fn effective_viewport_display_mode(&self) -> DisplayMode {
+        let zebra_toggle = self
+            .pending_cmd
+            .as_ref()
+            .is_some_and(|c| c.show_surface_zebra_diagnostic);
+        if zebra_toggle
+            && !matches!(
+                self.display_mode,
+                DisplayMode::ZebraStripes | DisplayMode::CurvatureAnalysis
+            )
+        {
+            DisplayMode::ZebraStripes
+        } else {
+            self.display_mode
+        }
+    }
+
+    /// Renders a strictly visual-only Zebra / Curvature Comb diagnostic HUD overlay in the 3D
+    /// viewport whenever the surfacing visual diagnostic toggle OR Zebra/Curvature display mode is
+    /// active. Never modifies geometry and explicitly marks the overlay as visual-only (*„nur
+    /// visuelle Diagnose, kein Nachweis“*).
+    pub(crate) fn draw_surface_visual_diagnostic_hud(&self, ctx: &egui::Context, rect: Rect) {
+        let zebra_toggle = self
+            .pending_cmd
+            .as_ref()
+            .is_some_and(|c| c.show_surface_zebra_diagnostic);
+        let eff_mode = self.effective_viewport_display_mode();
+        if !zebra_toggle
+            && !matches!(
+                eff_mode,
+                DisplayMode::ZebraStripes | DisplayMode::CurvatureAnalysis
+            )
+        {
+            return;
+        }
+        let title = match eff_mode {
+            DisplayMode::CurvatureAnalysis => {
+                "Kruemmungskamm / Kruemmungsanalyse — nur visuelle Diagnose, kein Nachweis"
+            }
+            _ => "Zebra / Kruemmungskamm — nur visuelle Diagnose, kein Nachweis",
+        };
+        let continuity_opt = self
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.current_preview_surface_continuity_if_fresh());
+        let hud_y = if self.visual_diff.is_some() {
+            (rect.bottom() - 156.0).max(rect.top() + 56.0)
+        } else {
+            (rect.bottom() - 88.0).max(rect.top() + 56.0)
+        };
+        egui::Area::new(egui::Id::new("surface_visual_diagnostic_hud_c18"))
+            .fixed_pos(Pos2::new(rect.left() + 12.0, hud_y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 242))
+                    .stroke(Stroke::new(1.2_f32, CAD_AMBER))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .strong()
+                                .size(11.5)
+                                .color(CAD_NAVY),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Reine Shader-/Vorschau-Diagnose — veraendert keine B-Rep-Geometrie und ersetzt keinen numerischen G0/G1/G2-Nahtnachweis.",
+                            )
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        if let Some(rep) = continuity_opt {
+                            let angle_txt = rep
+                                .max_normal_angle_deg
+                                .map(|a| format!("{a:.3} deg"))
+                                .unwrap_or_else(|| "n/a".to_string());
+                            let status_col = if rep.meets_requested {
+                                CAD_GREEN
+                            } else {
+                                HAINBUCH_RED
+                            };
+                            ui.colored_label(
+                                status_col,
+                                egui::RichText::new(format!(
+                                    "Numerische B-Rep-Stichprobe: Soll {} / Ist {} | Naehte {}/{} | Spalt {:.4} mm | Winkel {}",
+                                    rep.requested_continuity.label_short(),
+                                    rep.achieved_continuity.label_short(),
+                                    rep.qualified_seam_count,
+                                    rep.total_boundary_edge_count,
+                                    rep.max_position_gap_mm,
+                                    angle_txt,
+                                ))
+                                .small(),
+                            );
+                        }
+                    });
+            });
+    }
+
     /// Returns the 3D ghost preview mesh ONLY when the active `PendingFeatureCmd` preview is
     /// strictly fresh for the live document/B-Rep/TNP identity (`current_preview_mesh_if_fresh`).
     /// Stale, debouncing, computing, cancelled, or error previews NEVER return a ghost mesh.
@@ -5713,6 +5816,7 @@ impl HainbuchCadApp {
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
+                let _ = self.sync_linked_assembly_and_motion_if_affected();
                 self.bump_design_table_generation_and_cancel_if_active(
                     "Hintergrund-Design-Table-Validierung wegen Feature-Aenderung abgebrochen.",
                 );
@@ -8562,7 +8666,7 @@ impl HainbuchCadApp {
                     instanced_batches: diff_batches,
                     instanced_revision: diff_instanced_rev,
                     cap_color: self.section.cap_color,
-                    display_mode: self.display_mode,
+                    display_mode: self.effective_viewport_display_mode(),
                     show_mesh_wireframe: self.show_mesh_wireframe,
                     show_grid: self.show_grid,
                     show_planes: render_planes,
@@ -8584,6 +8688,9 @@ impl HainbuchCadApp {
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+
+                // Strictly visual-only Zebra / Curvature Comb viewport diagnostic readout
+                self.draw_surface_visual_diagnostic_hud(ctx, rect);
 
                 // Floating Visual 3D Revision Diff HUD (Added=Green, Removed=Red, Unchanged=Gray)
                 let mut close_visual_diff = false;
@@ -11894,6 +12001,7 @@ impl eframe::App for HainbuchCadApp {
         );
         if current_watermark != self.last_fem_sync_watermark {
             self.sync_fem_and_evidence_freshness();
+            let _ = self.sync_linked_assembly_and_motion_if_affected();
         } else if self.in_flight_evidence_job.is_some() || self.in_flight_workholding_job.is_some()
         {
             self.sync_optimize_freshness();
@@ -22226,5 +22334,2009 @@ DN140_B,140,22,Aluminum6061
         assert_eq!(app.ctrl.undo_labels.len(), before_bad_undo);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // =========================================================================
+    // Cycle 18 Priority 4 — Integrated Headless Multi-Frame `egui::Context::run`
+    // Manual Surfacing Workflow E2E, Continuity Proof, Barrier Races & Telemetry
+    // (ZERO AI/MCP, ZERO hardcoded default surfaces!)
+    // =========================================================================
+
+    fn c18_add_closed_polygon(sk: &mut Sketch2D, pts: &[[f64; 2]]) {
+        let mut pids = Vec::with_capacity(pts.len());
+        for &[x, y] in pts {
+            pids.push(sk.add_point(x, y, false));
+        }
+        for i in 0..pids.len() {
+            sk.add_line(pids[i], pids[(i + 1) % pids.len()], false);
+        }
+    }
+
+    fn c18_raw_input_large() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1440.0, 1400.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn c18_click_raw_input_large(pos: Pos2) -> egui::RawInput {
+        let mut raw = c18_raw_input_large();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn c18_run_surface_ui_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut tree_act = FeatureTreeAction::None;
+        let mut prop_act = PropertyAction::None;
+        let out = ctx.run(raw, |ctx| {
+            app.handle_shortcuts(ctx);
+            app.show_status_bar(ctx);
+            app.show_project_open_notice_banner(ctx);
+            app.show_invalid_sketch_banner(ctx);
+            let mgr_out = draw_left_manager_panel(
+                ctx,
+                &mut app.ctrl,
+                &mut app.panels,
+                &mut app.tree_state,
+                &mut app.pending_cmd,
+                &app.selection,
+                &mut app.section,
+                &mut app.config_state,
+                &mut app.dimxpert,
+            );
+            tree_act = mgr_out.tree_action;
+            prop_act = mgr_out.prop_action;
+            let vp_rect =
+                egui::Rect::from_min_max(Pos2::new(320.0, 40.0), Pos2::new(1420.0, 1360.0));
+            app.draw_surface_visual_diagnostic_hud(ctx, vp_rect);
+        });
+        app.handle_tree_action(tree_act);
+        app.handle_property_action(ctx, prop_act);
+        let effective_geom_stale =
+            app.ctrl.geometry_stale || app.active_invalid_sketch_gate_reason().is_some();
+        let current_watermark = (
+            app.ctrl.mesh_revision,
+            app.ctrl.doc.material,
+            effective_geom_stale,
+        );
+        if current_watermark != app.last_fem_sync_watermark {
+            app.sync_fem_and_evidence_freshness();
+            let _ = app.sync_linked_assembly_and_motion_if_affected();
+        }
+        out
+    }
+
+    fn c18_find_nth_text_rect_containing(
+        out: &egui::FullOutput,
+        needle: &str,
+        occurrence: usize,
+    ) -> egui::Rect {
+        let texts = collect_painted_texts(out);
+        let matches: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(t, _)| t.contains(needle))
+            .map(|(_, r)| *r)
+            .collect();
+        *matches.get(occurrence).unwrap_or_else(|| {
+            let all: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+            panic!("occurrence #{occurrence} of '{needle}' not found in painted texts: {all:?}")
+        })
+    }
+
+    fn c18_click_combobox_and_select(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        combo_text: &str,
+        combo_occurrence: usize,
+        option_needle: &str,
+    ) {
+        let out0 = c18_run_surface_ui_frame(ctx, app, c18_raw_input_large());
+        let cb_rect = c18_find_nth_text_rect_containing(&out0, combo_text, combo_occurrence);
+        let out1 = c18_run_surface_ui_frame(ctx, app, c18_click_raw_input_large(cb_rect.center()));
+        let popup_out = if c18_all_texts(&out1)
+            .iter()
+            .any(|t| t.contains(option_needle))
+        {
+            out1
+        } else {
+            c18_run_surface_ui_frame(ctx, app, c18_raw_input_large())
+        };
+        let opt_rect = c18_find_nth_text_rect_containing(&popup_out, option_needle, 0);
+        let _ = c18_run_surface_ui_frame(ctx, app, c18_click_raw_input_large(opt_rect.center()));
+    }
+
+    fn c18_all_texts(out: &egui::FullOutput) -> Vec<String> {
+        collect_painted_texts(out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Deterministically submits and settles an async preview for the active `pending_cmd`
+    /// without `thread::sleep`, returning the UI-thread submit duration in milliseconds.
+    fn c18_settle_pending_async_preview(app: &mut HainbuchCadApp) -> f64 {
+        let cmd = app.pending_cmd.as_mut().expect("active pending_cmd");
+        let t0 = std::time::Instant::now();
+        // First call observes debounce / registers timestamp; second call past 60ms window dispatches
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &app.ctrl.doc,
+            &app.ctrl.resolved_planes,
+            app.ctrl.solid.as_ref(),
+            Some(&app.ctrl.mesh),
+            Some(&app.ctrl.tnp_registry),
+            t0,
+        );
+        let t_sub = std::time::Instant::now();
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &app.ctrl.doc,
+            &app.ctrl.resolved_planes,
+            app.ctrl.solid.as_ref(),
+            Some(&app.ctrl.mesh),
+            Some(&app.ctrl.tnp_registry),
+            t0 + std::time::Duration::from_millis(80),
+        );
+        let submit_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
+        let target_gen = cmd.ensure_async_worker_for_test().latest_generation();
+        if target_gen > 0 {
+            assert!(
+                cmd.ensure_async_worker_for_test()
+                    .wait_until_generation_settled_for_test(
+                        target_gen,
+                        std::time::Duration::from_secs(90),
+                    ),
+                "async surfacing preview generation {target_gen} must settle deterministically"
+            );
+        }
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+            &app.ctrl.doc,
+            &app.ctrl.resolved_planes,
+            app.ctrl.solid.as_ref(),
+            Some(&app.ctrl.mesh),
+            Some(&app.ctrl.tnp_registry),
+            t0 + std::time::Duration::from_millis(90),
+        );
+        submit_ms
+    }
+
+    fn c18_setup_linked_motion_and_drawing(app: &mut HainbuchCadApp, asm_name: &str) {
+        use hainbuch_core::assembly::{
+            AssemblyDocument, MateAxis, MotionCoverageMode, MotionKind, MotionStudyStatus,
+        };
+        use hainbuch_core::evidence::{EvidenceStatus, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{
+            run_fem_analysis_on_snapshot, BoundarySide, FemConfig, FemMesherKind, FemStatus,
+        };
+
+        // Establish CURRENT & VERIFIED FEM + Evidence Graph on active part
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+        let fem_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [1000.0, -2000.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = fem_cfg.clone();
+        let fem_gen = app.fem_job_generation.wrapping_add(1).max(1);
+        app.fem_job_generation = fem_gen;
+        let (_, live_fem_id) = app.live_fem_identity().expect("baseline live fem id");
+        let fem_snap = app.ctrl.capture_fem_snapshot().expect("baseline fem snap");
+        let fem_res = run_fem_analysis_on_snapshot(
+            &fem_snap,
+            &fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("baseline fem solve");
+        assert_eq!(fem_res.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(fem_gen, Some(live_fem_id), fem_cfg, fem_res));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+
+        // Regenerate valid 2D drawing
+        app.workspaces.drawing.drawing_cfg.title = format!("{asm_name}_Drw");
+        let _ = regenerate_drawing_for_state(
+            &mut app.workspaces.drawing,
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            Some(&app.ctrl.tnp_registry),
+        )
+        .expect("baseline 2D drawing");
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+
+        // Load linked assembly embedding the live part + run VerifiedRange motion study
+        let mut linked_asm = AssemblyDocument::empty(asm_name);
+        let _embedded_id = linked_asm.add_part_component(
+            "SurfaceHostPart",
+            "SH-1",
+            app.ctrl.doc.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.6, 0.6, 0.7],
+        );
+        let slider_id = linked_asm.add_part_component(
+            "ClearanceGauge",
+            "CG-1",
+            c17_make_box_part("ClearanceGaugePart", 10.0, 10.0, 10.0),
+            [180.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.2, 0.6, 0.8],
+        );
+        app.workspaces.assembly.load_assembly(linked_asm);
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 15.0;
+        app.workspaces.assembly.motion_steps = 3;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let lcfg = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("linked motion cfg");
+        let lid = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("linked motion id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: lcfg,
+            identity: lid,
+        });
+        assert!(c15_wait_for_worker_poll(app, 180));
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        assert!(app.workspaces.assembly.motion_stale_reasons.is_empty());
+    }
+
+    /// Cycle 18 Priority 4 (Test 1/3) — Asymmetric Custom 2D/3D Profiles -> `RuledSurface` &
+    /// `GuideLoft` via Real Multi-Frame `egui::Context::run` PropertyManager UI (ZERO AI/MCP):
+    /// - Proves empty start has ZERO hardcoded `[-25..25]` rectangles and fails closed (`0` Undo).
+    /// - Manually selects asymmetric off-center 2D sketches + curved 3D guide rail + flip toggle
+    ///   inside PropertyManager via real `egui` frames.
+    /// - Proves Preview-vs-Commit B-Rep SHA-256 / volume / bbox / FaceID parity, analytical
+    ///   asymmetric bounds (never default rectangles), exact 1 Undo / 1 Redo, immediate Frame-0
+    ///   downstream stale invalidation, Cycle 13 `.hcad` & `.hcproj` Save/Reopen, and byte-identical
+    ///   `examples/`.
+    #[test]
+    fn c18_p4_asymmetric_ruled_and_guide_loft_multiframe_egui_e2e() {
+        use hainbuch_core::evidence::ContentHash;
+        use hainbuch_core::{Sketch3D, SurfaceGuideRef, SurfaceProfileRef};
+
+        let examples_before = c14_snapshot_examples_sha256();
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c18_p4_ruled_guide_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // ------------------------------------------------------------------
+        // PART A: Asymmetric off-center 2D Profiles -> RuledSurface via UI
+        // ------------------------------------------------------------------
+        let mut doc = PartDocument::empty("Cycle18_AsymRuled");
+        let mut sk_a = Sketch2D::new();
+        c18_add_closed_polygon(
+            &mut sk_a,
+            &[[10.0, 5.0], [52.0, 8.0], [45.0, 34.0], [14.0, 29.0]],
+        );
+        let sk_a_id = doc.push_feature(
+            "AsymTrapezoidA",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_a,
+            },
+        );
+        let mut sk_b = Sketch2D::new();
+        c18_add_closed_polygon(
+            &mut sk_b,
+            &[
+                [18.0, 10.0],
+                [42.0, 12.0],
+                [48.0, 24.0],
+                [31.0, 33.0],
+                [15.0, 25.0],
+            ],
+        );
+        let sk_b_id = doc.push_feature(
+            "AsymPentagonB",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 40.0),
+                plane_feature_id: None,
+                sketch: sk_b,
+            },
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.unified_left_tabs = true;
+
+        // Start RuledSurface with empty selection -> MUST start empty & fail closed!
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::RuledSurface),
+        );
+        {
+            let cmd = app.pending_cmd.as_ref().expect("RuledSurface pending_cmd");
+            match &cmd.kind {
+                FeatureKind::RuledSurface {
+                    loop_a_3d,
+                    loop_b_3d,
+                    profile_a_ref,
+                    profile_b_ref,
+                    ..
+                } => {
+                    assert!(
+                        loop_a_3d.is_empty() && loop_b_3d.is_empty(),
+                        "RuledSurface MUST NOT fabricate hardcoded rectangles"
+                    );
+                    assert!(profile_a_ref.is_none() && profile_b_ref.is_none());
+                }
+                other => panic!("expected RuledSurface, got {other:?}"),
+            }
+            assert!(cmd.validate_before_commit().is_err());
+        }
+        // Attempt commit while unconfigured -> 0 Undo & pending_cmd stays open!
+        let undo_empty = app.ctrl.undo_labels.len();
+        app.commit_pending_feature();
+        assert_eq!(app.ctrl.undo_labels.len(), undo_empty);
+        assert!(app.pending_cmd.is_some());
+
+        // Select Profile A ("AsymTrapezoidA") and Profile B ("AsymPentagonB") via real multi-frame egui ComboBoxes
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut app,
+            "2D-/3D-Skizze waehlen...",
+            0,
+            "AsymTrapezoidA",
+        );
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut app,
+            "2D-/3D-Skizze waehlen...",
+            0,
+            "AsymPentagonB",
+        );
+
+        // Toggle "Orientierung umkehren" on Profile B via real egui checkbox click!
+        let out_r4 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let flip_b_rect = c18_find_nth_text_rect_containing(&out_r4, "Orientierung umkehren", 1);
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(flip_b_rect.center()),
+        );
+
+        match &app.pending_cmd.as_ref().expect("ruled cmd").kind {
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                assert_eq!(
+                    *profile_a_ref,
+                    Some(SurfaceProfileRef::SketchProfile {
+                        sketch_id: sk_a_id,
+                        profile_index: 0,
+                        flip_orientation: false,
+                    })
+                );
+                assert_eq!(
+                    *profile_b_ref,
+                    Some(SurfaceProfileRef::SketchProfile {
+                        sketch_id: sk_b_id,
+                        profile_index: 0,
+                        flip_orientation: true,
+                    })
+                );
+            }
+            other => panic!("expected RuledSurface, got {other:?}"),
+        }
+
+        // Async preview -> verify Preview-vs-Commit parity!
+        let _ruled_sub_ms = c18_settle_pending_async_preview(&mut app);
+        assert!(app
+            .pending_cmd
+            .as_ref()
+            .expect("ruled")
+            .is_preview_current());
+        let ruled_prev_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("ruled preview mass props");
+        let ruled_prev_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("ruled preview sha");
+        let ruled_prev_faces: Vec<u32> = app
+            .viewport_ghost_preview()
+            .0
+            .expect("fresh ruled ghost")
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .collect();
+
+        // Click real "OK" button inside PropertyManager via egui!
+        let out_r_ok = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let ok_rect = find_button_rect(&out_r_ok, "OK");
+        let _ =
+            c18_run_surface_ui_frame(&ctx, &mut app, c18_click_raw_input_large(ok_rect.center()));
+        assert!(
+            app.pending_cmd.is_none(),
+            "clicking OK must commit asymmetric RuledSurface"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), undo_empty + 1);
+        let ruled_solid = app.ctrl.solid.as_ref().expect("committed ruled solid");
+        assert!(ruled_solid.validate_geometry_report().is_valid);
+        assert_eq!(
+            ruled_solid.canonical_brep_sha256().expect("sha"),
+            ruled_prev_sha,
+            "RuledSurface Preview vs Commit B-Rep SHA must match identically"
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - ruled_prev_mp.volume_mm3).abs() < 1e-3,
+            "RuledSurface Preview vs Commit volume parity"
+        );
+        assert_eq!(
+            app.ctrl.mesh.faces.iter().map(|f| f.id).collect::<Vec<_>>(),
+            ruled_prev_faces
+        );
+        // Real asymmetric user bounds: X in [10..52], Y in [0..40] — NEVER [-25..25]!
+        assert!(
+            app.ctrl.mass_props.bbox_min[0] >= 9.5 && app.ctrl.mass_props.bbox_min[0] <= 10.5,
+            "expected asymmetric min_x ~ 10.0, got {}",
+            app.ctrl.mass_props.bbox_min[0]
+        );
+        assert!(
+            app.ctrl.mass_props.bbox_max[0] >= 51.5 && app.ctrl.mass_props.bbox_max[0] <= 52.5,
+            "expected asymmetric max_x ~ 52.0, got {}",
+            app.ctrl.mass_props.bbox_max[0]
+        );
+        assert!((app.ctrl.mass_props.bbox_min[1]).abs() < 0.25);
+        assert!((app.ctrl.mass_props.bbox_max[1] - 40.0).abs() < 0.25);
+
+        // Set up downstream Drawing + Linked Motion, then prove 1 Undo / 1 Redo + immediate Frame-0 stale sync!
+        c18_setup_linked_motion_and_drawing(&mut app, "C18_RuledLinkedAsm");
+        let ruled_hash = ContentHash::from_json(&app.ctrl.doc);
+        let ruled_vol = app.ctrl.mass_props.volume_mm3;
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(app.ctrl.solid.is_none());
+        assert!(
+            !app.workspaces.fem.freshness.is_current_verified(),
+            "FEM must immediately flip STALE on Frame 0 after RuledSurface Undo"
+        );
+        assert!(
+            !app.workspaces
+                .drawing
+                .last_freshness
+                .as_ref()
+                .is_some_and(|f| f.is_current),
+            "Drawing must not stay current after RuledSurface Undo removes solid"
+        );
+        assert!(!app.workspaces.assembly.motion_stale_reasons.is_empty());
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), ruled_hash);
+        assert!((app.ctrl.mass_props.volume_mm3 - ruled_vol).abs() < 1e-3);
+
+        // ------------------------------------------------------------------
+        // PART B: Asymmetric 2D Profiles + Curved 3D Guide Rail -> GuideLoft via UI
+        // ------------------------------------------------------------------
+        let mut gdoc = PartDocument::empty("Cycle18_AsymGuideLoft");
+        let mut gsk_a = Sketch2D::new();
+        c18_add_closed_polygon(
+            &mut gsk_a,
+            &[[10.0, 5.0], [44.0, 7.0], [40.0, 29.0], [13.0, 26.0]],
+        );
+        let gsk_a_id = gdoc.push_feature(
+            "LoftStartQuad",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: gsk_a,
+            },
+        );
+        let mut gsk_b = Sketch2D::new();
+        c18_add_closed_polygon(
+            &mut gsk_b,
+            &[[16.0, 10.0], [38.0, 11.0], [35.0, 24.0], [18.0, 22.0]],
+        );
+        let gsk_b_id = gdoc.push_feature(
+            "LoftEndQuad",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: gsk_b,
+            },
+        );
+        let mut grail = Sketch3D::new();
+        grail
+            .add_spline(
+                &[[27.0, 0.0, -17.0], [41.0, 28.0, -15.0], [27.0, 56.0, -17.0]],
+                false,
+                false,
+            )
+            .expect("3D guide spline");
+        let grail_id =
+            gdoc.push_feature("CurvedGuideRail3D", FeatureKind::Sketch3D { sketch: grail });
+
+        let mut gapp = HainbuchCadApp::new_headless_for_test(gdoc);
+        gapp.panels.ui_lang = crate::ui::UiLanguage::De;
+        gapp.panels.unit_system = crate::ui::UnitSystem::Mm;
+        gapp.panels.unified_left_tabs = true;
+
+        gapp.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::GuideLoft),
+        );
+        {
+            let cmd = gapp.pending_cmd.as_ref().expect("GuideLoft pending_cmd");
+            match &cmd.kind {
+                FeatureKind::GuideLoft {
+                    start_loop_3d,
+                    end_loop_3d,
+                    guide_curve_3d,
+                    start_profile_ref,
+                    end_profile_ref,
+                    guide_ref,
+                    ..
+                } => {
+                    assert!(
+                        start_loop_3d.is_empty()
+                            && end_loop_3d.is_empty()
+                            && guide_curve_3d.is_empty(),
+                        "GuideLoft MUST NOT fabricate hardcoded rectangles or default guides"
+                    );
+                    assert!(
+                        start_profile_ref.is_none()
+                            && end_profile_ref.is_none()
+                            && guide_ref.is_none()
+                    );
+                }
+                other => panic!("expected GuideLoft, got {other:?}"),
+            }
+            assert!(cmd.validate_before_commit().is_err());
+        }
+
+        // Select Start Profile, End Profile, and 3D Guide Rail via real multi-frame egui ComboBoxes!
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut gapp,
+            "2D-/3D-Skizze waehlen...",
+            0,
+            "LoftStartQuad",
+        );
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut gapp,
+            "2D-/3D-Skizze waehlen...",
+            0,
+            "LoftEndQuad",
+        );
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut gapp,
+            "3D-/2D-Leitkurve waehlen...",
+            0,
+            "CurvedGuideRail3D",
+        );
+
+        match &gapp.pending_cmd.as_ref().expect("guide loft cmd").kind {
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                assert_eq!(
+                    *start_profile_ref,
+                    Some(SurfaceProfileRef::SketchProfile {
+                        sketch_id: gsk_a_id,
+                        profile_index: 0,
+                        flip_orientation: false,
+                    })
+                );
+                assert_eq!(
+                    *end_profile_ref,
+                    Some(SurfaceProfileRef::SketchProfile {
+                        sketch_id: gsk_b_id,
+                        profile_index: 0,
+                        flip_orientation: false,
+                    })
+                );
+                assert_eq!(
+                    *guide_ref,
+                    Some(SurfaceGuideRef::SketchCurve {
+                        sketch_id: grail_id,
+                        entity_index: 0,
+                        flip_orientation: false,
+                    })
+                );
+            }
+            other => panic!("expected GuideLoft, got {other:?}"),
+        }
+
+        // Settle async GuideLoft preview & verify Preview-vs-Commit parity!
+        let _guide_sub_ms = c18_settle_pending_async_preview(&mut gapp);
+        assert!(gapp
+            .pending_cmd
+            .as_ref()
+            .expect("guide loft")
+            .is_preview_current());
+        let gl_prev_mp = gapp
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("guide loft preview mass props");
+        let gl_prev_sha = gapp
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("guide loft preview sha");
+
+        let g_out_ok = c18_run_surface_ui_frame(&ctx, &mut gapp, c18_raw_input_large());
+        let g_ok_rect = find_button_rect(&g_out_ok, "OK");
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut gapp,
+            c18_click_raw_input_large(g_ok_rect.center()),
+        );
+        assert!(gapp.pending_cmd.is_none());
+        assert_eq!(gapp.ctrl.undo_labels.len(), 1);
+        let gl_solid = gapp
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("committed guide loft solid");
+        assert!(gl_solid.validate_geometry_report().is_valid);
+        assert_eq!(
+            gl_solid.canonical_brep_sha256().expect("sha"),
+            gl_prev_sha,
+            "GuideLoft Preview vs Commit B-Rep SHA must match"
+        );
+        assert!((gapp.ctrl.mass_props.volume_mm3 - gl_prev_mp.volume_mm3).abs() < 1e-3);
+        assert!(
+            gapp.ctrl.mass_props.volume_mm3 > 10_000.0,
+            "asymmetric GuideLoft must yield substantial valid volume, got {}",
+            gapp.ctrl.mass_props.volume_mm3
+        );
+        assert!(
+            gapp.ctrl.mass_props.bbox_min[0] > 5.0 && gapp.ctrl.mass_props.bbox_max[0] > 42.0,
+            "GuideLoft bbox X must follow asymmetric user profiles + curved rail: {:?}",
+            (
+                gapp.ctrl.mass_props.bbox_min[0],
+                gapp.ctrl.mass_props.bbox_max[0]
+            )
+        );
+        assert!(
+            gapp.ctrl.mass_props.bbox_max[1] > 50.0,
+            "GuideLoft bbox Y must follow 56 mm 3D guide rail, got {}",
+            gapp.ctrl.mass_props.bbox_max[1]
+        );
+
+        // Cycle 13 safe .hcad & .hcproj Save/Reopen preserves refs & exact geometry
+        let gl_hash = ContentHash::from_json(&gapp.ctrl.doc);
+        let gl_vol = gapp.ctrl.mass_props.volume_mm3;
+        let hcad_path = tmp.join("c18_guide_loft.hcad");
+        let hcproj_path = tmp.join("c18_guide_loft.hcproj");
+        gapp.save_hcad_to_path(&hcad_path).expect("save .hcad");
+        gapp.save_hcproj_to_path(&hcproj_path)
+            .expect("save .hcproj");
+        for (ext, path) in [(".hcad", &hcad_path), (".hcproj", &hcproj_path)] {
+            let mut reopened = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+            reopened.open_part_or_project_path(path);
+            assert_eq!(
+                ContentHash::from_json(&reopened.ctrl.doc),
+                gl_hash,
+                "reopened {ext} must preserve exact PartDocument ContentHash"
+            );
+            assert!(
+                (reopened.ctrl.mass_props.volume_mm3 - gl_vol).abs() < 1e-2,
+                "reopened {ext} must preserve exact asymmetric GuideLoft volume"
+            );
+        }
+
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(examples_before, examples_after);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 18 Priority 4 (Test 2/3) — Curved Support Face & Trimmed 3D Boundary Edge Chain ->
+    /// Positive & Negative `BoundaryPatchG2` G1, Visual Zebra Diagnostic Readout, Upstream Edit
+    /// (TNP survival AND fail-closed 0-qualified-edges rejection), Explicit `FreeC0Plate` Honesty,
+    /// and Cycle 13 `.hcad`/`.hcproj` Save/Reopen (ZERO AI/MCP):
+    #[test]
+    fn c18_p4_boundary_patch_g1_positive_negative_and_free_c0_multiframe_egui_e2e() {
+        use hainbuch_core::evidence::ContentHash;
+        use hainbuch_core::{BoundaryPatchMode, SeamContinuityLevel, SurfaceProfileRef};
+        use hainbuch_kernel::SurfaceKind;
+
+        let examples_before = c14_snapshot_examples_sha256();
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c18_p4_boundary_g1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // ------------------------------------------------------------------
+        // PART A: Curved Filleted Body -> Trimmed 3D EdgeChain + Curved Support Face (G1)
+        // ------------------------------------------------------------------
+        let mut fdoc = PartDocument::empty("Cycle18_FilletedG1");
+        let mut fsk = Sketch2D::new();
+        fsk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let fsk_id = fdoc.push_feature(
+            "BaseBoxSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: fsk,
+            },
+        );
+        fdoc.push_feature(
+            "BaseBox",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: fsk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let pre_fillet_out = fdoc.rebuild(0.25);
+        // Pick one vertical corner edge at (X ~ +20, Y ~ 15) and apply R=10 mm Fillet -> curved cylindrical face!
+        let corner_edge = pre_fillet_out
+            .mesh
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] as f64 - 15.0).abs() < 1.0 && e.midpoint[0] > 15.0)
+            .expect("vertical corner edge")
+            .id;
+        let fillet_fid = fdoc.push_feature(
+            "CurvedFilletR10",
+            FeatureKind::Fillet {
+                edge_ids: vec![corner_edge],
+                edge_signatures: Vec::new(),
+                radius_mm: 10.0,
+                radius_end_mm: None,
+            },
+        );
+        fdoc.auto_bind_tnp_for_feature(fillet_fid, &pre_fillet_out.tnp_registry);
+
+        let mut app = HainbuchCadApp::new_headless_for_test(fdoc);
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.unified_left_tabs = true;
+        assert!(app.ctrl.solid.is_some());
+
+        // Set up downstream Drawing + Linked Assembly/Motion to prove Frame-0 stale sync on commit/Undo!
+        c18_setup_linked_motion_and_drawing(&mut app, "C18_FilletLinkedAsm");
+
+        let curved_fillet_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("curved cylindrical fillet face");
+        let curved_fid = curved_fillet_face.id;
+        let fillet_boundary_edges: Vec<u32> = app
+            .ctrl
+            .mesh
+            .edges
+            .iter()
+            .filter(|e| e.face_ids.contains(&curved_fid))
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            fillet_boundary_edges.len(),
+            4,
+            "curved R=10 fillet face must have 4 trimmed 3D boundary edges, got {:?}",
+            fillet_boundary_edges
+        );
+
+        // Select curved support face + its 4 trimmed 3D boundary edges, then open BoundaryPatchG2!
+        app.selection.selected_faces = vec![curved_fid];
+        app.selection.selected_edges = fillet_boundary_edges.clone();
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+
+        // Verify live selections passed cleanly into PendingFeatureCmd (TNP signature + EdgeChain + G1 mode)
+        match &app.pending_cmd.as_ref().expect("bp cmd").kind {
+            FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                ..
+            } => {
+                assert_eq!(*support_face_id, Some(curved_fid));
+                assert!(support_face_signature.is_some());
+                assert_eq!(
+                    *continuity_mode,
+                    Some(BoundaryPatchMode::SupportedG1Tangent)
+                );
+                assert!(matches!(
+                    boundary_ref,
+                    Some(SurfaceProfileRef::EdgeChain { edge_ids, .. }) if edge_ids.len() == 4
+                ));
+            }
+            other => panic!("expected BoundaryPatchG2, got {other:?}"),
+        }
+
+        // Settle async preview -> verify positive G1 continuity report!
+        let _bp_sub_ms = c18_settle_pending_async_preview(&mut app);
+        let prev_rep = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.current_preview_surface_continuity_if_fresh())
+            .expect("fresh preview SurfaceSeamContinuityReport")
+            .clone();
+        assert!(
+            prev_rep.meets_requested,
+            "curved fillet EdgeChain G1 patch must satisfy G1: {prev_rep:?}"
+        );
+        assert_eq!(
+            prev_rep.requested_continuity,
+            SeamContinuityLevel::G1Tangent
+        );
+        assert_eq!(prev_rep.achieved_continuity, SeamContinuityLevel::G1Tangent);
+        assert!(prev_rep.qualified_seam_count >= 4);
+        assert!(prev_rep.max_position_gap_mm <= prev_rep.pos_tol_mm);
+        let prev_angle = prev_rep.max_normal_angle_deg.expect("G1 normal angle");
+        assert!(prev_angle <= prev_rep.angle_tol_deg);
+        assert!(prev_rep.max_curvature_diff_inv_mm.is_none());
+
+        println!(
+            "C18_FILLET_EDGECHAIN_G1: seams={}/{} pos_gap={:.6}mm (tol={:.3}) angle={:.4}deg (tol={:.2})",
+            prev_rep.qualified_seam_count,
+            prev_rep.total_boundary_edge_count,
+            prev_rep.max_position_gap_mm,
+            prev_rep.pos_tol_mm,
+            prev_angle,
+            prev_rep.angle_tol_deg,
+        );
+
+        let bp_prev_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("bp preview sha");
+        let bp_prev_mp = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("bp preview mass props");
+        let doc_hash_before_zebra = ContentHash::from_json(&app.ctrl.doc);
+
+        // Toggle visual-only Zebra/Curvature Comb checkbox via real egui click ->
+        // verify HUD displays "nur visuelle Diagnose, kein Nachweis" & ZERO geometry change!
+        let out_z0 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let z0_texts = c18_all_texts(&out_z0);
+        assert!(
+            z0_texts
+                .iter()
+                .any(|t| t.contains("G1-Tangential an Stuetzflaeche")),
+            "PropertyManager must display G1 mode: {z0_texts:?}"
+        );
+        assert!(
+            z0_texts.iter().any(|t| t.contains("TNP-Signatur erfasst")),
+            "PropertyManager must show captured support_face_signature: {z0_texts:?}"
+        );
+        assert!(
+            !z0_texts.iter().any(|t| t.contains("frei G2")),
+            "misleading 'frei G2' label must never appear"
+        );
+        let zebra_cb_rect = c18_find_nth_text_rect_containing(
+            &out_z0,
+            "Zebra / Kruemmungskamm (nur visuelle Diagnose, kein Nachweis)",
+            0,
+        );
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(zebra_cb_rect.center()),
+        );
+        assert!(app
+            .pending_cmd
+            .as_ref()
+            .is_some_and(|c| c.show_surface_zebra_diagnostic));
+        assert_eq!(
+            app.effective_viewport_display_mode(),
+            DisplayMode::ZebraStripes
+        );
+        let out_z1 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let z1_texts = c18_all_texts(&out_z1);
+        assert!(
+            z1_texts
+                .iter()
+                .any(|t| t.contains("Zebra / Kruemmungskamm — nur visuelle Diagnose, kein Nachweis")),
+            "Viewport diagnostic HUD must visibly state 'nur visuelle Diagnose, kein Nachweis': {z1_texts:?}"
+        );
+        assert_eq!(
+            ContentHash::from_json(&app.ctrl.doc),
+            doc_hash_before_zebra,
+            "visual Zebra toggle must never alter PartDocument"
+        );
+        assert_eq!(
+            app.pending_cmd
+                .as_ref()
+                .and_then(|c| c.preview_brep_sha256.clone()),
+            Some(bp_prev_sha.clone()),
+            "visual Zebra toggle must never alter preview B-Rep SHA"
+        );
+
+        // Commit via real "OK" button click!
+        let undo_before_bp = app.ctrl.undo_labels.len();
+        let ok_rect = find_button_rect(&out_z1, "OK");
+        let _ =
+            c18_run_surface_ui_frame(&ctx, &mut app, c18_click_raw_input_large(ok_rect.center()));
+        assert!(app.pending_cmd.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_bp + 1);
+        let bp_fid = app
+            .tree_state
+            .selected_feature
+            .expect("committed BoundaryPatchG2 fid");
+
+        // Verify Preview-vs-Commit parity, persistent TNP face + edge keys, and Frame-0 stale sync!
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            bp_prev_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - bp_prev_mp.volume_mm3).abs() < 1e-3);
+        assert_eq!(
+            app.ctrl.doc.tnp_face_refs.get(&bp_fid).map(Vec::len),
+            Some(1),
+            "BoundaryPatchG2 support face must persist TNP key in doc.tnp_face_refs"
+        );
+        assert_eq!(
+            app.ctrl.doc.tnp_edge_refs.get(&bp_fid).map(Vec::len),
+            Some(4),
+            "BoundaryPatchG2 EdgeChain must persist 4 TNP edge keys in doc.tnp_edge_refs"
+        );
+        assert!(
+            !app.workspaces.fem.freshness.is_current_verified(),
+            "FEM must flip STALE on Frame 0 after surfacing commit"
+        );
+        assert!(
+            app.workspaces
+                .drawing
+                .last_freshness
+                .as_ref()
+                .is_some_and(|f| !f.is_current),
+            "2D Drawing must flip STALE on Frame 0 after surfacing commit"
+        );
+        assert!(
+            !app.workspaces.assembly.motion_stale_reasons.is_empty(),
+            "Linked Assembly Motion study must flip STALE on Frame 0 after surfacing commit"
+        );
+
+        // Cycle 13 .hcad & .hcproj Save/Reopen preserves SurfaceProfileRef::EdgeChain,
+        // support_face_signature, TNP keys, B-Rep volume, and G1 continuity!
+        let bp_hash = ContentHash::from_json(&app.ctrl.doc);
+        let bp_vol = app.ctrl.mass_props.volume_mm3;
+        let bp_hcad = tmp.join("c18_fillet_g1.hcad");
+        let bp_hcproj = tmp.join("c18_fillet_g1.hcproj");
+        app.save_hcad_to_path(&bp_hcad).expect("save .hcad");
+        app.save_hcproj_to_path(&bp_hcproj).expect("save .hcproj");
+        for (ext, path) in [(".hcad", &bp_hcad), (".hcproj", &bp_hcproj)] {
+            let mut reopened = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+            reopened.open_part_or_project_path(path);
+            assert_eq!(
+                ContentHash::from_json(&reopened.ctrl.doc),
+                bp_hash,
+                "reopened {ext} must preserve exact ContentHash"
+            );
+            assert!((reopened.ctrl.mass_props.volume_mm3 - bp_vol).abs() < 1e-2);
+            match &reopened.ctrl.doc.feature(bp_fid).expect("bp feature").kind {
+                FeatureKind::BoundaryPatchG2 {
+                    boundary_ref,
+                    support_face_signature,
+                    continuity_mode,
+                    ..
+                } => {
+                    assert!(matches!(
+                        boundary_ref,
+                        Some(SurfaceProfileRef::EdgeChain { .. })
+                    ));
+                    assert!(support_face_signature.is_some());
+                    assert_eq!(
+                        *continuity_mode,
+                        Some(BoundaryPatchMode::SupportedG1Tangent)
+                    );
+                }
+                other => panic!("expected BoundaryPatchG2 in {ext}, got {other:?}"),
+            }
+            let live_out = reopened.build_live_rebuild_output();
+            let live_rep = live_out
+                .surface_continuity_reports
+                .get(&bp_fid)
+                .expect("reopened G1 report");
+            assert!(live_rep.meets_requested);
+            assert_eq!(live_rep.achieved_continuity, SeamContinuityLevel::G1Tangent);
+        }
+
+        // Upstream edit (Fillet R=10 -> R=12) rebuilds cleanly via TNP + exact 1 Undo / 1 Redo!
+        let snap_before_upstream = app.ctrl.doc.clone();
+        if let FeatureKind::Fillet { radius_mm, .. } =
+            &mut app.ctrl.doc.feature_mut(fillet_fid).expect("fillet").kind
+        {
+            *radius_mm = 12.0;
+        }
+        app.ctrl
+            .push_undo_snapshot_labeled(snap_before_upstream, "Fillet R10->R12");
+        app.ctrl.rebuild();
+        let after_r12_out = app.build_live_rebuild_output();
+        assert!(
+            !after_r12_out.has_errors(),
+            "upstream Fillet R10->R12 must survive TNP cleanly: {:?}",
+            after_r12_out.diagnostics
+        );
+        let r12_rep = after_r12_out
+            .surface_continuity_reports
+            .get(&bp_fid)
+            .expect("post-upstream-edit G1 report");
+        assert!(r12_rep.meets_requested);
+        assert_eq!(r12_rep.achieved_continuity, SeamContinuityLevel::G1Tangent);
+
+        // 1 Undo restores R10 exact state; 1 Redo restores R12!
+        let r12_hash = ContentHash::from_json(&app.ctrl.doc);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), bp_hash);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), r12_hash);
+
+        // ------------------------------------------------------------------
+        // PART B: Curved Cylinder (R=30) -> Positive G1 -> Upstream Shrink (R=30->15)
+        //         until 0 Edges Qualify while Support Remains TNP-Bound -> FAIL CLOSED!
+        // ------------------------------------------------------------------
+        let mut cdoc = PartDocument::empty("Cycle18_CylG1_FailClosed");
+        let mut csk = Sketch2D::new();
+        csk.add_circle(0.0, 0.0, 30.0, false);
+        let csk_id = cdoc.push_feature(
+            "CylSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: csk,
+            },
+        );
+        cdoc.push_feature(
+            "CylBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: csk_id,
+                depth_mm: 60.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut capp = HainbuchCadApp::new_headless_for_test(cdoc);
+        capp.panels.ui_lang = crate::ui::UiLanguage::De;
+        capp.panels.unit_system = crate::ui::UnitSystem::Mm;
+        capp.panels.unified_left_tabs = true;
+
+        let cyl_fid = capp
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cylindrical face")
+            .id;
+        capp.selection.clear();
+        capp.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        // Bind curved cylindrical support face via real PropertyManager button ("Stuetzflaeche binden")
+        capp.selection.selected_faces = vec![cyl_fid];
+        let c_out0 = c18_run_surface_ui_frame(&ctx, &mut capp, c18_raw_input_large());
+        let bind_supp_rect = c18_find_nth_text_rect_containing(
+            &c_out0,
+            &format!("Stuetzflaeche binden (F{cyl_fid})"),
+            0,
+        );
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut capp,
+            c18_click_raw_input_large(bind_supp_rect.center()),
+        );
+        // Set curved R=30 boundary loop + gentle interior dome point on cylinder
+        let th = 20.0_f64.to_radians();
+        let cyl_loop = vec![
+            [30.0 * (-th).cos(), 15.0, 30.0 * (-th).sin()],
+            [30.0 * th.cos(), 15.0, 30.0 * th.sin()],
+            [30.0 * th.cos(), 45.0, 30.0 * th.sin()],
+            [30.0 * (-th).cos(), 45.0, 30.0 * (-th).sin()],
+        ];
+        if let Some(ref mut cmd) = capp.pending_cmd {
+            if let FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                interior_guides_3d,
+                thickness_mm,
+                ..
+            } = &mut cmd.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: cyl_loop,
+                    flip_orientation: false,
+                });
+                *interior_guides_3d = vec![[33.5, 30.0, 0.0]];
+                *thickness_mm = 2.0;
+            }
+            cmd.mark_dirty();
+        }
+        let _ = c18_settle_pending_async_preview(&mut capp);
+        let cyl_prev_rep = capp
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.current_preview_surface_continuity_if_fresh())
+            .expect("cyl G1 preview report")
+            .clone();
+        assert!(cyl_prev_rep.meets_requested);
+        assert_eq!(
+            cyl_prev_rep.achieved_continuity,
+            SeamContinuityLevel::G1Tangent
+        );
+        assert_eq!(cyl_prev_rep.qualified_seam_count, 4);
+        assert!(cyl_prev_rep.max_position_gap_mm <= cyl_prev_rep.pos_tol_mm);
+        assert!(
+            cyl_prev_rep.max_normal_angle_deg.expect("cyl angle") <= cyl_prev_rep.angle_tol_deg
+        );
+        println!(
+            "C18_CYL_R30_G1: seams={}/{} pos_gap={:.6}mm (tol={:.3}) angle={:.4}deg (tol={:.2})",
+            cyl_prev_rep.qualified_seam_count,
+            cyl_prev_rep.total_boundary_edge_count,
+            cyl_prev_rep.max_position_gap_mm,
+            cyl_prev_rep.pos_tol_mm,
+            cyl_prev_rep.max_normal_angle_deg.unwrap_or(-1.0),
+            cyl_prev_rep.angle_tol_deg,
+        );
+
+        let c_out_ok = c18_run_surface_ui_frame(&ctx, &mut capp, c18_raw_input_large());
+        let c_ok_rect = find_button_rect(&c_out_ok, "OK");
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut capp,
+            c18_click_raw_input_large(c_ok_rect.center()),
+        );
+        assert!(capp.pending_cmd.is_none());
+        let cyl_bp_fid = capp
+            .tree_state
+            .selected_feature
+            .expect("committed cyl BoundaryPatchG2 fid");
+        assert_eq!(
+            capp.ctrl.doc.tnp_face_refs.get(&cyl_bp_fid).map(Vec::len),
+            Some(1)
+        );
+
+        // Upstream edit: shrink cylinder R=30 -> R=15 while support face stays TNP-bound -> FAIL CLOSED!
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut capp.ctrl.doc.feature_mut(csk_id).expect("cyl sketch").kind
+        {
+            let mut shrunk = Sketch2D::new();
+            shrunk.add_circle(0.0, 0.0, 15.0, false);
+            *sketch = shrunk;
+        }
+        capp.ctrl.rebuild();
+        let drift_out = capp.build_live_rebuild_output();
+        assert!(
+            drift_out.has_errors(),
+            "shrinking cylinder so 0 edges qualify MUST fail closed (NO silent free fill!)"
+        );
+        let drift_rep = drift_out
+            .surface_continuity_reports
+            .get(&cyl_bp_fid)
+            .expect("failed continuity report must be recorded");
+        assert!(!drift_rep.meets_requested);
+        assert_eq!(drift_rep.qualified_seam_count, 0);
+        assert_eq!(drift_rep.achieved_continuity, SeamContinuityLevel::None);
+        assert!(drift_rep.diagnostic.is_some());
+        let expected_r15_vol = std::f64::consts::PI * 15.0 * 15.0 * 60.0;
+        assert!(
+            (capp.ctrl.mass_props.volume_mm3 - expected_r15_vol).abs() < 25.0,
+            "base R=15 cylinder volume {:.1} must stay untouched on fail-closed rejection (got {:.1})",
+            expected_r15_vol,
+            capp.ctrl.mass_props.volume_mm3
+        );
+        // Verify UI renders failure diagnostic on selected feature and ZERO green pass badge!
+        capp.tree_state.selected_feature = Some(cyl_bp_fid);
+        capp.panels.select_left_tab(LeftManagerTab::PropertyManager);
+        let c_fail_out = c18_run_surface_ui_frame(&ctx, &mut capp, c18_raw_input_large());
+        let c_fail_texts = c18_all_texts(&c_fail_out);
+        assert!(
+            !c_fail_texts.iter().any(|t| t.contains("ERFUELLT")),
+            "failed 0-edge BoundaryPatchG2 MUST NEVER render a green 'ERFUELLT' badge: {c_fail_texts:?}"
+        );
+
+        // ------------------------------------------------------------------
+        // PART C: Explicit FreeC0Plate Honesty (reports G0Position, NEVER G2!)
+        // ------------------------------------------------------------------
+        let mut free_doc = PartDocument::empty("Cycle18_FreeC0");
+        let mut free_sk = Sketch2D::new();
+        c18_add_closed_polygon(
+            &mut free_sk,
+            &[[5.0, 5.0], [45.0, 8.0], [40.0, 32.0], [8.0, 27.0]],
+        );
+        let free_sk_id = free_doc.push_feature(
+            "AsymFreeLoop",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: free_sk,
+            },
+        );
+        let mut free_app = HainbuchCadApp::new_headless_for_test(free_doc);
+        free_app.panels.ui_lang = crate::ui::UiLanguage::De;
+        free_app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        free_app.panels.unified_left_tabs = true;
+        free_app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        let f_out0 = c18_run_surface_ui_frame(&ctx, &mut free_app, c18_raw_input_large());
+        let f_texts0 = c18_all_texts(&f_out0);
+        assert!(
+            f_texts0
+                .iter()
+                .any(|t| t.contains("Freie C0-Plattenflaeche (kein G2-Nachweis)")),
+            "FreeC0Plate mode must display honest C0 label: {f_texts0:?}"
+        );
+        assert!(
+            !f_texts0.iter().any(|t| t.contains("frei G2")),
+            "FreeC0Plate mode must NEVER display misleading 'frei G2'"
+        );
+        // Select AsymFreeLoop via real multi-frame egui ComboBox
+        c18_click_combobox_and_select(
+            &ctx,
+            &mut free_app,
+            "2D-/3D-Skizze waehlen...",
+            0,
+            "AsymFreeLoop",
+        );
+        let _ = c18_settle_pending_async_preview(&mut free_app);
+        let free_prev_rep = free_app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.current_preview_surface_continuity_if_fresh())
+            .expect("FreeC0Plate preview continuity report")
+            .clone();
+        assert!(free_prev_rep.meets_requested);
+        assert_eq!(
+            free_prev_rep.requested_continuity,
+            SeamContinuityLevel::G0Position
+        );
+        assert_eq!(
+            free_prev_rep.achieved_continuity,
+            SeamContinuityLevel::G0Position
+        );
+        assert!(free_prev_rep.max_normal_angle_deg.is_none());
+        assert!(free_prev_rep.max_curvature_diff_inv_mm.is_none());
+        let f_out_ok = c18_run_surface_ui_frame(&ctx, &mut free_app, c18_raw_input_large());
+        let f_ok_rect = find_button_rect(&f_out_ok, "OK");
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut free_app,
+            c18_click_raw_input_large(f_ok_rect.center()),
+        );
+        let free_fid = free_app
+            .tree_state
+            .selected_feature
+            .expect("committed FreeC0Plate fid");
+        let free_live = free_app.build_live_rebuild_output();
+        let free_live_rep = free_live
+            .surface_continuity_reports
+            .get(&free_fid)
+            .expect("committed FreeC0Plate report");
+        assert_eq!(
+            free_live_rep.achieved_continuity,
+            SeamContinuityLevel::G0Position
+        );
+        let _ = free_sk_id;
+
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(examples_before, examples_after);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 18 Priority 4 (Test 3/3) — Invalid / Open / Ambiguous Edge Chains, Unselected
+    /// `SurfaceExtend`, Deterministic `PreviewTestGateHandle` Stale Preview / Late Callback Races,
+    /// and Same-Host Vorher/Nachher Latency Telemetry (ZERO AI/MCP, ZERO `thread::sleep`!).
+    #[test]
+    fn c18_p4_invalid_chains_unselected_extend_and_stale_preview_race_e2e() {
+        use hainbuch_core::evidence::ContentHash;
+        use hainbuch_core::{BoundaryPatchMode, SeamContinuityLevel, SurfaceProfileRef};
+        use hainbuch_kernel::SurfaceKind;
+
+        let ctx = egui::Context::default();
+        let mut doc = PartDocument::empty("Cycle18_FailClosed_And_Races");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "BoxSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BoxBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.unified_left_tabs = true;
+
+        c18_setup_linked_motion_and_drawing(&mut app, "C18_FailClosedLinkedAsm");
+        let base_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let base_undo_len = app.ctrl.undo_labels.len();
+        let base_mesh_rev = app.ctrl.mesh_revision;
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_solid_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("base solid")
+            .canonical_brep_sha256()
+            .expect("base sha");
+
+        let assert_untouched = |a: &HainbuchCadApp, ctx_lbl: &str| {
+            assert_eq!(
+                ContentHash::from_json(&a.ctrl.doc),
+                base_doc_hash,
+                "{ctx_lbl}: doc must stay untouched"
+            );
+            assert_eq!(
+                a.ctrl.undo_labels.len(),
+                base_undo_len,
+                "{ctx_lbl}: must push 0 Undo"
+            );
+            assert_eq!(
+                a.ctrl.mesh_revision, base_mesh_rev,
+                "{ctx_lbl}: mesh_revision must stay untouched"
+            );
+            assert!((a.ctrl.mass_props.volume_mm3 - base_vol).abs() < 1e-6);
+            assert_eq!(
+                a.ctrl
+                    .solid
+                    .as_ref()
+                    .expect("solid")
+                    .canonical_brep_sha256()
+                    .expect("sha"),
+                base_solid_sha
+            );
+            assert!(
+                a.workspaces.fem.freshness.is_current_verified(),
+                "{ctx_lbl}: valid FEM must stay untouched"
+            );
+            assert!(
+                a.workspaces
+                    .drawing
+                    .last_freshness
+                    .as_ref()
+                    .is_some_and(|f| f.is_current),
+                "{ctx_lbl}: valid Drawing must stay untouched"
+            );
+            assert!(
+                a.workspaces.assembly.motion_stale_reasons.is_empty(),
+                "{ctx_lbl}: valid Motion must stay untouched"
+            );
+        };
+
+        // Collect top edges & vertical corner edge for open, disconnected, and branched T-junction chains
+        let top_edges: Vec<u32> = app
+            .ctrl
+            .mesh
+            .edges
+            .iter()
+            .filter(|e| (e.midpoint[1] as f64 - 20.0).abs() < 0.05)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(top_edges.len(), 4);
+        let solid_ref = app.ctrl.solid.as_ref().expect("box solid");
+
+        // Find adjacent open 2-edge pair, disconnected opposite pair, and degree-3 corner triple
+        let mut adj_pair = None;
+        let mut opp_pair = None;
+        for i in 0..top_edges.len() {
+            for j in (i + 1)..top_edges.len() {
+                let ok = solid_ref
+                    .ordered_edge_chain_points_f64(&[top_edges[i], top_edges[j]], false, 0.05)
+                    .is_ok();
+                if ok && adj_pair.is_none() {
+                    adj_pair = Some(vec![top_edges[i], top_edges[j]]);
+                } else if !ok && opp_pair.is_none() {
+                    opp_pair = Some(vec![top_edges[i], top_edges[j]]);
+                }
+            }
+        }
+        let open_chain = adj_pair.expect("open 2-edge chain");
+        let disconnected_chain = opp_pair.expect("disconnected 2-edge chain");
+        let vertical_edge = app
+            .ctrl
+            .mesh
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] as f64 - 10.0).abs() < 1.0)
+            .expect("vertical edge")
+            .id;
+        let mut branched_triple = None;
+        'triple: for i in 0..top_edges.len() {
+            for j in (i + 1)..top_edges.len() {
+                let t1 = solid_ref
+                    .ordered_edge_chain_points_f64(&[vertical_edge, top_edges[i]], false, 0.05)
+                    .is_ok();
+                let t2 = solid_ref
+                    .ordered_edge_chain_points_f64(&[vertical_edge, top_edges[j]], false, 0.05)
+                    .is_ok();
+                if t1 && t2 {
+                    branched_triple = Some(vec![top_edges[i], top_edges[j], vertical_edge]);
+                    break 'triple;
+                }
+            }
+        }
+        let branched_chain = branched_triple.expect("degree-3 branched corner triple");
+
+        // ------------------------------------------------------------------
+        // PART A: Open, Disconnected, & Branched Edge Chains -> Fail Closed (0 Undo)
+        // ------------------------------------------------------------------
+        for (lbl, bad_edges) in [
+            ("open_2_edge_chain", open_chain),
+            ("disconnected_2_edge_chain", disconnected_chain),
+            ("branched_t_junction_chain", branched_chain),
+        ] {
+            app.selection.clear();
+            app.selection.selected_edges = bad_edges;
+            app.handle_ribbon_action(
+                &ctx,
+                RibbonAction::StartFeatureCmd(PendingFeatureType::FillPatch),
+            );
+            app.commit_pending_feature();
+            assert!(
+                app.status_toast.contains("atomarer Rollback")
+                    || app.status_toast.contains("konnte nicht")
+                    || app.status_toast.contains("offen")
+                    || app.status_toast.contains("verzweigt")
+                    || app.status_toast.contains("Luecke")
+                    || app.status_toast.contains("Kantenkette"),
+                "{lbl}: expected clear fail-closed diagnostic, got: {}",
+                app.status_toast
+            );
+            assert_untouched(&app, lbl);
+        }
+
+        // ------------------------------------------------------------------
+        // PART B: Unselected SurfaceExtend Fail Closed vs Selected SurfaceExtend Success
+        // ------------------------------------------------------------------
+        app.selection.clear();
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::SurfaceExtend),
+        );
+        match &app.pending_cmd.as_ref().expect("extend cmd").kind {
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                assert_eq!(
+                    *face_id, 0,
+                    "unselected SurfaceExtend MUST initialize face_id=0 (NO silent face 1!)"
+                );
+                assert!(face_signature.is_none());
+            }
+            other => panic!("expected SurfaceExtend, got {other:?}"),
+        }
+        let ext_out0 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let ext_texts0 = c18_all_texts(&ext_out0);
+        assert!(
+            ext_texts0
+                .iter()
+                .any(|t| t.contains("Keine Flaeche gewaehlt — bitte 3D-Flaeche waehlen")),
+            "unselected SurfaceExtend must warn explicitly: {ext_texts0:?}"
+        );
+        // Attempt commit without face -> 0 Undo, pending_cmd stays open, untouched state!
+        app.commit_pending_feature();
+        assert!(app.pending_cmd.is_some());
+        assert_untouched(&app, "unselected_surface_extend");
+
+        // Now select top planar face & bind via PropertyManager button -> commit with 1 Undo!
+        let top_fid = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99)
+            .expect("top face")
+            .id;
+        app.selection.selected_faces = vec![top_fid];
+        let ext_out1 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let bind_ext_rect = c18_find_nth_text_rect_containing(
+            &ext_out1,
+            &format!("Auswahl uebernehmen (F{top_fid})"),
+            0,
+        );
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(bind_ext_rect.center()),
+        );
+        let _ = c18_settle_pending_async_preview(&mut app);
+        let ext_out2 = c18_run_surface_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let ext_ok_rect = find_button_rect(&ext_out2, "OK");
+        let _ = c18_run_surface_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(ext_ok_rect.center()),
+        );
+        assert!(app.pending_cmd.is_none());
+        let ext_fid = app
+            .tree_state
+            .selected_feature
+            .expect("committed SurfaceExtend fid");
+        assert_eq!(app.ctrl.undo_labels.len(), base_undo_len + 1);
+        assert_eq!(
+            app.ctrl.doc.tnp_face_refs.get(&ext_fid).map(Vec::len),
+            Some(1),
+            "SurfaceExtend must persist TNP face key in doc.tnp_face_refs"
+        );
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| !f.is_current));
+        assert!(!app.workspaces.assembly.motion_stale_reasons.is_empty());
+        // Undo restores exact base document!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), base_doc_hash);
+
+        // ------------------------------------------------------------------
+        // PART C: Deterministic PreviewTestGateHandle Stale Preview / Late Callback Races
+        //         + Same-Host Vorher/Nachher Telemetry on Curved Cylinder BoundaryPatchG2
+        // ------------------------------------------------------------------
+        let mut rdoc = PartDocument::empty("Cycle18_StaleRace_Metrics");
+        let mut rsk = Sketch2D::new();
+        rsk.add_circle(0.0, 0.0, 30.0, false);
+        let rsk_id = rdoc.push_feature(
+            "CylSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: rsk,
+            },
+        );
+        rdoc.push_feature(
+            "CylBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: rsk_id,
+                depth_mm: 60.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut rapp = HainbuchCadApp::new_headless_for_test(rdoc);
+        let cyl_fid = rapp
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cyl face")
+            .id;
+        let cyl_sig = FaceSignature::from(
+            rapp.ctrl
+                .mesh
+                .faces
+                .iter()
+                .find(|f| f.id == cyl_fid)
+                .expect("cyl meta"),
+        );
+        let th = 20.0_f64.to_radians();
+        let on_cyl_loop = vec![
+            [30.0 * (-th).cos(), 15.0, 30.0 * (-th).sin()],
+            [30.0 * th.cos(), 15.0, 30.0 * th.sin()],
+            [30.0 * th.cos(), 45.0, 30.0 * th.sin()],
+            [30.0 * (-th).cos(), 45.0, 30.0 * (-th).sin()],
+        ];
+
+        // Start BoundaryPatchG2 with FreeC0Plate (Preview A)
+        rapp.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        {
+            let cmd = rapp.pending_cmd.as_mut().expect("race cmd");
+            if let FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                thickness_mm,
+                continuity_mode,
+                ..
+            } = &mut cmd.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: on_cyl_loop.clone(),
+                    flip_orientation: false,
+                });
+                *thickness_mm = 2.0;
+                *continuity_mode = Some(BoundaryPatchMode::FreeC0Plate);
+            }
+            cmd.mark_dirty();
+        }
+        // Hold Preview A right after OCCT finishes and right before publish!
+        let t_race = std::time::Instant::now();
+        let (gen_a, gate_a) = {
+            let cmd = rapp.pending_cmd.as_mut().expect("race cmd");
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race,
+            );
+            // Predict the exact generation about to be submitted (cmd.request_generation)
+            let next_gen = cmd.request_generation();
+            let gate = cmd
+                .ensure_async_worker_for_test()
+                .install_publish_gate_for_test(next_gen);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(80),
+            );
+            (next_gen, gate)
+        };
+        assert!(
+            gate_a.wait_until_arrived(std::time::Duration::from_secs(90)),
+            "Preview A (gen {gen_a}) must deterministically arrive at publish gate"
+        );
+
+        // Mutate mode + support face to SupportedG1Tangent (Preview B) while Preview A is paused!
+        {
+            let cmd = rapp.pending_cmd.as_mut().expect("race cmd");
+            if let FeatureKind::BoundaryPatchG2 {
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                interior_guides_3d,
+                ..
+            } = &mut cmd.kind
+            {
+                *support_face_id = Some(cyl_fid);
+                *support_face_signature = Some(cyl_sig.clone());
+                *continuity_mode = Some(BoundaryPatchMode::SupportedG1Tangent);
+                *interior_guides_3d = vec![[33.5, 30.0, 0.0]];
+            }
+            cmd.mark_dirty();
+            assert!(!cmd.is_preview_current());
+            assert!(cmd.current_preview_surface_continuity_if_fresh().is_none());
+            // Dispatch Preview B past debounce window while A is still held at gate!
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(120),
+            );
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(200),
+            );
+        }
+        // Release stale Preview A -> MUST be rejected fail-closed while Preview B finishes cleanly!
+        gate_a.release();
+        assert!(gate_a.wait_until_finished(std::time::Duration::from_secs(20)));
+        {
+            let cmd = rapp.pending_cmd.as_mut().expect("race cmd");
+            let gen_b = cmd.ensure_async_worker_for_test().latest_generation();
+            assert!(gen_b > gen_a);
+            assert!(cmd
+                .ensure_async_worker_for_test()
+                .wait_until_generation_settled_for_test(gen_b, std::time::Duration::from_secs(90)));
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(220),
+            );
+            assert!(
+                cmd.ensure_async_worker_for_test().stale_discarded_count() >= 1,
+                "stale Preview A must be counted as discarded"
+            );
+            let rep_b = cmd
+                .current_preview_surface_continuity_if_fresh()
+                .expect("Preview B fresh G1 continuity report");
+            assert_eq!(
+                rep_b.achieved_continuity,
+                SeamContinuityLevel::G1Tangent,
+                "late FreeC0 Preview A must NEVER overwrite newer G1 Preview B!"
+            );
+            assert!(rep_b.meets_requested);
+        }
+
+        // Race 2: Hold Preview C at gate -> Cancel via PropertyAction -> pending_cmd cleared cleanly!
+        let gate_c = {
+            let cmd = rapp.pending_cmd.as_mut().expect("race cmd");
+            if let FeatureKind::BoundaryPatchG2 { thickness_mm, .. } = &mut cmd.kind {
+                *thickness_mm = 2.4;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(300),
+            );
+            let gen_c = cmd.request_generation();
+            let gate = cmd
+                .ensure_async_worker_for_test()
+                .install_publish_gate_for_test(gen_c);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(380),
+            );
+            gate
+        };
+        assert!(gate_c.wait_until_arrived(std::time::Duration::from_secs(90)));
+        gate_c.release();
+        rapp.handle_property_action(&ctx, PropertyAction::CancelPendingFeature);
+        assert!(rapp.pending_cmd.is_none());
+
+        // Race 3: Hold Preview D at gate -> Undo while in-flight -> pending_cmd cancelled immediately!
+        rapp.ctrl.push_undo_labeled("DummyCheckpointBeforeRaceD");
+        rapp.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        let gate_d = {
+            let cmd = rapp.pending_cmd.as_mut().expect("race d cmd");
+            if let FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                interior_guides_3d,
+                thickness_mm,
+                ..
+            } = &mut cmd.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: on_cyl_loop.clone(),
+                    flip_orientation: false,
+                });
+                *support_face_id = Some(cyl_fid);
+                *support_face_signature = Some(cyl_sig.clone());
+                *continuity_mode = Some(BoundaryPatchMode::SupportedG1Tangent);
+                *interior_guides_3d = vec![[33.5, 30.0, 0.0]];
+                *thickness_mm = 2.2;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(500),
+            );
+            let gen_d = cmd.request_generation();
+            let gate = cmd
+                .ensure_async_worker_for_test()
+                .install_publish_gate_for_test(gen_d);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                t_race + std::time::Duration::from_millis(580),
+            );
+            gate
+        };
+        assert!(gate_d.wait_until_arrived(std::time::Duration::from_secs(90)));
+        gate_d.release();
+        rapp.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(
+            rapp.pending_cmd.is_none(),
+            "Undo while surfacing preview is in flight must immediately cancel pending_cmd"
+        );
+
+        // ------------------------------------------------------------------
+        // PART D: Same-Host Vorher/Nachher Metrics (Sync Rebuild vs Async UI Submit p95)
+        // ------------------------------------------------------------------
+        let mut sync_doc = rapp.ctrl.doc.clone();
+        let sync_fid = sync_doc.push_feature(
+            "SyncMetricG1",
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d: Vec::new(),
+                boundary_ref: Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: on_cyl_loop.clone(),
+                    flip_orientation: false,
+                }),
+                interior_guides_3d: vec![[33.5, 30.0, 0.0]],
+                thickness_mm: 2.0,
+                support_face_id: Some(cyl_fid),
+                support_face_signature: Some(cyl_sig.clone()),
+                continuity_mode: Some(BoundaryPatchMode::SupportedG1Tangent),
+            },
+        );
+        let t_sync = std::time::Instant::now();
+        let sync_out = sync_doc.rebuild(0.25);
+        let sync_rebuild_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+        let sync_rep = sync_out
+            .surface_continuity_reports
+            .get(&sync_fid)
+            .expect("sync metric report");
+        assert!(sync_rep.meets_requested);
+        assert_eq!(sync_rep.achieved_continuity, SeamContinuityLevel::G1Tangent);
+
+        rapp.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        let mut submit_samples_ms = Vec::with_capacity(9);
+        let base_t = std::time::Instant::now();
+        for i in 0..9usize {
+            let cmd = rapp.pending_cmd.as_mut().expect("metric cmd");
+            if let FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                interior_guides_3d,
+                thickness_mm,
+                ..
+            } = &mut cmd.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: on_cyl_loop.clone(),
+                    flip_orientation: false,
+                });
+                *support_face_id = Some(cyl_fid);
+                *support_face_signature = Some(cyl_sig.clone());
+                *continuity_mode = Some(BoundaryPatchMode::SupportedG1Tangent);
+                *interior_guides_3d = vec![[33.5, 30.0, 0.0]];
+                *thickness_mm = 2.0 + i as f64 * 0.2;
+            }
+            cmd.mark_dirty();
+            let ti = base_t + std::time::Duration::from_millis((i as u64) * 200);
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                ti,
+            );
+            let t_sub = std::time::Instant::now();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &rapp.ctrl.doc,
+                &rapp.ctrl.resolved_planes,
+                rapp.ctrl.solid.as_ref(),
+                Some(&rapp.ctrl.mesh),
+                Some(&rapp.ctrl.tnp_registry),
+                ti + std::time::Duration::from_millis(80),
+            );
+            submit_samples_ms.push(t_sub.elapsed().as_secs_f64() * 1000.0);
+        }
+        let final_gen = rapp
+            .pending_cmd
+            .as_mut()
+            .expect("metric cmd")
+            .ensure_async_worker_for_test()
+            .latest_generation();
+        assert!(rapp
+            .pending_cmd
+            .as_mut()
+            .expect("metric cmd")
+            .ensure_async_worker_for_test()
+            .wait_until_generation_settled_for_test(final_gen, std::time::Duration::from_secs(90)));
+
+        let mut sorted = submit_samples_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
+        println!(
+            "C18_METRICS: sync_surface_rebuild_ms={sync_rebuild_ms:.2} async_ui_submit_p50_ms={p50:.3} async_ui_submit_p95_ms={p95:.3} samples={submit_samples_ms:?} gap_mm={:.6} (tol={:.3}) angle_deg={:.4} (tol={:.2})",
+            sync_rep.max_position_gap_mm,
+            sync_rep.pos_tol_mm,
+            sync_rep.max_normal_angle_deg.unwrap_or(-1.0),
+            sync_rep.angle_tol_deg,
+        );
+        assert!(
+            p95 < 16.67,
+            "async UI submit p95 ({p95:.3} ms) must stay well below one 60 Hz frame (16.67 ms)"
+        );
+        rapp.cancel_pending_cmd(&ctx);
     }
 }

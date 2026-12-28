@@ -630,13 +630,87 @@ impl PartDocument {
                 *face_signature = None;
             }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id, ..
+                support_face_id,
+                support_face_signature,
+                boundary_ref,
+                ..
             } => {
-                let Some(&fid) = replacement_face_ids.first() else {
-                    return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
-                };
-                *support_face_id = Some(fid);
+                let mut rebound = false;
+                if let Some(&fid) = replacement_face_ids.first() {
+                    if support_face_id.is_some() || support_face_signature.is_some() {
+                        *support_face_id = Some(fid);
+                        *support_face_signature = None;
+                        rebound = true;
+                    } else if let Some(SurfaceProfileRef::FaceOuterLoop {
+                        face_id,
+                        face_signature,
+                        ..
+                    }) = boundary_ref.as_mut()
+                    {
+                        *face_id = fid;
+                        *face_signature = None;
+                        rebound = true;
+                    } else {
+                        *support_face_id = Some(fid);
+                        *support_face_signature = None;
+                        rebound = true;
+                    }
+                }
+                if !replacement_edge_ids.is_empty() {
+                    if let Some(SurfaceProfileRef::EdgeChain {
+                        edge_ids,
+                        edge_signatures,
+                        ..
+                    }) = boundary_ref.as_mut()
+                    {
+                        *edge_ids = replacement_edge_ids.to_vec();
+                        edge_signatures.clear();
+                        rebound = true;
+                    }
+                }
+                if !rebound {
+                    return Err(
+                        "Bitte 1 Ersatz-Flaeche oder Kantenkette im 3D-Viewport waehlen".into(),
+                    );
+                }
             }
+            FeatureKind::FillPatch {
+                boundary_ref: Some(bref),
+                ..
+            } => match bref {
+                SurfaceProfileRef::FaceOuterLoop {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    let Some(&fid) = replacement_face_ids.first() else {
+                        return Err(
+                            "Bitte 1 Ersatz-Flaeche fuer FillPatch im 3D-Viewport waehlen".into(),
+                        );
+                    };
+                    *face_id = fid;
+                    *face_signature = None;
+                }
+                SurfaceProfileRef::EdgeChain {
+                    edge_ids,
+                    edge_signatures,
+                    ..
+                } => {
+                    if replacement_edge_ids.is_empty() {
+                        return Err(
+                            "Bitte Ersatz-Kanten fuer FillPatch im 3D-Viewport waehlen".into()
+                        );
+                    }
+                    *edge_ids = replacement_edge_ids.to_vec();
+                    edge_signatures.clear();
+                }
+                _ => {
+                    return Err(format!(
+                        "Feature '{}' besitzt keine reparierbare Flaechen-/Kantenreferenz",
+                        label
+                    ));
+                }
+            },
             FeatureKind::RefPlane {
                 definition: Some(def),
                 ..
@@ -979,20 +1053,156 @@ impl PartDocument {
                 expected_face_keys = 1;
             }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id, ..
+                support_face_id,
+                support_face_signature,
+                boundary_ref,
+                ..
             } => {
-                if replacement_face_ids.len() != 1 {
-                    return Err(
-                        "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer BoundaryPatchG2 waehlen"
-                            .into(),
-                    );
+                let has_support = support_face_id.is_some() || support_face_signature.is_some();
+                let boundary_is_face =
+                    matches!(boundary_ref, Some(SurfaceProfileRef::FaceOuterLoop { .. }));
+                let boundary_is_edges =
+                    matches!(boundary_ref, Some(SurfaceProfileRef::EdgeChain { .. }));
+
+                if has_support || (!boundary_is_face && !boundary_is_edges) {
+                    if replacement_face_ids.is_empty() && !boundary_is_edges {
+                        return Err(
+                            "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer BoundaryPatchG2 waehlen"
+                                .into(),
+                        );
+                    }
+                    if !replacement_face_ids.is_empty() {
+                        if replacement_face_ids.len() != 1
+                            && !(has_support && boundary_is_face && replacement_face_ids.len() == 2)
+                        {
+                            return Err(
+                                "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer BoundaryPatchG2 waehlen"
+                                    .into(),
+                            );
+                        }
+                        let fid = replacement_face_ids[0];
+                        let (sig, klbl) = verify_upstream_face(fid)?;
+                        *support_face_id = Some(fid);
+                        *support_face_signature = Some(sig);
+                        bound_key_labels.push(klbl);
+                        expected_face_keys += 1;
+                        if replacement_face_ids.len() == 2 {
+                            if let Some(SurfaceProfileRef::FaceOuterLoop {
+                                face_id,
+                                face_signature,
+                                ..
+                            }) = boundary_ref.as_mut()
+                            {
+                                let bfid = replacement_face_ids[1];
+                                let (bsig, bklbl) = verify_upstream_face(bfid)?;
+                                *face_id = bfid;
+                                *face_signature = Some(bsig);
+                                bound_key_labels.push(bklbl);
+                                expected_face_keys += 1;
+                            }
+                        } else if boundary_is_face {
+                            // Keep existing boundary face key count consistent
+                            expected_face_keys += 1;
+                        }
+                    } else if has_support {
+                        expected_face_keys += 1;
+                    }
+                } else if boundary_is_face {
+                    if replacement_face_ids.len() != 1 {
+                        return Err(
+                            "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer BoundaryPatchG2-Randkontur waehlen"
+                                .into(),
+                        );
+                    }
+                    if let Some(SurfaceProfileRef::FaceOuterLoop {
+                        face_id,
+                        face_signature,
+                        ..
+                    }) = boundary_ref.as_mut()
+                    {
+                        let fid = replacement_face_ids[0];
+                        let (sig, klbl) = verify_upstream_face(fid)?;
+                        *face_id = fid;
+                        *face_signature = Some(sig);
+                        bound_key_labels.push(klbl);
+                        expected_face_keys = 1;
+                    }
                 }
-                let fid = replacement_face_ids[0];
-                let (_, klbl) = verify_upstream_face(fid)?;
-                *support_face_id = Some(fid);
-                bound_key_labels.push(klbl);
-                expected_face_keys = 1;
+
+                if boundary_is_edges {
+                    if !replacement_edge_ids.is_empty() {
+                        let mut sigs = Vec::with_capacity(replacement_edge_ids.len());
+                        for &eid in replacement_edge_ids {
+                            let (sig, klbl) = verify_upstream_edge(eid)?;
+                            sigs.push(sig);
+                            bound_key_labels.push(klbl);
+                        }
+                        if let Some(SurfaceProfileRef::EdgeChain {
+                            edge_ids,
+                            edge_signatures,
+                            ..
+                        }) = boundary_ref.as_mut()
+                        {
+                            *edge_ids = replacement_edge_ids.to_vec();
+                            *edge_signatures = sigs;
+                        }
+                        expected_edge_keys = replacement_edge_ids.len();
+                    } else if let Some(SurfaceProfileRef::EdgeChain { edge_ids, .. }) =
+                        boundary_ref.as_ref()
+                    {
+                        expected_edge_keys = edge_ids.len();
+                    }
+                }
             }
+            FeatureKind::FillPatch {
+                boundary_ref: Some(bref),
+                ..
+            } => match bref {
+                SurfaceProfileRef::FaceOuterLoop {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    if replacement_face_ids.len() != 1 {
+                        return Err(
+                            "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer FillPatch waehlen".into(),
+                        );
+                    }
+                    let fid = replacement_face_ids[0];
+                    let (sig, klbl) = verify_upstream_face(fid)?;
+                    *face_id = fid;
+                    *face_signature = Some(sig);
+                    bound_key_labels.push(klbl);
+                    expected_face_keys = 1;
+                }
+                SurfaceProfileRef::EdgeChain {
+                    edge_ids,
+                    edge_signatures,
+                    ..
+                } => {
+                    if replacement_edge_ids.is_empty() {
+                        return Err(
+                            "Bitte mindestens 1 Ersatz-Kante fuer FillPatch im Upstream-Koerper waehlen"
+                                .into(),
+                        );
+                    }
+                    let mut sigs = Vec::with_capacity(replacement_edge_ids.len());
+                    for &eid in replacement_edge_ids {
+                        let (sig, klbl) = verify_upstream_edge(eid)?;
+                        sigs.push(sig);
+                        bound_key_labels.push(klbl);
+                    }
+                    *edge_ids = replacement_edge_ids.to_vec();
+                    *edge_signatures = sigs;
+                    expected_edge_keys = replacement_edge_ids.len();
+                }
+                _ => {
+                    return Err(format!(
+                        "Feature '{}' besitzt keine reparierbare Flaechen-/Kantenreferenz",
+                        label
+                    ));
+                }
+            },
             FeatureKind::RefPlane {
                 definition: Some(def),
                 ..

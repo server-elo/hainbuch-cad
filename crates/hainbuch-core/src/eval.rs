@@ -2,8 +2,8 @@
 
 use crate::dag::DependencyGraph;
 use crate::document::{
-    apply_feature_field, import_cad_file_classified_with_supplemental, BooleanOp, FeatureKind,
-    FeatureNode, PartDocument,
+    apply_feature_field, import_cad_file_classified_with_supplemental, BooleanOp,
+    BoundaryPatchMode, FeatureKind, FeatureNode, PartDocument, SurfaceGuideRef, SurfaceProfileRef,
 };
 pub(crate) use crate::eval_profiles::extend_sweep_cutter_spine;
 use crate::eval_profiles::{extrude_profiles_nested, profile_to_polygon_2d};
@@ -13,13 +13,15 @@ use crate::threads::{self, lookup_thread_spec, DetectedKnurl, DetectedThread};
 use crate::{FeatureId, RefPlaneDef, ResolvedRefPlane};
 use hainbuch_kernel::{
     BrepSolid, DeepHealReport, GeometryAuditReport, KernelError, KernelErrorCode, MassProperties,
-    PlaneFrame, RenderMesh, SurfaceKind,
+    PlaneFrame, RenderMesh, SeamContinuityLevel, SeamContinuityTolerances, SurfaceKind,
+    SurfaceSeamContinuityReport,
 };
 use hainbuch_sketch::{
-    ClosedProfile2D, Sketch2D, Sketch3D, Sketch3DEntity, SolveReport, SolveStatus,
+    evaluate_spline_2d, sample_ellipse_points, ClosedProfile2D, Sketch2D, Sketch3D, Sketch3DEntity,
+    SketchEntity, SolveReport, SolveStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
@@ -152,6 +154,10 @@ pub struct RebuildOutput {
     /// Per-feature STEP import classification (solid vs supplemental surfaces / shell-only /
     /// multi-solid / ambiguous mixed geometry) and CAx-IF GVP verification reports.
     pub step_import_reports: HashMap<FeatureId, crate::step_validation::StepImportEvaluationReport>,
+    /// Per-feature verified B-Rep seam continuity reports for surfacing operations
+    /// (`BoundaryPatchG2` in `FreeC0Plate`, `SupportedG1Tangent`, `SupportedG2Curvature`).
+    /// Also populated with `meets_requested = false` on fail-closed continuity rejections.
+    pub surface_continuity_reports: BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
     pub tnp_registry: crate::tnp::TnpRegistry,
     pub elapsed_ms: f64,
     pub reused_features: usize,
@@ -221,6 +227,7 @@ pub(crate) struct CachedSketchArtifact {
     pub(crate) dag_hash: u64,
     pub(crate) frame: PlaneFrame,
     pub(crate) profiles: Vec<ClosedProfile2D>,
+    pub(crate) solved_sketch: Option<Sketch2D>,
     pub(crate) report: Option<SolveReport>,
     pub(crate) diagnostics: Vec<FeatureDiagnostic>,
     pub(crate) failed: bool,
@@ -374,6 +381,7 @@ pub(crate) struct ActiveSheetMetalState {
 
 pub(crate) struct EvalState {
     pub(crate) sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)>,
+    pub(crate) solved_sketches_2d: HashMap<FeatureId, (PlaneFrame, Sketch2D)>,
     pub(crate) failed_sketches: HashSet<FeatureId>,
     pub(crate) sketches_3d: HashMap<FeatureId, Sketch3D>,
     pub(crate) failed_sketches_3d: HashSet<FeatureId>,
@@ -391,6 +399,7 @@ pub(crate) struct EvalState {
     pub(crate) last_heal_report: Option<DeepHealReport>,
     pub(crate) step_import_reports:
         HashMap<FeatureId, crate::step_validation::StepImportEvaluationReport>,
+    pub(crate) surface_continuity_reports: BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
     pub(crate) diagnostics: Vec<FeatureDiagnostic>,
     pub(crate) last_evaluated_id: Option<FeatureId>,
     pub(crate) solid_generation: u64,
@@ -411,6 +420,7 @@ impl EvalState {
     ) -> Self {
         Self {
             sketches: HashMap::new(),
+            solved_sketches_2d: HashMap::new(),
             failed_sketches: HashSet::new(),
             sketches_3d: HashMap::new(),
             failed_sketches_3d: HashSet::new(),
@@ -427,6 +437,7 @@ impl EvalState {
             last_operation_quality: None,
             last_heal_report: None,
             step_import_reports: HashMap::new(),
+            surface_continuity_reports: BTreeMap::new(),
             diagnostics: Vec::new(),
             last_evaluated_id: None,
             solid_generation: 0,
@@ -947,6 +958,7 @@ impl EvalState {
         };
         Ok(Self {
             sketches: self.sketches.clone(),
+            solved_sketches_2d: self.solved_sketches_2d.clone(),
             failed_sketches: self.failed_sketches.clone(),
             sketches_3d: self.sketches_3d.clone(),
             failed_sketches_3d: self.failed_sketches_3d.clone(),
@@ -963,6 +975,7 @@ impl EvalState {
             last_operation_quality: self.last_operation_quality.clone(),
             last_heal_report: self.last_heal_report.clone(),
             step_import_reports: self.step_import_reports.clone(),
+            surface_continuity_reports: self.surface_continuity_reports.clone(),
             diagnostics: self.diagnostics.clone(),
             last_evaluated_id: self.last_evaluated_id,
             solid_generation: self.solid_generation,
@@ -1347,6 +1360,10 @@ impl EvalState {
                         } else {
                             self.sketches
                                 .insert(feat.id, (hit.frame, hit.profiles.clone()));
+                            if let Some(ref sk) = hit.solved_sketch {
+                                self.solved_sketches_2d
+                                    .insert(feat.id, (hit.frame, sk.clone()));
+                            }
                         }
                         return true;
                     }
@@ -1369,6 +1386,10 @@ impl EvalState {
                     .get(&feat.id)
                     .cloned()
                     .unwrap_or_else(|| (PlaneFrame::front(), Vec::new()));
+                let solved_sketch = self
+                    .solved_sketches_2d
+                    .get(&feat.id)
+                    .map(|(_, sk)| sk.clone());
                 let report = self.sketch_reports.get(&feat.id).cloned();
                 cache.insert_sketch(
                     feat.id,
@@ -1376,6 +1397,7 @@ impl EvalState {
                         dag_hash: bh,
                         frame,
                         profiles,
+                        solved_sketch,
                         report,
                         diagnostics: new_diags,
                         failed,
@@ -5334,15 +5356,30 @@ impl EvalState {
             }
             FeatureKind::FillPatch {
                 boundary_3d,
+                boundary_ref,
                 thickness_mm,
-            } => match BrepSolid::fill_boundary_patch(boundary_3d, *thickness_mm) {
-                Ok(patch) => {
-                    self.apply_boolean_or_restore(feat.id, patch, false);
+            } => {
+                let mut face_slot = 0usize;
+                let mut edge_offset = 0usize;
+                match self.resolve_surface_profile_3d(
+                    feat.id,
+                    boundary_ref.as_ref(),
+                    boundary_3d,
+                    &mut face_slot,
+                    &mut edge_offset,
+                    "FillPatch Randkontur",
+                ) {
+                    Ok(pts) => match BrepSolid::fill_boundary_patch(&pts, *thickness_mm) {
+                        Ok(patch) => {
+                            self.apply_boolean_or_restore(feat.id, patch, false);
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    },
+                    Err(diag) => self.diagnostics.push(*diag),
                 }
-                Err(e) => self
-                    .diagnostics
-                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
-            },
+            }
             FeatureKind::SurfaceKnit { tolerance_mm } => {
                 if !tolerance_mm.is_finite() || *tolerance_mm < 1e-6 || *tolerance_mm > 10.0 {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -5368,15 +5405,46 @@ impl EvalState {
             FeatureKind::RuledSurface {
                 loop_a_3d,
                 loop_b_3d,
+                profile_a_ref,
+                profile_b_ref,
                 thickness_mm,
-            } => match BrepSolid::make_ruled_surface(loop_a_3d, loop_b_3d, *thickness_mm) {
-                Ok(ruled) => {
-                    self.apply_boolean_or_restore(feat.id, ruled, false);
+            } => {
+                let mut face_slot = 0usize;
+                let mut edge_offset = 0usize;
+                let res_a = self.resolve_surface_profile_3d(
+                    feat.id,
+                    profile_a_ref.as_ref(),
+                    loop_a_3d,
+                    &mut face_slot,
+                    &mut edge_offset,
+                    "RuledSurface Profil A",
+                );
+                let res_b = self.resolve_surface_profile_3d(
+                    feat.id,
+                    profile_b_ref.as_ref(),
+                    loop_b_3d,
+                    &mut face_slot,
+                    &mut edge_offset,
+                    "RuledSurface Profil B",
+                );
+                match (res_a, res_b) {
+                    (Ok(pts_a), Ok(pts_b)) => {
+                        match BrepSolid::make_ruled_surface(&pts_a, &pts_b, *thickness_mm) {
+                            Ok(ruled) => {
+                                self.apply_boolean_or_restore(feat.id, ruled, false);
+                            }
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        }
+                    }
+                    (Err(d), Ok(_)) | (Ok(_), Err(d)) => self.diagnostics.push(*d),
+                    (Err(d1), Err(d2)) => {
+                        self.diagnostics.push(*d1);
+                        self.diagnostics.push(*d2);
+                    }
                 }
-                Err(e) => self
-                    .diagnostics
-                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
-            },
+            }
             FeatureKind::SurfaceTrim {
                 plane_origin_mm,
                 plane_normal,
@@ -5417,36 +5485,18 @@ impl EvalState {
                         "SurfaceExtend erfordert einen bestehenden Grundkoerper",
                     ));
                 } else {
-                    let has_tnp = self
-                        .tnp_face_refs
-                        .get(&feat.id)
-                        .is_some_and(|v| !v.is_empty());
-                    let target_id = if has_tnp || face_signature.is_some() {
-                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
-                        let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
-                        if !res.ambiguous.is_empty() {
-                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
-                            self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::AmbiguousReference,
-                                format!(
-                                    "Flaechenreferenz{key_lbl} mehrdeutig - bitte neu auswaehlen"
-                                ),
-                            ));
+                    let target_id = match self.resolve_surface_face_slot(
+                        feat.id,
+                        0,
+                        *face_id,
+                        face_signature.as_ref(),
+                        "SurfaceExtend Ziel-Flaeche",
+                    ) {
+                        Ok(id) => id,
+                        Err(diag) => {
+                            self.diagnostics.push(*diag);
                             return;
                         }
-                        if !res.missing.is_empty() || res.ids.is_empty() {
-                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
-                            self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::MissingReference,
-                                format!("Referenzierte Flaeche{key_lbl} nicht mehr gefunden"),
-                            ));
-                            return;
-                        }
-                        res.ids[0]
-                    } else {
-                        *face_id
                     };
                     let Some(base) = self.current_solid.as_ref() else {
                         return;
@@ -5465,75 +5515,185 @@ impl EvalState {
             }
             FeatureKind::BoundaryPatchG2 {
                 boundary_3d,
+                boundary_ref,
                 interior_guides_3d,
                 thickness_mm,
                 support_face_id,
+                support_face_signature,
+                continuity_mode,
             } => {
-                if let Some(sfid) = *support_face_id {
+                let has_support_ref = support_face_id.is_some() || support_face_signature.is_some();
+                let mode =
+                    BoundaryPatchMode::effective_for_legacy(*continuity_mode, has_support_ref);
+                let tols = SeamContinuityTolerances::default();
+                let mut face_slot = 0usize;
+                let mut edge_offset = 0usize;
+
+                if mode.requires_support_face() {
+                    let requested = mode.requested_continuity();
+                    let push_rejected_report =
+                        |reports: &mut BTreeMap<FeatureId, SurfaceSeamContinuityReport>,
+                         reason: String| {
+                            reports.insert(
+                                feat.id,
+                                SurfaceSeamContinuityReport {
+                                    requested_continuity: requested,
+                                    achieved_continuity: SeamContinuityLevel::None,
+                                    qualified_seam_count: 0,
+                                    total_boundary_edge_count: 0,
+                                    sample_count_per_seam: tols.samples_per_edge,
+                                    pos_tol_mm: tols.pos_tol_mm,
+                                    angle_tol_deg: tols.angle_tol_deg,
+                                    curvature_tol_inv_mm: tols.curvature_tol_inv_mm,
+                                    max_position_gap_mm: 0.0,
+                                    max_normal_angle_deg: None,
+                                    max_curvature_diff_inv_mm: None,
+                                    seam_edges: Vec::new(),
+                                    meets_requested: false,
+                                    sampling_caveat: format!(
+                                        "Diskrete f64-Stichprobe ({} Stationen/Nahtkante) — Pruefung vor Aufbau fehlgeschlagen.",
+                                        tols.samples_per_edge
+                                    ),
+                                    diagnostic: Some(reason),
+                                },
+                            );
+                        };
+
                     if self.current_solid.is_none() {
+                        let msg = "BoundaryPatch mit Stuetzflaeche erfordert einen Grundkoerper"
+                            .to_string();
+                        push_rejected_report(&mut self.surface_continuity_reports, msg.clone());
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::NoBaseBody,
-                            "BoundaryPatchG2 mit Stuetzflaeche erfordert einen Grundkoerper",
+                            msg,
                         ));
                         return;
                     }
-                    let has_tnp = self
+                    let has_tnp_faces = self
                         .tnp_face_refs
                         .get(&feat.id)
                         .is_some_and(|v| !v.is_empty());
-                    let target_sfid = if has_tnp {
-                        let res = self.resolve_faces_for_feature(feat.id, &[sfid], &[]);
-                        if !res.ambiguous.is_empty() {
-                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
-                            self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::AmbiguousReference,
-                                format!(
-                                    "Stuetzflaechen-Referenz{key_lbl} fuer BoundaryPatchG2 mehrdeutig"
-                                ),
-                            ));
+                    if !has_support_ref && !has_tnp_faces {
+                        let msg = format!(
+                            "BoundaryPatch im Modus {} erfordert eine gebundene Stuetzflaeche",
+                            requested.label_short()
+                        );
+                        push_rejected_report(&mut self.surface_continuity_reports, msg.clone());
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            msg,
+                        ));
+                        return;
+                    }
+                    let raw_sfid = support_face_id.unwrap_or(0);
+                    let target_sfid = match self.resolve_surface_face_slot(
+                        feat.id,
+                        0,
+                        raw_sfid,
+                        support_face_signature.as_ref(),
+                        "BoundaryPatch Stuetzflaeche",
+                    ) {
+                        Ok(id) => {
+                            face_slot = 1;
+                            id
+                        }
+                        Err(diag) => {
+                            push_rejected_report(
+                                &mut self.surface_continuity_reports,
+                                diag.message.clone(),
+                            );
+                            self.diagnostics.push(*diag);
                             return;
                         }
-                        if !res.missing.is_empty() || res.ids.is_empty() {
-                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
-                            self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::MissingReference,
-                                format!(
-                                    "Referenzierte Stuetzflaeche{key_lbl} fuer BoundaryPatchG2 nicht mehr gefunden"
-                                ),
-                            ));
+                    };
+                    let boundary_pts = match self.resolve_surface_profile_3d(
+                        feat.id,
+                        boundary_ref.as_ref(),
+                        boundary_3d,
+                        &mut face_slot,
+                        &mut edge_offset,
+                        "BoundaryPatch Randkontur",
+                    ) {
+                        Ok(pts) => pts,
+                        Err(diag) => {
+                            push_rejected_report(
+                                &mut self.surface_continuity_reports,
+                                diag.message.clone(),
+                            );
+                            self.diagnostics.push(*diag);
                             return;
                         }
-                        res.ids[0]
-                    } else {
-                        sfid
                     };
                     let Some(base) = self.current_solid.as_ref() else {
                         return;
                     };
-                    let res = base.make_g1_boundary_patch_on_face(
+                    match base.build_supported_boundary_patch_verified(
                         target_sfid,
-                        boundary_3d,
+                        &boundary_pts,
                         interior_guides_3d,
                         *thickness_mm,
-                    );
-                    match res {
-                        Ok(patch) => {
+                        requested,
+                        tols,
+                    ) {
+                        Ok((Some(patch), report)) if report.meets_requested => {
+                            self.surface_continuity_reports.insert(feat.id, report);
                             self.apply_boolean_or_restore(feat.id, patch, false);
                         }
-                        Err(e) => self
-                            .diagnostics
-                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Ok((_, report)) => {
+                            let msg = report.diagnostic.clone().unwrap_or_else(|| {
+                                format!(
+                                    "BoundaryPatch {} an Stuetzflaeche F{} nicht erreicht (erreicht: {})",
+                                    report.requested_continuity.label_short(),
+                                    target_sfid,
+                                    report.achieved_continuity.label_short()
+                                )
+                            });
+                            self.surface_continuity_reports.insert(feat.id, report);
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::Kernel,
+                                msg,
+                            ));
+                        }
+                        Err(e) => {
+                            push_rejected_report(
+                                &mut self.surface_continuity_reports,
+                                e.message.clone(),
+                            );
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
+                        }
                     }
                 } else {
-                    match BrepSolid::make_g2_boundary_patch(
+                    // Explicit FreeC0Plate (or legacy BoundaryPatchG2 without support face):
+                    // NEVER claims G1 or G2 — honestly reports G0Position.
+                    if has_support_ref {
+                        face_slot = 1;
+                    }
+                    let boundary_pts = match self.resolve_surface_profile_3d(
+                        feat.id,
+                        boundary_ref.as_ref(),
                         boundary_3d,
+                        &mut face_slot,
+                        &mut edge_offset,
+                        "BoundaryPatch Randkontur",
+                    ) {
+                        Ok(pts) => pts,
+                        Err(diag) => {
+                            self.diagnostics.push(*diag);
+                            return;
+                        }
+                    };
+                    match BrepSolid::make_free_c0_boundary_patch_with_report(
+                        &boundary_pts,
                         interior_guides_3d,
                         *thickness_mm,
+                        tols,
                     ) {
-                        Ok(patch) => {
+                        Ok((patch, report)) => {
+                            self.surface_continuity_reports.insert(feat.id, report);
                             self.apply_boolean_or_restore(feat.id, patch, false);
                         }
                         Err(e) => self
@@ -5546,22 +5706,69 @@ impl EvalState {
                 start_loop_3d,
                 end_loop_3d,
                 guide_curve_3d,
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
                 num_sections,
                 twist_deg,
-            } => match BrepSolid::make_guide_loft(
-                start_loop_3d,
-                end_loop_3d,
-                guide_curve_3d,
-                *num_sections,
-                *twist_deg,
-            ) {
-                Ok(lofted) => {
-                    self.apply_boolean_or_restore(feat.id, lofted, false);
+            } => {
+                let mut face_slot = 0usize;
+                let mut edge_offset = 0usize;
+                let res_start = self.resolve_surface_profile_3d(
+                    feat.id,
+                    start_profile_ref.as_ref(),
+                    start_loop_3d,
+                    &mut face_slot,
+                    &mut edge_offset,
+                    "GuideLoft Startprofil",
+                );
+                let res_end = self.resolve_surface_profile_3d(
+                    feat.id,
+                    end_profile_ref.as_ref(),
+                    end_loop_3d,
+                    &mut face_slot,
+                    &mut edge_offset,
+                    "GuideLoft Endprofil",
+                );
+                let res_guide = self.resolve_surface_guide_3d(
+                    feat.id,
+                    guide_ref.as_ref(),
+                    guide_curve_3d,
+                    &mut edge_offset,
+                    "GuideLoft Leitkurve",
+                );
+                let mut any_err = false;
+                if let Err(d) = &res_start {
+                    self.diagnostics.push((**d).clone());
+                    any_err = true;
                 }
-                Err(e) => self
-                    .diagnostics
-                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
-            },
+                if let Err(d) = &res_end {
+                    self.diagnostics.push((**d).clone());
+                    any_err = true;
+                }
+                if let Err(d) = &res_guide {
+                    self.diagnostics.push((**d).clone());
+                    any_err = true;
+                }
+                if !any_err {
+                    if let (Ok(pts_s), Ok(pts_e), Ok(pts_g)) = (res_start, res_end, res_guide) {
+                        match BrepSolid::make_guide_loft(
+                            &pts_s,
+                            &pts_e,
+                            &pts_g,
+                            *num_sections,
+                            *twist_deg,
+                        ) {
+                            Ok(lofted) => {
+                                self.apply_boolean_or_restore(feat.id, lofted, false);
+                            }
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        }
+                    }
+                }
+            }
             FeatureKind::CurveDrivenPattern {
                 curve_3d,
                 count,
@@ -6722,6 +6929,7 @@ impl EvalState {
                     ),
                 ));
                 self.sketches.remove(&feat_id);
+                self.solved_sketches_2d.remove(&feat_id);
                 self.failed_sketches.insert(feat_id);
             }
             SolveStatus::NotConverged => {
@@ -6734,6 +6942,7 @@ impl EvalState {
                     ),
                 ));
                 self.sketches.remove(&feat_id);
+                self.solved_sketches_2d.remove(&feat_id);
                 self.failed_sketches.insert(feat_id);
             }
             SolveStatus::OverDefined => {
@@ -6748,6 +6957,7 @@ impl EvalState {
                         ),
                     ));
                     self.sketches.remove(&feat_id);
+                    self.solved_sketches_2d.remove(&feat_id);
                     self.failed_sketches.insert(feat_id);
                 } else if residual_invalid {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -6759,6 +6969,7 @@ impl EvalState {
                         ),
                     ));
                     self.sketches.remove(&feat_id);
+                    self.solved_sketches_2d.remove(&feat_id);
                     self.failed_sketches.insert(feat_id);
                 } else {
                     let red_suffix = if red_ids.is_empty() {
@@ -6776,6 +6987,7 @@ impl EvalState {
                     ));
                     let profiles = sk.extract_profiles();
                     self.sketches.insert(feat_id, (frame, profiles));
+                    self.solved_sketches_2d.insert(feat_id, (frame, sk.clone()));
                 }
             }
             SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
@@ -6789,6 +7001,7 @@ impl EvalState {
                         ),
                     ));
                     self.sketches.remove(&feat_id);
+                    self.solved_sketches_2d.remove(&feat_id);
                     self.failed_sketches.insert(feat_id);
                 } else if residual_invalid {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -6800,13 +7013,672 @@ impl EvalState {
                         ),
                     ));
                     self.sketches.remove(&feat_id);
+                    self.solved_sketches_2d.remove(&feat_id);
                     self.failed_sketches.insert(feat_id);
                 } else {
                     let profiles = sk.extract_profiles();
                     self.sketches.insert(feat_id, (frame, profiles));
+                    self.solved_sketches_2d.insert(feat_id, (frame, sk.clone()));
                 }
             }
         }
+    }
+
+    fn resolve_surface_face_slot(
+        &mut self,
+        feat_id: FeatureId,
+        face_slot: usize,
+        raw_face_id: u32,
+        sig: Option<&FaceSignature>,
+        label: &str,
+    ) -> Result<u32, Box<FeatureDiagnostic>> {
+        if let Some(keys) = self.tnp_face_refs.get(&feat_id).cloned() {
+            if !keys.is_empty() {
+                // Fail-closed Cycle 2 rule: when TNP face keys are bound on this feature,
+                // NEVER fall back to FaceSignature or raw face_id on Missing/Ambiguous!
+                let Some(key) = keys.get(face_slot) else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!("TNP-Flaechenschluessel (Slot #{face_slot}) fuer {label} fehlt"),
+                    )));
+                };
+                return match self.resolve_tnp_face_with_hint(
+                    key,
+                    sig,
+                    crate::tnp::TnpResolutionPolicy::ExactOne,
+                ) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
+                        Ok(hits[0])
+                    }
+                    crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                        let key_lbl = self.format_tnp_face_key_label(feat_id, face_slot);
+                        Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::AmbiguousReference,
+                            format!(
+                                "Flaechenreferenz{key_lbl} fuer {label} mehrdeutig - bitte neu auswaehlen"
+                            ),
+                        )))
+                    }
+                    crate::tnp::TnpResolutionOutcome::Missing
+                    | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                        let key_lbl = self.format_tnp_face_key_label(feat_id, face_slot);
+                        Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Referenzierte Flaeche{key_lbl} fuer {label} nicht mehr gefunden"
+                            ),
+                        )))
+                    }
+                };
+            }
+        }
+        // Genuine legacy path (no persistent TNP keys bound on this feature):
+        if raw_face_id == 0 && sig.is_none() {
+            return Err(Box::new(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::MissingReference,
+                format!(
+                    "{label}: keine Flaeche gewaehlt (face_id == 0 ohne gueltige TNP-Referenz abgelehnt)"
+                ),
+            )));
+        }
+        if let Some(s) = sig {
+            let Some(mesh) = self.get_or_build_resolve_mesh() else {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::NoBaseBody,
+                    format!("{label} erfordert einen bestehenden Grundkoerper"),
+                )));
+            };
+            let res = resolve_faces(mesh, &[raw_face_id], std::slice::from_ref(s));
+            if !res.ambiguous.is_empty() {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::AmbiguousReference,
+                    format!("Flaechenreferenz fuer {label} mehrdeutig - bitte neu auswaehlen"),
+                )));
+            }
+            if !res.missing.is_empty() || res.ids.is_empty() {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::MissingReference,
+                    format!("Referenzierte Flaeche fuer {label} nicht mehr gefunden"),
+                )));
+            }
+            return Ok(res.ids[0]);
+        }
+        Ok(raw_face_id)
+    }
+
+    fn resolve_surface_edge_slice(
+        &mut self,
+        feat_id: FeatureId,
+        edge_offset: usize,
+        raw_edge_ids: &[u32],
+        sigs: &[EdgeSignature],
+        label: &str,
+    ) -> Result<Vec<u32>, Box<FeatureDiagnostic>> {
+        let expected_len = raw_edge_ids.len().max(sigs.len());
+        if expected_len == 0 {
+            return Err(Box::new(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::MissingReference,
+                format!("{label}: keine 3D-Kanten ausgewaehlt"),
+            )));
+        }
+        if let Some(keys) = self.tnp_edge_refs.get(&feat_id).cloned() {
+            if !keys.is_empty() {
+                let Some(slice) = keys.get(edge_offset..edge_offset + expected_len) else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!(
+                            "TNP-Kantenschluessel fuer {label} unvollstaendig (erwartet {expected_len}, verfuegbar {})",
+                            keys.len().saturating_sub(edge_offset)
+                        ),
+                    )));
+                };
+                let mut resolved = Vec::with_capacity(expected_len);
+                for (i, k) in slice.iter().enumerate() {
+                    match self.resolve_tnp_edge_with_hint(
+                        k,
+                        sigs.get(i),
+                        crate::tnp::TnpResolutionPolicy::ExactOne,
+                    ) {
+                        crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
+                            resolved.push(hits[0]);
+                        }
+                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                            return Err(Box::new(FeatureDiagnostic::error(
+                                feat_id,
+                                DiagCode::AmbiguousReference,
+                                format!(
+                                    "Kantenreferenz ({k}) fuer {label} mehrdeutig - bitte neu auswaehlen"
+                                ),
+                            )));
+                        }
+                        crate::tnp::TnpResolutionOutcome::Missing
+                        | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                            return Err(Box::new(FeatureDiagnostic::error(
+                                feat_id,
+                                DiagCode::MissingReference,
+                                format!(
+                                    "Referenzierte Kante ({k}) fuer {label} nicht mehr gefunden"
+                                ),
+                            )));
+                        }
+                    }
+                }
+                return Ok(resolved);
+            }
+        }
+        if !sigs.is_empty() {
+            let Some(mesh) = self.get_or_build_resolve_mesh() else {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::NoBaseBody,
+                    format!("{label} erfordert einen bestehenden Grundkoerper"),
+                )));
+            };
+            let res = resolve_edges(mesh, raw_edge_ids, sigs);
+            if !res.ambiguous.is_empty() {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::AmbiguousReference,
+                    format!("Kantenreferenz fuer {label} mehrdeutig - bitte neu auswaehlen"),
+                )));
+            }
+            if !res.missing.is_empty() || res.ids.len() != expected_len {
+                return Err(Box::new(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::MissingReference,
+                    format!("Referenzierte Kanten fuer {label} nicht mehr vollstaendig gefunden"),
+                )));
+            }
+            return Ok(res.ids);
+        }
+        if raw_edge_ids.contains(&0) {
+            return Err(Box::new(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::InvalidParameter,
+                format!("{label}: ungueltige Kanten-ID #0 abgelehnt"),
+            )));
+        }
+        Ok(raw_edge_ids.to_vec())
+    }
+
+    fn resolve_surface_profile_3d(
+        &mut self,
+        feat_id: FeatureId,
+        profile_ref: Option<&SurfaceProfileRef>,
+        legacy_pts: &[[f64; 3]],
+        face_slot: &mut usize,
+        edge_offset: &mut usize,
+        label: &str,
+    ) -> Result<Vec<[f64; 3]>, Box<FeatureDiagnostic>> {
+        let mut pts: Vec<[f64; 3]> = match profile_ref {
+            Some(SurfaceProfileRef::SketchProfile {
+                sketch_id,
+                profile_index,
+                flip_orientation,
+            }) => {
+                if self.failed_sketches.contains(sketch_id)
+                    || self.failed_sketches_3d.contains(sketch_id)
+                {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!(
+                            "Referenzierte Skizze #{sketch_id} fuer {label} ist fehlerhaft – Feature uebersprungen"
+                        ),
+                    )));
+                }
+                let mut loop_pts = if let Some((frame, profiles)) = self.sketches.get(sketch_id) {
+                    if profiles.is_empty() {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::NoClosedProfiles,
+                            format!(
+                                "Skizze #{sketch_id} fuer {label} enthaelt keine geschlossene Kontur (offene Skizze abgelehnt)"
+                            ),
+                        )));
+                    }
+                    let Some(prof) = profiles.get(*profile_index) else {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Profil-Index #{profile_index} in Skizze #{sketch_id} fuer {label} ungueltig ({} Profile verfuegbar)",
+                                profiles.len()
+                            ),
+                        )));
+                    };
+                    profile_to_polygon_2d(prof)
+                        .into_iter()
+                        .map(|[u, v]| frame.to_world(u, v).to_array())
+                        .collect::<Vec<[f64; 3]>>()
+                } else if let Some(s3d) = self.sketches_3d.get(sketch_id) {
+                    let polylines = s3d.sample_spine_polylines(12);
+                    let closed_loops: Vec<Vec<[f64; 3]>> = polylines
+                        .into_iter()
+                        .filter_map(|mut poly| {
+                            if poly.len() < 4 {
+                                return None;
+                            }
+                            let a = poly.first().copied()?;
+                            let b = poly.last().copied()?;
+                            let gap = ((a[0] - b[0]).powi(2)
+                                + (a[1] - b[1]).powi(2)
+                                + (a[2] - b[2]).powi(2))
+                            .sqrt();
+                            if gap <= 1e-2 {
+                                poly.pop();
+                                (poly.len() >= 3).then_some(poly)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if closed_loops.is_empty() {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::NoClosedProfiles,
+                            format!(
+                                "3D-Skizze #{sketch_id} fuer {label} ist offen (erfordert geschlossene 3D-Schleife)"
+                            ),
+                        )));
+                    }
+                    let Some(chosen) = closed_loops.get(*profile_index) else {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "3D-Profil-Index #{profile_index} in 3D-Skizze #{sketch_id} fuer {label} ungueltig ({} geschlossene Schleifen)",
+                                closed_loops.len()
+                            ),
+                        )));
+                    };
+                    chosen.clone()
+                } else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!("Referenzierte Skizze #{sketch_id} fuer {label} nicht gefunden"),
+                    )));
+                };
+                if *flip_orientation {
+                    loop_pts.reverse();
+                }
+                loop_pts
+            }
+            Some(SurfaceProfileRef::FaceOuterLoop {
+                face_id,
+                face_signature,
+                flip_orientation,
+            }) => {
+                if self.current_solid.is_none() {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} (Flaechen-Aussenkontur) erfordert einen Grundkoerper"),
+                    )));
+                }
+                let slot = *face_slot;
+                *face_slot += 1;
+                let resolved_fid = self.resolve_surface_face_slot(
+                    feat_id,
+                    slot,
+                    *face_id,
+                    face_signature.as_ref(),
+                    label,
+                )?;
+                let Some(solid) = self.current_solid.as_ref() else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} erfordert einen Grundkoerper"),
+                    )));
+                };
+                let mut loop_pts = solid
+                    .face_outer_boundary_points_f64(resolved_fid, 0.05)
+                    .map_err(|e| Box::new(FeatureDiagnostic::kernel(feat_id, &e)))?;
+                if *flip_orientation {
+                    loop_pts.reverse();
+                }
+                loop_pts
+            }
+            Some(SurfaceProfileRef::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                flip_orientation,
+            }) => {
+                if self.current_solid.is_none() {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} (3D-Kantenkette) erfordert einen Grundkoerper"),
+                    )));
+                }
+                let off = *edge_offset;
+                let count = edge_ids.len().max(edge_signatures.len());
+                *edge_offset += count;
+                let resolved_eids = self.resolve_surface_edge_slice(
+                    feat_id,
+                    off,
+                    edge_ids,
+                    edge_signatures,
+                    label,
+                )?;
+                let Some(solid) = self.current_solid.as_ref() else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} erfordert einen Grundkoerper"),
+                    )));
+                };
+                let mut loop_pts = solid
+                    .ordered_edge_chain_points_f64(&resolved_eids, true, 0.05)
+                    .map_err(|e| Box::new(FeatureDiagnostic::kernel(feat_id, &e)))?;
+                if *flip_orientation {
+                    loop_pts.reverse();
+                }
+                loop_pts
+            }
+            Some(SurfaceProfileRef::ManualPoints3D {
+                points_3d,
+                flip_orientation,
+            }) => {
+                let mut loop_pts = points_3d.clone();
+                if *flip_orientation {
+                    loop_pts.reverse();
+                }
+                loop_pts
+            }
+            None => legacy_pts.to_vec(),
+        };
+
+        if pts.len() < 3 || pts.iter().any(|p| !p.iter().all(|c| valid_coord(*c))) {
+            return Err(Box::new(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::InvalidParameter,
+                format!(
+                    "{label}: mindestens 3 endliche 3D-Randpunkte erforderlich (erhalten: {})",
+                    pts.len()
+                ),
+            )));
+        }
+        // Remove duplicated closing vertex if caller provided explicit closure
+        if pts.len() >= 4 {
+            if let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) {
+                let gap =
+                    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                if gap <= 1e-5 {
+                    pts.pop();
+                }
+            }
+        }
+        Ok(pts)
+    }
+
+    fn sample_2d_sketch_curves_world_f64(frame: &PlaneFrame, sk: &Sketch2D) -> Vec<Vec<[f64; 3]>> {
+        let pt_pos = |pid: hainbuch_sketch::EntityId| -> Option<[f64; 2]> {
+            sk.entities.iter().find_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } if id == pid => Some([x, y]),
+                _ => None,
+            })
+        };
+        let to_w = |[u, v]: [f64; 2]| -> [f64; 3] { frame.to_world(u, v).to_array() };
+        let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+        for ent in &sk.entities {
+            if ent.is_construction() {
+                continue;
+            }
+            match ent {
+                SketchEntity::Line { start, end, .. } => {
+                    if let (Some(a), Some(b)) = (pt_pos(*start), pt_pos(*end)) {
+                        if (a[0] - b[0]).hypot(a[1] - b[1]) >= 1e-6 {
+                            out.push(vec![to_w(a), to_w(b)]);
+                        }
+                    }
+                }
+                SketchEntity::Arc {
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    ..
+                } => {
+                    if let (Some(c), Some(s), Some(e)) =
+                        (pt_pos(*center), pt_pos(*start), pt_pos(*end))
+                    {
+                        let r = (s[0] - c[0]).hypot(s[1] - c[1]);
+                        if r >= 1e-6 {
+                            let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+                            let a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
+                            let mut sweep = if *ccw {
+                                (a1 - a0).rem_euclid(std::f64::consts::TAU)
+                            } else {
+                                -((a0 - a1).rem_euclid(std::f64::consts::TAU))
+                            };
+                            if sweep.abs() < 1e-6 {
+                                sweep = if *ccw {
+                                    std::f64::consts::TAU
+                                } else {
+                                    -std::f64::consts::TAU
+                                };
+                            }
+                            let steps = 16usize;
+                            let pts: Vec<[f64; 3]> = (0..=steps)
+                                .map(|k| {
+                                    let ang = a0 + sweep * (k as f64 / steps as f64);
+                                    to_w([c[0] + r * ang.cos(), c[1] + r * ang.sin()])
+                                })
+                                .collect();
+                            out.push(pts);
+                        }
+                    }
+                }
+                SketchEntity::Spline {
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let ctrl: Vec<[f64; 2]> = control_points
+                        .iter()
+                        .filter_map(|&pid| pt_pos(pid))
+                        .collect();
+                    if ctrl.len() >= 2 {
+                        let sampled = evaluate_spline_2d(&ctrl, *closed, 12);
+                        if sampled.len() >= 2 {
+                            out.push(sampled.into_iter().map(to_w).collect());
+                        }
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => {
+                    if let Some(c) = pt_pos(*center) {
+                        if *radius > 1e-6 {
+                            let pts: Vec<[f64; 3]> = (0..=24)
+                                .map(|k| {
+                                    let a = (k as f64) * std::f64::consts::TAU / 24.0;
+                                    to_w([c[0] + radius * a.cos(), c[1] + radius * a.sin()])
+                                })
+                                .collect();
+                            out.push(pts);
+                        }
+                    }
+                }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if let Some(c) = pt_pos(*center) {
+                        let pts = sample_ellipse_points(c[0], c[1], *rx, *ry, *rotation_rad, 32);
+                        if pts.len() >= 3 {
+                            let mut w: Vec<[f64; 3]> = pts.into_iter().map(to_w).collect();
+                            if let Some(&first) = w.first() {
+                                w.push(first);
+                            }
+                            out.push(w);
+                        }
+                    }
+                }
+                SketchEntity::Rectangle {
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let hw = width * 0.5;
+                    let hh = height * 0.5;
+                    if hw > 1e-6 && hh > 1e-6 {
+                        out.push(vec![
+                            to_w([cx - hw, cy - hh]),
+                            to_w([cx + hw, cy - hh]),
+                            to_w([cx + hw, cy + hh]),
+                            to_w([cx - hw, cy + hh]),
+                            to_w([cx - hw, cy - hh]),
+                        ]);
+                    }
+                }
+                SketchEntity::Point { .. } | SketchEntity::Slot { .. } => {}
+            }
+        }
+        out
+    }
+
+    fn resolve_surface_guide_3d(
+        &mut self,
+        feat_id: FeatureId,
+        guide_ref: Option<&SurfaceGuideRef>,
+        legacy_pts: &[[f64; 3]],
+        edge_offset: &mut usize,
+        label: &str,
+    ) -> Result<Vec<[f64; 3]>, Box<FeatureDiagnostic>> {
+        let pts: Vec<[f64; 3]> = match guide_ref {
+            Some(SurfaceGuideRef::SketchCurve {
+                sketch_id,
+                entity_index,
+                flip_orientation,
+            }) => {
+                if self.failed_sketches.contains(sketch_id)
+                    || self.failed_sketches_3d.contains(sketch_id)
+                {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!(
+                            "Referenzierte Leitkurven-Skizze #{sketch_id} fuer {label} ist fehlerhaft"
+                        ),
+                    )));
+                }
+                let mut curve = if let Some(s3d) = self.sketches_3d.get(sketch_id) {
+                    let polylines = s3d.sample_spine_polylines(12);
+                    let Some(chosen) = polylines.get(*entity_index) else {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Leitkurven-Index #{entity_index} in 3D-Skizze #{sketch_id} fuer {label} ungueltig ({} Kurven)",
+                                polylines.len()
+                            ),
+                        )));
+                    };
+                    chosen.clone()
+                } else if let Some((frame, sk2d)) = self.solved_sketches_2d.get(sketch_id) {
+                    let curves = Self::sample_2d_sketch_curves_world_f64(frame, sk2d);
+                    let Some(chosen) = curves.get(*entity_index) else {
+                        return Err(Box::new(FeatureDiagnostic::error(
+                            feat_id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Leitkurven-Index #{entity_index} in Skizze #{sketch_id} fuer {label} ungueltig ({} Kurven)",
+                                curves.len()
+                            ),
+                        )));
+                    };
+                    chosen.clone()
+                } else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::MissingReference,
+                        format!(
+                            "Referenzierte Leitkurven-Skizze #{sketch_id} fuer {label} nicht gefunden"
+                        ),
+                    )));
+                };
+                if *flip_orientation {
+                    curve.reverse();
+                }
+                curve
+            }
+            Some(SurfaceGuideRef::EdgeChain {
+                edge_ids,
+                edge_signatures,
+                flip_orientation,
+            }) => {
+                if self.current_solid.is_none() {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} (3D-Kantenkette) erfordert einen Grundkoerper"),
+                    )));
+                }
+                let off = *edge_offset;
+                let count = edge_ids.len().max(edge_signatures.len());
+                *edge_offset += count;
+                let resolved_eids = self.resolve_surface_edge_slice(
+                    feat_id,
+                    off,
+                    edge_ids,
+                    edge_signatures,
+                    label,
+                )?;
+                let Some(solid) = self.current_solid.as_ref() else {
+                    return Err(Box::new(FeatureDiagnostic::error(
+                        feat_id,
+                        DiagCode::NoBaseBody,
+                        format!("{label} erfordert einen Grundkoerper"),
+                    )));
+                };
+                let mut curve = solid
+                    .ordered_edge_chain_points_f64(&resolved_eids, false, 0.05)
+                    .map_err(|e| Box::new(FeatureDiagnostic::kernel(feat_id, &e)))?;
+                if *flip_orientation {
+                    curve.reverse();
+                }
+                curve
+            }
+            Some(SurfaceGuideRef::ManualPoints3D {
+                points_3d,
+                flip_orientation,
+            }) => {
+                let mut curve = points_3d.clone();
+                if *flip_orientation {
+                    curve.reverse();
+                }
+                curve
+            }
+            None => legacy_pts.to_vec(),
+        };
+
+        if pts.len() < 2 || pts.iter().any(|p| !p.iter().all(|c| valid_coord(*c))) {
+            return Err(Box::new(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::InvalidParameter,
+                format!(
+                    "{label}: mindestens 2 endliche 3D-Leitkurvenpunkte erforderlich (erhalten: {})",
+                    pts.len()
+                ),
+            )));
+        }
+        Ok(pts)
     }
 }
 

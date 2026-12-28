@@ -3426,9 +3426,12 @@ fn bench29_v11_guide_loft_curve_pattern_g1_patch_and_project_curve() {
         "G1BlisterOnCyl",
         FeatureKind::BoundaryPatchG2 {
             boundary_3d: cyl_boundary,
+            boundary_ref: None,
             interior_guides_3d: cyl_guides,
             thickness_mm: 2.0,
             support_face_id: Some(doc_cyl_fid),
+            support_face_signature: None,
+            continuity_mode: None,
         },
     );
     let cyl_g1_out = cyl_doc.rebuild(0.3);

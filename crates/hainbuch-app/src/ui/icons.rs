@@ -3533,6 +3533,7 @@ mod tests {
                     [20.0, 0.0, 20.0],
                     [0.0, 0.0, 20.0],
                 ],
+                boundary_ref: None,
                 thickness_mm: 2.0,
             },
         ];

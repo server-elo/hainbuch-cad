@@ -27,6 +27,7 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
@@ -51,6 +52,7 @@
 #include <BRepTools.hxx>
 #include <BRepTools_History.hxx>
 #include <BRepTools_ReShape.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -128,6 +130,7 @@
 #include <ShapeAnalysis_Surface.hxx>
 #include <ShapeBuild_ReShape.hxx>
 #include <ShapeFix_Edge.hxx>
+#include <ShapeFix_Face.hxx>
 #include <ShapeFix_FixSmallFace.hxx>
 #include <ShapeFix_Shape.hxx>
 #include <ShapeFix_Wire.hxx>
@@ -6939,34 +6942,599 @@ static TopoDS_Face bake_face_location_to_identity(const TopoDS_Face& raw_face) {
     return raw_face;
 }
 
-std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
+static std::vector<gp_Pnt> discretize_edge_f64(
+    const TopoDS_Edge& edge,
+    bool reverse_order,
+    double max_deflection_mm) {
+    BRepAdaptor_Curve curve(edge);
+    const double u0 = curve.FirstParameter();
+    const double u1 = curve.LastParameter();
+    if (!std::isfinite(u0) || !std::isfinite(u1) || std::abs(u1 - u0) <= 1e-12) {
+        throw std::runtime_error("E_INVALID_INPUT|Edge has degenerate or non-finite parameter range");
+    }
+
+    std::vector<gp_Pnt> pts;
+    const GeomAbs_CurveType ctype = curve.GetType();
+    if (ctype == GeomAbs_Line) {
+        pts.push_back(curve.Value(u0));
+        pts.push_back(curve.Value(u1));
+    } else {
+        const double defl = std::clamp(max_deflection_mm, 1e-3, 10.0);
+        const gp_Pnt p_first = curve.Value(u0);
+        const gp_Pnt p_last = curve.Value(u1);
+        const bool is_closed_curve = p_first.Distance(p_last) <= 1e-4;
+        const size_t min_pts = is_closed_curve ? 17 : 5;
+        const size_t max_pts = 49;
+
+        GCPnts_UniformDeflection disc(curve, defl, u0, u1, Standard_True);
+        if (disc.IsDone() && disc.NbPoints() >= 2) {
+            const int n_raw = disc.NbPoints();
+            if (static_cast<size_t>(n_raw) >= min_pts && static_cast<size_t>(n_raw) <= max_pts) {
+                pts.reserve(static_cast<size_t>(n_raw));
+                for (int k = 1; k <= n_raw; ++k) {
+                    pts.push_back(curve.Value(disc.Parameter(k)));
+                }
+            } else {
+                const size_t n_target = std::clamp(static_cast<size_t>(n_raw), min_pts, max_pts);
+                pts.reserve(n_target);
+                for (size_t k = 0; k < n_target; ++k) {
+                    const double t = static_cast<double>(k) / static_cast<double>(n_target - 1);
+                    pts.push_back(curve.Value(u0 + t * (u1 - u0)));
+                }
+            }
+        } else {
+            const size_t n_target = is_closed_curve ? 25 : 9;
+            pts.reserve(n_target);
+            for (size_t k = 0; k < n_target; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(n_target - 1);
+                pts.push_back(curve.Value(u0 + t * (u1 - u0)));
+            }
+        }
+    }
+
+    for (const auto& p : pts) {
+        if (!is_valid_coord(p.X()) || !is_valid_coord(p.Y()) || !is_valid_coord(p.Z())) {
+            throw std::runtime_error("E_OPERATION_FAILED|Discretized edge contains non-finite coordinates");
+        }
+    }
+    if (reverse_order) {
+        std::reverse(pts.begin(), pts.end());
+    }
+    return pts;
+}
+
+rust::Vec<double> extract_face_outer_boundary_f64(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double max_deflection_mm) {
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtractFaceOuterBoundaryF64");
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|FaceOuterBoundary: Quellgeometrie ist leer");
+    }
+    if (!std::isfinite(max_deflection_mm) || max_deflection_mm <= 0.0 || max_deflection_mm > 100.0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|FaceOuterBoundary max_deflection_mm must be finite and in (0, 100]");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (face_id < 1 || face_id > static_cast<uint32_t>(face_map.Extent())) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|FaceOuterBoundary face_id out of range (" +
+                std::to_string(face_id) + " / " + std::to_string(face_map.Extent()) + ")");
+        }
+        TopoDS_Face raw_face = TopoDS::Face(face_map.FindKey(static_cast<int>(face_id)));
+        TopoDS_Face face = bake_face_location_to_identity(raw_face);
+        TopoDS_Wire outer_wire = BRepTools::OuterWire(face);
+        if (outer_wire.IsNull()) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Flaeche besitzt keinen aeusseren Wire");
+        }
+
+        size_t total_non_degen = 0;
+        double max_edge_tol = 1e-4;
+        for (TopExp_Explorer eexp(outer_wire, TopAbs_EDGE); eexp.More(); eexp.Next()) {
+            const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+            if (!BRep_Tool::Degenerated(te)) {
+                ++total_non_degen;
+                double t = BRep_Tool::Tolerance(te);
+                if (std::isfinite(t) && t > max_edge_tol) {
+                    max_edge_tol = t;
+                }
+            }
+        }
+        if (total_non_degen == 0) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Aeusserer Wire enthaelt nur degenerierte Kanten");
+        }
+
+        const double gap_tol = std::max(1e-2, 4.0 * max_edge_tol);
+        std::vector<gp_Pnt> loop_pts;
+        size_t visited_non_degen = 0;
+        bool has_prev_end = false;
+        gp_Pnt prev_end(0.0, 0.0, 0.0);
+        gp_Pnt first_start(0.0, 0.0, 0.0);
+
+        for (BRepTools_WireExplorer wexp(outer_wire, face); wexp.More(); wexp.Next()) {
+            const TopoDS_Edge& edge = wexp.Current();
+            if (BRep_Tool::Degenerated(edge)) {
+                continue;
+            }
+            const bool rev = (wexp.Orientation() == TopAbs_REVERSED);
+            std::vector<gp_Pnt> seg = discretize_edge_f64(edge, rev, max_deflection_mm);
+            if (seg.size() < 2) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|FaceOuterBoundary: Kante ergab weniger als 2 Punkte");
+            }
+            if (!has_prev_end) {
+                first_start = seg.front();
+            } else {
+                const double d_fwd = prev_end.Distance(seg.front());
+                const double d_rev = prev_end.Distance(seg.back());
+                if (d_fwd > gap_tol && d_rev <= gap_tol) {
+                    std::reverse(seg.begin(), seg.end());
+                } else if (d_fwd > gap_tol) {
+                    throw std::runtime_error(
+                        "E_OPERATION_FAILED|FaceOuterBoundary: Aeusserer Wire ist nicht zusammenhaengend (Luecke " +
+                        std::to_string(d_fwd) + " mm)");
+                }
+            }
+            prev_end = seg.back();
+            has_prev_end = true;
+            ++visited_non_degen;
+            for (const auto& p : seg) {
+                if (loop_pts.empty() || loop_pts.back().Distance(p) > 1e-6) {
+                    loop_pts.push_back(p);
+                }
+            }
+        }
+
+        if (visited_non_degen != total_non_degen) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Aeusserer Wire unvollstaendig oder verzweigt (" +
+                std::to_string(visited_non_degen) + "/" + std::to_string(total_non_degen) + " Kanten)");
+        }
+        if (!has_prev_end || prev_end.Distance(first_start) > gap_tol) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Aeusserer Wire ist offen (Start-Ende-Abstand " +
+                std::to_string(has_prev_end ? prev_end.Distance(first_start) : -1.0) + " mm)");
+        }
+        while (loop_pts.size() > 1 && loop_pts.front().Distance(loop_pts.back()) <= 1e-5) {
+            loop_pts.pop_back();
+        }
+        if (loop_pts.size() < 3) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Degenerierte Flaechenkontur (< 3 distinkte Punkte)");
+        }
+        double perimeter = 0.0;
+        for (size_t i = 0; i < loop_pts.size(); ++i) {
+            perimeter += loop_pts[i].Distance(loop_pts[(i + 1) % loop_pts.size()]);
+        }
+        if (!std::isfinite(perimeter) || perimeter < 1e-4) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|FaceOuterBoundary: Degenerierter Umfang (< 1e-4 mm)");
+        }
+
+        rust::Vec<double> flat;
+        flat.reserve(loop_pts.size() * 3);
+        for (const auto& p : loop_pts) {
+            flat.push_back(p.X());
+            flat.push_back(p.Y());
+            flat.push_back(p.Z());
+        }
+        return flat;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT FaceOuterBoundary error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extract_face_outer_boundary_f64");
+    }
+}
+
+rust::Vec<double> extract_ordered_edge_chain_f64(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    bool require_closed,
+    double tol_mm) {
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtractOrderedEdgeChainF64");
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|EdgeChain: Quellgeometrie ist leer");
+    }
+    if (edge_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|EdgeChain erfordert mindestens eine Kanten-ID");
+    }
+    if (!std::isfinite(tol_mm) || tol_mm <= 0.0 || tol_mm > 50.0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|EdgeChain tol_mm muss endlich und in (0, 50] mm liegen");
+    }
+    try {
+        TopTools_IndexedMapOfShape edge_map;
+        TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+        const uint32_t n_map = static_cast<uint32_t>(edge_map.Extent());
+
+        std::set<uint32_t> seen_ids;
+        struct EdgePoly {
+            uint32_t id = 0;
+            std::vector<gp_Pnt> pts;
+            double length = 0.0;
+        };
+        std::vector<EdgePoly> edges;
+        edges.reserve(edge_ids.size());
+
+        const double disc_defl = std::clamp(std::min(0.05, tol_mm * 0.5), 0.005, 0.05);
+        for (uint32_t eid : edge_ids) {
+            if (eid < 1 || eid > n_map) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Kanten-ID #" + std::to_string(eid) +
+                    " nicht im Koerper gefunden (1.." + std::to_string(n_map) + ")");
+            }
+            if (!seen_ids.insert(eid).second) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Doppelte Kanten-ID #" + std::to_string(eid) + " abgelehnt");
+            }
+            TopoDS_Edge te = TopoDS::Edge(edge_map.FindKey(static_cast<int>(eid)));
+            if (BRep_Tool::Degenerated(te)) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Kante #" + std::to_string(eid) + " ist degeneriert");
+            }
+            EdgePoly ep;
+            ep.id = eid;
+            ep.pts = discretize_edge_f64(te, false, disc_defl);
+            for (size_t k = 0; k + 1 < ep.pts.size(); ++k) {
+                ep.length += ep.pts[k].Distance(ep.pts[k + 1]);
+            }
+            if (!std::isfinite(ep.length) || ep.length < 1e-6) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Kante #" + std::to_string(eid) + " hat Laenge ~0");
+            }
+            edges.push_back(std::move(ep));
+        }
+
+        const size_t m = edges.size();
+        std::vector<gp_Pnt> ordered_pts;
+        if (m == 1) {
+            const auto& pts = edges[0].pts;
+            const double end_gap = pts.front().Distance(pts.back());
+            const bool is_closed = (end_gap <= tol_mm);
+            if (require_closed && !is_closed) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain ist offen (Start-Ende-Abstand " +
+                    std::to_string(end_gap) + " mm > Toleranz " + std::to_string(tol_mm) + " mm)");
+            }
+            for (const auto& p : pts) {
+                if (ordered_pts.empty() || ordered_pts.back().Distance(p) > 1e-6) {
+                    ordered_pts.push_back(p);
+                }
+            }
+            if (is_closed) {
+                while (ordered_pts.size() > 1 &&
+                       ordered_pts.front().Distance(ordered_pts.back()) <= 1e-5) {
+                    ordered_pts.pop_back();
+                }
+                if (ordered_pts.size() < 3) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain: Geschlossene Kante ergab < 3 distinkte Punkte");
+                }
+            } else if (ordered_pts.size() < 2) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Offene Kante ergab < 2 distinkte Punkte");
+            }
+        } else {
+            // Multiple edges: build endpoint node graph under exact tol_mm clustering.
+            struct NodeCluster {
+                gp_Pnt rep;
+                std::vector<std::pair<size_t, int>> incidences; // (edge_idx, end: 0=start, 1=end)
+            };
+            std::vector<NodeCluster> nodes;
+            std::vector<std::pair<size_t, size_t>> edge_nodes(m, {0, 0});
+
+            auto assign_node = [&](const gp_Pnt& p, size_t eidx, int end_idx) -> size_t {
+                std::vector<size_t> hits;
+                for (size_t ni = 0; ni < nodes.size(); ++ni) {
+                    if (nodes[ni].rep.Distance(p) <= tol_mm) {
+                        hits.push_back(ni);
+                    }
+                }
+                if (hits.size() > 1) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain: Mehrdeutige Endpunkt-Zuordnung innerhalb tol_mm");
+                }
+                if (hits.size() == 1) {
+                    const size_t ni = hits[0];
+                    nodes[ni].incidences.emplace_back(eidx, end_idx);
+                    return ni;
+                }
+                NodeCluster nc;
+                nc.rep = p;
+                nc.incidences.emplace_back(eidx, end_idx);
+                nodes.push_back(std::move(nc));
+                return nodes.size() - 1;
+            };
+
+            for (size_t i = 0; i < m; ++i) {
+                if (edges[i].pts.front().Distance(edges[i].pts.back()) <= tol_mm) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain: Geschlossene Einzelkante #" +
+                        std::to_string(edges[i].id) +
+                        " kann nicht eindeutig mit weiteren Kanten verkettet werden");
+                }
+                const size_t na = assign_node(edges[i].pts.front(), i, 0);
+                const size_t nb = assign_node(edges[i].pts.back(), i, 1);
+                edge_nodes[i] = {na, nb};
+            }
+
+            std::vector<size_t> deg1_nodes;
+            for (size_t ni = 0; ni < nodes.size(); ++ni) {
+                const size_t deg = nodes[ni].incidences.size();
+                if (deg > 2) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain ist verzweigt/mehrdeutig (Knotengrad " +
+                        std::to_string(deg) + " > 2)");
+                }
+                if (deg == 1) {
+                    deg1_nodes.push_back(ni);
+                }
+            }
+
+            if (deg1_nodes.size() != 0 && deg1_nodes.size() != 2) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain ist nicht zusammenhaengend (" +
+                    std::to_string(deg1_nodes.size()) + " offene Enden, Luecke > " +
+                    std::to_string(tol_mm) + " mm)");
+            }
+
+            const bool is_closed_graph = deg1_nodes.empty();
+            if (require_closed && !is_closed_graph) {
+                const double open_gap =
+                    nodes[deg1_nodes[0]].rep.Distance(nodes[deg1_nodes[1]].rep);
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain ist offen (Start-Ende-Luecke " +
+                    std::to_string(open_gap) + " mm > Toleranz " + std::to_string(tol_mm) + " mm)");
+            }
+
+            size_t cur_node = 0;
+            size_t cur_edge = 0;
+            bool cur_rev = false;
+            if (is_closed_graph) {
+                cur_edge = 0;
+                cur_rev = false;
+                cur_node = edge_nodes[0].second;
+            } else {
+                // Choose deterministic open endpoint closest to edge_ids[0]'s start vertex.
+                const gp_Pnt& e0_start = edges[0].pts.front();
+                const double d0 = nodes[deg1_nodes[0]].rep.Distance(e0_start);
+                const double d1 = nodes[deg1_nodes[1]].rep.Distance(e0_start);
+                const size_t start_node = (d0 <= d1) ? deg1_nodes[0] : deg1_nodes[1];
+                const auto [eidx, end_idx] = nodes[start_node].incidences[0];
+                cur_edge = eidx;
+                cur_rev = (end_idx == 1);
+                cur_node = cur_rev ? edge_nodes[eidx].first : edge_nodes[eidx].second;
+            }
+
+            std::vector<bool> used(m, false);
+            size_t visited = 0;
+            auto append_edge = [&](size_t eidx, bool rev) {
+                const auto& pts = edges[eidx].pts;
+                if (!rev) {
+                    for (const auto& p : pts) {
+                        if (ordered_pts.empty() || ordered_pts.back().Distance(p) > 1e-6) {
+                            ordered_pts.push_back(p);
+                        }
+                    }
+                } else {
+                    for (size_t k = pts.size(); k > 0; --k) {
+                        const auto& p = pts[k - 1];
+                        if (ordered_pts.empty() || ordered_pts.back().Distance(p) > 1e-6) {
+                            ordered_pts.push_back(p);
+                        }
+                    }
+                }
+            };
+
+            used[cur_edge] = true;
+            ++visited;
+            append_edge(cur_edge, cur_rev);
+
+            while (visited < m) {
+                bool found_next = false;
+                for (const auto& [cand_e, cand_end] : nodes[cur_node].incidences) {
+                    if (!used[cand_e]) {
+                        used[cand_e] = true;
+                        ++visited;
+                        const bool rev = (cand_end == 1);
+                        append_edge(cand_e, rev);
+                        cur_node = rev ? edge_nodes[cand_e].first : edge_nodes[cand_e].second;
+                        found_next = true;
+                        break;
+                    }
+                }
+                if (!found_next) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain ist nicht zusammenhaengend (nur " +
+                        std::to_string(visited) + " von " + std::to_string(m) +
+                        " Kanten verbunden, Luecke > " + std::to_string(tol_mm) + " mm)");
+                }
+            }
+
+            if (is_closed_graph) {
+                while (ordered_pts.size() > 1 &&
+                       ordered_pts.front().Distance(ordered_pts.back()) <= std::max(1e-5, tol_mm)) {
+                    ordered_pts.pop_back();
+                }
+                if (ordered_pts.size() < 3) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|EdgeChain: Geschlossene Kette ergab < 3 distinkte Punkte");
+                }
+            } else if (ordered_pts.size() < 2) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|EdgeChain: Offene Kette ergab < 2 distinkte Punkte");
+            }
+        }
+
+        rust::Vec<double> flat;
+        flat.reserve(ordered_pts.size() * 3);
+        for (const auto& p : ordered_pts) {
+            flat.push_back(p.X());
+            flat.push_back(p.Y());
+            flat.push_back(p.Z());
+        }
+        return flat;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT EdgeChain error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extract_ordered_edge_chain_f64");
+    }
+}
+
+rust::Vec<CurvatureCombSampleFfi> sample_face_curvature_comb_f64(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    uint32_t grid_u,
+    uint32_t grid_v) {
+    OcctScopedLock lock(g_occt_kernel_mutex, "SampleFaceCurvatureCombF64");
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|CurvatureComb: Quellgeometrie ist leer");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (face_id < 1 || face_id > static_cast<uint32_t>(face_map.Extent())) {
+            throw std::runtime_error("E_INVALID_INPUT|CurvatureComb face_id out of range");
+        }
+        TopoDS_Face raw_face = TopoDS::Face(face_map.FindKey(static_cast<int>(face_id)));
+        TopoDS_Face face = bake_face_location_to_identity(raw_face);
+        BRepAdaptor_Surface asurf(face, Standard_True);
+        double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+        BRepTools::UVBounds(face, umin, umax, vmin, vmax);
+        if (!std::isfinite(umin) || !std::isfinite(umax) ||
+            !std::isfinite(vmin) || !std::isfinite(vmax) ||
+            (umax - umin) <= 1e-9 || (vmax - vmin) <= 1e-9) {
+            throw std::runtime_error("E_OPERATION_FAILED|CurvatureComb: invalid face UV bounds");
+        }
+
+        const uint32_t nu = std::clamp(grid_u, 2u, 32u);
+        const uint32_t nv = std::clamp(grid_v, 2u, 32u);
+        const double face_tol = std::max(BRep_Tool::Tolerance(face), 1e-3);
+        const double orient_sign = (face.Orientation() == TopAbs_REVERSED) ? -1.0 : 1.0;
+
+        rust::Vec<CurvatureCombSampleFfi> out;
+        out.reserve(static_cast<size_t>(nu) * static_cast<size_t>(nv));
+        for (uint32_t iu = 0; iu < nu; ++iu) {
+            const double fu = (static_cast<double>(iu) + 0.5) / static_cast<double>(nu);
+            const double u = umin + fu * (umax - umin);
+            for (uint32_t iv = 0; iv < nv; ++iv) {
+                const double fv = (static_cast<double>(iv) + 0.5) / static_cast<double>(nv);
+                const double v = vmin + fv * (vmax - vmin);
+                gp_Pnt p = asurf.Value(u, v);
+                if (!is_valid_coord(p.X()) || !is_valid_coord(p.Y()) || !is_valid_coord(p.Z())) {
+                    continue;
+                }
+                BRepClass_FaceClassifier clf(face, p, face_tol);
+                const TopAbs_State st = clf.State();
+                if (st != TopAbs_IN && st != TopAbs_ON) {
+                    continue;
+                }
+                BRepLProp_SLProps props(asurf, u, v, 2, 1e-6);
+                if (!props.IsNormalDefined() || !props.IsCurvatureDefined()) {
+                    continue;
+                }
+                gp_Dir n = props.Normal();
+                if (orient_sign < 0.0) {
+                    n.Reverse();
+                }
+                const double h = orient_sign * props.MeanCurvature();
+                const double k = props.GaussianCurvature();
+                if (!std::isfinite(h) || !std::isfinite(k)) {
+                    continue;
+                }
+                CurvatureCombSampleFfi s{};
+                s.x = p.X();
+                s.y = p.Y();
+                s.z = p.Z();
+                s.nx = n.X();
+                s.ny = n.Y();
+                s.nz = n.Z();
+                s.mean_curvature_inv_mm = h;
+                s.gaussian_curvature_inv_mm2 = k;
+                out.push_back(s);
+            }
+        }
+        return out;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT CurvatureComb error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in sample_face_curvature_comb_f64");
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_supported_boundary_patch_verified(
     const ShapeHandle& shape,
     uint32_t support_face_id,
     rust::Slice<const double> boundary_xyz,
     rust::Slice<const double> guide_xyz,
-    double thickness_mm) {
-    OcctScopedLock lock(g_occt_kernel_mutex, "BoundaryPatchG1");
+    double thickness_mm,
+    uint8_t requested_level,
+    double pos_tol_mm,
+    double angle_tol_deg,
+    double curvature_tol_inv_mm,
+    uint32_t samples_per_edge,
+    SurfaceSeamContinuityFfiResult& report) {
+    OcctScopedLock lock(g_occt_kernel_mutex, "BoundaryPatchSupportedVerified");
+    report = SurfaceSeamContinuityFfiResult{};
+    report.requested_level = requested_level;
+    report.achieved_level = 0;
+    report.qualified_seam_count = 0;
+    report.total_boundary_edge_count = 0;
+    const uint32_t n_samples = std::clamp(samples_per_edge, 17u, 41u);
+    report.sample_count_per_seam = n_samples;
+    report.pos_tol_mm = pos_tol_mm;
+    report.angle_tol_deg = angle_tol_deg;
+    report.curvature_tol_inv_mm = curvature_tol_inv_mm;
+    report.max_position_gap_mm = 0.0;
+    report.has_normal_angle = false;
+    report.max_normal_angle_deg = 0.0;
+    report.has_curvature_diff = false;
+    report.max_curvature_diff_inv_mm = 0.0;
+    report.meets_requested = false;
+
     if (shape.shape.IsNull()) {
-        throw std::runtime_error("E_NULL_SHAPE|BoundaryPatchG1: Quellgeometrie ist leer");
+        throw std::runtime_error("E_NULL_SHAPE|BoundaryPatch: Quellgeometrie ist leer");
     }
     if (boundary_xyz.size() < 9 || (boundary_xyz.size() % 3) != 0) {
         throw std::runtime_error(
-            "E_INVALID_INPUT|BoundaryPatchG1 requires at least 3 3D boundary points");
+            "E_INVALID_INPUT|BoundaryPatch requires at least 3 3D boundary points");
     }
     if ((guide_xyz.size() % 3) != 0 || !std::isfinite(thickness_mm) ||
         thickness_mm < 0.05 || thickness_mm > 500.0) {
-        throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 invalid thickness or guides");
+        throw std::runtime_error("E_INVALID_INPUT|BoundaryPatch invalid thickness or guides");
     }
+    if (requested_level < 2 || requested_level > 3) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Supported boundary patch requires G1 (2) or G2 (3) requested continuity");
+    }
+    if (!std::isfinite(pos_tol_mm) || pos_tol_mm <= 0.0 ||
+        !std::isfinite(angle_tol_deg) || angle_tol_deg <= 0.0 ||
+        !std::isfinite(curvature_tol_inv_mm) || curvature_tol_inv_mm <= 0.0) {
+        throw std::runtime_error("E_INVALID_INPUT|BoundaryPatch tolerances must be finite and > 0");
+    }
+
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
         if (support_face_id < 1 || support_face_id > static_cast<uint32_t>(face_map.Extent())) {
             throw std::runtime_error(
-                "E_INVALID_INPUT|BoundaryPatchG1 support_face_id out of range");
+                "E_INVALID_INPUT|BoundaryPatch support_face_id out of range (" +
+                std::to_string(support_face_id) + " / " + std::to_string(face_map.Extent()) + ")");
         }
         TopoDS_Face raw_support = TopoDS::Face(face_map.FindKey(static_cast<int>(support_face_id)));
-        // Bake TopLoc_Location into world-space geometry so `BRep_Tool::Surface` and
-        // `BRep_Tool::CurveOnSurface` share the exact same underlying `Geom_Surface` handle.
         TopoDS_Face support_face_clean = bake_face_location_to_identity(raw_support);
         TopLoc_Location surf_loc;
         Handle(Geom_Surface) surf = BRep_Tool::Surface(support_face_clean, surf_loc);
@@ -6978,13 +7546,22 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
             }
         }
         if (surf.IsNull()) {
-            throw std::runtime_error("E_OPERATION_FAILED|BoundaryPatchG1 support face has null surface");
+            throw std::runtime_error("E_OPERATION_FAILED|BoundaryPatch support face has null surface");
         }
+        BRepAdaptor_Surface supp_adapt(support_face_clean, Standard_True);
+        const bool supp_is_planar = (supp_adapt.GetType() == GeomAbs_Plane);
+        const double supp_orient_sign =
+            (support_face_clean.Orientation() == TopAbs_REVERSED) ? -1.0 : 1.0;
+        const double face_class_tol = std::max(BRep_Tool::Tolerance(support_face_clean), 1e-3);
+        const double vert_qual_tol = std::max(0.05, std::min(0.25, pos_tol_mm * 2.5));
 
         struct BoundVertex {
-            gp_Pnt p3d;
+            gp_Pnt raw_p3d;
+            gp_Pnt proj_p3d;
             gp_Pnt2d uv;
-            bool near_support = false;
+            double dist_to_surf = 0.0;
+            bool within_3d_tol = false;
+            bool in_trimmed_face = false;
         };
 
         ShapeAnalysis_Surface sas(surf);
@@ -6994,47 +7571,81 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
         for (size_t i = 0; i < n_b; ++i) {
             gp_Pnt raw(boundary_xyz[3 * i], boundary_xyz[3 * i + 1], boundary_xyz[3 * i + 2]);
             if (!is_valid_coord(raw.X()) || !is_valid_coord(raw.Y()) || !is_valid_coord(raw.Z())) {
-                throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 non-finite coordinates");
+                throw std::runtime_error("E_INVALID_INPUT|BoundaryPatch non-finite coordinates");
             }
-            gp_Pnt2d uv = sas.ValueOfUV(raw, 1e-4);
-            gp_Pnt snapped = surf->Value(uv.X(), uv.Y());
-            double dist = raw.Distance(snapped);
+            if (!pts.empty() && pts.back().raw_p3d.Distance(raw) <= 1e-5) {
+                continue;
+            }
+            gp_Pnt2d uv = sas.ValueOfUV(raw, 1e-6);
+            gp_Pnt proj = surf->Value(uv.X(), uv.Y());
+            double dist = raw.Distance(proj);
+            if (!std::isfinite(dist) || dist > 1e-4) {
+                GeomAPI_ProjectPointOnSurf proj_api(raw, surf);
+                if (proj_api.NbPoints() > 0) {
+                    const double d2 = proj_api.LowerDistance();
+                    if (std::isfinite(d2) && (!std::isfinite(dist) || d2 < dist)) {
+                        Standard_Real pu = 0.0, pv = 0.0;
+                        proj_api.LowerDistanceParameters(pu, pv);
+                        uv = gp_Pnt2d(pu, pv);
+                        proj = proj_api.NearestPoint();
+                        dist = d2;
+                    }
+                }
+            }
             BoundVertex bv;
+            bv.raw_p3d = raw;
+            bv.proj_p3d = proj;
             bv.uv = uv;
-            if (std::isfinite(dist) && dist <= 1.5) {
-                bv.p3d = snapped;
-                bv.near_support = true;
-            } else {
-                bv.p3d = raw;
-                bv.near_support = false;
+            bv.dist_to_surf = std::isfinite(dist) ? dist : 1e9;
+            bv.within_3d_tol = (bv.dist_to_surf <= vert_qual_tol);
+            if (bv.within_3d_tol) {
+                BRepClass_FaceClassifier clf(support_face_clean, proj, face_class_tol);
+                const TopAbs_State st = clf.State();
+                bv.in_trimmed_face = (st == TopAbs_IN || st == TopAbs_ON);
             }
-            if (pts.empty() || pts.back().p3d.Distance(bv.p3d) > 1e-5) {
-                pts.push_back(bv);
-            }
+            pts.push_back(bv);
         }
-        while (pts.size() > 1 && pts.front().p3d.Distance(pts.back().p3d) <= 1e-5) {
+        while (pts.size() > 1 && pts.front().raw_p3d.Distance(pts.back().raw_p3d) <= 1e-5) {
             pts.pop_back();
         }
         if (pts.size() < 3) {
-            throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 needs >= 3 distinct points");
+            throw std::runtime_error("E_INVALID_INPUT|BoundaryPatch needs >= 3 distinct points");
         }
 
         const size_t m_edges = pts.size();
-        BRepTopAdaptor_FClass2d fcls(support_face_clean, Precision::PConfusion());
-        std::vector<bool> is_g1_edge(m_edges, false);
+        report.total_boundary_edge_count = static_cast<uint32_t>(m_edges);
+
+        std::vector<bool> is_qualified_edge(m_edges, false);
+        std::vector<std::string> edge_disqual_reason(m_edges);
+        std::vector<gp_Pnt2d> edge_uv_a(m_edges);
+        std::vector<gp_Pnt2d> edge_uv_b(m_edges);
         std::vector<TopoDS_Edge> built_edges(m_edges);
         std::vector<gp_Pnt> vertex_p3d(m_edges);
         for (size_t i = 0; i < m_edges; ++i) {
-            vertex_p3d[i] = pts[i].p3d;
+            vertex_p3d[i] = pts[i].raw_p3d;
         }
 
-        size_t g1_edge_count = 0;
-        std::vector<gp_Pnt2d> g1_uv_mids;
+        size_t qualified_count = 0;
+        std::vector<gp_Pnt2d> qualified_uv_mids;
+
+        static constexpr double kQualFracs[7] = {0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0};
         for (size_t i = 0; i < m_edges; ++i) {
             const size_t next = (i + 1) % m_edges;
-            if (!pts[i].near_support || !pts[next].near_support) {
+            if (!pts[i].within_3d_tol || !pts[next].within_3d_tol) {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(3)
+                    << "Endpunkt-Abstand zur Stuetzflaeche ("
+                    << std::max(pts[i].dist_to_surf, pts[next].dist_to_surf)
+                    << " mm) > Toleranz (" << vert_qual_tol << " mm)";
+                edge_disqual_reason[i] = oss.str();
                 continue;
             }
+            if (!pts[i].in_trimmed_face || !pts[next].in_trimmed_face) {
+                edge_disqual_reason[i] =
+                    "Endpunkt liegt ausserhalb der getrimmten Stuetzflaeche (TopAbs_OUT)";
+                continue;
+            }
+
             gp_Pnt2d uv_a = pts[i].uv;
             gp_Pnt2d uv_b = pts[next].uv;
             if (surf->IsUPeriodic()) {
@@ -7058,31 +7669,121 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
                 }
             }
             if (uv_a.Distance(uv_b) <= 1e-9) {
+                edge_disqual_reason[i] = "Degeneriertes UV-Segment auf Stuetzflaeche";
                 continue;
             }
 
-            gp_Pnt2d uv_mid(0.5 * (uv_a.X() + uv_b.X()), 0.5 * (uv_a.Y() + uv_b.Y()));
-            if (fcls.Perform(uv_mid, Standard_True) == TopAbs_OUT) {
+            const gp_Pnt& a3 = pts[i].raw_p3d;
+            const gp_Pnt& b3 = pts[next].raw_p3d;
+            const double chord_len = a3.Distance(b3);
+            if (!std::isfinite(chord_len) || chord_len <= 1e-6) {
+                edge_disqual_reason[i] = "Degenerierte Null-Laengen-Randkante";
                 continue;
             }
-            const gp_Pnt& a3 = pts[i].p3d;
-            const gp_Pnt& b3 = pts[next].p3d;
-            gp_Pnt mid_3d(0.5 * (a3.X() + b3.X()), 0.5 * (a3.Y() + b3.Y()), 0.5 * (a3.Z() + b3.Z()));
-            gp_Pnt surf_mid = surf->Value(uv_mid.X(), uv_mid.Y());
-            double chord_len = a3.Distance(b3);
-            double mid_dist = mid_3d.Distance(surf_mid);
-            GeomAPI_ProjectPointOnSurf pm(mid_3d, surf);
-            if (pm.NbPoints() > 0) {
-                mid_dist = std::min(mid_dist, static_cast<double>(pm.LowerDistance()));
+
+            bool seg_ok = true;
+            std::string seg_reason;
+            for (double t : kQualFracs) {
+                gp_Pnt2d uv_t(
+                    uv_a.X() + t * (uv_b.X() - uv_a.X()),
+                    uv_a.Y() + t * (uv_b.Y() - uv_a.Y()));
+                gp_Pnt p_surf = surf->Value(uv_t.X(), uv_t.Y());
+                if (!is_valid_coord(p_surf.X()) || !is_valid_coord(p_surf.Y()) ||
+                    !is_valid_coord(p_surf.Z())) {
+                    seg_ok = false;
+                    seg_reason = "Ungueltiger Stuetzflaechenpunkt entlang der Kante";
+                    break;
+                }
+                BRepClass_FaceClassifier clf(support_face_clean, p_surf, face_class_tol);
+                const TopAbs_State st = clf.State();
+                if (st != TopAbs_IN && st != TopAbs_ON) {
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(2)
+                        << "Kantenpunkt bei t=" << t
+                        << " liegt ausserhalb der getrimmten Stuetzflaeche (TopAbs_OUT)";
+                    seg_ok = false;
+                    seg_reason = oss.str();
+                    break;
+                }
+
+                // Interior chord vs surface check: prevents oblique chords cutting across empty space
+                // or deviating sideways off curved/trimmed support faces.
+                if (t > 0.0 && t < 1.0) {
+                    gp_Pnt p_chord(
+                        a3.X() + t * (b3.X() - a3.X()),
+                        a3.Y() + t * (b3.Y() - a3.Y()),
+                        a3.Z() + t * (b3.Z() - a3.Z()));
+                    const double chord_gap = p_chord.Distance(p_surf);
+                    if (supp_is_planar) {
+                        if (!std::isfinite(chord_gap) || chord_gap > vert_qual_tol) {
+                            std::ostringstream oss;
+                            oss << std::fixed << std::setprecision(3)
+                                << "Sehnenabweichung " << chord_gap
+                                << " mm > planare Toleranz " << vert_qual_tol << " mm";
+                            seg_ok = false;
+                            seg_reason = oss.str();
+                            break;
+                        }
+                    } else {
+                        // Curved support face: bound allowed sagitta by local principal curvature
+                        // and require chord-to-surface offset to be predominantly normal to the face.
+                        double max_k = 0.0;
+                        gp_Vec surf_n_unit(0.0, 0.0, 0.0);
+                        bool has_normal = false;
+                        BRepLProp_SLProps loc_props(supp_adapt, uv_t.X(), uv_t.Y(), 2, 1e-6);
+                        if (loc_props.IsNormalDefined()) {
+                            gp_Dir nd = loc_props.Normal();
+                            surf_n_unit = gp_Vec(nd.X(), nd.Y(), nd.Z());
+                            has_normal = true;
+                        }
+                        if (loc_props.IsCurvatureDefined()) {
+                            const double k1 = std::abs(loc_props.MinCurvature());
+                            const double k2 = std::abs(loc_props.MaxCurvature());
+                            if (std::isfinite(k1)) max_k = std::max(max_k, k1);
+                            if (std::isfinite(k2)) max_k = std::max(max_k, k2);
+                        }
+                        // Exact parabolic sagitta factor 4*t*(1-t) * (k * L^2 / 8) with 1.6x circular margin,
+                        // strictly capped at 0.15 * chord_len to reject wide chords cutting through solids.
+                        const double sagitta_bound = std::min(
+                            0.15 * chord_len,
+                            vert_qual_tol + 1.6 * (0.5 * t * (1.0 - t) * max_k * chord_len * chord_len));
+                        if (!std::isfinite(chord_gap) || chord_gap > sagitta_bound) {
+                            std::ostringstream oss;
+                            oss << std::fixed << std::setprecision(3)
+                                << "Sehnenabweichung " << chord_gap
+                                << " mm > Kruemmungsgrenze " << sagitta_bound
+                                << " mm bei t=" << t;
+                            seg_ok = false;
+                            seg_reason = oss.str();
+                            break;
+                        }
+                        if (has_normal && chord_gap > vert_qual_tol) {
+                            gp_Vec off_vec(p_chord, p_surf);
+                            const double off_mag = off_vec.Magnitude();
+                            const double normal_comp = std::abs(off_vec.Dot(surf_n_unit));
+                            const double lateral_comp =
+                                std::sqrt(std::max(0.0, off_mag * off_mag - normal_comp * normal_comp));
+                            if (lateral_comp > std::max(vert_qual_tol, 0.25 * off_mag)) {
+                                std::ostringstream oss;
+                                oss << std::fixed << std::setprecision(3)
+                                    << "Laterale Sehnenabweichung " << lateral_comp
+                                    << " mm (schraege Kante ausserhalb der Geodaete)";
+                                seg_ok = false;
+                                seg_reason = oss.str();
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            // Accept edges whose midpoint sits within 0.5 mm of `surf`, or curved surface
-            // geodesic/UV segments (e.g. circumferential arcs on cylinders) with sagitta <= 0.25 * chord.
-            if (mid_dist >= 0.5 && mid_3d.Distance(surf_mid) > std::max(0.5, 0.25 * chord_len)) {
+            if (!seg_ok) {
+                edge_disqual_reason[i] = seg_reason;
                 continue;
             }
 
             GCE2d_MakeSegment seg2d(uv_a, uv_b);
             if (!seg2d.IsDone()) {
+                edge_disqual_reason[i] = "2D-PCurve-Segment auf Stuetzflaeche fehlgeschlagen";
                 continue;
             }
             Handle(Geom2d_TrimmedCurve) c2d = seg2d.Value();
@@ -7090,12 +7791,12 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
                 c2d, surf, c2d->FirstParameter(), c2d->LastParameter());
             if (!mk_on_surf.IsDone() || mk_on_surf.Edge().IsNull()) {
                 throw std::runtime_error(
-                    "E_OPERATION_FAILED|BoundaryPatchG1 2D PCurve edge construction on support face failed");
+                    "E_OPERATION_FAILED|BoundaryPatch 2D PCurve edge construction on support face failed");
             }
             TopoDS_Edge e = mk_on_surf.Edge();
             if (!BRepLib::BuildCurve3d(e, 1e-4)) {
                 throw std::runtime_error(
-                    "E_OPERATION_FAILED|BoundaryPatchG1 BuildCurve3d on support surface edge failed");
+                    "E_OPERATION_FAILED|BoundaryPatch BuildCurve3d on support surface edge failed");
             }
             ShapeFix_Edge sfe;
             sfe.FixAddPCurve(e, support_face_clean, Standard_False, 1e-4);
@@ -7110,83 +7811,534 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
                 vertex_p3d[next] = BRep_Tool::Pnt(vl);
             }
             built_edges[i] = e;
-            is_g1_edge[i] = true;
-            g1_uv_mids.push_back(uv_mid);
-            ++g1_edge_count;
+            edge_uv_a[i] = uv_a;
+            edge_uv_b[i] = uv_b;
+            is_qualified_edge[i] = true;
+            qualified_uv_mids.emplace_back(
+                0.5 * (uv_a.X() + uv_b.X()),
+                0.5 * (uv_a.Y() + uv_b.Y()));
+            ++qualified_count;
         }
 
-        // Only delegate to unconstrained G2/plate filling when zero edges lie on `support_face_clean`.
-        if (g1_edge_count == 0) {
-            return make_g2_boundary_patch(boundary_xyz, guide_xyz, thickness_mm);
+        report.qualified_seam_count = static_cast<uint32_t>(qualified_count);
+
+        // STRICT FAIL-CLOSED: NEVER fall back to unconstrained C0/G2 free fill when 0 edges qualify!
+        if (qualified_count == 0) {
+            std::ostringstream diag;
+            diag << "Keine der " << m_edges
+                 << " Randkanten qualifiziert an der getrimmten Stuetzflaeche F"
+                 << support_face_id << " (kein stiller Free-Fill-Fallback): ";
+            for (size_t i = 0; i < m_edges; ++i) {
+                SeamEdgeContinuityFfi se{};
+                se.boundary_edge_index = static_cast<uint32_t>(i);
+                se.qualified_on_support = false;
+                se.sample_count = 0;
+                se.valid_normal_samples = 0;
+                se.valid_curvature_samples = 0;
+                se.max_position_gap_mm =
+                    std::max(pts[i].dist_to_surf, pts[(i + 1) % m_edges].dist_to_surf);
+                se.max_normal_angle_deg = 0.0;
+                se.has_curvature_diff = false;
+                se.max_curvature_diff_inv_mm = 0.0;
+                se.curvature_unverified = false;
+                se.achieved_level = 0;
+                se.diagnostic = rust::String(edge_disqual_reason[i]);
+                report.seam_edges.push_back(std::move(se));
+                if (i < 3) {
+                    if (i > 0) diag << "; ";
+                    diag << "Kante " << i << ": " << edge_disqual_reason[i];
+                }
+            }
+            if (m_edges > 3) {
+                diag << "; ...";
+            }
+            report.achieved_level = 0;
+            report.meets_requested = false;
+            report.diagnostic = rust::String(diag.str());
+            return nullptr;
         }
 
         for (size_t i = 0; i < m_edges; ++i) {
-            if (is_g1_edge[i]) {
+            if (is_qualified_edge[i]) {
                 continue;
             }
             const size_t next = (i + 1) % m_edges;
             if (vertex_p3d[i].Distance(vertex_p3d[next]) <= 1e-6) {
                 throw std::runtime_error(
-                    "E_INVALID_INPUT|BoundaryPatchG1 degenerate zero-length free boundary edge");
+                    "E_INVALID_INPUT|BoundaryPatch degenerate zero-length free boundary edge");
             }
             BRepBuilderAPI_MakeEdge mk_free(vertex_p3d[i], vertex_p3d[next]);
             if (!mk_free.IsDone() || mk_free.Edge().IsNull()) {
                 throw std::runtime_error(
-                    "E_OPERATION_FAILED|BoundaryPatchG1 free C0 boundary MakeEdge failed");
+                    "E_OPERATION_FAILED|BoundaryPatch free C0 boundary MakeEdge failed");
             }
             built_edges[i] = mk_free.Edge();
         }
 
         const size_t n_g = guide_xyz.size() / 3;
-        TopoDS_Face patch_face;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const int deg = (attempt == 0) ? 3 : 4;
-            const int nb_pts = (attempt == 0) ? 15 : 20;
-            const int nb_iter = (attempt == 0) ? 2 : 3;
-            const double tol2d = (attempt == 0) ? 1e-4 : 5e-4;
-            const double tol3d = (attempt == 0) ? 1e-3 : 5e-3;
-            const double tolang = (attempt == 0) ? 0.02 : 0.05;
-            const int max_seg = (attempt == 0) ? 9 : 12;
+        std::vector<gp_Pnt> guide_pts;
+        guide_pts.reserve(n_g);
+        for (size_t i = 0; i < n_g; ++i) {
+            gp_Pnt g(guide_xyz[3 * i], guide_xyz[3 * i + 1], guide_xyz[3 * i + 2]);
+            if (!is_valid_coord(g.X()) || !is_valid_coord(g.Y()) || !is_valid_coord(g.Z())) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|BoundaryPatch non-finite interior guide point");
+            }
+            guide_pts.push_back(g);
+        }
+
+        constexpr double RAD_TO_DEG = 180.0 / 3.14159265358979323846;
+        constexpr double DEG_TO_RAD = 3.14159265358979323846 / 180.0;
+        const GeomAbs_Shape fill_order = (requested_level == 3) ? GeomAbs_G2 : GeomAbs_G1;
+        const bool all_edges_on_support = (qualified_count == m_edges);
+
+        // Independent real B-Rep seam measurement on a candidate filled TopoDS_Face.
+        auto evaluate_patch_seams = [&](const TopoDS_Face& cand_raw,
+                                        SurfaceSeamContinuityFfiResult& eval_out) -> TopoDS_Face {
+            TopoDS_Face patch_clean = bake_face_location_to_identity(cand_raw);
+            TopLoc_Location p_loc;
+            Handle(Geom_Surface) patch_surf = BRep_Tool::Surface(patch_clean, p_loc);
+            if (!patch_surf.IsNull() && !p_loc.IsIdentity()) {
+                Handle(Geom_Surface) xf_p = Handle(Geom_Surface)::DownCast(
+                    patch_surf->Transformed(p_loc.Transformation()));
+                if (!xf_p.IsNull()) {
+                    patch_surf = xf_p;
+                }
+            }
+            if (patch_surf.IsNull()) {
+                eval_out.achieved_level = 0;
+                eval_out.meets_requested = false;
+                eval_out.diagnostic = rust::String("Gefuellte Patch-Flaeche besitzt keine Geometrie");
+                return TopoDS_Face();
+            }
+
+            BRepAdaptor_Surface patch_adapt(patch_clean, Standard_True);
+            ShapeAnalysis_Surface patch_sas(patch_surf);
+            const double patch_orient_base =
+                (patch_clean.Orientation() == TopAbs_REVERSED) ? -1.0 : 1.0;
+
+            // Determine one consistent global normal sign alignment for the whole patch face
+            // relative to support_face_clean (so mid-seam flips are NEVER hidden by abs(dot)).
+            double dot_accum = 0.0;
+            for (size_t i = 0; i < m_edges; ++i) {
+                if (!is_qualified_edge[i]) continue;
+                const gp_Pnt2d uv_m(
+                    0.5 * (edge_uv_a[i].X() + edge_uv_b[i].X()),
+                    0.5 * (edge_uv_a[i].Y() + edge_uv_b[i].Y()));
+                const gp_Pnt ps = surf->Value(uv_m.X(), uv_m.Y());
+                const gp_Pnt2d uvp = patch_sas.ValueOfUV(ps, 1e-6);
+                BRepLProp_SLProps s_prop(supp_adapt, uv_m.X(), uv_m.Y(), 1, 1e-6);
+                BRepLProp_SLProps p_prop(patch_adapt, uvp.X(), uvp.Y(), 1, 1e-6);
+                if (s_prop.IsNormalDefined() && p_prop.IsNormalDefined()) {
+                    gp_Vec ns(s_prop.Normal().X(), s_prop.Normal().Y(), s_prop.Normal().Z());
+                    gp_Vec np(p_prop.Normal().X(), p_prop.Normal().Y(), p_prop.Normal().Z());
+                    ns *= supp_orient_sign;
+                    np *= patch_orient_base;
+                    dot_accum += ns.Dot(np);
+                }
+            }
+            const double global_patch_sign = (dot_accum < 0.0) ? -1.0 : 1.0;
+            const double patch_eff_sign = patch_orient_base * global_patch_sign;
+
+            eval_out.seam_edges.clear();
+            eval_out.max_position_gap_mm = 0.0;
+            eval_out.has_normal_angle = true;
+            eval_out.max_normal_angle_deg = 0.0;
+            eval_out.has_curvature_diff = (requested_level == 3);
+            eval_out.max_curvature_diff_inv_mm = 0.0;
+            bool any_curv_unverified = false;
+            uint8_t min_achieved = 3;
+            std::vector<std::string> failure_notes;
+
+            const int deriv_order = (requested_level == 3) ? 2 : 1;
+            for (size_t i = 0; i < m_edges; ++i) {
+                SeamEdgeContinuityFfi se{};
+                se.boundary_edge_index = static_cast<uint32_t>(i);
+                se.qualified_on_support = is_qualified_edge[i];
+                if (!is_qualified_edge[i]) {
+                    se.sample_count = 0;
+                    se.valid_normal_samples = 0;
+                    se.valid_curvature_samples = 0;
+                    se.max_position_gap_mm =
+                        std::max(pts[i].dist_to_surf, pts[(i + 1) % m_edges].dist_to_surf);
+                    se.max_normal_angle_deg = 0.0;
+                    se.has_curvature_diff = false;
+                    se.max_curvature_diff_inv_mm = 0.0;
+                    se.curvature_unverified = false;
+                    se.achieved_level = 0;
+                    se.diagnostic = rust::String(edge_disqual_reason[i]);
+                    eval_out.seam_edges.push_back(std::move(se));
+                    continue;
+                }
+
+                se.sample_count = n_samples;
+                double edge_max_gap = 0.0;
+                double edge_max_ang = 0.0;
+                double edge_max_curv = 0.0;
+                uint32_t valid_norm = 0;
+                uint32_t valid_curv = 0;
+                bool edge_curv_failed = false;
+
+                for (uint32_t k = 0; k < n_samples; ++k) {
+                    const double frac =
+                        static_cast<double>(k) / static_cast<double>(n_samples - 1);
+                    const gp_Pnt2d uv_s(
+                        edge_uv_a[i].X() + frac * (edge_uv_b[i].X() - edge_uv_a[i].X()),
+                        edge_uv_a[i].Y() + frac * (edge_uv_b[i].Y() - edge_uv_a[i].Y()));
+                    const gp_Pnt p_s = surf->Value(uv_s.X(), uv_s.Y());
+
+                    gp_Pnt2d uv_p = patch_sas.ValueOfUV(p_s, 1e-6);
+                    gp_Pnt p_p = patch_surf->Value(uv_p.X(), uv_p.Y());
+                    double gap = p_s.Distance(p_p);
+                    if (!std::isfinite(gap) || gap > 1e-3) {
+                        GeomAPI_ProjectPointOnSurf proj_p(p_s, patch_surf);
+                        if (proj_p.NbPoints() > 0) {
+                            const double d2 = proj_p.LowerDistance();
+                            if (std::isfinite(d2) && (!std::isfinite(gap) || d2 < gap)) {
+                                Standard_Real pu = 0.0, pv = 0.0;
+                                proj_p.LowerDistanceParameters(pu, pv);
+                                uv_p = gp_Pnt2d(pu, pv);
+                                p_p = proj_p.NearestPoint();
+                                gap = d2;
+                            }
+                        }
+                    }
+                    if (!std::isfinite(gap)) {
+                        gap = 1e9;
+                    }
+                    edge_max_gap = std::max(edge_max_gap, gap);
+
+                    BRepLProp_SLProps s_prop(supp_adapt, uv_s.X(), uv_s.Y(), deriv_order, 1e-6);
+                    BRepLProp_SLProps p_prop(patch_adapt, uv_p.X(), uv_p.Y(), deriv_order, 1e-6);
+                    if (s_prop.IsNormalDefined() && p_prop.IsNormalDefined()) {
+                        gp_Vec ns(s_prop.Normal().X(), s_prop.Normal().Y(), s_prop.Normal().Z());
+                        gp_Vec np(p_prop.Normal().X(), p_prop.Normal().Y(), p_prop.Normal().Z());
+                        ns *= supp_orient_sign;
+                        np *= patch_eff_sign;
+                        const double cos_a = std::clamp(ns.Dot(np), -1.0, 1.0);
+                        const double ang_deg = std::acos(cos_a) * RAD_TO_DEG;
+                        if (std::isfinite(ang_deg)) {
+                            ++valid_norm;
+                            edge_max_ang = std::max(edge_max_ang, ang_deg);
+                        }
+                    }
+
+                    if (requested_level == 3) {
+                        if (s_prop.IsCurvatureDefined() && p_prop.IsCurvatureDefined()) {
+                            const double hs = supp_orient_sign * s_prop.MeanCurvature();
+                            const double hp = patch_eff_sign * p_prop.MeanCurvature();
+                            const double s_k1 = supp_orient_sign * s_prop.MinCurvature();
+                            const double s_k2 = supp_orient_sign * s_prop.MaxCurvature();
+                            const double p_k1 = patch_eff_sign * p_prop.MinCurvature();
+                            const double p_k2 = patch_eff_sign * p_prop.MaxCurvature();
+                            if (std::isfinite(hs) && std::isfinite(hp) &&
+                                std::isfinite(s_k1) && std::isfinite(s_k2) &&
+                                std::isfinite(p_k1) && std::isfinite(p_k2)) {
+                                const double s_lo = std::min(s_k1, s_k2);
+                                const double s_hi = std::max(s_k1, s_k2);
+                                const double p_lo = std::min(p_k1, p_k2);
+                                const double p_hi = std::max(p_k1, p_k2);
+                                const double cdiff = std::max({
+                                    std::abs(hp - hs),
+                                    std::abs(p_lo - s_lo),
+                                    std::abs(p_hi - s_hi)
+                                });
+                                if (std::isfinite(cdiff)) {
+                                    ++valid_curv;
+                                    edge_max_curv = std::max(edge_max_curv, cdiff);
+                                } else {
+                                    edge_curv_failed = true;
+                                }
+                            } else {
+                                edge_curv_failed = true;
+                            }
+                        } else {
+                            edge_curv_failed = true;
+                        }
+                    }
+                }
+
+                se.valid_normal_samples = valid_norm;
+                se.valid_curvature_samples = valid_curv;
+                se.max_position_gap_mm = edge_max_gap;
+                se.max_normal_angle_deg = edge_max_ang;
+                if (requested_level == 3) {
+                    se.curvature_unverified = edge_curv_failed || (valid_curv < n_samples);
+                    se.has_curvature_diff = !se.curvature_unverified;
+                    se.max_curvature_diff_inv_mm = se.has_curvature_diff ? edge_max_curv : 0.0;
+                    if (se.curvature_unverified) {
+                        any_curv_unverified = true;
+                    } else {
+                        eval_out.max_curvature_diff_inv_mm =
+                            std::max(eval_out.max_curvature_diff_inv_mm, edge_max_curv);
+                    }
+                } else {
+                    se.curvature_unverified = false;
+                    se.has_curvature_diff = false;
+                    se.max_curvature_diff_inv_mm = 0.0;
+                }
+
+                eval_out.max_position_gap_mm =
+                    std::max(eval_out.max_position_gap_mm, edge_max_gap);
+                eval_out.max_normal_angle_deg =
+                    std::max(eval_out.max_normal_angle_deg, edge_max_ang);
+
+                uint8_t edge_level = 0;
+                std::ostringstream e_diag;
+                if (edge_max_gap > pos_tol_mm || !std::isfinite(edge_max_gap)) {
+                    edge_level = 0;
+                    e_diag << std::fixed << std::setprecision(4)
+                           << "G0-Positionsluecke " << edge_max_gap << " mm > Toleranz "
+                           << pos_tol_mm << " mm";
+                } else if (valid_norm < n_samples) {
+                    edge_level = 1;
+                    e_diag << "Flaechennormale an " << (n_samples - valid_norm)
+                           << "/" << n_samples << " Stationen undefiniert (G1 unverifiziert)";
+                } else if (edge_max_ang > angle_tol_deg || !std::isfinite(edge_max_ang)) {
+                    edge_level = 1;
+                    e_diag << std::fixed << std::setprecision(3)
+                           << "G1-Normalenwinkel " << edge_max_ang << " deg > Toleranz "
+                           << angle_tol_deg << " deg";
+                } else if (requested_level == 2) {
+                    edge_level = 2;
+                } else {
+                    if (se.curvature_unverified) {
+                        edge_level = 2;
+                        e_diag << "G2-Kruemmungsableitung an " << (n_samples - valid_curv)
+                               << "/" << n_samples
+                               << " Stationen fehlgeschlagen (G2 unverifiziert, nicht 0.0)";
+                    } else if (edge_max_curv > curvature_tol_inv_mm) {
+                        edge_level = 2;
+                        e_diag << std::fixed << std::setprecision(4)
+                               << "G2-Kruemmungssprung " << edge_max_curv << " 1/mm > Toleranz "
+                               << curvature_tol_inv_mm << " 1/mm";
+                    } else {
+                        edge_level = 3;
+                    }
+                }
+                se.achieved_level = edge_level;
+                const std::string e_diag_str = e_diag.str();
+                if (!e_diag_str.empty()) {
+                    se.diagnostic = rust::String(e_diag_str);
+                    failure_notes.push_back("Kante " + std::to_string(i) + ": " + e_diag_str);
+                }
+                min_achieved = std::min(min_achieved, edge_level);
+                eval_out.seam_edges.push_back(std::move(se));
+            }
+
+            if (requested_level == 3 && any_curv_unverified) {
+                eval_out.has_curvature_diff = false;
+                eval_out.max_curvature_diff_inv_mm = 0.0;
+            }
+            eval_out.achieved_level = min_achieved;
+            eval_out.meets_requested = (min_achieved >= requested_level);
+            if (!eval_out.meets_requested) {
+                std::ostringstream msg;
+                msg << "Angeforderte Kontinuitaet G" << static_cast<int>(requested_level - 1)
+                    << " an Stuetzflaeche F" << support_face_id << " nicht erreicht (erreicht: ";
+                if (min_achieved == 0) {
+                    msg << "Keine";
+                } else {
+                    msg << "G" << static_cast<int>(min_achieved - 1);
+                }
+                msg << ")";
+                if (!failure_notes.empty()) {
+                    msg << " — " << failure_notes[0];
+                }
+                eval_out.diagnostic = rust::String(msg.str());
+            } else {
+                eval_out.diagnostic = rust::String("");
+            }
+            return patch_clean;
+        };
+
+        struct AttemptCfg {
+            int deg;
+            int nb_pts;
+            int nb_iter;
+            double tol2d;
+            double tol3d;
+            double tolang;
+            double tolcurv;
+            int max_deg;
+            int max_seg;
+            GeomAbs_Shape order;
+            bool load_init_surface;
+        };
+        const double ang_rad = angle_tol_deg * DEG_TO_RAD;
+        std::vector<AttemptCfg> attempts;
+        if (requested_level == 3) {
+            // OCCT GeomPlate_BuildPlateSurface supports Degree up to 4 (i+2 for G2);
+            // higher Degree values throw Standard_ConstructionError in Plate_Plate::SolveTI.
+            attempts.push_back(AttemptCfg{
+                4, 15, 2, 1e-4,
+                std::min(1e-3, pos_tol_mm * 0.5),
+                std::min(0.01, ang_rad * 0.75),
+                std::min(0.05, std::max(0.01, curvature_tol_inv_mm)),
+                8, 9, GeomAbs_G2, false
+            });
+            if (all_edges_on_support) {
+                attempts.push_back(AttemptCfg{
+                    4, 15, 2, 1e-4,
+                    std::min(1e-3, pos_tol_mm * 0.5),
+                    std::min(0.01, ang_rad * 0.75),
+                    std::min(0.05, std::max(0.01, curvature_tol_inv_mm)),
+                    8, 9, GeomAbs_G2, true
+                });
+            }
+            attempts.push_back(AttemptCfg{
+                4, 20, 3, 5e-4,
+                std::min(2e-3, pos_tol_mm),
+                std::min(0.02, ang_rad),
+                0.1,
+                9, 12, GeomAbs_G2, false
+            });
+            // Diagnostic fallback: if OCCT's G2 plate solver throws, evaluate a G1 candidate
+            // against the STRICT independent G2 curvature verifier (fails closed unless real
+            // BRepLProp_SLProps curvature diff <= curvature_tol_inv_mm!).
+            attempts.push_back(AttemptCfg{
+                4, 18, 3, 1e-4,
+                std::min(1e-3, pos_tol_mm * 0.5),
+                std::min(0.01, ang_rad * 0.5),
+                0.1,
+                8, 12, GeomAbs_G1, false
+            });
+        } else {
+            attempts.push_back(AttemptCfg{
+                3, 15, 2, 1e-4,
+                std::min(1e-3, pos_tol_mm * 0.25),
+                std::min(0.015, ang_rad * 0.8),
+                0.15, 8, 9, fill_order, false
+            });
+            attempts.push_back(AttemptCfg{
+                4, 21, 3, 2e-4,
+                std::min(2e-3, pos_tol_mm * 0.5),
+                std::min(0.02, ang_rad),
+                0.15, 8, 12, fill_order, all_edges_on_support
+            });
+        }
+
+        TopoDS_Face best_patch_face;
+        SurfaceSeamContinuityFfiResult best_report = report;
+        bool have_candidate = false;
+        std::string last_occt_error;
+
+        // When all boundary edges lie on `support_face_clean` and no interior guide deformation
+        // is requested, try constructing the exact trimmed patch face directly on `surf` first
+        // and verify it through the exact same independent `evaluate_patch_seams` pipeline.
+        if (all_edges_on_support && guide_pts.empty()) {
+            try {
+                BRepBuilderAPI_MakeWire mw;
+                for (size_t i = 0; i < m_edges; ++i) {
+                    mw.Add(built_edges[i]);
+                }
+                if (mw.IsDone() && !mw.Wire().IsNull()) {
+                    BRepBuilderAPI_MakeFace mf(surf, mw.Wire(), Standard_True);
+                    if (mf.IsDone() && !mf.Face().IsNull()) {
+                        TopoDS_Face direct_face = mf.Face();
+                        ShapeFix_Face sff(direct_face);
+                        sff.Perform();
+                        if (!sff.Face().IsNull()) {
+                            direct_face = sff.Face();
+                        }
+                        SurfaceSeamContinuityFfiResult cand_rep = report;
+                        TopoDS_Face cleaned = evaluate_patch_seams(direct_face, cand_rep);
+                        if (!cleaned.IsNull() && cand_rep.meets_requested) {
+                            best_patch_face = cleaned;
+                            best_report = std::move(cand_rep);
+                            have_candidate = true;
+                        }
+                    }
+                }
+            } catch (const Standard_Failure& ex) {
+                last_occt_error = occt_err_msg(ex);
+            }
+        }
+
+        for (const auto& cfg : attempts) {
+            if (have_candidate && best_report.meets_requested) {
+                break;
+            }
+            TopoDS_Face cand_face;
             try {
                 BRepOffsetAPI_MakeFilling filler(
-                    deg, nb_pts, nb_iter, Standard_False, tol2d, tol3d, tolang, 0.15, 8, max_seg);
+                    cfg.deg, cfg.nb_pts, cfg.nb_iter, Standard_False,
+                    cfg.tol2d, cfg.tol3d, cfg.tolang, cfg.tolcurv,
+                    cfg.max_deg, cfg.max_seg);
+                if (cfg.load_init_surface) {
+                    filler.LoadInitSurface(support_face_clean);
+                }
                 for (size_t i = 0; i < m_edges; ++i) {
-                    if (is_g1_edge[i]) {
-                        filler.Add(built_edges[i], support_face_clean, GeomAbs_G1, Standard_True);
+                    if (is_qualified_edge[i]) {
+                        filler.Add(built_edges[i], support_face_clean, cfg.order, Standard_True);
                     } else {
                         filler.Add(built_edges[i], GeomAbs_C0, Standard_True);
                     }
                 }
-                for (size_t i = 0; i < n_g; ++i) {
-                    gp_Pnt g(guide_xyz[3 * i], guide_xyz[3 * i + 1], guide_xyz[3 * i + 2]);
-                    if (!is_valid_coord(g.X()) || !is_valid_coord(g.Y()) || !is_valid_coord(g.Z())) {
-                        throw std::runtime_error(
-                            "E_INVALID_INPUT|BoundaryPatchG1 non-finite interior guide point");
-                    }
+                for (const auto& g : guide_pts) {
                     filler.Add(g);
                 }
                 filler.Build();
                 if (filler.IsDone() && !filler.Shape().IsNull()) {
                     const TopoDS_Shape& fs = filler.Shape();
                     if (fs.ShapeType() == TopAbs_FACE) {
-                        patch_face = TopoDS::Face(fs);
-                        break;
-                    }
-                    TopExp_Explorer fexp(fs, TopAbs_FACE);
-                    if (fexp.More()) {
-                        patch_face = TopoDS::Face(fexp.Current());
-                        break;
+                        cand_face = TopoDS::Face(fs);
+                    } else {
+                        TopExp_Explorer fexp(fs, TopAbs_FACE);
+                        if (fexp.More()) {
+                            cand_face = TopoDS::Face(fexp.Current());
+                        }
                     }
                 }
-            } catch (const Standard_Failure&) {
-                patch_face.Nullify();
+            } catch (const Standard_Failure& ex) {
+                last_occt_error = occt_err_msg(ex);
+                cand_face.Nullify();
+            }
+            if (cand_face.IsNull()) {
+                continue;
+            }
+
+            SurfaceSeamContinuityFfiResult cand_rep = report;
+            TopoDS_Face cleaned = evaluate_patch_seams(cand_face, cand_rep);
+            if (cleaned.IsNull()) {
+                continue;
+            }
+            const bool is_better = !have_candidate ||
+                (cand_rep.meets_requested && !best_report.meets_requested) ||
+                (cand_rep.achieved_level > best_report.achieved_level) ||
+                (cand_rep.achieved_level == best_report.achieved_level &&
+                 cand_rep.max_normal_angle_deg < best_report.max_normal_angle_deg);
+            if (is_better) {
+                best_patch_face = cleaned;
+                best_report = std::move(cand_rep);
+                have_candidate = true;
+            }
+            if (best_report.meets_requested) {
+                break;
             }
         }
-        if (patch_face.IsNull()) {
-            throw std::runtime_error(
-                "E_OPERATION_FAILED|BoundaryPatchG1: G1 tangent surface filling failed on support face");
+
+        if (!have_candidate || best_patch_face.IsNull()) {
+            report.achieved_level = 0;
+            report.meets_requested = false;
+            std::string diag_msg =
+                "OCCT BRepOffsetAPI_MakeFilling konnte keine gueltige Patch-Flaeche an Stuetzflaeche F" +
+                std::to_string(support_face_id) + " erzeugen";
+            if (!last_occt_error.empty()) {
+                diag_msg += " (" + last_occt_error + ")";
+            }
+            report.diagnostic = rust::String(diag_msg);
+            return nullptr;
         }
 
+        report = std::move(best_report);
+        if (!report.meets_requested) {
+            // STRICT FAIL-CLOSED: return nullptr solid while preserving full measured diagnostics in `report`.
+            return nullptr;
+        }
+
+        // Thicken the verified patch face along outward support-aligned normal.
+        TopoDS_Face patch_face = best_patch_face;
         BRepAdaptor_Surface asurf(patch_face, Standard_True);
         double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
         BRepTools::UVBounds(patch_face, umin, umax, vmin, vmax);
@@ -7213,8 +8365,6 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
             }
         }
         gp_Vec mean_n = (sum_n.Magnitude() > 1e-6) ? sum_n.Normalized() : gp_Vec(0.0, 1.0, 0.0);
-        // Align thickening direction with the support face's outward topological normal on `shape`
-        // so CW vs CCW boundary loop winding never buries the thickened G1 patch inside the base solid.
         gp_Vec supp_sum_n(0.0, 0.0, 0.0);
         auto accum_supp_normal = [&](const gp_Pnt2d& uv) {
             gp_Pnt sp;
@@ -7229,22 +8379,12 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
                 supp_sum_n += sn * (1.0 / sm);
             }
         };
-        for (const auto& bv : pts) {
-            if (bv.near_support) {
-                accum_supp_normal(bv.uv);
-            }
-        }
-        if (supp_sum_n.Magnitude() <= 1e-6) {
-            for (const auto& uv_m : g1_uv_mids) {
-                accum_supp_normal(uv_m);
-            }
+        for (const auto& uv_m : qualified_uv_mids) {
+            accum_supp_normal(uv_m);
         }
         if (supp_sum_n.Magnitude() > 1e-6 && mean_n.Dot(supp_sum_n) < 0.0) {
             mean_n.Reverse();
         }
-        // Shift 0.015 mm inward along `-mean_n` so subsequent Boolean Fuse with `shape` intersects
-        // transversely across curved support faces instead of grazing at a 0-deg G1 knife-edge,
-        // while keeping boundary vertices within < 0.02 mm of the analytical support surface.
         const double overlap = std::min(0.015, thickness_mm * 0.05);
         gp_Trsf shift_in;
         shift_in.SetTranslation(mean_n * (-overlap));
@@ -7255,7 +8395,7 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
             prism.Build();
             if (prism.IsDone() && !prism.Shape().IsNull()) {
                 try {
-                    return finalize_solid(prism.Shape(), "BoundaryPatchG1");
+                    return finalize_solid(prism.Shape(), "BoundaryPatchSupported");
                 } catch (...) {
                 }
             }
@@ -7263,12 +8403,41 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
         return thicken_curved_face_one_side(patch_face, thickness_mm);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
-            std::string("E_OPERATION_FAILED|OCCT BoundaryPatchG1 error: ") + occt_err_msg(ex));
+            std::string("E_OPERATION_FAILED|OCCT BoundaryPatchSupported error: ") + occt_err_msg(ex));
     } catch (const std::exception&) {
         throw;
     } catch (...) {
-        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_g1_boundary_patch_on_face");
+        throw std::runtime_error(
+            "E_OPERATION_FAILED|Unknown C++ exception in make_supported_boundary_patch_verified");
     }
+}
+
+std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
+    const ShapeHandle& shape,
+    uint32_t support_face_id,
+    rust::Slice<const double> boundary_xyz,
+    rust::Slice<const double> guide_xyz,
+    double thickness_mm) {
+    SurfaceSeamContinuityFfiResult rep{};
+    auto solid = make_supported_boundary_patch_verified(
+        shape,
+        support_face_id,
+        boundary_xyz,
+        guide_xyz,
+        thickness_mm,
+        2,     // G1Tangent
+        0.02,  // pos_tol_mm
+        1.0,   // angle_tol_deg
+        0.02,  // curvature_tol_inv_mm
+        21,    // samples_per_edge
+        rep);
+    if (!solid || !rep.meets_requested) {
+        const std::string detail = rep.diagnostic.empty()
+            ? std::string("G1-Kontinuitaetsnachweis an Stuetzflaeche fehlgeschlagen")
+            : std::string(rep.diagnostic.data(), rep.diagnostic.size());
+        throw std::runtime_error("E_OPERATION_FAILED|" + detail);
+    }
+    return solid;
 }
 
 rust::Vec<double> project_curve_on_face_3d(

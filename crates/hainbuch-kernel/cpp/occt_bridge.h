@@ -24,6 +24,9 @@ struct FaceMeasureFfiResult;
 struct ProjectedCurveFfi;
 struct GeometryAuditFfiResult;
 struct SurfaceContinuityFfiResult;
+struct SeamEdgeContinuityFfi;
+struct SurfaceSeamContinuityFfiResult;
+struct CurvatureCombSampleFfi;
 struct DeepHealFfiResult;
 struct FaceHistoryEntryFfi;
 struct ShapeHistoryFfi;
@@ -259,6 +262,36 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
     rust::Slice<const double> boundary_xyz,
     rust::Slice<const double> guide_xyz,
     double thickness_mm);
+
+std::unique_ptr<ShapeHandle> make_supported_boundary_patch_verified(
+    const ShapeHandle& shape,
+    uint32_t support_face_id,
+    rust::Slice<const double> boundary_xyz,
+    rust::Slice<const double> guide_xyz,
+    double thickness_mm,
+    uint8_t requested_level,
+    double pos_tol_mm,
+    double angle_tol_deg,
+    double curvature_tol_inv_mm,
+    uint32_t samples_per_edge,
+    SurfaceSeamContinuityFfiResult& report);
+
+rust::Vec<double> extract_face_outer_boundary_f64(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double max_deflection_mm);
+
+rust::Vec<double> extract_ordered_edge_chain_f64(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    bool require_closed,
+    double tol_mm);
+
+rust::Vec<CurvatureCombSampleFfi> sample_face_curvature_comb_f64(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    uint32_t grid_u,
+    uint32_t grid_v);
 
 rust::Vec<double> project_curve_on_face_3d(
     const ShapeHandle& shape,

@@ -3602,6 +3602,7 @@ impl AgentSession {
                     .unwrap_or(2.0);
                 Ok(FeatureKind::FillPatch {
                     boundary_3d,
+                    boundary_ref: None,
                     thickness_mm,
                 })
             }
@@ -3647,6 +3648,8 @@ impl AgentSession {
                 Ok(FeatureKind::RuledSurface {
                     loop_a_3d,
                     loop_b_3d,
+                    profile_a_ref: None,
+                    profile_b_ref: None,
                     thickness_mm,
                 })
             }
@@ -3712,9 +3715,12 @@ impl AgentSession {
                 let support_face_id = parse_opt_strict_u32(args, "support_face_id")?;
                 Ok(FeatureKind::BoundaryPatchG2 {
                     boundary_3d,
+                    boundary_ref: None,
                     interior_guides_3d,
                     thickness_mm,
                     support_face_id,
+                    support_face_signature: None,
+                    continuity_mode: None,
                 })
             }
             "guide_loft" => {
@@ -3751,6 +3757,9 @@ impl AgentSession {
                     start_loop_3d,
                     end_loop_3d,
                     guide_curve_3d,
+                    start_profile_ref: None,
+                    end_profile_ref: None,
+                    guide_ref: None,
                     num_sections,
                     twist_deg,
                 })

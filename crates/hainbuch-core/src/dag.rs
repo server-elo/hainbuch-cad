@@ -177,13 +177,67 @@ impl DependencyGraph {
                 | FeatureKind::SheetBaseFlange { .. }
                 | FeatureKind::SheetEdgeFlange { .. }
                 | FeatureKind::SheetUnfold { .. }
-                | FeatureKind::FillPatch { .. }
-                | FeatureKind::RuledSurface { .. }
-                | FeatureKind::BoundaryPatchG2 { .. }
-                | FeatureKind::GuideLoft { .. }
                 | FeatureKind::WeldmentFrame { .. }
                 | FeatureKind::PipeRouting { .. } => {
                     produces_solid = true;
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
+                }
+                FeatureKind::FillPatch { boundary_ref, .. }
+                | FeatureKind::BoundaryPatchG2 { boundary_ref, .. } => {
+                    produces_solid = true;
+                    if let Some(sid) = boundary_ref
+                        .as_ref()
+                        .and_then(crate::document::SurfaceProfileRef::referenced_sketch_id)
+                    {
+                        if existing_ids.contains(&sid) {
+                            p.push(sid);
+                        }
+                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
+                }
+                FeatureKind::RuledSurface {
+                    profile_a_ref,
+                    profile_b_ref,
+                    ..
+                } => {
+                    produces_solid = true;
+                    for pref in [profile_a_ref.as_ref(), profile_b_ref.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(sid) = pref.referenced_sketch_id() {
+                            if existing_ids.contains(&sid) {
+                                p.push(sid);
+                            }
+                        }
+                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
+                }
+                FeatureKind::GuideLoft {
+                    start_profile_ref,
+                    end_profile_ref,
+                    guide_ref,
+                    ..
+                } => {
+                    produces_solid = true;
+                    for pref in [start_profile_ref.as_ref(), end_profile_ref.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(sid) = pref.referenced_sketch_id() {
+                            if existing_ids.contains(&sid) {
+                                p.push(sid);
+                            }
+                        }
+                    }
+                    if let Some(sid) = guide_ref
+                        .as_ref()
+                        .and_then(crate::document::SurfaceGuideRef::referenced_sketch_id)
+                    {
+                        if existing_ids.contains(&sid) {
+                            p.push(sid);
+                        }
+                    }
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::RefPlane { definition, .. } => {
@@ -367,14 +421,55 @@ impl DependencyGraph {
             | FeatureKind::ImportedStep { .. }
             | FeatureKind::SheetMetal { .. }
             | FeatureKind::SheetBaseFlange { .. }
-            | FeatureKind::FillPatch { .. }
-            | FeatureKind::RuledSurface { .. }
-            | FeatureKind::GuideLoft { .. }
             | FeatureKind::WeldmentFrame { .. }
             | FeatureKind::PipeRouting { .. } => true,
+            FeatureKind::FillPatch { boundary_ref, .. } => !boundary_ref
+                .as_ref()
+                .is_some_and(crate::document::SurfaceProfileRef::requires_base_body),
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                !profile_a_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    && !profile_b_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+            }
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                !start_profile_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    && !end_profile_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    && !guide_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceGuideRef::requires_base_body)
+            }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id, ..
-            } => support_face_id.is_none(),
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                ..
+            } => {
+                let mode = crate::document::BoundaryPatchMode::effective_for_legacy(
+                    *continuity_mode,
+                    support_face_id.is_some() || support_face_signature.is_some(),
+                );
+                !mode.requires_support_face()
+                    && !boundary_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+            }
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
@@ -412,9 +507,53 @@ impl DependencyGraph {
             | FeatureKind::CurveDrivenPattern { .. }
             | FeatureKind::TextEngrave { .. }
             | FeatureKind::ThickenSurface { .. } => true,
+            FeatureKind::FillPatch { boundary_ref, .. } => boundary_ref
+                .as_ref()
+                .is_some_and(crate::document::SurfaceProfileRef::requires_base_body),
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                profile_a_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    || profile_b_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+            }
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                start_profile_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    || end_profile_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+                    || guide_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceGuideRef::requires_base_body)
+            }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id, ..
-            } => support_face_id.is_some(),
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                ..
+            } => {
+                let mode = crate::document::BoundaryPatchMode::effective_for_legacy(
+                    *continuity_mode,
+                    support_face_id.is_some() || support_face_signature.is_some(),
+                );
+                mode.requires_support_face()
+                    || boundary_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::requires_base_body)
+            }
             FeatureKind::RefPlane {
                 definition:
                     Some(RefPlaneDef::ParallelToFace { .. })
@@ -503,9 +642,49 @@ impl DependencyGraph {
                 face_signature,
                 ..
             } => *face_id > 0 || face_signature.is_some(),
+            FeatureKind::FillPatch { boundary_ref, .. } => boundary_ref
+                .as_ref()
+                .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref),
+            FeatureKind::RuledSurface {
+                profile_a_ref,
+                profile_b_ref,
+                ..
+            } => {
+                profile_a_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref)
+                    || profile_b_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref)
+            }
+            FeatureKind::GuideLoft {
+                start_profile_ref,
+                end_profile_ref,
+                guide_ref,
+                ..
+            } => {
+                start_profile_ref
+                    .as_ref()
+                    .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref)
+                    || end_profile_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref)
+                    || guide_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceGuideRef::has_topological_ref)
+            }
             FeatureKind::BoundaryPatchG2 {
-                support_face_id, ..
-            } => support_face_id.is_some_and(|id| id > 0),
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                ..
+            } => {
+                support_face_id.is_some_and(|id| id > 0)
+                    || support_face_signature.is_some()
+                    || boundary_ref
+                        .as_ref()
+                        .is_some_and(crate::document::SurfaceProfileRef::has_topological_ref)
+            }
             FeatureKind::TextEngrave {
                 face_id,
                 face_signature,

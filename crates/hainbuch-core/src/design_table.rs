@@ -1771,6 +1771,7 @@ fn clone_rebuild_output(out: &RebuildOutput) -> Result<RebuildOutput, String> {
         last_operation_quality: out.last_operation_quality.clone(),
         last_heal_report: out.last_heal_report.clone(),
         step_import_reports: out.step_import_reports.clone(),
+        surface_continuity_reports: out.surface_continuity_reports.clone(),
         tnp_registry: out.tnp_registry.clone(),
         elapsed_ms: out.elapsed_ms,
         reused_features: out.reused_features,

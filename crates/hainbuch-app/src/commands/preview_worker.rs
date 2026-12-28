@@ -22,7 +22,9 @@ use hainbuch_core::evidence::ContentHash;
 use hainbuch_core::failure::GeometryFailureReport;
 use hainbuch_core::job::CancellationToken;
 use hainbuch_core::tnp::TnpRegistry;
-use hainbuch_core::{FeatureKind, PartDocument, RebuildCache, ResolvedRefPlane};
+use hainbuch_core::{
+    FeatureKind, PartDocument, RebuildCache, ResolvedRefPlane, SurfaceSeamContinuityReport,
+};
 #[cfg(test)]
 use hainbuch_kernel::MassProperties;
 use hainbuch_kernel::{BrepSolid, DeepHealReport, RenderMesh};
@@ -214,6 +216,7 @@ pub struct PreviewJobResult {
     pub warning: Option<String>,
     pub failure_report: Option<GeometryFailureReport>,
     pub heal_report: Option<DeepHealReport>,
+    pub surface_continuity: Option<SurfaceSeamContinuityReport>,
     pub elapsed_ms: f64,
 }
 
@@ -832,6 +835,8 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
             (mesh_opt, None, None, None)
         };
 
+        let surface_continuity = out.surface_continuity_reports.get(&fid).cloned();
+
         let result = PreviewJobResult {
             generation: job.generation,
             identity: job.identity,
@@ -846,6 +851,7 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
             warning,
             failure_report,
             heal_report: out.last_heal_report,
+            surface_continuity,
             elapsed_ms,
         };
         // Publish result BEFORE clearing `busy` so `poll_result_for()` + `is_busy()` is
@@ -1222,6 +1228,7 @@ mod tests {
             warning: None,
             failure_report: None,
             heal_report: None,
+            surface_continuity: None,
             elapsed_ms: 1.0,
         });
         assert!(
@@ -1229,5 +1236,217 @@ mod tests {
             "matching generation with mismatched PreviewRequestIdentity MUST be rejected fail-closed"
         );
         assert_eq!(worker.stale_discarded_count(), 1);
+    }
+
+    #[test]
+    fn worker_transports_surface_continuity_report_and_discards_stale_gated_surfacing_job() {
+        use hainbuch_core::{
+            BoundaryPatchMode, FaceSignature, SeamContinuityLevel, SurfaceProfileRef,
+        };
+        use hainbuch_kernel::SurfaceKind;
+
+        let mut doc = PartDocument::empty("AsyncSurfaceContinuityTest");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "CylSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "CylBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 60.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let base_out = doc.rebuild(0.25);
+        assert!(!base_out.has_errors());
+        let cyl_face = base_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cylindrical support face");
+        let cyl_fid = cyl_face.id;
+        let cyl_sig = FaceSignature::from(cyl_face);
+
+        let th = 20.0_f64.to_radians();
+        let on_cyl_loop = vec![
+            [30.0 * (-th).cos(), 15.0, 30.0 * (-th).sin()],
+            [30.0 * th.cos(), 15.0, 30.0 * th.sin()],
+            [30.0 * th.cos(), 45.0, 30.0 * th.sin()],
+            [30.0 * (-th).cos(), 45.0, 30.0 * (-th).sin()],
+        ];
+        let far_off_loop = vec![
+            [80.0, 10.0, -15.0],
+            [110.0, 10.0, -15.0],
+            [110.0, 40.0, 15.0],
+            [80.0, 40.0, 15.0],
+        ];
+
+        let mut worker = AsyncPreviewWorker::new();
+
+        // 1. Positive G1 supported patch -> PreviewJobResult carries verified SurfaceSeamContinuityReport
+        let g1_kind = FeatureKind::BoundaryPatchG2 {
+            boundary_3d: Vec::new(),
+            boundary_ref: Some(SurfaceProfileRef::ManualPoints3D {
+                points_3d: on_cyl_loop.clone(),
+                flip_orientation: false,
+            }),
+            interior_guides_3d: vec![[33.5, 30.0, 0.0]],
+            thickness_mm: 2.0,
+            support_face_id: Some(cyl_fid),
+            support_face_signature: Some(cyl_sig.clone()),
+            continuity_mode: Some(BoundaryPatchMode::SupportedG1Tangent),
+        };
+        let g1_id = PreviewRequestIdentity::compute(
+            &doc,
+            &base_out.resolved_planes,
+            base_out.solid.as_ref(),
+            Some(&base_out.mesh),
+            Some(&base_out.tnp_registry),
+            "CylG1Patch",
+            &g1_kind,
+            None,
+            None,
+        );
+        assert_eq!(
+            worker.submit_with_generation(
+                1,
+                g1_id.clone(),
+                doc.clone(),
+                "CylG1Patch".into(),
+                g1_kind.clone()
+            ),
+            1
+        );
+        assert!(worker.wait_until_generation_settled_for_test(1, Duration::from_secs(45)));
+        let res1 = worker
+            .poll_result_for(1, &g1_id)
+            .expect("G1 preview result");
+        assert!(res1.error.is_none(), "unexpected error: {:?}", res1.error);
+        assert!(res1.mesh.is_some());
+        let rep1 = res1
+            .surface_continuity
+            .expect("PreviewJobResult must carry SurfaceSeamContinuityReport");
+        assert!(rep1.meets_requested);
+        assert_eq!(rep1.requested_continuity, SeamContinuityLevel::G1Tangent);
+        assert_eq!(rep1.achieved_continuity, SeamContinuityLevel::G1Tangent);
+        assert_eq!(rep1.qualified_seam_count, 4);
+        assert!(rep1.max_position_gap_mm <= rep1.pos_tol_mm);
+        assert!(rep1.max_normal_angle_deg.expect("G1 angle") <= rep1.angle_tol_deg);
+
+        // 2. Fail-closed 0-qualified-seams patch -> error + structured SurfaceSeamContinuityReport (meets_requested=false)
+        let bad_kind = FeatureKind::BoundaryPatchG2 {
+            boundary_3d: Vec::new(),
+            boundary_ref: Some(SurfaceProfileRef::ManualPoints3D {
+                points_3d: far_off_loop,
+                flip_orientation: false,
+            }),
+            interior_guides_3d: vec![[95.0, 25.0, 8.0]],
+            thickness_mm: 2.0,
+            support_face_id: Some(cyl_fid),
+            support_face_signature: Some(cyl_sig),
+            continuity_mode: Some(BoundaryPatchMode::SupportedG1Tangent),
+        };
+        let bad_id = PreviewRequestIdentity::compute(
+            &doc,
+            &base_out.resolved_planes,
+            base_out.solid.as_ref(),
+            Some(&base_out.mesh),
+            Some(&base_out.tnp_registry),
+            "FailClosedPatch",
+            &bad_kind,
+            None,
+            None,
+        );
+        assert_eq!(
+            worker.submit_with_generation(
+                2,
+                bad_id.clone(),
+                doc.clone(),
+                "FailClosedPatch".into(),
+                bad_kind
+            ),
+            2
+        );
+        assert!(worker.wait_until_generation_settled_for_test(2, Duration::from_secs(45)));
+        let res2 = worker
+            .poll_result_for(2, &bad_id)
+            .expect("fail-closed preview result");
+        assert!(res2.error.is_some(), "0 qualified seams must emit error");
+        assert!(
+            res2.mesh.is_none(),
+            "fail-closed preview must not publish mesh"
+        );
+        let rep2 = res2
+            .surface_continuity
+            .expect("fail-closed preview must still carry diagnostic continuity report");
+        assert!(!rep2.meets_requested);
+        assert_eq!(rep2.qualified_seam_count, 0);
+        assert_eq!(rep2.achieved_continuity, SeamContinuityLevel::None);
+
+        // 3. Deterministic PublishGate race: hold FreeC0Plate (gen 3), invalidate & submit G1 (gen 4)
+        let free_kind = FeatureKind::BoundaryPatchG2 {
+            boundary_3d: Vec::new(),
+            boundary_ref: Some(SurfaceProfileRef::ManualPoints3D {
+                points_3d: on_cyl_loop,
+                flip_orientation: false,
+            }),
+            interior_guides_3d: Vec::new(),
+            thickness_mm: 2.0,
+            support_face_id: None,
+            support_face_signature: None,
+            continuity_mode: Some(BoundaryPatchMode::FreeC0Plate),
+        };
+        let free_id = PreviewRequestIdentity::compute(
+            &doc,
+            &base_out.resolved_planes,
+            base_out.solid.as_ref(),
+            Some(&base_out.mesh),
+            Some(&base_out.tnp_registry),
+            "FreeC0Patch",
+            &free_kind,
+            None,
+            None,
+        );
+        let gate3 = worker.install_publish_gate_for_test(3);
+        assert_eq!(
+            worker.submit_with_generation(
+                3,
+                free_id.clone(),
+                doc.clone(),
+                "FreeC0Patch".into(),
+                free_kind
+            ),
+            3
+        );
+        assert!(gate3.wait_until_arrived(Duration::from_secs(45)));
+        worker.invalidate_before_generation(4);
+        assert_eq!(
+            worker.submit_with_generation(4, g1_id.clone(), doc, "CylG1Patch".into(), g1_kind),
+            4
+        );
+        gate3.release();
+        assert!(gate3.wait_until_finished(Duration::from_secs(15)));
+        assert!(
+            worker.poll_result_for(3, &free_id).is_none(),
+            "stale FreeC0Plate gen 3 must be discarded fail-closed"
+        );
+        assert!(worker.wait_until_generation_settled_for_test(4, Duration::from_secs(45)));
+        let res4 = worker
+            .poll_result_for(4, &g1_id)
+            .expect("newer G1 gen 4 must succeed");
+        let rep4 = res4
+            .surface_continuity
+            .expect("newer G1 gen 4 continuity report");
+        assert_eq!(rep4.achieved_continuity, SeamContinuityLevel::G1Tangent);
+        assert!(rep4.meets_requested);
     }
 }

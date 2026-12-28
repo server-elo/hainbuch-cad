@@ -55,7 +55,8 @@ pub mod weldments;
 pub mod workholding;
 
 pub use document::{
-    import_cad_file, BooleanOp, FeatureKind, FeatureNode, PartConfiguration, PartDocument,
+    import_cad_file, BooleanOp, BoundaryPatchMode, FeatureKind, FeatureNode, PartConfiguration,
+    PartDocument, SurfaceGuideRef, SurfaceProfileRef,
 };
 pub use eval::{
     collect_resolved_explicit_threads_and_knurls, DiagCode, FeatureDiagnostic, FeatureTiming,
@@ -95,9 +96,11 @@ use crate::eval::valid_coord;
 use crate::naming::resolve_faces;
 use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame, RenderMesh};
 pub use hainbuch_kernel::{
-    CurveKind, DeepHealReport, GeometryAuditReport, InertiaTensor, KernelErrorCode,
-    MassInertiaKgMm2, MeshQualityGrade, MeshQualityReport, OperationQualityReport,
-    ProjectedCurve2D, SurfaceContinuityReport, SurfaceKind,
+    CurvatureCombSample, CurveKind, DeepHealReport, FaceCurvatureCombVisualDiagnostic,
+    GeometryAuditReport, InertiaTensor, KernelErrorCode, MassInertiaKgMm2, MeshQualityGrade,
+    MeshQualityReport, OperationQualityReport, ProjectedCurve2D, SeamContinuityLevel,
+    SeamContinuityTolerances, SeamEdgeContinuity, SurfaceContinuityReport, SurfaceKind,
+    SurfaceSeamContinuityReport,
 };
 pub use hainbuch_sketch::{Sketch3D, Sketch3DEntity};
 use serde::{Deserialize, Serialize};
