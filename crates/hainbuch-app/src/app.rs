@@ -117,6 +117,7 @@ pub struct HainbuchCadApp {
     in_flight_workholding_job: Option<InFlightWorkholdingJob>,
     last_workholding_identity_sha256: Option<String>,
     in_flight_motion_job: Option<InFlightMotionJob>,
+    in_flight_design_table_job: Option<InFlightDesignTableJob>,
     last_motion_asm_doc_gen: u64,
     last_motion_asm_revision: u64,
     live_sync: LiveSyncBridge,
@@ -234,6 +235,14 @@ struct InFlightMotionJob {
 }
 
 #[derive(Debug, Clone)]
+struct InFlightDesignTableJob {
+    generation: u64,
+    doc_name: String,
+    source_label: String,
+    identity: hainbuch_core::design_table::DesignTableRequestIdentity,
+}
+
+#[derive(Debug, Clone)]
 struct CachedFemBinding {
     mesh_revision: u64,
     doc_name: String,
@@ -340,6 +349,45 @@ fn assembly_doc_references_dir(
         ComponentSource::EmbeddedPart(part) => part_doc_references_dir(part, dir),
         ComponentSource::SubAssembly(sub) => assembly_doc_references_dir(sub, dir),
     })
+}
+
+/// Selectively synchronizes any embedded or file-linked component inside `asm` that corresponds
+/// to the edited `part_doc` (matched by `PartDocument::name` or active file path).
+///
+/// Returns `true` ONLY when at least one component in `asm` matched and changed (or references
+/// the edited file), leaving independent unrelated assemblies 100% untouched.
+fn sync_linked_part_in_assembly(
+    asm: &mut hainbuch_core::assembly::AssemblyDocument,
+    part_doc: &PartDocument,
+    current_file: Option<&std::path::Path>,
+) -> bool {
+    use hainbuch_core::assembly::ComponentSource;
+    use hainbuch_core::evidence::ContentHash;
+
+    let live_hash = ContentHash::from_json(part_doc);
+    let mut updated = false;
+    for comp in &mut asm.components {
+        match &mut comp.source {
+            ComponentSource::EmbeddedPart(part) => {
+                if part.name == part_doc.name && ContentHash::from_json(part.as_ref()) != live_hash
+                {
+                    **part = part_doc.clone();
+                    updated = true;
+                }
+            }
+            ComponentSource::SubAssembly(sub) => {
+                if sync_linked_part_in_assembly(sub, part_doc, current_file) {
+                    updated = true;
+                }
+            }
+            ComponentSource::StepFile { path } => {
+                if current_file.is_some_and(|cur| path == cur) {
+                    updated = true;
+                }
+            }
+        }
+    }
+    updated
 }
 
 fn fresh_drawing_doc_for_part(doc: &PartDocument) -> hainbuch_core::drawing::DrawingDocument {
@@ -527,6 +575,7 @@ impl HainbuchCadApp {
             in_flight_workholding_job: None,
             last_workholding_identity_sha256: None,
             in_flight_motion_job: None,
+            in_flight_design_table_job: None,
             last_motion_asm_doc_gen,
             last_motion_asm_revision: last_published_asm_rev,
             live_sync,
@@ -646,6 +695,7 @@ impl HainbuchCadApp {
             in_flight_workholding_job: None,
             last_workholding_identity_sha256: None,
             in_flight_motion_job: None,
+            in_flight_design_table_job: None,
             last_motion_asm_doc_gen,
             last_motion_asm_revision: last_published_asm_rev,
             live_sync: LiveSyncBridge::noop_for_test(),
@@ -750,6 +800,9 @@ impl HainbuchCadApp {
         let _ = self.workspaces.assembly.bump_motion_generation();
         self.in_flight_motion_job = None;
         self.workspaces.assembly.motion_job_running = false;
+        let _ = self.config_state.design_table.bump_generation();
+        self.in_flight_design_table_job = None;
+        self.config_state.design_table.discard_preview();
         self.worker.cancel_current();
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
@@ -1033,6 +1086,557 @@ impl HainbuchCadApp {
         }
         self.last_motion_asm_doc_gen = self.workspaces.assembly.doc_generation();
         self.last_motion_asm_revision = self.workspaces.assembly.revision;
+    }
+
+    fn bump_design_table_generation_and_cancel_if_active(&mut self, notice: &str) {
+        let _ = self.config_state.design_table.bump_generation();
+        if self.in_flight_design_table_job.take().is_some()
+            || self.config_state.design_table.validation_running
+        {
+            self.worker.cancel_current();
+            self.config_state.design_table.mark_cancelled(notice);
+        }
+        let _ = self
+            .config_state
+            .design_table
+            .sync_freshness(&self.ctrl.doc, self.ctrl.solid.as_ref());
+    }
+
+    /// Evaluates Frame-0 Design-Table preview freshness against the live part document & B-Rep
+    /// solid, immediately bumping generation and cancelling any superseded in-flight validation
+    /// job whenever the live model drifts.
+    pub(crate) fn sync_design_table_freshness(&mut self) -> bool {
+        let drifted = self
+            .config_state
+            .design_table
+            .sync_freshness(&self.ctrl.doc, self.ctrl.solid.as_ref());
+        let in_flight_drifted = self.in_flight_design_table_job.as_ref().is_some_and(|job| {
+            job.doc_name != self.ctrl.doc.name
+                || !job
+                    .identity
+                    .live_diff_reasons_de(&self.ctrl.doc, self.ctrl.solid.as_ref())
+                    .is_empty()
+        });
+        if in_flight_drifted {
+            self.bump_design_table_generation_and_cancel_if_active(
+                "Hintergrund-Design-Table-Validierung wegen Aenderung am Bauteil abgebrochen.",
+            );
+        }
+        drifted || in_flight_drifted
+    }
+
+    /// Synchronizes any active assembly component linked to `self.ctrl.doc` and marks Motion
+    /// freshness STALE ONLY when the assembly actually references/embeds the edited part.
+    /// Returns `true` if a linked assembly was updated; independent unrelated assemblies stay
+    /// 100% untouched.
+    fn sync_linked_assembly_and_motion_if_affected(&mut self) -> bool {
+        if !sync_linked_part_in_assembly(
+            &mut self.workspaces.assembly.assembly,
+            &self.ctrl.doc,
+            self.ctrl.current_file.as_deref(),
+        ) {
+            return false;
+        }
+        self.workspaces.assembly.clear_solved_output();
+        self.workspaces.assembly.mark_scene_dirty();
+        self.bump_motion_job_generation_and_cancel_if_active(
+            "Hintergrund-Bewegungsstudie wegen Aenderung am verknuepften Bauteil abgebrochen.",
+        );
+        let _ = self.workspaces.assembly.sync_motion_freshness();
+        true
+    }
+
+    /// Immediate selective cross-workspace stale synchronization after a configuration switch or
+    /// Design-Table commit that changed active part geometry, parameters, material, or feature
+    /// suppression.
+    pub(crate) fn sync_after_configuration_geometry_change(&mut self) {
+        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+        if let Some(ref mut cmd) = self.pending_cmd {
+            cmd.invalidate_for_external_change();
+        }
+        self.featureworks_report = None;
+        self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
+        self.sync_pmi_from_part_to_drawing();
+        self.workspaces.optimize.force_resync();
+        self.sync_fem_and_evidence_freshness();
+        let _ = self.sync_optimize_freshness();
+        let _ = self.sync_linked_assembly_and_motion_if_affected();
+        let _ = self.sync_design_table_freshness();
+    }
+
+    /// Authoritative entry point for saving the current part state as a new configuration with
+    /// collision-free naming and 1-Undo / 0-Undo-on-error semantics.
+    pub(crate) fn save_new_configuration_checked(
+        &mut self,
+        custom_name: Option<&str>,
+    ) -> Result<String, String> {
+        match self.ctrl.save_new_configuration_with_undo(custom_name) {
+            Ok(name) => {
+                if custom_name.is_some() {
+                    self.config_state.new_config_name.clear();
+                }
+                self.config_state.design_table.last_error = None;
+                let _ = self.sync_design_table_freshness();
+                self.status_toast = format!("Konfiguration '{name}' gespeichert");
+                Ok(name)
+            }
+            Err(e) => {
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast = format!("Konfiguration speichern fehlgeschlagen: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Authoritative entry point for duplicating an existing configuration with collision-free
+    /// naming and 1-Undo / 0-Undo-on-error semantics.
+    pub(crate) fn duplicate_configuration_checked(
+        &mut self,
+        src_name: &str,
+    ) -> Result<String, String> {
+        match self.ctrl.duplicate_configuration_with_undo(src_name) {
+            Ok(copy_name) => {
+                self.config_state.design_table.last_error = None;
+                let _ = self.sync_design_table_freshness();
+                self.status_toast = format!("Konfiguration '{copy_name}' dupliziert");
+                Ok(copy_name)
+            }
+            Err(e) => {
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast = format!("Konfiguration duplizieren fehlgeschlagen: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Authoritative entry point for deleting a configuration (1 Undo on deletion, 0 on missing).
+    pub(crate) fn delete_configuration_checked(&mut self, cname: &str) -> bool {
+        if self.ctrl.delete_configuration_with_undo(cname) {
+            self.config_state.design_table.last_error = None;
+            let _ = self.sync_design_table_freshness();
+            self.status_toast = format!("Konfiguration '{cname}' geloescht");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Authoritative entry point for switching active configurations via off-live B-Rep / TNP /
+    /// Sketch staging (1 Undo on valid change, 0 Undo on error or no-op; leaves doc, Undo/Redo,
+    /// solid, FEM, Drawing, Evidence, and Motion 100% untouched on failure).
+    pub(crate) fn activate_configuration_checked(
+        &mut self,
+        cname: &str,
+    ) -> Result<crate::document::transactions::ConfigurationSwitchOutcome, String> {
+        match self.ctrl.activate_configuration_staged_with_undo(cname) {
+            Ok(outcome) => {
+                self.config_state.design_table.last_error = None;
+                if !outcome.changed {
+                    self.status_toast = format!(
+                        "Konfiguration '{}' ist bereits aktiv (keine Aenderung)",
+                        outcome.config_name
+                    );
+                    return Ok(outcome);
+                }
+                if outcome.geometry_changed {
+                    self.sync_after_configuration_geometry_change();
+                } else {
+                    let _ = self.sync_design_table_freshness();
+                }
+                self.status_toast = format!(
+                    "Konfiguration '{}' aktiviert ({:.1} ms)",
+                    outcome.config_name, outcome.elapsed_ms
+                );
+                Ok(outcome)
+            }
+            Err(e) => {
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast =
+                    format!("Konfigurationswechsel fehlgeschlagen (Modell unveraendert): {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Authoritative atomic durable CSV export using Cycle 13 safe I/O (ZERO direct `std::fs::write`).
+    pub(crate) fn export_config_csv_to_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<usize, String> {
+        match hainbuch_core::design_table::export_configurations_csv_to_file(&self.ctrl.doc, path) {
+            Ok(bytes) => {
+                self.config_state.design_table.last_error = None;
+                self.status_toast = format!(
+                    "CSV-Konfigurationstabelle atomar exportiert ({bytes} Bytes): {}",
+                    path.display()
+                );
+                Ok(bytes)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.config_state.design_table.last_error = Some(msg.clone());
+                self.status_toast = format!("CSV-Export fehlgeschlagen: {msg}");
+                Err(msg)
+            }
+        }
+    }
+
+    /// Authoritative bounded regular-file CSV read + non-blocking async Design-Table validation.
+    pub(crate) fn start_design_table_csv_validation_from_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<u64, String> {
+        match hainbuch_core::design_table::read_configurations_csv_file_bounded(path) {
+            Ok(csv_text) => {
+                let source_label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.start_design_table_csv_validation_str(source_label, csv_text)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.config_state.design_table.last_error = Some(msg.clone());
+                self.status_toast = format!("CSV konnte nicht sicher gelesen werden: {msg}");
+                Err(msg)
+            }
+        }
+    }
+
+    /// Starts non-blocking async Design-Table validation on an in-memory CSV string using the
+    /// current document's mesh quality preset deflection.
+    pub(crate) fn start_design_table_csv_validation_str(
+        &mut self,
+        source_label: impl Into<String>,
+        csv_text: String,
+    ) -> Result<u64, String> {
+        let opts = hainbuch_core::design_table::DesignTableValidationOptions {
+            deflection_mm: self.ctrl.mesh_quality_preset.deflection_mm(),
+            ..hainbuch_core::design_table::DesignTableValidationOptions::default()
+        };
+        self.start_design_table_csv_validation_with_options(source_label, csv_text, opts)
+    }
+
+    /// Starts non-blocking async Design-Table validation with explicit validation options,
+    /// stamped with a monotonic generation and immutable [`DesignTableRequestIdentity`].
+    pub(crate) fn start_design_table_csv_validation_with_options(
+        &mut self,
+        source_label: impl Into<String>,
+        csv_text: String,
+        opts: hainbuch_core::design_table::DesignTableValidationOptions,
+    ) -> Result<u64, String> {
+        let label = source_label.into();
+        if self.in_flight_design_table_job.take().is_some() {
+            self.worker.cancel_current();
+        }
+        let captured_identity = hainbuch_core::design_table::DesignTableRequestIdentity::compute(
+            &self.ctrl.doc,
+            self.ctrl.solid.as_ref(),
+            &csv_text,
+            &opts,
+        );
+        let next_gen = self
+            .config_state
+            .design_table
+            .begin_validation(label.clone(), captured_identity.clone());
+        match self.worker.submit_design_table_validation(
+            self.ctrl.doc.clone(),
+            next_gen,
+            captured_identity.clone(),
+            csv_text,
+            opts,
+        ) {
+            Ok(()) => {
+                self.in_flight_design_table_job = Some(InFlightDesignTableJob {
+                    generation: next_gen,
+                    doc_name: self.ctrl.doc.name.clone(),
+                    source_label: label.clone(),
+                    identity: captured_identity,
+                });
+                if self.panels.unified_left_tabs {
+                    self.panels
+                        .select_left_tab(LeftManagerTab::ConfigurationManager);
+                }
+                self.status_toast = format!(
+                    "Design-Tabelle '{label}' wird im Hintergrund geprueft (Gen #{next_gen})..."
+                );
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.config_state.design_table.validation_running = false;
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast =
+                    format!("Design-Table-Validierung konnte nicht gestartet werden: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_design_table_csv_validation_with_test_gate(
+        &mut self,
+        source_label: impl Into<String>,
+        csv_text: String,
+        opts: hainbuch_core::design_table::DesignTableValidationOptions,
+        gate: crate::document::worker::DesignTableJobTestGate,
+    ) -> Result<u64, String> {
+        let label = source_label.into();
+        if self.in_flight_design_table_job.take().is_some() {
+            self.worker.cancel_current();
+        }
+        let captured_identity = hainbuch_core::design_table::DesignTableRequestIdentity::compute(
+            &self.ctrl.doc,
+            self.ctrl.solid.as_ref(),
+            &csv_text,
+            &opts,
+        );
+        let next_gen = self
+            .config_state
+            .design_table
+            .begin_validation(label.clone(), captured_identity.clone());
+        match self.worker.submit_design_table_validation_with_test_gate(
+            self.ctrl.doc.clone(),
+            next_gen,
+            captured_identity.clone(),
+            csv_text,
+            opts,
+            gate,
+        ) {
+            Ok(()) => {
+                self.in_flight_design_table_job = Some(InFlightDesignTableJob {
+                    generation: next_gen,
+                    doc_name: self.ctrl.doc.name.clone(),
+                    source_label: label.clone(),
+                    identity: captured_identity,
+                });
+                if self.panels.unified_left_tabs {
+                    self.panels
+                        .select_left_tab(LeftManagerTab::ConfigurationManager);
+                }
+                self.status_toast = format!(
+                    "Design-Tabelle '{label}' wird im Hintergrund geprueft (Gen #{next_gen})..."
+                );
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.config_state.design_table.validation_running = false;
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast =
+                    format!("Design-Table-Validierung konnte nicht gestartet werden: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Cancels an active background Design-Table validation job without mutating the document.
+    pub(crate) fn cancel_design_table_validation(&mut self) {
+        self.bump_design_table_generation_and_cancel_if_active(
+            "Design-Tabellen-Validierung durch Benutzer abgebrochen.",
+        );
+        self.status_toast = "Design-Tabellen-Validierung abgebrochen (Modell unveraendert)".into();
+    }
+
+    /// Fail-closed harvest gate for completed background Design-Table validation batches.
+    /// Rejects stale generations or drifted request identities WITHOUT consuming or clearing an
+    /// active newer `in_flight_design_table_job`.
+    pub(crate) fn deliver_design_table_validation_result(
+        &mut self,
+        doc_name: String,
+        job_generation: u64,
+        captured_identity: hainbuch_core::design_table::DesignTableRequestIdentity,
+        batch: hainbuch_core::design_table::StagedDesignTableBatch,
+    ) -> bool {
+        let mut delivered_source_label: Option<String> = None;
+        if self
+            .in_flight_design_table_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            let tracked = self.in_flight_design_table_job.take();
+            self.config_state.design_table.validation_running = false;
+            if let Some(tracked) = tracked {
+                if tracked.identity != captured_identity || tracked.doc_name != doc_name {
+                    let notice =
+                        "Veraltetes Design-Table-Validierungsergebnis verworfen (In-Flight-Identitaet weicht ab)."
+                            .to_string();
+                    self.config_state.design_table.last_discarded_notice = Some(notice.clone());
+                    self.status_toast = notice;
+                    return false;
+                }
+                delivered_source_label = Some(tracked.source_label);
+            }
+        }
+        if job_generation != self.config_state.design_table.job_generation {
+            let notice = format!(
+                "Veraltetes Design-Table-Validierungsergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.config_state.design_table.job_generation
+            );
+            self.config_state.design_table.last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if doc_name != self.ctrl.doc.name {
+            let notice = format!(
+                "Veraltetes Design-Table-Validierungsergebnis fuer Bauteil '{doc_name}' (aktiv: '{}') verworfen.",
+                self.ctrl.doc.name
+            );
+            self.config_state.design_table.last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let drift_reasons =
+            captured_identity.live_diff_reasons_de(&self.ctrl.doc, self.ctrl.solid.as_ref());
+        if !drift_reasons.is_empty() {
+            let notice = format!(
+                "Veraltetes Design-Table-Validierungsergebnis verworfen (Live-Modell geaendert: {}).",
+                drift_reasons.join("; ")
+            );
+            self.config_state.design_table.last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if batch.cancelled || batch.request_identity != captured_identity {
+            let notice =
+                "Design-Table-Validierungsergebnis verworfen (abgebrochen oder Identitaetsabweichung)."
+                    .to_string();
+            self.config_state.design_table.last_discarded_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let row_count = batch.row_reports.len();
+        let err_count = batch.error_count();
+        let all_valid = batch.all_valid;
+        let avg_ms = batch.per_variant_avg_ms;
+        self.config_state.design_table.install_staged_batch(
+            delivered_source_label,
+            captured_identity,
+            batch,
+        );
+        self.status_toast = if all_valid {
+            format!(
+                "Design-Tabelle geprueft: {row_count} Variante(n) gueltig ({avg_ms:.1} ms/Var.) — bereit zur atomaren Uebernahme"
+            )
+        } else {
+            format!(
+                "Design-Tabelle geprueft: {err_count} Fehler in {row_count} Zeile(n) — Uebernahme blockiert (Modell unveraendert)"
+            )
+        };
+        true
+    }
+
+    /// Commits the currently staged, valid, non-stale Design Table atomically (1 Undo on change,
+    /// 0 Undo on error/unconfirmed/no-op) and selectively syncs downstream workspaces ONLY when
+    /// active geometry actually changed.
+    pub(crate) fn commit_staged_design_table(
+        &mut self,
+    ) -> Result<crate::document::transactions::DesignTableCommitOutcome, String> {
+        let _ = self.sync_design_table_freshness();
+        if let Err(reason) = self.config_state.design_table.can_commit() {
+            self.config_state.design_table.last_error = Some(reason.clone());
+            self.status_toast = format!("Design-Tabelle blockiert (Modell unveraendert): {reason}");
+            return Err(reason);
+        }
+        let confirm_replace = self.config_state.design_table.confirm_replace_existing;
+        let commit_res = {
+            let Some(ref batch) = self.config_state.design_table.staged_batch else {
+                let msg = "Keine gepruefte Design-Tabelle geladen.".to_string();
+                self.config_state.design_table.last_error = Some(msg.clone());
+                self.status_toast = msg.clone();
+                return Err(msg);
+            };
+            self.ctrl
+                .apply_staged_design_table_with_undo(batch, confirm_replace)
+        };
+        match commit_res {
+            Ok(outcome) => {
+                self.config_state.design_table.discard_preview();
+                if outcome.active_geometry_changed {
+                    self.sync_after_configuration_geometry_change();
+                }
+                self.status_toast = if outcome.changed {
+                    format!(
+                        "Design-Tabelle atomar uebernommen: {} Konfig., {} Parameter (1 Undo)",
+                        outcome.configs_imported, outcome.parameters_mapped
+                    )
+                } else {
+                    "Design-Tabelle entspricht bereits dem aktuellen Zustand (keine Aenderung)"
+                        .to_string()
+                };
+                Ok(outcome)
+            }
+            Err(e) => {
+                self.config_state.design_table.last_error = Some(e.clone());
+                self.status_toast = format!("Design-Tabelle abgelehnt (Modell unveraendert): {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Discards any staged Design-Table preview and cancels an active validation job with ZERO
+    /// document or Undo/Redo mutation.
+    pub(crate) fn discard_staged_design_table(&mut self) {
+        if self.in_flight_design_table_job.take().is_some()
+            || self.config_state.design_table.validation_running
+        {
+            let _ = self.config_state.design_table.bump_generation();
+            self.worker.cancel_current();
+        }
+        self.config_state.design_table.discard_preview();
+        self.status_toast = "Design-Tabellen-Vorschau verworfen (Modell unveraendert)".into();
+    }
+
+    fn prompt_export_config_csv(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_file_name(format!("{}_konfigurationen.csv", self.ctrl.doc.name))
+            .add_filter("CSV-Tabelle", &["csv"])
+            .save_file()
+        {
+            let _ = self.export_config_csv_to_path(&p);
+        }
+    }
+
+    fn prompt_import_config_csv(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("CSV-Tabelle", &["csv"])
+            .pick_file()
+        {
+            let _ = self.start_design_table_csv_validation_from_path(&p);
+        }
+    }
+
+    /// Authoritative dispatcher for all [`ConfigManagerAction`] events emitted by the left
+    /// ConfigurationManager tab.
+    pub(crate) fn handle_config_manager_action(&mut self, action: ConfigManagerAction) {
+        match action {
+            ConfigManagerAction::None => {}
+            ConfigManagerAction::RequestActivate(name) => {
+                let _ = self.activate_configuration_checked(&name);
+            }
+            ConfigManagerAction::RequestDuplicate(name) => {
+                let _ = self.duplicate_configuration_checked(&name);
+            }
+            ConfigManagerAction::RequestDelete(name) => {
+                let _ = self.delete_configuration_checked(&name);
+            }
+            ConfigManagerAction::RequestSaveNew(custom_name) => {
+                let _ = self.save_new_configuration_checked(custom_name.as_deref());
+            }
+            ConfigManagerAction::RequestExportCsv => {
+                self.prompt_export_config_csv();
+            }
+            ConfigManagerAction::RequestImportCsv => {
+                self.prompt_import_config_csv();
+            }
+            ConfigManagerAction::CancelDesignTableValidation => {
+                self.cancel_design_table_validation();
+            }
+            ConfigManagerAction::ConfirmCommitDesignTable => {
+                let _ = self.commit_staged_design_table();
+            }
+            ConfigManagerAction::DiscardDesignTablePreview => {
+                self.discard_staged_design_table();
+            }
+        }
     }
 
     /// Evaluates Frame-0 motion-study freshness against the live assembly & study inputs and
@@ -2134,6 +2738,9 @@ impl HainbuchCadApp {
                 }
                 self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                 self.sync_fem_and_evidence_freshness();
+                self.bump_design_table_generation_and_cancel_if_active(
+                    "Hintergrund-Design-Table-Validierung wegen Parameteraenderung abgebrochen.",
+                );
                 self.status_toast = commit.toast_de;
                 true
             }
@@ -3777,6 +4384,19 @@ impl HainbuchCadApp {
                     *report,
                 );
             }
+            BackgroundResult::DesignTableValidation {
+                doc_name,
+                job_generation,
+                captured_identity,
+                batch,
+            } => {
+                let _ = self.deliver_design_table_validation_result(
+                    doc_name,
+                    job_generation,
+                    captured_identity,
+                    *batch,
+                );
+            }
             BackgroundResult::WorkerAborted { label } => {
                 let abort_msg =
                     format!("Hintergrund-Job '{label}' unerwartet abgebrochen (Worker-Fehler).");
@@ -3795,6 +4415,10 @@ impl HainbuchCadApp {
                     self.workspaces
                         .assembly
                         .mark_motion_study_cancelled(abort_msg.clone());
+                }
+                if self.in_flight_design_table_job.take().is_some() {
+                    self.config_state.design_table.validation_running = false;
+                    self.config_state.design_table.last_error = Some(abort_msg.clone());
                 }
                 if self.in_flight_fem_job.take().is_some() {
                     self.workspaces.fem.mark_cancelled();
@@ -3849,6 +4473,9 @@ impl HainbuchCadApp {
             self.workspaces.optimize.current_snapshot = Some(res.after.clone());
             self.workspaces.optimize.snapshot_mesh_rev = self.ctrl.mesh_revision;
             self.sync_fem_and_evidence_freshness();
+            self.bump_design_table_generation_and_cancel_if_active(
+                "Hintergrund-Design-Table-Validierung wegen Optimierungsaenderung abgebrochen.",
+            );
             self.status_toast = format!("Optimierung uebernommen: {}", res.action_name);
         } else {
             self.ctrl.doc = pre_snap;
@@ -5086,6 +5713,9 @@ impl HainbuchCadApp {
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
+                self.bump_design_table_generation_and_cancel_if_active(
+                    "Hintergrund-Design-Table-Validierung wegen Feature-Aenderung abgebrochen.",
+                );
                 if is_deep_heal {
                     if let Some(ref hr) = self.ctrl.last_heal_report {
                         self.status_toast = format!(
@@ -5740,6 +6370,18 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
                 self.selection.selected_faces.push(fid);
                 self.status_toast = format!("Flaeche #{fid} im 3D-Viewport markiert");
+            }
+            FeatureTreeAction::ActivateConfiguration(cname) => {
+                let _ = self.activate_configuration_checked(&cname);
+            }
+            FeatureTreeAction::SaveNewConfiguration => {
+                let _ = self.save_new_configuration_checked(None);
+            }
+            FeatureTreeAction::ExportConfigCsv => {
+                self.prompt_export_config_csv();
+            }
+            FeatureTreeAction::ImportConfigCsv => {
+                self.prompt_import_config_csv();
             }
             FeatureTreeAction::Toast(msg) => self.status_toast = msg,
         }
@@ -6446,71 +7088,16 @@ impl HainbuchCadApp {
                 self.center_mode = CenterMode::Parameters;
             }
             RibbonAction::SaveNewConfiguration => {
-                self.ctrl.push_undo_labeled("Konfiguration speichern");
-                let next_n = self.ctrl.doc.configurations.len() + 1;
-                let cname = format!("Konfig {next_n}");
-                self.ctrl.doc.save_configuration(cname.clone());
-                self.status_toast = format!("Konfiguration '{cname}' gespeichert");
+                let _ = self.save_new_configuration_checked(None);
             }
             RibbonAction::ActivateConfiguration(cname) => {
-                if self.ctrl.activate_configuration_with_undo(&cname) {
-                    self.ctrl.rebuild();
-                    self.featureworks_report = None;
-                    self.status_toast = format!("Konfiguration '{cname}' aktiviert");
-                }
+                let _ = self.activate_configuration_checked(&cname);
             }
             RibbonAction::ExportConfigCsv => {
-                let csv = hainbuch_core::design_table::export_configurations_csv(&self.ctrl.doc);
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}_konfigurationen.csv", self.ctrl.doc.name))
-                    .add_filter("CSV-Tabelle", &["csv"])
-                    .save_file()
-                {
-                    match std::fs::write(&p, csv) {
-                        Ok(()) => {
-                            self.status_toast =
-                                format!("CSV-Konfigurationstabelle exportiert: {}", p.display());
-                        }
-                        Err(e) => {
-                            self.status_toast = format!("CSV-Export fehlgeschlagen: {e}");
-                        }
-                    }
-                }
+                self.prompt_export_config_csv();
             }
             RibbonAction::ImportConfigCsv => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("CSV-Tabelle", &["csv"])
-                    .pick_file()
-                {
-                    match std::fs::read_to_string(&p) {
-                        Ok(csv_text) => {
-                            let pre_snap = self.ctrl.doc.clone();
-                            match hainbuch_core::design_table::import_configurations_csv(
-                                &mut self.ctrl.doc,
-                                &csv_text,
-                            ) {
-                                Ok(rep) => {
-                                    self.ctrl.push_undo_snapshot_labeled(
-                                        pre_snap,
-                                        "CSV-Konfigurationstabelle importieren",
-                                    );
-                                    self.ctrl.rebuild();
-                                    self.featureworks_report = None;
-                                    self.status_toast = format!(
-                                        "CSV importiert: {} Konfig., {} Parameter",
-                                        rep.configs_imported, rep.parameters_mapped
-                                    );
-                                }
-                                Err(e) => {
-                                    self.status_toast = format!("CSV-Import fehlgeschlagen: {e}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.status_toast = format!("CSV konnte nicht gelesen werden: {e}");
-                        }
-                    }
-                }
+                self.prompt_import_config_csv();
             }
             RibbonAction::OpenShortcutsDialog => self.show_shortcuts_modal = true,
             RibbonAction::OpenCommandPalette => self.command_palette.toggle(),
@@ -6535,11 +7122,16 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.undo_step() {
+                        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
                         self.sync_fem_and_evidence_freshness();
+                        let _ = self.sync_linked_assembly_and_motion_if_affected();
+                        self.bump_design_table_generation_and_cancel_if_active(
+                            "Hintergrund-Design-Table-Validierung durch Rueckgaengig abgebrochen.",
+                        );
                         self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
                     }
                 }
@@ -6568,11 +7160,16 @@ impl HainbuchCadApp {
                     self.cancel_pending_cmd(ctx);
                     let done = self.ctrl.undo_steps(n);
                     if done > 0 {
+                        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
                         self.sync_fem_and_evidence_freshness();
+                        let _ = self.sync_linked_assembly_and_motion_if_affected();
+                        self.bump_design_table_generation_and_cancel_if_active(
+                            "Hintergrund-Design-Table-Validierung durch Rueckgaengig abgebrochen.",
+                        );
                         self.status_toast = format!("{done} Schritt(e) rueckgaengig gemacht");
                     }
                 }
@@ -6591,11 +7188,16 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.redo_step() {
+                        self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.featureworks_report = None;
                         self.sync_pmi_from_part_to_drawing();
                         self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                         self.workspaces.optimize.force_resync();
                         self.sync_fem_and_evidence_freshness();
+                        let _ = self.sync_linked_assembly_and_motion_if_affected();
+                        self.bump_design_table_generation_and_cancel_if_active(
+                            "Hintergrund-Design-Table-Validierung durch Wiederherstellen abgebrochen.",
+                        );
                         self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                     }
                 }
@@ -10083,6 +10685,9 @@ impl HainbuchCadApp {
                 self.sync_pmi_from_part_to_drawing();
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
+                self.bump_design_table_generation_and_cancel_if_active(
+                    "Hintergrund-Design-Table-Validierung wegen Feature-Loeschung abgebrochen.",
+                );
                 self.status_toast = if deleted.len() == 1 && errors.is_empty() {
                     format!("Feature #{} geloescht", deleted[0])
                 } else if errors.is_empty() {
@@ -10366,11 +10971,16 @@ impl HainbuchCadApp {
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.undo_step() {
+                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.featureworks_report = None;
                     self.sync_pmi_from_part_to_drawing();
                     self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                     self.workspaces.optimize.force_resync();
                     self.sync_fem_and_evidence_freshness();
+                    let _ = self.sync_linked_assembly_and_motion_if_affected();
+                    self.bump_design_table_generation_and_cancel_if_active(
+                        "Hintergrund-Design-Table-Validierung durch Rueckgaengig abgebrochen.",
+                    );
                     self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
                 }
             }
@@ -10389,11 +10999,16 @@ impl HainbuchCadApp {
             } else {
                 self.cancel_pending_cmd(ctx);
                 if self.ctrl.redo_step() {
+                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.featureworks_report = None;
                     self.sync_pmi_from_part_to_drawing();
                     self.workspaces.parameters.sync_from_doc(&self.ctrl.doc);
                     self.workspaces.optimize.force_resync();
                     self.sync_fem_and_evidence_freshness();
+                    let _ = self.sync_linked_assembly_and_motion_if_affected();
+                    self.bump_design_table_generation_and_cancel_if_active(
+                        "Hintergrund-Design-Table-Validierung durch Wiederherstellen abgebrochen.",
+                    );
                     self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                 }
             }
@@ -10722,28 +11337,7 @@ impl eframe::App for HainbuchCadApp {
             );
             self.handle_tree_action(mgr_out.tree_action);
             self.handle_property_action(ctx, mgr_out.prop_action);
-            match mgr_out.config_action {
-                ConfigManagerAction::None => {}
-                ConfigManagerAction::Activated(name) => {
-                    self.featureworks_report = None;
-                    self.status_toast = format!("Konfiguration '{name}' aktiviert");
-                }
-                ConfigManagerAction::Created(name) => {
-                    self.status_toast = format!("Konfiguration '{name}' erstellt");
-                }
-                ConfigManagerAction::Duplicated(name) => {
-                    self.status_toast = format!("Konfiguration '{name}' dupliziert");
-                }
-                ConfigManagerAction::Deleted(name) => {
-                    self.status_toast = format!("Konfiguration '{name}' geloescht");
-                }
-                ConfigManagerAction::ExportCsv => {
-                    self.handle_ribbon_action(ctx, RibbonAction::ExportConfigCsv);
-                }
-                ConfigManagerAction::ImportCsv => {
-                    self.handle_ribbon_action(ctx, RibbonAction::ImportConfigCsv);
-                }
-            }
+            self.handle_config_manager_action(mgr_out.config_action);
             match mgr_out.dimxpert_action {
                 DimXpertAction::None => {}
                 DimXpertAction::FocusFace(fid) => {
@@ -10856,6 +11450,9 @@ impl eframe::App for HainbuchCadApp {
                         self.ctrl.dirty = true;
                         self.workspaces.optimize.force_resync();
                         self.sync_fem_and_evidence_freshness();
+                        self.bump_design_table_generation_and_cancel_if_active(
+                            "Hintergrund-Design-Table-Validierung wegen Werkstoffaenderung abgebrochen.",
+                        );
                     }
                     self.status_toast = format!(
                         "Erscheinungsbild '{}' zugewiesen (Werkstoff: {})",
@@ -11303,6 +11900,12 @@ impl eframe::App for HainbuchCadApp {
         }
         if self.in_flight_motion_job.is_some() {
             let _ = self.sync_motion_study_freshness();
+        }
+        if self.in_flight_design_table_job.is_some()
+            || self.config_state.design_table.staged_batch.is_some()
+            || self.config_state.design_table.captured_identity.is_some()
+        {
+            let _ = self.sync_design_table_freshness();
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
@@ -20439,5 +21042,1189 @@ mod tests {
             cancel_ui_ms,
             unwind_ms
         );
+    }
+
+    #[cfg(test)]
+    fn c17_make_box_part(name: &str, lx: f64, ly: f64, lz: f64) -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-lx * 0.5, -lz * 0.5, lx * 0.5, lz * 0.5, false);
+        let sid = doc.push_feature(
+            "Rect",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Pad",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: ly,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    }
+
+    #[cfg(test)]
+    fn c17_render_config_manager_texts(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+    ) -> (Vec<String>, ConfigManagerAction) {
+        app.panels.unified_left_tabs = true;
+        app.panels
+            .select_left_tab(LeftManagerTab::ConfigurationManager);
+        let mut cfg_action = ConfigManagerAction::None;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let mgr_out = draw_left_manager_panel(
+                ctx,
+                &mut app.ctrl,
+                &mut app.panels,
+                &mut app.tree_state,
+                &mut app.pending_cmd,
+                &app.selection,
+                &mut app.section,
+                &mut app.config_state,
+                &mut app.dimxpert,
+            );
+            cfg_action = mgr_out.config_action;
+        });
+        let texts = collect_painted_texts(&out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        (texts, cfg_action)
+    }
+
+    /// Cycle 17 Priority 4 — Full Integrated Multi-Frame `egui::Context::run` Manual
+    /// Configurations & Design-Table E2E on a synthetic DN110/DN140 flange family (ZERO AI/MCP):
+    /// 1. Mixed valid + invalid CSV (impossible Fillet radius, unknown material) + invalid-sketch/TNP
+    ///    check + off-live broken config activation rollback (`0` Undo, untouched doc/solid/FEM/Drawing/Motion).
+    /// 2. Same-host Vorher/Nachher latency: synchronous CSV validation block vs async `UI submit p95` + `ms/variant`.
+    /// 3. Inactive-only CSV import preserves current FEM, 2D Drawing, Evidence, and Motion.
+    /// 4. Explicit replace confirmation gate, atomic 1-Undo/1-Redo across CSV commit AND config switch.
+    /// 5. Real OCCT B-Rep volume & mass verified against analytical flange & bolt-hole geometry +
+    ///    2D associative drawing dimensions & TNP continuity across variants + selective cross-workspace
+    ///    stale sync (linked assembly/motion STALE; independent assembly/motion untouched!).
+    /// 6. Cycle 13 safe `.csv`, `.hcad`, `.hcproj` save & cold reopen + byte-identical `examples/`.
+    #[test]
+    fn c17_p4_integrated_manual_configurations_multiframe_egui_e2e() {
+        use hainbuch_core::assembly::{
+            AssemblyDocument, MateAxis, MotionCoverageMode, MotionKind, MotionStudyStatus,
+        };
+        use hainbuch_core::design_table::{
+            read_configurations_csv_file_bounded, stage_design_table_csv_cancellable,
+            DesignTableValidationOptions,
+        };
+        use hainbuch_core::evidence::{ContentHash, EvidenceStatus, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::fem::{
+            run_fem_analysis_on_snapshot, BoundarySide, FemConfig, FemMesherKind, FemStatus,
+        };
+        use hainbuch_core::MaterialKind;
+        use hainbuch_sketch::SketchConstraint;
+
+        let examples_before = c14_snapshot_examples_sha256();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle17_configs_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.workspaces.optimize.policy_choice = EvidencePolicyChoice::ConceptDesign;
+
+        // Save initial "Standard" baseline config BEFORE capturing downstream FEM/Drawing/Motion baselines
+        app.handle_config_manager_action(ConfigManagerAction::RequestSaveNew(Some(
+            "Standard".to_string(),
+        )));
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("Standard")
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+
+        // Establish CURRENT & VERIFIED FEM + Evidence Graph on baseline DN110
+        let fem_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [3000.0, -4000.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = fem_cfg.clone();
+        let fem_gen = app.fem_job_generation.wrapping_add(1).max(1);
+        app.fem_job_generation = fem_gen;
+        let (_, live_fem_id) = app.live_fem_identity().expect("baseline live fem id");
+        let fem_snap = app.ctrl.capture_fem_snapshot().expect("baseline fem snap");
+        let fem_res = run_fem_analysis_on_snapshot(
+            &fem_snap,
+            &fem_cfg,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("baseline fem solve");
+        assert_eq!(fem_res.status, FemStatus::Valid);
+        assert!(app.deliver_fem_analysis_result(fem_gen, Some(live_fem_id), fem_cfg, fem_res));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+
+        // Establish CURRENT 2D Drawing on baseline DN110
+        let drw_base = regenerate_drawing_for_state(
+            &mut app.workspaces.drawing,
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            Some(&app.ctrl.tnp_registry),
+        )
+        .expect("baseline 2D drawing");
+        assert!(drw_base.is_exportable_regular);
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+        let drw_base_dims = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .map(|d| d.dimensions.len())
+            .unwrap_or(0);
+        assert!(
+            drw_base_dims > 0,
+            "baseline drawing must have associative dimensions"
+        );
+
+        // Establish independent UNRELATED Assembly + Motion Study (different part names!)
+        let mut indep_asm = AssemblyDocument::empty("C17_IndependentMotionRig");
+        let _indep_base = indep_asm.add_part_component(
+            "UnrelatedBase",
+            "UB-1",
+            c17_make_box_part("UnrelatedBasePart", 20.0, 20.0, 20.0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.6],
+        );
+        let indep_slider = indep_asm.add_part_component(
+            "UnrelatedSlider",
+            "US-1",
+            c17_make_box_part("UnrelatedSliderPart", 10.0, 10.0, 10.0),
+            [0.0, 45.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.2, 0.6, 0.8],
+        );
+        app.workspaces.assembly.load_assembly(indep_asm);
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(indep_slider);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::Y;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 20.0;
+        app.workspaces.assembly.motion_steps = 4;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let mcfg = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("indep motion cfg");
+        let mid = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("indep motion id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: mcfg,
+            identity: mid,
+        });
+        assert!(c15_wait_for_worker_poll(&mut app, 180));
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        assert!(app.workspaces.assembly.motion_stale_reasons.is_empty());
+
+        let base_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let base_undo_len = app.ctrl.undo_labels.len();
+        let base_redo_len = app.ctrl.redo_labels.len();
+        let base_vol = app.ctrl.mass_props.volume_mm3;
+        let base_mesh_rev = app.ctrl.mesh_revision;
+
+        // -------------------------------------------------------------------------
+        // 1. Mixed Valid + Invalid CSV -> Async Validation -> Inspect Per-Row Errors
+        //    -> Invalid Commit & Cancel/Discard leave doc, Undo, solid, FEM, Drawing,
+        //    Evidence & Motion 100% UNTOUCHED (0 Undo)!
+        // -------------------------------------------------------------------------
+        let mixed_csv = "\
+ConfigName,Flansch_D,Flansch_H,Nabe_H,Verrundung_R,$MATERIAL
+DN110_OK,110,18,28,1.0,42CrMo4
+DN110_BadFillet,110,18,28,80.0,42CrMo4
+DN110_BadMat,110,18,28,1.0,Unobtainium
+";
+        let mixed_csv_path = tmp.join("c17_mixed_invalid.csv");
+        std::fs::write(&mixed_csv_path, mixed_csv).expect("write mixed csv");
+
+        let _gen_mixed = app
+            .start_design_table_csv_validation_from_path(&mixed_csv_path)
+            .expect("start async mixed csv validation");
+        assert!(app.config_state.design_table.validation_running);
+        let (running_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(
+            running_texts
+                .iter()
+                .any(|t| t.contains("Validierung laeuft") || t.contains("Validierung abbrechen")),
+            "running validation must paint progress/cancel controls"
+        );
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 180),
+            "mixed CSV async validation completed"
+        );
+        assert!(!app.config_state.design_table.validation_running);
+
+        let (mixed_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(
+            mixed_texts
+                .iter()
+                .any(|t| t.contains("UEBERNAHME GESPERRT")),
+            "invalid batch must paint UEBERNAHME GESPERRT, got: {mixed_texts:?}"
+        );
+        assert!(
+            !mixed_texts.iter().any(|t| t.contains("GUELTIG —")),
+            "invalid batch must NEVER paint green GUELTIG banner"
+        );
+        assert!(mixed_texts.iter().any(|t| t.contains("DN110_OK")));
+        assert!(mixed_texts.iter().any(|t| t.contains("DN110_BadFillet")));
+        assert!(mixed_texts.iter().any(|t| t.contains("DN110_BadMat")));
+        let mixed_batch = app
+            .config_state
+            .design_table
+            .staged_batch
+            .as_ref()
+            .expect("mixed staged batch installed");
+        assert!(!mixed_batch.all_valid);
+        assert_eq!(mixed_batch.row_reports.len(), 3);
+        assert!(
+            mixed_batch.row_reports[0].valid,
+            "DN110_OK row must be valid"
+        );
+        assert!(
+            !mixed_batch.row_reports[1].valid,
+            "impossible Fillet radius Verrundung_R=80.0 must fail staged B-Rep validation"
+        );
+        assert!(
+            !mixed_batch.row_reports[2].valid,
+            "unknown material Unobtainium must fail strict validation"
+        );
+
+        // Attempting commit on invalid batch -> fail-closed, 0 Undo, everything untouched!
+        assert!(app.commit_staged_design_table().is_err());
+        app.handle_config_manager_action(ConfigManagerAction::DiscardDesignTablePreview);
+        assert!(app.config_state.design_table.staged_batch.is_none());
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), base_doc_hash);
+        assert_eq!(app.ctrl.undo_labels.len(), base_undo_len);
+        assert_eq!(app.ctrl.redo_labels.len(), base_redo_len);
+        assert_eq!(app.ctrl.mesh_revision, base_mesh_rev);
+        assert!((app.ctrl.mass_props.volume_mm3 - base_vol).abs() < 1e-6);
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        assert!(app.workspaces.assembly.motion_stale_reasons.is_empty());
+
+        // Also verify invalid-sketch CSV variant fails staged validation fail-closed (0 mutation!)
+        {
+            let mut sk_doc = PartDocument::empty("C17_SketchConflictPart");
+            sk_doc.set_parameter("Side_L", "20", "mm", "Laenge");
+            let mut sk = Sketch2D::new();
+            let p1 = sk.add_point(0.0, 0.0, false);
+            let p2 = sk.add_point(20.0, 0.0, false);
+            let p3 = sk.add_point(20.0, 20.0, false);
+            let p4 = sk.add_point(0.0, 20.0, false);
+            sk.add_line(p1, p2, false);
+            sk.add_line(p2, p3, false);
+            sk.add_line(p3, p4, false);
+            sk.add_line(p4, p1, false);
+            sk.add_constraint(SketchConstraint::Fixed {
+                id: 0,
+                point: p1,
+                x: 0.0,
+                y: 0.0,
+            });
+            sk.add_constraint(SketchConstraint::Fixed {
+                id: 0,
+                point: p2,
+                x: 20.0,
+                y: 0.0,
+            });
+            let dist_cid = sk.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: p1,
+                b: p2,
+                value: 20.0,
+            });
+            let sid = sk_doc.push_feature(
+                "Skizze_Conf",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            sk_doc.push_feature(
+                "Pad_Conf",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sid,
+                    depth_mm: 10.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            sk_doc.bind_parameter(sid, format!("constraint:{dist_cid}"), "Side_L");
+            let mut sk_app = HainbuchCadApp::new_headless_for_test(sk_doc);
+            let sk_hash0 = ContentHash::from_json(&sk_app.ctrl.doc);
+            let sk_csv = "ConfigName,Side_L\nConflicting,35\n".to_string();
+            let _ = sk_app
+                .start_design_table_csv_validation_str("sketch_conflict.csv", sk_csv)
+                .expect("start sketch conflict csv");
+            assert!(c15_wait_for_worker_poll(&mut sk_app, 180));
+            let sk_batch = sk_app
+                .config_state
+                .design_table
+                .staged_batch
+                .as_ref()
+                .expect("sketch conflict batch");
+            assert!(!sk_batch.all_valid);
+            assert!(!sk_batch.row_reports[0].valid);
+            assert!(sk_app.commit_staged_design_table().is_err());
+            assert_eq!(ContentHash::from_json(&sk_app.ctrl.doc), sk_hash0);
+            assert_eq!(sk_app.ctrl.undo_labels.len(), 0);
+        }
+
+        // -------------------------------------------------------------------------
+        // 2. Vorher / Nachher Same-Host Latency Measurement:
+        //    Synchronous UI-thread CSV validation vs Async UI Submit p50/p95 + ms/variant
+        // -------------------------------------------------------------------------
+        let valid_family_csv = "\
+ConfigName,Flansch_D,Flansch_H,Nabe_H,Verrundung_R,$MATERIAL,\"$SUPPRESS:Lochkreis1 (6× M10, TK Ø88)\",\"$SUPPRESS:Verrundung1 (R1,0 mm)\"
+DN110_Standard,110,18,28,1.0,42CrMo4,U,U
+DN140_Heavy,140,24,34,1.0,42CrMo4,U,S
+DN140_Alu_NoHoles,140,24,34,1.0,Aluminum6061,S,S
+";
+        let bench_opts = DesignTableValidationOptions {
+            deflection_mm: app.ctrl.mesh_quality_preset.deflection_mm(),
+            ..DesignTableValidationOptions::default()
+        };
+        let t_sync = std::time::Instant::now();
+        let sync_batch = stage_design_table_csv_cancellable(
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            valid_family_csv,
+            &bench_opts,
+            None,
+        );
+        let sync_block_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+        assert!(sync_batch.all_valid);
+        assert_eq!(sync_batch.row_reports.len(), 3);
+
+        let mut async_submit_ms: Vec<f64> = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = std::time::Instant::now();
+            app.start_design_table_csv_validation_str(
+                "dn110_dn140_family.csv",
+                valid_family_csv.to_string(),
+            )
+            .expect("submit async design table bench");
+            async_submit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(app.config_state.design_table.validation_running);
+            assert!(app.in_flight_design_table_job.is_some());
+            app.handle_config_manager_action(ConfigManagerAction::CancelDesignTableValidation);
+            assert!(!app.config_state.design_table.validation_running);
+            assert!(app.in_flight_design_table_job.is_none());
+        }
+        let mut sorted_sub = async_submit_ms.clone();
+        sorted_sub.sort_by(|a, b| a.total_cmp(b));
+        let submit_p50_ms = sorted_sub[sorted_sub.len() / 2];
+        let submit_p95_ms = sorted_sub[(sorted_sub.len() * 95 / 100).min(sorted_sub.len() - 1)];
+        eprintln!(
+            "[CYCLE17_P4_LATENCY] sync_baseline_block_ms={:.2} sync_per_variant_avg_ms={:.2} variants={} async_submit_p50_ms={:.3} async_submit_p95_ms={:.3} samples_ms={:?}",
+            sync_block_ms,
+            sync_batch.per_variant_avg_ms,
+            sync_batch.row_reports.len(),
+            submit_p50_ms,
+            submit_p95_ms,
+            async_submit_ms
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            submit_p95_ms < 15.0,
+            "async Design-Table UI submit p95 must stay non-blocking (< 15 ms), got {submit_p95_ms:.3} ms"
+        );
+        // Cancel left doc & downstream workspaces untouched!
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), base_doc_hash);
+        assert_eq!(app.ctrl.undo_labels.len(), base_undo_len);
+
+        // -------------------------------------------------------------------------
+        // 3. Valid Inactive-Only Multi-Variant CSV Commit -> 1 Undo -> Preserves
+        //    Valid FEM, 2D Drawing, Evidence & Independent Motion!
+        // -------------------------------------------------------------------------
+        let valid_csv_path = tmp.join("c17_dn110_dn140_family.csv");
+        std::fs::write(&valid_csv_path, valid_family_csv).expect("write valid csv");
+        let _ = app
+            .start_design_table_csv_validation_from_path(&valid_csv_path)
+            .expect("start valid family csv");
+        assert!(c15_wait_for_worker_poll(&mut app, 180));
+
+        let (valid_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(
+            valid_texts.iter().any(|t| t.contains("GUELTIG —")),
+            "valid batch must paint green GUELTIG banner, got: {valid_texts:?}"
+        );
+        assert!(valid_texts.iter().any(|t| t.contains("DN110_Standard")));
+        assert!(valid_texts.iter().any(|t| t.contains("DN140_Heavy")));
+        assert!(valid_texts.iter().any(|t| t.contains("DN140_Alu_NoHoles")));
+
+        let pre_commit_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let pre_commit_undo_len = app.ctrl.undo_labels.len();
+        let commit_out = app
+            .commit_staged_design_table()
+            .expect("commit valid inactive-only family CSV");
+        assert!(commit_out.changed);
+        assert_eq!(commit_out.configs_imported, 3);
+        assert!(!commit_out.active_geometry_changed);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            pre_commit_undo_len + 1,
+            "CSV commit must push EXACTLY ONE Undo entry"
+        );
+        assert_eq!(
+            app.ctrl.mesh_revision, base_mesh_rev,
+            "inactive-only CSV commit must NOT trigger redundant 3D rebuild"
+        );
+        // Valid FEM, 2D Drawing, Evidence & Motion MUST NOT be unnecessarily invalidated!
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+        assert_eq!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid)
+        );
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        assert!(app.workspaces.assembly.motion_stale_reasons.is_empty());
+
+        // Verify EXACT 1 Undo / 1 Redo across CSV commit!
+        let post_commit_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), pre_commit_doc_hash);
+        assert_eq!(app.ctrl.undo_labels.len(), pre_commit_undo_len);
+        assert_eq!(app.ctrl.doc.configurations.len(), 1);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), post_commit_doc_hash);
+        assert_eq!(app.ctrl.undo_labels.len(), pre_commit_undo_len + 1);
+        assert_eq!(app.ctrl.doc.configurations.len(), 4);
+
+        // -------------------------------------------------------------------------
+        // 4. Explicit Replace Confirmation Gate (`existing_conflicts`)
+        // -------------------------------------------------------------------------
+        let replace_csv = "\
+ConfigName,Flansch_D,Flansch_H,Nabe_H,Verrundung_R,$MATERIAL,\"$SUPPRESS:Lochkreis1 (6× M10, TK Ø88)\",\"$SUPPRESS:Verrundung1 (R1,0 mm)\"
+DN140_Heavy,140,26,34,1.0,42CrMo4,U,S
+";
+        let _ = app
+            .start_design_table_csv_validation_str("replace_dn140.csv", replace_csv.to_string())
+            .expect("start replace validation");
+        assert!(c15_wait_for_worker_poll(&mut app, 180));
+        let (rep_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(rep_texts.iter().any(|t| t.contains("Ersetzt")));
+        assert!(rep_texts
+            .iter()
+            .any(|t| t.contains("Bestehende Konfigurationen ersetzen bestaetigen")));
+        assert!(!app.config_state.design_table.confirm_replace_existing);
+        let pre_rep_undo = app.ctrl.undo_labels.len();
+        // Without explicit confirmation -> MUST fail closed (0 Undo)!
+        assert!(app.commit_staged_design_table().is_err());
+        assert_eq!(app.ctrl.undo_labels.len(), pre_rep_undo);
+        // With explicit confirmation -> succeeds with EXACTLY 1 Undo, then Undo back to H=24!
+        app.config_state.design_table.confirm_replace_existing = true;
+        let rep_out = app
+            .commit_staged_design_table()
+            .expect("confirmed replace commit");
+        assert!(rep_out.changed);
+        assert_eq!(app.ctrl.undo_labels.len(), pre_rep_undo + 1);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.ctrl.undo_labels.len(), pre_rep_undo);
+
+        // Re-verify FEM & Drawing current before testing active geometry switch invalidation
+        let fg2 = app.fem_job_generation.wrapping_add(1).max(1);
+        app.fem_job_generation = fg2;
+        let (_, id2) = app.live_fem_identity().expect("fem id before switch");
+        let snap2 = app
+            .ctrl
+            .capture_fem_snapshot()
+            .expect("fem snap before switch");
+        let cfg2 = app.workspaces.fem.fem_cfg.clone();
+        let fres2 =
+            run_fem_analysis_on_snapshot(&snap2, &cfg2, &hainbuch_core::job::JobContext::new())
+                .expect("fem solve before switch");
+        assert!(app.deliver_fem_analysis_result(fg2, Some(id2), cfg2, fres2));
+        assert!(app.workspaces.fem.freshness.is_current_verified());
+        let _ = regenerate_drawing_for_state(
+            &mut app.workspaces.drawing,
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            Some(&app.ctrl.tnp_registry),
+        )
+        .expect("drawing before switch");
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+
+        // -------------------------------------------------------------------------
+        // 5. Manual Variant Switches via UI + Analytical Volume/Mass + 2D Associative
+        //    Drawing & TNP Continuity + Selective Stale Sync (Linked vs Independent!)
+        // -------------------------------------------------------------------------
+        // Switch Standard -> DN140_Heavy via ConfigManagerAction::RequestActivate
+        let pre_sw_undo = app.ctrl.undo_labels.len();
+        app.handle_config_manager_action(ConfigManagerAction::RequestActivate(
+            "DN140_Heavy".to_string(),
+        ));
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("DN140_Heavy")
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), pre_sw_undo + 1);
+        assert_eq!(app.ctrl.doc.material, MaterialKind::AlloySteel42CrMo4);
+        let vol_dn140_heavy = app.ctrl.mass_props.volume_mm3;
+        let mass_dn140_heavy = app.ctrl.mass_grams;
+        let bbox_y_dn140 = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        let bbox_x_dn140 = app.ctrl.mass_props.bbox_max[0] - app.ctrl.mass_props.bbox_min[0];
+        assert!(
+            (bbox_y_dn140 - 58.0).abs() < 0.2,
+            "DN140_Heavy total height must be 24+34=58 mm, got {bbox_y_dn140:.3}"
+        );
+        assert!(
+            (bbox_x_dn140 - 140.0).abs() < 0.5,
+            "DN140_Heavy outer diameter must be 140 mm, got {bbox_x_dn140:.3}"
+        );
+        assert!(
+            (mass_dn140_heavy
+                - (vol_dn140_heavy / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3())
+            .abs()
+                < 1e-3,
+            "DN140_Heavy mass must match analytical Steel density"
+        );
+        assert!(
+            vol_dn140_heavy > base_vol * 1.8,
+            "DN140_Heavy volume ({vol_dn140_heavy:.1}) must substantially exceed DN110 ({base_vol:.1})"
+        );
+
+        // Immediately STALE on FEM & 2D Drawing, while independent Assembly/Motion stays INTACT!
+        assert!(
+            app.workspaces.fem.freshness.is_stale(),
+            "Active geometry switch MUST immediately mark FEM STALE"
+        );
+        assert!(
+            app.workspaces
+                .drawing
+                .last_freshness
+                .as_ref()
+                .is_some_and(|f| !f.is_current),
+            "Active geometry switch MUST immediately mark 2D Drawing STALE"
+        );
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange),
+            "Independent unrelated assembly/motion result MUST stay VerifiedRange"
+        );
+        assert!(
+            app.workspaces.assembly.motion_stale_reasons.is_empty(),
+            "Independent unrelated assembly/motion MUST NOT be marked STALE"
+        );
+
+        // Regenerate 2D Drawing on DN140_Heavy -> verify associative dimensions & TNP continuity!
+        let drw_dn140 = regenerate_drawing_for_state(
+            &mut app.workspaces.drawing,
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            Some(&app.ctrl.tnp_registry),
+        )
+        .expect("DN140_Heavy 2D drawing");
+        assert!(drw_dn140.is_exportable_regular);
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current));
+        let drw_dn140_out = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("DN140_Heavy drawing output");
+        assert!(
+            drw_dn140_out
+                .dimensions
+                .iter()
+                .any(|dim| (dim.value_mm - 140.0).abs() < 0.5)
+                && drw_dn140_out
+                    .dimensions
+                    .iter()
+                    .any(|dim| (dim.value_mm - 58.0).abs() < 0.5),
+            "DN140_Heavy associative 2D drawing must reflect 140 mm OD and 58 mm height, dims={:?}",
+            drw_dn140_out
+                .dimensions
+                .iter()
+                .map(|d| (&d.label, d.value_mm))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            drw_dn140_out.svg.contains("140") && drw_dn140_out.svg.contains("58"),
+            "DN140_Heavy associative 2D drawing SVG must contain 140 and 58"
+        );
+        assert!(
+            !app.ctrl.diagnostics.iter().any(|d| matches!(
+                d.code,
+                hainbuch_core::eval::DiagCode::MissingReference
+                    | hainbuch_core::eval::DiagCode::AmbiguousReference
+                    | hainbuch_core::eval::DiagCode::ReferenceUncertain
+            )),
+            "TNP continuity must remain intact on DN140_Heavy"
+        );
+
+        // Switch DN140_Heavy -> DN140_Alu_NoHoles via FeatureTreeAction (proving unified routing!)
+        app.handle_tree_action(FeatureTreeAction::ActivateConfiguration(
+            "DN140_Alu_NoHoles".to_string(),
+        ));
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("DN140_Alu_NoHoles")
+        );
+        assert_eq!(app.ctrl.doc.material, MaterialKind::Aluminum6061);
+        let holes_suppressed = app
+            .ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| f.name.contains("Lochkreis1"))
+            .expect("lochkreis feature")
+            .suppressed;
+        assert!(
+            holes_suppressed,
+            "DN140_Alu_NoHoles must suppress Lochkreis1"
+        );
+
+        // Exact analytical bolt-hole volume delta: 6 * pi * (10.5/2)^2 * 24.0 mm^3!
+        let vol_dn140_alu = app.ctrl.mass_props.volume_mm3;
+        let mass_dn140_alu = app.ctrl.mass_grams;
+        let analytical_6_holes_mm3 = 6.0 * std::f64::consts::PI * 5.25_f64.powi(2) * 24.0;
+        let observed_hole_delta = vol_dn140_alu - vol_dn140_heavy;
+        assert!(
+            (observed_hole_delta - analytical_6_holes_mm3).abs() < 2.0,
+            "Suppressing 6x M10 holes (dia 10.5, H=24) must add {analytical_6_holes_mm3:.2} mm^3, observed {observed_hole_delta:.2} mm^3"
+        );
+        assert!(
+            (mass_dn140_alu
+                - (vol_dn140_alu / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3())
+            .abs()
+                < 1e-3,
+            "DN140_Alu_NoHoles mass must match analytical Aluminum6061 density"
+        );
+        assert!(
+            mass_dn140_alu < mass_dn140_heavy * 0.45,
+            "Aluminum6061 flange ({mass_dn140_alu:.1} g) must be much lighter than 42CrMo4 ({mass_dn140_heavy:.1} g)"
+        );
+        // Drawing from DN140_Heavy immediately flipped STALE on hole suppression + material change!
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| !f.is_current));
+
+        // Now load a LINKED assembly embedding the active flange + run VerifiedRange motion study,
+        // then switch configuration -> prove LINKED Assembly/Motion immediately flips STALE!
+        let mut linked_asm = AssemblyDocument::empty("C17_LinkedFlangeRig");
+        let _linked_flange_id = linked_asm.add_part_component(
+            "Flansch_Embedded",
+            "FL-1",
+            app.ctrl.doc.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.6, 0.6, 0.7],
+        );
+        let linked_slider_id = linked_asm.add_part_component(
+            "ClearanceBlock",
+            "CB-1",
+            c17_make_box_part("ClearanceBlockPart", 12.0, 12.0, 12.0),
+            [120.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.2, 0.6, 0.8],
+        );
+        app.workspaces.assembly.load_assembly(linked_asm);
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        app.workspaces.assembly.motion_target_comp_id = Some(linked_slider_id);
+        app.workspaces.assembly.motion_kind = MotionKind::TranslateMm;
+        app.workspaces.assembly.motion_axis = MateAxis::X;
+        app.workspaces.assembly.motion_start = 0.0;
+        app.workspaces.assembly.motion_end = 25.0;
+        app.workspaces.assembly.motion_steps = 4;
+        app.workspaces.assembly.motion_coverage_mode = MotionCoverageMode::ConservativeInterval;
+        let lcfg = app
+            .workspaces
+            .assembly
+            .build_motion_study_config()
+            .expect("linked motion cfg");
+        let lid = app
+            .workspaces
+            .assembly
+            .compute_live_motion_identity()
+            .expect("linked motion id");
+        app.handle_assembly_action(AssemblyUiAction::RunMotionStudy {
+            config: lcfg,
+            identity: lid,
+        });
+        assert!(c15_wait_for_worker_poll(&mut app, 180));
+        assert_eq!(
+            app.workspaces
+                .assembly
+                .motion_report
+                .as_ref()
+                .map(|r| r.status),
+            Some(MotionStudyStatus::VerifiedRange)
+        );
+        assert!(app.workspaces.assembly.motion_stale_reasons.is_empty());
+
+        let hash_alu = ContentHash::from_json(&app.ctrl.doc);
+        let undo_before_dn110 = app.ctrl.undo_labels.len();
+        // Switch DN140_Alu_NoHoles -> DN110_Standard -> EXACT 1 Undo + linked Motion IMMEDIATELY STALE!
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::ActivateConfiguration("DN110_Standard".to_string()),
+        );
+        let hash_dn110 = ContentHash::from_json(&app.ctrl.doc);
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("DN110_Standard")
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_dn110 + 1);
+        assert!(
+            !app.workspaces.assembly.motion_stale_reasons.is_empty(),
+            "Linked assembly motion study MUST immediately flip STALE when embedded part switches configuration!"
+        );
+
+        // No-op re-activation of already-active DN110_Standard -> 0 Undo!
+        app.handle_config_manager_action(ConfigManagerAction::RequestActivate(
+            "DN110_Standard".to_string(),
+        ));
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before_dn110 + 1,
+            "No-op configuration re-activation must push 0 Undo"
+        );
+
+        // Exact 1 Undo / 1 Redo across configuration switch!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), hash_alu);
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("DN140_Alu_NoHoles")
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - vol_dn140_alu).abs() < 1e-3);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), hash_dn110);
+        assert_eq!(
+            app.ctrl.doc.active_configuration.as_deref(),
+            Some("DN110_Standard")
+        );
+
+        // -------------------------------------------------------------------------
+        // 6. Safe Atomic CSV Export + `.hcad` & `.hcproj` Save/Reopen (Cycle 13 I/O)
+        //    + Byte-Identical `examples/` Verification!
+        // -------------------------------------------------------------------------
+        let exported_csv_path = tmp.join("c17_exported_atomic.csv");
+        let csv_bytes = app
+            .export_config_csv_to_path(&exported_csv_path)
+            .expect("atomic csv export");
+        assert!(csv_bytes > 50);
+        let reread_csv =
+            read_configurations_csv_file_bounded(&exported_csv_path).expect("bounded csv reread");
+        assert!(reread_csv.contains("DN110_Standard"));
+        assert!(reread_csv.contains("DN140_Heavy"));
+        assert!(reread_csv.contains("DN140_Alu_NoHoles"));
+
+        let hcad_path = tmp.join("c17_flange_family.hcad");
+        let hcproj_path = tmp.join("c17_flange_family.hcproj");
+        app.save_hcad_to_path(&hcad_path).expect("save .hcad");
+        app.save_hcproj_to_path(&hcproj_path).expect("save .hcproj");
+
+        for (kind, path) in [(".hcad", &hcad_path), (".hcproj", &hcproj_path)] {
+            let mut reopened = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Cold"));
+            reopened.open_part_or_project_path(path);
+            assert_eq!(
+                ContentHash::from_json(&reopened.ctrl.doc),
+                hash_dn110,
+                "reopened {kind} must preserve exact PartDocument ContentHash"
+            );
+            assert_eq!(
+                reopened.ctrl.doc.configurations.len(),
+                4,
+                "reopened {kind} must preserve all 4 configurations"
+            );
+            assert_eq!(
+                reopened.ctrl.doc.active_configuration.as_deref(),
+                Some("DN110_Standard")
+            );
+            // Switching variant on reopened document works cleanly & matches analytical volume!
+            let sw = reopened
+                .activate_configuration_checked("DN140_Alu_NoHoles")
+                .expect("switch reopened config");
+            assert!(sw.changed && sw.geometry_changed);
+            assert!((reopened.ctrl.mass_props.volume_mm3 - vol_dn140_alu).abs() < 1e-3);
+        }
+
+        let examples_after = c14_snapshot_examples_sha256();
+        assert_eq!(
+            examples_before, examples_after,
+            "examples/ must remain 100% read-only and byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 17 Priority 4 — Deterministic Barrier Race, Lifecycle Cancellation, Frame-0 Stale
+    /// Preview Gate & Collision-Free Naming Suite (ZERO `thread::sleep` as sole synchronization!).
+    #[test]
+    fn c17_p4_deterministic_barrier_race_and_lifecycle_cancel() {
+        use crate::document::worker::DesignTableJobTestGate;
+        use hainbuch_core::design_table::{
+            stage_design_table_csv_cancellable, DesignTableRequestIdentity,
+            DesignTableValidationOptions,
+        };
+        use hainbuch_core::evidence::ContentHash;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle17_configs_races_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let opts = DesignTableValidationOptions {
+            deflection_mm: app.ctrl.mesh_quality_preset.deflection_mm(),
+            ..DesignTableValidationOptions::default()
+        };
+
+        let csv_a = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_A,110,18,42CrMo4
+";
+        let csv_b = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN140_B,140,22,Aluminum6061
+";
+
+        // Pre-compute a real valid StagedDesignTableBatch for CSV A to test late-arrival rejection
+        let id_a = DesignTableRequestIdentity::compute(
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref(),
+            csv_a,
+            &opts,
+        );
+        let batch_a_doc = app.ctrl.doc.clone();
+        let batch_a_solid = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("solid")
+            .deep_copy()
+            .expect("copy");
+
+        // 1. Hold Job A deterministically at post-compute barrier -> mutate parameter `Flansch_H` ->
+        //    immediately bumps generation & cancels Job A -> release A -> late Result A rejected!
+        let (gate_a, mut handle_a) = DesignTableJobTestGate::pair(false);
+        let gen_a = app
+            .start_design_table_csv_validation_with_test_gate(
+                "race_a.csv",
+                csv_a.to_string(),
+                opts.clone(),
+                gate_a,
+            )
+            .expect("submit barrier Job A");
+        assert!(
+            handle_a.wait_entered(std::time::Duration::from_secs(180)),
+            "Job A must deterministically reach post-compute barrier"
+        );
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".to_string(),
+            new_expr: "20".to_string(),
+        }));
+        assert!(
+            app.in_flight_design_table_job.is_none(),
+            "parameter edit while Job A is in flight must immediately cancel in_flight_design_table_job"
+        );
+        assert!(!app.config_state.design_table.validation_running);
+        assert!(app.config_state.design_table.job_generation > gen_a);
+        handle_a.release();
+        assert!(!app.poll_background_worker_once());
+
+        // Direct late delivery of real Batch A (both old gen AND live gen with old identity) -> rejected!
+        let late_batch_a_1 = stage_design_table_csv_cancellable(
+            &batch_a_doc,
+            Some(&batch_a_solid),
+            csv_a,
+            &opts,
+            None,
+        );
+        assert!(!app.deliver_design_table_validation_result(
+            batch_a_doc.name.clone(),
+            gen_a,
+            id_a.clone(),
+            late_batch_a_1,
+        ));
+        let late_batch_a_2 = stage_design_table_csv_cancellable(
+            &batch_a_doc,
+            Some(&batch_a_solid),
+            csv_a,
+            &opts,
+            None,
+        );
+        assert!(!app.deliver_design_table_validation_result(
+            batch_a_doc.name.clone(),
+            app.config_state.design_table.job_generation,
+            id_a.clone(),
+            late_batch_a_2,
+        ));
+        assert!(app.config_state.design_table.staged_batch.is_none());
+
+        // 2. Hold newer Job B at pre-compute barrier while late Result A arrives ->
+        //    MUST reject A fail-closed WITHOUT clearing or overwriting Job B's in-flight tracker!
+        let (gate_b, mut handle_b) = DesignTableJobTestGate::pair(true);
+        let gen_b = app
+            .start_design_table_csv_validation_with_test_gate(
+                "race_b.csv",
+                csv_b.to_string(),
+                opts.clone(),
+                gate_b,
+            )
+            .expect("submit barrier Job B");
+        assert!(
+            handle_b.wait_entered(std::time::Duration::from_secs(120)),
+            "Job B must deterministically reach pre-compute barrier"
+        );
+        let late_batch_a_3 = stage_design_table_csv_cancellable(
+            &batch_a_doc,
+            Some(&batch_a_solid),
+            csv_a,
+            &opts,
+            None,
+        );
+        assert!(!app.deliver_design_table_validation_result(
+            batch_a_doc.name.clone(),
+            gen_a,
+            id_a.clone(),
+            late_batch_a_3,
+        ));
+        assert_eq!(
+            app.in_flight_design_table_job
+                .as_ref()
+                .map(|j| j.generation),
+            Some(gen_b),
+            "late Result A must NEVER consume or clear in_flight_design_table_job belonging to newer Job B!"
+        );
+        assert!(app.config_state.design_table.validation_running);
+
+        // Release Job B -> polls cleanly and installs Job B's valid preview batch!
+        handle_b.release();
+        assert!(c15_wait_for_worker_poll(&mut app, 180));
+        assert!(app.in_flight_design_table_job.is_none());
+        assert!(!app.config_state.design_table.validation_running);
+        assert_eq!(
+            app.config_state
+                .design_table
+                .staged_batch
+                .as_ref()
+                .map(|b| b.row_reports[0].config_name.as_str()),
+            Some("DN140_B")
+        );
+
+        // 3. Mutate parameter while valid Preview B is open -> Frame-0 STALE banner & commit blocked!
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".to_string(),
+            new_expr: "22".to_string(),
+        }));
+        let (stale_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(
+            stale_texts
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE — NEUPRUEFUNG ERFORDERLICH")),
+            "Frame-0 render after parameter edit must paint STALE banner, got: {stale_texts:?}"
+        );
+        let undo_before_stale_commit = app.ctrl.undo_labels.len();
+        assert!(app.commit_staged_design_table().is_err());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before_stale_commit);
+
+        // 4. Undo while Job C is held at barrier -> immediately cancels Job C & bumps generation!
+        let (gate_c, mut handle_c) = DesignTableJobTestGate::pair(true);
+        let gen_c = app
+            .start_design_table_csv_validation_with_test_gate(
+                "race_c.csv",
+                csv_b.to_string(),
+                opts.clone(),
+                gate_c,
+            )
+            .expect("submit barrier Job C");
+        assert!(handle_c.wait_entered(std::time::Duration::from_secs(120)));
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(app.in_flight_design_table_job.is_none());
+        assert!(!app.config_state.design_table.validation_running);
+        assert!(app.config_state.design_table.job_generation > gen_c);
+        handle_c.release();
+
+        // 5. Switch document via `.hcad` open while Job D is held at barrier -> cancels Job D!
+        let alt_doc = c17_make_box_part("C17_SwitchedPart", 30.0, 15.0, 20.0);
+        let alt_hcad = tmp.join("c17_switched.hcad");
+        alt_doc.save_to_file(&alt_hcad).expect("save alt hcad");
+        let (gate_d, mut handle_d) = DesignTableJobTestGate::pair(true);
+        let gen_d = app
+            .start_design_table_csv_validation_with_test_gate(
+                "race_d.csv",
+                csv_b.to_string(),
+                opts,
+                gate_d,
+            )
+            .expect("submit barrier Job D");
+        assert!(handle_d.wait_entered(std::time::Duration::from_secs(120)));
+        app.open_part_or_project_path(&alt_hcad);
+        assert_eq!(app.ctrl.doc.name, "C17_SwitchedPart");
+        assert!(app.in_flight_design_table_job.is_none());
+        assert!(!app.config_state.design_table.validation_running);
+        assert!(app.config_state.design_table.staged_batch.is_none());
+        assert!(app.config_state.design_table.job_generation > gen_d);
+        handle_d.release();
+
+        // 6. Collision-free naming across RibbonAction & FeatureTreeAction after deleting Konfig 1!
+        app.handle_ribbon_action(&ctx, RibbonAction::SaveNewConfiguration);
+        app.handle_tree_action(FeatureTreeAction::SaveNewConfiguration);
+        let names_before: Vec<String> = app
+            .ctrl
+            .doc
+            .configurations
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(
+            names_before,
+            vec!["Konfig 1".to_string(), "Konfig 2".to_string()]
+        );
+        assert!(app.delete_configuration_checked("Konfig 1"));
+        app.handle_ribbon_action(&ctx, RibbonAction::SaveNewConfiguration);
+        let names_after: Vec<String> = app
+            .ctrl
+            .doc
+            .configurations
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(
+            names_after.len(),
+            2,
+            "saving new config after deleting Konfig 1 must NEVER overwrite Konfig 2, got {names_after:?}"
+        );
+        assert!(names_after.contains(&"Konfig 2".to_string()));
+        let unique_set: std::collections::HashSet<&String> = names_after.iter().collect();
+        assert_eq!(unique_set.len(), 2);
+
+        // Verify broken off-live config activation rolls back with 0 Undo & exact unchanged doc!
+        let mut bad_overrides = std::collections::HashMap::new();
+        bad_overrides.insert("BadParam".to_string(), "1 / 0".to_string());
+        let bad_cfg = hainbuch_core::PartConfiguration {
+            name: "Broken_ZeroPad".to_string(),
+            suppressed_features: Vec::new(),
+            parameter_overrides: bad_overrides,
+            material_override: None,
+        };
+        app.ctrl.doc.configurations.push(bad_cfg);
+        let before_bad_hash = ContentHash::from_json(&app.ctrl.doc);
+        let before_bad_undo = app.ctrl.undo_labels.len();
+        assert!(app
+            .activate_configuration_checked("Broken_ZeroPad")
+            .is_err());
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), before_bad_hash);
+        assert_eq!(app.ctrl.undo_labels.len(), before_bad_undo);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

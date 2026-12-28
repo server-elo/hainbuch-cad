@@ -60,6 +60,26 @@ impl MeshQualityPreset {
     }
 }
 
+/// Outcome of an off-live staged configuration activation via
+/// [`DocumentController::activate_configuration_staged_with_undo`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigurationSwitchOutcome {
+    pub config_name: String,
+    pub changed: bool,
+    pub geometry_changed: bool,
+    pub elapsed_ms: f64,
+}
+
+/// Outcome of an atomic staged Design-Table (CSV) commit via
+/// [`DocumentController::apply_staged_design_table_with_undo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignTableCommitOutcome {
+    pub configs_imported: usize,
+    pub parameters_mapped: usize,
+    pub active_geometry_changed: bool,
+    pub changed: bool,
+}
+
 /// Observable autosave health state surfaced directly in the desktop status bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AutosaveStatus {
@@ -478,41 +498,234 @@ impl DocumentController {
         Ok(cascaded)
     }
 
-    /// Activates a named configuration, pushing an Undo snapshot ONLY when activation succeeds
-    /// AND actually changes document state (never on failed or no-op switches).
-    pub fn activate_configuration_with_undo(&mut self, cname: &str) -> bool {
+    /// Activates a named configuration through off-live B-Rep / TNP / Sketch staging BEFORE any
+    /// live state or Undo history is mutated.
+    ///
+    /// - On `Err(msg)`: `doc`, `solid`, `mesh`, `tnp_registry`, `undo`, `redo_labels`, `dirty`,
+    ///   and `active_tx` remain 100% untouched (`0` Undo pushed).
+    /// - On `Ok(outcome)` with `!outcome.changed`: exact no-op (`0` Undo pushed, live state
+    ///   untouched).
+    /// - On `Ok(outcome)` with `outcome.changed`: installs the already-computed `staged.build`
+    ///   directly (no redundant second OCCT rebuild) and pushes **exactly 1** Undo snapshot.
+    pub fn activate_configuration_staged_with_undo(
+        &mut self,
+        cname: &str,
+    ) -> Result<ConfigurationSwitchOutcome, String> {
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let staged = hainbuch_core::design_table::stage_configuration_activation_off_live(
+            &self.doc, cname, deflection,
+        )?;
+        if !staged.changed {
+            return Ok(ConfigurationSwitchOutcome {
+                config_name: staged.config_name,
+                changed: false,
+                geometry_changed: false,
+                elapsed_ms: staged.elapsed_ms,
+            });
+        }
+
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
+        }
         let pre_snapshot = self.doc.clone();
-        if !self.doc.activate_configuration(cname) {
-            return false;
+        let config_name = staged.config_name;
+        let geometry_changed = staged.geometry_changed;
+        let elapsed_ms = staged.elapsed_ms;
+        self.record_undo_entry(pre_snapshot, format!("Konfiguration: {config_name}"));
+        self.dirty = true;
+        self.doc = staged.staged_doc;
+        self.rebuild_cache = RebuildCache::default();
+        self.apply_rebuild_output(staged.build);
+        self.mark_autosave_dirty();
+
+        Ok(ConfigurationSwitchOutcome {
+            config_name,
+            changed: true,
+            geometry_changed,
+            elapsed_ms,
+        })
+    }
+
+    /// Activates a named configuration via off-live staged B-Rep / TNP / Sketch validation,
+    /// pushing an Undo snapshot ONLY when activation succeeds AND actually changes document state.
+    #[cfg(test)]
+    pub fn activate_configuration_with_undo(&mut self, cname: &str) -> bool {
+        matches!(
+            self.activate_configuration_staged_with_undo(cname),
+            Ok(outcome) if outcome.changed
+        )
+    }
+
+    /// Saves the current part state as a new configuration with guaranteed collision-free naming
+    /// (fixing `len() + 1` collisions) and fail-closed validation of custom names.
+    ///
+    /// Pushes **exactly 1** Undo snapshot on creation and **0** Undo snapshots on error.
+    pub fn save_new_configuration_with_undo(
+        &mut self,
+        custom_name: Option<&str>,
+    ) -> Result<String, String> {
+        let name = match custom_name {
+            Some(raw) => {
+                if raw.chars().any(char::is_control) {
+                    return Err(
+                        "Konfigurationsname enthaelt unzulaessige Steuerzeichen.".to_string()
+                    );
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("Konfigurationsname darf nicht leer sein.".to_string());
+                }
+                if trimmed.len() > 256 {
+                    return Err(
+                        "Konfigurationsname ueberschreitet das Limit von 256 Bytes.".to_string()
+                    );
+                }
+                if let Some(existing) = self
+                    .doc
+                    .configurations
+                    .iter()
+                    .find(|c| c.name.trim().eq_ignore_ascii_case(trimmed))
+                {
+                    return Err(format!(
+                        "Konfiguration '{trimmed}' existiert bereits (Kollision mit '{}').",
+                        existing.name
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => hainbuch_core::design_table::next_unique_configuration_name(
+                &self.doc.configurations,
+                "Konfig",
+            ),
+        };
+
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
         }
-        let changed = pre_snapshot.active_configuration != self.doc.active_configuration
-            || pre_snapshot.material != self.doc.material
-            || pre_snapshot.features.len() != self.doc.features.len()
-            || pre_snapshot
-                .features
-                .iter()
-                .zip(self.doc.features.iter())
-                .any(|(a, b)| a.id != b.id || a.suppressed != b.suppressed)
-            || pre_snapshot.parameters.len() != self.doc.parameters.len()
-            || pre_snapshot
-                .parameters
-                .iter()
-                .zip(self.doc.parameters.iter())
-                .any(|(a, b)| a.name != b.name || a.expr != b.expr);
-        if !changed {
-            return false;
+        let pre_snapshot = self.doc.clone();
+        self.doc.save_configuration(name.clone());
+        self.record_undo_entry(pre_snapshot, format!("Konfiguration speichern: {name}"));
+        self.dirty = true;
+        self.mark_autosave_dirty();
+        Ok(name)
+    }
+
+    /// Duplicates an existing configuration under a guaranteed collision-free name, pushing
+    /// **exactly 1** Undo snapshot on success and **0** on error.
+    pub fn duplicate_configuration_with_undo(&mut self, src_name: &str) -> Result<String, String> {
+        let Some(src_cfg) = self
+            .doc
+            .configurations
+            .iter()
+            .find(|c| c.name == src_name)
+            .cloned()
+        else {
+            return Err(format!("Konfiguration '{src_name}' nicht gefunden."));
+        };
+
+        let copy_name =
+            crate::ui::manager_tabs::next_duplicate_config_name(src_name, &self.doc.configurations);
+
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
         }
-        self.push_undo_snapshot_labeled(pre_snapshot, format!("Konfiguration: {cname}"));
-        true
+        let pre_snapshot = self.doc.clone();
+        let mut cloned = src_cfg;
+        cloned.name = copy_name.clone();
+        self.doc.configurations.push(cloned);
+        self.record_undo_entry(
+            pre_snapshot,
+            format!("Konfiguration duplizieren: {copy_name}"),
+        );
+        self.dirty = true;
+        self.mark_autosave_dirty();
+        Ok(copy_name)
+    }
+
+    /// Atomically applies a pre-validated [`hainbuch_core::design_table::StagedDesignTableBatch`]
+    /// through [`hainbuch_core::design_table::apply_staged_design_table_batch`].
+    ///
+    /// - Pushes **0** Undo snapshots on error or no-op (`!doc_changed`).
+    /// - Pushes **exactly 1** Undo snapshot on a valid state-changing commit.
+    /// - Installs `rebuilt_if_active_changed` directly without running a redundant second OCCT
+    ///   rebuild; preserves live solid/mesh/cache untouched when only inactive configurations
+    ///   changed.
+    pub fn apply_staged_design_table_with_undo(
+        &mut self,
+        batch: &hainbuch_core::design_table::StagedDesignTableBatch,
+        confirm_replace: bool,
+    ) -> Result<DesignTableCommitOutcome, String> {
+        let (new_doc, rebuilt_if_active_changed, doc_changed) =
+            hainbuch_core::design_table::apply_staged_design_table_batch(
+                &self.doc,
+                self.solid.as_ref(),
+                batch,
+                confirm_replace,
+            )?;
+
+        if !doc_changed {
+            return Ok(DesignTableCommitOutcome {
+                configs_imported: 0,
+                parameters_mapped: 0,
+                active_geometry_changed: false,
+                changed: false,
+            });
+        }
+
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
+        }
+        let pre_snapshot = self.doc.clone();
+        let configs_imported = batch.staged_configs.len();
+        let parameters_mapped = batch.parameters_mapped;
+        self.record_undo_entry(
+            pre_snapshot,
+            format!("Design-Tabelle uebernehmen ({configs_imported} Konfig.)"),
+        );
+        self.dirty = true;
+        self.doc = new_doc;
+        let active_geometry_changed = if let Some(out) = rebuilt_if_active_changed {
+            self.rebuild_cache = RebuildCache::default();
+            self.apply_rebuild_output(out);
+            true
+        } else {
+            false
+        };
+        self.mark_autosave_dirty();
+
+        Ok(DesignTableCommitOutcome {
+            configs_imported,
+            parameters_mapped,
+            active_geometry_changed,
+            changed: true,
+        })
     }
 
     /// Deletes a named configuration, pushing an Undo snapshot ONLY when a configuration was removed.
     pub fn delete_configuration_with_undo(&mut self, cname: &str) -> bool {
+        if !self.doc.configurations.iter().any(|c| c.name == cname) {
+            return false;
+        }
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
+        }
         let pre_snapshot = self.doc.clone();
         if !self.doc.delete_configuration(cname) {
             return false;
         }
-        self.push_undo_snapshot_labeled(pre_snapshot, format!("Konfiguration loeschen: {cname}"));
+        self.record_undo_entry(pre_snapshot, format!("Konfiguration loeschen: {cname}"));
+        self.dirty = true;
+        self.mark_autosave_dirty();
         true
     }
 
@@ -1232,5 +1445,257 @@ mod tests {
         assert_eq!(ctrl2.undo_labels.len(), 1);
         assert!(ctrl2.undo_step());
         assert_eq!(ctrl2.doc.features.len(), 2);
+    }
+
+    #[test]
+    fn staged_config_activation_rolls_back_off_live_on_broken_brep_and_commits_cleanly_with_1_undo()
+    {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let fillet_id = doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+            .expect("sample flange has fillet")
+            .id;
+        doc.set_parameter("Verrundung_R", "1.0", "mm", "Fillet radius");
+        doc.bind_parameter(fillet_id, "radius_mm", "Verrundung_R");
+        doc.save_configuration("DN110_OK");
+
+        // Create a valid variant with changed parameter
+        doc.set_parameter("Flansch_H", "24", "mm", "Heavy flange");
+        doc.save_configuration("DN110_Heavy");
+
+        // Create a broken variant with positive but geometrically impossible Fillet radius (R80 on DN110)
+        doc.set_parameter("Flansch_H", "18", "mm", "Standard flange");
+        doc.set_parameter("Verrundung_R", "80.0", "mm", "Impossible fillet");
+        doc.save_configuration("DN110_BrokenFillet");
+
+        assert!(doc.activate_configuration("DN110_OK"));
+        let mut ctrl = DocumentController::new(doc);
+        assert!(!ctrl.undo.can_undo());
+        assert!(!ctrl.dirty);
+
+        let before_doc_hash = hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc);
+        let before_brep_sha = ctrl
+            .solid
+            .as_ref()
+            .expect("initial solid")
+            .canonical_brep_sha256()
+            .expect("brep sha");
+        let before_mesh_rev = ctrl.mesh_revision;
+        let before_tnp_faces = ctrl.tnp_registry.face_id_to_key.clone();
+        let before_tnp_edges = ctrl.tnp_registry.edge_id_to_key.clone();
+        let before_vol = ctrl.mass_props.volume_mm3;
+
+        // 1. Broken configuration must fail OFF-LIVE with ZERO mutation to live doc/solid/mesh/TNP/Undo/dirty!
+        let broken_res = ctrl.activate_configuration_staged_with_undo("DN110_BrokenFillet");
+        assert!(
+            broken_res.is_err(),
+            "impossible fillet configuration must be rejected off-live"
+        );
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc),
+            before_doc_hash,
+            "live PartDocument must remain byte-identical on failed staged activation"
+        );
+        assert_eq!(
+            ctrl.solid
+                .as_ref()
+                .expect("solid preserved")
+                .canonical_brep_sha256()
+                .expect("brep sha preserved"),
+            before_brep_sha
+        );
+        assert_eq!(ctrl.mesh_revision, before_mesh_rev);
+        assert_eq!(ctrl.tnp_registry.face_id_to_key, before_tnp_faces);
+        assert_eq!(ctrl.tnp_registry.edge_id_to_key, before_tnp_edges);
+        assert!(!ctrl.undo.can_undo());
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+        assert_eq!(ctrl.doc.active_configuration.as_deref(), Some("DN110_OK"));
+
+        // 2. Legacy bool wrapper must also fail-closed on broken config
+        assert!(!ctrl.activate_configuration_with_undo("DN110_BrokenFillet"));
+        assert!(!ctrl.undo.can_undo());
+        assert!(!ctrl.dirty);
+
+        // 3. Re-activating unchanged active config is an exact 0-Undo no-op
+        let noop = ctrl
+            .activate_configuration_staged_with_undo("DN110_OK")
+            .expect("unchanged active config succeeds as no-op");
+        assert!(!noop.changed);
+        assert!(!noop.geometry_changed);
+        assert!(!ctrl.undo.can_undo());
+        assert!(!ctrl.dirty);
+        assert_eq!(ctrl.mesh_revision, before_mesh_rev);
+
+        // 4. Valid switch installs pre-computed staged build with EXACTLY 1 Undo and updates solid
+        let switched = ctrl
+            .activate_configuration_staged_with_undo("DN110_Heavy")
+            .expect("valid switch should succeed");
+        assert!(switched.changed);
+        assert!(switched.geometry_changed);
+        assert_eq!(switched.config_name, "DN110_Heavy");
+        assert_eq!(
+            ctrl.doc.active_configuration.as_deref(),
+            Some("DN110_Heavy")
+        );
+        assert!(ctrl.mass_props.volume_mm3 > before_vol);
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert_eq!(ctrl.undo_labels[0], "Konfiguration: DN110_Heavy");
+        assert!(ctrl.dirty);
+
+        // Single Undo restores DN110_OK and exact prior volume
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.active_configuration.as_deref(), Some("DN110_OK"));
+        assert!((ctrl.mass_props.volume_mm3 - before_vol).abs() < 1e-3);
+        assert!(!ctrl.undo.can_undo());
+    }
+
+    #[test]
+    fn save_new_configuration_fixes_len_plus_one_collision_and_rejects_invalid_names() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(!ctrl.undo.can_undo());
+
+        // Create "Konfig 1" and "Konfig 2", then delete "Konfig 1"
+        let n1 = ctrl
+            .save_new_configuration_with_undo(None)
+            .expect("Konfig 1");
+        let n2 = ctrl
+            .save_new_configuration_with_undo(None)
+            .expect("Konfig 2");
+        assert_eq!(n1, "Konfig 1");
+        assert_eq!(n2, "Konfig 2");
+        assert!(ctrl.delete_configuration_with_undo("Konfig 1"));
+        assert_eq!(ctrl.doc.configurations.len(), 1);
+        assert_eq!(ctrl.doc.configurations[0].name, "Konfig 2");
+
+        // Next auto-generated name MUST be "Konfig 3" (NEVER colliding with "Konfig 2"!)
+        let n3 = ctrl
+            .save_new_configuration_with_undo(None)
+            .expect("collision-free Konfig 3");
+        assert_eq!(n3, "Konfig 3");
+        assert_eq!(ctrl.doc.configurations.len(), 2);
+        assert!(ctrl.doc.configurations.iter().any(|c| c.name == "Konfig 2"));
+        assert!(ctrl.doc.configurations.iter().any(|c| c.name == "Konfig 3"));
+
+        let undo_count_before = ctrl.undo_labels.len();
+        // Invalid names (empty, whitespace, control chars, duplicate case-insensitive) fail-closed with 0 Undo
+        assert!(ctrl.save_new_configuration_with_undo(Some("")).is_err());
+        assert!(ctrl.save_new_configuration_with_undo(Some("   ")).is_err());
+        assert!(ctrl
+            .save_new_configuration_with_undo(Some("Bad\nName"))
+            .is_err());
+        assert!(ctrl
+            .save_new_configuration_with_undo(Some("Bad\0Name"))
+            .is_err());
+        assert!(ctrl
+            .save_new_configuration_with_undo(Some("konfig 2"))
+            .is_err());
+        assert_eq!(ctrl.undo_labels.len(), undo_count_before);
+
+        // Duplicate configuration produces collision-free name with 1 Undo
+        let dup = ctrl
+            .duplicate_configuration_with_undo("Konfig 2")
+            .expect("duplicate succeeds");
+        assert_eq!(dup, "Konfig 2 (Kopie)");
+        assert_eq!(ctrl.undo_labels.len(), undo_count_before + 1);
+        assert!(ctrl.duplicate_configuration_with_undo("NoSuch").is_err());
+        assert_eq!(ctrl.undo_labels.len(), undo_count_before + 1);
+    }
+
+    #[test]
+    fn apply_staged_design_table_enforces_replace_confirmation_and_exact_undo_semantics() {
+        use hainbuch_core::design_table::{
+            stage_design_table_csv_cancellable, DesignTableValidationOptions,
+        };
+
+        let mut base = PartDocument::sample_hainbuch_flange();
+        base.save_configuration("DN110_Standard");
+        let mut ctrl = DocumentController::new(base);
+        ctrl.dirty = false;
+        let opts = DesignTableValidationOptions::default();
+
+        // 1. Inactive-only addition: 1 Undo, active_geometry_changed == false, mesh_revision untouched
+        let add_only_csv = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN140_Neu,140,22,Aluminum6061
+";
+        let batch_add = stage_design_table_csv_cancellable(
+            &ctrl.doc,
+            ctrl.solid.as_ref(),
+            add_only_csv,
+            &opts,
+            None,
+        );
+        assert!(batch_add.all_valid);
+        let mesh_rev_before = ctrl.mesh_revision;
+        let out_add = ctrl
+            .apply_staged_design_table_with_undo(&batch_add, false)
+            .expect("add-only commit should succeed without replace confirmation");
+        assert!(out_add.changed);
+        assert!(!out_add.active_geometry_changed);
+        assert_eq!(out_add.configs_imported, 1);
+        assert_eq!(ctrl.mesh_revision, mesh_rev_before);
+        assert_eq!(ctrl.undo_labels.len(), 1);
+
+        // 2. Replacing active configuration requires explicit confirm_replace == true
+        let replace_active_csv = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_Standard,110,26,42CrMo4
+";
+        let batch_rep = stage_design_table_csv_cancellable(
+            &ctrl.doc,
+            ctrl.solid.as_ref(),
+            replace_active_csv,
+            &opts,
+            None,
+        );
+        assert!(batch_rep.all_valid);
+        assert!(batch_rep.requires_replace_confirmation());
+        assert!(batch_rep.replaces_active_config);
+        let vol_before = ctrl.mass_props.volume_mm3;
+
+        // Without confirm_replace -> Err, 0 Undo pushed!
+        assert!(ctrl
+            .apply_staged_design_table_with_undo(&batch_rep, false)
+            .is_err());
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert!((ctrl.mass_props.volume_mm3 - vol_before).abs() < 1e-6);
+
+        // With confirm_replace == true -> commits atomically, updates solid without 2nd rebuild, +1 Undo
+        let out_rep = ctrl
+            .apply_staged_design_table_with_undo(&batch_rep, true)
+            .expect("confirmed replacement must succeed");
+        assert!(out_rep.changed);
+        assert!(out_rep.active_geometry_changed);
+        assert!(ctrl.mass_props.volume_mm3 > vol_before);
+        assert_eq!(ctrl.undo_labels.len(), 2);
+
+        // 3. Re-applying exact same state (staged against current doc) is a 0-Undo no-op
+        let batch_noop = stage_design_table_csv_cancellable(
+            &ctrl.doc,
+            ctrl.solid.as_ref(),
+            replace_active_csv,
+            &opts,
+            None,
+        );
+        assert!(batch_noop.all_valid);
+        let out_noop = ctrl
+            .apply_staged_design_table_with_undo(&batch_noop, true)
+            .expect("identical re-apply is a clean no-op");
+        assert!(!out_noop.changed);
+        assert!(!out_noop.active_geometry_changed);
+        assert_eq!(ctrl.undo_labels.len(), 2);
+
+        // 4. Stale batch (captured before doc changed) fails closed with 0 Undo
+        assert!(ctrl
+            .apply_staged_design_table_with_undo(&batch_add, true)
+            .is_err());
+        assert_eq!(ctrl.undo_labels.len(), 2);
+
+        // Single undo reverts active config replacement cleanly
+        assert!(ctrl.undo_step());
+        assert!((ctrl.mass_props.volume_mm3 - vol_before).abs() < 1e-3);
     }
 }

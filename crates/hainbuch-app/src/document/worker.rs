@@ -9,6 +9,10 @@ use hainbuch_core::assembly::{
     run_motion_study_with_config, AssemblyDocument, MotionStudyConfig, MotionStudyReport,
     MotionStudyRequestIdentity,
 };
+use hainbuch_core::design_table::{
+    stage_design_table_csv_cancellable, DesignTableRequestIdentity, DesignTableValidationOptions,
+    StagedDesignTableBatch,
+};
 use hainbuch_core::drawing::{
     generate_drawing_with_tnp, DrawingDocument, DrawingOutput, DrawingStateIdentity,
 };
@@ -243,6 +247,12 @@ pub enum BackgroundResult {
         job_generation: u64,
         captured_identity: MotionStudyRequestIdentity,
         report: Box<MotionStudyReport>,
+    },
+    DesignTableValidation {
+        doc_name: String,
+        job_generation: u64,
+        captured_identity: DesignTableRequestIdentity,
+        batch: Box<StagedDesignTableBatch>,
     },
     WorkerAborted {
         label: String,
@@ -1350,6 +1360,119 @@ impl BackgroundWorker {
         )
     }
 
+    /// Runs off-live staged CSV Design-Table validation (strict RFC 4180 parse + per-variant
+    /// B-Rep/TNP/Sketch verification) off the UI thread, cooperatively observing
+    /// [`JobContext::cancellation`] (bound to `ScopedOcctCancelGuard` inside `spawn_job`) and
+    /// stamping the result with monotonic `job_generation` and immutable
+    /// [`DesignTableRequestIdentity`].
+    pub fn submit_design_table_validation(
+        &mut self,
+        doc: PartDocument,
+        job_generation: u64,
+        captured_identity: DesignTableRequestIdentity,
+        csv: String,
+        opts: DesignTableValidationOptions,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let doc_name = doc.name.clone();
+        self.spawn_job(
+            format!("Design-Tabelle pruefen ({doc_name})"),
+            move |job_ctx| {
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.10);
+                let mut batch = stage_design_table_csv_cancellable(
+                    &doc,
+                    None,
+                    &csv,
+                    &opts,
+                    Some(&job_ctx.cancellation),
+                );
+                if job_ctx.is_cancelled() || batch.cancelled {
+                    return None;
+                }
+                if !design_table_identities_match_without_brep(
+                    &batch.request_identity,
+                    &captured_identity,
+                ) {
+                    return None;
+                }
+                batch.request_identity = captured_identity.clone();
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::DesignTableValidation {
+                    doc_name,
+                    job_generation,
+                    captured_identity,
+                    batch: Box::new(batch),
+                })
+            },
+        )
+    }
+
+    /// Deterministic test-only submission helper holding a Design-Table validation job at a
+    /// barrier gate either before or after running `stage_design_table_csv_cancellable`,
+    /// eliminating timing-fragile sleeps in async race and cancellation tests.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_design_table_validation_with_test_gate(
+        &mut self,
+        doc: PartDocument,
+        job_generation: u64,
+        captured_identity: DesignTableRequestIdentity,
+        csv: String,
+        opts: DesignTableValidationOptions,
+        gate: DesignTableJobTestGate,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let doc_name = doc.name.clone();
+        self.spawn_job(
+            format!("Design-Tabelle pruefen ({doc_name})"),
+            move |job_ctx| {
+                if gate.before_compute {
+                    let _ = gate.entered_tx.send(());
+                    let _ = gate.release_rx.recv();
+                }
+                if job_ctx.is_cancelled() {
+                    return None;
+                }
+                job_ctx.set_progress(0.10);
+                let mut batch = stage_design_table_csv_cancellable(
+                    &doc,
+                    None,
+                    &csv,
+                    &opts,
+                    Some(&job_ctx.cancellation),
+                );
+                if !gate.before_compute {
+                    let _ = gate.entered_tx.send(());
+                    let _ = gate.release_rx.recv();
+                }
+                if job_ctx.is_cancelled() || batch.cancelled {
+                    return None;
+                }
+                if !design_table_identities_match_without_brep(
+                    &batch.request_identity,
+                    &captured_identity,
+                ) {
+                    return None;
+                }
+                batch.request_identity = captured_identity.clone();
+                job_ctx.set_progress(1.0);
+                Some(BackgroundResult::DesignTableValidation {
+                    doc_name,
+                    job_generation,
+                    captured_identity,
+                    batch: Box::new(batch),
+                })
+            },
+        )
+    }
+
     /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess,
     /// atomically invalidates its generation so no stale results are accepted, and immediately drops
     /// any superseded pending job closure. Strictly non-blocking on the UI thread (zero `.join()`).
@@ -1409,6 +1532,19 @@ impl BackgroundWorker {
     }
 }
 
+fn design_table_identities_match_without_brep(
+    worker_id: &DesignTableRequestIdentity,
+    captured_id: &DesignTableRequestIdentity,
+) -> bool {
+    worker_id.doc_name == captured_id.doc_name
+        && worker_id.doc_content_hash == captured_id.doc_content_hash
+        && worker_id.csv_sha256 == captured_id.csv_sha256
+        && worker_id.delimiter_policy == captured_id.delimiter_policy
+        && worker_id.decimal_locale == captured_id.decimal_locale
+        && worker_id.replace_policy == captured_id.replace_policy
+        && worker_id.deflection_mm_bits == captured_id.deflection_mm_bits
+}
+
 #[cfg(test)]
 pub(crate) struct MotionJobTestGate {
     entered_tx: Sender<()>,
@@ -1443,6 +1579,51 @@ impl MotionJobTestGate {
 
 #[cfg(test)]
 impl MotionJobTestGateHandle {
+    pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        self.entered_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct DesignTableJobTestGate {
+    entered_tx: Sender<()>,
+    release_rx: Receiver<()>,
+    before_compute: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct DesignTableJobTestGateHandle {
+    entered_rx: Receiver<()>,
+    release_tx: Option<Sender<()>>,
+}
+
+#[cfg(test)]
+impl DesignTableJobTestGate {
+    pub(crate) fn pair(before_compute: bool) -> (Self, DesignTableJobTestGateHandle) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Self {
+                entered_tx,
+                release_rx,
+                before_compute,
+            },
+            DesignTableJobTestGateHandle {
+                entered_rx,
+                release_tx: Some(release_tx),
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+impl DesignTableJobTestGateHandle {
     pub(crate) fn wait_entered(&self, timeout: std::time::Duration) -> bool {
         self.entered_rx.recv_timeout(timeout).is_ok()
     }
@@ -2800,6 +2981,130 @@ mod tests {
             delta_wait_ms,
             cancel_ui_ms,
             unwind_under_contention_ms
+        );
+    }
+
+    #[test]
+    fn worker_stamps_design_table_validation_and_deterministic_barrier_race_and_cancel() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let opts = DesignTableValidationOptions {
+            deflection_mm: 0.35,
+            ..DesignTableValidationOptions::default()
+        };
+        let csv_a = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_Bad,110,18,Unobtainium
+";
+        let csv_b = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_Std,110,18,42CrMo4
+DN140_Heavy,140,24,Aluminum6061
+";
+        let id_a = DesignTableRequestIdentity::compute(&doc, Some(solid), csv_a, &opts);
+        let id_b = DesignTableRequestIdentity::compute(&doc, Some(solid), csv_b, &opts);
+        assert_ne!(id_a.combined_sha256, id_b.combined_sha256);
+
+        let mut worker = BackgroundWorker::default();
+        let live_counter = Arc::clone(&worker.live_threads);
+
+        // 1. Hold Job A deterministically at post-compute barrier -> cancel -> release -> A never delivered
+        let (gate_a, mut handle_a) = DesignTableJobTestGate::pair(false);
+        worker
+            .submit_design_table_validation_with_test_gate(
+                doc.clone(),
+                501,
+                id_a.clone(),
+                csv_a.to_string(),
+                opts.clone(),
+                gate_a,
+            )
+            .expect("submit barrier design table job A");
+        assert!(worker.is_busy());
+        assert!(
+            handle_a.wait_entered(std::time::Duration::from_secs(120)),
+            "Job A must deterministically reach post-compute barrier"
+        );
+        worker.cancel_current();
+        assert!(!worker.is_busy());
+        handle_a.release();
+        assert!(
+            worker.poll_result().is_none(),
+            "cancelled barrier-held Job A must NEVER be delivered"
+        );
+
+        // 2. Hold Job A2 at pre-compute barrier -> cancel & supersede with Job B -> release A2 -> ONLY B delivered!
+        let (gate_a2, mut handle_a2) = DesignTableJobTestGate::pair(true);
+        worker
+            .submit_design_table_validation_with_test_gate(
+                doc.clone(),
+                502,
+                id_a,
+                csv_a.to_string(),
+                opts.clone(),
+                gate_a2,
+            )
+            .expect("submit barrier design table job A2");
+        assert!(
+            handle_a2.wait_entered(std::time::Duration::from_secs(60)),
+            "Job A2 must deterministically reach pre-compute barrier"
+        );
+        worker.cancel_current();
+        let t_sub = std::time::Instant::now();
+        worker
+            .submit_design_table_validation(doc.clone(), 503, id_b.clone(), csv_b.to_string(), opts)
+            .expect("submit winning design table job B");
+        assert!(
+            t_sub.elapsed() < std::time::Duration::from_millis(50),
+            "submit_design_table_validation must remain non-blocking, took {:?}",
+            t_sub.elapsed()
+        );
+        handle_a2.release();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(res) = worker.poll_result() {
+                got = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match got {
+            Some(BackgroundResult::DesignTableValidation {
+                doc_name,
+                job_generation,
+                captured_identity,
+                batch,
+            }) => {
+                assert_eq!(doc_name, doc.name);
+                assert_eq!(job_generation, 503);
+                assert_eq!(captured_identity, id_b);
+                assert_eq!(batch.request_identity, id_b);
+                assert!(batch.all_valid);
+                assert!(!batch.cancelled);
+                assert_eq!(batch.row_reports.len(), 2);
+                assert!(batch.staged_doc.is_some());
+            }
+            Some(BackgroundResult::WorkerAborted { label }) => {
+                panic!("Job B unexpectedly returned WorkerAborted({label})");
+            }
+            None => {
+                panic!(
+                    "Job B timed out after 180s (is_busy={}, active_threads={})",
+                    worker.is_busy(),
+                    worker.active_thread_count()
+                );
+            }
+            _ => panic!("expected stamped BackgroundResult::DesignTableValidation for Job B"),
+        }
+
+        drop(worker);
+        assert_eq!(
+            live_counter.load(Ordering::Acquire),
+            0,
+            "all design table worker threads must exit cleanly on Drop"
         );
     }
 }

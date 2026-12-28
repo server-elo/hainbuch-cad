@@ -18,6 +18,10 @@ use crate::ui::theme::{
 use crate::ui::{LeftManagerTab, PanelVisibility};
 use crate::viewport::{SectionViewManager, SelectionEngine};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use hainbuch_core::design_table::{
+    DesignTableDiagnosticSeverity, DesignTableReplacePolicy, DesignTableRequestIdentity,
+    StagedDesignTableBatch,
+};
 use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
 use hainbuch_core::metrology::{
     compute_tolerance_stackup, inspect_brep_metrology_adaptive, iso2768_angular_limit_deg,
@@ -31,22 +35,204 @@ use hainbuch_core::PartConfiguration;
 /// All 12 supported ISO-GPS GD&T symbols in canonical display order.
 pub const ALL_GDT_SYMBOLS: [GdtSymbol; 12] = GdtSymbol::ALL;
 
-/// Inline UI state for the ConfigurationManager tab.
-#[derive(Debug, Clone, Default)]
-pub struct ConfigManagerState {
-    pub new_config_name: String,
+/// Persistent UI state for non-blocking Design-Table (CSV) staging, validation preview,
+/// Frame-0 freshness invalidation, and explicit replace confirmation.
+#[derive(Default)]
+pub struct DesignTableUiState {
+    pub source_label: Option<String>,
+    pub staged_batch: Option<StagedDesignTableBatch>,
+    pub captured_identity: Option<DesignTableRequestIdentity>,
+    pub stale_reasons: Vec<String>,
+    pub validation_running: bool,
+    pub job_generation: u64,
+    pub confirm_replace_existing: bool,
+    pub last_error: Option<String>,
+    pub last_discarded_notice: Option<String>,
 }
 
-/// Actions emitted by the ConfigurationManager tab.
+impl std::fmt::Debug for DesignTableUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesignTableUiState")
+            .field("source_label", &self.source_label)
+            .field(
+                "staged_batch_rows",
+                &self.staged_batch.as_ref().map(|b| b.row_reports.len()),
+            )
+            .field(
+                "staged_batch_all_valid",
+                &self.staged_batch.as_ref().map(|b| b.all_valid),
+            )
+            .field("captured_identity", &self.captured_identity)
+            .field("stale_reasons", &self.stale_reasons)
+            .field("validation_running", &self.validation_running)
+            .field("job_generation", &self.job_generation)
+            .field("confirm_replace_existing", &self.confirm_replace_existing)
+            .field("last_error", &self.last_error)
+            .field("last_discarded_notice", &self.last_discarded_notice)
+            .finish()
+    }
+}
+
+impl DesignTableUiState {
+    /// Returns `true` when the currently staged or in-flight Design Table has drifted from live
+    /// document or B-Rep state.
+    pub fn is_stale(&self) -> bool {
+        !self.stale_reasons.is_empty()
+    }
+
+    /// Advances the monotonic validation generation counter and clears the running flag.
+    pub fn bump_generation(&mut self) -> u64 {
+        self.job_generation = self.job_generation.wrapping_add(1);
+        self.validation_running = false;
+        self.job_generation
+    }
+
+    /// Marks the start of a new non-blocking Design Table validation job and returns its monotonic
+    /// generation token. Always resets explicit replacement confirmation so prior consent can never
+    /// leak across imports.
+    pub fn begin_validation(
+        &mut self,
+        source_label: impl Into<String>,
+        identity: DesignTableRequestIdentity,
+    ) -> u64 {
+        self.job_generation = self.job_generation.wrapping_add(1);
+        self.source_label = Some(source_label.into());
+        self.staged_batch = None;
+        self.captured_identity = Some(identity);
+        self.stale_reasons.clear();
+        self.validation_running = true;
+        self.confirm_replace_existing = false;
+        self.last_error = None;
+        self.last_discarded_notice = None;
+        self.job_generation
+    }
+
+    /// Installs a verified async validation batch for preview, resetting `confirm_replace_existing`
+    /// so every replacement requires fresh explicit user confirmation.
+    pub fn install_staged_batch(
+        &mut self,
+        source_label: Option<String>,
+        identity: DesignTableRequestIdentity,
+        batch: StagedDesignTableBatch,
+    ) {
+        self.validation_running = false;
+        if let Some(lbl) = source_label {
+            self.source_label = Some(lbl);
+        }
+        self.captured_identity = Some(identity);
+        self.staged_batch = Some(batch);
+        self.stale_reasons.clear();
+        self.confirm_replace_existing = false;
+        self.last_error = None;
+        self.last_discarded_notice = None;
+    }
+
+    /// Records a cancellation notice and stops the running state without mutating the CAD document.
+    pub fn mark_cancelled(&mut self, notice: impl Into<String>) {
+        self.job_generation = self.job_generation.wrapping_add(1);
+        self.validation_running = false;
+        self.last_discarded_notice = Some(notice.into());
+    }
+
+    /// Discards any staged preview and errors with ZERO document mutation.
+    pub fn discard_preview(&mut self) {
+        self.source_label = None;
+        self.staged_batch = None;
+        self.captured_identity = None;
+        self.stale_reasons.clear();
+        self.validation_running = false;
+        self.confirm_replace_existing = false;
+        self.last_error = None;
+        self.last_discarded_notice = None;
+    }
+
+    /// Pre-render Frame-0 freshness check against live `(doc, solid)`.
+    ///
+    /// Returns `true` when the staged or in-flight preview is stale (drift detected).
+    pub fn sync_freshness(
+        &mut self,
+        doc: &hainbuch_core::PartDocument,
+        solid: Option<&hainbuch_kernel::BrepSolid>,
+    ) -> bool {
+        let reference = self
+            .staged_batch
+            .as_ref()
+            .map(|b| &b.request_identity)
+            .or(self.captured_identity.as_ref());
+        let Some(captured) = reference else {
+            self.stale_reasons.clear();
+            return false;
+        };
+        let mut reasons = captured.live_diff_reasons_de(doc, solid);
+        if let (Some(batch), Some(cap)) =
+            (self.staged_batch.as_ref(), self.captured_identity.as_ref())
+        {
+            if batch.request_identity != *cap {
+                for r in cap.diff_reasons_de(&batch.request_identity) {
+                    if !reasons.contains(&r) {
+                        reasons.push(r);
+                    }
+                }
+            }
+        }
+        self.stale_reasons = reasons;
+        !self.stale_reasons.is_empty()
+    }
+
+    /// Fail-closed gate determining whether `"Gueltige Tabelle atomar uebernehmen (1 Undo)"` is
+    /// permitted right now.
+    pub fn can_commit(&self) -> Result<(), String> {
+        if self.validation_running {
+            return Err("Design-Tabellen-Validierung laeuft noch.".to_string());
+        }
+        let Some(ref batch) = self.staged_batch else {
+            return Err("Keine gepruefte Design-Tabelle geladen.".to_string());
+        };
+        if !self.stale_reasons.is_empty() {
+            return Err(format!(
+                "Vorschau ist veraltet (STALE): {}",
+                self.stale_reasons.join("; ")
+            ));
+        }
+        if batch.cancelled {
+            return Err("Design-Tabellen-Validierung wurde abgebrochen.".to_string());
+        }
+        if !batch.all_valid {
+            return Err(format!(
+                "Design-Tabelle enthaelt {} Fehler und kann nicht uebernommen werden.",
+                batch.error_count().max(1)
+            ));
+        }
+        if batch.requires_replace_confirmation() && !self.confirm_replace_existing {
+            return Err(format!(
+                "Ersetzen bestehender Konfigurationen ({}) muss explizit bestaetigt werden.",
+                batch.existing_conflicts.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Inline UI state for the ConfigurationManager tab.
+#[derive(Debug, Default)]
+pub struct ConfigManagerState {
+    pub new_config_name: String,
+    pub design_table: DesignTableUiState,
+}
+
+/// Actions emitted by the ConfigurationManager tab (all mutations and I/O routed through `app.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigManagerAction {
     None,
-    Activated(String),
-    Created(String),
-    Duplicated(String),
-    Deleted(String),
-    ExportCsv,
-    ImportCsv,
+    RequestActivate(String),
+    RequestDuplicate(String),
+    RequestDelete(String),
+    RequestSaveNew(Option<String>),
+    RequestExportCsv,
+    RequestImportCsv,
+    CancelDesignTableValidation,
+    ConfirmCommitDesignTable,
+    DiscardDesignTablePreview,
 }
 
 /// Single GD&T Form-/Lagetoleranz annotation attached to a part or face in DimXpert.
@@ -468,19 +654,25 @@ pub fn effective_left_tab(requested: LeftManagerTab, pending_cmd_active: bool) -
     }
 }
 
-/// Generates a unique duplicate name for a configuration.
+/// Generates a unique duplicate name for a configuration (case-insensitive collision check).
 pub fn next_duplicate_config_name(base: &str, existing: &[PartConfiguration]) -> String {
     let candidate = format!("{base} (Kopie)");
-    if !existing.iter().any(|c| c.name == candidate) {
+    if !existing
+        .iter()
+        .any(|c| c.name.trim().eq_ignore_ascii_case(candidate.trim()))
+    {
         return candidate;
     }
-    for n in 2..=999 {
+    for n in 2usize..=existing.len().saturating_add(3) {
         let numbered = format!("{base} (Kopie {n})");
-        if !existing.iter().any(|c| c.name == numbered) {
+        if !existing
+            .iter()
+            .any(|c| c.name.trim().eq_ignore_ascii_case(numbered.trim()))
+        {
             return numbered;
         }
     }
-    format!("{base}_copy")
+    hainbuch_core::design_table::next_unique_configuration_name(existing, &format!("{base} Kopie"))
 }
 
 /// Renders the unified Hainbuch CAD left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
@@ -728,11 +920,20 @@ pub fn draw_left_manager_panel(
 }
 
 /// Tab 3: Dedicated Hainbuch CAD ConfigurationManager.
+///
+/// Read-only with respect to `DocumentController`: emits [`ConfigManagerAction`] intents so
+/// `HainbuchCadApp` executes off-live B-Rep staging, Cycle 13 safe CSV I/O, and cross-workspace
+/// staleness synchronization through one authoritative path.
 pub fn draw_configuration_manager_contents(
     ui: &mut egui::Ui,
-    ctrl: &mut DocumentController,
+    ctrl: &DocumentController,
     state: &mut ConfigManagerState,
 ) -> ConfigManagerAction {
+    // Frame-0 freshness check BEFORE rendering any status banner, preview table, or commit button!
+    state
+        .design_table
+        .sync_freshness(&ctrl.doc, ctrl.solid.as_ref());
+
     let mut action = ConfigManagerAction::None;
 
     ui.horizontal(|ui| {
@@ -751,18 +952,26 @@ pub fn draw_configuration_manager_contents(
             );
         });
     });
-    ui.label(
-        RichText::new(format!(
-            "Bauteil: {} | Aktiv: {}",
-            ctrl.doc.name,
-            ctrl.doc
-                .active_configuration
-                .as_deref()
-                .unwrap_or("Standard")
-        ))
-        .small()
-        .color(CAD_MUTED),
-    );
+
+    let active_cfg_opt = ctrl.doc.active_configuration.as_deref();
+    let active_display = active_cfg_opt.unwrap_or("(Keine / Basis)");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Bauteil: {} |", ctrl.doc.name))
+                .small()
+                .color(CAD_MUTED),
+        );
+        ui.label(
+            RichText::new(format!("Aktiv: {active_display}"))
+                .small()
+                .strong()
+                .color(if active_cfg_opt.is_some() {
+                    HAINBUCH_RED
+                } else {
+                    CAD_MUTED
+                }),
+        );
+    });
     ui.add_space(4.0);
 
     // Inline "Neue Konfiguration erstellen"
@@ -781,16 +990,12 @@ pub fn draw_configuration_manager_contents(
         let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if ui.button("Erstellen").clicked() || enter_pressed {
             let trimmed = state.new_config_name.trim().to_string();
-            let cfg_name = if trimmed.is_empty() {
-                format!("Konfig {}", ctrl.doc.configurations.len() + 1)
-            } else {
-                trimmed
-            };
-            ctrl.push_undo_labeled("Konfiguration erstellen");
-            ctrl.doc.save_configuration(cfg_name.clone());
-            ctrl.dirty = true;
             state.new_config_name.clear();
-            action = ConfigManagerAction::Created(cfg_name);
+            action = ConfigManagerAction::RequestSaveNew(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            });
         }
     });
 
@@ -799,30 +1004,34 @@ pub fn draw_configuration_manager_contents(
     ui.horizontal(|ui| {
         if ui
             .small_button("CSV-Tabelle exportieren")
-            .on_hover_text("Konfigurationstabelle (Design Table) als CSV speichern")
+            .on_hover_text("Konfigurationstabelle (Design Table) atomar als CSV speichern")
             .clicked()
         {
-            action = ConfigManagerAction::ExportCsv;
+            action = ConfigManagerAction::RequestExportCsv;
         }
         if ui
             .small_button("CSV-Tabelle importieren")
-            .on_hover_text("Konfigurationen & Parameter aus CSV laden")
+            .on_hover_text("Konfigurationen & Parameter aus CSV off-live pruefen und importieren")
             .clicked()
         {
-            action = ConfigManagerAction::ImportCsv;
+            action = ConfigManagerAction::RequestImportCsv;
         }
     });
     ui.separator();
 
-    // Deferred operations on configurations list
+    // Deferred action intents from configurations list
     let mut activate_name: Option<String> = None;
     let mut duplicate_name: Option<String> = None;
     let mut delete_name: Option<String> = None;
+    let mut save_standard_requested = false;
 
     egui::ScrollArea::vertical()
         .id_salt("sw_config_manager_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Design Table Preview & Off-Live Validation Section
+            draw_design_table_preview_section(ui, &mut state.design_table, &mut action);
+
             if ctrl.doc.configurations.is_empty() {
                 Frame::group(ui.style())
                     .fill(SW_SURFACE_WHITE)
@@ -839,14 +1048,8 @@ pub fn draw_configuration_manager_contents(
                             .small()
                             .color(CAD_MUTED),
                         );
-                        if ui
-                            .small_button("+ 'Standard' speichern")
-                            .clicked()
-                        {
-                            ctrl.push_undo_labeled("Konfiguration Standard speichern");
-                            ctrl.doc.save_configuration("Standard");
-                            ctrl.dirty = true;
-                            action = ConfigManagerAction::Created("Standard".to_string());
+                        if ui.small_button("+ 'Standard' speichern").clicked() {
+                            save_standard_requested = true;
                         }
                     });
             } else {
@@ -879,7 +1082,9 @@ pub fn draw_configuration_manager_contents(
                                 };
                                 if ui
                                     .selectable_label(is_active, name_txt)
-                                    .on_hover_text("Klicken zum Aktivieren dieser Konfiguration")
+                                    .on_hover_text(
+                                        "Klicken zum gestagedten Aktivieren dieser Konfiguration",
+                                    )
                                     .clicked()
                                     && !is_active
                                 {
@@ -962,7 +1167,12 @@ pub fn draw_configuration_manager_contents(
                     pairs.sort_by(|a, b| a.0.cmp(b.0));
                     for (k, v) in pairs {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{k} =")).small().strong().color(CAD_BLUE));
+                            ui.label(
+                                RichText::new(format!("{k} ="))
+                                    .small()
+                                    .strong()
+                                    .color(CAD_BLUE),
+                            );
                             ui.label(RichText::new(v).small().color(CAD_NAVY));
                         });
                     }
@@ -998,35 +1208,386 @@ pub fn draw_configuration_manager_contents(
             }
         });
 
-    // Apply deferred configuration mutations with full Undo support
-    if let Some(cname) = activate_name {
-        if ctrl.activate_configuration_with_undo(&cname) {
-            ctrl.rebuild();
-            action = ConfigManagerAction::Activated(cname);
-        }
-    } else if let Some(src_name) = duplicate_name {
-        if let Some(src_cfg) = ctrl
-            .doc
-            .configurations
-            .iter()
-            .find(|c| c.name == src_name)
-            .cloned()
-        {
-            let copy_name = next_duplicate_config_name(&src_name, &ctrl.doc.configurations);
-            ctrl.push_undo_labeled("Konfiguration duplizieren");
-            let mut cloned = src_cfg;
-            cloned.name = copy_name.clone();
-            ctrl.doc.configurations.push(cloned);
-            ctrl.dirty = true;
-            action = ConfigManagerAction::Duplicated(copy_name);
-        }
-    } else if let Some(del_name) = delete_name {
-        if ctrl.delete_configuration_with_undo(&del_name) {
-            action = ConfigManagerAction::Deleted(del_name);
+    // Emit deferred configuration intents (ZERO direct mutation inside UI!)
+    if matches!(action, ConfigManagerAction::None) {
+        if save_standard_requested {
+            action = ConfigManagerAction::RequestSaveNew(Some("Standard".to_string()));
+        } else if let Some(cname) = activate_name {
+            action = ConfigManagerAction::RequestActivate(cname);
+        } else if let Some(src_name) = duplicate_name {
+            action = ConfigManagerAction::RequestDuplicate(src_name);
+        } else if let Some(del_name) = delete_name {
+            action = ConfigManagerAction::RequestDelete(del_name);
         }
     }
 
     action
+}
+
+fn draw_design_table_preview_section(
+    ui: &mut egui::Ui,
+    dt: &mut DesignTableUiState,
+    action: &mut ConfigManagerAction,
+) {
+    let show_section = dt.validation_running
+        || dt.staged_batch.is_some()
+        || dt.last_error.is_some()
+        || dt.last_discarded_notice.is_some();
+    if !show_section {
+        return;
+    }
+
+    let is_stale = dt.is_stale();
+    let frame_stroke = if is_stale || dt.last_error.is_some() {
+        Stroke::new(1.2_f32, HAINBUCH_RED)
+    } else if dt.validation_running {
+        Stroke::new(1.2_f32, CAD_BLUE)
+    } else if dt
+        .staged_batch
+        .as_ref()
+        .is_some_and(|b| b.all_valid && !b.cancelled)
+    {
+        Stroke::new(1.2_f32, CAD_GREEN)
+    } else {
+        Stroke::new(1.2_f32, CAD_AMBER)
+    };
+
+    Frame::NONE
+        .fill(SW_SURFACE_WHITE)
+        .stroke(frame_stroke)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Design-Tabelle (Vorschau & Pruefung)")
+                        .small()
+                        .strong()
+                        .color(CAD_NAVY),
+                );
+                if let Some(ref src) = dt.source_label {
+                    ui.label(RichText::new(format!("({src})")).small().color(CAD_MUTED));
+                }
+            });
+
+            if dt.validation_running {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Validierung laeuft... (Gen #{})", dt.job_generation))
+                            .small()
+                            .strong()
+                            .color(CAD_BLUE),
+                    );
+                    if ui
+                        .small_button(RichText::new("Validierung abbrechen").color(HAINBUCH_RED))
+                        .on_hover_text("Laufende Design-Tabellen-Pruefung abbrechen")
+                        .clicked()
+                    {
+                        *action = ConfigManagerAction::CancelDesignTableValidation;
+                    }
+                });
+            }
+
+            if let Some(ref err) = dt.last_error {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Fehler: {err}"))
+                        .small()
+                        .strong()
+                        .color(HAINBUCH_RED),
+                );
+            }
+
+            if let Some(ref notice) = dt.last_discarded_notice {
+                ui.add_space(2.0);
+                ui.label(RichText::new(notice).small().color(CAD_AMBER));
+            }
+
+            if is_stale {
+                ui.add_space(3.0);
+                Frame::NONE
+                    .fill(Color32::from_rgb(254, 240, 240))
+                    .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(5, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("VERALTET / STALE — NEUPRUEFUNG ERFORDERLICH")
+                                .small()
+                                .strong()
+                                .color(HAINBUCH_RED),
+                        );
+                        for reason in &dt.stale_reasons {
+                            ui.label(
+                                RichText::new(format!("- {reason}"))
+                                    .small()
+                                    .color(HAINBUCH_RED),
+                            );
+                        }
+                    });
+            }
+
+            if let Some(ref batch) = dt.staged_batch {
+                ui.add_space(3.0);
+                // Honest status banner (ZERO false green when stale, cancelled, or invalid!)
+                if is_stale {
+                    ui.label(
+                        RichText::new("Uebernahme wegen Modell-Drift gesperrt.")
+                            .small()
+                            .color(HAINBUCH_RED),
+                    );
+                } else if batch.cancelled {
+                    ui.label(
+                        RichText::new("ABGEBROCHEN — UEBERNAHME GESPERRT")
+                            .small()
+                            .strong()
+                            .color(CAD_AMBER),
+                    );
+                } else if !batch.all_valid {
+                    ui.label(
+                        RichText::new(format!(
+                            "FEHLER ({}) — UEBERNAHME GESPERRT",
+                            batch.error_count().max(1)
+                        ))
+                        .small()
+                        .strong()
+                        .color(HAINBUCH_RED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "GUELTIG — {} Konfig., {} Param. ({:.1} ms, {:.1} ms/Var.)",
+                            batch.staged_configs.len(),
+                            batch.parameters_mapped,
+                            batch.total_elapsed_ms,
+                            batch.per_variant_avg_ms
+                        ))
+                        .small()
+                        .strong()
+                        .color(CAD_GREEN),
+                    );
+                }
+
+                // Table-level diagnostics not already shown inside a per-row report
+                for diag in &batch.table_diagnostics {
+                    let dup_in_row = diag.row.is_some_and(|rnum| {
+                        batch.row_reports.iter().any(|rr| {
+                            rr.row_number == rnum
+                                && (rr.errors.contains(&diag.message_de)
+                                    || rr.warnings.contains(&diag.message_de))
+                        })
+                    });
+                    if dup_in_row {
+                        continue;
+                    }
+                    let col = match diag.severity {
+                        DesignTableDiagnosticSeverity::Error => HAINBUCH_RED,
+                        DesignTableDiagnosticSeverity::Warning => CAD_AMBER,
+                    };
+                    ui.label(RichText::new(&diag.message_de).small().color(col));
+                }
+
+                // Per-row preview table
+                if !batch.row_reports.is_empty() {
+                    ui.add_space(3.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("dt_preview_rows_hscroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("dt_preview_rows_grid")
+                                .striped(true)
+                                .spacing([6.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Zeile").small().strong().color(CAD_NAVY));
+                                    ui.label(
+                                        RichText::new("Konfiguration")
+                                            .small()
+                                            .strong()
+                                            .color(CAD_NAVY),
+                                    );
+                                    ui.label(RichText::new("Status").small().strong().color(CAD_NAVY));
+                                    ui.label(
+                                        RichText::new("Volumen / Masse / Diagnose")
+                                            .small()
+                                            .strong()
+                                            .color(CAD_NAVY),
+                                    );
+                                    ui.end_row();
+
+                                    for row in &batch.row_reports {
+                                        ui.label(
+                                            RichText::new(format!("{}", row.row_number))
+                                                .small()
+                                                .color(CAD_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            let display_name = if row.config_name.trim().is_empty() {
+                                                "(leer)"
+                                            } else {
+                                                row.config_name.as_str()
+                                            };
+                                            ui.label(
+                                                RichText::new(display_name)
+                                                    .small()
+                                                    .strong()
+                                                    .color(CAD_NAVY),
+                                            );
+                                            if row.replaces_existing {
+                                                ui.label(
+                                                    RichText::new("Ersetzt")
+                                                        .small()
+                                                        .strong()
+                                                        .color(CAD_AMBER),
+                                                );
+                                            }
+                                            if row.replaces_active {
+                                                ui.label(
+                                                    RichText::new("[Aktiv]")
+                                                        .small()
+                                                        .strong()
+                                                        .color(HAINBUCH_RED),
+                                                );
+                                            }
+                                        });
+
+                                        if row.valid {
+                                            ui.label(
+                                                RichText::new("OK").small().strong().color(
+                                                    if is_stale { CAD_MUTED } else { CAD_GREEN },
+                                                ),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("FEHLER")
+                                                    .small()
+                                                    .strong()
+                                                    .color(HAINBUCH_RED),
+                                            );
+                                        }
+
+                                        if row.valid {
+                                            let vol_txt = match row.volume_mm3 {
+                                                Some(v) if v.is_finite() => {
+                                                    format!("{:.2} cm³", v / 1000.0)
+                                                }
+                                                _ => "n/v".to_string(),
+                                            };
+                                            let mass_txt = match row.mass_grams {
+                                                Some(m) if m.is_finite() => format!("{m:.1} g"),
+                                                _ => "n/v".to_string(),
+                                            };
+                                            let detail = if row.warnings.is_empty() {
+                                                format!("{vol_txt} | {mass_txt}")
+                                            } else {
+                                                format!(
+                                                    "{vol_txt} | {mass_txt} | Warnung: {}",
+                                                    row.warnings.join("; ")
+                                                )
+                                            };
+                                            ui.label(RichText::new(detail).small().color(
+                                                if row.warnings.is_empty() {
+                                                    CAD_NAVY
+                                                } else {
+                                                    CAD_AMBER
+                                                },
+                                            ));
+                                        } else {
+                                            let err_txt = if row.errors.is_empty() {
+                                                "Validierung fehlgeschlagen".to_string()
+                                            } else {
+                                                row.errors.join(" | ")
+                                            };
+                                            ui.label(
+                                                RichText::new(err_txt).small().color(HAINBUCH_RED),
+                                            );
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+
+                // Explicit replace confirmation whenever existing configurations would be affected
+                let has_conflicts = !batch.existing_conflicts.is_empty();
+                let show_replace_checkbox = has_conflicts
+                    && !matches!(
+                        batch.request_identity.replace_policy,
+                        DesignTableReplacePolicy::RejectExisting
+                            | DesignTableReplacePolicy::AppendNewOnly
+                    );
+                let conflict_list = if has_conflicts {
+                    Some(batch.existing_conflicts.join(", "))
+                } else {
+                    None
+                };
+                let replaces_active_flag = batch.replaces_active_config;
+
+                if let Some(conflicts) = conflict_list {
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(255, 248, 232))
+                        .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(5, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Bestehende Konfigurationen betroffen: {conflicts}"
+                                ))
+                                .small()
+                                .strong()
+                                .color(CAD_AMBER),
+                            );
+                            if replaces_active_flag {
+                                ui.label(
+                                    RichText::new(
+                                        "Aktive Konfiguration wird ersetzt und neu aufgebaut.",
+                                    )
+                                    .small()
+                                    .color(HAINBUCH_RED),
+                                );
+                            }
+                            if show_replace_checkbox {
+                                ui.checkbox(
+                                    &mut dt.confirm_replace_existing,
+                                    "Bestehende Konfigurationen ersetzen bestaetigen",
+                                );
+                            }
+                        });
+                }
+            }
+
+            if dt.staged_batch.is_some() {
+                // Evaluate commit gate AFTER checkbox interaction so enabling takes effect on Frame 0!
+                let commit_gate = dt.can_commit();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let commit_btn = ui.add_enabled(
+                        commit_gate.is_ok(),
+                        egui::Button::new("Gueltige Tabelle atomar uebernehmen (1 Undo)").small(),
+                    );
+                    let commit_btn = match &commit_gate {
+                        Ok(()) => commit_btn.on_hover_text(
+                            "Uebernimmt alle geprueften Konfigurationen atomar als genau 1 Undo-Schritt",
+                        ),
+                        Err(reason) => commit_btn.on_disabled_hover_text(reason),
+                    };
+                    if commit_btn.clicked() {
+                        *action = ConfigManagerAction::ConfirmCommitDesignTable;
+                    }
+                    if ui
+                        .small_button("Vorschau verwerfen")
+                        .on_hover_text(
+                            "Verwirft die Design-Tabellen-Vorschau ohne Aenderung am Bauteil (0 Undo)",
+                        )
+                        .clicked()
+                    {
+                        *action = ConfigManagerAction::DiscardDesignTablePreview;
+                    }
+                });
+            }
+        });
+    ui.add_space(6.0);
 }
 
 /// Tab 4: Dedicated Hainbuch CAD DimXpert / ISO Toleranz-Manager.
@@ -2281,5 +2842,366 @@ mod tests {
                 &mut dimxpert,
             );
         });
+    }
+
+    fn collect_text_shapes(out: &egui::FullOutput) -> Vec<(String, egui::Rect, Option<Color32>)> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect, Option<Color32>)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let color = if ts.override_text_color.is_some() {
+                        ts.override_text_color
+                    } else {
+                        ts.galley.job.sections.first().map(|sec| sec.format.color)
+                    };
+                    let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+                    acc.push((ts.galley.text().to_string(), rect, color));
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        walk(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    fn test_raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1000.0, 1600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn click_raw_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut raw = test_raw_input();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn run_config_manager_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        ctrl: &DocumentController,
+        state: &mut ConfigManagerState,
+    ) -> (egui::FullOutput, ConfigManagerAction) {
+        let mut act = ConfigManagerAction::None;
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                act = draw_configuration_manager_contents(ui, ctrl, state);
+            });
+        });
+        (out, act)
+    }
+
+    #[test]
+    fn config_manager_design_table_preview_frame0_stale_blocking_and_replace_confirmation() {
+        use hainbuch_core::design_table::{
+            stage_design_table_csv_cancellable, DesignTableValidationOptions,
+        };
+
+        let mut base = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        base.save_configuration("DN110_Standard");
+        let mut ctrl = DocumentController::new(base);
+        let opts = DesignTableValidationOptions::default();
+
+        // Stage CSV replacing existing active configuration + adding a new one
+        let csv = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_Standard,110,22,42CrMo4
+DN140_Heavy,140,26,Aluminum6061
+";
+        let batch =
+            stage_design_table_csv_cancellable(&ctrl.doc, ctrl.solid.as_ref(), csv, &opts, None);
+        assert!(batch.all_valid);
+        assert!(batch.requires_replace_confirmation());
+
+        let mut cfg_state = ConfigManagerState::default();
+        let captured_id = batch.request_identity.clone();
+        cfg_state.design_table.install_staged_batch(
+            Some("flange_family.csv".to_string()),
+            captured_id,
+            batch,
+        );
+
+        let ctx = egui::Context::default();
+        // Frame 1: fresh batch renders active label, preview table, Ersetzt badge, checkbox, and disabled commit button
+        let (out1, act1) = run_config_manager_frame(&ctx, test_raw_input(), &ctrl, &mut cfg_state);
+        assert_eq!(act1, ConfigManagerAction::None);
+        assert!(!cfg_state.design_table.is_stale());
+        assert!(
+            cfg_state.design_table.can_commit().is_err(),
+            "commit must stay blocked until explicit replacement checkbox is ticked"
+        );
+        let texts1 = collect_text_shapes(&out1);
+        assert!(
+            texts1
+                .iter()
+                .any(|(t, _, _)| t.contains("Aktiv: DN110_Standard")),
+            "active configuration display must be clear and unambiguous"
+        );
+        assert!(texts1.iter().any(|(t, _, _)| t.contains("DN140_Heavy")));
+        assert!(texts1.iter().any(|(t, _, _)| t.contains("Ersetzt")));
+        assert!(texts1.iter().any(|(t, _, _)| t.contains("GUELTIG")));
+        let commit_rect = texts1
+            .iter()
+            .find(|(t, _, _)| t.contains("Gueltige Tabelle atomar uebernehmen (1 Undo)"))
+            .expect("commit button must render")
+            .1;
+        let checkbox_rect = texts1
+            .iter()
+            .find(|(t, _, _)| t.contains("Bestehende Konfigurationen ersetzen bestaetigen"))
+            .expect("replace confirmation checkbox must render")
+            .1;
+
+        // Frame 2: clicking disabled commit button BEFORE confirming replacement emits None (0 mutation!)
+        let (_, act2) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(commit_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(act2, ConfigManagerAction::None);
+
+        // Frame 3: click explicit replacement confirmation checkbox -> confirm_replace_existing flips true
+        let (out3, _) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(checkbox_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert!(cfg_state.design_table.confirm_replace_existing);
+        assert!(cfg_state.design_table.can_commit().is_ok());
+        let commit_rect_ready = collect_text_shapes(&out3)
+            .into_iter()
+            .find(|(t, _, _)| t.contains("Gueltige Tabelle atomar uebernehmen (1 Undo)"))
+            .expect("enabled commit button must render on same frame after confirmation")
+            .1;
+
+        // Frame 4: clicking commit button NOW emits ConfirmCommitDesignTable (without mutating ctrl!)
+        let doc_hash_before = hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc);
+        let (_, act4) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(commit_rect_ready.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(act4, ConfigManagerAction::ConfirmCommitDesignTable);
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc),
+            doc_hash_before,
+            "UI must never directly mutate live document"
+        );
+
+        // Frame 5 (Frame-0 STALE test): mutate live parameter -> VERY NEXT SINGLE FRAME flips STALE,
+        // paints ZERO green GUELTIG banner, and disables commit button even though checkbox was ticked!
+        ctrl.doc.set_parameter("Flansch_H", "20", "mm", "Live edit");
+        let (out5, act5) = run_config_manager_frame(&ctx, test_raw_input(), &ctrl, &mut cfg_state);
+        assert_eq!(act5, ConfigManagerAction::None);
+        assert!(
+            cfg_state.design_table.is_stale(),
+            "staged preview must flip STALE on Frame 0 after live document edit"
+        );
+        assert!(cfg_state.design_table.can_commit().is_err());
+        let texts5 = collect_text_shapes(&out5);
+        assert!(
+            texts5
+                .iter()
+                .any(|(t, _, _)| t.contains("VERALTET / STALE")),
+            "Frame-0 STALE banner must appear immediately"
+        );
+        assert!(
+            !texts5.iter().any(|(t, _, _)| t.contains("GUELTIG —")),
+            "stale preview must never show green GUELTIG banner"
+        );
+
+        // Clicking commit button while STALE must remain blocked
+        let stale_commit_rect = texts5
+            .iter()
+            .find(|(t, _, _)| t.contains("Gueltige Tabelle atomar uebernehmen (1 Undo)"))
+            .expect("commit button visible")
+            .1;
+        let (_, act6) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(stale_commit_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(act6, ConfigManagerAction::None);
+
+        // Clicking "Vorschau verwerfen" emits DiscardDesignTablePreview with 0 mutation
+        let discard_rect = texts5
+            .iter()
+            .find(|(t, _, _)| t.contains("Vorschau verwerfen"))
+            .expect("discard button visible")
+            .1;
+        let (_, act7) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(discard_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(act7, ConfigManagerAction::DiscardDesignTablePreview);
+    }
+
+    #[test]
+    fn config_manager_emits_cancel_during_running_validation_and_intent_only_card_actions() {
+        use hainbuch_core::design_table::{
+            DesignTableRequestIdentity, DesignTableValidationOptions,
+        };
+
+        let mut base = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        base.save_configuration("Std_A");
+        base.save_configuration("Var_B");
+        assert!(base.activate_configuration("Std_A"));
+        let ctrl = DocumentController::new(base);
+        let ctx = egui::Context::default();
+
+        let mut cfg_state = ConfigManagerState::default();
+        let req_id = DesignTableRequestIdentity::compute(
+            &ctrl.doc,
+            ctrl.solid.as_ref(),
+            "ConfigName,Flansch_H\nX,20\n",
+            &DesignTableValidationOptions::default(),
+        );
+        let gen = cfg_state
+            .design_table
+            .begin_validation("running.csv", req_id);
+        assert_eq!(gen, 1);
+        assert!(cfg_state.design_table.validation_running);
+        assert!(cfg_state.design_table.can_commit().is_err());
+
+        // Running frame renders badge + cancel button
+        let (out1, _) = run_config_manager_frame(&ctx, test_raw_input(), &ctrl, &mut cfg_state);
+        let texts1 = collect_text_shapes(&out1);
+        assert!(texts1
+            .iter()
+            .any(|(t, _, _)| t.contains("Validierung laeuft... (Gen #1)")));
+        let cancel_rect = texts1
+            .iter()
+            .find(|(t, _, _)| t.contains("Validierung abbrechen"))
+            .expect("cancel button must render while running")
+            .1;
+        let (_, cancel_act) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(cancel_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(cancel_act, ConfigManagerAction::CancelDesignTableValidation);
+
+        // Clicking inactive configuration card "Aktiv" emits RequestActivate (read-only ctrl!)
+        cfg_state.design_table.discard_preview();
+        let (out2, _) = run_config_manager_frame(&ctx, test_raw_input(), &ctrl, &mut cfg_state);
+        let texts2 = collect_text_shapes(&out2);
+        let activate_rect = texts2
+            .iter()
+            .find(|(t, _, _)| t == "Aktiv")
+            .expect("Aktiv button on inactive card")
+            .1;
+        let (_, req_act) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(activate_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(
+            req_act,
+            ConfigManagerAction::RequestActivate("Var_B".to_string())
+        );
+    }
+
+    #[test]
+    fn config_manager_renders_invalid_staged_batch_errors_and_blocks_commit() {
+        use hainbuch_core::design_table::{
+            stage_design_table_csv_cancellable, DesignTableValidationOptions,
+        };
+        use hainbuch_core::FeatureKind;
+
+        let mut base = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        let fillet_id = base
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+            .expect("flange fillet")
+            .id;
+        base.set_parameter("Verrundung_R", "1.0", "mm", "Fillet radius");
+        base.bind_parameter(fillet_id, "radius_mm", "Verrundung_R");
+        let ctrl = DocumentController::new(base);
+
+        // Mixed valid + broken positive fillet + unknown material CSV
+        let csv = "\
+ConfigName,Flansch_H,Verrundung_R,$MATERIAL
+OK_Row,20,1.0,42CrMo4
+Broken_Fillet,18,80.0,42CrMo4
+Bad_Mat,18,1.0,Unobtainium
+";
+        let batch = stage_design_table_csv_cancellable(
+            &ctrl.doc,
+            ctrl.solid.as_ref(),
+            csv,
+            &DesignTableValidationOptions::default(),
+            None,
+        );
+        assert!(!batch.all_valid);
+        assert!(batch.error_count() >= 2);
+
+        let mut cfg_state = ConfigManagerState::default();
+        let id = batch.request_identity.clone();
+        cfg_state.design_table.install_staged_batch(
+            Some("mixed_errors.csv".to_string()),
+            id,
+            batch,
+        );
+        assert!(cfg_state.design_table.can_commit().is_err());
+
+        let ctx = egui::Context::default();
+        let (out1, act1) = run_config_manager_frame(&ctx, test_raw_input(), &ctrl, &mut cfg_state);
+        assert_eq!(act1, ConfigManagerAction::None);
+        let texts = collect_text_shapes(&out1);
+        assert!(texts
+            .iter()
+            .any(|(t, _, _)| t.contains("Aktiv: (Keine / Basis)")));
+        assert!(texts
+            .iter()
+            .any(|(t, _, _)| t.contains("UEBERNAHME GESPERRT")));
+        assert!(!texts.iter().any(|(t, _, _)| t.contains("GUELTIG —")));
+        assert!(texts.iter().any(|(t, _, _)| t == "OK"));
+        assert!(texts.iter().any(|(t, _, _)| t == "FEHLER"));
+        assert!(texts.iter().any(|(t, _, _)| t.contains("Unobtainium")));
+
+        // Clicking disabled commit button must emit None
+        let commit_rect = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("Gueltige Tabelle atomar uebernehmen (1 Undo)"))
+            .expect("disabled commit button renders")
+            .1;
+        let (_, act2) = run_config_manager_frame(
+            &ctx,
+            click_raw_input(commit_rect.center()),
+            &ctrl,
+            &mut cfg_state,
+        );
+        assert_eq!(act2, ConfigManagerAction::None);
     }
 }

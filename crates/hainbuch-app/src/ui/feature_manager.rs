@@ -44,6 +44,10 @@ pub enum FeatureTreeAction {
     EditSketchPlane(FeatureId),
     SelectBody,
     SelectFace(u32),
+    ActivateConfiguration(String),
+    SaveNewConfiguration,
+    ExportConfigCsv,
+    ImportConfigCsv,
     Toast(String),
 }
 
@@ -277,14 +281,14 @@ pub fn draw_feature_manager_contents(
         .color(CAD_MUTED),
     );
 
-    // Configurations selector
+    // Configurations selector (all mutations and CSV I/O routed through authoritative app.rs path)
     ui.horizontal(|ui| {
         ui.label(RichText::new("Konfig:").small().strong().color(CAD_NAVY));
         let active_label = ctrl
             .doc
             .active_configuration
-            .clone()
-            .unwrap_or_else(|| "Standard".to_string());
+            .as_deref()
+            .unwrap_or("(Keine / Basis)");
         let cfg_names: Vec<String> = ctrl
             .doc
             .configurations
@@ -293,32 +297,33 @@ pub fn draw_feature_manager_contents(
             .collect();
         let mut chosen: Option<String> = None;
         egui::ComboBox::from_id_salt("cfg_combo_v4")
-            .selected_text(&active_label)
+            .selected_text(active_label)
             .width(122.0)
             .show_ui(ui, |ui| {
-                for name in &cfg_names {
-                    let sel = ctrl.doc.active_configuration.as_deref() == Some(name);
-                    if ui.selectable_label(sel, name).clicked() {
-                        chosen = Some(name.clone());
+                if cfg_names.is_empty() {
+                    ui.label(
+                        RichText::new("(Keine Konfigurationen)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                } else {
+                    for name in &cfg_names {
+                        let sel = ctrl.doc.active_configuration.as_deref() == Some(name.as_str());
+                        if ui.selectable_label(sel, name).clicked() {
+                            chosen = Some(name.clone());
+                        }
                     }
                 }
             });
         if let Some(cname) = chosen {
-            if ctrl.activate_configuration_with_undo(&cname) {
-                ctrl.rebuild();
-                action = FeatureTreeAction::Toast(format!("Konfiguration '{cname}' aktiviert"));
-            }
+            action = FeatureTreeAction::ActivateConfiguration(cname);
         }
         if ui
             .small_button("+")
             .on_hover_text("Neue Konfiguration speichern")
             .clicked()
         {
-            ctrl.push_undo_labeled("Konfiguration speichern");
-            let next_n = ctrl.doc.configurations.len() + 1;
-            ctrl.doc.save_configuration(format!("Konfig {next_n}"));
-            action =
-                FeatureTreeAction::Toast(format!("Konfiguration 'Konfig {next_n}' gespeichert"));
+            action = FeatureTreeAction::SaveNewConfiguration;
         }
     });
     ui.horizontal(|ui| {
@@ -329,67 +334,16 @@ pub fn draw_feature_manager_contents(
             )
             .clicked()
         {
-            let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);
-            if let Some(p) = rfd::FileDialog::new()
-                .set_file_name(format!("{}_konfigurationen.csv", ctrl.doc.name))
-                .add_filter("CSV-Tabelle", &["csv"])
-                .save_file()
-            {
-                match std::fs::write(&p, csv) {
-                    Ok(()) => {
-                        action = FeatureTreeAction::Toast(format!(
-                            "CSV-Konfigurationstabelle exportiert: {}",
-                            p.display()
-                        ));
-                    }
-                    Err(e) => {
-                        action =
-                            FeatureTreeAction::Toast(format!("CSV-Export fehlgeschlagen: {e}"));
-                    }
-                }
-            }
+            action = FeatureTreeAction::ExportConfigCsv;
         }
         if ui
             .small_button("CSV importieren")
-            .on_hover_text("Konfigurationen & Parameter aus CSV-Tabelle importieren")
+            .on_hover_text(
+                "Konfigurationen & Parameter aus CSV-Tabelle off-live pruefen und importieren",
+            )
             .clicked()
         {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("CSV-Tabelle", &["csv"])
-                .pick_file()
-            {
-                match std::fs::read_to_string(&p) {
-                    Ok(csv_text) => {
-                        let pre_snap = ctrl.doc.clone();
-                        match hainbuch_core::design_table::import_configurations_csv(
-                            &mut ctrl.doc,
-                            &csv_text,
-                        ) {
-                            Ok(rep) => {
-                                ctrl.push_undo_snapshot_labeled(
-                                    pre_snap,
-                                    "CSV-Konfigurationstabelle importieren",
-                                );
-                                ctrl.rebuild();
-                                action = FeatureTreeAction::Toast(format!(
-                                    "CSV importiert: {} Konfig., {} Parameter",
-                                    rep.configs_imported, rep.parameters_mapped
-                                ));
-                            }
-                            Err(e) => {
-                                action = FeatureTreeAction::Toast(format!(
-                                    "CSV-Import fehlgeschlagen: {e}"
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        action = FeatureTreeAction::Toast(format!(
-                            "CSV konnte nicht gelesen werden: {e}"
-                        ));
-                    }
-                }
-            }
+            action = FeatureTreeAction::ImportConfigCsv;
         }
     });
 
@@ -1554,5 +1508,119 @@ mod tests {
 
         assert!(ctrl.undo_step());
         assert_eq!(ctrl.doc.rollback_count, None);
+    }
+
+    #[test]
+    fn feature_manager_config_controls_emit_actions_without_direct_io_or_doc_mutation() {
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn raw_screen() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 1200.0))),
+                ..Default::default()
+            }
+        }
+
+        fn click_at(pos: Pos2) -> egui::RawInput {
+            let mut raw = raw_screen();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let doc_hash_before = hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc);
+        let mut state = FeatureManagerState::default();
+        let ctx = egui::Context::default();
+
+        // Frame 1: layout & verify unambiguous active config label when active_configuration is None
+        let mut act1 = FeatureTreeAction::None;
+        let out1 = ctx.run(raw_screen(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                act1 = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(matches!(act1, FeatureTreeAction::None));
+        let texts = collect_texts(&out1);
+        assert!(texts.iter().any(|(t, _)| t.contains("(Keine / Basis)")));
+        let plus_rect = texts.iter().find(|(t, _)| t == "+").expect("+ button").1;
+        let export_rect = texts
+            .iter()
+            .find(|(t, _)| t == "CSV exportieren")
+            .expect("export button")
+            .1;
+        let import_rect = texts
+            .iter()
+            .find(|(t, _)| t == "CSV importieren")
+            .expect("import button")
+            .1;
+
+        // Clicking "+" emits SaveNewConfiguration without directly mutating doc or pushing Undo
+        let mut act_save = FeatureTreeAction::None;
+        let _ = ctx.run(click_at(plus_rect.center()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                act_save = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(matches!(act_save, FeatureTreeAction::SaveNewConfiguration));
+        assert!(!ctrl.undo.can_undo());
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc),
+            doc_hash_before
+        );
+
+        // Clicking "CSV exportieren" emits ExportConfigCsv (zero direct std::fs::write)
+        let mut act_exp = FeatureTreeAction::None;
+        let _ = ctx.run(click_at(export_rect.center()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                act_exp = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(matches!(act_exp, FeatureTreeAction::ExportConfigCsv));
+
+        // Clicking "CSV importieren" emits ImportConfigCsv (zero direct std::fs::read_to_string)
+        let mut act_imp = FeatureTreeAction::None;
+        let _ = ctx.run(click_at(import_rect.center()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                act_imp = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(matches!(act_imp, FeatureTreeAction::ImportConfigCsv));
+        assert!(!ctrl.undo.can_undo());
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ctrl.doc),
+            doc_hash_before
+        );
     }
 }
