@@ -353,6 +353,48 @@ mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct OcctGlobalMutexProfileFfi {
+        acquisitions: u64,
+        contended: u64,
+        cancelled_waits: u64,
+        total_wait_ns: u64,
+        cancelled_wait_ns: u64,
+        max_wait_ns: u64,
+        total_hold_ns: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OcctThreadMutexProfileFfi {
+        acquisitions: u64,
+        contended: u64,
+        cancelled_waits: u64,
+        total_wait_ns: u64,
+        cancelled_wait_ns: u64,
+        max_wait_ns: u64,
+        total_hold_ns: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OcctRetirementTelemetryFfi {
+        deferred_total: u64,
+        drained_total: u64,
+        inline_destroyed_total: u64,
+        backpressure_sync_total: u64,
+        pending_count: u64,
+        high_water_count: u64,
+        pending_bytes: u64,
+        high_water_bytes: u64,
+        max_slots: u64,
+        max_bytes: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OcctRetireCapsFfi {
+        max_slots: u64,
+        max_bytes: u64,
+    }
+
+    #[derive(Debug, Clone)]
     struct DeepHealFfiResult {
         before_faces: u32,
         after_faces: u32,
@@ -1124,6 +1166,13 @@ mod ffi {
         ) -> bool;
         fn get_occt_mutex_profile() -> OcctMutexProfileFfi;
         fn reset_occt_mutex_profile();
+        fn get_occt_global_mutex_profile() -> OcctGlobalMutexProfileFfi;
+        fn get_occt_thread_mutex_profile() -> OcctThreadMutexProfileFfi;
+        fn reset_occt_thread_mutex_profile();
+        fn get_occt_retirement_telemetry() -> OcctRetirementTelemetryFfi;
+        fn reset_occt_retirement_telemetry();
+        fn drain_retired_occt_resources() -> u64;
+        fn set_occt_retirement_caps_for_test(max_slots: u64, max_bytes: u64) -> OcctRetireCapsFfi;
         fn occt_version_string() -> String;
         fn new_occt_cancel_flag() -> UniquePtr<OcctCancelFlag>;
         fn set_occt_cancel_flag(flag: &OcctCancelFlag);
@@ -2211,13 +2260,76 @@ pub fn check_healing_geom_prerequisites(
     )
 }
 
-/// Contention profile of the global OCCT recursive kernel mutex (`OcctScopedLock`).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+/// Default maximum deferred OCCT handle slots in the preallocated retirement ring buffer.
+pub const DEFAULT_OCCT_RETIRE_MAX_SLOTS: u64 = 256;
+
+/// Default conservative maximum deferred OCCT memory budget (128 MiB) before synchronous backpressure.
+pub const DEFAULT_OCCT_RETIRE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Contention profile of the global OCCT fair reentrant kernel mutex (`OcctScopedLock`).
+///
+/// Backward-compatible 4-field summary: `contended`, `total_wait_ns`, and `max_wait_ns`
+/// include both completed and cancelled lock waits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcctMutexProfile {
     pub acquisitions: u64,
     pub contended: u64,
     pub total_wait_ns: u64,
     pub max_wait_ns: u64,
+}
+
+/// Detailed process-wide contention, cancellation-wait, and outermost hold profile of the
+/// global OCCT kernel mutex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcctGlobalMutexProfile {
+    pub acquisitions: u64,
+    pub contended: u64,
+    pub cancelled_waits: u64,
+    pub total_wait_ns: u64,
+    pub cancelled_wait_ns: u64,
+    pub max_wait_ns: u64,
+    pub total_hold_ns: u64,
+}
+
+/// Per-thread contention, cancellation-wait, and outermost hold profile of the OCCT kernel mutex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcctThreadMutexProfile {
+    pub acquisitions: u64,
+    pub contended: u64,
+    pub cancelled_waits: u64,
+    pub total_wait_ns: u64,
+    pub cancelled_wait_ns: u64,
+    pub max_wait_ns: u64,
+    pub total_hold_ns: u64,
+}
+
+/// Bounded deferred OCCT handle retirement telemetry (`ShapeHandle`, `ShapeBatchBuilder`,
+/// `AssemblyStepBuilder`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcctRetirementTelemetry {
+    pub deferred_total: u64,
+    pub drained_total: u64,
+    pub inline_destroyed_total: u64,
+    pub backpressure_sync_total: u64,
+    pub pending_count: u64,
+    pub high_water_count: u64,
+    pub pending_bytes: u64,
+    pub high_water_bytes: u64,
+    pub max_slots: u64,
+    pub max_bytes: u64,
+}
+
+/// RAII guard returned by [`set_occt_retirement_caps_for_test`] that restores the previous
+/// bounded retirement queue limits on drop (even during panic unwind).
+pub struct ScopedOcctRetireCapsGuard {
+    prev_slots: u64,
+    prev_bytes: u64,
+}
+
+impl Drop for ScopedOcctRetireCapsGuard {
+    fn drop(&mut self) {
+        let _ = ffi::set_occt_retirement_caps_for_test(self.prev_slots, self.prev_bytes);
+    }
 }
 
 /// Returns the live OpenCASCADE Technology (OCCT) kernel version string linked into this binary
@@ -2239,9 +2351,88 @@ pub fn occt_mutex_profile() -> OcctMutexProfile {
     }
 }
 
-/// Resets the cumulative OCCT kernel mutex contention counters (for targeted benchmarks/profiling).
+/// Resets the cumulative process-wide OCCT kernel mutex contention counters (for targeted benchmarks/profiling).
 pub fn reset_occt_mutex_profile() {
     ffi::reset_occt_mutex_profile();
+}
+
+/// Returns the detailed process-wide OCCT kernel mutex profile including cancelled waits and
+/// outermost hold time.
+pub fn occt_global_mutex_profile() -> OcctGlobalMutexProfile {
+    let p = ffi::get_occt_global_mutex_profile();
+    OcctGlobalMutexProfile {
+        acquisitions: p.acquisitions,
+        contended: p.contended,
+        cancelled_waits: p.cancelled_waits,
+        total_wait_ns: p.total_wait_ns,
+        cancelled_wait_ns: p.cancelled_wait_ns,
+        max_wait_ns: p.max_wait_ns,
+        total_hold_ns: p.total_hold_ns,
+    }
+}
+
+/// Returns the current OS thread's OCCT kernel mutex contention, cancelled-wait, and outermost
+/// hold profile since thread start (or since [`reset_occt_thread_mutex_profile`]).
+pub fn occt_thread_mutex_profile() -> OcctThreadMutexProfile {
+    let p = ffi::get_occt_thread_mutex_profile();
+    OcctThreadMutexProfile {
+        acquisitions: p.acquisitions,
+        contended: p.contended,
+        cancelled_waits: p.cancelled_waits,
+        total_wait_ns: p.total_wait_ns,
+        cancelled_wait_ns: p.cancelled_wait_ns,
+        max_wait_ns: p.max_wait_ns,
+        total_hold_ns: p.total_hold_ns,
+    }
+}
+
+/// Resets the current OS thread's OCCT kernel mutex contention profile.
+pub fn reset_occt_thread_mutex_profile() {
+    ffi::reset_occt_thread_mutex_profile();
+}
+
+/// Returns a consistent snapshot of bounded deferred OCCT handle retirement telemetry.
+pub fn occt_retirement_telemetry() -> OcctRetirementTelemetry {
+    let t = ffi::get_occt_retirement_telemetry();
+    OcctRetirementTelemetry {
+        deferred_total: t.deferred_total,
+        drained_total: t.drained_total,
+        inline_destroyed_total: t.inline_destroyed_total,
+        backpressure_sync_total: t.backpressure_sync_total,
+        pending_count: t.pending_count,
+        high_water_count: t.high_water_count,
+        pending_bytes: t.pending_bytes,
+        high_water_bytes: t.high_water_bytes,
+        max_slots: t.max_slots,
+        max_bytes: t.max_bytes,
+    }
+}
+
+/// Resets cumulative retirement counters (`deferred_total`, `drained_total`,
+/// `inline_destroyed_total`, `backpressure_sync_total`) and resets high-water marks to the
+/// current pending levels.
+pub fn reset_occt_retirement_telemetry() {
+    ffi::reset_occt_retirement_telemetry();
+}
+
+/// Synchronously drains all pending deferred OCCT handle destructions under the global kernel
+/// mutex until `pending_count == 0`, returning the number of items drained.
+pub fn drain_retired_occt_resources() -> u64 {
+    ffi::drain_retired_occt_resources()
+}
+
+/// Temporarily overrides the bounded retirement ring buffer caps (`max_slots` clamped to
+/// `1..=256`, `max_bytes >= 1`) for deterministic backpressure tests and restores the previous
+/// limits when the returned guard is dropped.
+pub fn set_occt_retirement_caps_for_test(
+    max_slots: u64,
+    max_bytes: u64,
+) -> ScopedOcctRetireCapsGuard {
+    let prev = ffi::set_occt_retirement_caps_for_test(max_slots, max_bytes);
+    ScopedOcctRetireCapsGuard {
+        prev_slots: prev.max_slots,
+        prev_bytes: prev.max_bytes,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

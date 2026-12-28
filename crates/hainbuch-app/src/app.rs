@@ -5762,7 +5762,7 @@ impl HainbuchCadApp {
                 return;
             }
         };
-        cmd.update_preview_if_needed_with_tnp(
+        let _ = cmd.poll_or_dispatch_async_preview_with_tnp(
             &self.ctrl.doc,
             &self.ctrl.resolved_planes,
             self.ctrl.solid.as_ref(),
@@ -24338,5 +24338,1265 @@ DN140_B,140,22,Aluminum6061
             "async UI submit p95 ({p95:.3} ms) must stay well below one 60 Hz frame (16.67 ms)"
         );
         rapp.cancel_pending_cmd(&ctx);
+    }
+
+    // =========================================================================
+    // Cycle 18B (`v19.24.1`-Kandidat) — Manual Headless-`egui` Desktop OCCT
+    // Contention, FIFO Fairness, Unwind Cancel, Retirement Drain, Undo/Redo
+    // & C14-C18 Freshness-Gate E2E Tests (ZERO AI/MCP, ZERO Mocks!)
+    // =========================================================================
+
+    /// RAII guard ensuring any spawned OCCT contention driver thread is always stopped and joined
+    /// cleanly even if an assertion panics during stack unwind (prevents process-exit races with
+    /// OCCT static C++ teardown).
+    struct C18bContenderGuard<T> {
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        handle: Option<std::thread::JoinHandle<T>>,
+    }
+
+    impl<T> C18bContenderGuard<T> {
+        fn new(
+            stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+            handle: std::thread::JoinHandle<T>,
+        ) -> Self {
+            Self {
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop_and_join(mut self) -> T {
+            if let Some(ref s) = self.stop {
+                s.store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.handle
+                .take()
+                .expect("contender handle present")
+                .join()
+                .expect("contender thread join")
+        }
+    }
+
+    impl<T> Drop for C18bContenderGuard<T> {
+        fn drop(&mut self) {
+            if let Some(ref s) = self.stop {
+                s.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn c18b_run_desktop_ui_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut tree_act = FeatureTreeAction::None;
+        let mut prop_act = PropertyAction::None;
+        let mut cfg_act = ConfigManagerAction::None;
+        let out = ctx.run(raw, |ctx| {
+            app.handle_shortcuts(ctx);
+            app.show_status_bar(ctx);
+            app.show_project_open_notice_banner(ctx);
+            app.show_invalid_sketch_banner(ctx);
+            let mgr_out = draw_left_manager_panel(
+                ctx,
+                &mut app.ctrl,
+                &mut app.panels,
+                &mut app.tree_state,
+                &mut app.pending_cmd,
+                &app.selection,
+                &mut app.section,
+                &mut app.config_state,
+                &mut app.dimxpert,
+            );
+            tree_act = mgr_out.tree_action;
+            prop_act = mgr_out.prop_action;
+            cfg_act = mgr_out.config_action;
+            let _dlg_act = draw_dialogs(
+                ctx,
+                &mut app.ctrl,
+                &mut app.camera,
+                &mut app.new_view_name,
+                app.tool,
+                &mut app.measure_picks,
+                &mut app.show_mass_modal,
+                &mut app.mass_dialog_state,
+                &mut app.show_profiler_modal,
+                &mut app.show_featureworks_modal,
+                &mut app.featureworks_report,
+                &mut app.show_library_modal,
+                &mut app.show_view_popup,
+                &mut app.show_shortcuts_modal,
+                &mut app.show_about_modal,
+                &mut app.show_recovery_prompt,
+                &mut app.show_unsaved_close_confirm,
+            );
+            let vp_rect =
+                egui::Rect::from_min_max(Pos2::new(320.0, 40.0), Pos2::new(1420.0, 1360.0));
+            app.draw_surface_visual_diagnostic_hud(ctx, vp_rect);
+        });
+        app.handle_tree_action(tree_act);
+        app.handle_property_action(ctx, prop_act);
+        app.handle_config_manager_action(cfg_act);
+        let effective_geom_stale =
+            app.ctrl.geometry_stale || app.active_invalid_sketch_gate_reason().is_some();
+        let current_watermark = (
+            app.ctrl.mesh_revision,
+            app.ctrl.doc.material,
+            effective_geom_stale,
+        );
+        if current_watermark != app.last_fem_sync_watermark {
+            app.sync_fem_and_evidence_freshness();
+            let _ = app.sync_linked_assembly_and_motion_if_affected();
+        }
+        if app.in_flight_design_table_job.is_some()
+            || app.config_state.design_table.staged_batch.is_some()
+            || app.config_state.design_table.captured_identity.is_some()
+        {
+            let _ = app.sync_design_table_freshness();
+        }
+        out
+    }
+
+    /// Deterministic 16-hole drilled & filleted B-Rep plate whose fine tessellation holds
+    /// `FairOcctMutex` for a reproducible sustained window without randomness.
+    fn c18b_build_long_occt_contender_solid() -> hainbuch_kernel::BrepSolid {
+        use hainbuch_kernel::BrepSolid;
+        let plate =
+            BrepSolid::make_box([120.0, 120.0, 16.0], [0.0, 0.0, 0.0]).expect("contender plate");
+        let mut holes = Vec::with_capacity(16);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = 20.0 + (ix as f64) * 26.0;
+                let y = 20.0 + (iy as f64) * 26.0;
+                holes.push(
+                    BrepSolid::make_cylinder(5.5, 22.0, [x, y, -3.0], [0.0, 0.0, 1.0])
+                        .expect("contender hole"),
+                );
+            }
+        }
+        let refs: Vec<&BrepSolid> = holes.iter().collect();
+        let drilled = plate.cut_many(&refs).expect("contender cut_many");
+        drilled.fillet(&[1, 2, 3, 4], 1.2).unwrap_or(drilled)
+    }
+
+    fn c18b_build_heavy_hole_plate_part(name: &str) -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        doc.set_parameter("Plate_H", "20", "mm", "plate height");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-30.0, -30.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let base_fid = doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.bind_parameter(base_fid, "depth_mm", "Plate_H");
+        for i in 0..8 {
+            let mut hsk = Sketch2D::new();
+            let angle = (i as f64) * std::f64::consts::TAU / 8.0;
+            hsk.add_circle(18.0 * angle.cos(), 18.0 * angle.sin(), 3.2, false);
+            let h_id = doc.push_feature(
+                format!("HoleSk_{i}"),
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 20.0),
+                    plane_feature_id: None,
+                    sketch: hsk,
+                },
+            );
+            doc.push_feature(
+                format!("HoleCut_{i}"),
+                FeatureKind::ExtrudeCut {
+                    sketch_id: h_id,
+                    depth_mm: 35.0,
+                    through_all: true,
+                    symmetric: false,
+                    reverse: true,
+                },
+            );
+        }
+        doc
+    }
+
+    /// Cycle 18B Scenario 1 — Long OCCT Contender vs. Short Manual Desktop Measurement,
+    /// Async Feature-Preview (`AsyncPreviewWorker`), Real `egui` Commit, Exact 1-Undo / 1-Redo,
+    /// and Complete C14–C18 Freshness-Gate Verification (ZERO AI/MCP, ZERO Mocks).
+    #[test]
+    fn c18b_manual_desktop_long_occt_vs_measure_preview_commit_and_freshness_e2e() {
+        use crate::document::worker::lock_c18b_contention_test_serializer;
+        use hainbuch_core::evidence::{ContentHash, EvidenceStatus, NODE_STRUCTURAL_FEM};
+        use hainbuch_core::{
+            BoundaryPatchMode, FaceSignature, SeamContinuityLevel, SurfaceProfileRef,
+        };
+        use hainbuch_kernel::SurfaceKind;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let _serial_guard = lock_c18b_contention_test_serializer();
+        let ctx = egui::Context::default();
+
+        // 1. Build real parametric CAD cylinder part (`R=30 mm, H=60 mm`, parameter-bound)
+        let mut doc = PartDocument::empty("C18B_DesktopContentionPart");
+        doc.set_parameter("Cyl_H", "60", "mm", "cylinder height");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "CylSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let boss_fid = doc.push_feature(
+            "CylBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 60.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.bind_parameter(boss_fid, "depth_mm", "Cyl_H");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        app.panels.unified_left_tabs = true;
+
+        // Warm canonical B-Rep SHA-256 (OnceLock) & capture exact baseline state
+        let baseline_solid_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("baseline solid")
+            .canonical_brep_sha256()
+            .expect("baseline sha");
+        let baseline_vol = app.ctrl.mass_props.volume_mm3;
+        let baseline_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let expected_cyl_vol = std::f64::consts::PI * 30.0 * 30.0 * 60.0;
+        assert!(
+            (baseline_vol - expected_cyl_vol).abs() < 1.0,
+            "baseline cylinder volume mismatch: got {baseline_vol:.3}, expected {expected_cyl_vol:.3}"
+        );
+
+        // Identify real planar bottom/top faces and cylindrical outer face on live mesh
+        let bottom_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.centroid_world_f64()[1] < 1.0)
+            .cloned()
+            .expect("bottom planar face");
+        let top_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.centroid_world_f64()[1] > 59.0)
+            .cloned()
+            .expect("top planar face");
+        let cyl_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .cloned()
+            .expect("cylindrical face");
+        let cyl_sig = FaceSignature::from(&cyl_face);
+
+        // 2. Establish ALL C14–C18 Freshness Baselines BEFORE contention starts:
+        //    - C14/C15 FEM (CURRENT & VERIFIED) + Evidence Graph (`NODE_STRUCTURAL_FEM == Valid`)
+        //    - C14/C15 2D Drawing (`is_current == true`)
+        //    - C16 Linked Assembly Motion (`VerifiedRange`, 0 stale reasons)
+        //    - C17 Design Table Staged Preview (`can_commit().is_ok()`)
+        c18_setup_linked_motion_and_drawing(&mut app, "C18B_LinkedMotionAsm");
+        let dt_csv = "\
+ConfigName,Cyl_H,$MATERIAL
+Cyl_Tall_72,72,42CrMo4
+";
+        let _dt_gen = app
+            .start_design_table_csv_validation_str("c18b_s1.csv", dt_csv.to_string())
+            .expect("start baseline design table");
+        assert!(
+            c15_wait_for_worker_poll(&mut app, 60),
+            "baseline design table validation settled"
+        );
+        assert!(
+            app.config_state.design_table.can_commit().is_ok(),
+            "baseline Design Table preview must be valid & fresh before edit"
+        );
+        let baseline_undo_len = app.ctrl.undo_labels.len();
+
+        // Pre-clone solid for independent short OCCT B-Rep measurement thread + pre-build contender
+        let query_solid = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("baseline solid")
+            .deep_copy()
+            .expect("query solid deep copy");
+        let contender_solid = c18b_build_long_occt_contender_solid();
+        let _ = hainbuch_kernel::drain_retired_occt_resources();
+
+        // 3. Launch Barrier-synchronized sustained OCCT contender (~100 ms holds in a loop)
+        let start_barrier = Arc::new(Barrier::new(2));
+        let stop_contender = Arc::new(AtomicBool::new(false));
+        let contender_ops = Arc::new(AtomicUsize::new(0));
+        let b_clone = Arc::clone(&start_barrier);
+        let stop_clone = Arc::clone(&stop_contender);
+        let ops_clone = Arc::clone(&contender_ops);
+        let contender = C18bContenderGuard::new(
+            Some(Arc::clone(&stop_contender)),
+            std::thread::Builder::new()
+                .name("c18b-s1-long-occt-contender".into())
+                .spawn(move || {
+                    hainbuch_kernel::reset_occt_thread_mutex_profile();
+                    b_clone.wait();
+                    while !stop_clone.load(Ordering::Acquire) {
+                        let _m = contender_solid.tessellate(0.012, 0.04);
+                        ops_clone.fetch_add(1, Ordering::AcqRel);
+                    }
+                    hainbuch_kernel::occt_thread_mutex_profile()
+                })
+                .expect("spawn s1 contender"),
+        );
+
+        let global_before = hainbuch_kernel::occt_global_mutex_profile();
+        let acq_before_contender = global_before.acquisitions;
+        start_barrier.wait();
+        let enter_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hainbuch_kernel::occt_global_mutex_profile().acquisitions <= acq_before_contender
+            && std::time::Instant::now() < enter_deadline
+        {
+            std::thread::yield_now();
+        }
+        let t_total_sweep = std::time::Instant::now();
+
+        // 4A. While long OCCT contender is actively running: manual desktop Measure tool +
+        //     Mass Properties modal rendered via multi-frame `egui::Context::run` -> 0 UI OCCT block!
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        app.tool = ViewportTool::Measure;
+        app.measure_picks.clear();
+        let bot_pt = bottom_face.centroid_world_f64();
+        let top_pt = top_face.centroid_world_f64();
+        app.record_measure_pick(
+            &app.ctrl.mesh.clone(),
+            Some(bottom_face.id),
+            None,
+            bot_pt,
+            PickPrecision::FloatingOriginF64,
+        );
+        app.record_measure_pick(
+            &app.ctrl.mesh.clone(),
+            Some(top_face.id),
+            None,
+            top_pt,
+            PickPrecision::FloatingOriginF64,
+        );
+        app.show_mass_modal = true;
+        // Two frames ensure anchored floating egui::Window layouts settle & paint cleanly
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let t_measure_ui = std::time::Instant::now();
+        let out_measure = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let measure_ui_frame_ms = t_measure_ui.elapsed().as_secs_f64() * 1000.0;
+        let ui_measure_tls = hainbuch_kernel::occt_thread_mutex_profile();
+        let measure_texts = c18_all_texts(&out_measure);
+        assert!(
+            measure_texts.iter().any(|t| t.contains("Messen (MMGS)")),
+            "Measure dialog must paint while OCCT is contended, got: {measure_texts:?}"
+        );
+        assert!(
+            measure_texts.iter().any(|t| t.contains("60.0000 mm")),
+            "Measure dialog must report exact 60.0000 mm distance, got: {measure_texts:?}"
+        );
+        assert!(
+            measure_texts
+                .iter()
+                .any(|t| t.contains("Masseneigenschaften")),
+            "Mass Properties modal must paint while OCCT is contended, got: {measure_texts:?}"
+        );
+        assert_eq!(
+            ui_measure_tls.acquisitions, 0,
+            "interactive Measure + Mass UI frame must perform 0 OCCT lock acquisitions"
+        );
+        assert_eq!(ui_measure_tls.total_wait_ns, 0);
+        app.show_mass_modal = false;
+        app.tool = ViewportTool::Select;
+
+        // 4B. Short interactive OCCT B-Rep measurement query under active contention (direct TLS):
+        //     3 consecutive real OCCT queries (`measure_faces_distance`, `inertia_tensor`,
+        //     `validate_geometry_report`) prove FIFO fairness prevents starvation!
+        let bot_fid = bottom_face.id;
+        let top_fid = top_face.id;
+        let measure_thread = C18bContenderGuard::new(
+            None,
+            std::thread::Builder::new()
+                .name("c18b-s1-short-occt-measure".into())
+                .spawn(move || {
+                    hainbuch_kernel::reset_occt_thread_mutex_profile();
+                    let t0 = std::time::Instant::now();
+                    let mut last_dist = 0.0_f64;
+                    for _ in 0..3 {
+                        let fm = query_solid
+                            .measure_faces_distance(bot_fid, top_fid)
+                            .expect("OCCT BRepExtrema face distance");
+                        last_dist = fm.min_distance_mm;
+                        let tensor = query_solid.inertia_tensor();
+                        assert!(tensor.valid, "OCCT inertia tensor must be valid");
+                        let audit = query_solid.validate_geometry_report();
+                        assert!(audit.is_valid, "OCCT geometry report must be valid");
+                    }
+                    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    (
+                        wall_ms,
+                        last_dist,
+                        hainbuch_kernel::occt_thread_mutex_profile(),
+                    )
+                })
+                .expect("spawn short occt measure thread"),
+        );
+
+        // 4C. Simultaneously start a real manual C18 Surfacing Feature-Preview (`BoundaryPatchG2`,
+        //     `SupportedG1Tangent`) via PropertyManager `egui` UI + real `AsyncPreviewWorker`!
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        app.selection.clear();
+        app.selection.selected_faces = vec![cyl_face.id];
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::BoundaryPatchG2),
+        );
+        let out_bind = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let bind_rect = c18_find_nth_text_rect_containing(
+            &out_bind,
+            &format!("Stuetzflaeche binden (F{})", cyl_face.id),
+            0,
+        );
+        let _ = c18b_run_desktop_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(bind_rect.center()),
+        );
+        let th = 20.0_f64.to_radians();
+        let on_cyl_loop = vec![
+            [30.0 * (-th).cos(), 15.0, 30.0 * (-th).sin()],
+            [30.0 * th.cos(), 15.0, 30.0 * th.sin()],
+            [30.0 * th.cos(), 45.0, 30.0 * th.sin()],
+            [30.0 * (-th).cos(), 45.0, 30.0 * (-th).sin()],
+        ];
+        {
+            let cmd = app.pending_cmd.as_mut().expect("BoundaryPatchG2 cmd");
+            if let FeatureKind::BoundaryPatchG2 {
+                boundary_ref,
+                support_face_id,
+                support_face_signature,
+                continuity_mode,
+                interior_guides_3d,
+                thickness_mm,
+                ..
+            } = &mut cmd.kind
+            {
+                *boundary_ref = Some(SurfaceProfileRef::ManualPoints3D {
+                    points_3d: on_cyl_loop,
+                    flip_orientation: false,
+                });
+                *support_face_id = Some(cyl_face.id);
+                *support_face_signature = Some(cyl_sig);
+                *continuity_mode = Some(BoundaryPatchMode::SupportedG1Tangent);
+                *interior_guides_3d = vec![[33.5, 30.0, 0.0]];
+                *thickness_mm = 2.0;
+            }
+            cmd.mark_dirty();
+            assert!(!cmd.is_preview_current());
+            assert!(cmd.current_preview_surface_continuity_if_fresh().is_none());
+        }
+        assert!(
+            app.viewport_ghost_preview().0.is_none(),
+            "dirty surfacing command must never expose a stale ghost preview"
+        );
+
+        // Dispatch async feature preview past debounce window & measure pure UI-thread submit!
+        let t_prev_dispatch_base = std::time::Instant::now();
+        let (preview_ui_submit_ms, preview_gen) = {
+            let cmd = app.pending_cmd.as_mut().expect("BoundaryPatchG2 cmd");
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_prev_dispatch_base,
+            );
+            let t_sub = std::time::Instant::now();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_prev_dispatch_base + std::time::Duration::from_millis(80),
+            );
+            let sub_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
+            (
+                sub_ms,
+                cmd.ensure_async_worker_for_test().latest_generation(),
+            )
+        };
+        let ui_submit_tls = hainbuch_kernel::occt_thread_mutex_profile();
+        assert_eq!(
+            ui_submit_tls.acquisitions, 0,
+            "async preview UI submit must perform 0 OCCT lock acquisitions on UI thread"
+        );
+        assert_eq!(ui_submit_tls.total_wait_ns, 0);
+        assert!(
+            preview_ui_submit_ms < 10.0,
+            "UI submit under active OCCT contention must stay non-blocking, took {preview_ui_submit_ms:.3} ms"
+        );
+
+        // Render a live `egui` frame while preview is computing under contention -> still responsive!
+        let t_busy_frame = std::time::Instant::now();
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let busy_ui_frame_ms = t_busy_frame.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions,
+            0,
+            "UI frame while async preview runs must perform 0 OCCT acquisitions"
+        );
+
+        // Wait for both short OCCT measure thread AND async feature preview to settle under FIFO!
+        let (measure_wall_ms, measured_dist_mm, measure_tls) = measure_thread.stop_and_join();
+        assert!(
+            (measured_dist_mm - 60.0).abs() < 1e-6,
+            "OCCT BRepExtrema face distance must be exact 60.0 mm, got {measured_dist_mm:.6}"
+        );
+        assert!(
+            measure_tls.acquisitions >= 9,
+            "3x (measure + inertia + audit) must perform >= 9 OCCT acquisitions, got {}",
+            measure_tls.acquisitions
+        );
+        assert!(
+            measure_tls.contended >= 1 && measure_tls.total_wait_ns > 0,
+            "short OCCT measurement must observe real contention under active long holder (tls={measure_tls:?})"
+        );
+        assert!(measure_tls.total_hold_ns > 0);
+        assert!(
+            measure_wall_ms < 5_000.0,
+            "short OCCT measurement must not starve under FIFO (wall={measure_wall_ms:.2} ms)"
+        );
+
+        let t_prev_settle = std::time::Instant::now();
+        {
+            let cmd = app.pending_cmd.as_mut().expect("BoundaryPatchG2 cmd");
+            assert!(
+                cmd.ensure_async_worker_for_test()
+                    .wait_until_generation_settled_for_test(
+                        preview_gen,
+                        std::time::Duration::from_secs(30),
+                    ),
+                "async feature preview must settle without starving under FIFO OCCT contention"
+            );
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_prev_dispatch_base + std::time::Duration::from_millis(100),
+            );
+        }
+        let preview_settle_wall_ms = t_prev_settle.elapsed().as_secs_f64() * 1000.0;
+        let preview_rep = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.current_preview_surface_continuity_if_fresh())
+            .expect("fresh G1 surfacing preview report under contention");
+        assert_eq!(
+            preview_rep.achieved_continuity,
+            SeamContinuityLevel::G1Tangent
+        );
+        assert!(preview_rep.meets_requested);
+        let preview_brep_sha = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_brep_sha256.clone())
+            .expect("preview brep sha");
+        let preview_vol = app
+            .pending_cmd
+            .as_ref()
+            .and_then(|c| c.preview_mass_props)
+            .expect("preview mass props")
+            .volume_mm3;
+        assert!(app.viewport_ghost_preview().0.is_some());
+
+        // 4D. Commit the feature via real `egui` "OK" button click while contender is STILL running!
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        let out_ok = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let ok_rect = find_button_rect(&out_ok, "OK");
+        let t_commit = std::time::Instant::now();
+        let _ =
+            c18b_run_desktop_ui_frame(&ctx, &mut app, c18_click_raw_input_large(ok_rect.center()));
+        let commit_wall_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+        let commit_tls = hainbuch_kernel::occt_thread_mutex_profile();
+        let total_sweep_ms = t_total_sweep.elapsed().as_secs_f64() * 1000.0;
+
+        // Stop & join contender, capture global delta & verify clean retirement drain
+        let contender_tls = contender.stop_and_join();
+        let contender_completed_ops = contender_ops.load(Ordering::Acquire);
+        let global_after = hainbuch_kernel::occt_global_mutex_profile();
+        let _ = hainbuch_kernel::drain_retired_occt_resources();
+        let mut ret_after = hainbuch_kernel::occt_retirement_telemetry();
+        if ret_after.pending_count > 0 {
+            let _ = hainbuch_kernel::drain_retired_occt_resources();
+            ret_after = hainbuch_kernel::occt_retirement_telemetry();
+        }
+        assert_eq!(ret_after.pending_count, 0);
+        assert!(
+            contender_completed_ops >= 1 && contender_tls.total_hold_ns > 0,
+            "long OCCT contender must have executed real sustained OCCT holds"
+        );
+        assert!(
+            commit_tls.acquisitions > 0 && commit_tls.total_hold_ns > 0,
+            "feature commit must record TLS OCCT acquisitions & hold time"
+        );
+
+        // 5. Verify exact Preview-vs-Commit parity, 1 Undo, ALL C14-C18 Freshness Gates STALE!
+        assert!(
+            app.pending_cmd.is_none(),
+            "OK click must commit BoundaryPatchG2"
+        );
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            baseline_undo_len + 1,
+            "commit must produce exactly 1 Undo step"
+        );
+        let committed_solid = app.ctrl.solid.as_ref().expect("committed solid");
+        assert!(committed_solid.validate_geometry_report().is_valid);
+        let committed_sha = committed_solid
+            .canonical_brep_sha256()
+            .expect("committed sha");
+        let committed_vol = app.ctrl.mass_props.volume_mm3;
+        let committed_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        assert_eq!(
+            committed_sha, preview_brep_sha,
+            "Preview vs Commit B-Rep SHA-256 must match identically"
+        );
+        assert!(
+            (committed_vol - preview_vol).abs() < 1e-3,
+            "Preview vs Commit volume parity mismatch"
+        );
+
+        // C14/C15 FEM + Evidence Graph MUST be STALE on Frame 0 (zero stale green result!)
+        assert!(
+            !app.workspaces.fem.freshness.is_current_verified(),
+            "C14/C15 FEM must flip STALE immediately on commit"
+        );
+        assert_ne!(
+            app.workspaces
+                .optimize
+                .evidence_graph
+                .as_ref()
+                .and_then(|g| g.nodes.get(NODE_STRUCTURAL_FEM))
+                .map(|n| n.status),
+            Some(EvidenceStatus::Valid),
+            "C15 Evidence Graph FEM node must NOT stay green/Valid after geometry edit"
+        );
+        // C14/C15 2D Drawing MUST be STALE on Frame 0
+        assert!(
+            app.workspaces
+                .drawing
+                .last_freshness
+                .as_ref()
+                .is_some_and(|f| !f.is_current),
+            "C14/C15 2D Drawing must flip STALE immediately on commit"
+        );
+        // C16 Linked Assembly Motion MUST be STALE on Frame 0
+        assert!(
+            !app.workspaces.assembly.motion_stale_reasons.is_empty(),
+            "C16 Linked Assembly Motion must flip STALE immediately on commit"
+        );
+        // C17 Design Table Staged Preview MUST be STALE & blocked from commit on Frame 0
+        assert!(
+            app.config_state.design_table.can_commit().is_err(),
+            "C17 Design Table preview must flip STALE & block commit after geometry edit"
+        );
+        let (dt_stale_texts, _) = c17_render_config_manager_texts(&ctx, &mut app);
+        assert!(
+            dt_stale_texts
+                .iter()
+                .any(|t| t.contains("VERALTET / STALE — NEUPRUEFUNG ERFORDERLICH")),
+            "C17 ConfigManager must paint explicit STALE banner, got: {dt_stale_texts:?}"
+        );
+        // C18 Surfacing live continuity proof on committed feature
+        let bp_fid = app
+            .ctrl
+            .doc
+            .features
+            .last()
+            .expect("committed BoundaryPatchG2 feature")
+            .id;
+        let live_out = app.build_live_rebuild_output();
+        let live_surf_rep = live_out
+            .surface_continuity_reports
+            .get(&bp_fid)
+            .expect("committed C18 surfacing continuity report");
+        assert!(live_surf_rep.meets_requested);
+        assert_eq!(
+            live_surf_rep.achieved_continuity,
+            SeamContinuityLevel::G1Tangent
+        );
+
+        // 6. Undo restores bit-/volume-exact baseline; Redo restores identical committed geometry!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.ctrl.undo_labels.len(), baseline_undo_len);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), baseline_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid after undo")
+                .canonical_brep_sha256()
+                .expect("sha after undo"),
+            baseline_solid_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - baseline_vol).abs() < 1e-6);
+
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(app.ctrl.undo_labels.len(), baseline_undo_len + 1);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), committed_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid after redo")
+                .canonical_brep_sha256()
+                .expect("sha after redo"),
+            committed_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - committed_vol).abs() < 1e-6);
+
+        eprintln!(
+            "[C18B_DESKTOP_S1_CONTENTION] measure_ui_frame_ms={measure_ui_frame_ms:.3} \
+             preview_ui_submit_ms={preview_ui_submit_ms:.3} busy_ui_frame_ms={busy_ui_frame_ms:.3} \
+             ui_occt_acq={} | short_measure_wall_ms={measure_wall_ms:.2} \
+             short_measure_tls_wait_ms={:.2} short_measure_tls_hold_ms={:.2} \
+             short_measure_tls_contended={} | preview_settle_wall_ms={preview_settle_wall_ms:.2} | \
+             commit_wall_ms={commit_wall_ms:.2} commit_tls_wait_ms={:.2} commit_tls_hold_ms={:.2} \
+             commit_tls_contended={} | total_sweep_ms={total_sweep_ms:.2} | \
+             contender_ops={contender_completed_ops} contender_tls_hold_ms={:.2} \
+             contender_tls_wait_ms={:.2} | global_contended_delta={} global_wait_delta_ms={:.2} \
+             retire_pending={}",
+            ui_submit_tls.acquisitions,
+            measure_tls.total_wait_ns as f64 / 1_000_000.0,
+            measure_tls.total_hold_ns as f64 / 1_000_000.0,
+            measure_tls.contended,
+            commit_tls.total_wait_ns as f64 / 1_000_000.0,
+            commit_tls.total_hold_ns as f64 / 1_000_000.0,
+            commit_tls.contended,
+            contender_tls.total_hold_ns as f64 / 1_000_000.0,
+            contender_tls.total_wait_ns as f64 / 1_000_000.0,
+            global_after
+                .contended
+                .saturating_sub(global_before.contended),
+            global_after
+                .total_wait_ns
+                .saturating_sub(global_before.total_wait_ns) as f64
+                / 1_000_000.0,
+            ret_after.pending_count,
+        );
+    }
+
+    /// Cycle 18B Scenario 2 — Manual Cancel & Undo Under Active OCCT Contention +
+    /// Stack-Unwind Intermediate `BrepSolid` Deferred Retirement Drain (`pending_count == 0`),
+    /// Zero Stale Overwrite After Contender Release, Async Preview Cancel, and Post-Cancel
+    /// Valid Manual Edit -> 1 Undo -> Bit-/Volume-Exact Restore -> Redo (ZERO AI/MCP).
+    #[test]
+    fn c18b_manual_desktop_cancel_unwind_retirement_and_undo_under_occt_contention_e2e() {
+        use crate::document::worker::{
+            lock_c18b_contention_test_serializer, DesignTableJobTestGate,
+        };
+        use hainbuch_core::design_table::{
+            stage_design_table_csv_cancellable, DesignTableRequestIdentity,
+            DesignTableValidationOptions,
+        };
+        use hainbuch_core::evidence::ContentHash;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let _serial_guard = lock_c18b_contention_test_serializer();
+        let ctx = egui::Context::default();
+
+        // 1. Build real 8-hole parametric plate part (`Plate_H = 20 mm`) + active face selection
+        let doc = c18b_build_heavy_hole_plate_part("C18B_DesktopCancelPlate");
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        crate::ui::i18n::set_active_language(crate::ui::UiLanguage::De);
+        crate::ui::i18n::set_active_unit_system(crate::ui::UnitSystem::Mm);
+        app.panels.ui_lang = crate::ui::UiLanguage::De;
+        app.panels.unit_system = crate::ui::UnitSystem::Mm;
+        app.panels.unified_left_tabs = true;
+        app.panels
+            .select_left_tab(LeftManagerTab::ConfigurationManager);
+
+        let top_fid = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar)
+            .expect("planar face")
+            .id;
+        app.selection.clear();
+        app.selection.selected_faces = vec![top_fid];
+
+        let orig_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let orig_solid_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("orig solid")
+            .canonical_brep_sha256()
+            .expect("orig sha");
+        let orig_vol = app.ctrl.mass_props.volume_mm3;
+        let orig_undo_len = app.ctrl.undo_labels.len();
+        let orig_redo_len = app.ctrl.redo_labels.len();
+        let orig_selected_faces = app.selection.selected_faces.clone();
+        let orig_selected_edges = app.selection.selected_edges.clone();
+        let orig_doc_clone = app.ctrl.doc.clone();
+        let orig_solid_copy = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("orig solid")
+            .deep_copy()
+            .expect("orig solid copy");
+
+        // 2. Part A: Running multi-variant Design-Table Rebuild job cancelled via real `egui`
+        //    "Validierung abbrechen" click WHILE a ~300-400 ms OCCT holder actively owns the lock!
+        let csv = "\
+ConfigName,Plate_H
+P_22,22
+P_24,24
+P_26,26
+P_28,28
+";
+        let opts = DesignTableValidationOptions {
+            deflection_mm: 0.35,
+            ..DesignTableValidationOptions::default()
+        };
+        let req_id_a = DesignTableRequestIdentity::compute(
+            &orig_doc_clone,
+            Some(&orig_solid_copy),
+            csv,
+            &opts,
+        );
+
+        let contender_solid = c18b_build_long_occt_contender_solid();
+        let unwind_solid_1 = orig_solid_copy.deep_copy().expect("s2 unwind solid 1");
+        let _ = unwind_solid_1
+            .canonical_brep_sha256()
+            .expect("warm s2 sha 1");
+        let unwind_solid_2 = orig_solid_copy.deep_copy().expect("s2 unwind solid 2");
+        let _ = unwind_solid_2
+            .canonical_brep_sha256()
+            .expect("warm s2 sha 2");
+        let _ = hainbuch_kernel::drain_retired_occt_resources();
+        let global_before = hainbuch_kernel::occt_global_mutex_profile();
+        let retire_before = hainbuch_kernel::occt_retirement_telemetry();
+
+        let holder_go = Arc::new(Barrier::new(2));
+        let holder_started = Arc::new(AtomicBool::new(false));
+        let holder_done = Arc::new(AtomicBool::new(false));
+        let go_clone = Arc::clone(&holder_go);
+        let started_clone = Arc::clone(&holder_started);
+        let done_clone = Arc::clone(&holder_done);
+        let holder_thread = C18bContenderGuard::new(
+            None,
+            std::thread::Builder::new()
+                .name("c18b-s2-long-occt-holder".into())
+                .spawn(move || {
+                    hainbuch_kernel::reset_occt_thread_mutex_profile();
+                    go_clone.wait();
+                    started_clone.store(true, Ordering::Release);
+                    let t0 = std::time::Instant::now();
+                    let _mesh = contender_solid.tessellate(0.008, 0.03);
+                    let holder_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    done_clone.store(true, Ordering::Release);
+                    (holder_ms, hainbuch_kernel::occt_thread_mutex_profile())
+                })
+                .expect("spawn s2 holder"),
+        );
+
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        let (gate_a, mut handle_a) = DesignTableJobTestGate::pair_with_unwind_solids(
+            true,
+            vec![unwind_solid_1, unwind_solid_2],
+        );
+        let t_ui_submit = std::time::Instant::now();
+        let cancelled_gen = app
+            .start_design_table_csv_validation_with_test_gate(
+                "c18b_s2_cancel.csv",
+                csv.to_string(),
+                opts.clone(),
+                gate_a,
+            )
+            .expect("submit s2 cancellable design table job");
+        let ui_submit_ms = t_ui_submit.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            ui_submit_ms < 10.0,
+            "Design-Table UI submit must stay non-blocking, took {ui_submit_ms:.3} ms"
+        );
+        assert!(handle_a.wait_entered(std::time::Duration::from_secs(10)));
+
+        // Start the sustained ~350 ms OCCT holder FIRST so it enters FIFO ahead of our worker,
+        // then release the worker into Row 1 Feature 1 (`extrude_polygon`, 100% cancellable!)
+        // so it deterministically queues in `FairOcctMutex::lock_cancellable` with live BrepSolids
+        // on its stack even under 10-thread parallel libtest load!
+        holder_go.wait();
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !holder_started.load(Ordering::Acquire) && std::time::Instant::now() < start_deadline
+        {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        handle_a.release();
+        std::thread::sleep(std::time::Duration::from_millis(45));
+
+        // Frame 1: render Configuration Manager while running & find real "Validierung abbrechen" button
+        let out_running = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let cancel_btn_rect =
+            c18_find_nth_text_rect_containing(&out_running, "Validierung abbrechen", 0);
+
+        // Frame 2: click real "Validierung abbrechen" button in `egui` while holder STILL holds OCCT!
+        let t_cancel_click = std::time::Instant::now();
+        let _ = c18b_run_desktop_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(cancel_btn_rect.center()),
+        );
+        let cancel_ui_click_ms = t_cancel_click.elapsed().as_secs_f64() * 1000.0;
+
+        let t_job_cancel = std::time::Instant::now();
+        assert!(
+            app.worker
+                .wait_until_idle(std::time::Duration::from_secs(10)),
+            "cancelled Design-Table worker must unwind & exit promptly while OCCT holder runs"
+        );
+        let job_cancel_reaction_ms = t_job_cancel.elapsed().as_secs_f64() * 1000.0;
+        let holder_still_active_on_unwind = !holder_done.load(Ordering::Acquire);
+        let retire_during_hold = hainbuch_kernel::occt_retirement_telemetry();
+        let global_during_hold = hainbuch_kernel::occt_global_mutex_profile();
+        let ui_cancel_tls = hainbuch_kernel::occt_thread_mutex_profile();
+        let worker_tel = app
+            .worker
+            .last_job_occt_telemetry()
+            .expect("worker must capture TLS OCCT telemetry on cancelled job");
+
+        // Join OCCT holder, then drain retired OCCT handles -> pending_count == 0!
+        let (holder_ms, holder_tls) = holder_thread.stop_and_join();
+        let explicit_drained = hainbuch_kernel::drain_retired_occt_resources();
+        let mut retire_after_drain = hainbuch_kernel::occt_retirement_telemetry();
+        if retire_after_drain.pending_count > 0 {
+            let _ = hainbuch_kernel::drain_retired_occt_resources();
+            retire_after_drain = hainbuch_kernel::occt_retirement_telemetry();
+        }
+
+        // Strict assertions on cancel responsiveness, TLS & global cancelled_wait_ns, retirement drain!
+        assert_eq!(
+            ui_cancel_tls.acquisitions, 0,
+            "UI submit & cancel frames must acquire 0 OCCT locks"
+        );
+        assert!(
+            holder_still_active_on_unwind,
+            "worker MUST cancel & drop intermediate BrepSolids without Unwind Destructor Freeze \
+             before holder ends (job_cancel_ms={job_cancel_reaction_ms:.2}, holder_ms={holder_ms:.2})"
+        );
+        assert!(worker_tel.cancelled);
+        assert!(
+            worker_tel.occt_profile.cancelled_waits >= 1
+                && worker_tel.occt_profile.cancelled_wait_ns > 0,
+            "worker TLS must record cancelled_waits >= 1 & cancelled_wait_ns > 0 (got {:?})",
+            worker_tel.occt_profile
+        );
+        let global_cancel_waits_delta = global_during_hold
+            .cancelled_waits
+            .saturating_sub(global_before.cancelled_waits);
+        let global_cancel_wait_ns_delta = global_during_hold
+            .cancelled_wait_ns
+            .saturating_sub(global_before.cancelled_wait_ns);
+        assert!(
+            global_cancel_waits_delta >= 1 && global_cancel_wait_ns_delta > 0,
+            "global profile must record cancelled_waits & cancelled_wait_ns delta"
+        );
+        let deferred_during_hold = retire_during_hold
+            .deferred_total
+            .saturating_sub(retire_before.deferred_total);
+        let deferred_total_delta = retire_after_drain
+            .deferred_total
+            .saturating_sub(retire_before.deferred_total);
+        let drained_total_delta = retire_after_drain
+            .drained_total
+            .saturating_sub(retire_before.drained_total);
+        assert!(
+            deferred_during_hold >= 1,
+            "intermediate BrepSolid unwind drops during active OCCT hold must defer (delta={deferred_during_hold})"
+        );
+        assert!(
+            drained_total_delta >= deferred_during_hold,
+            "deferred OCCT handles must be drained (deferred={deferred_total_delta}, drained={drained_total_delta})"
+        );
+        assert_eq!(retire_after_drain.pending_count, 0);
+        assert_eq!(retire_after_drain.pending_bytes, 0);
+
+        // Even AFTER contender finishes & multiple UI frames + polls run, NO stale result overwrites UI!
+        assert!(!app.poll_background_worker_once());
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        assert!(app.in_flight_design_table_job.is_none());
+        assert!(!app.config_state.design_table.validation_running);
+        assert!(app.config_state.design_table.staged_batch.is_none());
+
+        // Late arrival of a real batch stamped with the cancelled generation is rejected fail-closed!
+        let late_batch = stage_design_table_csv_cancellable(
+            &orig_doc_clone,
+            Some(&orig_solid_copy),
+            csv,
+            &opts,
+            None,
+        );
+        assert!(!app.deliver_design_table_validation_result(
+            orig_doc_clone.name.clone(),
+            cancelled_gen,
+            req_id_a,
+            late_batch,
+        ));
+        assert!(app.config_state.design_table.staged_batch.is_none());
+
+        // Document / Solid / History / Selection 100% unchanged + 0 Undo!
+        assert_eq!(app.ctrl.undo_labels.len(), orig_undo_len);
+        assert_eq!(app.ctrl.redo_labels.len(), orig_redo_len);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid after dt cancel")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            orig_solid_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-9);
+        assert_eq!(app.selection.selected_faces, orig_selected_faces);
+        assert_eq!(app.selection.selected_edges, orig_selected_edges);
+
+        // 3. Part B: Async Feature Preview (`AsyncPreviewWorker`) Cancel under Active OCCT Contention!
+        let contender_solid_b = c18b_build_long_occt_contender_solid();
+        let preview_barrier = Arc::new(Barrier::new(2));
+        let stop_contender_b = Arc::new(AtomicBool::new(false));
+        let pb_clone = Arc::clone(&preview_barrier);
+        let sb_clone = Arc::clone(&stop_contender_b);
+        let holder_b = C18bContenderGuard::new(
+            Some(Arc::clone(&stop_contender_b)),
+            std::thread::Builder::new()
+                .name("c18b-s2-preview-contender".into())
+                .spawn(move || {
+                    pb_clone.wait();
+                    while !sb_clone.load(Ordering::Acquire) {
+                        let _m = contender_solid_b.tessellate(0.012, 0.04);
+                    }
+                })
+                .expect("spawn preview contender"),
+        );
+
+        let acq_b0 = hainbuch_kernel::occt_global_mutex_profile().acquisitions;
+        preview_barrier.wait();
+        let b_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hainbuch_kernel::occt_global_mutex_profile().acquisitions <= acq_b0
+            && std::time::Instant::now() < b_deadline
+        {
+            std::thread::yield_now();
+        }
+
+        // Open Fillet command with empty edge selection (ribbon click before edge pick -> instant
+        // prerequisite check, 0 UI-thread OCCT locks), then select edge & dispatch async preview!
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        let edge_id = app.ctrl.mesh.edges.first().expect("plate edge").id;
+        app.selection.selected_edges.clear();
+        app.handle_ribbon_action(
+            &ctx,
+            RibbonAction::StartFeatureCmd(PendingFeatureType::Fillet),
+        );
+        app.selection.selected_edges = vec![edge_id];
+        let t_prev0 = std::time::Instant::now();
+        let preview_ui_submit_ms = {
+            let cmd = app.pending_cmd.as_mut().expect("fillet cmd");
+            if let FeatureKind::Fillet {
+                edge_ids,
+                radius_mm,
+                ..
+            } = &mut cmd.kind
+            {
+                *edge_ids = vec![edge_id];
+                *radius_mm = 1.5;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_prev0,
+            );
+            let t_sub = std::time::Instant::now();
+            let _ = cmd.poll_or_dispatch_async_preview_with_tnp_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                Some(&app.ctrl.tnp_registry),
+                t_prev0 + std::time::Duration::from_millis(80),
+            );
+            t_sub.elapsed().as_secs_f64() * 1000.0
+        };
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions,
+            0,
+            "preview submit under contention must not lock OCCT on UI thread"
+        );
+        let out_prop = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        let prop_cancel_rect = find_button_rect(&out_prop, "Abbrechen");
+        let t_prev_cancel = std::time::Instant::now();
+        let _ = c18b_run_desktop_ui_frame(
+            &ctx,
+            &mut app,
+            c18_click_raw_input_large(prop_cancel_rect.center()),
+        );
+        let preview_cancel_ui_ms = t_prev_cancel.elapsed().as_secs_f64() * 1000.0;
+        assert!(app.pending_cmd.is_none());
+        assert!(app.viewport_ghost_preview().0.is_none());
+
+        holder_b.stop_and_join();
+        app.selection.selected_edges = orig_selected_edges.clone();
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+
+        // Still 0 Undo and 100% unchanged after preview cancel & contender release!
+        assert!(app.pending_cmd.is_none());
+        assert!(app.viewport_ghost_preview().0.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), orig_undo_len);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid after preview cancel")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            orig_solid_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-9);
+        assert_eq!(app.selection.selected_faces, orig_selected_faces);
+
+        // 4. Part C: Subsequent Valid Manual Edit -> 1 Undo -> Bit-/Volume-Exact Restore -> Redo!
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Plate_H".to_string(),
+            new_expr: "28".to_string(),
+        }));
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            orig_undo_len + 1,
+            "valid post-cancel edit must push exactly 1 Undo step"
+        );
+        let edited_doc_hash = ContentHash::from_json(&app.ctrl.doc);
+        let edited_solid_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("edited solid")
+            .canonical_brep_sha256()
+            .expect("edited sha");
+        let edited_vol = app.ctrl.mass_props.volume_mm3;
+        assert_ne!(edited_solid_sha, orig_solid_sha);
+        assert!(
+            edited_vol > orig_vol + 10_000.0,
+            "Plate_H 20->28 mm must increase solid volume significantly"
+        );
+
+        // Undo -> bit-/volume-exact original state!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        assert_eq!(app.ctrl.undo_labels.len(), orig_undo_len);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), orig_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("undo solid")
+                .canonical_brep_sha256()
+                .expect("undo sha"),
+            orig_solid_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - orig_vol).abs() < 1e-9);
+
+        // Redo -> bit-/volume-exact edited state!
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        let _ = c18b_run_desktop_ui_frame(&ctx, &mut app, c18_raw_input_large());
+        assert_eq!(app.ctrl.undo_labels.len(), orig_undo_len + 1);
+        assert_eq!(ContentHash::from_json(&app.ctrl.doc), edited_doc_hash);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("redo solid")
+                .canonical_brep_sha256()
+                .expect("redo sha"),
+            edited_solid_sha
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - edited_vol).abs() < 1e-9);
+
+        let _ = hainbuch_kernel::drain_retired_occt_resources();
+        let mut final_ret = hainbuch_kernel::occt_retirement_telemetry();
+        if final_ret.pending_count > 0 {
+            let _ = hainbuch_kernel::drain_retired_occt_resources();
+            final_ret = hainbuch_kernel::occt_retirement_telemetry();
+        }
+        assert_eq!(final_ret.pending_count, 0);
+        assert_eq!(final_ret.pending_bytes, 0);
+
+        eprintln!(
+            "[C18B_DESKTOP_S2_CANCEL_UNWIND] ui_submit_ms={ui_submit_ms:.3} \
+             cancel_ui_click_ms={cancel_ui_click_ms:.3} \
+             job_cancel_reaction_ms={job_cancel_reaction_ms:.3} holder_ms={holder_ms:.2} \
+             holder_tls_hold_ms={:.2} tls_cancel_waits={} tls_cancel_wait_ms={:.3} \
+             tls_hold_ms={:.2} global_cancel_waits_delta={global_cancel_waits_delta} \
+             global_cancel_wait_ms={:.3} deferred_during_hold={deferred_during_hold} \
+             deferred_total_delta={deferred_total_delta} drained_total_delta={drained_total_delta} \
+             explicit_drained={explicit_drained} pending_after_drain={} | \
+             preview_ui_submit_ms={preview_ui_submit_ms:.3} \
+             preview_cancel_ui_ms={preview_cancel_ui_ms:.3} final_pending={}",
+            holder_tls.total_hold_ns as f64 / 1_000_000.0,
+            worker_tel.occt_profile.cancelled_waits,
+            worker_tel.occt_profile.cancelled_wait_ns as f64 / 1_000_000.0,
+            worker_tel.occt_profile.total_hold_ns as f64 / 1_000_000.0,
+            global_cancel_wait_ns_delta as f64 / 1_000_000.0,
+            retire_after_drain.pending_count,
+            final_ret.pending_count,
+        );
     }
 }

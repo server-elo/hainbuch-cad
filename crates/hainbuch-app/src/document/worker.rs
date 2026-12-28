@@ -69,10 +69,31 @@ struct QueuedJob {
     work: JobClosure,
 }
 
+/// Shared serializer for Cycle 18B contention tests in `hainbuch-app` that observe process-wide
+/// OCCT mutex/retirement deltas alongside per-thread TLS profiles.
+#[cfg(test)]
+pub(crate) fn lock_c18b_contention_test_serializer() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Thread-local OCCT kernel mutex & wall-time telemetry captured on the OS worker thread
+/// for the most recently finished (completed or cooperatively cancelled) background job.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerJobOcctTelemetry {
+    pub(crate) job_gen: u64,
+    pub(crate) wall_ms: f64,
+    pub(crate) cancelled: bool,
+    pub(crate) occt_profile: hainbuch_kernel::OcctThreadMutexProfile,
+}
+
 struct WorkerPoolInner {
     active_slots: usize,
     pending: Option<QueuedJob>,
     shutting_down: bool,
+    #[cfg(test)]
+    last_job_telemetry: Option<WorkerJobOcctTelemetry>,
 }
 
 fn lock_pool(mutex: &Mutex<WorkerPoolInner>) -> MutexGuard<'_, WorkerPoolInner> {
@@ -124,7 +145,37 @@ impl Drop for WorkerSlotGuard {
     }
 }
 
-fn run_single_job(job: QueuedJob, gen_arc: &Arc<AtomicU64>) {
+fn record_worker_job_telemetry(
+    #[cfg_attr(not(test), allow(unused_variables))] pool: &Arc<Mutex<WorkerPoolInner>>,
+    job_gen: u64,
+    label: &str,
+    wall_ms: f64,
+    cancelled: bool,
+    occt_profile: hainbuch_kernel::OcctThreadMutexProfile,
+) {
+    log::debug!(
+        "bg-worker job '{label}' (gen={job_gen}, cancelled={cancelled}) wall={wall_ms:.2}ms \
+         occt_acq={} contended={} cancel_waits={} wait={:.2}ms cancel_wait={:.2}ms hold={:.2}ms",
+        occt_profile.acquisitions,
+        occt_profile.contended,
+        occt_profile.cancelled_waits,
+        occt_profile.total_wait_ns as f64 / 1_000_000.0,
+        occt_profile.cancelled_wait_ns as f64 / 1_000_000.0,
+        occt_profile.total_hold_ns as f64 / 1_000_000.0,
+    );
+    #[cfg(test)]
+    {
+        let mut inner = lock_pool(pool);
+        inner.last_job_telemetry = Some(WorkerJobOcctTelemetry {
+            job_gen,
+            wall_ms,
+            cancelled,
+            occt_profile,
+        });
+    }
+}
+
+fn run_single_job(job: QueuedJob, gen_arc: &Arc<AtomicU64>, pool: &Arc<Mutex<WorkerPoolInner>>) {
     let QueuedJob {
         job_gen,
         label,
@@ -132,18 +183,45 @@ fn run_single_job(job: QueuedJob, gen_arc: &Arc<AtomicU64>) {
         tx,
         work,
     } = job;
+    hainbuch_kernel::reset_occt_thread_mutex_profile();
+    let job_t0 = std::time::Instant::now();
     let outcome = {
         let _occt_cancel_guard =
             hainbuch_kernel::ScopedOcctCancelGuard::bind(job_ctx.cancellation.kernel_flag());
         if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
             drop(work);
+            record_worker_job_telemetry(
+                pool,
+                job_gen,
+                &label,
+                job_t0.elapsed().as_secs_f64() * 1000.0,
+                true,
+                hainbuch_kernel::occt_thread_mutex_profile(),
+            );
             return;
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&job_ctx)))
     };
     if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
+        drop(outcome);
+        record_worker_job_telemetry(
+            pool,
+            job_gen,
+            &label,
+            job_t0.elapsed().as_secs_f64() * 1000.0,
+            true,
+            hainbuch_kernel::occt_thread_mutex_profile(),
+        );
         return;
     }
+    record_worker_job_telemetry(
+        pool,
+        job_gen,
+        &label,
+        job_t0.elapsed().as_secs_f64() * 1000.0,
+        false,
+        hainbuch_kernel::occt_thread_mutex_profile(),
+    );
     match outcome {
         Ok(Some(res)) => {
             let _ = tx.send((job_gen, res));
@@ -283,6 +361,8 @@ impl Default for BackgroundWorker {
                 active_slots: 0,
                 pending: None,
                 shutting_down: false,
+                #[cfg(test)]
+                last_job_telemetry: None,
             })),
             pool_cvar: Arc::new(Condvar::new()),
             rx: None,
@@ -338,6 +418,31 @@ impl BackgroundWorker {
     /// Number of currently live background worker threads (drops to `0` once cancelled jobs exit).
     pub fn active_thread_count(&self) -> usize {
         self.live_threads.load(Ordering::Acquire)
+    }
+
+    /// Returns the thread-local OCCT mutex & wall-time telemetry captured for the most recently
+    /// finished (completed or cooperatively cancelled) background worker job.
+    #[cfg(test)]
+    pub(crate) fn last_job_occt_telemetry(&self) -> Option<WorkerJobOcctTelemetry> {
+        lock_pool(&self.pool).last_job_telemetry.clone()
+    }
+
+    /// Deterministic test helper: blocks on `pool_cvar` (zero sleep-polling jitter) until all
+    /// worker threads have finished unwinding and no pending job remains.
+    #[cfg(test)]
+    pub(crate) fn wait_until_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = lock_pool(&self.pool);
+        while inner.active_slots > 0 || inner.pending.is_some() {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            match self.pool_cvar.wait_timeout(inner, rem) {
+                Ok((guard, _)) => inner = guard,
+                Err(poisoned) => inner = poisoned.into_inner().0,
+            }
+        }
+        true
     }
 
     /// Non-blocking cleanup of already-exited `JoinHandle`s.
@@ -423,7 +528,7 @@ impl BackgroundWorker {
                 let mut slot_guard = slot_guard;
                 let mut current = queued;
                 loop {
-                    run_single_job(current, &gen_arc);
+                    run_single_job(current, &gen_arc, &pool_arc);
                     let mut inner = lock_pool(&pool_arc);
                     if !inner.shutting_down {
                         if let Some(next_job) = inner.pending.take() {
@@ -1440,10 +1545,12 @@ impl BackgroundWorker {
                 if job_ctx.is_cancelled() {
                     return None;
                 }
+                let unwind_solids = gate.unwind_solids;
+                let live_solid_ref = unwind_solids.first();
                 job_ctx.set_progress(0.10);
                 let mut batch = stage_design_table_csv_cancellable(
                     &doc,
-                    None,
+                    live_solid_ref,
                     &csv,
                     &opts,
                     Some(&job_ctx.cancellation),
@@ -1453,8 +1560,10 @@ impl BackgroundWorker {
                     let _ = gate.release_rx.recv();
                 }
                 if job_ctx.is_cancelled() || batch.cancelled {
+                    drop(unwind_solids);
                     return None;
                 }
+                drop(unwind_solids);
                 if !design_table_identities_match_without_brep(
                     &batch.request_identity,
                     &captured_identity,
@@ -1595,6 +1704,7 @@ pub(crate) struct DesignTableJobTestGate {
     entered_tx: Sender<()>,
     release_rx: Receiver<()>,
     before_compute: bool,
+    unwind_solids: Vec<BrepSolid>,
 }
 
 #[cfg(test)]
@@ -1606,6 +1716,13 @@ pub(crate) struct DesignTableJobTestGateHandle {
 #[cfg(test)]
 impl DesignTableJobTestGate {
     pub(crate) fn pair(before_compute: bool) -> (Self, DesignTableJobTestGateHandle) {
+        Self::pair_with_unwind_solids(before_compute, Vec::new())
+    }
+
+    pub(crate) fn pair_with_unwind_solids(
+        before_compute: bool,
+        unwind_solids: Vec<BrepSolid>,
+    ) -> (Self, DesignTableJobTestGateHandle) {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         (
@@ -1613,6 +1730,7 @@ impl DesignTableJobTestGate {
                 entered_tx,
                 release_rx,
                 before_compute,
+                unwind_solids,
             },
             DesignTableJobTestGateHandle {
                 entered_rx,
@@ -3105,6 +3223,259 @@ DN140_Heavy,140,24,Aluminum6061
             live_counter.load(Ordering::Acquire),
             0,
             "all design table worker threads must exit cleanly on Drop"
+        );
+    }
+
+    #[test]
+    fn c18b_worker_tls_contention_cancel_and_retirement_drain() {
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+
+        let _serial_guard = lock_c18b_contention_test_serializer();
+
+        // Build a deterministic 8-hole parametric plate whose Design-Table rebuild creates multiple
+        // intermediate BrepSolids across sequential OCCT boolean cuts.
+        let mut doc = PartDocument::empty("C18B_WorkerCancelPlate");
+        doc.set_parameter("Plate_H", "20", "mm", "plate thickness");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-30.0, -30.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let base_fid = doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.bind_parameter(base_fid, "depth_mm", "Plate_H");
+        for i in 0..8 {
+            let mut hsk = Sketch2D::new();
+            let angle = (i as f64) * std::f64::consts::TAU / 8.0;
+            hsk.add_circle(18.0 * angle.cos(), 18.0 * angle.sin(), 3.2, false);
+            let h_id = doc.push_feature(
+                format!("HoleSk_{i}"),
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 20.0),
+                    plane_feature_id: None,
+                    sketch: hsk,
+                },
+            );
+            doc.push_feature(
+                format!("HoleCut_{i}"),
+                FeatureKind::ExtrudeCut {
+                    sketch_id: h_id,
+                    depth_mm: 35.0,
+                    through_all: true,
+                    symmetric: false,
+                    reverse: true,
+                },
+            );
+        }
+        let baseline = doc.rebuild(0.35);
+        let baseline_solid = baseline.solid.as_ref().expect("baseline plate solid");
+        let unwind_solid_1 = baseline_solid.deep_copy().expect("unwind solid 1");
+        let _ = unwind_solid_1.canonical_brep_sha256().expect("warm sha 1");
+        let unwind_solid_2 = baseline_solid.deep_copy().expect("unwind solid 2");
+        let _ = unwind_solid_2.canonical_brep_sha256().expect("warm sha 2");
+
+        // Pre-build a deterministic 16-hole drilled plate whose fine tessellation holds
+        // `FairOcctMutex` cleanly for ~300-400 ms on this host.
+        let holder_plate =
+            BrepSolid::make_box([120.0, 120.0, 16.0], [0.0, 0.0, 0.0]).expect("holder plate");
+        let mut holes = Vec::new();
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = 20.0 + (ix as f64) * 26.0;
+                let y = 20.0 + (iy as f64) * 26.0;
+                holes.push(
+                    BrepSolid::make_cylinder(5.5, 22.0, [x, y, -3.0], [0.0, 0.0, 1.0])
+                        .expect("holder hole"),
+                );
+            }
+        }
+        let hole_refs: Vec<&BrepSolid> = holes.iter().collect();
+        let holder_solid = holder_plate
+            .cut_many(&hole_refs)
+            .expect("holder cut_many")
+            .fillet(&[1, 2, 3, 4], 1.2)
+            .expect("holder fillet");
+        drop(holes);
+        drop(holder_plate);
+
+        let csv = "\
+ConfigName,Plate_H
+P_22,22
+P_24,24
+P_26,26
+P_28,28
+";
+        let opts = DesignTableValidationOptions {
+            deflection_mm: 0.35,
+            ..DesignTableValidationOptions::default()
+        };
+        let req_id = DesignTableRequestIdentity::compute(&doc, Some(baseline_solid), csv, &opts);
+
+        let _ = hainbuch_kernel::drain_retired_occt_resources();
+        let global_before = hainbuch_kernel::occt_global_mutex_profile();
+        let retire_before = hainbuch_kernel::occt_retirement_telemetry();
+
+        let holder_go = Arc::new(Barrier::new(2));
+        let holder_started = Arc::new(AtomicBool::new(false));
+        let holder_done = Arc::new(AtomicBool::new(false));
+        let go_clone = Arc::clone(&holder_go);
+        let started_clone = Arc::clone(&holder_started);
+        let done_clone = Arc::clone(&holder_done);
+        let holder_thread = std::thread::Builder::new()
+            .name("c18b-worker-occt-holder".into())
+            .spawn(move || {
+                hainbuch_kernel::reset_occt_thread_mutex_profile();
+                go_clone.wait();
+                started_clone.store(true, Ordering::Release);
+                let t0 = std::time::Instant::now();
+                let _mesh = holder_solid.tessellate(0.008, 0.03);
+                let holder_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                done_clone.store(true, Ordering::Release);
+                (holder_ms, hainbuch_kernel::occt_thread_mutex_profile())
+            })
+            .expect("spawn holder");
+
+        let mut worker = BackgroundWorker::default();
+        let (gate, mut handle) = DesignTableJobTestGate::pair_with_unwind_solids(
+            true,
+            vec![unwind_solid_1, unwind_solid_2],
+        );
+        let t_sub = std::time::Instant::now();
+        worker
+            .submit_design_table_validation_with_test_gate(
+                doc,
+                601,
+                req_id,
+                csv.to_string(),
+                opts,
+                gate,
+            )
+            .expect("submit worker cancel job");
+        let ui_submit_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            ui_submit_ms < 10.0,
+            "UI submit must be non-blocking, took {ui_submit_ms:.3} ms"
+        );
+        assert!(handle.wait_entered(std::time::Duration::from_secs(10)));
+
+        // Start the sustained ~350 ms OCCT holder FIRST so it enters FIFO ahead of our worker,
+        // then release the worker into Row 1 Feature 1 (`extrude_polygon`, 100% cancellable!)
+        // so it deterministically queues in `FairOcctMutex::lock_cancellable` even under 10-thread
+        // parallel libtest load!
+        holder_go.wait();
+        let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !holder_started.load(Ordering::Acquire)
+            && std::time::Instant::now() < started_deadline
+        {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        handle.release();
+        std::thread::sleep(std::time::Duration::from_millis(45));
+
+        // Cancel while holder is STILL active and measure condvar-woken unwind reaction time!
+        let t_cancel_ui = std::time::Instant::now();
+        worker.cancel_current();
+        let cancel_ui_ms = t_cancel_ui.elapsed().as_secs_f64() * 1000.0;
+
+        let t_unwind = std::time::Instant::now();
+        assert!(
+            worker.wait_until_idle(std::time::Duration::from_secs(10)),
+            "cancelled worker must exit promptly under active OCCT hold"
+        );
+        let job_cancel_ms = t_unwind.elapsed().as_secs_f64() * 1000.0;
+        let holder_still_active_on_exit = !holder_done.load(Ordering::Acquire);
+        let retire_during_hold = hainbuch_kernel::occt_retirement_telemetry();
+        let worker_tel = worker
+            .last_job_occt_telemetry()
+            .expect("worker must record TLS OCCT telemetry on cancel");
+        let global_during_hold = hainbuch_kernel::occt_global_mutex_profile();
+
+        let (holder_ms, holder_tls) = holder_thread.join().expect("join holder");
+        let explicit_drained = hainbuch_kernel::drain_retired_occt_resources();
+        let mut retire_after_drain = hainbuch_kernel::occt_retirement_telemetry();
+        if retire_after_drain.pending_count > 0 {
+            let _ = hainbuch_kernel::drain_retired_occt_resources();
+            retire_after_drain = hainbuch_kernel::occt_retirement_telemetry();
+        }
+
+        assert!(
+            holder_still_active_on_exit,
+            "worker must cancel & unwind intermediate BrepSolids BEFORE holder finishes \
+             (job_cancel_ms={job_cancel_ms:.2}, holder_ms={holder_ms:.2})"
+        );
+        assert!(worker_tel.cancelled);
+        assert_eq!(worker_tel.job_gen, 1);
+        assert!(
+            worker_tel.occt_profile.cancelled_waits >= 1,
+            "worker TLS must record cancelled_waits >= 1, got {:?}",
+            worker_tel.occt_profile
+        );
+        assert!(
+            worker_tel.occt_profile.cancelled_wait_ns > 0,
+            "worker TLS must record cancelled_wait_ns > 0"
+        );
+        assert!(
+            global_during_hold.cancelled_waits > global_before.cancelled_waits
+                && global_during_hold.cancelled_wait_ns > global_before.cancelled_wait_ns,
+            "global profile must account for cancelled wait"
+        );
+        let deferred_delta_hold = retire_during_hold
+            .deferred_total
+            .saturating_sub(retire_before.deferred_total);
+        let deferred_delta_total = retire_after_drain
+            .deferred_total
+            .saturating_sub(retire_before.deferred_total);
+        let drained_delta_total = retire_after_drain
+            .drained_total
+            .saturating_sub(retire_before.drained_total);
+        assert!(
+            deferred_delta_hold >= 1,
+            "stack-unwind BrepSolid drops under active hold must defer (delta={deferred_delta_hold})"
+        );
+        assert!(
+            drained_delta_total >= deferred_delta_hold,
+            "all deferred drops must be drained (deferred={deferred_delta_total}, drained={drained_delta_total})"
+        );
+        assert_eq!(retire_after_drain.pending_count, 0);
+        assert_eq!(retire_after_drain.pending_bytes, 0);
+        assert!(worker.poll_result().is_none());
+
+        eprintln!(
+            "[C18B_WORKER_CANCEL_TLS] ui_submit_ms={ui_submit_ms:.3} cancel_ui_ms={cancel_ui_ms:.3} \
+             job_cancel_ms={job_cancel_ms:.3} holder_ms={holder_ms:.2} holder_hold_ms={:.2} \
+             worker_wall_ms={:.2} tls_cancel_waits={} tls_cancel_wait_ms={:.3} tls_hold_ms={:.2} \
+             global_cancel_wait_ms={:.3} deferred_hold={} deferred_total={} drained_total={} \
+             explicit_drained={} pending_after_drain={}",
+            holder_tls.total_hold_ns as f64 / 1_000_000.0,
+            worker_tel.wall_ms,
+            worker_tel.occt_profile.cancelled_waits,
+            worker_tel.occt_profile.cancelled_wait_ns as f64 / 1_000_000.0,
+            worker_tel.occt_profile.total_hold_ns as f64 / 1_000_000.0,
+            global_during_hold
+                .cancelled_wait_ns
+                .saturating_sub(global_before.cancelled_wait_ns) as f64
+                / 1_000_000.0,
+            deferred_delta_hold,
+            deferred_delta_total,
+            drained_delta_total,
+            explicit_drained,
+            retire_after_drain.pending_count,
         );
     }
 }

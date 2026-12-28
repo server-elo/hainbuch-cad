@@ -1,4 +1,5 @@
 #include "occt_bridge.h"
+#include "occt_fair_lock.hpp"
 #include "hainbuch-kernel/src/lib.rs.h"
 
 #include <fstream>
@@ -232,9 +233,12 @@ std::unique_ptr<OcctCancelFlag> new_occt_cancel_flag() {
     return std::make_unique<OcctCancelFlag>();
 }
 
+static FairOcctMutex& global_occt_kernel_mutex() noexcept;
+
 void set_occt_cancel_flag(const OcctCancelFlag& flag) {
     if (flag.state) {
         flag.state->store(true, std::memory_order_release);
+        global_occt_kernel_mutex().notify_cancel_waiters();
     }
 }
 
@@ -341,49 +345,72 @@ static constexpr double MAX_CAD_DIM = 1e6;
 
 // Guard OpenCASCADE modeling algorithms (BOPAlgo / ChFi3d / BRepOffsetAPI) against
 // internal static/global cache races in OCCT 7.6–7.9 when invoked concurrently from
-// parallel Rust test threads or concurrent HTTP workers. Uses `recursive_timed_mutex`
-// so cancellable operations abort out of the lock queue in <= 1 ms instead of blocking.
-static std::recursive_timed_mutex g_occt_kernel_mutex;
-static std::atomic<uint64_t> g_occt_mutex_acquisitions{0};
-static std::atomic<uint64_t> g_occt_mutex_contended{0};
-static std::atomic<uint64_t> g_occt_mutex_wait_ns{0};
-static std::atomic<uint64_t> g_occt_mutex_max_wait_ns{0};
+// parallel Rust test threads or concurrent HTTP workers.
+//
+// Uses `FairOcctMutex` (strict reentrant FIFO queue with intrusive stack-allocated
+// `WaiterNode`s, event-driven cancellation wakeups, and zero hot-core barge-in) paired with
+// `BoundedRetireQueue` (no-throw deferred handle destruction with bounded count/byte caps).
+//
+// Process-wide singleton uses intentional process-lifetime heap storage (immortal) plus an
+// `atexit` drain so late Rust `OnceLock`/static drops at shutdown never hit Static Destruction
+// Order Fiasco, while finite `FairOcctMutex`/`BoundedRetireQueue` instances in unit/sanitizer
+// tests destroy cleanly with zero leaks.
+static void atexit_drain_retired_occt_resources();
+
+struct GlobalOcctRuntime {
+    FairOcctMutex kernel_mutex;
+    BoundedRetireQueue retire_queue;
+    std::mutex exchange_mutex;
+
+    GlobalOcctRuntime() {
+        kernel_mutex.set_pre_unlock_hook(
+            &BoundedRetireQueue::pre_unlock_drain_hook,
+            &retire_queue);
+        std::atexit(&atexit_drain_retired_occt_resources);
+    }
+};
+
+static GlobalOcctRuntime& global_occt_runtime() noexcept {
+    static GlobalOcctRuntime* instance = new GlobalOcctRuntime();
+    return *instance;
+}
+
+static FairOcctMutex& global_occt_kernel_mutex() noexcept {
+    return global_occt_runtime().kernel_mutex;
+}
+
+static BoundedRetireQueue& global_occt_retire_queue() noexcept {
+    return global_occt_runtime().retire_queue;
+}
+
+static void atexit_drain_retired_occt_resources() {
+    try {
+        (void)global_occt_retire_queue().drain_all(global_occt_kernel_mutex());
+    } catch (...) {
+    }
+}
+
+static FairOcctMutex& g_occt_kernel_mutex = global_occt_kernel_mutex();
 
 struct OcctScopedLock {
-    std::recursive_timed_mutex& m;
+    FairOcctMutex& m;
     bool locked = false;
     explicit OcctScopedLock(
-        std::recursive_timed_mutex& mtx,
+        FairOcctMutex& mtx,
         const char* cancellable_op = nullptr)
         : m(mtx) {
         if (cancellable_op != nullptr) {
-            occt_throw_if_cancelled(cancellable_op);
-        }
-        g_occt_mutex_acquisitions.fetch_add(1, std::memory_order_relaxed);
-        if (m.try_lock()) {
+            const FairLockResult res = m.lock_cancellable([]() noexcept {
+                return occt_is_cancelled();
+            });
+            if (res == FairLockResult::Cancelled) {
+                throw OcctCancelledError(cancellable_op);
+            }
             locked = true;
             return;
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        if (cancellable_op != nullptr) {
-            while (!m.try_lock_for(std::chrono::milliseconds(1))) {
-                occt_throw_if_cancelled(cancellable_op);
-            }
-        } else {
-            m.lock();
-        }
+        m.lock_blocking();
         locked = true;
-        const uint64_t wait_ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - t0)
-                .count());
-        g_occt_mutex_contended.fetch_add(1, std::memory_order_relaxed);
-        g_occt_mutex_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
-        uint64_t prev = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
-        while (wait_ns > prev &&
-               !g_occt_mutex_max_wait_ns.compare_exchange_weak(
-                   prev, wait_ns, std::memory_order_relaxed)) {
-        }
     }
     ~OcctScopedLock() {
         if (locked) {
@@ -395,26 +422,30 @@ struct OcctScopedLock {
 };
 
 ShapeHandle::~ShapeHandle() {
-    try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
-        shape.Nullify();
-    } catch (...) {
+    if (owned_shape) {
+        const uint64_t est = estimated_retire_bytes();
+        global_occt_retire_queue().retire_or_destroy_inline(
+            global_occt_kernel_mutex(),
+            std::move(owned_shape),
+            est);
     }
 }
 
 ShapeBatchBuilder::~ShapeBatchBuilder() {
-    try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
-        shapes.Clear();
-    } catch (...) {
+    if (owned_shapes) {
+        global_occt_retire_queue().retire_or_destroy_inline(
+            global_occt_kernel_mutex(),
+            std::move(owned_shapes),
+            estimated_bytes);
     }
 }
 
 AssemblyStepBuilder::~AssemblyStepBuilder() {
-    try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
-        parts.clear();
-    } catch (...) {
+    if (owned_parts) {
+        global_occt_retire_queue().retire_or_destroy_inline(
+            global_occt_kernel_mutex(),
+            std::move(owned_parts),
+            estimated_bytes);
     }
 }
 
@@ -3951,7 +3982,7 @@ std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
 }
 
 std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "NewShapeBatchBuilder");
     try {
         return std::make_unique<ShapeBatchBuilder>();
     } catch (const Standard_Failure& ex) {
@@ -3965,10 +3996,11 @@ std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
 }
 
 void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "AddShapeToBatch");
     try {
         if (!shape.shape.IsNull()) {
             batch.shapes.Append(shape.shape);
+            batch.estimated_bytes += shape.estimated_retire_bytes();
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
@@ -11377,6 +11409,11 @@ TessellationResult tessellate_shape(
             }
         }
 
+        const uint64_t tri_hint =
+            4096ULL +
+            static_cast<uint64_t>(out.positions.size()) * 16ULL +
+            static_cast<uint64_t>(out.indices.size()) * 8ULL;
+        shape.note_retire_bytes_hint(tri_hint);
         return out;
     } catch (const Standard_Failure&) {
         return TessellationResult{};
@@ -11813,7 +11850,8 @@ InertiaPropsResult compute_inertia_props(const ShapeHandle& shape) {
 
 // OCCT STEPControl / IGESControl share non-thread-safe global XSControl / Interface_Static state.
 // Guard all STEP/IGES data-exchange calls to prevent SIGBUS/SIGSEGV under concurrent threads.
-static std::mutex g_occt_exchange_mutex;
+// Strict lock order: `g_occt_kernel_mutex -> g_occt_exchange_mutex` (immortal runtime reference).
+static std::mutex& g_occt_exchange_mutex = global_occt_runtime().exchange_mutex;
 static std::once_flag g_occt_msg_once;
 
 static void silence_occt_stdout() {
@@ -11953,6 +11991,8 @@ static void export_step_file_with_schema(
     const ShapeHandle& shape,
     rust::Str path,
     const char* schema_name) {
+    std::string p = to_std_string(path);
+    std::string prod_name = stem_from_path(p, "Hainbuch_Part");
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ExportSTEP");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
@@ -11971,8 +12011,6 @@ static void export_step_file_with_schema(
             }
         } schema_guard;
 
-        std::string p = to_std_string(path);
-        std::string prod_name = stem_from_path(p, "Hainbuch_Part");
         Interface_Static::SetCVal("write.step.schema", schema_name);
         Interface_Static::SetCVal("write.step.unit", "MM");
         Interface_Static::SetCVal("write.step.product.name", prod_name.c_str());
@@ -12125,6 +12163,9 @@ static void export_step_ap242_semantic_pmi_impl(
     const std::vector<PmiGdtInputCpp>& gdts,
     const std::vector<PmiDatumInputCpp>& datums,
     const std::vector<PmiDimInputCpp>& dims) {
+    std::string clean_part_name = sanitize_step_name(
+        raw_part_name,
+        stem_from_path(p, "Hainbuch_Part"));
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ExportSTEPPMI");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export null shape to STEP AP242 PMI");
@@ -12133,9 +12174,6 @@ static void export_step_ap242_semantic_pmi_impl(
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
         STEPControl_Controller::Init();
-        std::string clean_part_name = sanitize_step_name(
-            raw_part_name,
-            stem_from_path(p, "Hainbuch_Part"));
 
         struct SchemaRestorer {
             ~SchemaRestorer() {
@@ -12629,10 +12667,11 @@ void export_step_ap242_semantic_pmi_file(
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    std::string name_copy = to_std_string(assembly_name);
+    OcctScopedLock lock(g_occt_kernel_mutex, "NewAssemblyStepBuilder");
     try {
         auto b = std::make_unique<AssemblyStepBuilder>();
-        b->assembly_name = to_std_string(assembly_name);
+        b->assembly_name = std::move(name_copy);
         return b;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
@@ -12652,19 +12691,23 @@ void add_assembly_step_part(
     float g,
     float b,
     float a) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    std::string part_name = to_std_string(name);
+    OcctScopedLock lock(g_occt_kernel_mutex, "AddAssemblyStepPart");
     try {
         if (shape.shape.IsNull()) {
             return;
         }
         AssemblyStepPartEntry entry;
         entry.shape = shape.shape;
-        entry.name = to_std_string(name);
+        entry.name = std::move(part_name);
         entry.r = std::isfinite(r) ? std::clamp(r, 0.0f, 1.0f) : 0.7f;
         entry.g = std::isfinite(g) ? std::clamp(g, 0.0f, 1.0f) : 0.7f;
         entry.b = std::isfinite(b) ? std::clamp(b, 0.0f, 1.0f) : 0.7f;
         entry.a = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
+        const uint64_t part_bytes =
+            shape.estimated_retire_bytes() + static_cast<uint64_t>(entry.name.size());
         builder.parts.push_back(std::move(entry));
+        builder.estimated_bytes += part_bytes;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT add_assembly_step_part error: ") + occt_err_msg(ex));
@@ -12676,6 +12719,10 @@ void add_assembly_step_part(
 }
 
 void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
+    std::string p = to_std_string(path);
+    std::string root_name = sanitize_step_name(
+        builder.assembly_name,
+        stem_from_path(p, "Hainbuch_Assembly"));
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ExportAssemblySTEP");
     if (builder.parts.empty()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty assembly to STEP");
@@ -12684,10 +12731,6 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
         STEPControl_Controller::Init();
-        std::string p = to_std_string(path);
-        std::string root_name = sanitize_step_name(
-            builder.assembly_name,
-            stem_from_path(p, "Hainbuch_Assembly"));
 
         Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
         if (app.IsNull()) {
@@ -13382,31 +13425,34 @@ std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scal
     static constexpr std::streamoff MAX_STL_FILE_BYTES = 50LL * 1024LL * 1024LL; // 50 MiB
     static constexpr int MAX_STL_TRIANGLES = 100000;
 
-    OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ImportSTL");
     if (!std::isfinite(scale_factor) || scale_factor <= 1e-4 || scale_factor > 1e4) {
         throw std::runtime_error(
             "E_INVALID_INPUT|STL scale_factor must be finite and in (1e-4, 1e4]");
     }
+    occt_throw_if_cancelled("ImportSTL");
+    std::string p = to_std_string(path);
+
+    // Guard 1 (pure filesystem pre-check outside OCCT mutex): verify file opens and size <= 50 MiB
+    // before acquiring `g_occt_kernel_mutex` to prevent I/O stalls from blocking other kernel callers.
+    {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        }
+        std::streamoff file_size = ifs.tellg();
+        if (file_size < 0) {
+            throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        }
+        if (file_size > MAX_STL_FILE_BYTES) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|STL file exceeds maximum allowed size of 50 MiB");
+        }
+    }
+
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ImportSTL");
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
-        std::string p = to_std_string(path);
-
-        // Guard 1: Check file size <= 50 MiB before parsing to prevent OOM/DoS.
-        {
-            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-            if (!ifs.is_open()) {
-                throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
-            }
-            std::streamoff file_size = ifs.tellg();
-            if (file_size < 0) {
-                throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
-            }
-            if (file_size > MAX_STL_FILE_BYTES) {
-                throw std::runtime_error(
-                    "E_INVALID_INPUT|STL file exceeds maximum allowed size of 50 MiB");
-            }
-        }
 
         // Guard 2: Load triangulation via RWStl first and reject meshes > 100,000 triangles
         // before BRep topology creation / BRepBuilderAPI_Sewing (prevents CPU/memory DoS).
@@ -13660,32 +13706,37 @@ static void canonicalize_transient_tshape_flags(TopoDS_Shape& s) {
 }
 
 rust::String export_brep_ascii(const ShapeHandle& shape) {
-    OcctScopedLock lock(g_occt_kernel_mutex, "ExportBREPAscii");
-    if (shape.shape.IsNull()) {
-        throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
-    }
-    try {
-        // Deep-copy & strip transient display triangulations and transient runtime TShape flags
-        // so the analytical B-Rep serialization depends strictly on exact geometry & topology,
-        // independent of tessellation deflection, read-only audits, or cache reuse history.
-        BRepBuilderAPI_Copy copier(shape.shape, true, false);
-        if (!copier.IsDone() || copier.Shape().IsNull()) {
-            throw std::runtime_error("E_IO|OCCT BREP ASCII copy failed");
+    std::string brep_str;
+    {
+        OcctScopedLock lock(g_occt_kernel_mutex, "ExportBREPAscii");
+        if (shape.shape.IsNull()) {
+            throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
         }
-        TopoDS_Shape clean = copier.Shape();
-        BRepTools::Clean(clean);
-        canonicalize_transient_tshape_flags(clean);
-        std::ostringstream oss;
-        oss.imbue(std::locale::classic());
-        BRepTools::Write(clean, oss);
-        return rust::String(oss.str());
-    } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_IO|OCCT BREP ASCII export error: ") + occt_err_msg(ex));
-    } catch (const std::exception&) {
-        throw;
-    } catch (...) {
-        throw std::runtime_error("E_IO|Unknown C++ exception in export_brep_ascii");
+        try {
+            // Deep-copy & strip transient display triangulations and transient runtime TShape flags
+            // so the analytical B-Rep serialization depends strictly on exact geometry & topology,
+            // independent of tessellation deflection, read-only audits, or cache reuse history.
+            BRepBuilderAPI_Copy copier(shape.shape, true, false);
+            if (!copier.IsDone() || copier.Shape().IsNull()) {
+                throw std::runtime_error("E_IO|OCCT BREP ASCII copy failed");
+            }
+            TopoDS_Shape clean = copier.Shape();
+            BRepTools::Clean(clean);
+            canonicalize_transient_tshape_flags(clean);
+            std::ostringstream oss;
+            oss.imbue(std::locale::classic());
+            BRepTools::Write(clean, oss);
+            brep_str = oss.str();
+        } catch (const Standard_Failure& ex) {
+            throw std::runtime_error(std::string("E_IO|OCCT BREP ASCII export error: ") + occt_err_msg(ex));
+        } catch (const std::exception&) {
+            throw;
+        } catch (...) {
+            throw std::runtime_error("E_IO|Unknown C++ exception in export_brep_ascii");
+        }
     }
+    // UTF-8 validation & Rust String allocation happen strictly outside `g_occt_kernel_mutex`.
+    return rust::String(brep_str);
 }
 
 std::unique_ptr<ShapeHandle> transform_shape(
@@ -15518,8 +15569,10 @@ GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
 }
 
 ShapeHistoryFfi get_shape_history(const ShapeHandle& shape) {
+    // Lock-free read: `face_history`, `deleted_a_faces`, and `deleted_b_faces` are plain C++
+    // `std::vector`s populated exclusively during `ShapeHandle` construction before returning
+    // across FFI and are strictly immutable thereafter (zero OCCT access).
     try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
         ShapeHistoryFfi out;
         for (const auto& rec : shape.face_history) {
             FaceHistoryEntryFfi e{};
@@ -16018,6 +16071,7 @@ uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape) {
             }
         }
 
+        shape.note_retire_bytes_hint(total);
         return total;
     } catch (...) {
         return 0;
@@ -16419,19 +16473,79 @@ bool check_healing_geom_prerequisites_ffi(
 }
 
 OcctMutexProfileFfi get_occt_mutex_profile() {
+    const FairMutexGlobalProfile p = global_occt_kernel_mutex().global_profile();
     OcctMutexProfileFfi out{};
-    out.acquisitions = g_occt_mutex_acquisitions.load(std::memory_order_relaxed);
-    out.contended = g_occt_mutex_contended.load(std::memory_order_relaxed);
-    out.total_wait_ns = g_occt_mutex_wait_ns.load(std::memory_order_relaxed);
-    out.max_wait_ns = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
+    out.acquisitions = p.acquisitions;
+    out.contended = p.contended;
+    out.total_wait_ns = p.total_wait_ns;
+    out.max_wait_ns = p.max_wait_ns;
     return out;
 }
 
 void reset_occt_mutex_profile() {
-    g_occt_mutex_acquisitions.store(0, std::memory_order_relaxed);
-    g_occt_mutex_contended.store(0, std::memory_order_relaxed);
-    g_occt_mutex_wait_ns.store(0, std::memory_order_relaxed);
-    g_occt_mutex_max_wait_ns.store(0, std::memory_order_relaxed);
+    global_occt_kernel_mutex().reset_global_profile();
+}
+
+OcctGlobalMutexProfileFfi get_occt_global_mutex_profile() {
+    const FairMutexGlobalProfile p = global_occt_kernel_mutex().global_profile();
+    OcctGlobalMutexProfileFfi out{};
+    out.acquisitions = p.acquisitions;
+    out.contended = p.contended;
+    out.cancelled_waits = p.cancelled_waits;
+    out.total_wait_ns = p.total_wait_ns;
+    out.cancelled_wait_ns = p.cancelled_wait_ns;
+    out.max_wait_ns = p.max_wait_ns;
+    out.total_hold_ns = p.total_hold_ns;
+    return out;
+}
+
+OcctThreadMutexProfileFfi get_occt_thread_mutex_profile() {
+    const FairMutexThreadProfile& p = current_thread_occt_mutex_profile();
+    OcctThreadMutexProfileFfi out{};
+    out.acquisitions = p.acquisitions;
+    out.contended = p.contended;
+    out.cancelled_waits = p.cancelled_waits;
+    out.total_wait_ns = p.total_wait_ns;
+    out.cancelled_wait_ns = p.cancelled_wait_ns;
+    out.max_wait_ns = p.max_wait_ns;
+    out.total_hold_ns = p.total_hold_ns;
+    return out;
+}
+
+void reset_occt_thread_mutex_profile() {
+    reset_current_thread_occt_mutex_profile();
+}
+
+OcctRetirementTelemetryFfi get_occt_retirement_telemetry() {
+    const RetirementTelemetrySnapshot t = global_occt_retire_queue().telemetry();
+    OcctRetirementTelemetryFfi out{};
+    out.deferred_total = t.deferred_total;
+    out.drained_total = t.drained_total;
+    out.inline_destroyed_total = t.inline_destroyed_total;
+    out.backpressure_sync_total = t.backpressure_sync_total;
+    out.pending_count = t.pending_count;
+    out.high_water_count = t.high_water_count;
+    out.pending_bytes = t.pending_bytes;
+    out.high_water_bytes = t.high_water_bytes;
+    out.max_slots = t.max_slots;
+    out.max_bytes = t.max_bytes;
+    return out;
+}
+
+void reset_occt_retirement_telemetry() {
+    global_occt_retire_queue().reset_telemetry();
+}
+
+uint64_t drain_retired_occt_resources() {
+    return global_occt_retire_queue().drain_all(global_occt_kernel_mutex());
+}
+
+OcctRetireCapsFfi set_occt_retirement_caps_for_test(uint64_t max_slots, uint64_t max_bytes) {
+    const auto prev = global_occt_retire_queue().set_caps(max_slots, max_bytes);
+    OcctRetireCapsFfi out{};
+    out.max_slots = prev.first;
+    out.max_bytes = prev.second;
+    return out;
 }
 
 rust::String occt_version_string() {

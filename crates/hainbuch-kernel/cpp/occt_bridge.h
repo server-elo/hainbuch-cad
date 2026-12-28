@@ -36,6 +36,10 @@ struct BooleanRecoveryFfi;
 struct HealingMatchAuditFfi;
 struct BipartiteAssignmentAuditFfi;
 struct OcctMutexProfileFfi;
+struct OcctGlobalMutexProfileFfi;
+struct OcctThreadMutexProfileFfi;
+struct OcctRetirementTelemetryFfi;
+struct OcctRetireCapsFfi;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
 struct MeshFaceCheckFfi;
@@ -62,24 +66,64 @@ struct BooleanRecoveryRecordCpp {
     uint32_t healing_unmatched_faces = 0;
 };
 
-struct ShapeHandle {
+struct OwnedShapeBox {
     TopoDS_Shape shape;
+    OwnedShapeBox() = default;
+    explicit OwnedShapeBox(const TopoDS_Shape& s) : shape(s) {}
+};
+
+struct ShapeHandle {
+    std::unique_ptr<OwnedShapeBox> owned_shape;
+    TopoDS_Shape& shape;
     std::vector<FaceHistoryRecordCpp> face_history;
     std::vector<uint32_t> deleted_a_faces;
     std::vector<uint32_t> deleted_b_faces;
     BooleanRecoveryRecordCpp boolean_recovery;
-    ShapeHandle() = default;
-    explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
+    // Conservative byte-budget hint for bounded deferred retirement (read in ~ShapeHandle
+    // with zero OCCT calls and zero allocations).
+    mutable std::atomic<uint64_t> retire_bytes_hint{4096};
+
+    ShapeHandle()
+        : owned_shape(std::make_unique<OwnedShapeBox>()),
+          shape(owned_shape->shape) {}
+    explicit ShapeHandle(const TopoDS_Shape& s)
+        : owned_shape(std::make_unique<OwnedShapeBox>(s)),
+          shape(owned_shape->shape) {}
     ~ShapeHandle();
     ShapeHandle(const ShapeHandle&) = delete;
     ShapeHandle& operator=(const ShapeHandle&) = delete;
     ShapeHandle(ShapeHandle&&) = delete;
     ShapeHandle& operator=(ShapeHandle&&) = delete;
+
+    uint64_t estimated_retire_bytes() const noexcept {
+        const uint64_t hint = retire_bytes_hint.load(std::memory_order_relaxed);
+        const uint64_t hist_bytes =
+            static_cast<uint64_t>(face_history.size()) * 2048ULL +
+            static_cast<uint64_t>(deleted_a_faces.size() + deleted_b_faces.size()) * 64ULL;
+        const uint64_t base = 4096ULL + hist_bytes;
+        return (hint > base) ? hint : base;
+    }
+
+    void note_retire_bytes_hint(uint64_t bytes) const noexcept {
+        uint64_t prev = retire_bytes_hint.load(std::memory_order_relaxed);
+        while (bytes > prev &&
+               !retire_bytes_hint.compare_exchange_weak(
+                   prev, bytes, std::memory_order_relaxed)) {
+        }
+    }
+};
+
+struct OwnedShapeBatchBox {
+    TopTools_ListOfShape shapes;
 };
 
 struct ShapeBatchBuilder {
-    TopTools_ListOfShape shapes;
-    ShapeBatchBuilder() = default;
+    std::unique_ptr<OwnedShapeBatchBox> owned_shapes;
+    TopTools_ListOfShape& shapes;
+    uint64_t estimated_bytes = 4096;
+    ShapeBatchBuilder()
+        : owned_shapes(std::make_unique<OwnedShapeBatchBox>()),
+          shapes(owned_shapes->shapes) {}
     ~ShapeBatchBuilder();
     ShapeBatchBuilder(const ShapeBatchBuilder&) = delete;
     ShapeBatchBuilder& operator=(const ShapeBatchBuilder&) = delete;
@@ -533,6 +577,13 @@ bool occt_thread_is_cancelled();
 
 OcctMutexProfileFfi get_occt_mutex_profile();
 void reset_occt_mutex_profile();
+OcctGlobalMutexProfileFfi get_occt_global_mutex_profile();
+OcctThreadMutexProfileFfi get_occt_thread_mutex_profile();
+void reset_occt_thread_mutex_profile();
+OcctRetirementTelemetryFfi get_occt_retirement_telemetry();
+void reset_occt_retirement_telemetry();
+uint64_t drain_retired_occt_resources();
+OcctRetireCapsFfi set_occt_retirement_caps_for_test(uint64_t max_slots, uint64_t max_bytes);
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;
@@ -543,10 +594,18 @@ struct AssemblyStepPartEntry {
     float a;
 };
 
+struct OwnedAssemblyPartsBox {
+    std::vector<AssemblyStepPartEntry> parts;
+};
+
 struct AssemblyStepBuilder {
     std::string assembly_name;
-    std::vector<AssemblyStepPartEntry> parts;
-    AssemblyStepBuilder() = default;
+    std::unique_ptr<OwnedAssemblyPartsBox> owned_parts;
+    std::vector<AssemblyStepPartEntry>& parts;
+    uint64_t estimated_bytes = 4096;
+    AssemblyStepBuilder()
+        : owned_parts(std::make_unique<OwnedAssemblyPartsBox>()),
+          parts(owned_parts->parts) {}
     ~AssemblyStepBuilder();
     AssemblyStepBuilder(const AssemblyStepBuilder&) = delete;
     AssemblyStepBuilder& operator=(const AssemblyStepBuilder&) = delete;

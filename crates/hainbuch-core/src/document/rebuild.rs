@@ -162,7 +162,11 @@ impl PartDocument {
                     &self.tnp_edge_refs,
                 );
                 let prep = self.prepare_eval_features(&dag);
-                if !prep.geometry_stale {
+                let has_pre_errors = prep
+                    .pre_diagnostics
+                    .iter()
+                    .any(|d| d.severity == crate::eval::Severity::Error);
+                if !prep.geometry_stale && !has_pre_errors {
                     let limit = self
                         .rollback_count
                         .unwrap_or(prep.eval_features.len())
@@ -803,31 +807,41 @@ impl PartDocument {
         }
 
         let deflection_bits = linear_deflection.to_bits();
+        let has_errors = state
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == crate::eval::Severity::Error);
         // Cache 2.0 final-artifact fast path (never serves stale geometry as clean cached artifact!).
         let cached_hit = if geometry_stale {
             if let Some(c) = cache.as_deref_mut() {
                 c.final_artifacts = None;
             }
             None
-        } else if let Some(c) = cache.as_deref() {
-            c.final_artifacts
-                .as_ref()
-                .filter(|fa| {
-                    fa.deflection_bits == deflection_bits
-                        && ((evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash)
-                            || (state.current_solid.is_some()
-                                && state.solid_generation > 0
-                                && state.last_solid_chain_hash != 0
-                                && fa.solid_generation == state.solid_generation
-                                && fa.solid_chain_hash == state.last_solid_chain_hash))
-                })
-                .map(|fa| {
-                    (
+        } else if let Some(c) = cache.as_deref_mut() {
+            c.final_artifacts.as_mut().and_then(|fa| {
+                let is_exact_chain_hit =
+                    evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash;
+                let is_solid_gen_hit = state.current_solid.is_some()
+                    && state.solid_generation > 0
+                    && state.last_solid_chain_hash != 0
+                    && fa.solid_generation == state.solid_generation
+                    && fa.solid_chain_hash == state.last_solid_chain_hash;
+                if fa.deflection_bits == deflection_bits && (is_exact_chain_hit || is_solid_gen_hit)
+                {
+                    if is_solid_gen_hit && !has_errors {
+                        if let Some(fin_ch) = final_chain_hash {
+                            fa.chain_hash = fin_ch;
+                        }
+                    }
+                    Some((
                         std::sync::Arc::clone(&fa.mesh),
                         fa.mass_props,
                         fa.geometry_audit.clone(),
-                    )
-                })
+                    ))
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -882,18 +896,22 @@ impl PartDocument {
                     RenderMesh::default()
                 };
                 if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
-                    let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
-                    c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
-                        chain_hash: fin_ch,
-                        solid_chain_hash: state.last_solid_chain_hash,
-                        solid_generation: state.solid_generation,
-                        deflection_bits,
-                        mesh: std::sync::Arc::clone(&m_arc),
-                        mass_props: mp,
-                        geometry_audit: ga.clone(),
-                        estimated_bytes: est_b,
-                    });
-                    c.enforce_memory_budget();
+                    if !has_errors {
+                        let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
+                        c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                            chain_hash: fin_ch,
+                            solid_chain_hash: state.last_solid_chain_hash,
+                            solid_generation: state.solid_generation,
+                            deflection_bits,
+                            mesh: std::sync::Arc::clone(&m_arc),
+                            mass_props: mp,
+                            geometry_audit: ga.clone(),
+                            estimated_bytes: est_b,
+                        });
+                        c.enforce_memory_budget();
+                    } else {
+                        c.final_artifacts = None;
+                    }
                 }
                 (Some(m_arc), m_owned, mp, ga)
             } else {
@@ -1371,30 +1389,51 @@ impl PartDocument {
         }
 
         let deflection_bits = linear_deflection.to_bits();
+        let has_errors = state
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == crate::eval::Severity::Error);
         let cached_hit = if geometry_stale {
             staged.update_final_artifacts = true;
             staged.final_artifacts = None;
             None
         } else {
-            base_cache
-                .final_artifacts
-                .as_ref()
-                .filter(|fa| {
-                    fa.deflection_bits == deflection_bits
-                        && ((evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash)
-                            || (state.current_solid.is_some()
-                                && state.solid_generation > 0
-                                && state.last_solid_chain_hash != 0
-                                && fa.solid_generation == state.solid_generation
-                                && fa.solid_chain_hash == state.last_solid_chain_hash))
-                })
-                .map(|fa| {
-                    (
+            base_cache.final_artifacts.as_ref().and_then(|fa| {
+                let is_exact_chain_hit =
+                    evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash;
+                let is_solid_gen_hit = state.current_solid.is_some()
+                    && state.solid_generation > 0
+                    && state.last_solid_chain_hash != 0
+                    && fa.solid_generation == state.solid_generation
+                    && fa.solid_chain_hash == state.last_solid_chain_hash;
+                if fa.deflection_bits == deflection_bits && (is_exact_chain_hit || is_solid_gen_hit)
+                {
+                    if is_solid_gen_hit && !has_errors {
+                        if let Some(fin_ch) = final_chain_hash {
+                            if fa.chain_hash != fin_ch {
+                                staged.update_final_artifacts = true;
+                                staged.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                                    chain_hash: fin_ch,
+                                    solid_chain_hash: fa.solid_chain_hash,
+                                    solid_generation: fa.solid_generation,
+                                    deflection_bits: fa.deflection_bits,
+                                    mesh: std::sync::Arc::clone(&fa.mesh),
+                                    mass_props: fa.mass_props,
+                                    geometry_audit: fa.geometry_audit.clone(),
+                                    estimated_bytes: fa.estimated_bytes,
+                                });
+                            }
+                        }
+                    }
+                    Some((
                         std::sync::Arc::clone(&fa.mesh),
                         fa.mass_props,
                         fa.geometry_audit.clone(),
-                    )
-                })
+                    ))
+                } else {
+                    None
+                }
+            })
         };
 
         let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
@@ -1444,18 +1483,23 @@ impl PartDocument {
                     RenderMesh::default()
                 };
                 if let Some(fin_ch) = final_chain_hash {
-                    let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
-                    staged.update_final_artifacts = true;
-                    staged.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
-                        chain_hash: fin_ch,
-                        solid_chain_hash: state.last_solid_chain_hash,
-                        solid_generation: state.solid_generation,
-                        deflection_bits,
-                        mesh: std::sync::Arc::clone(&m_arc),
-                        mass_props: mp,
-                        geometry_audit: ga.clone(),
-                        estimated_bytes: est_b,
-                    });
+                    if !has_errors {
+                        let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
+                        staged.update_final_artifacts = true;
+                        staged.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                            chain_hash: fin_ch,
+                            solid_chain_hash: state.last_solid_chain_hash,
+                            solid_generation: state.solid_generation,
+                            deflection_bits,
+                            mesh: std::sync::Arc::clone(&m_arc),
+                            mass_props: mp,
+                            geometry_audit: ga.clone(),
+                            estimated_bytes: est_b,
+                        });
+                    } else {
+                        staged.update_final_artifacts = true;
+                        staged.final_artifacts = None;
+                    }
                 }
                 (Some(m_arc), m_owned, mp, ga)
             } else {
