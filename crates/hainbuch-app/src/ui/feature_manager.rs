@@ -641,34 +641,38 @@ pub fn draw_feature_manager_contents(
                     );
 
                     // -----------------------------------------------------------------
-                    // 3B. Gewinde & Raendel (N) (Detected + Explicit ISO/DIN Threads & Knurls)
+                    // 3B. Gewinde & Raendel (N) (Authoritative ISO/DIN Threads & Knurls + separate Heuristic Hints)
                     // -----------------------------------------------------------------
-                    let tk_count = ctrl.detected_threads.len() + ctrl.detected_knurls.len();
+                    let (auth_threads, heuristic_hints) =
+                        hainbuch_core::threads::partition_authoritative_and_heuristic_threads(
+                            &ctrl.detected_threads,
+                        );
+                    let tk_count = auth_threads.len() + ctrl.detected_knurls.len();
                     draw_icon_collapsing(
                         ui,
                         "fm_sec_threads",
                         CadIcon::Thread,
                         &format!("{} ({tk_count})", t("Gewinde & Raendel", "Threads & Knurls")),
-                        tk_count > 0,
+                        tk_count > 0 || !heuristic_hints.is_empty(),
                         |ui| {
                             if tk_count == 0 {
                                 ui.label(
                                     RichText::new(t(
-                                        "(Keine Gewinde oder Raendel erkannt)",
-                                        "(No threads or knurls detected)",
+                                        "(Keine verifizierten Gewinde oder Raendel)",
+                                        "(No verified threads or knurls)",
                                     ))
                                     .small()
                                     .color(CAD_MUTED),
                                 );
                             } else {
-                                for t in &ctrl.detected_threads {
+                                for t in &auth_threads {
                                     let src_tag = match t.source {
                                         ThreadDetectionSource::ExplicitFeature => "Feature",
+                                        ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
                                         ThreadDetectionSource::IsoCoreDrillMatch => "Kernloch",
                                         ThreadDetectionSource::IsoExternalNominalMatch => {
                                             "Aussen-ISO"
                                         }
-                                        ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
                                     };
                                     let io_tag = if t.is_internal { "Innen" } else { "Aussen" };
                                     let pitch_s = format!("{:.2}", t.pitch_mm)
@@ -682,7 +686,7 @@ pub fn draw_feature_manager_contents(
                                         t.designation, pitch_s
                                     );
                                     let tip = format!(
-                                        "Gewinde: {} | Nenn-Ø {:.2} mm | Steigung {:.2} mm | Kern-Ø {:.2} mm\nLaenge: {:.1} mm | Flaeche #{} | Konfidenz: {:.0}%\nKlicken zum Markieren im 3D-Viewport",
+                                        "Verifiziertes Gewinde (autoritativ): {} | Nenn-Ø {:.2} mm | Steigung {:.2} mm | Kern-Ø {:.2} mm\nLaenge: {:.1} mm | Flaeche #{} | Konfidenz: {:.0}%\nKlicken zum Markieren im 3D-Viewport",
                                         t.designation,
                                         t.nominal_dia_mm,
                                         t.pitch_mm,
@@ -721,6 +725,43 @@ pub fn draw_feature_manager_contents(
                                         .on_hover_text(tip);
                                     if resp.clicked() && k.face_id != 0 {
                                         action = FeatureTreeAction::SelectFace(k.face_id);
+                                    }
+                                }
+                            }
+                            if !heuristic_hints.is_empty() {
+                                ui.add_space(3.0);
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!(
+                                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde) ({}):",
+                                        heuristic_hints.len()
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                for h in &heuristic_hints {
+                                    let pitch_s = format!("{:.2}", h.pitch_mm)
+                                        .trim_end_matches('0')
+                                        .trim_end_matches('.')
+                                        .replace('.', ",");
+                                    let is_sel =
+                                        h.face_id != 0 && selected_faces.contains(&h.face_id);
+                                    let lbl = format!(
+                                        "Hinweis: ~{} x {} (Ø{:.2} mm, unverifiziert)",
+                                        h.designation, pitch_s, h.core_dia_mm
+                                    );
+                                    let tip = format!(
+                                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)!\nWird NICHT als Gewinde in Zeichnung (SVG/PDF/DXF), STEP AP242 oder CAM-Gewindeschneiden exportiert.\nFlaeche #{} | Kern-/Zylinder-Ø {:.2} mm",
+                                        h.face_id, h.core_dia_mm
+                                    );
+                                    let resp = ui
+                                        .selectable_label(
+                                            is_sel,
+                                            RichText::new(lbl).small().color(CAD_MUTED),
+                                        )
+                                        .on_hover_text(tip);
+                                    if resp.clicked() && h.face_id != 0 {
+                                        action = FeatureTreeAction::SelectFace(h.face_id);
                                     }
                                 }
                             }

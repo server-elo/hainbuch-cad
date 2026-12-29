@@ -5,16 +5,18 @@
 //! - Editable Title Block + Auto-Update on 3D changes + SHA-256 chained manufacturing sign-off + SVG/PDF/DXF export
 
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::drawing::{
     compute_drawing_state_identity, evaluate_drawing_freshness, generate_drawing_with_tnp,
-    AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec, DatumTag, DetailViewSpec,
-    DrawingApprovalChecklist, DrawingDocument, DrawingExportFormat, DrawingExportPolicy,
-    DrawingExportReceipt, DrawingFreshnessReport, DrawingOutput, DrawingSheetSpec,
-    DrawingStateIdentity, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
-    OffsetSectionSpec, SheetOrientation, SheetSize, WeldSymbolCallout, WeldSymbolKind,
-    STALE_DRAFT_BANNER_TEXT,
+    partition_model_vs_drawing_pmi, AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec,
+    DatumTag, DetailViewSpec, DrawingApprovalChecklist, DrawingDocument, DrawingExportFormat,
+    DrawingExportPolicy, DrawingExportReceipt, DrawingFreshnessReport, DrawingOutput,
+    DrawingSheetSpec, DrawingStateIdentity, GdtCallout, GdtSymbol, ManualDimension,
+    ManualDimensionKind, OffsetSectionSpec, SheetOrientation, SheetSize, WeldSymbolCallout,
+    WeldSymbolKind, STALE_DRAFT_BANNER_TEXT,
 };
+use hainbuch_core::metrology::{BrepMetrologyReport, MetrologyStatus};
 use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
@@ -99,6 +101,12 @@ pub struct DrawingWorkspaceState {
     pub last_export_error: Option<String>,
     pub last_export_receipt: Option<DrawingExportReceipt>,
     pub last_discarded_stale_job_notice: Option<String>,
+    /// Strictly drawing-only datum tags (separate from persistent `PartDocument::pmi_datums`,
+    /// merged into `drawing_cfg.datum_tags` with zero double-counting via `stable_pmi_id()`).
+    pub drawing_only_datums: Vec<DatumTag>,
+    /// Strictly drawing-only GD&T annotations (separate from persistent `PartDocument::pmi_gdt`,
+    /// merged into `drawing_cfg.gdt_callouts` with zero double-counting via `stable_pmi_id()`).
+    pub drawing_only_gdt: Vec<GdtCallout>,
 }
 
 impl Default for DrawingWorkspaceState {
@@ -134,8 +142,86 @@ impl Default for DrawingWorkspaceState {
             last_export_error: None,
             last_export_receipt: None,
             last_discarded_stale_job_notice: None,
+            drawing_only_datums: Vec::new(),
+            drawing_only_gdt: Vec::new(),
         }
     }
+}
+
+/// Merges persistent Model PMI (`doc.pmi_datums`, `doc.pmi_gdt`) with strictly drawing-only
+/// sheet annotations (`drawing_only_datums`, `drawing_only_gdt`) using deterministic
+/// `stable_pmi_id()` deduplication so mirrored Model PMI is NEVER double-counted.
+pub fn merge_model_and_drawing_only_pmi(
+    doc: &PartDocument,
+    drawing_only_datums: &[DatumTag],
+    drawing_only_gdt: &[GdtCallout],
+) -> (Vec<DatumTag>, Vec<GdtCallout>) {
+    let mut datum_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut merged_datums = Vec::with_capacity(doc.pmi_datums.len() + drawing_only_datums.len());
+    for dt in &doc.pmi_datums {
+        datum_ids.insert(dt.stable_pmi_id());
+        merged_datums.push(dt.clone());
+    }
+    for dt in drawing_only_datums {
+        if datum_ids.insert(dt.stable_pmi_id()) {
+            merged_datums.push(dt.clone());
+        }
+    }
+
+    let mut gdt_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut merged_gdt = Vec::with_capacity(doc.pmi_gdt.len() + drawing_only_gdt.len());
+    for g in &doc.pmi_gdt {
+        gdt_ids.insert(g.stable_pmi_id());
+        merged_gdt.push(g.clone());
+    }
+    for g in drawing_only_gdt {
+        if gdt_ids.insert(g.stable_pmi_id()) {
+            merged_gdt.push(g.clone());
+        }
+    }
+
+    (merged_datums, merged_gdt)
+}
+
+/// Synchronizes `state.drawing_cfg.{datum_tags, gdt_callouts}` from persistent Model PMI plus
+/// `state.drawing_only_{datums, gdt}` with zero double-counting.
+pub fn sync_drawing_cfg_pmi_partitioned(doc: &PartDocument, state: &mut DrawingWorkspaceState) {
+    let (datums, gdts) =
+        merge_model_and_drawing_only_pmi(doc, &state.drawing_only_datums, &state.drawing_only_gdt);
+    state.drawing_cfg.datum_tags = datums;
+    state.drawing_cfg.gdt_callouts = gdts;
+}
+
+/// Extracts persistent Model PMI entries from `state.drawing_cfg`, excluding strictly
+/// `drawing_only_*` sheet annotations so drawing-only callouts never leak into `PartDocument`.
+pub fn extract_model_pmi_from_drawing_state(
+    state: &DrawingWorkspaceState,
+) -> (Vec<DatumTag>, Vec<GdtCallout>) {
+    let drawing_only_datum_ids: std::collections::BTreeSet<String> = state
+        .drawing_only_datums
+        .iter()
+        .map(DatumTag::stable_pmi_id)
+        .collect();
+    let drawing_only_gdt_ids: std::collections::BTreeSet<String> = state
+        .drawing_only_gdt
+        .iter()
+        .map(GdtCallout::stable_pmi_id)
+        .collect();
+    let model_datums = state
+        .drawing_cfg
+        .datum_tags
+        .iter()
+        .filter(|d| !drawing_only_datum_ids.contains(&d.stable_pmi_id()))
+        .cloned()
+        .collect();
+    let model_gdts = state
+        .drawing_cfg
+        .gdt_callouts
+        .iter()
+        .filter(|g| !drawing_only_gdt_ids.contains(&g.stable_pmi_id()))
+        .cloned()
+        .collect();
+    (model_datums, model_gdts)
 }
 
 /// Synchronously regenerates `state.drawing_out` against the authoritative live `PartDocument`,
@@ -196,6 +282,7 @@ pub fn ui_drawing(
     mass_props: &MassProperties,
     mass_grams: f64,
     tnp_registry: Option<&TnpRegistry>,
+    metrology_report: Option<&BrepMetrologyReport>,
     worker_busy: bool,
     worker_label: Option<&str>,
     status_toast: &mut String,
@@ -862,7 +949,11 @@ pub fn ui_drawing(
                 .desired_width(95.0)
                 .hint_text(crate::ui::i18n::t("Hinweis", "Note")),
         );
-        if ui.small_button("+ GD&T").clicked() {
+        if ui
+            .small_button("+ GD&T")
+            .on_hover_text("Persistente Modell-PMI GD&T-Toleranz hinzufuegen")
+            .clicked()
+        {
             state.drawing_cfg.gdt_callouts.push(GdtCallout {
                 symbol: state.new_gdt_sym,
                 tolerance_mm: state.new_gdt_tol,
@@ -873,22 +964,103 @@ pub fn ui_drawing(
             outcome.pmi_mutated = true;
             cfg_mutated = true;
         }
+        if ui
+            .small_button("+ Nur Zeichnung")
+            .on_hover_text(
+                "Reine Drawing-Only GD&T-Annotation hinzufuegen (wird getrennt von Modell-PMI gefuehrt, 0 Doppelzaehlung)",
+            )
+            .clicked()
+        {
+            let note_base = state.new_gdt_note.trim();
+            let drawing_only_note = if note_base.is_empty() {
+                "Drawing-Only".to_string()
+            } else {
+                note_base.to_string()
+            };
+            let callout = GdtCallout {
+                symbol: state.new_gdt_sym,
+                tolerance_mm: state.new_gdt_tol,
+                datum: state.new_gdt_datum.clone(),
+                note: drawing_only_note,
+                ..Default::default()
+            };
+            let cid = callout.stable_pmi_id();
+            if !state
+                .drawing_only_gdt
+                .iter()
+                .any(|g| g.stable_pmi_id() == cid)
+            {
+                state.drawing_only_gdt.push(callout);
+            }
+            sync_drawing_cfg_pmi_partitioned(doc, state);
+            cfg_mutated = true;
+        }
+        if !state.drawing_only_gdt.is_empty() && ui.small_button("- Nur Zeichnung").clicked() {
+            state.drawing_only_gdt.pop();
+            sync_drawing_cfg_pmi_partitioned(doc, state);
+            cfg_mutated = true;
+        }
         if !state.drawing_cfg.gdt_callouts.is_empty()
             && ui.small_button("Letztes GD&T entf.").clicked()
         {
-            state.drawing_cfg.gdt_callouts.pop();
-            outcome.pmi_mutated = true;
+            if let Some(removed) = state.drawing_cfg.gdt_callouts.pop() {
+                let rid = removed.stable_pmi_id();
+                let before_do = state.drawing_only_gdt.len();
+                state
+                    .drawing_only_gdt
+                    .retain(|g| g.stable_pmi_id() != rid);
+                if state.drawing_only_gdt.len() == before_do {
+                    outcome.pmi_mutated = true;
+                }
+            }
             cfg_mutated = true;
         }
+        let pmi_part = state
+            .drawing_out
+            .as_ref()
+            .filter(|_| !cfg_mutated)
+            .map(|d| d.pmi_partition.clone())
+            .unwrap_or_else(|| partition_model_vs_drawing_pmi(doc, &state.drawing_cfg));
         ui.label(
             RichText::new(format!(
-                "{} GD&T | {} manuelle Masse | Automasse = (REF)",
-                state.drawing_cfg.gdt_callouts.len(),
+                "Modell-PMI: {} GD&T / {} Bezuege | Drawing-Only: {} GD&T / {} Bezuege | Gesamt (dedupliziert): {} GD&T | {} manuelle Masse",
+                pmi_part.model_pmi_gdt_count,
+                pmi_part.model_pmi_datum_ids.len(),
+                pmi_part.drawing_only_gdt_count,
+                pmi_part.drawing_only_datum_ids.len(),
+                pmi_part.deduplicated_total_gdt_count,
                 state.drawing_cfg.manual_dimensions.len()
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(CAD_NAVY),
         );
+    });
+
+    // Row 3A: Live GD&T Soll-Ist Audit Status strip (explicit NOT_VERIFIED on 0 checks / missing bindings)
+    ui.horizontal_wrapped(|ui| {
+        if let Some(met) = metrology_report {
+            let (badge, col) = match met.overall_status {
+                MetrologyStatus::Pass => ("GD&T-Pruefung: PASS", CAD_GREEN),
+                MetrologyStatus::Fail => ("GD&T-Pruefung: FAIL", HAINBUCH_RED),
+                MetrologyStatus::NotVerified => ("GD&T-Pruefung: NOT_VERIFIED", CAD_AMBER),
+            };
+            ui.colored_label(col, RichText::new(badge).small().strong());
+            ui.label(
+                RichText::new(format!(
+                    "Soll-Ist (Modell-PMI): {}",
+                    sanitize_ui_text(&met.soll_ist_summary())
+                ))
+                .small()
+                .color(CAD_NAVY),
+            );
+        } else {
+            ui.colored_label(
+                CAD_AMBER,
+                RichText::new("GD&T-Pruefung: NOT_VERIFIED (noch keine 3D-Metrologie ausgefuehrt)")
+                    .small()
+                    .strong(),
+            );
+        }
     });
 
     // Row 3b: ISO 2553 Welds, 3D-Associative Dimensions, Offset Section & Broken View
@@ -1200,6 +1372,53 @@ pub fn ui_drawing(
                 }
             });
         }
+    }
+
+    // Authoritative Threads vs. Unverified Heuristic Core-Drill Hints Strip (Point 7)
+    if let Some(ref drw) = state.drawing_out {
+        ui.horizontal_wrapped(|ui| {
+            let auth_summary = if drw.detected_threads.is_empty() {
+                "Verifizierte Gewinde (SVG/PDF/DXF/STEP): 0".to_string()
+            } else {
+                let labels: Vec<String> = drw
+                    .detected_threads
+                    .iter()
+                    .map(|t| format!("{}x{:.2}", t.designation, t.pitch_mm))
+                    .collect();
+                format!(
+                    "Verifizierte Gewinde (SVG/PDF/DXF/STEP): {} ({})",
+                    drw.detected_threads.len(),
+                    labels.join(", ")
+                )
+            };
+            ui.colored_label(
+                if drw.detected_threads.is_empty() {
+                    CAD_MUTED
+                } else {
+                    CAD_BLUE
+                },
+                RichText::new(auth_summary).small().strong(),
+            );
+            if !drw.heuristic_thread_hints.is_empty() {
+                ui.separator();
+                let hint_labels: Vec<String> = drw
+                    .heuristic_thread_hints
+                    .iter()
+                    .take(4)
+                    .map(|h| format!("~{} (Ø{:.2})", h.designation, h.core_dia_mm))
+                    .collect();
+                ui.colored_label(
+                    CAD_AMBER,
+                    RichText::new(format!(
+                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde): {}x [{}] - NICHT exportiert",
+                        drw.heuristic_thread_hints.len(),
+                        hint_labels.join(", ")
+                    ))
+                    .small()
+                    .strong(),
+                );
+            }
+        });
     }
 
     // Live Interactive Vector Drawing Sheet

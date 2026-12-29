@@ -2009,7 +2009,20 @@ fn export_step_ap242_internal(
     for m in &drw.config.manual_dimensions {
         let _ = writeln!(pmi, "DIM: {}", sanitize_step_comment(&m.formatted_label()));
     }
+    let authoritative_threads: Vec<&DetectedThread> = drw
+        .detected_threads
+        .iter()
+        .filter(|t| t.is_authoritative())
+        .collect();
+    let mut heuristic_hints_combined: Vec<DetectedThread> = drw.heuristic_thread_hints.clone();
     for t in &drw.detected_threads {
+        if t.is_heuristic() {
+            heuristic_hints_combined.push(t.clone());
+        }
+    }
+    let heuristic_hints_combined =
+        crate::threads::deduplicate_coaxial_threads(heuristic_hints_combined);
+    for t in &authoritative_threads {
         let _ = writeln!(
             pmi,
             "THREAD: {} (L={:.2} mm)",
@@ -2044,6 +2057,7 @@ fn export_step_ap242_internal(
         "datum_scopes": doc_opt.map(|d| &d.pmi_datum_scopes),
         "gdt_callouts": drw.config.gdt_callouts,
         "gdt_scopes": doc_opt.map(|d| &d.pmi_gdt_scopes),
+        "pmi_partition": drw.pmi_partition,
         "bound_gdt_modifier_count": report.bound_gdt_modifier_count,
         "bound_dimension_count": report.bound_dimension_count,
         "pmi_bindings": report.bindings,
@@ -2053,12 +2067,25 @@ fn export_step_ap242_internal(
         "unsupported_or_complex": doc_opt.map(|d| &d.pmi_unsupported_or_complex),
         "step_import_provenance": doc_opt.map(|d| &d.step_import_provenance),
         "dimensions": drw.config.manual_dimensions.iter().map(|m| m.formatted_label()).collect::<Vec<_>>(),
-        "threads": drw.detected_threads.iter().map(|t| serde_json::json!({
+        "threads": authoritative_threads.iter().map(|t| serde_json::json!({
             "designation": t.designation,
             "nominal_dia_mm": t.nominal_dia_mm,
             "pitch_mm": t.pitch_mm,
             "length_mm": t.length_mm,
             "is_internal": t.is_internal,
+            "source": t.source,
+            "authoritative": true,
+        })).collect::<Vec<_>>(),
+        "heuristic_thread_hints": heuristic_hints_combined.iter().map(|t| serde_json::json!({
+            "designation": t.designation,
+            "nominal_dia_mm": t.nominal_dia_mm,
+            "pitch_mm": t.pitch_mm,
+            "core_dia_mm": t.core_dia_mm,
+            "length_mm": t.length_mm,
+            "is_internal": t.is_internal,
+            "source": t.source,
+            "authoritative": false,
+            "unverified_hint": true,
         })).collect::<Vec<_>>(),
     });
     let json_str = serde_json::to_string_pretty(&sidecar)
@@ -2095,6 +2122,38 @@ pub struct DatumTag {
     pub target_face_signature: Option<crate::FaceSignature>,
 }
 
+impl DatumTag {
+    /// Returns `true` when this datum carries any explicit geometric/topological binding
+    /// (`tnp_face_key`, non-cleared `target_face_signature`, or `target_face_id`).
+    pub fn has_structured_binding(&self) -> bool {
+        self.tnp_face_key.is_some()
+            || self
+                .target_face_signature
+                .as_ref()
+                .is_some_and(|s| !s.is_cleared())
+            || self.target_face_id.is_some()
+    }
+
+    /// Deterministic stable PMI identifier allowing persistent Model PMI (`PartDocument::pmi_datums`)
+    /// and drawing sheet copies (`DrawingDocument::datum_tags`) to be matched without double-counting.
+    pub fn stable_pmi_id(&self) -> String {
+        let letter = self.letter.trim().to_ascii_uppercase();
+        let digest = canonical_json_sha256(&(
+            "PMI-DATUM-v1",
+            &letter,
+            self.target_face_id,
+            &self.tnp_face_key,
+            &self.target_face_signature,
+        ));
+        let short = &digest[..digest.len().min(12)];
+        if letter.is_empty() {
+            format!("PMI-DATUM-{short}")
+        } else {
+            format!("PMI-DATUM-{letter}-{short}")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GdtCallout {
     pub symbol: GdtSymbol,
@@ -2107,6 +2166,127 @@ pub struct GdtCallout {
     pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_face_signature: Option<crate::FaceSignature>,
+}
+
+impl GdtCallout {
+    /// Returns `true` when this callout carries any explicit geometric/topological target binding
+    /// (`tnp_face_key`, non-cleared `target_face_signature`, or `target_face_id`).
+    pub fn has_structured_binding(&self) -> bool {
+        self.tnp_face_key.is_some()
+            || self
+                .target_face_signature
+                .as_ref()
+                .is_some_and(|s| !s.is_cleared())
+            || self.target_face_id.is_some()
+    }
+
+    /// Deterministic stable PMI identifier allowing persistent Model PMI (`PartDocument::pmi_gdt`)
+    /// and drawing sheet copies (`DrawingDocument::gdt_callouts`) to be deduplicated cleanly.
+    pub fn stable_pmi_id(&self) -> String {
+        let datum_norm = self.datum.trim().to_ascii_uppercase();
+        let tol_bits = if self.tolerance_mm.is_finite() {
+            format!("{:.6}", self.tolerance_mm)
+        } else {
+            "NON_FINITE".to_string()
+        };
+        let digest = canonical_json_sha256(&(
+            "PMI-GDT-v1",
+            self.symbol.ascii_code(),
+            &tol_bits,
+            &datum_norm,
+            self.note.trim(),
+            self.target_face_id,
+            &self.tnp_face_key,
+            &self.target_face_signature,
+        ));
+        let short = &digest[..digest.len().min(12)];
+        format!("PMI-GDT-{}-{short}", self.symbol.ascii_code())
+    }
+}
+
+/// Distinguishes persistent Model PMI (`PartDocument::pmi_gdt`/`pmi_datums`) from sheet-only
+/// drawing annotations (`DrawingDocument::gdt_callouts`/`datum_tags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PmiAnnotationOrigin {
+    #[default]
+    ModelPmi,
+    DrawingOnly,
+}
+
+/// Deduplicated partition between persistent Model PMI and drawing-only annotations (zero double-counting).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmiAnnotationPartition {
+    #[serde(default)]
+    pub model_pmi_datum_ids: Vec<String>,
+    #[serde(default)]
+    pub drawing_only_datum_ids: Vec<String>,
+    #[serde(default)]
+    pub model_pmi_gdt_ids: Vec<String>,
+    #[serde(default)]
+    pub drawing_only_gdt_ids: Vec<String>,
+    #[serde(default)]
+    pub model_pmi_gdt_count: usize,
+    #[serde(default)]
+    pub drawing_only_gdt_count: usize,
+    #[serde(default)]
+    pub deduplicated_total_gdt_count: usize,
+}
+
+/// Separates persistent Model PMI (`part_doc.pmi_datums` / `part_doc.pmi_gdt`) from strictly
+/// drawing-only annotations (`drawing_cfg.datum_tags` / `drawing_cfg.gdt_callouts`) using stable
+/// deterministic PMI IDs so mirrored model PMI entries on a drawing sheet are NEVER double-counted.
+pub fn partition_model_vs_drawing_pmi(
+    part_doc: &PartDocument,
+    drawing_cfg: &DrawingDocument,
+) -> PmiAnnotationPartition {
+    let mut model_datum_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut model_pmi_datum_ids: Vec<String> = Vec::new();
+    for dt in &part_doc.pmi_datums {
+        let id = dt.stable_pmi_id();
+        if model_datum_set.insert(id.clone()) {
+            model_pmi_datum_ids.push(id);
+        }
+    }
+    let mut drawing_only_datum_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut drawing_only_datum_ids: Vec<String> = Vec::new();
+    for dt in &drawing_cfg.datum_tags {
+        let id = dt.stable_pmi_id();
+        if !model_datum_set.contains(&id) && drawing_only_datum_set.insert(id.clone()) {
+            drawing_only_datum_ids.push(id);
+        }
+    }
+
+    let mut model_gdt_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut model_pmi_gdt_ids: Vec<String> = Vec::new();
+    for g in &part_doc.pmi_gdt {
+        let id = g.stable_pmi_id();
+        if model_gdt_set.insert(id.clone()) {
+            model_pmi_gdt_ids.push(id);
+        }
+    }
+    let mut drawing_only_gdt_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut drawing_only_gdt_ids: Vec<String> = Vec::new();
+    for g in &drawing_cfg.gdt_callouts {
+        let id = g.stable_pmi_id();
+        if !model_gdt_set.contains(&id) && drawing_only_gdt_set.insert(id.clone()) {
+            drawing_only_gdt_ids.push(id);
+        }
+    }
+
+    let model_pmi_gdt_count = model_pmi_gdt_ids.len();
+    let drawing_only_gdt_count = drawing_only_gdt_ids.len();
+    PmiAnnotationPartition {
+        model_pmi_datum_ids,
+        drawing_only_datum_ids,
+        model_pmi_gdt_ids,
+        drawing_only_gdt_ids,
+        model_pmi_gdt_count,
+        drawing_only_gdt_count,
+        deduplicated_total_gdt_count: model_pmi_gdt_count + drawing_only_gdt_count,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3948,8 +4128,20 @@ pub struct DrawingOutput {
     #[serde(default)]
     pub section_contours: Vec<[f32; 4]>,
     pub dimensions: Vec<AutoDimension>,
+    /// Authoritative engineering threads ONLY (`ExplicitFeature` | `Modeled3DHelix`), deduplicated
+    /// across split cylinders. Rendered in SVG, PDF, DXF, hole table, STEP `THREAD:` comments, and
+    /// PMI JSON `"threads"`.
     #[serde(default)]
     pub detected_threads: Vec<DetectedThread>,
+    /// Unverified geometric diameter heuristic hints (`IsoCoreDrillMatch` / `IsoExternalNominalMatch`),
+    /// strictly separated from authoritative threads — NEVER rendered as verified threads in
+    /// manufacturing exports (SVG/PDF/DXF/hole table/STEP `THREAD:`/PMI JSON `"threads"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heuristic_thread_hints: Vec<DetectedThread>,
+    /// Deduplicated separation between persistent Model PMI (`PartDocument::pmi_*`) and
+    /// drawing-only annotations (`DrawingDocument::datum_tags`/`gdt_callouts`).
+    #[serde(default)]
+    pub pmi_partition: PmiAnnotationPartition,
     #[serde(default)]
     pub detected_knurls: Vec<DetectedKnurl>,
     #[serde(default)]
@@ -4545,8 +4737,11 @@ pub fn generate_drawing_with_tnp(
 
     let (explicit_threads, detected_knurls) =
         collect_resolved_explicit_threads_and_knurls_with_tnp(part_doc, mesh, tnp_registry);
-    let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+    let all_recognized_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+    let (detected_threads, heuristic_thread_hints) =
+        crate::threads::partition_authoritative_and_heuristic_threads(&all_recognized_threads);
     let hole_table = extract_hole_table(mesh, &detected_threads);
+    let pmi_partition = partition_model_vs_drawing_pmi(part_doc, &cfg);
 
     let source_identity =
         compute_drawing_state_identity(part_doc, Some(solid), mesh, mass_props, mass_grams, &cfg);
@@ -4577,6 +4772,8 @@ pub fn generate_drawing_with_tnp(
         section_contours,
         dimensions,
         detected_threads,
+        heuristic_thread_hints,
+        pmi_partition,
         detected_knurls,
         hole_table,
         centerlines,
@@ -5251,7 +5448,11 @@ fn projected_threads_for_view(
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (idx, th) in threads.iter().enumerate() {
+    for (idx, th) in threads
+        .iter()
+        .filter(|th| th.is_authoritative())
+        .enumerate()
+    {
         let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
         if len < 1e-9 {
             continue;
@@ -5461,10 +5662,16 @@ fn extract_hole_table(
             {
                 let gp0 = dot3(sub3(p0, g.axis_ref), g.axis_dir);
                 let gp1 = dot3(sub3(p1, g.axis_ref), g.axis_dir);
-                g.t_min = g.t_min.min(gp0).min(gp1);
-                g.t_max = g.t_max.max(gp0).max(gp1);
-                merged = true;
-                break;
+                let ft_min = gp0.min(gp1);
+                let ft_max = gp0.max(gp1);
+                // Only merge split halves or contiguous axial segments (gap <= 0.5 mm) so two
+                // opposing coaxial blind holes separated by a solid web (e.g. 1.0 mm) stay separate!
+                if ft_min <= g.t_max + 0.5 && ft_max >= g.t_min - 0.5 {
+                    g.t_min = g.t_min.min(ft_min);
+                    g.t_max = g.t_max.max(ft_max);
+                    merged = true;
+                    break;
+                }
             }
         }
         if !merged {
@@ -5479,9 +5686,9 @@ fn extract_hole_table(
         }
     }
 
-    // Match internal detected threads to coaxial cylindrical bores (or add directly if 3D-modeled)
+    // Match authoritative internal threads to coaxial, axially overlapping cylindrical bores
     for th in detected_threads {
-        if !th.is_internal {
+        if !th.is_internal || !th.is_authoritative() {
             continue;
         }
         let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
@@ -5513,7 +5720,16 @@ fn extract_hole_table(
             let adist = pt_axis_dist(th.axis_origin, g.axis_ref, g.axis_dir);
             let r_ok = g.radius_mm >= th_r_core - 0.45 && g.radius_mm <= th_r_nom + 0.45;
             if dot3(g.axis_dir, tdir).abs() > 0.94 && adist <= coax_tol && r_ok {
-                let score = adist + (g.radius_mm - r_mid).abs();
+                // Verify true axial overlap so an explicit thread on one blind hole NEVER leaks
+                // onto an opposing coaxial blind hole across a solid web.
+                let th_t = dot3(sub3(th.axis_origin, g.axis_ref), g.axis_dir);
+                let g_mid = 0.5 * (g.t_min + g.t_max);
+                let g_len = (g.t_max - g.t_min).abs();
+                let axial_sep = (th_t - g_mid).abs();
+                if axial_sep > 0.5 * (g_len + th.length_mm.max(0.0)) + 0.25 {
+                    continue;
+                }
+                let score = adist + (g.radius_mm - r_mid).abs() + 0.1 * axial_sep;
                 if best_idx.is_none_or(|(_, bs)| score < bs) {
                     best_idx = Some((gi, score));
                 }

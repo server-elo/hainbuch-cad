@@ -433,13 +433,68 @@ fn horizontal_m8_core_bore_and_knurl_render_din_iso_6410_and_din82_in_svg_pdf_dx
     );
 
     let cfg = DrawingDocument::for_part(&doc);
+
+    // Without an explicit Thread feature, the smooth Ø6.8 core bore MUST stay strictly in
+    // `heuristic_thread_hints` and MUST NEVER be fabricated as an authoritative M8 thread in
+    // SVG, PDF, or DXF!
+    let drw_smooth = generate_drawing(&doc, &solid, &mesh, &mp, 200.0, &cfg);
+    assert!(
+        drw_smooth.detected_threads.is_empty(),
+        "smooth Ø6.8 bore without explicit Thread feature must NOT be in detected_threads: {:?}",
+        drw_smooth.detected_threads
+    );
+    assert!(
+        drw_smooth
+            .heuristic_thread_hints
+            .iter()
+            .any(|t| t.designation == "M8" && t.is_internal && !t.is_authoritative()),
+        "smooth Ø6.8 bore should be separated into heuristic_thread_hints: {:?}",
+        drw_smooth.heuristic_thread_hints
+    );
+    assert!(!drw_smooth.svg.contains(">M8<"));
+    assert!(
+        !String::from_utf8_lossy(&export_drawing_pdf(&drw_smooth)).contains("(M8) Tj"),
+        "PDF must not emit unverified heuristic M8 thread callout"
+    );
+    assert!(
+        !export_drawing_dxf(&drw_smooth).contains("\n1\nM8\n"),
+        "DXF must not emit unverified heuristic M8 thread callout"
+    );
+
+    // Now attach an explicit authoritative M8 thread feature on the horizontal Z-axis bore face
+    let bore_fid = mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.is_internal && (2.0 * f.radius_mm - 6.8).abs() < 0.2)
+        .expect("Ø6.8 bore face")
+        .id;
+    doc.push_feature(
+        "Gewinde M8",
+        FeatureKind::Thread {
+            face_id: bore_fid,
+            face_signature: None,
+            plane: crate::PlaneRef::new(crate::BasePlane::Front, 0.0),
+            x_mm: 0.0,
+            y_mm: 15.0,
+            designation: "M8".into(),
+            nominal_dia_mm: 8.0,
+            pitch_mm: 1.25,
+            length_mm: 30.0,
+            through_all: true,
+            is_internal: true,
+            left_hand: false,
+            modeled_3d: false,
+            add_chamfer_lead: false,
+        },
+    );
     let drw = generate_drawing(&doc, &solid, &mesh, &mp, 200.0, &cfg);
 
     assert!(
-        drw.detected_threads
-            .iter()
-            .any(|t| t.designation == "M8" && t.is_internal && (t.pitch_mm - 1.25).abs() < 1e-3),
-        "expected auto-recognized internal M8 thread, got: {:?}",
+        drw.detected_threads.iter().any(|t| t.designation == "M8"
+            && t.is_internal
+            && t.is_authoritative()
+            && (t.pitch_mm - 1.25).abs() < 1e-3),
+        "expected authoritative internal M8 thread, got: {:?}",
         drw.detected_threads
     );
     assert!(
@@ -1122,9 +1177,56 @@ fn v500_hole_table_extracts_holes_and_threads_and_renders_bohrungstabelle_in_svg
     let mp = solid.mass_properties();
     let mesh = solid.tessellate(0.25, 0.25);
 
-    let doc = PartDocument::empty("HoleTablePlate");
+    let mut doc = PartDocument::empty("HoleTablePlate");
     let mut cfg = DrawingDocument::for_part(&doc);
     cfg.show_hole_table = true;
+
+    // Smooth Ø6.8 + Ø10.0 plate without explicit thread features: neither bore may receive a
+    // fabricated M8 thread label in the hole table; Ø6.8 appears solely in `heuristic_thread_hints`.
+    let drw_smooth = generate_drawing(&doc, &solid, &mesh, &mp, 450.0, &cfg);
+    assert!(
+        drw_smooth
+            .hole_table
+            .iter()
+            .all(|h| h.thread_label.is_none()),
+        "smooth bores without explicit Thread features must stay unthreaded in hole table: {:?}",
+        drw_smooth.hole_table
+    );
+    assert!(
+        drw_smooth
+            .heuristic_thread_hints
+            .iter()
+            .any(|t| t.designation == "M8" && t.is_heuristic()),
+        "expected heuristic M8 hint separately: {:?}",
+        drw_smooth.heuristic_thread_hints
+    );
+
+    // Now declare an explicit authoritative M8 thread on the Ø6.8 bore face only
+    let m8_bore_fid = mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.is_internal && (2.0 * f.radius_mm - 6.8).abs() < 0.2)
+        .expect("Ø6.8 M8 core bore face")
+        .id;
+    doc.push_feature(
+        "Gewinde M8",
+        FeatureKind::Thread {
+            face_id: m8_bore_fid,
+            face_signature: None,
+            plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+            x_mm: -20.0,
+            y_mm: 10.0,
+            designation: "M8".into(),
+            nominal_dia_mm: 8.0,
+            pitch_mm: 1.25,
+            length_mm: 20.0,
+            through_all: true,
+            is_internal: true,
+            left_hand: false,
+            modeled_3d: false,
+            add_chamfer_lead: false,
+        },
+    );
 
     let drw = generate_drawing(&doc, &solid, &mesh, &mp, 450.0, &cfg);
     assert!(

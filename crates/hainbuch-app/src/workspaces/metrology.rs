@@ -19,14 +19,15 @@ use crate::workspaces::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
-    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
+    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive_with_tnp,
     inspect_cmm_point_cloud_on_brep_with_budget, inspect_cmm_point_cloud_with_options,
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     parse_cmm_xyz_csv, run_3d_tolerance_monte_carlo, BalancingAxis, BrepMetrologyReport,
-    CmmAlignmentMode, CmmConformanceScope, CmmInspectionReport, CmmUncertaintyConfig, Iso14253Zone,
-    Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig,
-    MonteCarlo3DReport, RegistrationStatus, ToleranceChainLink,
+    CmmAlignmentMode, CmmConformanceScope, CmmInspectionReport, CmmUncertaintyConfig,
+    GdtBindingMethod, Iso14253Zone, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass,
+    MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport, RegistrationStatus,
+    ToleranceChainLink,
 };
 use hainbuch_core::rotordynamics::{
     compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
@@ -617,29 +618,34 @@ fn draw_runout_and_gdt_tab(
             .corner_radius(CornerRadius::same(4));
             if ui.add_enabled(ctrl.solid.is_some(), run_btn).clicked() {
                 if let Some(ref solid) = ctrl.solid {
-                    let rep = inspect_brep_metrology_adaptive(
+                    let has_model_datum_a = ctrl
+                        .doc
+                        .pmi_datums
+                        .iter()
+                        .any(|d| d.letter.trim().eq_ignore_ascii_case("A"));
+                    let effective_datum_a_hint = if has_model_datum_a {
+                        None
+                    } else {
+                        datum_a_face_hint
+                    };
+                    let rep = inspect_brep_metrology_adaptive_with_tnp(
                         solid,
                         &ctrl.mesh,
                         &ctrl.doc.pmi_datums,
                         &ctrl.doc.pmi_gdt,
-                        datum_a_face_hint,
+                        effective_datum_a_hint,
+                        Some(&ctrl.tnp_registry),
                     );
-                    let overall_tag = if rep.overall_passed {
-                        "PASS"
-                    } else if rep
-                        .gdt_checks
-                        .iter()
-                        .any(|c| c.status == hainbuch_core::metrology::MetrologyStatus::Fail)
-                    {
-                        "FAIL"
-                    } else {
-                        "NOT_VERIFIED / INDET."
+                    let overall_tag = match rep.overall_status {
+                        MetrologyStatus::Pass => "PASS",
+                        MetrologyStatus::Fail => "FAIL",
+                        MetrologyStatus::NotVerified => "NOT_VERIFIED",
                     };
                     *status_toast = format!(
-                        "3D-B-Rep vermessen: {} Flaechen, Max Radial-TIR {:.2} um, {} PMI-Pruefungen ({})",
+                        "3D-B-Rep vermessen: {} Flaechen, Max Radial-TIR {:.2} um | {} ({})",
                         rep.faces.len(),
                         rep.max_radial_runout_um,
-                        rep.gdt_checks.len(),
+                        sanitize_ui_text(&rep.soll_ist_summary()),
                         overall_tag
                     );
                     state.brep_report = Some(rep);
@@ -704,12 +710,39 @@ fn draw_runout_and_gdt_tab(
 
                         ui.strong("Vermessene Flaechen:");
                         ui.label(format!(
-                            "{} B-Rep Flaechen | {} PMI GD&T",
+                            "{} B-Rep Flaechen | {}",
                             rep.faces.len(),
-                            rep.gdt_checks.len()
+                            sanitize_ui_text(&rep.soll_ist_summary())
                         ));
                         ui.end_row();
                     });
+
+                if !rep.resolved_datums.is_empty() {
+                    ui.add_space(6.0);
+                    ui.strong("Aufgeloeste Bezuege (TNP / Signatur / FaceID):");
+                    for d in &rep.resolved_datums {
+                        let face_s = d
+                            .resolved_face_id
+                            .map(|fid| format!("F#{fid}"))
+                            .unwrap_or_else(|| "UNAUFGELOEST".into());
+                        let col = match d.status {
+                            MetrologyStatus::Pass => CAD_GREEN,
+                            MetrologyStatus::Fail => HAINBUCH_RED,
+                            MetrologyStatus::NotVerified => CAD_AMBER,
+                        };
+                        let st_lbl = match d.status {
+                            MetrologyStatus::Pass => "OK",
+                            MetrologyStatus::Fail => "FAIL",
+                            MetrologyStatus::NotVerified => "NOT_VERIFIED",
+                        };
+                        let trace_txt = format!(
+                            "Bezug {} -> {} [{:?}] ({st_lbl})",
+                            d.letter, face_s, d.method
+                        );
+                        ui.colored_label(col, RichText::new(trace_txt).small())
+                            .on_hover_text(sanitize_ui_text(&d.detail));
+                    }
+                }
             } else {
                 ui.label(
                     RichText::new(
@@ -757,29 +790,34 @@ fn draw_runout_and_gdt_tab(
                 ui.separator();
                 ui.add_space(4.0);
 
+                let (ov_txt, ov_col) = match rep.overall_status {
+                    MetrologyStatus::Pass => ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN),
+                    MetrologyStatus::Fail => ("PMI GESAMTBEWERTUNG: FAIL", HAINBUCH_RED),
+                    MetrologyStatus::NotVerified => {
+                        ("PMI GESAMTBEWERTUNG: NOT_VERIFIED", CAD_AMBER)
+                    }
+                };
+                ui.colored_label(ov_col, RichText::new(ov_txt).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Soll-Ist (Modell-PMI): {}",
+                        sanitize_ui_text(&rep.soll_ist_summary())
+                    ))
+                    .small()
+                    .strong()
+                    .color(CAD_NAVY),
+                );
+                ui.add_space(4.0);
+
                 if rep.gdt_checks.is_empty() {
-                    ui.label(
+                    ui.colored_label(
+                        CAD_AMBER,
                         RichText::new(
-                            "Keine PMI GD&T-Toleranzen im Bauteil hinterlegt. Nutze den Toleranz-Manager links oder den Bauteil-Optimierer (Angst-Toleranzen), um PMI anzulegen.",
+                            "0 GD&T-Pruefungen (NOT_VERIFIED) - keine PMI GD&T-Toleranzen im Modell hinterlegt.",
                         )
-                        .small()
-                        .color(CAD_MUTED),
+                        .small(),
                     );
                 } else {
-                    let any_pmi_fail = rep
-                        .gdt_checks
-                        .iter()
-                        .any(|c| c.status == hainbuch_core::metrology::MetrologyStatus::Fail);
-                    let (ov_txt, ov_col) = if rep.overall_passed {
-                        ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN)
-                    } else if any_pmi_fail {
-                        ("PMI GESAMTBEWERTUNG: FAIL", HAINBUCH_RED)
-                    } else {
-                        ("PMI GESAMTBEWERTUNG: NOT_VERIFIED / INDET.", CAD_AMBER)
-                    };
-                    ui.colored_label(ov_col, RichText::new(ov_txt).strong());
-                    ui.add_space(4.0);
-
                     egui::ScrollArea::vertical()
                         .id_salt("metro_pmi_table_scroll")
                         .max_height(260.0)
@@ -790,6 +828,7 @@ fn draw_runout_and_gdt_tab(
                                 .show(ui, |ui| {
                                     ui.strong("GD&T");
                                     ui.strong("Bezug");
+                                    ui.strong("Bindung / Trace");
                                     ui.strong("Ist [mm]");
                                     ui.strong("Tol [mm]");
                                     ui.strong("Reserve");
@@ -798,15 +837,49 @@ fn draw_runout_and_gdt_tab(
 
                                     for chk in &rep.gdt_checks {
                                         let label = chk.symbol.ascii_code();
-                                        let detail_clean = sanitize_ui_text(&chk.detail_de);
-                                        let resp = if let Some(fid) = chk.face_id {
-                                            ui.link(format!("{label} (#{fid})"))
-                                                .on_hover_text(&detail_clean)
+                                        let target_fid =
+                                            chk.resolved_target_face_id.or(chk.face_id);
+                                        let datum_fid = chk.resolved_datum_face_id;
+                                        let trace_summary = if let Some(ref tr) = chk.binding_trace
+                                        {
+                                            let tgt = target_fid
+                                                .map(|f| format!("F#{f}"))
+                                                .unwrap_or_else(|| "?".into());
+                                            if let Some(ref dl) = tr.datum_letter {
+                                                let df = datum_fid
+                                                    .map(|f| format!("F#{f}"))
+                                                    .unwrap_or_else(|| "?".into());
+                                                format!(
+                                                    "Ziel:{tgt}({:?}) / {dl}:{df}({:?})",
+                                                    tr.target_method, tr.datum_method
+                                                )
+                                            } else {
+                                                format!("Ziel:{tgt}({:?})", tr.target_method)
+                                            }
                                         } else {
-                                            ui.label(label).on_hover_text(&detail_clean)
+                                            let tgt = target_fid
+                                                .map(|f| format!("F#{f}"))
+                                                .unwrap_or_else(|| "?".into());
+                                            format!("Ziel:{tgt}({:?})", GdtBindingMethod::Unresolved)
+                                        };
+                                        let hover_detail = if let Some(ref tr) = chk.binding_trace {
+                                            format!(
+                                                "{}\nZiel-Trace: {}\nBezug-Trace: {}",
+                                                sanitize_ui_text(&chk.detail_de),
+                                                sanitize_ui_text(&tr.target_detail),
+                                                sanitize_ui_text(&tr.datum_detail)
+                                            )
+                                        } else {
+                                            sanitize_ui_text(&chk.detail_de)
+                                        };
+                                        let resp = if let Some(fid) = target_fid {
+                                            ui.link(format!("{label} (#{fid})"))
+                                                .on_hover_text(&hover_detail)
+                                        } else {
+                                            ui.label(label).on_hover_text(&hover_detail)
                                         };
                                         if resp.clicked() {
-                                            if let Some(fid) = chk.face_id {
+                                            if let Some(fid) = target_fid {
                                                 *action = MetrologyAction::HighlightFace(fid);
                                             }
                                         }
@@ -815,6 +888,12 @@ fn draw_runout_and_gdt_tab(
                                         } else {
                                             chk.datum.as_str()
                                         });
+                                        ui.label(
+                                            RichText::new(trace_summary)
+                                                .small()
+                                                .color(CAD_MUTED),
+                                        )
+                                        .on_hover_text(&hover_detail);
                                         if chk.status == MetrologyStatus::NotVerified
                                             && chk.decision_zone == Iso14253Zone::Indeterminate
                                         {
@@ -829,9 +908,9 @@ fn draw_runout_and_gdt_tab(
                                             );
                                             ui.colored_label(
                                                 CAD_AMBER,
-                                                RichText::new("INDET.").strong(),
+                                                RichText::new("NOT_VERIFIED").strong(),
                                             )
-                                            .on_hover_text(&detail_clean);
+                                            .on_hover_text(&hover_detail);
                                         } else if chk.status == MetrologyStatus::NotVerified {
                                             ui.label("N/V");
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
@@ -840,7 +919,7 @@ fn draw_runout_and_gdt_tab(
                                                 CAD_AMBER,
                                                 RichText::new("NOT_VERIFIED").strong(),
                                             )
-                                            .on_hover_text(&detail_clean);
+                                            .on_hover_text(&hover_detail);
                                         } else {
                                             ui.label(format!(
                                                 "{:.4} (U=+/-{:.1}um)",
@@ -1891,12 +1970,13 @@ mod tests {
         let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
         let mut state = MetrologyLabState::default();
         if let Some(ref solid) = ctrl.solid {
-            state.brep_report = Some(inspect_brep_metrology_adaptive(
+            state.brep_report = Some(inspect_brep_metrology_adaptive_with_tnp(
                 solid,
                 &ctrl.mesh,
                 &ctrl.doc.pmi_datums,
                 &ctrl.doc.pmi_gdt,
                 None,
+                Some(&ctrl.tnp_registry),
             ));
             state.brep_mesh_rev = ctrl.mesh_revision;
         }

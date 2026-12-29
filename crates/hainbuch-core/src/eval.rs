@@ -186,6 +186,24 @@ impl RebuildOutput {
             .map(std::sync::Arc::clone)
             .unwrap_or_else(|| std::sync::Arc::new(self.mesh.clone()))
     }
+
+    /// Returns references to authoritative engineering threads (`ExplicitFeature` | `Modeled3DHelix`)
+    /// only, excluding pure diameter heuristics (`IsoCoreDrillMatch` / `IsoExternalNominalMatch`).
+    pub fn authoritative_threads(&self) -> Vec<&DetectedThread> {
+        self.detected_threads
+            .iter()
+            .filter(|t| t.is_authoritative())
+            .collect()
+    }
+
+    /// Returns references to unverified heuristic diameter thread hints
+    /// (`IsoCoreDrillMatch` | `IsoExternalNominalMatch`), strictly separated from authoritative threads.
+    pub fn heuristic_thread_hints(&self) -> Vec<&DetectedThread> {
+        self.detected_threads
+            .iter()
+            .filter(|t| t.is_heuristic())
+            .collect()
+    }
 }
 
 pub(crate) const CACHE_FORMAT: u64 = 3;
@@ -7051,6 +7069,7 @@ pub fn collect_resolved_explicit_threads_and_knurls_with_tnp(
             _ => {}
         }
     }
+    let threads = crate::threads::deduplicate_coaxial_threads(threads);
     (threads, knurls)
 }
 

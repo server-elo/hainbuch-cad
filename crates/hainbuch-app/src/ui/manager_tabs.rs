@@ -24,10 +24,10 @@ use hainbuch_core::design_table::{
 };
 use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
 use hainbuch_core::metrology::{
-    compute_tolerance_stackup, inspect_brep_metrology_adaptive, iso2768_angular_limit_deg,
+    compute_tolerance_stackup, inspect_brep_metrology_adaptive_with_tnp, iso2768_angular_limit_deg,
     iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm, iso2768_linear_limit_mm,
     iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm, BrepMetrologyReport,
-    Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
+    GdtBindingMethod, Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, ToleranceChainLink,
 };
 use hainbuch_core::threads::ThreadDetectionSource;
 use hainbuch_core::PartConfiguration;
@@ -1658,31 +1658,35 @@ pub fn draw_dimxpert_manager_contents(
 
             ui.add_space(6.0);
 
-            // 2. Live Auto-Detected ISO Threads
+            // 2. Live Authoritative ISO Threads vs. Unverified Heuristic Core-Drill Hints
+            let (auth_threads, heuristic_hints) =
+                hainbuch_core::threads::partition_authoritative_and_heuristic_threads(
+                    &ctrl.detected_threads,
+                );
             egui::CollapsingHeader::new(
                 RichText::new(format!(
-                    "[G] Erkannte ISO-Gewinde ({})",
-                    ctrl.detected_threads.len()
+                    "[G] Verifizierte ISO-Gewinde ({})",
+                    auth_threads.len()
                 ))
                 .strong()
                 .color(CAD_NAVY),
             )
             .default_open(true)
             .show(ui, |ui| {
-                if ctrl.detected_threads.is_empty() {
+                if auth_threads.is_empty() {
                     ui.label(
-                        RichText::new("(Keine ISO-Gewinde im aktuellen Modell erkannt)")
+                        RichText::new("(Keine verifizierten ISO-Gewinde im aktuellen Modell)")
                             .small()
                             .color(CAD_MUTED),
                     );
                 } else {
-                    for t in &ctrl.detected_threads {
+                    for t in &auth_threads {
                         let io_tag = if t.is_internal { "Innen" } else { "Aussen" };
                         let src_tag = match t.source {
                             ThreadDetectionSource::ExplicitFeature => "Feature",
+                            ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
                             ThreadDetectionSource::IsoCoreDrillMatch => "Kernloch",
                             ThreadDetectionSource::IsoExternalNominalMatch => "Aussen-ISO",
-                            ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
                         };
                         let is_sel =
                             t.face_id != 0 && selection.selected_faces.contains(&t.face_id);
@@ -1691,7 +1695,7 @@ pub fn draw_dimxpert_manager_contents(
                             t.designation, t.pitch_mm, t.face_id
                         );
                         let tip = format!(
-                            "Nenn-Ø {:.2} mm | Kern-Ø {:.2} mm | Tiefe {:.1} mm\nKlicken zum Hervorheben im 3D-Viewport",
+                            "Autoritatives Gewinde | Nenn-Ø {:.2} mm | Kern-Ø {:.2} mm | Tiefe {:.1} mm\nKlicken zum Hervorheben im 3D-Viewport",
                             t.nominal_dia_mm, t.core_dia_mm, t.length_mm
                         );
                         let resp = ui
@@ -1706,6 +1710,39 @@ pub fn draw_dimxpert_manager_contents(
                             .on_hover_text(tip);
                         if resp.clicked() && t.face_id != 0 {
                             action = DimXpertAction::FocusFace(t.face_id);
+                        }
+                    }
+                }
+                if !heuristic_hints.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new(format!(
+                            "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde) ({}):",
+                            heuristic_hints.len()
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                    for h in &heuristic_hints {
+                        let is_sel =
+                            h.face_id != 0 && selection.selected_faces.contains(&h.face_id);
+                        let lbl = format!(
+                            "Hinweis: ~{} x {:.2} (Kernloch Ø{:.2} mm, unverifiziert) [F#{}]",
+                            h.designation, h.pitch_mm, h.core_dia_mm, h.face_id
+                        );
+                        let tip = format!(
+                            "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)!\nWird NICHT als Gewinde in Zeichnung (SVG/PDF/DXF), STEP AP242 oder CAM-Gewindeschneiden verwendet.\nFlaeche #{} | Kern-/Zylinder-Ø {:.2} mm",
+                            h.face_id, h.core_dia_mm
+                        );
+                        let resp = ui
+                            .selectable_label(
+                                is_sel,
+                                RichText::new(lbl).small().color(CAD_MUTED),
+                            )
+                            .on_hover_text(tip);
+                        if resp.clicked() && h.face_id != 0 {
+                            action = DimXpertAction::FocusFace(h.face_id);
                         }
                     }
                 }
@@ -1744,6 +1781,7 @@ pub fn draw_dimxpert_manager_contents(
                             ctrl.push_undo_labeled(format!("PMI Bezug [{preset}]"));
                             state.add_datum(preset, selected_face);
                             state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.doc.sync_pmi_bindings(&ctrl.mesh, &ctrl.tnp_registry);
                             ctrl.dirty = true;
                             state.pmi_changed = true;
                             action = DimXpertAction::Toast(match selected_face {
@@ -1763,6 +1801,7 @@ pub fn draw_dimxpert_manager_contents(
                             ctrl.push_undo_labeled(format!("PMI Bezug [{lbl}]"));
                             if state.add_datum(lbl.clone(), selected_face) {
                                 state.write_to_part_doc(&mut ctrl.doc);
+                                ctrl.doc.sync_pmi_bindings(&ctrl.mesh, &ctrl.tnp_registry);
                                 ctrl.dirty = true;
                                 state.pmi_changed = true;
                                 action =
@@ -1897,6 +1936,7 @@ pub fn draw_dimxpert_manager_contents(
                                 selected_face,
                             );
                             state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.doc.sync_pmi_bindings(&ctrl.mesh, &ctrl.tnp_registry);
                             ctrl.dirty = true;
                             state.pmi_changed = true;
                             action = DimXpertAction::Toast(format!(
@@ -2014,6 +2054,7 @@ pub fn draw_dimxpert_manager_contents(
                                 DimXpertState::format_callout(e.symbol, e.tolerance_mm, &e.datum_ref);
                         }
                         state.write_to_part_doc(&mut ctrl.doc);
+                        ctrl.doc.sync_pmi_bindings(&ctrl.mesh, &ctrl.tnp_registry);
                         ctrl.dirty = true;
                         state.pmi_changed = true;
                     }
@@ -2021,6 +2062,7 @@ pub fn draw_dimxpert_manager_contents(
                         ctrl.push_undo_labeled("PMI Toleranz entfernen");
                         if state.remove_annotation(id) {
                             state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.doc.sync_pmi_bindings(&ctrl.mesh, &ctrl.tnp_registry);
                             ctrl.dirty = true;
                             state.pmi_changed = true;
                         }
@@ -2038,11 +2080,20 @@ pub fn draw_dimxpert_manager_contents(
             )
             .default_open(true)
             .show(ui, |ui| {
-                let datum_a_face = state
-                    .datums
+                let has_model_datum_a = ctrl
+                    .doc
+                    .pmi_datums
                     .iter()
-                    .find(|d| d.label.eq_ignore_ascii_case("A"))
-                    .and_then(|d| d.face_id);
+                    .any(|d| d.letter.trim().eq_ignore_ascii_case("A"));
+                let datum_a_face = if has_model_datum_a {
+                    None
+                } else {
+                    state
+                        .datums
+                        .iter()
+                        .find(|d| d.label.eq_ignore_ascii_case("A"))
+                        .and_then(|d| d.face_id)
+                };
                 if ui
                     .add_enabled(
                         ctrl.solid.is_some(),
@@ -2053,33 +2104,35 @@ pub fn draw_dimxpert_manager_contents(
                         ),
                     )
                     .on_hover_text(
-                        "Prueft alle B-Rep Flaechen auf Rundlauf (TIR), Planschlag, Ebenheit, Konzentrizitaet & PMI GD&T",
+                        "Prueft alle B-Rep Flaechen auf Rundlauf (TIR), Planschlag, Ebenheit, Konzentrizitaet & PMI GD&T mit TNP-Bindung",
                     )
                     .clicked()
                 {
                     if let Some(ref solid) = ctrl.solid {
-                        let rep = inspect_brep_metrology_adaptive(
+                        let rep = inspect_brep_metrology_adaptive_with_tnp(
                             solid,
                             &ctrl.mesh,
                             &ctrl.doc.pmi_datums,
                             &ctrl.doc.pmi_gdt,
                             datum_a_face,
+                            Some(&ctrl.tnp_registry),
                         );
-                        let pass_str = if rep.gdt_checks.is_empty() {
-                            format!("TIR max {:.2} um", rep.max_radial_runout_um)
-                        } else if rep.overall_passed {
-                            format!(
-                                "OK ({} GD&T geprueft, TIR {:.2} um)",
-                                rep.gdt_checks.len(),
+                        let pass_str = match rep.overall_status {
+                            MetrologyStatus::Pass => format!(
+                                "PASS ({}, TIR {:.2} um)",
+                                crate::workspaces::sanitize_ui_text(&rep.soll_ist_summary()),
                                 rep.max_radial_runout_um
-                            )
-                        } else {
-                            let failed = rep.gdt_checks.iter().filter(|c| !c.passed).count();
-                            format!(
-                                "FAIL ({failed}/{} GD&T verletzt, TIR {:.2} um)",
-                                rep.gdt_checks.len(),
+                            ),
+                            MetrologyStatus::Fail => format!(
+                                "FAIL ({}, TIR {:.2} um)",
+                                crate::workspaces::sanitize_ui_text(&rep.soll_ist_summary()),
                                 rep.max_radial_runout_um
-                            )
+                            ),
+                            MetrologyStatus::NotVerified => format!(
+                                "NOT_VERIFIED ({}, TIR {:.2} um)",
+                                crate::workspaces::sanitize_ui_text(&rep.soll_ist_summary()),
+                                rep.max_radial_runout_um
+                            ),
                         };
                         state.metrology_report = Some(rep);
                         state.metrology_mesh_rev = ctrl.mesh_revision;
@@ -2096,7 +2149,7 @@ pub fn draw_dimxpert_manager_contents(
                     }
                     let datum_a_lbl = match rep.datum_axis_face_id {
                         Some(fid) => format!("Bezugsachse A: Flaeche #{fid}"),
-                        None => "Bezugsachse A: Auto-Achse".to_string(),
+                        None => "Bezugsachse A: Unaufgeloest / Auto".to_string(),
                     };
                     let datum_a_resp = ui.selectable_label(
                         rep.datum_axis_face_id
@@ -2112,6 +2165,29 @@ pub fn draw_dimxpert_manager_contents(
                     if datum_a_resp.clicked() {
                         if let Some(fid) = rep.datum_axis_face_id {
                             action = DimXpertAction::FocusFace(fid);
+                        }
+                    }
+
+                    if !rep.resolved_datums.is_empty() {
+                        for d in &rep.resolved_datums {
+                            let fstr = d
+                                .resolved_face_id
+                                .map(|fid| format!("F#{fid}"))
+                                .unwrap_or_else(|| "UNAUFGELOEST".into());
+                            let col = match d.status {
+                                MetrologyStatus::Pass => CAD_GREEN,
+                                MetrologyStatus::Fail => HAINBUCH_RED,
+                                MetrologyStatus::NotVerified => CAD_AMBER,
+                            };
+                            ui.colored_label(
+                                col,
+                                RichText::new(format!(
+                                    "Bezug {} -> {} [{:?}]",
+                                    d.letter, fstr, d.method
+                                ))
+                                .small(),
+                            )
+                            .on_hover_text(crate::workspaces::sanitize_ui_text(&d.detail));
                         }
                     }
 
@@ -2150,28 +2226,36 @@ pub fn draw_dimxpert_manager_contents(
                         });
 
                     ui.add_space(4.0);
+                    let (ov_lbl, ov_col) = match rep.overall_status {
+                        MetrologyStatus::Pass => ("GESAMT: PASS", CAD_GREEN),
+                        MetrologyStatus::Fail => ("GESAMT: FAIL", HAINBUCH_RED),
+                        MetrologyStatus::NotVerified => ("GESAMT: NOT_VERIFIED", CAD_AMBER),
+                    };
+                    ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Soll-Ist: {}",
+                            crate::workspaces::sanitize_ui_text(&rep.soll_ist_summary())
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
                     if rep.gdt_checks.is_empty() {
-                        ui.label(
+                        ui.colored_label(
+                            CAD_AMBER,
                             RichText::new(
-                                "(Keine PMI GD&T-Toleranzen vorhanden - oben anheften fuer Normpruefung)",
+                                "(0 GD&T-Pruefungen -> NOT_VERIFIED - oben PMI anheften fuer Normpruefung)",
                             )
-                            .small()
-                            .color(CAD_MUTED),
+                            .small(),
                         );
                     } else {
-                        let (ov_lbl, ov_col) = if rep.overall_passed {
-                            ("GESAMT: PASS", CAD_GREEN)
-                        } else {
-                            ("GESAMT: FAIL", HAINBUCH_RED)
-                        };
-                        ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
                         egui::Grid::new("dimxpert_gdt_checks_grid")
                             .striped(true)
                             .spacing([6.0, 2.0])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("GD&T").small().strong());
+                                ui.label(RichText::new("Bindung").small().strong());
                                 ui.label(RichText::new("Ist/Tol").small().strong());
-                                ui.label(RichText::new("Res.").small().strong());
                                 ui.label(RichText::new("Stat.").small().strong());
                                 ui.end_row();
                                 for chk in &rep.gdt_checks {
@@ -2180,28 +2264,56 @@ pub fn draw_dimxpert_manager_contents(
                                     } else {
                                         format!("{}|{}", chk.symbol.ascii_code(), chk.datum)
                                     };
-                                    let is_sel = chk
-                                        .face_id
+                                    let target_fid = chk.resolved_target_face_id.or(chk.face_id);
+                                    let datum_fid = chk.resolved_datum_face_id;
+                                    let is_sel = target_fid
                                         .is_some_and(|fid| selection.selected_faces.contains(&fid));
-                                    let detail_clean =
-                                        crate::workspaces::sanitize_ui_text(&chk.detail_de);
+                                    let trace_lbl = if let Some(ref tr) = chk.binding_trace {
+                                        let t_s = target_fid
+                                            .map(|f| format!("F#{f}"))
+                                            .unwrap_or_else(|| "?".into());
+                                        if let Some(ref dl) = tr.datum_letter {
+                                            let d_s = datum_fid
+                                                .map(|f| format!("F#{f}"))
+                                                .unwrap_or_else(|| "?".into());
+                                            format!(
+                                                "{t_s}({:?})/{dl}:{d_s}({:?})",
+                                                tr.target_method, tr.datum_method
+                                            )
+                                        } else {
+                                            format!("{t_s}({:?})", tr.target_method)
+                                        }
+                                    } else {
+                                        format!("{:?}", GdtBindingMethod::Unresolved)
+                                    };
+                                    let detail_clean = if let Some(ref tr) = chk.binding_trace {
+                                        format!(
+                                            "{}\nZiel: {}\nBezug: {}",
+                                            crate::workspaces::sanitize_ui_text(&chk.detail_de),
+                                            crate::workspaces::sanitize_ui_text(&tr.target_detail),
+                                            crate::workspaces::sanitize_ui_text(&tr.datum_detail)
+                                        )
+                                    } else {
+                                        crate::workspaces::sanitize_ui_text(&chk.detail_de)
+                                    };
                                     let resp = ui
                                         .selectable_label(is_sel, RichText::new(tag).small().strong())
-                                        .on_hover_text(detail_clean);
+                                        .on_hover_text(&detail_clean);
                                     if resp.clicked() {
-                                        if let Some(fid) = chk.face_id {
+                                        if let Some(fid) = target_fid {
                                             action = DimXpertAction::FocusFace(fid);
                                         }
                                     }
-                                    if chk.status == hainbuch_core::metrology::MetrologyStatus::NotVerified {
+                                    ui.label(RichText::new(trace_lbl).small().color(CAD_MUTED))
+                                        .on_hover_text(&detail_clean);
+                                    if chk.status == MetrologyStatus::NotVerified {
                                         ui.label(
                                             RichText::new(format!("N/V/{:.3}", chk.tolerance_mm))
                                                 .small(),
                                         );
-                                        ui.label(RichText::new("-").small().color(CAD_AMBER));
                                         ui.colored_label(
                                             CAD_AMBER,
-                                            RichText::new("N/V").small().strong(),
+                                            RichText::new("NOT_VERIFIED").small().strong(),
                                         );
                                     } else {
                                         ui.label(
@@ -2211,16 +2323,7 @@ pub fn draw_dimxpert_manager_contents(
                                             ))
                                             .small(),
                                         );
-                                        ui.label(
-                                            RichText::new(format!("{:+.3}", chk.margin_mm))
-                                                .small()
-                                                .color(if chk.margin_mm >= 0.0 {
-                                                    CAD_GREEN
-                                                } else {
-                                                    HAINBUCH_RED
-                                                }),
-                                        );
-                                        if chk.passed {
+                                        if chk.status == MetrologyStatus::Pass {
                                             ui.colored_label(
                                                 CAD_GREEN,
                                                 RichText::new("PASS").small().strong(),
@@ -2809,12 +2912,13 @@ mod tests {
 
         // Populate live 3D B-Rep metrology report and render Tab 4 headlessly
         if let Some(ref solid) = ctrl.solid {
-            dimxpert.metrology_report = Some(inspect_brep_metrology_adaptive(
+            dimxpert.metrology_report = Some(inspect_brep_metrology_adaptive_with_tnp(
                 solid,
                 &ctrl.mesh,
                 &ctrl.doc.pmi_datums,
                 &ctrl.doc.pmi_gdt,
                 None,
+                Some(&ctrl.tnp_registry),
             ));
             dimxpert.metrology_mesh_rev = ctrl.mesh_revision;
         }

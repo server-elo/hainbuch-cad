@@ -4107,3 +4107,422 @@ fn c19b_tolerance_scan_and_optimize_consume_bound_pmi_and_separate_plan_from_con
         scan_after.payload
     );
 }
+
+#[test]
+fn c19b2_strict_verify_schema_rejects_typos_duplicates_bad_types_and_nested_unknown_keys() {
+    let mut sess = AgentSession::new_sample_flange();
+
+    // 1. Unknown top-level & nested keys MUST fail closed naming the exact unknown key
+    let unknown_cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "top-level typo max_mas_kg",
+            json!({ "max_mas_kg": 0.001 }),
+            "max_mas_kg",
+        ),
+        (
+            "nested criteria typo",
+            json!({ "criteria": { "max_mas_kg": 0.001 } }),
+            "criteria.max_mas_kg",
+        ),
+        (
+            "nested spec typo",
+            json!({ "spec": { "min_wal_mm": 1.0 } }),
+            "spec.min_wal_mm",
+        ),
+        (
+            "control key placed inside criteria",
+            json!({ "criteria": { "validation_policy": "concept_design" } }),
+            "criteria.validation_policy",
+        ),
+        (
+            "unknown key in coupled_scenario",
+            json!({
+                "coupled_scenario": {
+                    "operating_rpm": 1000.0,
+                    "bogus_scenario_key": 42
+                }
+            }),
+            "coupled_scenario.bogus_scenario_key",
+        ),
+        (
+            "unknown key in fem_static",
+            json!({
+                "fem_static": {
+                    "force_n": [0.0, -500.0, 0.0],
+                    "bad_fem_param": 1
+                }
+            }),
+            "fem_static.bad_fem_param",
+        ),
+        (
+            "unknown key in iso286_fit",
+            json!({
+                "iso286_fit": {
+                    "nominal_dia_mm": 20.0,
+                    "hole_zone": "H7",
+                    "shaft_zone": "g6",
+                    "unknown_fit_key": true
+                }
+            }),
+            "iso286_fit.unknown_fit_key",
+        ),
+        (
+            "unknown key in physical_validations",
+            json!({
+                "physical_validations": [{
+                    "node_id": "analysis.clamping_envelope",
+                    "test_report_ref": "R1",
+                    "passed_physical_test": true,
+                    "extra_typo": 99
+                }]
+            }),
+            "physical_validations[0].extra_typo",
+        ),
+    ];
+    for (label, payload, expected_key) in unknown_cases {
+        let res = sess.call_tool("cad_verify_engineering", &payload);
+        assert!(
+            res.is_error,
+            "case '{label}' must fail closed, got: {}",
+            res.payload
+        );
+        let msg = res.payload["error"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_key),
+            "case '{label}' error must mention '{expected_key}', got: {msg}"
+        );
+    }
+
+    // 2. Duplicate containers & duplicate semantic criteria MUST fail closed
+    let duplicate_cases: Vec<(&str, Value)> = vec![
+        (
+            "spec + criteria both present",
+            json!({ "spec": { "max_mass_kg": 2.0 }, "criteria": { "min_mass_kg": 0.1 } }),
+        ),
+        (
+            "flat + nested criteria max_mass_kg",
+            json!({ "max_mass_kg": 1.7, "criteria": { "max_mass_kg": 2.0 } }),
+        ),
+        (
+            "flat + nested spec max_mass_kg",
+            json!({ "max_mass_kg": 1.7, "spec": { "max_mass_kg": 1.7 } }),
+        ),
+        (
+            "alias duplicate min_wall_mm + min_wall_thickness_mm",
+            json!({ "min_wall_mm": 1.0, "min_wall_thickness_mm": 1.5 }),
+        ),
+        (
+            "alias duplicate balancing_grade + target_balancing_grade",
+            json!({ "balancing_grade": "G2.5", "target_balancing_grade": "G2_5" }),
+        ),
+        (
+            "alias duplicate check_step_roundtrip + verify_step_roundtrip",
+            json!({ "check_step_roundtrip": true, "verify_step_roundtrip": false }),
+        ),
+        (
+            "alias duplicate check_watertight_mesh + require_watertight_mesh",
+            json!({ "check_watertight_mesh": true, "require_watertight_mesh": false }),
+        ),
+        (
+            "flat + nested spec require_authoritative_gdt_bindings",
+            json!({
+                "require_authoritative_gdt_bindings": true,
+                "spec": { "require_authoritative_gdt_bindings": false }
+            }),
+        ),
+        (
+            "flat + nested criteria require_authoritative_gdt_bindings",
+            json!({
+                "require_authoritative_gdt_bindings": false,
+                "criteria": { "require_authoritative_gdt_bindings": false }
+            }),
+        ),
+        (
+            "control duplicate evidence_graph + build_evidence_graph",
+            json!({ "evidence_graph": true, "build_evidence_graph": true }),
+        ),
+    ];
+    for (label, payload) in duplicate_cases {
+        let res = sess.call_tool("cad_verify_engineering", &payload);
+        assert!(
+            res.is_error,
+            "duplicate case '{label}' must fail closed, got: {}",
+            res.payload
+        );
+    }
+
+    // 3. Wrong JSON types, NaN/null-coerced floats, negative/invalid bounds MUST fail closed
+    let invalid_type_cases: Vec<(&str, Value)> = vec![
+        ("non-object root array", json!([])),
+        ("string max_mass_kg", json!({ "max_mass_kg": "1.7" })),
+        ("string verify_pmi_gdt", json!({ "verify_pmi_gdt": "yes" })),
+        ("numeric verify_pmi_gdt", json!({ "verify_pmi_gdt": 1 })),
+        (
+            "NaN -> null max_mass_kg",
+            json!({ "max_mass_kg": f64::NAN }),
+        ),
+        ("negative max_mass_kg", json!({ "max_mass_kg": -1.0 })),
+        ("zero max_mass_kg", json!({ "max_mass_kg": 0.0 })),
+        ("negative min_mass_kg", json!({ "min_mass_kg": -0.5 })),
+        (
+            "min_mass_kg > max_mass_kg",
+            json!({ "min_mass_kg": 2.0, "max_mass_kg": 1.0 }),
+        ),
+        ("negative balancing_rpm", json!({ "balancing_rpm": -100.0 })),
+        ("float min_faces", json!({ "min_faces": 2.5 })),
+        (
+            "short expected_bbox_size_mm",
+            json!({ "expected_bbox_size_mm": [10.0, 20.0] }),
+        ),
+        ("negative deflection_mm", json!({ "deflection_mm": -0.1 })),
+        ("string evidence_graph", json!({ "evidence_graph": "true" })),
+        (
+            "require_pmi_gdt_present=true with verify_pmi_gdt=false",
+            json!({ "verify_pmi_gdt": false, "require_pmi_gdt_present": true }),
+        ),
+        (
+            "string require_authoritative_gdt_bindings",
+            json!({ "require_authoritative_gdt_bindings": "true" }),
+        ),
+        (
+            "numeric require_authoritative_gdt_bindings",
+            json!({ "require_authoritative_gdt_bindings": 1 }),
+        ),
+        (
+            "nested string spec.require_authoritative_gdt_bindings",
+            json!({ "spec": { "require_authoritative_gdt_bindings": "true" } }),
+        ),
+        (
+            "require_authoritative_gdt_bindings=true with verify_pmi_gdt=false",
+            json!({ "verify_pmi_gdt": false, "require_authoritative_gdt_bindings": true }),
+        ),
+    ];
+    for (label, payload) in invalid_type_cases {
+        let res = sess.call_tool("cad_verify_engineering", &payload);
+        assert!(
+            res.is_error,
+            "invalid type/bound case '{label}' must fail closed, got: {}",
+            res.payload
+        );
+    }
+
+    // 4. Clean positive call separating criteria & control parameters MUST succeed
+    let ok_res = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "criteria": {
+                "min_wall_mm": 1.0,
+                "max_mass_kg": 2.0,
+                "check_watertight_mesh": true,
+                "verify_pmi_gdt": true,
+                "require_authoritative_gdt_bindings": false
+            },
+            "deflection_mm": 0.22
+        }),
+    );
+    assert!(
+        !ok_res.is_error,
+        "valid strict verify failed: {}",
+        ok_res.payload
+    );
+    assert_eq!(ok_res.payload["ok"], true);
+    assert_eq!(ok_res.payload["overall_verdict"], "PASS");
+    assert_eq!(ok_res.payload["overall_passed"], true);
+
+    // 5. Full EngineeringSpec serialization parity (compile-time exhaustive field check + strict parser roundtrip!)
+    let full_spec = hainbuch_core::verify::EngineeringSpec {
+        target_volume_mm3: Some(200_000.0),
+        volume_tolerance_pct: 5.0,
+        min_volume_mm3: Some(100_000.0),
+        max_volume_mm3: Some(300_000.0),
+        min_mass_kg: Some(0.5),
+        max_mass_kg: Some(3.0),
+        expected_bbox_size_mm: Some([110.0, 46.0, 110.0]),
+        bbox_tolerance_mm: 1.0,
+        min_faces: Some(5),
+        max_faces: Some(200),
+        require_valid_brep: true,
+        require_zero_rebuild_errors: true,
+        require_zero_slivers: true,
+        min_wall_thickness_mm: 1.0,
+        verify_step_roundtrip: false,
+        step_volume_tolerance_pct: 0.5,
+        iso286_fit: Some(hainbuch_core::verify::Iso286FitRequirement {
+            nominal_dia_mm: 20.0,
+            hole_zone: "H7".into(),
+            shaft_zone: "g6".into(),
+            expected_fit_kind: Some("clearance".into()),
+        }),
+        fem_static: Some(hainbuch_core::verify::FemStaticRequirement {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -500.0, 0.0],
+            min_safety_factor: 1.5,
+            max_displacement_mm: Some(0.5),
+            grid_resolution: 6,
+        }),
+        fem_thermal: Some(hainbuch_core::verify::FemThermalRequirement {
+            cold_side: BoundarySide::BottomY,
+            hot_side: BoundarySide::TopY,
+            cold_temp_c: 20.0,
+            hot_temp_c: 80.0,
+            conductivity_w_mk: 42.0,
+            max_allowed_heat_flux_w_m2: Some(1e6),
+            grid_resolution: 6,
+        }),
+        fem_buckling: Some(hainbuch_core::verify::FemBucklingRequirement {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -500.0, 0.0],
+            min_critical_load_factor: 1.5,
+            num_modes: 2,
+            grid_resolution: 6,
+        }),
+        require_watertight_mesh: true,
+        max_mesh_volume_error_pct: 1.0,
+        balancing_rpm: Some(6000.0),
+        target_balancing_grade: Some(Iso1940Grade::G2_5),
+        verify_pmi_gdt: true,
+        require_pmi_gdt_present: false,
+        require_authoritative_gdt_bindings: true,
+    };
+    let full_spec_json = serde_json::to_value(&full_spec).expect("serialize full EngineeringSpec");
+    let parsed_nested = parse_strict_verify_engineering_args(&json!({ "spec": full_spec_json }))
+        .expect("strict parser must accept every serialized EngineeringSpec field inside spec");
+    assert!(parsed_nested.spec.require_authoritative_gdt_bindings);
+
+    // Top-level and nested require_authoritative_gdt_bindings: true/false both pass strict verify call
+    for payload in [
+        json!({ "require_authoritative_gdt_bindings": true }),
+        json!({ "require_authoritative_gdt_bindings": false }),
+        json!({ "spec": { "require_authoritative_gdt_bindings": true } }),
+    ] {
+        let res = sess.call_tool("cad_verify_engineering", &payload);
+        assert!(
+            !res.is_error,
+            "strict verify must accept require_authoritative_gdt_bindings ({payload}): {}",
+            res.payload
+        );
+    }
+}
+
+#[test]
+fn c19b2_verified_model_binding_invalidates_on_edits_open_undo_config_and_pmi_drift() {
+    let ws = std::env::temp_dir().join(format!(
+        "hainbuch_c19b2_binding_{}_{}",
+        std::process::id(),
+        hainbuch_core::live_sync::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&ws).expect("create temp ws");
+
+    let mut sess = AgentSession::new_sample_flange()
+        .with_workspace_root(Some(ws.clone()))
+        .with_verification_gate(true);
+
+    // 1. Draft save BEFORE any verification MUST stay allowed
+    let draft_save = sess.call_tool("cad_save", &json!({ "path": "draft_a.hcad" }));
+    assert!(
+        !draft_save.is_error,
+        "draft save without prior verify must remain allowed: {}",
+        draft_save.payload
+    );
+
+    // 2. Verify PASS establishes immutable VerifiedModelBinding -> save allowed
+    let ver_ok = sess.call_tool("cad_verify_engineering", &json!({ "max_mass_kg": 1.7 }));
+    assert!(!ver_ok.is_error);
+    assert_eq!(ver_ok.payload["overall_verdict"], "PASS");
+    assert!(sess.is_verification_valid_for_current_model());
+    let binding = sess
+        .verified_model_binding()
+        .expect("verified_model_binding must be populated after PASS")
+        .clone();
+    assert!(binding.identity.brep_sha256.is_some());
+    assert!(binding.identity.model_fingerprint_sha256.is_some());
+    assert_eq!(binding.identity.pmi_digest_sha256.len(), 64);
+
+    let verified_save = sess.call_tool("cad_save", &json!({ "path": "verified_ok.hcad" }));
+    assert!(
+        !verified_save.is_error,
+        "save on exact verified model must succeed: {}",
+        verified_save.payload
+    );
+
+    // Prepare sentinel for blocked writes
+    let sentinel = ws.join("sentinel.hcad");
+    std::fs::write(&sentinel, b"SENTINEL_C19B2_SESSION").expect("write sentinel");
+
+    // 3. Parameter edit IMMEDIATELY invalidates PASS -> save/export/cam/drawing blocked, sentinel untouched
+    let edit_res = sess.call_tool(
+        "cad_set_parameter",
+        &json!({ "name": "Flansch_H", "expr": "20" }),
+    );
+    assert!(!edit_res.is_error, "{}", edit_res.payload);
+    assert!(!sess.is_verification_valid_for_current_model());
+    assert!(sess.verified_model_binding().is_none());
+    let blocked_save = sess.call_tool("cad_save", &json!({ "path": "sentinel.hcad" }));
+    assert!(
+        blocked_save.is_error,
+        "cad_save after unverified parameter edit must be blocked: {}",
+        blocked_save.payload
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"SENTINEL_C19B2_SESSION"
+    );
+
+    // 4. Undo ALSO invalidates (must re-verify even after reverting back!)
+    let undo_res = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    assert!(!undo_res.is_error);
+    assert!(!sess.is_verification_valid_for_current_model());
+    assert!(
+        sess.call_tool("cad_save", &json!({ "path": "sentinel.hcad" }))
+            .is_error
+    );
+
+    // 5. Re-verify PASS -> cad_open invalidates immediately
+    assert_eq!(
+        sess.call_tool("cad_verify_engineering", &json!({ "max_mass_kg": 1.7 }))
+            .payload["overall_verdict"],
+        "PASS"
+    );
+    assert!(sess.is_verification_valid_for_current_model());
+    assert!(
+        !sess
+            .call_tool("cad_open", &json!({ "path": "draft_a.hcad" }))
+            .is_error
+    );
+    assert!(!sess.is_verification_valid_for_current_model());
+    assert!(
+        sess.call_tool("cad_save", &json!({ "path": "sentinel.hcad" }))
+            .is_error
+    );
+
+    // 6. Re-verify PASS -> direct PMI mutation drifts pmi_digest_sha256 -> STILL blocked fail-closed!
+    assert_eq!(
+        sess.call_tool("cad_verify_engineering", &json!({ "max_mass_kg": 1.7 }))
+            .payload["overall_verdict"],
+        "PASS"
+    );
+    sess.doc.pmi_datums.push(hainbuch_core::drawing::DatumTag {
+        letter: "A".into(),
+        x_mm: 0.0,
+        y_mm: 0.0,
+        target_face_id: Some(1),
+        tnp_face_key: None,
+        target_face_signature: None,
+    });
+    assert!(
+        !sess.is_verification_valid_for_current_model(),
+        "direct PMI mutation must invalidate verification via live pmi_digest_sha256"
+    );
+    assert!(
+        sess.call_tool("cad_save", &json!({ "path": "sentinel.hcad" }))
+            .is_error
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"SENTINEL_C19B2_SESSION"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

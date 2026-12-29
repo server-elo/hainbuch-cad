@@ -1454,13 +1454,15 @@ impl CadGpuResources {
 }
 
 /// Builds Hainbuch CAD 3D cosmetic thread rings (DIN ISO 6410-1 270-deg thin rings
-/// at entry & exit of every non-3D-modeled detected thread) for the wgpu line pipeline.
+/// at entry & exit of every non-3D-modeled **authoritative** thread) for the wgpu line pipeline.
+/// Heuristic diameter matches (`IsoCoreDrillMatch` / `IsoExternalNominalMatch`) are strictly
+/// skipped so smooth bores never receive false cosmetic thread rings.
 pub fn build_cosmetic_thread_rings(
     threads: &[DetectedThread],
 ) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
     let mut out = Vec::new();
     for t in threads {
-        if t.modeled_3d || t.nominal_dia_mm <= 0.1 {
+        if !t.is_authoritative() || t.modeled_3d || t.nominal_dia_mm <= 0.1 {
             continue;
         }
         let axis = Vec3::new(
@@ -2939,8 +2941,22 @@ mod tests {
             false,
             true,
         );
-        let lines = build_cosmetic_thread_rings(&[cosmetic, modeled]);
-        // 2 ends * 27 segments (270 deg) + 2 axial witness lines = 56 segments for the cosmetic thread only
+        let mut heuristic_hint = DetectedThread::explicit(
+            6,
+            "M12x1.5",
+            12.0,
+            1.5,
+            10.5,
+            18.0,
+            [20.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            true,
+            false,
+            false,
+        );
+        heuristic_hint.source = hainbuch_core::threads::ThreadDetectionSource::IsoCoreDrillMatch;
+        let lines = build_cosmetic_thread_rings(&[cosmetic, modeled, heuristic_hint]);
+        // 2 ends * 27 segments (270 deg) + 2 axial witness lines = 56 segments for the authoritative cosmetic thread only
         assert_eq!(lines.len(), 56);
     }
 

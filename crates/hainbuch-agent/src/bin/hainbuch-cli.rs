@@ -30,6 +30,7 @@
 //!   --help | -h | --version | -V
 
 use hainbuch_agent::{AgentSession, RenderViewPreset, ToolResult};
+use hainbuch_core::verify::OverallEngineeringVerdict;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -471,7 +472,7 @@ const SPEC_DFM: CommandSpec = CommandSpec {
 
 const SPEC_VERIFY: CommandSpec = CommandSpec {
     name: "verify",
-    usage: "hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]",
+    usage: "hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--require-pmi-gdt]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -491,6 +492,7 @@ const SPEC_VERIFY: CommandSpec = CommandSpec {
         FlagSpec::bool("--no-watertight-mesh"),
         FlagSpec::num("--max-mesh-vol-err-pct"),
         FlagSpec::bool("--no-gdt"),
+        FlagSpec::bool("--require-pmi-gdt"),
     ],
 };
 
@@ -947,6 +949,194 @@ fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn evaluate_verify_exit_code(res: &ToolResult) -> ExitCode {
+    if evaluate_standard_exit_code(res) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    let Some(verdict_str) = res.payload.get("overall_verdict").and_then(Value::as_str) else {
+        return ExitCode::FAILURE;
+    };
+    let Some(verdict) = OverallEngineeringVerdict::from_wire_str(verdict_str) else {
+        return ExitCode::FAILURE;
+    };
+    if !verdict.is_pass() {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("overall_passed").and_then(Value::as_bool) != Some(true) {
+        return ExitCode::FAILURE;
+    }
+    if res.payload.get("release_allowed").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
+    }
+    if res
+        .payload
+        .get("release_decision")
+        .and_then(|v| v.get("release_allowed"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return ExitCode::FAILURE;
+    }
+    if res
+        .payload
+        .get("evidence_graph")
+        .and_then(|v| v.get("release_allowed"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn evaluate_cam_exit_code(res: &ToolResult) -> ExitCode {
+    if evaluate_standard_exit_code(res) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    if let Some(allowed) = res
+        .payload
+        .get("export_safety")
+        .and_then(|v| v.get("export_allowed"))
+        .and_then(Value::as_bool)
+    {
+        if !allowed {
+            return ExitCode::FAILURE;
+        }
+    }
+    if res.payload.get("export_allowed").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn evaluate_batch_step_failure(
+    tool: &str,
+    res: &ToolResult,
+) -> (Option<String>, Option<OverallEngineeringVerdict>) {
+    if res.is_error {
+        let msg = res
+            .payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Tool call failed")
+            .to_string();
+        let verdict = res
+            .payload
+            .get("details")
+            .and_then(|d| d.get("overall_verdict"))
+            .and_then(Value::as_str)
+            .and_then(OverallEngineeringVerdict::from_wire_str)
+            .or(Some(OverallEngineeringVerdict::Fail));
+        return (Some(msg), verdict);
+    }
+    match tool {
+        "cad_verify_engineering" => {
+            let parsed_verdict = res
+                .payload
+                .get("overall_verdict")
+                .and_then(Value::as_str)
+                .and_then(OverallEngineeringVerdict::from_wire_str);
+            let Some(verdict) = parsed_verdict else {
+                return (
+                    Some(
+                        "cad_verify_engineering returned missing or invalid overall_verdict".into(),
+                    ),
+                    Some(OverallEngineeringVerdict::NotVerified),
+                );
+            };
+            if !verdict.is_pass() {
+                return (
+                    Some(format!(
+                        "cad_verify_engineering verdict {} blocks release",
+                        verdict.as_str()
+                    )),
+                    Some(verdict),
+                );
+            }
+            if res.payload.get("overall_passed").and_then(Value::as_bool) != Some(true)
+                || res.payload.get("ok").and_then(Value::as_bool) != Some(true)
+            {
+                return (
+                    Some("cad_verify_engineering did not pass overall verification".into()),
+                    Some(OverallEngineeringVerdict::Fail),
+                );
+            }
+            if res.payload.get("release_allowed").and_then(Value::as_bool) == Some(false)
+                || res
+                    .payload
+                    .get("release_decision")
+                    .and_then(|v| v.get("release_allowed"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                || res
+                    .payload
+                    .get("evidence_graph")
+                    .and_then(|v| v.get("release_allowed"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            {
+                return (
+                    Some("cad_verify_engineering release_allowed=false".into()),
+                    Some(OverallEngineeringVerdict::ReleaseBlocked),
+                );
+            }
+            (None, Some(OverallEngineeringVerdict::Pass))
+        }
+        "cad_dfm_check" => {
+            if res.payload.get("ok").and_then(Value::as_bool) != Some(true)
+                || res.payload.get("passed").and_then(Value::as_bool) != Some(true)
+            {
+                (
+                    Some("cad_dfm_check failed manufacturability gate (passed != true)".into()),
+                    Some(OverallEngineeringVerdict::Fail),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        "cad_cam_generate" => {
+            if evaluate_cam_exit_code(res) != ExitCode::SUCCESS {
+                let status = res
+                    .payload
+                    .get("export_safety")
+                    .and_then(|v| v.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Blocked");
+                (
+                    Some(format!(
+                        "cad_cam_generate blocked by offline safety gate ({status})"
+                    )),
+                    Some(OverallEngineeringVerdict::ReleaseBlocked),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        "cad_tolerance_scan" | "cad_openfoam_cfd" | "cad_run_fem" | "cad_modal_analysis" => {
+            if evaluate_solver_tool_exit_code(res) != ExitCode::SUCCESS {
+                (
+                    Some(format!(
+                        "{tool} failed engineering/solver verification gate"
+                    )),
+                    Some(OverallEngineeringVerdict::Fail),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        _ => {
+            if res.payload.get("ok").and_then(Value::as_bool) != Some(true) {
+                (
+                    Some(format!("Tool '{tool}' returned ok != true")),
+                    Some(OverallEngineeringVerdict::Fail),
+                )
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
 fn print_json_payload(payload: &Value) {
     println!(
         "{}",
@@ -957,6 +1147,16 @@ fn print_json_payload(payload: &Value) {
 fn print_result(res: &ToolResult) -> ExitCode {
     print_json_payload(&res.payload);
     evaluate_standard_exit_code(res)
+}
+
+fn print_verify_result(res: &ToolResult) -> ExitCode {
+    print_json_payload(&res.payload);
+    evaluate_verify_exit_code(res)
+}
+
+fn print_cam_result(res: &ToolResult) -> ExitCode {
+    print_json_payload(&res.payload);
+    evaluate_cam_exit_code(res)
 }
 
 fn print_dfm_result(res: &ToolResult, report_only: bool) -> ExitCode {
@@ -1113,6 +1313,10 @@ fn run_batch_with_opts(
     ws_root: Option<PathBuf>,
 ) -> ToolResult {
     let mut sess = new_cli_session(ws_root);
+    // Enforce fail-closed verification/stale-PASS gating for release-controlled artifacts
+    // (`cad_save`, `cad_export`, `cad_cam_generate`, `cad_generate_drawing`) once any
+    // verification gate runs in the batch (normal draft saves without verify stay allowed).
+    sess.set_enforce_verification_gate(true);
     let resolved_script = match sess.resolve_sandboxed_path(script_path) {
         Ok(p) => p,
         Err(e) => {
@@ -1136,27 +1340,115 @@ fn run_batch_with_opts(
     };
     let mut results = Vec::with_capacity(steps.len());
     let mut any_err = false;
+    let mut saw_verification = false;
+    let mut worst_verdict: Option<OverallEngineeringVerdict> = None;
+
+    let merge_verdict = |cur: Option<OverallEngineeringVerdict>,
+                         next: OverallEngineeringVerdict|
+     -> Option<OverallEngineeringVerdict> {
+        let rank = |v: OverallEngineeringVerdict| -> u8 {
+            match v {
+                OverallEngineeringVerdict::Pass => 0,
+                OverallEngineeringVerdict::ReleaseBlocked => 1,
+                OverallEngineeringVerdict::NotVerified => 2,
+                OverallEngineeringVerdict::Fail => 3,
+            }
+        };
+        match cur {
+            None => Some(next),
+            Some(prev) => {
+                if rank(next) >= rank(prev) {
+                    Some(next)
+                } else {
+                    Some(prev)
+                }
+            }
+        }
+    };
+
     for (idx, step) in steps.iter().enumerate() {
-        let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-        let tool_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+        let Some(step_obj) = step.as_object() else {
+            any_err = true;
+            worst_verdict = merge_verdict(worst_verdict, OverallEngineeringVerdict::Fail);
+            let err_res = ToolResult::err(
+                format!("Batch step #{idx} must be a JSON object"),
+                json!({ "step": idx }),
+            );
+            results.push(json!({
+                "step": idx,
+                "tool": "",
+                "is_error": true,
+                "step_failed": true,
+                "failure_reason": err_res.payload["error"],
+                "result": err_res.payload,
+            }));
+            if !continue_on_error {
+                break;
+            }
+            continue;
+        };
+        let tool = step_obj.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let tool_args = match step_obj.get("args") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) => v.clone(),
+        };
+        if tool == "cad_verify_engineering" {
+            saw_verification = true;
+        }
         let res = sess.call_tool(tool, &tool_args);
-        if res.is_error {
+        let (failure_reason, step_verdict) = evaluate_batch_step_failure(tool, &res);
+        let step_failed = failure_reason.is_some();
+        if tool == "cad_dfm_check" && step_failed {
+            saw_verification = true;
+            sess.engage_verification_gate_failed(
+                failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "cad_dfm_check failed".into()),
+            );
+        }
+        if let Some(v) = step_verdict {
+            worst_verdict = merge_verdict(worst_verdict, v);
+        }
+        if step_failed {
             any_err = true;
         }
         results.push(json!({
             "step": idx,
             "tool": tool,
             "is_error": res.is_error,
+            "step_failed": step_failed,
+            "failure_reason": failure_reason,
             "result": res.payload,
         }));
-        if res.is_error && !continue_on_error {
+        if step_failed && !continue_on_error {
             break;
         }
     }
+
+    let overall_verdict: Option<OverallEngineeringVerdict> = if any_err {
+        worst_verdict.or(Some(OverallEngineeringVerdict::Fail))
+    } else if saw_verification {
+        if sess.is_verification_valid_for_current_model() {
+            Some(OverallEngineeringVerdict::Pass)
+        } else {
+            // Verification ran earlier, then model changed without re-verification; no gated
+            // artifact was written, so report NotVerified transparently without claiming PASS.
+            Some(OverallEngineeringVerdict::NotVerified)
+        }
+    } else {
+        None
+    };
+
     ToolResult {
         payload: json!({
             "ok": !any_err,
+            "overall_verdict": overall_verdict,
+            "steps_total": steps.len(),
             "steps_executed": results.len(),
+            "stopped_early": results.len() < steps.len(),
+            "continue_on_error": continue_on_error,
+            "verification_gate_engaged": sess.verification_gate_engaged(),
+            "verification_valid_for_current_model": sess.is_verification_valid_for_current_model(),
             "results": results,
         }),
         image_png_base64: None,
@@ -2559,7 +2851,7 @@ fn main() -> ExitCode {
                 cam_args["output_path"] = json!(out_nc);
             }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool("cad_cam_generate", &cam_args)),
+                Ok(mut s) => print_cam_result(&s.call_tool("cad_cam_generate", &cam_args)),
                 Err(e) => print_result(&e),
             }
         }
@@ -2885,6 +3177,12 @@ fn main() -> ExitCode {
                     return print_result(&e);
                 }
             }
+            if parsed.has("--no-gdt") && parsed.has("--require-pmi-gdt") {
+                return print_result(&ToolResult::err(
+                    "Incompatible flags: '--no-gdt' and '--require-pmi-gdt' cannot be combined",
+                    json!({ "command": "verify" }),
+                ));
+            }
             let mut sess = match open_session(file, ws_root) {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
@@ -2894,6 +3192,9 @@ fn main() -> ExitCode {
                 "require_watertight_mesh": !parsed.has("--no-watertight-mesh"),
                 "verify_pmi_gdt": !parsed.has("--no-gdt"),
             });
+            if parsed.has("--require-pmi-gdt") {
+                v_args["require_pmi_gdt_present"] = json!(true);
+            }
             if let Some(mw) = min_wall {
                 v_args["min_wall_thickness_mm"] = json!(mw);
             }
@@ -2964,7 +3265,7 @@ fn main() -> ExitCode {
                 }
             }
             let res = sess.call_tool("cad_verify_engineering", &v_args);
-            print_result(&res)
+            print_verify_result(&res)
         }
         "tolerance-scan" => {
             let parsed = match parse_or_help(&SPEC_TOLERANCE_SCAN, sub_tokens) {

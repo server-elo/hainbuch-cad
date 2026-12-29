@@ -5,7 +5,10 @@ use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, Rend
 use hainbuch_core::assembly::{
     run_motion_study, AssemblyDocument, ComponentSource, MateAnchor, MateAxis, MateKind, MotionKind,
 };
-use hainbuch_core::cam::{generate_cam_program, CamConfig, CamVerificationStatus, PostProcessor};
+use hainbuch_core::cam::{
+    compute_cam_build_identity, generate_cam_program_with_identity, validate_cam_export_safety,
+    write_verified_cam_gcode_file, CamConfig, CamVerificationStatus, PostProcessor,
+};
 use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
 use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
@@ -22,7 +25,7 @@ use hainbuch_core::fem::{
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
-    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
+    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive_with_tnp,
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
@@ -52,6 +55,7 @@ use hainbuch_core::tolerance_scan::{
     ToleranceParameterSpec, ToleranceScanIdentity, ToleranceSpecProvenance,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
+use hainbuch_core::verify::OverallEngineeringVerdict;
 use hainbuch_core::{
     lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
     FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
@@ -376,6 +380,35 @@ impl ToolResult {
     }
 }
 
+/// Cryptographic identity snapshot of the active model state in an [`AgentSession`].
+/// Covers B-Rep geometry SHA-256, full canonical document/mesh fingerprint, part name,
+/// active configuration, material, PMI digest (`pmi_datums`, `pmi_gdt`, `pmi_dimensions`,
+/// scopes, modifiers, tolerance bindings), and monotonic session document revision.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelVerificationIdentity {
+    pub doc_revision: u64,
+    pub doc_name: String,
+    pub brep_sha256: Option<String>,
+    pub model_fingerprint_sha256: Option<String>,
+    pub active_configuration: Option<String>,
+    pub material: String,
+    pub pmi_digest_sha256: String,
+}
+
+/// Immutable binding produced by a passing `cad_verify_engineering` call.
+/// Any subsequent model mutation, `cad_open`, `cad_new_part`, configuration switch,
+/// PMI/material/parameter edit, or Undo/Redo invalidates this binding immediately,
+/// preventing stale-PASS release artifacts (`open A -> verify -> open B -> save`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedModelBinding {
+    pub identity: ModelVerificationIdentity,
+    pub criteria_digest_sha256: String,
+    pub validation_policy: Option<String>,
+    pub overall_verdict: OverallEngineeringVerdict,
+    pub release_allowed: bool,
+    pub verification_certificate_sha256: String,
+}
+
 /// Active headless CAD session for one agent conversation or CLI invocation.
 pub struct AgentSession {
     pub doc: PartDocument,
@@ -395,6 +428,21 @@ pub struct AgentSession {
     pub evidence_scenario: hainbuch_core::engineering::EngineeringScenario,
     /// Optional workspace directory sandbox for all read/write/import/export tool paths.
     pub workspace_root: Option<PathBuf>,
+    /// Monotonic document revision incremented on every committed document/model/config/PMI
+    /// mutation, `cad_open`, `cad_new_part`, or `cad_undo_redo`.
+    pub doc_revision: u64,
+    /// Set once a verification gate (`cad_verify_engineering` or failed `cad_dfm_check`) has run in
+    /// this session. Draft saves without any prior verification remain unrestricted.
+    verification_gate_engaged: bool,
+    /// When `true` (enabled by `hainbuch-cli batch` or explicit session opt-in), release-gated
+    /// artifact writes (`cad_save`, `cad_export`, `cad_cam_generate`, `cad_generate_drawing`) are
+    /// fail-closed blocked whenever `verification_gate_engaged` is `true` and the live model lacks
+    /// an exact, uninvalidated `OverallEngineeringVerdict::Pass` binding.
+    enforce_verification_gate: bool,
+    /// Immutable binding from the most recent passing `cad_verify_engineering` on the active model.
+    verified_model_binding: Option<VerifiedModelBinding>,
+    /// Diagnostic reason recorded when the active verification binding was failed or invalidated.
+    last_verification_invalidation_reason: Option<String>,
     hcproj_temp_dir: Option<PrivateTempDir>,
     lightweight_cache_dir: Option<PrivateTempDir>,
 }
@@ -423,6 +471,11 @@ impl AgentSession {
             last_fem_config: None,
             evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
             workspace_root: None,
+            doc_revision: 1,
+            verification_gate_engaged: false,
+            enforce_verification_gate: false,
+            verified_model_binding: None,
+            last_verification_invalidation_reason: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
         }
@@ -445,9 +498,137 @@ impl AgentSession {
             last_fem_config: None,
             evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
             workspace_root: None,
+            doc_revision: 1,
+            verification_gate_engaged: false,
+            enforce_verification_gate: false,
+            verified_model_binding: None,
+            last_verification_invalidation_reason: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
         }
+    }
+
+    /// Enables or disables fail-closed release-artifact gating inside `call_tool` once a
+    /// verification step has occurred in this session.
+    pub fn with_verification_gate(mut self, enforce: bool) -> Self {
+        self.enforce_verification_gate = enforce;
+        self
+    }
+
+    /// Sets fail-closed release-artifact gating for subsequent `call_tool` invocations.
+    pub fn set_enforce_verification_gate(&mut self, enforce: bool) {
+        self.enforce_verification_gate = enforce;
+    }
+
+    /// Returns `true` if a verification gate has been engaged in this session.
+    pub fn verification_gate_engaged(&self) -> bool {
+        self.verification_gate_engaged
+    }
+
+    /// Returns the active immutable [`VerifiedModelBinding`], if present and not invalidated.
+    pub fn verified_model_binding(&self) -> Option<&VerifiedModelBinding> {
+        self.verified_model_binding.as_ref()
+    }
+
+    /// Returns the diagnostic reason for the most recent verification failure or invalidation.
+    pub fn last_verification_invalidation_reason(&self) -> Option<&str> {
+        self.last_verification_invalidation_reason.as_deref()
+    }
+
+    /// Returns `true` for release-gated artifact-writing tools that require a valid live PASS
+    /// binding once a verification gate is active in the session/batch.
+    pub fn is_release_gated_artifact_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "cad_save" | "cad_export" | "cad_cam_generate" | "cad_generate_drawing"
+        )
+    }
+
+    /// Returns `true` iff this session holds an uninvalidated [`VerifiedModelBinding`] with
+    /// `OverallEngineeringVerdict::Pass` and `release_allowed == true` matching the LIVE model
+    /// identity (B-Rep SHA-256, model fingerprint, configuration, material, PMI digest, revision).
+    pub fn is_verification_valid_for_current_model(&self) -> bool {
+        let Some(ref binding) = self.verified_model_binding else {
+            return false;
+        };
+        binding.overall_verdict.is_pass()
+            && binding.release_allowed
+            && binding.identity == self.current_model_verification_identity()
+    }
+
+    /// Checks whether `tool_name` is permitted to write a release artifact under the active
+    /// verification gate. Normal draft saves without any prior verification (`!verification_gate_engaged`)
+    /// are always allowed.
+    pub fn check_release_artifact_gate(&self, tool_name: &str) -> Result<(), String> {
+        if !Self::is_release_gated_artifact_tool(tool_name) || !self.verification_gate_engaged {
+            return Ok(());
+        }
+        let Some(ref binding) = self.verified_model_binding else {
+            let reason = self
+                .last_verification_invalidation_reason
+                .as_deref()
+                .unwrap_or("verification did not pass or was invalidated");
+            return Err(format!(
+                "Blocked '{tool_name}': verification gate active with no valid PASS binding for current model ({reason}) — re-run cad_verify_engineering on the current model before writing release artifacts"
+            ));
+        };
+        if !binding.overall_verdict.is_pass() || !binding.release_allowed {
+            return Err(format!(
+                "Blocked '{tool_name}': verification verdict is {} (release_allowed={}) — release artifacts are blocked",
+                binding.overall_verdict.as_str(),
+                binding.release_allowed
+            ));
+        }
+        let live = self.current_model_verification_identity();
+        if binding.identity != live {
+            let mut diffs = Vec::new();
+            if binding.identity.doc_revision != live.doc_revision {
+                diffs.push(format!(
+                    "doc_revision {} -> {}",
+                    binding.identity.doc_revision, live.doc_revision
+                ));
+            }
+            if binding.identity.brep_sha256 != live.brep_sha256 {
+                diffs.push("brep_sha256 changed".to_string());
+            }
+            if binding.identity.model_fingerprint_sha256 != live.model_fingerprint_sha256 {
+                diffs.push("model_fingerprint_sha256 changed".to_string());
+            }
+            if binding.identity.active_configuration != live.active_configuration {
+                diffs.push(format!(
+                    "active_configuration {:?} -> {:?}",
+                    binding.identity.active_configuration, live.active_configuration
+                ));
+            }
+            if binding.identity.material != live.material {
+                diffs.push(format!(
+                    "material {} -> {}",
+                    binding.identity.material, live.material
+                ));
+            }
+            if binding.identity.pmi_digest_sha256 != live.pmi_digest_sha256 {
+                diffs.push("pmi_digest_sha256 changed".to_string());
+            }
+            if binding.identity.doc_name != live.doc_name {
+                diffs.push(format!(
+                    "doc_name '{}' -> '{}'",
+                    binding.identity.doc_name, live.doc_name
+                ));
+            }
+            return Err(format!(
+                "Blocked '{tool_name}': stale PASS verification binding — model identity drifted since last PASS ({}) — re-run cad_verify_engineering",
+                diffs.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Engages the session verification gate in a failed/blocked state, invalidating any previous
+    /// PASS binding (e.g. when `cad_dfm_check` fails or `cad_verify_engineering` rejects invalid args).
+    pub fn engage_verification_gate_failed(&mut self, reason: impl Into<String>) {
+        self.verification_gate_engaged = true;
+        self.verified_model_binding = None;
+        self.last_verification_invalidation_reason = Some(reason.into());
     }
 
     /// Configures an optional workspace sandbox root directory on this session.
@@ -807,6 +988,20 @@ impl AgentSession {
 
     /// Dispatches any of the 36 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
+        if self.enforce_verification_gate && Self::is_release_gated_artifact_tool(name) {
+            if let Err(reason) = self.check_release_artifact_gate(name) {
+                return ToolResult::err(
+                    reason,
+                    json!({
+                        "blocked_tool": name,
+                        "verification_gate_engaged": self.verification_gate_engaged,
+                        "doc_revision": self.doc_revision,
+                        "overall_verdict": OverallEngineeringVerdict::ReleaseBlocked,
+                        "invalidation_reason": self.last_verification_invalidation_reason,
+                    }),
+                );
+            }
+        }
         match name {
             "cad_new_part" => self.tool_new_part(args),
             "cad_open" => self.tool_open(args),
@@ -857,6 +1052,52 @@ impl AgentSession {
                 &self.last_build.mesh,
             )
         })
+    }
+
+    /// Computes a deterministic SHA-256 digest covering all persistent model PMI annotations
+    /// (`pmi_datums`, `pmi_gdt`, `pmi_dimensions`, scopes, modifiers, tolerance bindings, and
+    /// unsupported records) on the active `PartDocument`.
+    pub fn pmi_digest_sha256(&self) -> String {
+        let payload = json!({
+            "pmi_datums": &self.doc.pmi_datums,
+            "pmi_datum_scopes": &self.doc.pmi_datum_scopes,
+            "pmi_gdt": &self.doc.pmi_gdt,
+            "pmi_gdt_scopes": &self.doc.pmi_gdt_scopes,
+            "pmi_gdt_modifiers": &self.doc.pmi_gdt_modifiers,
+            "pmi_dimensions": &self.doc.pmi_dimensions,
+            "pmi_tolerance_bindings": &self.doc.pmi_tolerance_bindings,
+            "pmi_unsupported_or_complex": &self.doc.pmi_unsupported_or_complex,
+        });
+        hainbuch_core::evidence::ContentHash::from_json(&payload).0
+    }
+
+    /// Captures the live cryptographic model verification identity of this session.
+    pub fn current_model_verification_identity(&self) -> ModelVerificationIdentity {
+        let brep_sha256 = self
+            .last_build
+            .solid
+            .as_ref()
+            .and_then(|s| s.canonical_brep_sha256().ok());
+        ModelVerificationIdentity {
+            doc_revision: self.doc_revision,
+            doc_name: self.doc.name.clone(),
+            brep_sha256,
+            model_fingerprint_sha256: self.model_fingerprint(),
+            active_configuration: self.doc.active_configuration.clone(),
+            material: format!("{:?}", self.doc.material),
+            pmi_digest_sha256: self.pmi_digest_sha256(),
+        }
+    }
+
+    fn bump_doc_revision_and_invalidate_verification(&mut self, trigger: &str) {
+        self.doc_revision = self.doc_revision.saturating_add(1);
+        let had_binding = self.verified_model_binding.take().is_some();
+        if had_binding || self.verification_gate_engaged {
+            self.last_verification_invalidation_reason = Some(format!(
+                "Model changed via '{trigger}' (doc_revision={})",
+                self.doc_revision
+            ));
+        }
     }
 
     fn diagnostics_json(out: &RebuildOutput) -> Value {
@@ -1080,6 +1321,9 @@ impl AgentSession {
             "diagnostics": Self::diagnostics_json(&self.last_build),
             "can_undo": self.history.can_undo(),
             "can_redo": self.history.can_redo(),
+            "doc_revision": self.doc_revision,
+            "verification_gate_engaged": self.verification_gate_engaged,
+            "verification_valid_for_current_model": self.is_verification_valid_for_current_model(),
         });
         if let Some(ref eg) = self.evidence_graph {
             let fem_node = eg.nodes.get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM);
@@ -1264,6 +1508,7 @@ impl AgentSession {
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
+        self.bump_doc_revision_and_invalidate_verification("document_edit");
         self.sync_session_evidence_if_present();
 
         let mut resp = json!({
@@ -1329,6 +1574,7 @@ impl AgentSession {
         self.doc = next_doc;
         self.cache = RebuildCache::default();
         self.clear_auxiliary_session_caches();
+        self.bump_doc_revision_and_invalidate_verification("cad_new_part");
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -1351,10 +1597,14 @@ impl AgentSession {
             .to_ascii_lowercase();
 
         if ext == "hcasm" {
-            return self.tool_assembly_run(&json!({
+            let res = self.tool_assembly_run(&json!({
                 "mode": "open",
                 "path": path_str,
             }));
+            if !res.is_error {
+                self.bump_doc_revision_and_invalidate_verification("cad_open:hcasm");
+            }
+            return res;
         }
 
         if matches!(
@@ -1404,6 +1654,7 @@ impl AgentSession {
             }
             self.history.push(prev_doc);
             self.clear_auxiliary_session_caches();
+            self.bump_doc_revision_and_invalidate_verification("cad_open:cad_import");
             return ToolResult::ok(self.state_summary_json());
         }
 
@@ -1498,6 +1749,7 @@ impl AgentSession {
             .as_ref()
             .and_then(|g| g.expected_fem_config.clone());
         self.rebuild();
+        self.bump_doc_revision_and_invalidate_verification("cad_open");
         self.sync_session_evidence_if_present();
         ToolResult::ok(self.state_summary_json())
     }
@@ -4170,6 +4422,7 @@ impl AgentSession {
                             self.history.push(prev_doc);
                         }
                         self.last_build = build_out;
+                        self.bump_doc_revision_and_invalidate_verification("cad_edit_feature");
                         self.sync_session_evidence_if_present();
                     }
                     let repair_verified = receipt.repair_verification.as_ref().is_none_or(|st| {
@@ -4371,6 +4624,7 @@ impl AgentSession {
             }
         }
         self.rebuild();
+        self.bump_doc_revision_and_invalidate_verification("cad_undo_redo");
         self.sync_session_evidence_if_present();
         ToolResult::ok(self.state_summary_json())
     }
@@ -5431,6 +5685,9 @@ impl AgentSession {
             "show_hole_table": show_hole_table,
             "hole_table_count": drw_out.hole_table.len(),
             "hole_table": drw_out.hole_table,
+            "detected_threads": drw_out.detected_threads,
+            "heuristic_thread_hints": drw_out.heuristic_thread_hints,
+            "pmi_partition": drw_out.pmi_partition,
             "detail_views_count": detail_views_count,
             "auxiliary_views_count": auxiliary_views_count,
             "view_count": drw_out.views.len(),
@@ -5790,17 +6047,19 @@ impl AgentSession {
                     Ok(v) => v,
                     Err(e) => return ToolResult::err(e, json!({})),
                 };
-                let report = inspect_brep_metrology_adaptive(
+                let report = inspect_brep_metrology_adaptive_with_tnp(
                     solid,
                     mesh,
                     &self.doc.pmi_datums,
                     &self.doc.pmi_gdt,
                     datum_axis_face_id,
+                    Some(&self.last_build.tnp_registry),
                 );
                 let mut payload = serde_json::to_value(&report).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("mode".into(), json!("gdt_runout"));
+                    obj.insert("soll_ist_summary".into(), json!(report.soll_ist_summary()));
                 }
                 return ToolResult::ok(payload);
             }
@@ -7521,30 +7780,80 @@ impl AgentSession {
             cfg.enable_adaptive_trochoidal = v;
         }
 
-        let res = generate_cam_program(
-            &self.doc,
-            &self.last_build.mesh,
-            &self.last_build.mass_props,
-            &cfg,
-        );
-
-        let output_path = if let Some(op) = args.get("output_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_output_path(op) {
-                Ok(p) => p,
+        let resolved_out_path = if let Some(op) = args.get("output_path").and_then(|v| v.as_str()) {
+            match self.resolve_sandboxed_output_path(op) {
+                Ok(p) => Some(p),
                 Err(e) => return ToolResult::err(e, json!({ "output_path": op })),
-            };
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
             }
-            if let Err(e) = std::fs::write(&p, res.gcode.as_bytes()) {
-                return ToolResult::err(format!("Failed to write G-code file: {e}"), json!({}));
-            }
-            Some(p.to_string_lossy().to_string())
         } else {
             None
         };
+
+        let expected_identity = compute_cam_build_identity(
+            &self.doc,
+            self.last_build.solid.as_ref(),
+            &self.last_build.mesh,
+            &self.last_build.mass_props,
+            &cfg,
+            self.doc_revision,
+        );
+        let res = generate_cam_program_with_identity(
+            &self.doc,
+            self.last_build.solid.as_ref(),
+            &self.last_build.mesh,
+            &self.last_build.mass_props,
+            &cfg,
+            self.doc_revision,
+        );
+        let export_safety = validate_cam_export_safety(&res, Some(&expected_identity));
+
+        let mut output_path: Option<String> = None;
+        let mut requested_output_path: Option<String> = None;
+        let mut export_blocked_error: Option<String> = None;
+        let mut file_written = false;
+        let mut bytes_written: usize = 0;
+
+        if let Some(p) = resolved_out_path {
+            let p_str = p.to_string_lossy().to_string();
+            requested_output_path = Some(p_str.clone());
+            if export_safety.export_allowed {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                match write_verified_cam_gcode_file(&p, &res, Some(&expected_identity)) {
+                    Ok(written) => {
+                        file_written = true;
+                        bytes_written = written;
+                        output_path = Some(p_str);
+                    }
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Failed to write G-code file: {e}"),
+                            json!({
+                                "output_path": p_str,
+                                "file_written": false,
+                                "export_safety": export_safety,
+                            }),
+                        );
+                    }
+                }
+            } else {
+                // Fail-closed core gate confirms 0 bytes written and leaves any pre-existing
+                // sentinel file 100% untouched while keeping diagnostic metadata readable.
+                let block_err = write_verified_cam_gcode_file(&p, &res, Some(&expected_identity))
+                    .err()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "CAM NC-Export blockiert ({:?}): {}",
+                            export_safety.status,
+                            export_safety.blocking_reasons.join("; ")
+                        )
+                    });
+                export_blocked_error = Some(block_err);
+            }
+        }
 
         let op_specs: [(u8, &str, usize); 5] = [
             (1, "2.5D Facing", 0),
@@ -7586,19 +7895,24 @@ impl AgentSession {
             res.safety.verification_status,
             CamVerificationStatus::UnverifiedDraft
         );
-        let gcode_lines = res.gcode.lines().count();
+        let exportable_gcode = res.exportable_gcode(Some(&expected_identity)).ok();
+        let gcode_lines = exportable_gcode.map_or(0, |g| g.lines().count());
+        let gcode_bytes = exportable_gcode.map_or(0, str::len);
         let gcode_preview = if args
             .get("include_gcode_preview")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            Some(res.gcode.lines().take(40).collect::<Vec<_>>().join("\n"))
+            exportable_gcode.map(|g| g.lines().take(40).collect::<Vec<_>>().join("\n"))
         } else {
             None
         };
 
         ToolResult::ok(json!({
-            "ok": true,
+            "ok": export_safety.export_allowed,
+            "export_allowed": export_safety.export_allowed,
+            "export_safety": export_safety,
+            "build_identity": res.build_identity,
             "controller": controller_str,
             "controller_label": post.label(),
             "file_ext": post.file_ext(),
@@ -7622,6 +7936,8 @@ impl AgentSession {
                 "holder_collisions": res.safety.holder_collisions,
                 "fixture_collisions": res.safety.fixture_collisions,
                 "gouge_warnings": res.safety.gouge_warnings,
+                "unremoved_stock_violations": res.safety.unremoved_stock_violations,
+                "controller_modal_errors": res.safety.controller_modal_errors,
                 "postprocessor_warnings": res.safety.postprocessor_warnings,
                 "nc_syntax_verified_blocks": res.safety.nc_syntax_verified_blocks,
                 "nc_syntax_errors": res.safety.nc_syntax_errors,
@@ -7630,9 +7946,13 @@ impl AgentSession {
                 "removed_volume_cm3": res.safety.removed_volume_cm3,
             },
             "gcode_lines": gcode_lines,
-            "gcode_bytes": res.gcode.len(),
+            "gcode_bytes": gcode_bytes,
             "gcode_preview": gcode_preview,
+            "file_written": file_written,
+            "bytes_written": bytes_written,
             "output_path": output_path,
+            "requested_output_path": requested_output_path,
+            "export_blocked_error": export_blocked_error,
         }))
     }
 
@@ -8433,6 +8753,9 @@ impl AgentSession {
                         "unbound_pmi_count": pmi_rep.unbound_count,
                         "pmi_bindings": pmi_rep.bindings,
                         "pmi_warnings": pmi_rep.warnings,
+                        "detected_threads": drw_out.detected_threads,
+                        "heuristic_thread_hints": drw_out.heuristic_thread_hints,
+                        "pmi_partition": drw_out.pmi_partition,
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "mass_properties": Self::mass_props_json(&self.last_build),
                     }))
@@ -9032,6 +9355,9 @@ impl AgentSession {
                     Ok(report) => {
                         self.history.push(self.doc.clone());
                         self.doc = working;
+                        self.bump_doc_revision_and_invalidate_verification(
+                            "cad_design_table:import_csv",
+                        );
                         let config_names: Vec<String> = self
                             .doc
                             .configurations
@@ -9114,6 +9440,7 @@ impl AgentSession {
                 self.history.push(prev);
                 self.cache = test_cache;
                 self.last_build = test_build;
+                self.bump_doc_revision_and_invalidate_verification("cad_design_table:activate");
                 self.sync_session_evidence_if_present();
                 ToolResult::ok(json!({
                     "ok": !self.last_build.has_errors(),
@@ -10322,43 +10649,22 @@ impl AgentSession {
     // Tool 33: cad_verify_engineering
     // -------------------------------------------------------------------------
     fn tool_verify_engineering(&mut self, args: &Value) -> ToolResult {
-        let raw_spec_val = match args.get("spec") {
-            Some(spec_val) => spec_val.clone(),
-            None => args.clone(),
+        let parsed = match parse_strict_verify_engineering_args(args) {
+            Ok(p) => p,
+            Err((msg, details)) => {
+                self.engage_verification_gate_failed(format!(
+                    "Invalid verification arguments: {msg}"
+                ));
+                return ToolResult::err(msg, details);
+            }
         };
-        let norm_spec_val = match normalize_verify_spec_json(raw_spec_val) {
-            Ok(v) => v,
-            Err(e) => return ToolResult::err(e, json!({})),
-        };
-        let spec: hainbuch_core::verify::EngineeringSpec =
-            match serde_json::from_value(norm_spec_val) {
-                Ok(s) => s,
-                Err(e) => {
-                    return ToolResult::err(
-                        format!("Invalid EngineeringSpec / verification parameters: {e}"),
-                        json!({}),
-                    )
-                }
-            };
-        let report =
-            hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
-        let parsed_scenario: Option<hainbuch_core::engineering::EngineeringScenario> =
-            match args.get("coupled_scenario") {
-                Some(sc_val) if !sc_val.is_null() => {
-                    match serde_json::from_value::<hainbuch_core::engineering::EngineeringScenario>(
-                        sc_val.clone(),
-                    ) {
-                        Ok(sc) => Some(sc),
-                        Err(e) => {
-                            return ToolResult::err(
-                                format!("Invalid 'coupled_scenario': {e}"),
-                                json!({}),
-                            );
-                        }
-                    }
-                }
-                _ => None,
-            };
+        let effective_deflection = parsed.deflection_mm.unwrap_or(self.deflection);
+        let mut report = hainbuch_core::verify::verify_part_engineering(
+            &self.doc,
+            &parsed.spec,
+            effective_deflection,
+        );
+        let parsed_scenario = parsed.coupled_scenario;
         let coupled_envelope = parsed_scenario.as_ref().map(|sc| {
             hainbuch_core::engineering::evaluate_coupled_engineering_envelope(
                 &self.doc,
@@ -10366,91 +10672,30 @@ impl AgentSession {
                 sc,
             )
         });
-        let validation_policy_name = args
-            .get("validation_policy")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase());
-        let require_verified_fem = args.get("require_verified_fem").and_then(|v| v.as_bool());
-        // Validate policy name unconditionally and auto-enable Evidence Graph whenever a policy is requested
-        // so `validation_policy` can NEVER be silently ignored when `build_evidence_graph` is omitted!
-        let mut selected_policy = match validation_policy_name.as_deref() {
-            None => None,
-            Some("concept_design") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::concept_design())
-            }
-            Some("industrial_release") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::industrial_release())
-            }
-            Some("safety_critical_production") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::safety_critical_production())
-            }
-            Some("accredited_production_release") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::accredited_production_release())
-            }
-            Some("accredited_lab_signed_release") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::accredited_lab_signed_release())
-            }
-            Some("digital_twin_release") => {
-                Some(hainbuch_core::evidence::ValidationPolicy::digital_twin_release())
-            }
-            Some(other) => {
-                return ToolResult::err(
-                    format!(
-                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production | accredited_production_release | accredited_lab_signed_release | digital_twin_release)"
-                    ),
-                    json!({}),
-                );
-            }
-        };
-        if let Some(req_fem) = require_verified_fem {
-            if let Some(ref mut pol) = selected_policy {
-                pol.require_verified_fem = req_fem;
-            } else if req_fem {
-                let mut pol = hainbuch_core::evidence::ValidationPolicy::concept_design();
-                pol.require_verified_fem = true;
-                selected_policy = Some(pol);
-            }
-        }
-        let has_physical_validations = args
-            .get("physical_validations")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| !a.is_empty());
-        let hmac_key_id = args
-            .get("hmac_key_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let hmac_secret_env = args
-            .get("hmac_secret_env")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let hmac_secret_bytes: Option<Vec<u8>> = match hmac_secret_env {
+        let selected_policy = parsed.selected_policy;
+        let hmac_key_id = parsed.hmac_key_id.as_deref();
+        let hmac_secret_bytes: Option<Vec<u8>> = match parsed.hmac_secret_env.as_deref() {
             Some(env_name) => match std::env::var(env_name) {
                 Ok(val) if val.len() >= 16 => Some(val.into_bytes()),
                 Ok(_) => {
-                    return ToolResult::err(
-                        format!(
-                            "Environment variable '{env_name}' for HMAC signing must contain at least 16 bytes"
-                        ),
-                        json!({ "hmac_secret_env": env_name }),
+                    let msg = format!(
+                        "Environment variable '{env_name}' for HMAC signing must contain at least 16 bytes"
                     );
+                    self.engage_verification_gate_failed(msg.clone());
+                    return ToolResult::err(msg, json!({ "hmac_secret_env": env_name }));
                 }
                 Err(_) => {
-                    return ToolResult::err(
-                        format!("Environment variable '{env_name}' for HMAC signing is not set"),
-                        json!({ "hmac_secret_env": env_name }),
-                    );
+                    let msg =
+                        format!("Environment variable '{env_name}' for HMAC signing is not set");
+                    self.engage_verification_gate_failed(msg.clone());
+                    return ToolResult::err(msg, json!({ "hmac_secret_env": env_name }));
                 }
             },
             None => None,
         };
-        let build_evidence_graph = args
-            .get("build_evidence_graph")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+        let build_evidence_graph = parsed.build_evidence_graph
             || selected_policy.is_some()
-            || has_physical_validations
+            || !parsed.physical_validations.is_empty()
             || hmac_secret_bytes.is_some();
 
         let mut fem_sync_outcome: Option<hainbuch_core::evidence::FemEvidenceSyncOutcome> = None;
@@ -10484,52 +10729,28 @@ impl AgentSession {
                     &sc,
                 ),
             };
-            if let Some(arr) = args.get("physical_validations").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let Some(node_id) = item.get("node_id").and_then(|v| v.as_str()) else {
-                        return ToolResult::err(
-                            "Each entry in 'physical_validations' requires string 'node_id'",
-                            json!({}),
-                        );
-                    };
-                    let Some(report_ref) = item.get("test_report_ref").and_then(|v| v.as_str())
-                    else {
-                        return ToolResult::err(
-                            "Each entry in 'physical_validations' requires string 'test_report_ref'",
-                            json!({}),
-                        );
-                    };
-                    let Some(passed_phys) =
-                        item.get("passed_physical_test").and_then(|v| v.as_bool())
-                    else {
-                        return ToolResult::err(
-                            "Each entry in 'physical_validations' requires boolean 'passed_physical_test'",
-                            json!({}),
-                        );
-                    };
-                    let meas_u = item.get("measured_uncertainty").and_then(|v| v.as_f64());
-                    let unit = item.get("unit").and_then(|v| v.as_str());
-                    if let Err(e) = working_eg.record_physical_validation(
-                        node_id,
-                        report_ref,
-                        meas_u,
-                        unit,
-                        passed_phys,
-                    ) {
-                        return ToolResult::err(
-                            format!("Invalid physical validation record for '{node_id}': {e}"),
-                            json!({ "node_id": node_id }),
-                        );
-                    }
+            for item in &parsed.physical_validations {
+                if let Err(e) = working_eg.record_physical_validation(
+                    &item.node_id,
+                    &item.test_report_ref,
+                    item.measured_uncertainty,
+                    item.unit.as_deref(),
+                    item.passed_physical_test,
+                ) {
+                    let msg = format!(
+                        "Invalid physical validation record for '{}': {e}",
+                        item.node_id
+                    );
+                    self.engage_verification_gate_failed(msg.clone());
+                    return ToolResult::err(msg, json!({ "node_id": item.node_id }));
                 }
             }
             if let Some(ref secret) = hmac_secret_bytes {
                 let key_id = hmac_key_id.unwrap_or("hainbuch-mcp-hmac-v1");
                 if let Err(e) = working_eg.sign_certificate_hmac(key_id, secret) {
-                    return ToolResult::err(
-                        format!("Failed to sign Evidence Graph certificate: {e}"),
-                        json!({}),
-                    );
+                    let msg = format!("Failed to sign Evidence Graph certificate: {e}");
+                    self.engage_verification_gate_failed(msg.clone());
+                    return ToolResult::err(msg, json!({}));
                 }
             }
             if let Some(ref outcome) = fem_sync_outcome {
@@ -10551,15 +10772,39 @@ impl AgentSession {
             }
             _ => None,
         };
-        let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
-        let evidence_ok = evidence_graph.as_ref().is_none_or(|g| g.release_allowed);
-        let policy_ok = release_decision.as_ref().is_none_or(|d| d.release_allowed);
-        let passed = matches!(
-            report.verdict,
-            hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
-        ) && coupled_ok
-            && evidence_ok
-            && policy_ok;
+        let overall_verdict = report.apply_evidence_gates(
+            coupled_envelope.as_ref().map(|c| c.passed),
+            evidence_graph.as_ref(),
+            release_decision.as_ref(),
+        );
+        let release_allowed = overall_verdict.is_pass()
+            && evidence_graph.as_ref().is_none_or(|g| g.release_allowed)
+            && release_decision.as_ref().is_none_or(|d| d.release_allowed);
+        let passed = report.overall_passed && overall_verdict.is_pass() && release_allowed;
+
+        // Bind or invalidate session-level VerifiedModelBinding immediately!
+        self.verification_gate_engaged = true;
+        let recorded_binding = if passed {
+            let binding = VerifiedModelBinding {
+                identity: self.current_model_verification_identity(),
+                criteria_digest_sha256: parsed.criteria_digest_sha256.clone(),
+                validation_policy: parsed.validation_policy_name.clone(),
+                overall_verdict,
+                release_allowed: true,
+                verification_certificate_sha256: report.verification_certificate_sha256.clone(),
+            };
+            self.verified_model_binding = Some(binding.clone());
+            self.last_verification_invalidation_reason = None;
+            Some(binding)
+        } else {
+            self.verified_model_binding = None;
+            self.last_verification_invalidation_reason = Some(format!(
+                "Verification did not pass (overall_verdict={}, release_allowed={release_allowed})",
+                overall_verdict.as_str()
+            ));
+            None
+        };
+
         let fem_telemetry = evidence_graph
             .as_ref()
             .and_then(|eg| eg.structural_fem_telemetry());
@@ -10570,6 +10815,27 @@ impl AgentSession {
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
+            obj.insert(
+                "overall_verdict".into(),
+                serde_json::to_value(overall_verdict)
+                    .unwrap_or_else(|_| json!(overall_verdict.as_str())),
+            );
+            obj.insert("overall_passed".into(), json!(passed));
+            obj.insert("release_allowed".into(), json!(release_allowed));
+            obj.insert(
+                "criteria_digest_sha256".into(),
+                json!(parsed.criteria_digest_sha256),
+            );
+            obj.insert(
+                "verified_model_binding".into(),
+                match recorded_binding {
+                    Some(ref b) => serde_json::to_value(b).unwrap_or(Value::Null),
+                    None => Value::Null,
+                },
+            );
+            if let Some(ref pol_name) = parsed.validation_policy_name {
+                obj.insert("validation_policy".into(), json!(pol_name));
+            }
             if let Some(ce) = coupled_envelope {
                 obj.insert(
                     "coupled_envelope".into(),
@@ -12013,6 +12279,9 @@ impl AgentSession {
                         self.last_build = new_build;
                         self.last_drawing = None;
                         self.hcproj_temp_dir = None;
+                        self.bump_doc_revision_and_invalidate_verification(
+                            "cad_optimize_part:workholding",
+                        );
                         self.sync_session_evidence_if_present();
                         committed = true;
                     }
@@ -12511,6 +12780,7 @@ impl AgentSession {
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
+        self.bump_doc_revision_and_invalidate_verification("cad_optimize_part");
         self.sync_session_evidence_if_present();
         // Keep cached drawing PMI synchronized whenever native 3D PMI GD&T tolerances are updated.
         if action == "apply_tolerances" {
@@ -12603,6 +12873,7 @@ impl AgentSession {
                     self.cache = next_cache;
                     self.last_build = next_build;
                     self.clear_auxiliary_session_caches();
+                    self.bump_doc_revision_and_invalidate_verification("cad_toolbox:create_part");
                     let mut payload = self.state_summary_json();
                     payload["ok"] = json!(true);
                     payload["action"] = json!("create_part");
@@ -14015,23 +14286,1279 @@ fn parse_iso2768_geom_class(s: &str) -> Option<Iso2768GeomClass> {
     }
 }
 
-fn normalize_verify_spec_json(mut val: Value) -> Result<Value, String> {
-    if let Some(obj) = val.as_object_mut() {
-        if let Some(grade_val) = obj.get("target_balancing_grade") {
-            if let Some(s) = grade_val.as_str() {
-                let parsed = parse_iso1940_grade(s).ok_or_else(|| {
+struct StrictVerifyPhysicalValidation {
+    node_id: String,
+    test_report_ref: String,
+    passed_physical_test: bool,
+    measured_uncertainty: Option<f64>,
+    unit: Option<String>,
+}
+
+struct StrictVerifyArgs {
+    spec: hainbuch_core::verify::EngineeringSpec,
+    criteria_digest_sha256: String,
+    coupled_scenario: Option<hainbuch_core::engineering::EngineeringScenario>,
+    build_evidence_graph: bool,
+    validation_policy_name: Option<String>,
+    selected_policy: Option<hainbuch_core::evidence::ValidationPolicy>,
+    physical_validations: Vec<StrictVerifyPhysicalValidation>,
+    hmac_key_id: Option<String>,
+    hmac_secret_env: Option<String>,
+    deflection_mm: Option<f64>,
+}
+
+fn json_type_label(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn verify_schema_err(msg: impl Into<String>, details: Value) -> (String, Value) {
+    (msg.into(), details)
+}
+
+fn strict_bool(v: &Value, field: &str) -> Result<bool, (String, Value)> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        other => Err(verify_schema_err(
+            format!(
+                "Field '{field}' must be a boolean (got {})",
+                json_type_label(other)
+            ),
+            json!({ "field": field, "expected_type": "boolean", "actual_type": json_type_label(other) }),
+        )),
+    }
+}
+
+fn strict_f64_finite(v: &Value, field: &str) -> Result<f64, (String, Value)> {
+    match v {
+        Value::Number(n) => match n.as_f64() {
+            Some(x) if x.is_finite() => Ok(x),
+            _ => Err(verify_schema_err(
+                format!("Field '{field}' must be a finite number"),
+                json!({ "field": field, "expected_type": "finite_number" }),
+            )),
+        },
+        other => Err(verify_schema_err(
+            format!(
+                "Field '{field}' must be a finite number (got {})",
+                json_type_label(other)
+            ),
+            json!({ "field": field, "expected_type": "number", "actual_type": json_type_label(other) }),
+        )),
+    }
+}
+
+fn strict_f64_positive(v: &Value, field: &str) -> Result<f64, (String, Value)> {
+    let x = strict_f64_finite(v, field)?;
+    if x <= 0.0 {
+        return Err(verify_schema_err(
+            format!("Field '{field}' must be > 0 (got {x})"),
+            json!({ "field": field, "value": x, "constraint": "> 0" }),
+        ));
+    }
+    Ok(x)
+}
+
+fn strict_f64_non_negative(v: &Value, field: &str) -> Result<f64, (String, Value)> {
+    let x = strict_f64_finite(v, field)?;
+    if x < 0.0 {
+        return Err(verify_schema_err(
+            format!("Field '{field}' must be >= 0 (got {x})"),
+            json!({ "field": field, "value": x, "constraint": ">= 0" }),
+        ));
+    }
+    Ok(x)
+}
+
+fn strict_usize(v: &Value, field: &str, min_val: usize) -> Result<usize, (String, Value)> {
+    let Some(u) = v.as_u64() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{field}' must be a non-negative integer (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": field, "expected_type": "integer", "actual_type": json_type_label(v) }),
+        ));
+    };
+    let parsed = usize::try_from(u).map_err(|_| {
+        verify_schema_err(
+            format!("Field '{field}' integer value {u} overflows usize"),
+            json!({ "field": field, "value": u }),
+        )
+    })?;
+    if parsed < min_val {
+        return Err(verify_schema_err(
+            format!("Field '{field}' must be >= {min_val} (got {parsed})"),
+            json!({ "field": field, "value": parsed, "min": min_val }),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn strict_non_empty_string(v: &Value, field: &str) -> Result<String, (String, Value)> {
+    let Some(s) = v.as_str() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{field}' must be a string (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": field, "expected_type": "string", "actual_type": json_type_label(v) }),
+        ));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(verify_schema_err(
+            format!("Field '{field}' must be a non-empty string"),
+            json!({ "field": field }),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn strict_vec3_f64(
+    v: &Value,
+    field: &str,
+    positive_only: bool,
+) -> Result<[f64; 3], (String, Value)> {
+    let Some(arr) = v.as_array() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{field}' must be an array of 3 numbers (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": field, "expected_type": "number[3]", "actual_type": json_type_label(v) }),
+        ));
+    };
+    if arr.len() != 3 {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{field}' must contain exactly 3 numbers (got {})",
+                arr.len()
+            ),
+            json!({ "field": field, "expected_len": 3, "actual_len": arr.len() }),
+        ));
+    }
+    let mut out = [0.0; 3];
+    for (idx, elem) in arr.iter().enumerate() {
+        let elem_field = format!("{field}[{idx}]");
+        out[idx] = if positive_only {
+            strict_f64_positive(elem, &elem_field)?
+        } else {
+            strict_f64_finite(elem, &elem_field)?
+        };
+    }
+    Ok(out)
+}
+
+fn strict_boundary_side(v: &Value, field: &str) -> Result<BoundarySide, (String, Value)> {
+    let s = strict_non_empty_string(v, field)?;
+    match s.to_ascii_lowercase().as_str() {
+        "bottom" | "bottom_y" | "bottomy" | "-y" => Ok(BoundarySide::BottomY),
+        "top" | "top_y" | "topy" | "+y" => Ok(BoundarySide::TopY),
+        "left" | "left_x" | "leftx" | "-x" => Ok(BoundarySide::LeftX),
+        "right" | "right_x" | "rightx" | "+x" => Ok(BoundarySide::RightX),
+        "back" | "back_z" | "backz" | "-z" => Ok(BoundarySide::BackZ),
+        "front" | "front_z" | "frontz" | "+z" => Ok(BoundarySide::FrontZ),
+        _ => Err(verify_schema_err(
+            format!(
+                "Invalid BoundarySide '{s}' for '{field}' (expected bottom|top|left|right|back|front or BottomY|TopY|LeftX|RightX|BackZ|FrontZ)"
+            ),
+            json!({ "field": field, "value": s }),
+        )),
+    }
+}
+
+fn validate_allowed_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    prefix: &str,
+) -> Result<(), (String, Value)> {
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            let full = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            return Err(verify_schema_err(
+                format!("Unknown field '{full}' in cad_verify_engineering"),
+                json!({
+                    "unknown_key": full,
+                    "scope": if prefix.is_empty() { "top_level" } else { prefix },
+                    "allowed_keys": allowed,
+                }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_strict_iso286_fit(
+    v: &Value,
+    prefix: &str,
+) -> Result<hainbuch_core::verify::Iso286FitRequirement, (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "nominal_dia_mm",
+        "hole_zone",
+        "shaft_zone",
+        "expected_fit_kind",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+
+    let nominal_dia_mm = match obj.get("nominal_dia_mm") {
+        Some(nv) => strict_f64_positive(nv, &format!("{prefix}.nominal_dia_mm"))?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.nominal_dia_mm'"),
+                json!({ "field": format!("{prefix}.nominal_dia_mm") }),
+            ));
+        }
+    };
+    let hole_zone = match obj.get("hole_zone") {
+        Some(hv) => strict_non_empty_string(hv, &format!("{prefix}.hole_zone"))?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.hole_zone'"),
+                json!({ "field": format!("{prefix}.hole_zone") }),
+            ));
+        }
+    };
+    let shaft_zone = match obj.get("shaft_zone") {
+        Some(sv) => strict_non_empty_string(sv, &format!("{prefix}.shaft_zone"))?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.shaft_zone'"),
+                json!({ "field": format!("{prefix}.shaft_zone") }),
+            ));
+        }
+    };
+    let expected_fit_kind = match obj.get("expected_fit_kind") {
+        None | Some(Value::Null) => None,
+        Some(fv) => {
+            let kind = strict_non_empty_string(fv, &format!("{prefix}.expected_fit_kind"))?;
+            let norm = kind.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "clearance" | "transition" | "interference") {
+                return Err(verify_schema_err(
                     format!(
-                        "Unknown target_balancing_grade '{s}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
-                    )
-                })?;
-                obj.insert(
-                    "target_balancing_grade".into(),
-                    serde_json::to_value(parsed).unwrap_or_default(),
-                );
+                        "Invalid '{prefix}.expected_fit_kind' '{kind}' (expected clearance | transition | interference)"
+                    ),
+                    json!({ "field": format!("{prefix}.expected_fit_kind"), "value": kind }),
+                ));
+            }
+            Some(norm)
+        }
+    };
+
+    Ok(hainbuch_core::verify::Iso286FitRequirement {
+        nominal_dia_mm,
+        hole_zone,
+        shaft_zone,
+        expected_fit_kind,
+    })
+}
+
+fn validate_strict_fem_static(
+    v: &Value,
+    prefix: &str,
+) -> Result<hainbuch_core::verify::FemStaticRequirement, (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "fixed_side",
+        "load_side",
+        "force_n",
+        "min_safety_factor",
+        "max_displacement_mm",
+        "grid_resolution",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+
+    let fixed_side = match obj.get("fixed_side") {
+        None => BoundarySide::BottomY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.fixed_side"))?,
+    };
+    let load_side = match obj.get("load_side") {
+        None => BoundarySide::TopY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.load_side"))?,
+    };
+    let force_n = match obj.get("force_n") {
+        Some(fv) => strict_vec3_f64(fv, &format!("{prefix}.force_n"), false)?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.force_n'"),
+                json!({ "field": format!("{prefix}.force_n") }),
+            ));
+        }
+    };
+    let min_safety_factor = match obj.get("min_safety_factor") {
+        None => 1.5,
+        Some(sv) => strict_f64_positive(sv, &format!("{prefix}.min_safety_factor"))?,
+    };
+    let max_displacement_mm = match obj.get("max_displacement_mm") {
+        None | Some(Value::Null) => None,
+        Some(dv) => Some(strict_f64_positive(
+            dv,
+            &format!("{prefix}.max_displacement_mm"),
+        )?),
+    };
+    let grid_resolution = match obj.get("grid_resolution") {
+        None => 8,
+        Some(gv) => strict_usize(gv, &format!("{prefix}.grid_resolution"), 1)?,
+    };
+
+    Ok(hainbuch_core::verify::FemStaticRequirement {
+        fixed_side,
+        load_side,
+        force_n,
+        min_safety_factor,
+        max_displacement_mm,
+        grid_resolution,
+    })
+}
+
+fn validate_strict_fem_thermal(
+    v: &Value,
+    prefix: &str,
+) -> Result<hainbuch_core::verify::FemThermalRequirement, (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "cold_side",
+        "hot_side",
+        "cold_temp_c",
+        "hot_temp_c",
+        "conductivity_w_mk",
+        "max_allowed_heat_flux_w_m2",
+        "grid_resolution",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+
+    let cold_side = match obj.get("cold_side") {
+        None => BoundarySide::BottomY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.cold_side"))?,
+    };
+    let hot_side = match obj.get("hot_side") {
+        None => BoundarySide::TopY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.hot_side"))?,
+    };
+    let cold_temp_c = match obj.get("cold_temp_c") {
+        Some(tv) => strict_f64_finite(tv, &format!("{prefix}.cold_temp_c"))?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.cold_temp_c'"),
+                json!({ "field": format!("{prefix}.cold_temp_c") }),
+            ));
+        }
+    };
+    let hot_temp_c = match obj.get("hot_temp_c") {
+        Some(tv) => strict_f64_finite(tv, &format!("{prefix}.hot_temp_c"))?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.hot_temp_c'"),
+                json!({ "field": format!("{prefix}.hot_temp_c") }),
+            ));
+        }
+    };
+    let conductivity_w_mk = match obj.get("conductivity_w_mk") {
+        None => 42.0,
+        Some(kv) => strict_f64_positive(kv, &format!("{prefix}.conductivity_w_mk"))?,
+    };
+    let max_allowed_heat_flux_w_m2 = match obj.get("max_allowed_heat_flux_w_m2") {
+        None | Some(Value::Null) => None,
+        Some(fv) => Some(strict_f64_positive(
+            fv,
+            &format!("{prefix}.max_allowed_heat_flux_w_m2"),
+        )?),
+    };
+    let grid_resolution = match obj.get("grid_resolution") {
+        None => 8,
+        Some(gv) => strict_usize(gv, &format!("{prefix}.grid_resolution"), 1)?,
+    };
+
+    Ok(hainbuch_core::verify::FemThermalRequirement {
+        cold_side,
+        hot_side,
+        cold_temp_c,
+        hot_temp_c,
+        conductivity_w_mk,
+        max_allowed_heat_flux_w_m2,
+        grid_resolution,
+    })
+}
+
+fn validate_strict_fem_buckling(
+    v: &Value,
+    prefix: &str,
+) -> Result<hainbuch_core::verify::FemBucklingRequirement, (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "fixed_side",
+        "load_side",
+        "force_n",
+        "min_critical_load_factor",
+        "num_modes",
+        "grid_resolution",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+
+    let fixed_side = match obj.get("fixed_side") {
+        None => BoundarySide::BottomY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.fixed_side"))?,
+    };
+    let load_side = match obj.get("load_side") {
+        None => BoundarySide::TopY,
+        Some(sv) => strict_boundary_side(sv, &format!("{prefix}.load_side"))?,
+    };
+    let force_n = match obj.get("force_n") {
+        Some(fv) => strict_vec3_f64(fv, &format!("{prefix}.force_n"), false)?,
+        None => {
+            return Err(verify_schema_err(
+                format!("Missing required field '{prefix}.force_n'"),
+                json!({ "field": format!("{prefix}.force_n") }),
+            ));
+        }
+    };
+    let min_critical_load_factor = match obj.get("min_critical_load_factor") {
+        None => 1.5,
+        Some(sv) => strict_f64_positive(sv, &format!("{prefix}.min_critical_load_factor"))?,
+    };
+    let num_modes = match obj.get("num_modes") {
+        None => 2,
+        Some(nv) => strict_usize(nv, &format!("{prefix}.num_modes"), 1)?,
+    };
+    let grid_resolution = match obj.get("grid_resolution") {
+        None => 8,
+        Some(gv) => strict_usize(gv, &format!("{prefix}.grid_resolution"), 1)?,
+    };
+
+    Ok(hainbuch_core::verify::FemBucklingRequirement {
+        fixed_side,
+        load_side,
+        force_n,
+        min_critical_load_factor,
+        num_modes,
+        grid_resolution,
+    })
+}
+
+fn validate_strict_physical_validations(
+    v: &Value,
+) -> Result<Vec<StrictVerifyPhysicalValidation>, (String, Value)> {
+    let Some(arr) = v.as_array() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field 'physical_validations' must be a JSON array (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": "physical_validations", "expected_type": "array", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "node_id",
+        "test_report_ref",
+        "passed_physical_test",
+        "measured_uncertainty",
+        "unit",
+    ];
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let prefix = format!("physical_validations[{idx}]");
+        let Some(obj) = item.as_object() else {
+            return Err(verify_schema_err(
+                format!(
+                    "Entry '{prefix}' must be a JSON object (got {})",
+                    json_type_label(item)
+                ),
+                json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(item) }),
+            ));
+        };
+        validate_allowed_keys(obj, ALLOWED, &prefix)?;
+        let node_id = match obj.get("node_id") {
+            Some(nv) => strict_non_empty_string(nv, &format!("{prefix}.node_id"))?,
+            None => {
+                return Err(verify_schema_err(
+                    format!(
+                        "Each entry in 'physical_validations' requires string '{prefix}.node_id'"
+                    ),
+                    json!({ "field": format!("{prefix}.node_id") }),
+                ));
+            }
+        };
+        let test_report_ref = match obj.get("test_report_ref") {
+            Some(rv) => strict_non_empty_string(rv, &format!("{prefix}.test_report_ref"))?,
+            None => {
+                return Err(verify_schema_err(
+                    format!("Each entry in 'physical_validations' requires string '{prefix}.test_report_ref'"),
+                    json!({ "field": format!("{prefix}.test_report_ref") }),
+                ));
+            }
+        };
+        let passed_physical_test = match obj.get("passed_physical_test") {
+            Some(pv) => strict_bool(pv, &format!("{prefix}.passed_physical_test"))?,
+            None => {
+                return Err(verify_schema_err(
+                    format!("Each entry in 'physical_validations' requires boolean '{prefix}.passed_physical_test'"),
+                    json!({ "field": format!("{prefix}.passed_physical_test") }),
+                ));
+            }
+        };
+        let measured_uncertainty = match obj.get("measured_uncertainty") {
+            None | Some(Value::Null) => None,
+            Some(mv) => Some(strict_f64_non_negative(
+                mv,
+                &format!("{prefix}.measured_uncertainty"),
+            )?),
+        };
+        let unit = match obj.get("unit") {
+            None | Some(Value::Null) => None,
+            Some(uv) => Some(strict_non_empty_string(uv, &format!("{prefix}.unit"))?),
+        };
+        out.push(StrictVerifyPhysicalValidation {
+            node_id,
+            test_report_ref,
+            passed_physical_test,
+            measured_uncertainty,
+            unit,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_strict_manufacturer_spec(v: &Value, prefix: &str) -> Result<(), (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "manufacturer",
+        "product_family",
+        "product_code",
+        "product_revision",
+        "datasheet_ref",
+        "spec_sha256",
+        "max_rpm",
+        "max_axial_draw_force_n",
+        "max_clamping_force_n",
+        "min_workpiece_od_mm",
+        "max_workpiece_od_mm",
+        "provenance",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+
+    if let Some(prov) = obj.get("provenance") {
+        let prov_prefix = format!("{prefix}.provenance");
+        match prov {
+            Value::String(s) if s == "UnverifiedLegacy" => {}
+            Value::Object(pobj) => {
+                const PROV_VARIANTS: &[&str] = &[
+                    "ManualAssumption",
+                    "SyntheticTestFixture",
+                    "VerifiedSourceDocument",
+                ];
+                validate_allowed_keys(pobj, PROV_VARIANTS, &prov_prefix)?;
+                if pobj.len() != 1 {
+                    return Err(verify_schema_err(
+                        format!(
+                            "Field '{prov_prefix}' must specify exactly one provenance variant"
+                        ),
+                        json!({ "field": prov_prefix }),
+                    ));
+                }
+                if let Some(ma) = pobj.get("ManualAssumption") {
+                    let Some(mobj) = ma.as_object() else {
+                        return Err(verify_schema_err(
+                            format!("Field '{prov_prefix}.ManualAssumption' must be an object"),
+                            json!({ "field": format!("{prov_prefix}.ManualAssumption") }),
+                        ));
+                    };
+                    validate_allowed_keys(
+                        mobj,
+                        &["note"],
+                        &format!("{prov_prefix}.ManualAssumption"),
+                    )?;
+                }
+                if let Some(sf) = pobj.get("SyntheticTestFixture") {
+                    let Some(sobj) = sf.as_object() else {
+                        return Err(verify_schema_err(
+                            format!("Field '{prov_prefix}.SyntheticTestFixture' must be an object"),
+                            json!({ "field": format!("{prov_prefix}.SyntheticTestFixture") }),
+                        ));
+                    };
+                    validate_allowed_keys(
+                        sobj,
+                        &["fixture_id"],
+                        &format!("{prov_prefix}.SyntheticTestFixture"),
+                    )?;
+                }
+                if let Some(vd) = pobj.get("VerifiedSourceDocument") {
+                    let Some(vobj) = vd.as_object() else {
+                        return Err(verify_schema_err(
+                            format!(
+                                "Field '{prov_prefix}.VerifiedSourceDocument' must be an object"
+                            ),
+                            json!({ "field": format!("{prov_prefix}.VerifiedSourceDocument") }),
+                        ));
+                    };
+                    const VDOC_ALLOWED: &[&str] = &[
+                        "source_document_sha256",
+                        "source_uri_or_filename",
+                        "source_media_type",
+                        "source_units",
+                        "product_family",
+                        "product_code",
+                        "product_revision",
+                        "verified_by",
+                        "verified_date_iso",
+                    ];
+                    validate_allowed_keys(
+                        vobj,
+                        VDOC_ALLOWED,
+                        &format!("{prov_prefix}.VerifiedSourceDocument"),
+                    )?;
+                }
+            }
+            other => {
+                return Err(verify_schema_err(
+                    format!(
+                        "Invalid '{prov_prefix}' value (got {})",
+                        json_type_label(other)
+                    ),
+                    json!({ "field": prov_prefix }),
+                ));
             }
         }
     }
-    Ok(val)
+    Ok(())
+}
+
+fn validate_strict_boundary_ref(v: &Value, prefix: &str) -> Result<(), (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object" }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "topology_key",
+        "face_signature",
+        "expected_surface",
+        "resolution_policy",
+        "label",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+    if let Some(tk) = obj.get("topology_key").filter(|x| !x.is_null()) {
+        let tk_prefix = format!("{prefix}.topology_key");
+        let Some(tobj) = tk.as_object() else {
+            return Err(verify_schema_err(
+                format!("Field '{tk_prefix}' must be a JSON object"),
+                json!({ "field": tk_prefix }),
+            ));
+        };
+        validate_allowed_keys(
+            tobj,
+            &["feature_id", "role", "local_index", "split_index"],
+            &tk_prefix,
+        )?;
+    }
+    if let Some(fs) = obj.get("face_signature").filter(|x| !x.is_null()) {
+        let fs_prefix = format!("{prefix}.face_signature");
+        let Some(fobj) = fs.as_object() else {
+            return Err(verify_schema_err(
+                format!("Field '{fs_prefix}' must be a JSON object"),
+                json!({ "field": fs_prefix }),
+            ));
+        };
+        const FS_ALLOWED: &[&str] = &[
+            "centroid",
+            "normal",
+            "is_planar",
+            "is_cylindrical",
+            "radius_mm",
+            "surface_type",
+            "bbox_min",
+            "bbox_max",
+            "area_mm2",
+            "is_internal",
+            "adjacency_hash",
+            "centroid_world_f64",
+            "bbox_min_world_f64",
+            "bbox_max_world_f64",
+        ];
+        validate_allowed_keys(fobj, FS_ALLOWED, &fs_prefix)?;
+    }
+    Ok(())
+}
+
+fn validate_strict_fem_config_json(v: &Value, prefix: &str) -> Result<(), (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field '{prefix}' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": prefix, "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "grid_resolution",
+        "fixed_side",
+        "load_side",
+        "fixed_face_ids",
+        "load_face_ids",
+        "fixed_refs",
+        "load_refs",
+        "force_n",
+        "material",
+        "mesher",
+    ];
+    validate_allowed_keys(obj, ALLOWED, prefix)?;
+    if let Some(gr) = obj.get("grid_resolution") {
+        let _ = strict_usize(gr, &format!("{prefix}.grid_resolution"), 1)?;
+    }
+    if let Some(fn_v) = obj.get("force_n") {
+        let _ = strict_vec3_f64(fn_v, &format!("{prefix}.force_n"), false)?;
+    }
+    for ref_key in ["fixed_refs", "load_refs"] {
+        if let Some(arr_v) = obj.get(ref_key) {
+            let Some(arr) = arr_v.as_array() else {
+                return Err(verify_schema_err(
+                    format!("Field '{prefix}.{ref_key}' must be an array"),
+                    json!({ "field": format!("{prefix}.{ref_key}") }),
+                ));
+            };
+            for (idx, elem) in arr.iter().enumerate() {
+                validate_strict_boundary_ref(elem, &format!("{prefix}.{ref_key}[{idx}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_strict_coupled_scenario(
+    v: &Value,
+) -> Result<hainbuch_core::engineering::EngineeringScenario, (String, Value)> {
+    let Some(obj) = v.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "Field 'coupled_scenario' must be a JSON object (got {})",
+                json_type_label(v)
+            ),
+            json!({ "field": "coupled_scenario", "expected_type": "object", "actual_type": json_type_label(v) }),
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "operating_rpm",
+        "manufacturer_max_rpm",
+        "manufacturer_spec",
+        "delta_temp_k",
+        "axial_draw_force",
+        "cone_half_angle_deg",
+        "cutting_torque",
+        "axial_cutting_force",
+        "workpiece_od",
+        "workpiece_id",
+        "workpiece_material",
+        "workpiece_friction_mu",
+        "friction_uncertainty_pct",
+        "min_wall",
+        "target_max_tir_um",
+        "overhang",
+        "bearing_stiffness_n_mm",
+        "spin_axis",
+        "structural_fem_load_case",
+    ];
+    validate_allowed_keys(obj, ALLOWED, "coupled_scenario")?;
+
+    for key in [
+        "operating_rpm",
+        "axial_draw_force",
+        "cutting_torque",
+        "axial_cutting_force",
+        "workpiece_id",
+        "workpiece_friction_mu",
+        "friction_uncertainty_pct",
+        "overhang",
+    ] {
+        if let Some(val) = obj.get(key) {
+            let _ = strict_f64_non_negative(val, &format!("coupled_scenario.{key}"))?;
+        }
+    }
+    for key in [
+        "cone_half_angle_deg",
+        "workpiece_od",
+        "min_wall",
+        "target_max_tir_um",
+        "bearing_stiffness_n_mm",
+    ] {
+        if let Some(val) = obj.get(key) {
+            let _ = strict_f64_positive(val, &format!("coupled_scenario.{key}"))?;
+        }
+    }
+    if let Some(val) = obj.get("delta_temp_k") {
+        let _ = strict_f64_finite(val, "coupled_scenario.delta_temp_k")?;
+    }
+    if let Some(val) = obj.get("manufacturer_max_rpm").filter(|x| !x.is_null()) {
+        let _ = strict_f64_positive(val, "coupled_scenario.manufacturer_max_rpm")?;
+    }
+    if let Some(ms) = obj.get("manufacturer_spec").filter(|x| !x.is_null()) {
+        validate_strict_manufacturer_spec(ms, "coupled_scenario.manufacturer_spec")?;
+    }
+    if let Some(fc) = obj.get("structural_fem_load_case").filter(|x| !x.is_null()) {
+        validate_strict_fem_config_json(fc, "coupled_scenario.structural_fem_load_case")?;
+    }
+
+    serde_json::from_value::<hainbuch_core::engineering::EngineeringScenario>(v.clone()).map_err(
+        |e| {
+            verify_schema_err(
+                format!("Invalid 'coupled_scenario': {e}"),
+                json!({ "field": "coupled_scenario" }),
+            )
+        },
+    )
+}
+
+const VERIFY_CONTROL_KEYS: &[&str] = &[
+    "build_evidence_graph",
+    "evidence_graph",
+    "validation_policy",
+    "require_verified_fem",
+    "coupled_scenario",
+    "physical_validations",
+    "hmac_key_id",
+    "hmac_secret_env",
+    "deflection_mm",
+];
+
+fn canonical_verify_criterion_key(raw: &str) -> Option<&'static str> {
+    match raw {
+        "target_volume_mm3" => Some("target_volume_mm3"),
+        "volume_tolerance_pct" => Some("volume_tolerance_pct"),
+        "min_volume_mm3" => Some("min_volume_mm3"),
+        "max_volume_mm3" => Some("max_volume_mm3"),
+        "min_mass_kg" => Some("min_mass_kg"),
+        "max_mass_kg" => Some("max_mass_kg"),
+        "expected_bbox_size_mm" => Some("expected_bbox_size_mm"),
+        "bbox_tolerance_mm" => Some("bbox_tolerance_mm"),
+        "min_faces" => Some("min_faces"),
+        "max_faces" => Some("max_faces"),
+        "require_valid_brep" => Some("require_valid_brep"),
+        "require_zero_rebuild_errors" => Some("require_zero_rebuild_errors"),
+        "require_zero_slivers" => Some("require_zero_slivers"),
+        "min_wall_thickness_mm" | "min_wall_mm" => Some("min_wall_thickness_mm"),
+        "verify_step_roundtrip" | "check_step_roundtrip" => Some("verify_step_roundtrip"),
+        "step_volume_tolerance_pct" => Some("step_volume_tolerance_pct"),
+        "iso286_fit" => Some("iso286_fit"),
+        "fem_static" => Some("fem_static"),
+        "fem_thermal" => Some("fem_thermal"),
+        "fem_buckling" => Some("fem_buckling"),
+        "require_watertight_mesh" | "check_watertight_mesh" => Some("require_watertight_mesh"),
+        "max_mesh_volume_error_pct" => Some("max_mesh_volume_error_pct"),
+        "balancing_rpm" => Some("balancing_rpm"),
+        "target_balancing_grade" | "balancing_grade" => Some("target_balancing_grade"),
+        "verify_pmi_gdt" => Some("verify_pmi_gdt"),
+        "require_pmi_gdt_present" => Some("require_pmi_gdt_present"),
+        "require_authoritative_gdt_bindings" => Some("require_authoritative_gdt_bindings"),
+        _ => None,
+    }
+}
+
+fn apply_verify_criterion_entry(
+    spec: &mut hainbuch_core::verify::EngineeringSpec,
+    canonical: &'static str,
+    full_path: &str,
+    val: &Value,
+) -> Result<(), (String, Value)> {
+    match canonical {
+        "target_volume_mm3" => {
+            spec.target_volume_mm3 = Some(strict_f64_positive(val, full_path)?);
+        }
+        "volume_tolerance_pct" => {
+            spec.volume_tolerance_pct = strict_f64_non_negative(val, full_path)?;
+        }
+        "min_volume_mm3" => {
+            spec.min_volume_mm3 = Some(strict_f64_non_negative(val, full_path)?);
+        }
+        "max_volume_mm3" => {
+            spec.max_volume_mm3 = Some(strict_f64_positive(val, full_path)?);
+        }
+        "min_mass_kg" => {
+            spec.min_mass_kg = Some(strict_f64_non_negative(val, full_path)?);
+        }
+        "max_mass_kg" => {
+            spec.max_mass_kg = Some(strict_f64_positive(val, full_path)?);
+        }
+        "expected_bbox_size_mm" => {
+            spec.expected_bbox_size_mm = Some(strict_vec3_f64(val, full_path, true)?);
+        }
+        "bbox_tolerance_mm" => {
+            spec.bbox_tolerance_mm = strict_f64_non_negative(val, full_path)?;
+        }
+        "min_faces" => {
+            spec.min_faces = Some(strict_usize(val, full_path, 0)?);
+        }
+        "max_faces" => {
+            spec.max_faces = Some(strict_usize(val, full_path, 0)?);
+        }
+        "require_valid_brep" => {
+            spec.require_valid_brep = strict_bool(val, full_path)?;
+        }
+        "require_zero_rebuild_errors" => {
+            spec.require_zero_rebuild_errors = strict_bool(val, full_path)?;
+        }
+        "require_zero_slivers" => {
+            spec.require_zero_slivers = strict_bool(val, full_path)?;
+        }
+        "min_wall_thickness_mm" => {
+            spec.min_wall_thickness_mm = strict_f64_positive(val, full_path)?;
+        }
+        "verify_step_roundtrip" => {
+            spec.verify_step_roundtrip = strict_bool(val, full_path)?;
+        }
+        "step_volume_tolerance_pct" => {
+            spec.step_volume_tolerance_pct = strict_f64_non_negative(val, full_path)?;
+        }
+        "iso286_fit" => {
+            spec.iso286_fit = Some(validate_strict_iso286_fit(val, full_path)?);
+        }
+        "fem_static" => {
+            spec.fem_static = Some(validate_strict_fem_static(val, full_path)?);
+        }
+        "fem_thermal" => {
+            spec.fem_thermal = Some(validate_strict_fem_thermal(val, full_path)?);
+        }
+        "fem_buckling" => {
+            spec.fem_buckling = Some(validate_strict_fem_buckling(val, full_path)?);
+        }
+        "require_watertight_mesh" => {
+            spec.require_watertight_mesh = strict_bool(val, full_path)?;
+        }
+        "max_mesh_volume_error_pct" => {
+            spec.max_mesh_volume_error_pct = strict_f64_non_negative(val, full_path)?;
+        }
+        "balancing_rpm" => {
+            spec.balancing_rpm = Some(strict_f64_non_negative(val, full_path)?);
+        }
+        "target_balancing_grade" => {
+            let grade_str = strict_non_empty_string(val, full_path)?;
+            let parsed = parse_iso1940_grade(&grade_str).ok_or_else(|| {
+                verify_schema_err(
+                    format!(
+                        "Unknown {full_path} '{grade_str}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
+                    ),
+                    json!({ "field": full_path, "value": grade_str }),
+                )
+            })?;
+            spec.target_balancing_grade = Some(parsed);
+        }
+        "verify_pmi_gdt" => {
+            spec.verify_pmi_gdt = strict_bool(val, full_path)?;
+        }
+        "require_pmi_gdt_present" => {
+            spec.require_pmi_gdt_present = strict_bool(val, full_path)?;
+        }
+        "require_authoritative_gdt_bindings" => {
+            spec.require_authoritative_gdt_bindings = strict_bool(val, full_path)?;
+        }
+        other => {
+            return Err(verify_schema_err(
+                format!("Unknown criterion '{other}' at '{full_path}'"),
+                json!({ "unknown_key": full_path }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_strict_verify_engineering_args(args: &Value) -> Result<StrictVerifyArgs, (String, Value)> {
+    let Some(root) = args.as_object() else {
+        return Err(verify_schema_err(
+            format!(
+                "cad_verify_engineering arguments must be a JSON object (got {})",
+                json_type_label(args)
+            ),
+            json!({ "expected_type": "object", "actual_type": json_type_label(args) }),
+        ));
+    };
+
+    if root.contains_key("spec") && root.contains_key("criteria") {
+        return Err(verify_schema_err(
+            "Duplicate verification criteria container: cannot specify both 'spec' and 'criteria'",
+            json!({ "duplicate_keys": ["spec", "criteria"] }),
+        ));
+    }
+    if root.contains_key("build_evidence_graph") && root.contains_key("evidence_graph") {
+        return Err(verify_schema_err(
+            "Duplicate control parameter: cannot specify both 'build_evidence_graph' and 'evidence_graph'",
+            json!({ "duplicate_keys": ["build_evidence_graph", "evidence_graph"] }),
+        ));
+    }
+
+    let mut spec = hainbuch_core::verify::EngineeringSpec::default();
+    let mut seen_criteria: std::collections::HashMap<&'static str, String> =
+        std::collections::HashMap::new();
+
+    // 1. Validate every top-level key strictly (reject ALL unknown keys fail-closed!)
+    for (k, v) in root {
+        if k == "spec" || k == "criteria" {
+            let Some(nested_obj) = v.as_object() else {
+                return Err(verify_schema_err(
+                    format!(
+                        "Field '{k}' must be a JSON object (got {})",
+                        json_type_label(v)
+                    ),
+                    json!({ "field": k, "expected_type": "object", "actual_type": json_type_label(v) }),
+                ));
+            };
+            for (nk, nv) in nested_obj {
+                let full_path = format!("{k}.{nk}");
+                if VERIFY_CONTROL_KEYS.contains(&nk.as_str()) || nk == "spec" || nk == "criteria" {
+                    return Err(verify_schema_err(
+                        format!(
+                            "Control parameter '{full_path}' is not permitted inside '{k}'; pass '{nk}' at top-level"
+                        ),
+                        json!({ "unknown_key": full_path, "scope": k }),
+                    ));
+                }
+                let Some(canonical) = canonical_verify_criterion_key(nk) else {
+                    return Err(verify_schema_err(
+                        format!("Unknown verification criterion '{full_path}' in cad_verify_engineering"),
+                        json!({ "unknown_key": full_path, "scope": k }),
+                    ));
+                };
+                if let Some(prev) = seen_criteria.insert(canonical, full_path.clone()) {
+                    return Err(verify_schema_err(
+                        format!(
+                            "Duplicate verification criterion '{canonical}': specified as both '{prev}' and '{full_path}'"
+                        ),
+                        json!({
+                            "duplicate_criterion": canonical,
+                            "first": prev,
+                            "second": full_path,
+                        }),
+                    ));
+                }
+                apply_verify_criterion_entry(&mut spec, canonical, &full_path, nv)?;
+            }
+            continue;
+        }
+        if VERIFY_CONTROL_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        let Some(canonical) = canonical_verify_criterion_key(k) else {
+            return Err(verify_schema_err(
+                format!("Unknown parameter '{k}' in cad_verify_engineering"),
+                json!({ "unknown_key": k, "scope": "top_level" }),
+            ));
+        };
+        if let Some(prev) = seen_criteria.insert(canonical, k.clone()) {
+            return Err(verify_schema_err(
+                format!(
+                    "Duplicate verification criterion '{canonical}': specified as both '{prev}' and '{k}'"
+                ),
+                json!({
+                    "duplicate_criterion": canonical,
+                    "first": prev,
+                    "second": k,
+                }),
+            ));
+        }
+        apply_verify_criterion_entry(&mut spec, canonical, k, v)?;
+    }
+
+    // 2. Cross-field criteria range invariants
+    if let (Some(min_v), Some(max_v)) = (spec.min_volume_mm3, spec.max_volume_mm3) {
+        if min_v > max_v {
+            return Err(verify_schema_err(
+                format!(
+                    "Invalid volume bounds: min_volume_mm3 ({min_v}) > max_volume_mm3 ({max_v})"
+                ),
+                json!({ "min_volume_mm3": min_v, "max_volume_mm3": max_v }),
+            ));
+        }
+    }
+    if let (Some(min_m), Some(max_m)) = (spec.min_mass_kg, spec.max_mass_kg) {
+        if min_m > max_m {
+            return Err(verify_schema_err(
+                format!("Invalid mass bounds: min_mass_kg ({min_m}) > max_mass_kg ({max_m})"),
+                json!({ "min_mass_kg": min_m, "max_mass_kg": max_m }),
+            ));
+        }
+    }
+    if let (Some(min_f), Some(max_f)) = (spec.min_faces, spec.max_faces) {
+        if min_f > max_f {
+            return Err(verify_schema_err(
+                format!("Invalid face count bounds: min_faces ({min_f}) > max_faces ({max_f})"),
+                json!({ "min_faces": min_f, "max_faces": max_f }),
+            ));
+        }
+    }
+    if spec.require_pmi_gdt_present && !spec.verify_pmi_gdt {
+        return Err(verify_schema_err(
+            "Conflicting verification criteria: 'require_pmi_gdt_present' cannot be true when 'verify_pmi_gdt' is false",
+            json!({ "require_pmi_gdt_present": true, "verify_pmi_gdt": false }),
+        ));
+    }
+    if spec.require_authoritative_gdt_bindings && !spec.verify_pmi_gdt {
+        return Err(verify_schema_err(
+            "Conflicting verification criteria: 'require_authoritative_gdt_bindings' cannot be true when 'verify_pmi_gdt' is false",
+            json!({ "require_authoritative_gdt_bindings": true, "verify_pmi_gdt": false }),
+        ));
+    }
+
+    // 3. Control parameters (strictly separated from criteria)
+    let build_evidence_graph = if let Some(v) = root.get("build_evidence_graph") {
+        strict_bool(v, "build_evidence_graph")?
+    } else if let Some(v) = root.get("evidence_graph") {
+        strict_bool(v, "evidence_graph")?
+    } else {
+        false
+    };
+
+    let validation_policy_name = match root.get("validation_policy") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(strict_non_empty_string(v, "validation_policy")?.to_ascii_lowercase()),
+    };
+    let require_verified_fem = match root.get("require_verified_fem") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(strict_bool(v, "require_verified_fem")?),
+    };
+
+    let mut selected_policy = match validation_policy_name.as_deref() {
+        None => None,
+        Some("concept_design") => Some(hainbuch_core::evidence::ValidationPolicy::concept_design()),
+        Some("industrial_release") => {
+            Some(hainbuch_core::evidence::ValidationPolicy::industrial_release())
+        }
+        Some("safety_critical_production") => {
+            Some(hainbuch_core::evidence::ValidationPolicy::safety_critical_production())
+        }
+        Some("accredited_production_release") => {
+            Some(hainbuch_core::evidence::ValidationPolicy::accredited_production_release())
+        }
+        Some("accredited_lab_signed_release") => {
+            Some(hainbuch_core::evidence::ValidationPolicy::accredited_lab_signed_release())
+        }
+        Some("digital_twin_release") => {
+            Some(hainbuch_core::evidence::ValidationPolicy::digital_twin_release())
+        }
+        Some(other) => {
+            return Err(verify_schema_err(
+                format!(
+                    "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production | accredited_production_release | accredited_lab_signed_release | digital_twin_release)"
+                ),
+                json!({ "field": "validation_policy", "value": other }),
+            ));
+        }
+    };
+    if let Some(req_fem) = require_verified_fem {
+        if let Some(ref mut pol) = selected_policy {
+            pol.require_verified_fem = req_fem;
+        } else if req_fem {
+            let mut pol = hainbuch_core::evidence::ValidationPolicy::concept_design();
+            pol.require_verified_fem = true;
+            selected_policy = Some(pol);
+        }
+    }
+
+    let coupled_scenario = match root.get("coupled_scenario") {
+        None | Some(Value::Null) => None,
+        Some(sc_val) => Some(validate_strict_coupled_scenario(sc_val)?),
+    };
+
+    let physical_validations = match root.get("physical_validations") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(pv_val) => validate_strict_physical_validations(pv_val)?,
+    };
+
+    let hmac_key_id = match root.get("hmac_key_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(strict_non_empty_string(v, "hmac_key_id")?),
+    };
+    let hmac_secret_env = match root.get("hmac_secret_env") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(strict_non_empty_string(v, "hmac_secret_env")?),
+    };
+    let deflection_mm = match root.get("deflection_mm") {
+        None => None,
+        Some(v) => {
+            let d = strict_f64_positive(v, "deflection_mm")?;
+            if d > 10.0 {
+                return Err(verify_schema_err(
+                    format!("Field 'deflection_mm' must be <= 10.0 mm (got {d})"),
+                    json!({ "field": "deflection_mm", "value": d, "max": 10.0 }),
+                ));
+            }
+            Some(d)
+        }
+    };
+
+    let criteria_digest_payload = json!({
+        "spec": &spec,
+        "coupled_scenario": &coupled_scenario,
+        "validation_policy": &validation_policy_name,
+        "require_verified_fem": require_verified_fem,
+        "deflection_mm": deflection_mm,
+    });
+    let criteria_digest_sha256 =
+        hainbuch_core::evidence::ContentHash::from_json(&criteria_digest_payload).0;
+
+    Ok(StrictVerifyArgs {
+        spec,
+        criteria_digest_sha256,
+        coupled_scenario,
+        build_evidence_graph,
+        validation_policy_name,
+        selected_policy,
+        physical_validations,
+        hmac_key_id,
+        hmac_secret_env,
+        deflection_mm,
+    })
 }
 
 fn first_embedded_part_in_assembly(asm: &AssemblyDocument) -> Option<&PartDocument> {

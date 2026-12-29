@@ -6,9 +6,13 @@ use crate::cam_advanced::{
 };
 use crate::threads::{recognize_threads_from_mesh, DetectedThread, ThreadDetectionSource};
 use crate::{collect_resolved_explicit_threads_and_knurls, MaterialKind, PartDocument};
-use hainbuch_kernel::{MassProperties, RenderMesh};
+use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolType {
@@ -227,6 +231,10 @@ pub struct CamSafetyReport {
     #[serde(default)]
     pub gouge_warnings: Vec<String>,
     #[serde(default)]
+    pub unremoved_stock_violations: Vec<String>,
+    #[serde(default)]
+    pub controller_modal_errors: Vec<String>,
+    #[serde(default)]
     pub postprocessor_warnings: Vec<String>,
     #[serde(default)]
     pub nc_syntax_verified_blocks: usize,
@@ -255,6 +263,188 @@ impl CamSafetyReport {
 
 pub const CAM_DRAFT_DISCLAIMER: &str =
     "ENTWURF / NICHT MASCHINENGEPRÜFT — Kontinuierliche 2.5D-Swept-Capsule Rohteil-, Werkzeug-, Halter- & Spannmittel-Vorprüfung aktiv, jedoch keine vollständige 5-Achs-Maschinenkinematik-Simulation. Vor Maschinenlauf extern prüfen!";
+
+static CAM_ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Deterministic cryptographic identity binding a generated CAM program to a specific CAD part,
+/// B-Rep geometry fingerprint, CAM setup configuration, and document revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamBuildIdentity {
+    pub doc_name: String,
+    pub geometry_brep_sha256: String,
+    pub cam_config_sha256: String,
+    pub doc_revision: u64,
+}
+
+/// Fail-closed classification of whether a generated CAM program may be exported as NC G-code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CamExportStatus {
+    SafeDraftExportable,
+    BlockedCollision,
+    BlockedUnremovedStock,
+    BlockedControllerModal,
+    BlockedTravelOrSyntax,
+    #[default]
+    BlockedStaleOrMissing,
+    BlockedCancelled,
+}
+
+/// Authoritative fail-closed export gate verdict returned by [`validate_cam_export_safety`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamExportSafetyVerdict {
+    pub export_allowed: bool,
+    pub status: CamExportStatus,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    pub disclaimer: String,
+}
+
+impl Default for CamExportSafetyVerdict {
+    /// Fail-closed default: missing or legacy-deserialized CAM results are NEVER exportable
+    /// until explicitly validated against live safety and build-identity gates.
+    fn default() -> Self {
+        Self {
+            export_allowed: false,
+            status: CamExportStatus::BlockedStaleOrMissing,
+            blocking_reasons: vec![
+                "CAM-Export-Sicherheitsurteil fehlt oder wurde noch nicht geprueft (fail-closed)."
+                    .into(),
+            ],
+            disclaimer: CAM_DRAFT_DISCLAIMER.to_string(),
+        }
+    }
+}
+
+impl CamExportSafetyVerdict {
+    /// Returns `true` iff export is explicitly permitted as an unverified draft with zero blocking reasons.
+    pub fn is_safe_to_export(&self) -> bool {
+        self.export_allowed
+            && self.status == CamExportStatus::SafeDraftExportable
+            && self.blocking_reasons.is_empty()
+    }
+}
+
+fn canonicalize_f64_bits(v: f64) -> u64 {
+    if !v.is_finite() {
+        0x7ff8_0000_0000_0000
+    } else if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn push_f64_canonical(buf: &mut Vec<u8>, v: f64) {
+    buf.extend_from_slice(&canonicalize_f64_bits(v).to_le_bytes());
+}
+
+fn compute_mesh_mp_fallback_sha256(mesh: &RenderMesh, mp: &MassProperties) -> String {
+    let mut buf = Vec::with_capacity(256 + mesh.positions.len().min(4096) * 12);
+    buf.extend_from_slice(b"hainbuch_cam_geom_mesh_v1:");
+    push_f64_canonical(&mut buf, mp.volume_mm3);
+    push_f64_canonical(&mut buf, mp.surface_area_mm2);
+    for v in mp.center_of_mass {
+        push_f64_canonical(&mut buf, v);
+    }
+    for v in mp.bbox_min {
+        push_f64_canonical(&mut buf, v);
+    }
+    for v in mp.bbox_max {
+        push_f64_canonical(&mut buf, v);
+    }
+    buf.extend_from_slice(&(mp.num_faces as u64).to_le_bytes());
+    buf.extend_from_slice(&(mp.num_edges as u64).to_le_bytes());
+    buf.extend_from_slice(&(mp.num_solids as u64).to_le_bytes());
+    buf.extend_from_slice(&(mesh.positions.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(mesh.indices.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(mesh.faces.len() as u64).to_le_bytes());
+    for p in &mesh.positions {
+        for c in p {
+            let f = if *c == 0.0 { 0.0_f32 } else { *c };
+            buf.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+    }
+    for &idx in &mesh.indices {
+        buf.extend_from_slice(&idx.to_le_bytes());
+    }
+    for f in &mesh.faces {
+        buf.extend_from_slice(&f.id.to_le_bytes());
+        buf.push(u8::from(f.is_planar));
+        buf.push(u8::from(f.is_cylindrical));
+        buf.push(u8::from(f.is_internal));
+        push_f64_canonical(&mut buf, f.radius_mm);
+        push_f64_canonical(&mut buf, f.area_mm2);
+    }
+    crate::drawing::sha256_hex(&buf)
+}
+
+fn compute_cam_config_sha256(part_doc: &PartDocument, config: &CamConfig) -> String {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"hainbuch_cam_cfg_v1:");
+    buf.extend_from_slice(part_doc.material.name().as_bytes());
+    buf.push(0);
+    if let Some(ref cfg_name) = part_doc.active_configuration {
+        buf.extend_from_slice(cfg_name.as_bytes());
+    }
+    buf.push(0);
+    push_f64_canonical(&mut buf, config.stock_allowance_mm);
+    push_f64_canonical(&mut buf, config.stepdown_mm);
+    push_f64_canonical(&mut buf, config.stepover_ratio);
+    push_f64_canonical(&mut buf, config.safe_z_mm);
+    buf.push(u8::from(config.enable_facing));
+    buf.push(u8::from(config.enable_contour_25d));
+    buf.push(u8::from(config.enable_drilling));
+    buf.push(u8::from(config.enable_3axis_surface));
+    buf.push(u8::from(config.enable_5axis_indexed));
+    buf.push(u8::from(config.enable_adaptive_trochoidal));
+    let post_tag: u8 = match config.post_processor {
+        PostProcessor::IsoFanuc => 1,
+        PostProcessor::Siemens840D => 2,
+        PostProcessor::HeidenhainTnc => 3,
+    };
+    buf.push(post_tag);
+    push_f64_canonical(&mut buf, config.machine_envelope.x_min);
+    push_f64_canonical(&mut buf, config.machine_envelope.x_max);
+    push_f64_canonical(&mut buf, config.machine_envelope.y_min);
+    push_f64_canonical(&mut buf, config.machine_envelope.y_max);
+    push_f64_canonical(&mut buf, config.machine_envelope.z_min);
+    push_f64_canonical(&mut buf, config.machine_envelope.z_max);
+    buf.extend_from_slice(&(config.fixtures.len() as u64).to_le_bytes());
+    for fx in &config.fixtures {
+        buf.extend_from_slice(&(fx.name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(fx.name.as_bytes());
+        for v in fx.min_cad {
+            push_f64_canonical(&mut buf, v);
+        }
+        for v in fx.max_cad {
+            push_f64_canonical(&mut buf, v);
+        }
+    }
+    crate::drawing::sha256_hex(&buf)
+}
+
+/// Computes a deterministic [`CamBuildIdentity`] binding a CAM run to the active document name,
+/// B-Rep solid SHA-256 (or canonical mesh/mass fingerprint when no OCCT solid is supplied),
+/// CAM configuration + material digest, and document revision.
+pub fn compute_cam_build_identity(
+    part_doc: &PartDocument,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mp: &MassProperties,
+    config: &CamConfig,
+    doc_revision: u64,
+) -> CamBuildIdentity {
+    let geometry_brep_sha256 = solid
+        .and_then(|s| crate::fem::compute_brep_solid_fingerprint_v3(s).ok())
+        .unwrap_or_else(|| compute_mesh_mp_fallback_sha256(mesh, mp));
+    let cam_config_sha256 = compute_cam_config_sha256(part_doc, config);
+    CamBuildIdentity {
+        doc_name: part_doc.name.clone(),
+        geometry_brep_sha256,
+        cam_config_sha256,
+        doc_revision,
+    }
+}
 
 /// Exact continuous parameter interval `[t_lo, t_hi] ⊆ [0, 1]` where the linearly moving 2D point
 /// `(ax + t*vx, az + t*vz)` is within horizontal distance `radius` of cell center `(cx, cz)`.
@@ -342,8 +532,12 @@ fn swept_cylinder_hits_fixture(
     Some(tmin)
 }
 
-fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
-    let idx = match op_index {
+fn tool_meta_for_op(
+    tools: &[CamTool],
+    tool_num_opt: Option<u32>,
+    op_index: u8,
+) -> (f64, f64, f64, f64, ToolType) {
+    let fallback_idx = match op_index {
         1 => 0,
         2 => 1,
         3 => 3,
@@ -351,32 +545,45 @@ fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
         5 => 4,
         _ => 1,
     };
-    if let Some(t) = tools.get(idx) {
+    let tool_opt = tool_num_opt
+        .and_then(|tnum| tools.iter().find(|t| t.number == tnum))
+        .or_else(|| tools.get(fallback_idx));
+    if let Some(t) = tool_opt {
         (
             t.diameter_mm * 0.5,
             t.holder_diameter_mm * 0.5,
             t.stickout_mm,
+            t.flute_length_mm,
+            t.tool_type,
         )
     } else {
-        (5.0, 23.0, 65.0)
+        (5.0, 23.0, 65.0, 30.0, ToolType::EndMill)
     }
 }
 
-fn tool_by_number_or_op(
-    tools: &[CamTool],
-    tool_num_opt: Option<u32>,
+fn max_allowed_cut_depth_mm(
     op_index: u8,
-) -> (f64, f64, f64) {
-    if let Some(tnum) = tool_num_opt {
-        if let Some(t) = tools.iter().find(|t| t.number == tnum) {
-            return (
-                t.diameter_mm * 0.5,
-                t.holder_diameter_mm * 0.5,
-                t.stickout_mm,
-            );
-        }
+    tool_dia_mm: f64,
+    flute_length_mm: f64,
+    tool_type: ToolType,
+    config_stepdown_mm: Option<f64>,
+) -> f64 {
+    let flute = flute_length_mm.max(4.0);
+    let dia = tool_dia_mm.max(1.0);
+    if tool_type == ToolType::Drill || op_index == 3 {
+        return flute + 0.5;
     }
-    tool_for_op(tools, op_index)
+    match (op_index, config_stepdown_mm) {
+        (4, Some(ap)) => (dia * 1.25).min(ap + 2.0).min(flute * 0.5).max(2.5),
+        (5, Some(ap)) => (dia * 1.25).min(ap + 2.0).min(flute * 0.5).max(3.0),
+        (1, Some(ap)) => (ap + 1.5).min(flute * 0.75).max(2.5),
+        (2, Some(ap)) => (ap + 2.5).min(flute * 0.75).max(3.5),
+        (_, Some(ap)) => (ap + 2.0).min(flute * 0.7).max(3.0),
+        (4, None) => (flute * 0.55).min(dia * 2.2).max(4.0),
+        (5, None) => (flute * 0.55).min(dia * 2.0).max(4.0),
+        (1, None) => (flute * 0.6).clamp(4.0, 12.0),
+        _ => (flute * 0.65).min(dia * 2.0).max(4.0),
+    }
 }
 
 fn sanitize_nc_comment_text(s: &str) -> String {
@@ -486,19 +693,22 @@ pub fn validate_toolpath_safety(
     env: MachineEnvelope,
     fixtures: &[FixtureBox],
 ) -> CamSafetyReport {
-    validate_toolpath_safety_with_tool_nums(
-        segments, None, tools, stock_min, stock_max, env, fixtures,
+    validate_toolpath_safety_detailed(
+        segments, None, None, tools, stock_min, stock_max, env, fixtures, None,
     )
 }
 
-fn validate_toolpath_safety_with_tool_nums(
+#[allow(clippy::too_many_arguments)]
+fn validate_toolpath_safety_detailed(
     segments: &[ToolpathSegment],
     seg_tool_nums: Option<&[u32]>,
+    seg_axes_mc: Option<&[[f64; 3]]>,
     tools: &[CamTool],
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     env: MachineEnvelope,
     fixtures: &[FixtureBox],
+    config_stepdown_mm: Option<f64>,
 ) -> CamSafetyReport {
     const NX: usize = 64;
     const NZ: usize = 64;
@@ -516,6 +726,7 @@ fn validate_toolpath_safety_with_tool_nums(
     let mut rapid_collisions = Vec::new();
     let mut holder_collisions = Vec::new();
     let mut fixture_collisions = Vec::new();
+    let mut unremoved_stock_violations = Vec::new();
 
     for (idx, seg) in segments.iter().enumerate() {
         // Exact convex AABB machine-envelope check: a line segment lies inside a convex box iff both endpoints do.
@@ -544,7 +755,22 @@ fn validate_toolpath_safety_with_tool_nums(
         }
 
         let tool_num_opt = seg_tool_nums.and_then(|nums| nums.get(idx).copied());
-        let (r_tool, r_holder, stickout) = tool_by_number_or_op(tools, tool_num_opt, seg.op_index);
+        let (r_tool, r_holder, stickout, flute_len, tool_type) =
+            tool_meta_for_op(tools, tool_num_opt, seg.op_index);
+        let axis_mc = seg_axes_mc
+            .and_then(|axes| axes.get(idx).copied())
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let is_tilted_axis = axis_mc[2] < 0.92;
+        let max_cut_depth = max_allowed_cut_depth_mm(
+            seg.op_index,
+            r_tool * 2.0,
+            flute_len,
+            tool_type,
+            config_stepdown_mm,
+        );
+        // Core engagement radius catches full/heavy unroughed stock beneath the cutter center
+        // without false-positiving on thin radial wall finishing slivers (< 0.5 mm) next to vertical bosses.
+        let r_core = (r_tool * 0.55).max(0.55 * dx.max(dz)).min(r_tool);
 
         // Continuous fixture / clamp collision check (both cutter & tool holder cylinders)
         for fix in fixtures {
@@ -617,6 +843,7 @@ fn validate_toolpath_safety_with_tool_nums(
 
         let mut seg_rapid_hit = false;
         let mut seg_holder_hit = false;
+        let mut worst_unremoved: Option<(f64, f64, f64, bool)> = None;
 
         for ix in ix0..=ix1 {
             let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
@@ -635,8 +862,41 @@ fn validate_toolpath_safety_with_tool_nums(
                             ));
                             seg_rapid_hit = true;
                         }
-                    } else if y_min < *cell {
-                        *cell = y_min.max(stock_min[1]);
+                    } else {
+                        // Offline unremoved-stock engagement check against current 2.5D dexel height
+                        // before updating `*cell`: blocks finishing/follow-up passes plunging into
+                        // massive unroughed stock (e.g. 43 mm finishing without roughing!).
+                        if !(is_tilted_axis && (tool_type == ToolType::Drill || seg.op_index == 3))
+                            && swept_disk_interval(ax, az, vx, vz, cx, cz, r_core).is_some()
+                        {
+                            let pre_stock_y = *cell;
+                            if tool_type == ToolType::Drill || seg.op_index == 3 {
+                                // A vertical drill starting below remaining stock indicates an unroughed
+                                // shelf above the hole R-plane; depth > flute_len snaps the drill.
+                                let buried_entry = pre_stock_y - ay;
+                                let drill_cut = pre_stock_y - y_min;
+                                if buried_entry > 2.5 {
+                                    if worst_unremoved.is_none_or(|(w, _, _, _)| buried_entry > w) {
+                                        worst_unremoved =
+                                            Some((buried_entry, pre_stock_y, ay, true));
+                                    }
+                                } else if drill_cut > max_cut_depth
+                                    && worst_unremoved.is_none_or(|(w, _, _, _)| drill_cut > w)
+                                {
+                                    worst_unremoved = Some((drill_cut, pre_stock_y, y_min, false));
+                                }
+                            } else {
+                                let cut_depth = pre_stock_y - y_min;
+                                if cut_depth > max_cut_depth
+                                    && worst_unremoved.is_none_or(|(w, _, _, _)| cut_depth > w)
+                                {
+                                    worst_unremoved = Some((cut_depth, pre_stock_y, y_min, false));
+                                }
+                            }
+                        }
+                        if y_min < *cell {
+                            *cell = y_min.max(stock_min[1]);
+                        }
                     }
                 }
 
@@ -656,6 +916,24 @@ fn validate_toolpath_safety_with_tool_nums(
                 }
             }
         }
+
+        if let Some((excess_depth, stock_h, cut_z, is_buried_drill)) = worst_unremoved {
+            if unremoved_stock_violations.len() < 12 {
+                if is_buried_drill {
+                    unremoved_stock_violations.push(format!(
+                        "Seg #{idx} (OP{}): Unberuecksichtigtes Restmaterial ueber Bohr-Startebene — Werkzeug Ø{:.1} startet bei Z={cut_z:.1} mm unter Rohteil Z={stock_h:.1} mm ({excess_depth:.1} mm ungeschruppt)",
+                        seg.op_index,
+                        r_tool * 2.0,
+                    ));
+                } else {
+                    unremoved_stock_violations.push(format!(
+                        "Seg #{idx} (OP{}): Unberuecksichtigtes Rohteilmaterial (Schlichten/Schnitt ohne Schruppen) — Eingriffstiefe {excess_depth:.1} mm (Rohteil Z={stock_h:.1} mm -> Schnitt Z={cut_z:.1} mm) ueberschreitet Zulaessiges ap_max={max_cut_depth:.1} mm fuer Werkzeug Ø{:.1}",
+                        seg.op_index,
+                        r_tool * 2.0,
+                    ));
+                }
+            }
+        }
     }
 
     let rem_vol_mm3: f64 = stock_z
@@ -668,7 +946,8 @@ fn validate_toolpath_safety_with_tool_nums(
         envelope_checks_passed: travel_violations.is_empty()
             && rapid_collisions.is_empty()
             && holder_collisions.is_empty()
-            && fixture_collisions.is_empty(),
+            && fixture_collisions.is_empty()
+            && unremoved_stock_violations.is_empty(),
         verification_status: CamVerificationStatus::UnverifiedDraft,
         disclaimer: CAM_DRAFT_DISCLAIMER.to_string(),
         travel_violations,
@@ -676,6 +955,8 @@ fn validate_toolpath_safety_with_tool_nums(
         holder_collisions,
         fixture_collisions,
         gouge_warnings: Vec::new(),
+        unremoved_stock_violations,
+        controller_modal_errors: Vec::new(),
         postprocessor_warnings: Vec::new(),
         nc_syntax_verified_blocks: 0,
         nc_syntax_errors: Vec::new(),
@@ -764,6 +1045,1091 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
         }
     }
     warnings
+}
+
+fn strip_iso_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0usize;
+    for c in line.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                out.push(' ');
+            }
+            ';' if depth == 0 => break,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn strip_optional_block_prefix(code: &str) -> &str {
+    let trimmed = code.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            return rest.trim_start();
+        }
+        if let Some(digits) = first.strip_prefix(['N', 'n']) {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return rest.trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+fn parse_prefixed_u32(tok: &str, prefix: char) -> Option<u32> {
+    let rest = tok.strip_prefix(prefix)?;
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        rest.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_prefixed_f64(tok: &str, prefix: char) -> Option<f64> {
+    let rest = tok.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return None;
+    }
+    rest.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn is_g_code(tok: &str, code: u32) -> bool {
+    parse_prefixed_u32(tok, 'G') == Some(code)
+}
+
+fn is_m_code(tok: &str, code: u32) -> bool {
+    parse_prefixed_u32(tok, 'M') == Some(code)
+}
+
+/// Block-by-block controller-specific modal-state & tool-change transition validator.
+///
+/// Official controller references enforced by this offline validator:
+/// - **ISO / Fanuc (`PostProcessor::IsoFanuc`)**:
+///   *ISO 6983-1 (DIN 66025) & FANUC Series 0i-MF Plus / Series 31i-B5 Operator's Manual*:
+///   Safety startup block (`G90 G17 G40 G49 G80`); prior to `M06` active canned cycles (`G80`),
+///   cutter radius compensation (`G40`), spindle (`M05`), tool length compensation (`G49`),
+///   tilted working plane (`G69`), and safe retract must be established; after `Tn M06`,
+///   `G43 Hn` with matching register `H == T` plus spindle (`M03`/`M04` + `S > 0`) and feed
+///   (`F > 0`) must be active before any cutting (`G01`/`G02`/`G03`) or canned cycle; no
+///   uncancelled canned cycle before rapid/`M06`/`M30`; program end `M30`/`M02`.
+/// - **Siemens SINUMERIK 840D sl (`PostProcessor::Siemens840D`)**:
+///   *Siemens SINUMERIK 840D sl / 828D Programming Manual Fundamentals & Cycles*:
+///   Safety header (`G90 G17 G40 G54`); zero ISO-only token leakage (`G43`/`G49`/`G80`/`G83`/
+///   `G84`/`G74`/`G53.1`/`G68.2`/`G69`); prior to `T... M6`, safe retract, `M5`, `G40`, active
+///   `MCALL` cycle cancellation, and `CYCLE800()` swivel reset; after `T... M6`, cutting-edge
+///   selection (`D1`+) and spindle (`S > 0` + `M3`/`M4`) active before cuts/cycles; program end `M30`.
+/// - **Heidenhain TNC Klartext (`PostProcessor::HeidenhainTnc`)**:
+///   *HEIDENHAIN TNC 640 User's Manual Conversational Programming*:
+///   `BEGIN PGM ... MM`, `BLK FORM 0.1` + `BLK FORM 0.2`, zero ISO G-code leaks (`G00`/`G01`/
+///   `G43`/`G49`/`G80`/`G83`/`G84`/`G53.1`); before any subsequent `TOOL CALL`, mandatory `M5`,
+///   `R0` radius-comp cancel, safe retract (`L Z... R0 FMAX M91` or `M140 MB MAX`), and
+///   `PLANE RESET` when tilted; `TOOL CALL n Z S...` (`S > 0`) + spindle `M3`/`M4` before any
+///   cutting `L ... F...` or `CYCL CALL`/`M99`; `CYCL CALL`/`M99` only after a valid machining
+///   `CYCL DEF`; program end `M30` + `END PGM`.
+pub fn validate_controller_modal_states(gcode: &str, post: PostProcessor) -> Vec<String> {
+    match post {
+        PostProcessor::IsoFanuc => validate_iso_fanuc_modal_states(gcode),
+        PostProcessor::Siemens840D => validate_siemens_840d_modal_states(gcode),
+        PostProcessor::HeidenhainTnc => validate_heidenhain_tnc_modal_states(gcode),
+    }
+}
+
+fn push_modal_err(errors: &mut Vec<String>, msg: String) {
+    if errors.len() < 24 && !errors.contains(&msg) {
+        errors.push(msg);
+    }
+}
+
+fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut seen_g90 = false;
+    let mut seen_g17 = false;
+    let mut seen_g40 = false;
+    let mut seen_g49 = false;
+    let mut seen_g80 = false;
+    let mut header_checked = false;
+
+    let mut staged_tool: Option<u32> = None;
+    let mut active_tool: Option<u32> = None;
+    let mut g43_active_h: Option<u32> = None;
+    let mut cutter_comp_active = false;
+    let mut canned_cycle_active: Option<String> = None;
+    let mut tilted_plane_active = false;
+    let mut spindle_on = false;
+    let mut spindle_rpm = 0.0_f64;
+    let mut modal_feed = 0.0_f64;
+    let mut at_safe_retract = true;
+    let mut seen_program_end = false;
+
+    for (idx, raw) in gcode.lines().enumerate() {
+        let lineno = idx + 1;
+        let stripped = strip_iso_comments(raw);
+        let body = strip_optional_block_prefix(&stripped);
+        if body.is_empty() || body == "%" || body.starts_with('O') {
+            continue;
+        }
+        let upper = body.to_ascii_uppercase();
+        let toks: Vec<&str> = upper.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+
+        let has_g90 = toks.iter().any(|t| is_g_code(t, 90));
+        let has_g17 = toks.iter().any(|t| is_g_code(t, 17));
+        let has_g40 = toks.iter().any(|t| is_g_code(t, 40));
+        let has_g41_42 = toks.iter().any(|t| is_g_code(t, 41) || is_g_code(t, 42));
+        let has_g43 = toks.iter().any(|t| is_g_code(t, 43));
+        let has_g49 = toks.iter().any(|t| is_g_code(t, 49));
+        let has_g80 = toks.iter().any(|t| is_g_code(t, 80));
+        let has_g68_2 = toks.contains(&"G68.2");
+        let has_g69 = toks.iter().any(|t| is_g_code(t, 69));
+        let has_g00 = toks.iter().any(|t| is_g_code(t, 0));
+        let has_g01_02_03 = toks
+            .iter()
+            .any(|t| is_g_code(t, 1) || is_g_code(t, 2) || is_g_code(t, 3));
+        let has_g28_g53 = toks.iter().any(|t| is_g_code(t, 28) || is_g_code(t, 53));
+        let canned_tok = toks.iter().copied().find(|t| {
+            is_g_code(t, 73)
+                || is_g_code(t, 74)
+                || is_g_code(t, 81)
+                || is_g_code(t, 82)
+                || is_g_code(t, 83)
+                || is_g_code(t, 84)
+        });
+        let has_m06 = toks.iter().any(|t| is_m_code(t, 6));
+        let has_m05 = toks.iter().any(|t| is_m_code(t, 5));
+        let has_m03_04 = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+        let has_m30_02 = toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2));
+        let line_t = toks.iter().find_map(|t| parse_prefixed_u32(t, 'T'));
+        let line_h = toks.iter().find_map(|t| parse_prefixed_u32(t, 'H'));
+        let line_s = toks.iter().find_map(|t| parse_prefixed_f64(t, 'S'));
+        let line_f = toks.iter().find_map(|t| parse_prefixed_f64(t, 'F'));
+        let has_z = toks.iter().any(|t| parse_prefixed_f64(t, 'Z').is_some());
+
+        if has_g90 {
+            seen_g90 = true;
+        }
+        if has_g17 {
+            seen_g17 = true;
+        }
+        if has_g40 {
+            seen_g40 = true;
+            cutter_comp_active = false;
+        }
+        if has_g49 {
+            seen_g49 = true;
+            g43_active_h = None;
+        }
+        if has_g80 {
+            seen_g80 = true;
+            canned_cycle_active = None;
+        }
+        if has_m05 {
+            spindle_on = false;
+        }
+        if has_g69 {
+            tilted_plane_active = false;
+        }
+
+        if !header_checked && (has_m06 || has_g00 || has_g01_02_03 || canned_tok.is_some()) {
+            header_checked = true;
+            let mut missing = Vec::new();
+            if !seen_g90 {
+                missing.push("G90");
+            }
+            if !seen_g17 {
+                missing.push("G17");
+            }
+            if !seen_g40 {
+                missing.push("G40");
+            }
+            if !seen_g49 {
+                missing.push("G49");
+            }
+            if !seen_g80 {
+                missing.push("G80");
+            }
+            if !missing.is_empty() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Unvollstaendiger Safety-Header vor erstem Werkzeugwechsel/Verfahrsatz — fehlend: {} (Ref: ISO 6983-1 / FANUC 0i-MF Plus)",
+                        missing.join(", ")
+                    ),
+                );
+            }
+        }
+
+        if has_m06 {
+            if let Some(ref cyc) = canned_cycle_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Aktiver Bohrzyklus {cyc} vor M06 nicht mit G80 abgebrochen"
+                    ),
+                );
+            }
+            if cutter_comp_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Radiuskompensation (G41/G42) vor M06 nicht mit G40 abgebrochen"
+                    ),
+                );
+            }
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Spindel laeuft noch vor M06 (fehlendes M05 vor Werkzeugwechsel)"
+                    ),
+                );
+            }
+            if let Some(h) = g43_active_h {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Werkzeuglaengenkompensation G43 H{h:02} vor M06 nicht mit G49 abgewaehlt"
+                    ),
+                );
+            }
+            if tilted_plane_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Schwenkebene G68.2 vor M06 nicht mit G69 zurueckgesetzt"
+                    ),
+                );
+            }
+            if active_tool.is_some() && !at_safe_retract {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Fehlender sicherer Z-Rueckzug vor Werkzeugwechsel M06"
+                    ),
+                );
+            }
+            let next_t = line_t.or(staged_tool);
+            if next_t.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!("ISO/Fanuc Zeile {lineno}: M06 ohne gueltige Werkzeugnummer Tn"),
+                );
+            }
+            active_tool = next_t;
+            staged_tool = None;
+            g43_active_h = None;
+            spindle_on = false;
+            at_safe_retract = true;
+            continue;
+        }
+
+        if let Some(t) = line_t {
+            staged_tool = Some(t);
+        }
+        if let Some(s) = line_s {
+            spindle_rpm = s;
+        }
+        if let Some(f) = line_f {
+            modal_feed = f;
+        }
+        if has_m03_04 {
+            spindle_on = true;
+        }
+        if has_g41_42 {
+            cutter_comp_active = true;
+        }
+        if has_g68_2 {
+            tilted_plane_active = true;
+        }
+
+        if has_g43 {
+            match (line_h, active_tool) {
+                (None, _) => push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: G43 ohne H-Laengenkorrekturregister"
+                    ),
+                ),
+                (Some(0), _) => push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: G43 H00 ist keine gueltige aktive Werkzeuglaengenkorrektur"
+                    ),
+                ),
+                (Some(h), Some(t)) if h != t => {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "ISO/Fanuc Zeile {lineno}: G43 H{h:02} passt nicht zu aktivem Werkzeug T{t:02} (H != T)"
+                        ),
+                    );
+                    g43_active_h = Some(h);
+                }
+                (Some(h), _) => {
+                    g43_active_h = Some(h);
+                }
+            }
+            if has_z {
+                at_safe_retract = true;
+            }
+        }
+
+        if has_g00 {
+            if let Some(ref cyc) = canned_cycle_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Aktiver Zyklus {cyc} vor Eilgang G00 nicht mit G80 beendet"
+                    ),
+                );
+            }
+            if has_z || has_g28_g53 {
+                at_safe_retract = true;
+            }
+        } else if has_g28_g53 && has_z {
+            at_safe_retract = true;
+        }
+
+        if has_g01_02_03 || canned_tok.is_some() {
+            if has_g01_02_03 {
+                if let Some(ref cyc) = canned_cycle_active {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "ISO/Fanuc Zeile {lineno}: Aktiver Zyklus {cyc} vor Schneidbewegung nicht mit G80 beendet"
+                        ),
+                    );
+                }
+            }
+            if active_tool.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Schneid-/Zyklussatz ohne vorherigen Werkzeugwechsel Tn M06"
+                    ),
+                );
+            } else if g43_active_h != active_tool {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Fehlende passende G43 H-Werkzeuglaengenkompensation fuer T{:02} vor Schneid-/Zyklussatz",
+                        active_tool.unwrap_or(0)
+                    ),
+                );
+            }
+            if !spindle_on || spindle_rpm <= 0.0 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Spindel (M03/M04 mit S > 0) vor Schneid-/Zyklussatz nicht aktiv"
+                    ),
+                );
+            }
+            if modal_feed <= 0.0 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Vorschub (F > 0) vor Schneid-/Zyklussatz nicht aktiv"
+                    ),
+                );
+            }
+            if let Some(cyc) = canned_tok {
+                canned_cycle_active = Some(cyc.to_string());
+            }
+            at_safe_retract = false;
+        }
+
+        if has_m30_02 {
+            seen_program_end = true;
+            if let Some(ref cyc) = canned_cycle_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Aktiver Zyklus {cyc} vor Programmende M30 nicht mit G80 beendet"
+                    ),
+                );
+            }
+            if tilted_plane_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Schwenkebene G68.2 vor M30 nicht mit G69 zurueckgesetzt"
+                    ),
+                );
+            }
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!("ISO/Fanuc Zeile {lineno}: Spindel vor M30 nicht mit M05 gestoppt"),
+                );
+            }
+            if cutter_comp_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Radiuskompensation vor M30 nicht mit G40 aufgehoben"
+                    ),
+                );
+            }
+        }
+    }
+
+    if !seen_program_end {
+        push_modal_err(
+            &mut errors,
+            "ISO/Fanuc: Programmende M30 (oder M02) fehlt".into(),
+        );
+    }
+    errors
+}
+
+fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut seen_g90 = false;
+    let mut seen_g17 = false;
+    let mut seen_g40 = false;
+    let mut seen_g54 = false;
+    let mut header_checked = false;
+
+    let mut staged_tool: Option<String> = None;
+    let mut active_tool: Option<String> = None;
+    let mut active_d: Option<u32> = None;
+    let mut cutter_comp_active = false;
+    let mut mcall_active = false;
+    let mut cycle800_active = false;
+    let mut spindle_on = false;
+    let mut spindle_rpm = 0.0_f64;
+    let mut modal_feed = 0.0_f64;
+    let mut at_safe_retract = true;
+    let mut seen_program_end = false;
+
+    for (idx, raw) in gcode.lines().enumerate() {
+        let lineno = idx + 1;
+        // Siemens SINUMERIK 840D comments start with `;`; `(...)` holds CYCLE800/CYCLE83/CYCLE84 parameters.
+        let stripped = raw.split(';').next().unwrap_or("");
+        let body = strip_optional_block_prefix(stripped);
+        if body.is_empty() {
+            continue;
+        }
+        let upper = body.to_ascii_uppercase();
+        let toks: Vec<&str> = upper.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+
+        // Reject ISO-dialect tokens leaked into native SINUMERIK 840D sl programs
+        for tok in &toks {
+            if is_g_code(tok, 43)
+                || is_g_code(tok, 49)
+                || is_g_code(tok, 80)
+                || is_g_code(tok, 83)
+                || is_g_code(tok, 84)
+                || is_g_code(tok, 74)
+                || *tok == "G53.1"
+                || *tok == "G68.2"
+                || is_g_code(tok, 69)
+            {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: ISO-Befehl '{tok}' im SINUMERIK-840D-Programm unzulaessig (erwartet D1/D0, MCALL, CYCLE83/84, CYCLE800)"
+                    ),
+                );
+            }
+        }
+
+        let has_g90 = toks.iter().any(|t| is_g_code(t, 90));
+        let has_g17 = toks.iter().any(|t| is_g_code(t, 17));
+        let has_g40 = toks.iter().any(|t| is_g_code(t, 40));
+        let has_g54 = toks.iter().any(|t| is_g_code(t, 54));
+        let has_g41_42 = toks.iter().any(|t| is_g_code(t, 41) || is_g_code(t, 42));
+        let has_g00 = toks.iter().any(|t| is_g_code(t, 0));
+        let has_g01_02_03 = toks
+            .iter()
+            .any(|t| is_g_code(t, 1) || is_g_code(t, 2) || is_g_code(t, 3));
+        let has_m06 = toks.iter().any(|t| is_m_code(t, 6));
+        let has_m05 = toks.iter().any(|t| is_m_code(t, 5));
+        let has_m03_04 = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+        let has_m30_02 = toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2));
+        let line_t = toks.iter().find_map(|t| {
+            if let Some(rest) = t.strip_prefix("T=") {
+                if !rest.is_empty() {
+                    return Some((*t).to_string());
+                }
+            }
+            parse_prefixed_u32(t, 'T').map(|n| format!("T{n}"))
+        });
+        let line_d = toks.iter().find_map(|t| parse_prefixed_u32(t, 'D'));
+        let line_s = toks.iter().find_map(|t| parse_prefixed_f64(t, 'S'));
+        let line_f = toks.iter().find_map(|t| parse_prefixed_f64(t, 'F'));
+        let has_z = toks.iter().any(|t| parse_prefixed_f64(t, 'Z').is_some())
+            || upper.contains("SUPA")
+            || upper.contains("G53");
+        let is_cycle800 = upper.contains("CYCLE800(");
+        let is_cycle800_reset = upper.contains("CYCLE800()");
+        let is_mcall_cancel = upper == "MCALL";
+        let is_mcall_start = upper.starts_with("MCALL ") && toks.len() >= 2;
+        let is_cycle_cut = upper.contains("CYCLE81(")
+            || upper.contains("CYCLE82(")
+            || upper.contains("CYCLE83(")
+            || upper.contains("CYCLE84(");
+        let is_cycle84 = upper.contains("CYCLE84(");
+
+        if has_g90 {
+            seen_g90 = true;
+        }
+        if has_g17 {
+            seen_g17 = true;
+        }
+        if has_g40 {
+            seen_g40 = true;
+            cutter_comp_active = false;
+        }
+        if has_g54 {
+            seen_g54 = true;
+        }
+        if has_m05 {
+            spindle_on = false;
+        }
+        if is_mcall_cancel {
+            mcall_active = false;
+            continue;
+        }
+        if is_cycle800_reset {
+            cycle800_active = false;
+            continue;
+        }
+        if is_cycle800 {
+            cycle800_active = true;
+            continue;
+        }
+
+        if !header_checked && (has_m06 || has_g00 || has_g01_02_03 || is_cycle_cut) {
+            header_checked = true;
+            let mut missing = Vec::new();
+            if !seen_g90 {
+                missing.push("G90");
+            }
+            if !seen_g17 {
+                missing.push("G17");
+            }
+            if !seen_g40 {
+                missing.push("G40");
+            }
+            if !seen_g54 {
+                missing.push("G54");
+            }
+            if !missing.is_empty() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Unvollstaendiger Safety-Header vor erstem Werkzeugwechsel/Verfahrsatz — fehlend: {} (Ref: SINUMERIK 840D sl Programming Manual)",
+                        missing.join(", ")
+                    ),
+                );
+            }
+        }
+
+        if let Some(d) = line_d {
+            active_d = if d == 0 { None } else { Some(d) };
+        }
+
+        if has_m06 {
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Spindel laeuft noch vor Werkzeugwechsel M6 (fehlendes M5)"
+                    ),
+                );
+            }
+            if cutter_comp_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Radiuskompensation (G41/G42) vor M6 nicht mit G40 abgebrochen"
+                    ),
+                );
+            }
+            if mcall_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Modaler MCALL-Zyklus vor M6 nicht mit MCALL beendet"
+                    ),
+                );
+            }
+            if cycle800_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Schwenkebene CYCLE800 vor M6 nicht mit CYCLE800() zurueckgesetzt"
+                    ),
+                );
+            }
+            if active_tool.is_some() && !at_safe_retract {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Fehlender sicherer Z-Rueckzug vor Werkzeugwechsel M6"
+                    ),
+                );
+            }
+            let next_t = line_t.or(staged_tool);
+            if next_t.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!("Siemens 840D Zeile {lineno}: M6 ohne gueltiges Werkzeug T..."),
+                );
+            }
+            active_tool = next_t;
+            staged_tool = None;
+            active_d = None;
+            spindle_on = false;
+            at_safe_retract = true;
+            continue;
+        }
+
+        if let Some(t) = line_t {
+            staged_tool = Some(t);
+        }
+        if let Some(s) = line_s {
+            spindle_rpm = s;
+        }
+        if let Some(f) = line_f {
+            modal_feed = f;
+        }
+        if has_m03_04 {
+            spindle_on = true;
+        }
+        if has_g41_42 {
+            cutter_comp_active = true;
+        }
+        if is_mcall_start {
+            mcall_active = true;
+        }
+
+        if has_g00 && has_z {
+            at_safe_retract = true;
+        }
+
+        if has_g01_02_03 || is_cycle_cut {
+            if active_tool.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Schneid-/Zyklussatz ohne vorheriges T... M6"
+                    ),
+                );
+            }
+            if active_d.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Schneidenkorrektur D1 nach T... M6 fehlt vor Schneid-/Zyklussatz"
+                    ),
+                );
+            }
+            if !spindle_on || spindle_rpm <= 0.0 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Spindel (S > 0 + M3/M4) vor Schneid-/Zyklussatz nicht aktiv"
+                    ),
+                );
+            }
+            if !is_cycle84 && modal_feed <= 0.0 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Vorschub (F > 0) vor Schneid-/Bohrsatz nicht aktiv"
+                    ),
+                );
+            }
+            at_safe_retract = false;
+        }
+
+        if has_m30_02 {
+            seen_program_end = true;
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!("Siemens 840D Zeile {lineno}: Spindel vor M30 nicht mit M5 gestoppt"),
+                );
+            }
+            if mcall_active {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Modaler MCALL-Zyklus vor M30 nicht beendet"
+                    ),
+                );
+            }
+            if cycle800_active {
+                push_modal_err(
+                    &mut errors,
+                    format!("Siemens 840D Zeile {lineno}: Schwenkebene CYCLE800 vor M30 nicht mit CYCLE800() zurueckgesetzt"),
+                );
+            }
+            if cutter_comp_active {
+                push_modal_err(
+                    &mut errors,
+                    format!("Siemens 840D Zeile {lineno}: Radiuskompensation vor M30 nicht mit G40 aufgehoben"),
+                );
+            }
+        }
+    }
+
+    if !seen_program_end {
+        push_modal_err(
+            &mut errors,
+            "Siemens 840D: Programmende M30 (oder M02) fehlt".into(),
+        );
+    }
+    errors
+}
+
+fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut seen_begin_pgm = false;
+    let mut seen_blk_01 = false;
+    let mut seen_blk_02 = false;
+    let mut seen_m30 = false;
+    let mut seen_end_pgm = false;
+
+    let mut active_tool: Option<u32> = None;
+    let mut tool_rpm = 0.0_f64;
+    let mut spindle_on = false;
+    let mut radius_comp_active = false;
+    let mut plane_tilted = false;
+    let mut safe_retracted = true;
+    let mut valid_machining_cycl_def = false;
+
+    for (idx, raw) in gcode.lines().enumerate() {
+        let lineno = idx + 1;
+        let code_only = raw.split(';').next().unwrap_or("").trim();
+        if code_only.is_empty() {
+            continue;
+        }
+        // Multi-line CYCL DEF Q-parameter continuation lines
+        if code_only.starts_with('Q') && code_only.contains('=') && !code_only.starts_with("Q ") {
+            continue;
+        }
+        let body = strip_optional_block_prefix(code_only);
+        if body.is_empty() {
+            continue;
+        }
+        let upper = body.to_ascii_uppercase();
+        let toks: Vec<&str> = upper.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+
+        // Reject ISO G-code leaks in Heidenhain Klartext
+        for tok in &toks {
+            if is_g_code(tok, 0)
+                || is_g_code(tok, 1)
+                || is_g_code(tok, 2)
+                || is_g_code(tok, 3)
+                || is_g_code(tok, 43)
+                || is_g_code(tok, 49)
+                || is_g_code(tok, 80)
+                || is_g_code(tok, 81)
+                || is_g_code(tok, 82)
+                || is_g_code(tok, 83)
+                || is_g_code(tok, 84)
+                || is_g_code(tok, 74)
+                || *tok == "G53.1"
+                || *tok == "G68.2"
+                || is_g_code(tok, 69)
+            {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: ISO-G-Code '{tok}' im Klartext-Programm unzulaessig (Ref: HEIDENHAIN TNC 640 User's Manual)"
+                    ),
+                );
+            }
+        }
+
+        if upper.starts_with("BEGIN PGM ") {
+            seen_begin_pgm = true;
+            continue;
+        }
+        if upper.starts_with("END PGM ") || upper == "END PGM" {
+            seen_end_pgm = true;
+            if plane_tilted {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: PLANE SPATIAL vor END PGM nicht mit PLANE RESET zurueckgesetzt"
+                    ),
+                );
+            }
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: Spindel vor END PGM nicht mit M5 gestoppt"
+                    ),
+                );
+            }
+            continue;
+        }
+        if upper.starts_with("BLK FORM 0.1") {
+            seen_blk_01 = true;
+            continue;
+        }
+        if upper.starts_with("BLK FORM 0.2") {
+            seen_blk_02 = true;
+            continue;
+        }
+
+        if upper.starts_with("PLANE RESET") {
+            plane_tilted = false;
+            continue;
+        }
+        if upper.starts_with("PLANE ") {
+            plane_tilted = true;
+            continue;
+        }
+        if upper.starts_with("CYCL DEF ") {
+            // CYCL DEF 7.x is datum shift (coordinate transform), not a machining cycle!
+            let cyc_num = toks.get(2).copied().unwrap_or("");
+            if !cyc_num.starts_with("7.") && cyc_num != "7" {
+                valid_machining_cycl_def = true;
+            }
+            continue;
+        }
+        if upper.starts_with("M140") && upper.contains("MB") && upper.contains("MAX") {
+            safe_retracted = true;
+            continue;
+        }
+
+        if upper.starts_with("TOOL CALL") {
+            if !seen_begin_pgm || !seen_blk_01 || !seen_blk_02 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: BEGIN PGM / BLK FORM 0.1 / 0.2 muss vor TOOL CALL stehen"
+                    ),
+                );
+            }
+            if active_tool.is_some() {
+                if spindle_on {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Spindel laeuft noch vor weiterem TOOL CALL (fehlendes M5)"
+                        ),
+                    );
+                }
+                if radius_comp_active {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Radiuskorrektur (RL/RR) vor weiterem TOOL CALL nicht mit R0 aufgehoben"
+                        ),
+                    );
+                }
+                if plane_tilted {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Geschwenkte Ebene vor weiterem TOOL CALL nicht mit PLANE RESET zurueckgesetzt"
+                        ),
+                    );
+                }
+                if !safe_retracted {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Fehlender sicherer Rueckzug (L Z... R0 FMAX M91 oder M140 MB MAX) vor weiterem TOOL CALL"
+                        ),
+                    );
+                }
+            }
+            let tool_num = toks.get(2).and_then(|t| t.parse::<u32>().ok());
+            let s_val = toks.iter().find_map(|t| parse_prefixed_f64(t, 'S'));
+            if tool_num.is_none() {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: TOOL CALL ohne gueltige Werkzeugnummer"
+                    ),
+                );
+            }
+            if s_val.is_none_or(|s| s <= 0.0) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: TOOL CALL ohne gueltige Drehzahl S > 0"
+                    ),
+                );
+            }
+            active_tool = tool_num;
+            tool_rpm = s_val.unwrap_or(0.0);
+            spindle_on = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+            valid_machining_cycl_def = false;
+            safe_retracted = true;
+            continue;
+        }
+
+        if toks.iter().any(|t| is_m_code(t, 5)) {
+            spindle_on = false;
+        }
+        if toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4)) {
+            spindle_on = true;
+        }
+        if toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2)) {
+            seen_m30 = true;
+            if plane_tilted {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: PLANE SPATIAL vor M30 nicht mit PLANE RESET zurueckgesetzt"
+                    ),
+                );
+            }
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!("Heidenhain TNC Zeile {lineno}: Spindel vor M30 nicht mit M5 gestoppt"),
+                );
+            }
+            if radius_comp_active {
+                push_modal_err(
+                    &mut errors,
+                    format!("Heidenhain TNC Zeile {lineno}: Radiuskorrektur (RL/RR) vor M30 nicht mit R0 aufgehoben"),
+                );
+            }
+        }
+
+        if upper.starts_with("CYCL CALL") {
+            if active_tool.is_none() || tool_rpm <= 0.0 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: CYCL CALL ohne aktiven TOOL CALL n Z S > 0"
+                    ),
+                );
+            }
+            if !spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!("Heidenhain TNC Zeile {lineno}: CYCL CALL ohne aktive Spindel (M3/M4)"),
+                );
+            }
+            if !valid_machining_cycl_def {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: CYCL CALL ohne vorherige gueltige Bearbeitungs-CYCL DEF"
+                    ),
+                );
+            }
+            safe_retracted = false;
+            continue;
+        }
+
+        if toks.first().copied() == Some("L") {
+            if toks.contains(&"RL") || toks.contains(&"RR") {
+                radius_comp_active = true;
+            }
+            if toks.contains(&"R0") {
+                radius_comp_active = false;
+            }
+            let has_m91 = toks.iter().any(|t| is_m_code(t, 91));
+            let has_m99 = toks.iter().any(|t| is_m_code(t, 99));
+            let has_fmax = toks.contains(&"FMAX");
+            let has_z = toks.iter().any(|t| parse_prefixed_f64(t, 'Z').is_some());
+            let numeric_feed = toks.iter().find_map(|t| {
+                if *t == "FMAX" {
+                    None
+                } else {
+                    parse_prefixed_f64(t, 'F')
+                }
+            });
+
+            if has_m91 && has_z && toks.contains(&"R0") && has_fmax {
+                safe_retracted = true;
+            }
+
+            if has_m99 {
+                if active_tool.is_none() || tool_rpm <= 0.0 {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Zyklusaufruf M99 ohne aktiven TOOL CALL n Z S > 0"
+                        ),
+                    );
+                }
+                if !spindle_on {
+                    push_modal_err(
+                        &mut errors,
+                        format!("Heidenhain TNC Zeile {lineno}: Zyklusaufruf M99 ohne aktive Spindel (M3/M4)"),
+                    );
+                }
+                if !valid_machining_cycl_def {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Zyklusaufruf M99 ohne vorherige gueltige Bearbeitungs-CYCL DEF"
+                        ),
+                    );
+                }
+                safe_retracted = false;
+            } else if let Some(f) = numeric_feed {
+                if f <= 0.0 {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Ungueltiger Vorschub F={f:.3} <= 0"
+                        ),
+                    );
+                }
+                if active_tool.is_none() || tool_rpm <= 0.0 {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Vorschubsatz L ... F... ohne aktiven TOOL CALL n Z S > 0"
+                        ),
+                    );
+                }
+                if !spindle_on {
+                    push_modal_err(
+                        &mut errors,
+                        format!(
+                            "Heidenhain TNC Zeile {lineno}: Vorschubsatz L ... F... ohne aktive Spindel (M3/M4)"
+                        ),
+                    );
+                }
+                safe_retracted = false;
+            }
+        }
+    }
+
+    if !seen_begin_pgm {
+        push_modal_err(&mut errors, "Heidenhain TNC: BEGIN PGM ... MM fehlt".into());
+    }
+    if !seen_blk_01 || !seen_blk_02 {
+        push_modal_err(
+            &mut errors,
+            "Heidenhain TNC: BLK FORM 0.1 oder BLK FORM 0.2 fehlt".into(),
+        );
+    }
+    if !seen_m30 {
+        push_modal_err(&mut errors, "Heidenhain TNC: Programmende M30 fehlt".into());
+    }
+    if !seen_end_pgm {
+        push_modal_err(&mut errors, "Heidenhain TNC: END PGM fehlt".into());
+    }
+    errors
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -865,6 +2231,405 @@ pub struct CamResult {
     pub stock_max: [f64; 3],
     pub post_processor: PostProcessor,
     pub safety: CamSafetyReport,
+    #[serde(default)]
+    pub build_identity: Option<CamBuildIdentity>,
+    #[serde(default)]
+    pub unremoved_stock_violations: Vec<String>,
+    #[serde(default)]
+    pub controller_modal_errors: Vec<String>,
+    #[serde(default)]
+    pub export_safety: CamExportSafetyVerdict,
+}
+
+impl CamResult {
+    /// Returns exportable G-code ONLY if live fail-closed export safety verification passes.
+    pub fn exportable_gcode(
+        &self,
+        expected_identity: Option<&CamBuildIdentity>,
+    ) -> Result<&str, CamExportSafetyVerdict> {
+        let verdict = validate_cam_export_safety(self, expected_identity);
+        if verdict.is_safe_to_export() {
+            Ok(&self.gcode)
+        } else {
+            Err(verdict)
+        }
+    }
+}
+
+/// Marks a CAM result as cancelled so every downstream export gate blocks it fail-closed.
+pub fn mark_cam_result_cancelled(res: &mut CamResult, reason: impl Into<String>) {
+    let msg = reason.into();
+    let reason_line = if msg.trim().is_empty() {
+        "CAM-Generierung wurde abgebrochen — NC-Export blockiert.".to_string()
+    } else {
+        msg
+    };
+    res.safety.envelope_checks_passed = false;
+    res.export_safety = CamExportSafetyVerdict {
+        export_allowed: false,
+        status: CamExportStatus::BlockedCancelled,
+        blocking_reasons: vec![reason_line],
+        disclaimer: res.safety.disclaimer.clone(),
+    };
+}
+
+/// Live fail-closed export safety gate shared across Core, Web, CLI/Agent, and Desktop.
+///
+/// Re-evaluates EVERY safety category directly from `res` (never blindly trusting a cached
+/// `export_allowed = true` flag) and verifies build-identity binding when `expected_identity`
+/// is supplied.
+pub fn validate_cam_export_safety(
+    res: &CamResult,
+    expected_identity: Option<&CamBuildIdentity>,
+) -> CamExportSafetyVerdict {
+    let mut blocking_reasons: Vec<String> = Vec::new();
+    let mut seen_reasons: HashSet<String> = HashSet::new();
+    let mut push_reason = |msg: String| {
+        if seen_reasons.insert(msg.clone()) {
+            blocking_reasons.push(msg);
+        }
+    };
+
+    let mut has_cancelled = false;
+    let mut has_stale = false;
+    let mut has_collision = false;
+    let mut has_unremoved_stock = false;
+    let mut has_controller_modal = false;
+    let mut has_travel_or_syntax = false;
+    let mut has_missing_gcode = false;
+
+    if res.export_safety.status == CamExportStatus::BlockedCancelled {
+        has_cancelled = true;
+        if res.export_safety.blocking_reasons.is_empty() {
+            push_reason("CAM-Berechnung wurde abgebrochen — NC-Export blockiert.".into());
+        } else {
+            for r in &res.export_safety.blocking_reasons {
+                push_reason(r.clone());
+            }
+        }
+    }
+
+    if let Some(expected) = expected_identity {
+        if expected.geometry_brep_sha256.trim().is_empty()
+            || expected.cam_config_sha256.trim().is_empty()
+        {
+            has_stale = true;
+            push_reason(
+                "Erwartete CAM-Build-Identitaet ist unvollstaendig (leerer SHA-256-Digest).".into(),
+            );
+        } else {
+            match &res.build_identity {
+                None => {
+                    has_stale = true;
+                    push_reason(
+                        "CAM-Ergebnis besitzt keine Build-Identitaet (veraltet oder ungebunden)."
+                            .into(),
+                    );
+                }
+                Some(actual) => {
+                    if actual.doc_name != expected.doc_name {
+                        has_stale = true;
+                        push_reason(format!(
+                            "CAM-Dokumentname veraltet: '{}' != '{}'",
+                            actual.doc_name, expected.doc_name
+                        ));
+                    }
+                    if actual.geometry_brep_sha256 != expected.geometry_brep_sha256 {
+                        has_stale = true;
+                        push_reason(
+                            "CAM-Geometrie-Identitaet (B-Rep SHA-256) stimmt nicht mit dem aktuellen Modell ueberein."
+                                .into(),
+                        );
+                    }
+                    if actual.cam_config_sha256 != expected.cam_config_sha256 {
+                        has_stale = true;
+                        push_reason(
+                            "CAM-Setup/Konfiguration (SHA-256) wurde seit der letzten Berechnung geaendert."
+                                .into(),
+                        );
+                    }
+                    if actual.doc_revision != expected.doc_revision {
+                        has_stale = true;
+                        push_reason(format!(
+                            "CAM-Dokumentrevision veraltet (CAM Rev {} != aktuell Rev {}).",
+                            actual.doc_revision, expected.doc_revision
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for r in &res.safety.rapid_collisions {
+        has_collision = true;
+        push_reason(format!("Eilgang-Kollision: {r}"));
+    }
+    for r in &res.safety.holder_collisions {
+        has_collision = true;
+        push_reason(format!("Werkzeughalter-Kollision: {r}"));
+    }
+    for r in &res.safety.fixture_collisions {
+        has_collision = true;
+        push_reason(format!("Spannmittel-Kollision: {r}"));
+    }
+    for r in &res.safety.gouge_warnings {
+        has_collision = true;
+        push_reason(format!("Bauteil-Gouge: {r}"));
+    }
+    if let Some(ref tri) = res.safety.tridexel_verification {
+        if !tri.safe_for_simulation
+            || tri.rapid_stock_collisions > 0
+            || tri.holder_shank_collisions > 0
+            || tri.finish_part_gouges > 0
+        {
+            has_collision = true;
+            push_reason(format!(
+                "Tri-Dexel-Pruefung blockiert: rapid_collisions={}, holder_shank_collisions={}, finish_part_gouges={}, max_gouge={:.2} mm",
+                tri.rapid_stock_collisions,
+                tri.holder_shank_collisions,
+                tri.finish_part_gouges,
+                tri.max_gouge_depth_mm
+            ));
+        }
+    }
+
+    for r in res
+        .unremoved_stock_violations
+        .iter()
+        .chain(res.safety.unremoved_stock_violations.iter())
+    {
+        has_unremoved_stock = true;
+        push_reason(r.clone());
+    }
+
+    for r in res
+        .controller_modal_errors
+        .iter()
+        .chain(res.safety.controller_modal_errors.iter())
+    {
+        has_controller_modal = true;
+        push_reason(r.clone());
+    }
+    if !res.gcode.trim().is_empty() {
+        for r in validate_controller_modal_states(&res.gcode, res.post_processor) {
+            has_controller_modal = true;
+            push_reason(r);
+        }
+        for r in validate_postprocessor_output(&res.gcode, res.post_processor) {
+            has_travel_or_syntax = true;
+            push_reason(r);
+        }
+        let rtcp_ctrl = match res.post_processor {
+            PostProcessor::IsoFanuc => RtcpController::FanucG434,
+            PostProcessor::Siemens840D => RtcpController::SiemensTraori,
+            PostProcessor::HeidenhainTnc => RtcpController::HeidenhainM128,
+        };
+        if let Err(errs) = verify_nc_program_syntax(&res.gcode, rtcp_ctrl) {
+            has_travel_or_syntax = true;
+            for e in errs {
+                push_reason(e);
+            }
+        }
+    } else {
+        has_missing_gcode = true;
+        push_reason("Kein exportierbares NC-Programm vorhanden (leerer G-Code).".into());
+    }
+
+    for r in &res.safety.travel_violations {
+        has_travel_or_syntax = true;
+        push_reason(r.clone());
+    }
+    for r in &res.safety.postprocessor_warnings {
+        has_travel_or_syntax = true;
+        push_reason(r.clone());
+    }
+    for r in &res.safety.nc_syntax_errors {
+        has_travel_or_syntax = true;
+        push_reason(r.clone());
+    }
+    if let Some(ref kin) = res.safety.kinematics_5axis {
+        if !kin.passed || !kin.travel_violations.is_empty() {
+            has_travel_or_syntax = true;
+            if kin.travel_violations.is_empty() {
+                push_reason(
+                    "5-Achs-Kinematikpruefung nicht bestanden — NC-Export blockiert.".into(),
+                );
+            } else {
+                for v in &kin.travel_violations {
+                    push_reason(format!("5-Achs-Kinematik: {v}"));
+                }
+            }
+        }
+    }
+    if !res.safety.envelope_checks_passed
+        && !has_collision
+        && !has_unremoved_stock
+        && !has_controller_modal
+        && !has_travel_or_syntax
+        && !has_cancelled
+        && !has_stale
+    {
+        has_travel_or_syntax = true;
+        push_reason(
+            "CAM-Sicherheitsvorpruefung nicht bestanden (envelope_checks_passed=false).".into(),
+        );
+    }
+
+    let status = if has_cancelled {
+        CamExportStatus::BlockedCancelled
+    } else if has_stale {
+        CamExportStatus::BlockedStaleOrMissing
+    } else if has_collision {
+        CamExportStatus::BlockedCollision
+    } else if has_unremoved_stock {
+        CamExportStatus::BlockedUnremovedStock
+    } else if has_controller_modal {
+        CamExportStatus::BlockedControllerModal
+    } else if has_travel_or_syntax {
+        CamExportStatus::BlockedTravelOrSyntax
+    } else if has_missing_gcode {
+        CamExportStatus::BlockedStaleOrMissing
+    } else if !blocking_reasons.is_empty() {
+        CamExportStatus::BlockedTravelOrSyntax
+    } else {
+        CamExportStatus::SafeDraftExportable
+    };
+
+    let export_allowed =
+        status == CamExportStatus::SafeDraftExportable && blocking_reasons.is_empty();
+    CamExportSafetyVerdict {
+        export_allowed,
+        status,
+        blocking_reasons,
+        disclaimer: if res.safety.disclaimer.trim().is_empty() {
+            CAM_DRAFT_DISCLAIMER.to_string()
+        } else {
+            res.safety.disclaimer.clone()
+        },
+    }
+}
+
+/// Atomically writes verified NC G-code to `path` ONLY when [`validate_cam_export_safety`]
+/// allows export.
+///
+/// Fail-closed guarantees:
+/// - If `export_allowed == false`, writes **0 bytes** and leaves any existing file at `path`
+///   100 % untouched (zero open/truncate/create syscalls on `path`).
+/// - Rejects symlink targets and directory targets.
+/// - Writes via an exclusive sibling temp file (`write_all` + `flush` + `sync_all`) followed
+///   by atomic `rename`, cleaning up the temp file on any I/O failure.
+pub fn write_verified_cam_gcode_file(
+    path: &Path,
+    res: &CamResult,
+    expected_identity: Option<&CamBuildIdentity>,
+) -> Result<usize, String> {
+    let verdict = validate_cam_export_safety(res, expected_identity);
+    if !verdict.is_safe_to_export() {
+        return Err(format!(
+            "CAM NC-Export blockiert ({:?}): {}",
+            verdict.status,
+            verdict.blocking_reasons.join("; ")
+        ));
+    }
+    if path.as_os_str().is_empty() {
+        return Err("Ungueltiger leerer Zielpfad fuer NC-Export".into());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "NC-Export auf Symlink-Ziel '{}' ist aus Sicherheitsgruenden blockiert",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "NC-Export-Ziel '{}' ist ein Verzeichnis",
+                path.display()
+            ));
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Zielverzeichnis '{}' konnte nicht angelegt werden: {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let file_stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hainbuch_cnc");
+    let pid = std::process::id();
+    let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = CAM_ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_stem}.cam_tmp_{pid}_{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Konnte temporaere NC-Exportdatei in '{}' nicht anlegen: {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    let Some((tmp_path, mut tmp_file)) = created else {
+        return Err("Konnte keine eindeutige temporaere NC-Exportdatei anlegen".into());
+    };
+
+    let bytes = res.gcode.as_bytes();
+    let write_res: Result<(), String> = (|| {
+        tmp_file
+            .write_all(bytes)
+            .map_err(|e| format!("Fehler beim Schreiben der NC-Datei: {e}"))?;
+        tmp_file
+            .flush()
+            .map_err(|e| format!("Fehler beim Flushen der NC-Datei: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Fehler beim Synchronisieren der NC-Datei: {e}"))?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "NC-Export auf Symlink-Ziel '{}' ist aus Sicherheitsgruenden blockiert",
+                path.display()
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Atomares Umbenennen der NC-Datei nach '{}' fehlgeschlagen: {e}",
+            path.display()
+        ));
+    }
+    Ok(bytes.len())
 }
 
 /// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz),
@@ -1499,6 +3264,133 @@ fn tapping_vc_for_material(mat: MaterialKind) -> f64 {
     }
 }
 
+/// Generates an offline CAM toolpath & NC draft bound to a deterministic [`CamBuildIdentity`]
+/// (including optional OCCT B-Rep SHA-256 and document revision) and full fail-closed
+/// [`CamExportSafetyVerdict`].
+pub fn generate_cam_program_with_identity(
+    part_doc: &PartDocument,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mp: &MassProperties,
+    config: &CamConfig,
+    doc_revision: u64,
+) -> CamResult {
+    let mut res = generate_cam_program(part_doc, mesh, mp, config);
+    let identity = compute_cam_build_identity(part_doc, solid, mesh, mp, config, doc_revision);
+    res.build_identity = Some(identity.clone());
+    res.export_safety = validate_cam_export_safety(&res, Some(&identity));
+    res
+}
+
+/// Builds a fast triangle-rasterized `GX x GZ` top-surface height map of `mesh` and dilates it
+/// by `r_clear` to compute a guaranteed gouge-free minimum Z-floor for 2.5D stepped terrace roughing.
+fn build_terrace_safe_floor_grid(
+    mesh: &RenderMesh,
+    mp: &MassProperties,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    r_clear: f64,
+    gx: usize,
+    gz: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let span_x = (stock_max[0] - stock_min[0]).max(1.0);
+    let span_z = (stock_max[2] - stock_min[2]).max(1.0);
+    let dx = span_x / gx as f64;
+    let dz = span_z / gz as f64;
+    let mut raw_top = vec![mp.bbox_min[1]; gx * gz];
+
+    let pos = &mesh.positions;
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+            continue;
+        }
+        let a = [pos[ia][0] as f64, pos[ia][1] as f64, pos[ia][2] as f64];
+        let b = [pos[ib][0] as f64, pos[ib][1] as f64, pos[ib][2] as f64];
+        let c = [pos[ic][0] as f64, pos[ic][1] as f64, pos[ic][2] as f64];
+
+        // Stamp vertices conservatively so narrow edges/bosses never slip between cell centers
+        for v in [a, b, c] {
+            let ix = (((v[0] - stock_min[0]) / dx).floor() as isize).clamp(0, (gx - 1) as isize)
+                as usize;
+            let iz = (((v[2] - stock_min[2]) / dz).floor() as isize).clamp(0, (gz - 1) as isize)
+                as usize;
+            let cell = &mut raw_top[ix * gz + iz];
+            if v[1] > *cell {
+                *cell = v[1];
+            }
+        }
+
+        let tmin_x = a[0].min(b[0]).min(c[0]);
+        let tmax_x = a[0].max(b[0]).max(c[0]);
+        let tmin_z = a[2].min(b[2]).min(c[2]);
+        let tmax_z = a[2].max(b[2]).max(c[2]);
+        let tri_max_y = a[1].max(b[1]).max(c[1]);
+        let det = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2]);
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let ix0 =
+            (((tmin_x - stock_min[0]) / dx).floor() as isize).clamp(0, (gx - 1) as isize) as usize;
+        let ix1 =
+            (((tmax_x - stock_min[0]) / dx).ceil() as isize).clamp(0, (gx - 1) as isize) as usize;
+        let iz0 =
+            (((tmin_z - stock_min[2]) / dz).floor() as isize).clamp(0, (gz - 1) as isize) as usize;
+        let iz1 =
+            (((tmax_z - stock_min[2]) / dz).ceil() as isize).clamp(0, (gz - 1) as isize) as usize;
+        for ix in ix0..=ix1 {
+            let rx = stock_min[0] + (ix as f64 + 0.5) * dx;
+            for iz in iz0..=iz1 {
+                let cell = &mut raw_top[ix * gz + iz];
+                if tri_max_y <= *cell {
+                    continue;
+                }
+                let rz = stock_min[2] + (iz as f64 + 0.5) * dz;
+                let u = ((rx - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (rz - a[2])) * inv;
+                let v = ((b[0] - a[0]) * (rz - a[2]) - (rx - a[0]) * (b[2] - a[2])) * inv;
+                let w = 1.0 - u - v;
+                if u >= -1e-5 && v >= -1e-5 && w >= -1e-5 {
+                    let y = w * a[1] + u * b[1] + v * c[1];
+                    if y > *cell {
+                        *cell = y;
+                    }
+                }
+            }
+        }
+    }
+
+    let r_dilate = r_clear + 0.25 * dx.max(dz);
+    let r2 = r_dilate * r_dilate;
+    let rad_ix = (r_dilate / dx).ceil() as isize;
+    let rad_iz = (r_dilate / dz).ceil() as isize;
+    let mut safe_floor = vec![mp.bbox_min[1]; gx * gz];
+    for ix in 0..gx {
+        let lo_x = (ix as isize - rad_ix).max(0) as usize;
+        let hi_x = (ix as isize + rad_ix).min((gx - 1) as isize) as usize;
+        for iz in 0..gz {
+            let lo_z = (iz as isize - rad_iz).max(0) as usize;
+            let hi_z = (iz as isize + rad_iz).min((gz - 1) as isize) as usize;
+            let mut max_h = mp.bbox_min[1];
+            for nx in lo_x..=hi_x {
+                let ddx = (nx as f64 - ix as f64) * dx;
+                let ddx2 = ddx * ddx;
+                for nz in lo_z..=hi_z {
+                    let ddz = (nz as f64 - iz as f64) * dz;
+                    if ddx2 + ddz * ddz <= r2 {
+                        let h = raw_top[nx * gz + nz];
+                        if h > max_h {
+                            max_h = h;
+                        }
+                    }
+                }
+            }
+            safe_floor[ix * gz + iz] = max_h;
+        }
+    }
+    (raw_top, safe_floor)
+}
+
 pub fn generate_cam_program(
     part_doc: &PartDocument,
     mesh: &RenderMesh,
@@ -1553,6 +3445,7 @@ pub fn generate_cam_program(
         seg_tool_nums: Vec<u32>,
         seg_axes_mc: Vec<[f64; 3]>,
         active_tool_num: u32,
+        tool_loaded: bool,
         active_axis_mc: [f64; 3],
         cur_cad: [f64; 3],
         cut_len: f64,
@@ -1569,6 +3462,37 @@ pub fn generate_cam_program(
             });
             self.seg_tool_nums.push(self.active_tool_num);
             self.seg_axes_mc.push(self.active_axis_mc);
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn begin_tool_op(
+            &mut self,
+            tool_num: u32,
+            rpm: u32,
+            spindle_dir: &str,
+            safe_y: f64,
+            coolant_on: bool,
+            comment: &str,
+            op_idx: u8,
+        ) {
+            if self.tool_loaded {
+                if (self.cur_cad[1] - safe_y).abs() > 1e-4 {
+                    self.retract(safe_y, 1000.0, op_idx);
+                } else {
+                    let _ = writeln!(self.gcode, "G00 Z{:.3}", safe_y);
+                }
+                let _ = writeln!(self.gcode, "M09");
+                let _ = writeln!(self.gcode, "M05");
+                let _ = writeln!(self.gcode, "G80 G40 G49");
+            }
+            self.active_tool_num = tool_num;
+            self.tool_loaded = true;
+            let _ = writeln!(self.gcode, "\n({comment})");
+            let _ = writeln!(self.gcode, "T{:02} M06", tool_num);
+            let _ = writeln!(self.gcode, "G43 H{:02} Z{:.3}", tool_num, safe_y);
+            let _ = writeln!(self.gcode, "S{} {}", rpm, spindle_dir);
+            if coolant_on {
+                let _ = writeln!(self.gcode, "M08");
+            }
         }
         fn move_to(&mut self, to_cad: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
             let d = ((to_cad[0] - self.cur_cad[0]).powi(2)
@@ -1664,6 +3588,7 @@ pub fn generate_cam_program(
         seg_tool_nums: Vec::new(),
         seg_axes_mc: Vec::new(),
         active_tool_num: 1,
+        tool_loaded: false,
         active_axis_mc: [0.0, 0.0, 1.0],
         cur_cad: [stock_min[0], safe_y, stock_min[2]],
         cut_len: 0.0,
@@ -1692,46 +3617,62 @@ pub fn generate_cam_program(
     );
     let _ = writeln!(em.gcode, "G90 G17 G40 G49 G80 G21 G54");
 
-    // OP 1: 2.5D Planfräsen (Facing)
+    // OP 1: 2.5D Planfräsen (Facing — multi-pass stepdown whenever top stock allowance > stepdown_mm)
     if config.enable_facing && mp.volume_mm3 > 1.0 {
         let t1 = &tools[0];
-        em.active_tool_num = t1.number;
-        let _ = writeln!(em.gcode, "\n(OP1: 2.5D PLANFRAESEN - {})", t1.name);
-        let _ = writeln!(em.gcode, "T{:02} M06", t1.number);
-        let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t1.number, safe_y);
-        let _ = writeln!(em.gcode, "S{} M03", t1.rpm);
-        let _ = writeln!(em.gcode, "M08");
+        em.begin_tool_op(
+            t1.number,
+            t1.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!("OP1: 2.5D PLANFRAESEN - {}", t1.name),
+            1,
+        );
 
         let step = (t1.diameter_mm * config.stepover_ratio.clamp(0.2, 0.85)).max(8.0);
         let over = t1.diameter_mm * 0.55;
-        let z_y = mp.bbox_max[1];
-        let mut z = stock_min[2];
-        let mut dir = 1.0;
+        let face_stepdown = config
+            .stepdown_mm
+            .clamp(1.0, (t1.flute_length_mm * 0.6).max(2.0));
         let x0 = stock_min[0] - over;
         let x1 = stock_max[0] + over;
-        em.move_to([x0, safe_y, z], true, t1.feed_mm_min, 1);
-        em.move_to([x0, z_y, z], false, t1.feed_mm_min * 0.6, 1);
+        let mut z_y = (stock_max[1] - face_stepdown).max(mp.bbox_max[1]);
         loop {
-            let x_end = if dir > 0.0 { x1 } else { x0 };
-            em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
-            dir = -dir;
-            if z >= stock_max[2] - 1e-6 {
+            let mut z = stock_min[2];
+            let mut dir = 1.0;
+            em.move_to([x0, safe_y, z], true, t1.feed_mm_min, 1);
+            em.move_to([x0, z_y, z], false, t1.feed_mm_min * 0.6, 1);
+            loop {
+                let x_end = if dir > 0.0 { x1 } else { x0 };
+                em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
+                dir = -dir;
+                if z >= stock_max[2] - 1e-6 {
+                    break;
+                }
+                z = (z + step).min(stock_max[2]);
+                em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
+            }
+            em.retract(safe_y, t1.feed_mm_min, 1);
+            if z_y <= mp.bbox_max[1] + 1e-4 {
                 break;
             }
-            z = (z + step).min(stock_max[2]);
-            em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
+            z_y = (z_y - face_stepdown).max(mp.bbox_max[1]);
         }
-        em.retract(safe_y, t1.feed_mm_min, 1);
     }
 
-    // OP 2: 2.5D Kontur-Schruppen
+    // OP 2: 2.5D Kontur- & Ebenen-Schruppen (outer perimeter + multi-level stepped terrace roughing)
     if config.enable_contour_25d && mp.volume_mm3 > 1.0 {
         let t2 = &tools[1];
-        em.active_tool_num = t2.number;
-        let _ = writeln!(em.gcode, "\n(OP2: 2.5D KONTUR-SCHRUPPEN - {})", t2.name);
-        let _ = writeln!(em.gcode, "T{:02} M06", t2.number);
-        let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t2.number, safe_y);
-        let _ = writeln!(em.gcode, "S{} M03", t2.rpm);
+        em.begin_tool_op(
+            t2.number,
+            t2.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!("OP2: 2.5D KONTUR-SCHRUPPEN - {}", t2.name),
+            2,
+        );
 
         let r = t2.diameter_mm * 0.5 + 0.4;
         let x_lo = mp.bbox_min[0] - r;
@@ -1755,6 +3696,94 @@ pub fn generate_cam_program(
                 break;
             }
             y = (y - stepdown).max(mp.bbox_min[1]);
+        }
+
+        // Stepped terrace / shoulder Z-level roughing (clears stock above lower flange shelves &
+        // sloped chamfers in safe `stepdown` layers BEFORE drilling and 3-axis ball-mill finishing).
+        if !mesh.positions.is_empty() && (mp.bbox_max[1] - mp.bbox_min[1]) > 1.5 {
+            const GX: usize = 96;
+            const GZ: usize = 96;
+            let (raw_top, safe_floor) = build_terrace_safe_floor_grid(
+                mesh,
+                mp,
+                stock_min,
+                stock_max,
+                t2.diameter_mm * 0.5 + 0.25,
+                GX,
+                GZ,
+            );
+            let mut min_terrace_y = mp.bbox_max[1];
+            let mut has_terraces = false;
+            for idx_cell in 0..(GX * GZ) {
+                if raw_top[idx_cell] > mp.bbox_min[1] + 0.5
+                    && safe_floor[idx_cell] < mp.bbox_max[1] - 1.0
+                {
+                    has_terraces = true;
+                    if safe_floor[idx_cell] < min_terrace_y {
+                        min_terrace_y = safe_floor[idx_cell];
+                    }
+                }
+            }
+            if has_terraces {
+                let target_floor_y = (min_terrace_y + 0.5).min(mp.bbox_max[1] - 0.5);
+                let span_x = (stock_max[0] - stock_min[0]).max(1.0);
+                let span_z = (stock_max[2] - stock_min[2]).max(1.0);
+                let gdx = span_x / GX as f64;
+                let gdz = span_z / GZ as f64;
+                let row_step_cells =
+                    (((t2.diameter_mm * config.stepover_ratio.clamp(0.25, 0.65)).max(3.0) / gdz)
+                        .floor() as usize)
+                        .max(1);
+                let mut z_rows: Vec<usize> = (0..GZ).step_by(row_step_cells).collect();
+                if z_rows.last().copied() != Some(GZ - 1) {
+                    z_rows.push(GZ - 1);
+                }
+                let mut z_levels = Vec::new();
+                let mut lvl = (mp.bbox_max[1] - stepdown).max(target_floor_y);
+                loop {
+                    z_levels.push(lvl);
+                    if lvl <= target_floor_y + 0.05 {
+                        break;
+                    }
+                    lvl = (lvl - stepdown).max(target_floor_y);
+                }
+                for y_lvl in z_levels {
+                    for (r_idx, &iz) in z_rows.iter().enumerate() {
+                        let cz = stock_min[2] + (iz as f64 + 0.5) * gdz;
+                        let rev = r_idx % 2 == 1;
+                        let mut runs: Vec<(usize, usize)> = Vec::new();
+                        let mut run_start: Option<usize> = None;
+                        for ix in 0..GX {
+                            let sf = safe_floor[ix * GZ + iz];
+                            let clear = sf <= y_lvl - 0.35;
+                            if clear {
+                                if run_start.is_none() {
+                                    run_start = Some(ix);
+                                }
+                            } else if let Some(s) = run_start.take() {
+                                runs.push((s, ix - 1));
+                            }
+                        }
+                        if let Some(s) = run_start {
+                            runs.push((s, GX - 1));
+                        }
+                        if rev {
+                            runs.reverse();
+                        }
+                        for (ix_a, ix_b) in runs {
+                            let (i_start, i_end) = if rev { (ix_b, ix_a) } else { (ix_a, ix_b) };
+                            let x_start = stock_min[0] + (i_start as f64 + 0.5) * gdx;
+                            let x_end = stock_min[0] + (i_end as f64 + 0.5) * gdx;
+                            em.move_to([x_start, safe_y, cz], true, t2.feed_mm_min, 2);
+                            em.move_to([x_start, y_lvl, cz], false, t2.feed_mm_min * 0.5, 2);
+                            if (x_end - x_start).abs() > 1e-3 {
+                                em.move_to([x_end, y_lvl, cz], false, t2.feed_mm_min, 2);
+                            }
+                            em.retract(safe_y, t2.feed_mm_min, 2);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1839,18 +3868,22 @@ pub fn generate_cam_program(
             safe_z_mm: safe_y,
         };
         if let Ok(rough_moves) = generate_adaptive_trochoidal_pocket(&clear_params) {
-            em.active_tool_num = t_rough.number;
-            let _ = writeln!(
-                em.gcode,
-                "\n(OP2B: ADAPTIVES TROCHOIDAL-TASCHENFRAESEN - {})",
-                t_rough.name
+            em.begin_tool_op(
+                t_rough.number,
+                t_rough.rpm,
+                "M03",
+                safe_y,
+                true,
+                &format!(
+                    "OP2B: ADAPTIVES TROCHOIDAL-TASCHENFRAESEN - {}",
+                    t_rough.name
+                ),
+                2,
             );
-            let _ = writeln!(em.gcode, "T{:02} M06", t_rough.number);
-            let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t_rough.number, safe_y);
-            let _ = writeln!(em.gcode, "S{} M03", t_rough.rpm);
             for mv in &rough_moves {
                 em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
             }
+            em.retract(safe_y, t_rough.feed_mm_min, 2);
             let mut rest_moves_opt = None;
             let pocket_depth = (z_top - z_bot).max(0.0);
             if t_fin.diameter_mm < t_rough.diameter_mm - 0.5
@@ -1876,18 +3909,19 @@ pub fn generate_cam_program(
                     }
                 }
                 if !rest_moves.is_empty() {
-                    em.active_tool_num = t_fin.number;
-                    let _ = writeln!(
-                        em.gcode,
-                        "\n(OP2C: ECKEN-RESTMATERIALFRAESEN - {})",
-                        t_fin.name
+                    em.begin_tool_op(
+                        t_fin.number,
+                        t_fin.rpm,
+                        "M03",
+                        safe_y,
+                        true,
+                        &format!("OP2C: ECKEN-RESTMATERIALFRAESEN - {}", t_fin.name),
+                        2,
                     );
-                    let _ = writeln!(em.gcode, "T{:02} M06", t_fin.number);
-                    let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t_fin.number, safe_y);
-                    let _ = writeln!(em.gcode, "S{} M03", t_fin.rpm);
                     for mv in &rest_moves {
                         em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
                     }
+                    em.retract(safe_y, t_fin.feed_mm_min, 2);
                     rest_moves_opt = Some(rest_moves);
                 }
             }
@@ -2037,17 +4071,20 @@ pub fn generate_cam_program(
                 tools.push(extra.clone());
                 extra
             };
-            let _ = writeln!(
-                em.gcode,
-                "\n(OP3: BOHRZYKLUS G83 - {} STANDARD-BOHRUNGEN D{:.1} MIT {})",
-                grp.len(),
-                d,
-                tool.name
+            em.begin_tool_op(
+                tool.number,
+                tool.rpm,
+                "M03",
+                safe_y,
+                true,
+                &format!(
+                    "OP3: BOHRZYKLUS G83 - {} STANDARD-BOHRUNGEN D{:.1} MIT {}",
+                    grp.len(),
+                    d,
+                    tool.name
+                ),
+                3,
             );
-            em.active_tool_num = tool.number;
-            let _ = writeln!(em.gcode, "T{:02} M06", tool.number);
-            let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", tool.number, safe_y);
-            let _ = writeln!(em.gcode, "S{} M03", tool.rpm);
             for h in grp {
                 global_hole_no += 1;
                 let y_bot = h.top_y - h.depth_mm;
@@ -2063,6 +4100,7 @@ pub fn generate_cam_program(
                     global_hole_no,
                     h.diameter_mm
                 );
+                let _ = writeln!(em.gcode, "G80");
                 em.push_seg(
                     [h.cx as f32, (h.top_y + 2.0) as f32, h.cz as f32],
                     [h.cx as f32, y_bot as f32, h.cz as f32],
@@ -2080,23 +4118,25 @@ pub fn generate_cam_program(
                 em.cur_cad = [h.cx, safe_y, h.cz];
                 emitted_drill_holes.push(h);
             }
-            let _ = writeln!(em.gcode, "G80");
         }
     }
 
     // OP 3B: Helical circular interpolation for large internal bores (> MAX_STANDARD_DRILL_DIA)
     if config.enable_drilling && !helical_bores.is_empty() {
         let t2 = &tools[1];
-        em.active_tool_num = t2.number;
-        let _ = writeln!(
-            em.gcode,
-            "\n(OP3B: HELIX-ZIRKULARFRAESEN - {} GROSSE BOHRUNGEN MIT {})",
-            helical_bores.len(),
-            t2.name
+        em.begin_tool_op(
+            t2.number,
+            t2.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!(
+                "OP3B: HELIX-ZIRKULARFRAESEN - {} GROSSE BOHRUNGEN MIT {}",
+                helical_bores.len(),
+                t2.name
+            ),
+            2,
         );
-        let _ = writeln!(em.gcode, "T{:02} M06", t2.number);
-        let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t2.number, safe_y);
-        let _ = writeln!(em.gcode, "S{} M03", t2.rpm);
         let pitch = (config.stepdown_mm * 0.5).clamp(1.5, 3.5);
         let segs_per_rev = 24usize;
         let radial_step = (t2.diameter_mm * config.stepover_ratio.clamp(0.2, 0.7)).max(1.0);
@@ -2276,20 +4316,23 @@ pub fn generate_cam_program(
                 lead.pitch_mm,
                 part_doc.material,
             ));
-            em.active_tool_num = tool_num;
             let spindle_dir = if lead.left_hand { "M04" } else { "M03" };
             let tap_cycle = if lead.left_hand { "G74" } else { "G84" };
-            let _ = writeln!(
-                em.gcode,
-                "\n(OP3C: GEWINDEBOHREN - {} INNENGEWINDE, GEWINDEBOHRER {} P={:.2}{})",
-                grp.len(),
-                lead.designation,
-                lead.pitch_mm,
-                if lead.left_hand { " LH" } else { "" }
+            em.begin_tool_op(
+                tool_num,
+                lead.rpm,
+                spindle_dir,
+                safe_y,
+                true,
+                &format!(
+                    "OP3C: GEWINDEBOHREN - {} INNENGEWINDE, GEWINDEBOHRER {} P={:.2}{}",
+                    grp.len(),
+                    lead.designation,
+                    lead.pitch_mm,
+                    if lead.left_hand { " LH" } else { "" }
+                ),
+                3,
             );
-            let _ = writeln!(em.gcode, "T{:02} M06", tool_num);
-            let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", tool_num, safe_y);
-            let _ = writeln!(em.gcode, "S{} {}", lead.rpm, spindle_dir);
             for tap in grp {
                 tap_idx_global += 1;
                 if tap.is_tilted {
@@ -2466,11 +4509,15 @@ pub fn generate_cam_program(
     // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster with surface-normal offset & drop-cutter gouge protection)
     if config.enable_3axis_surface && !mesh.positions.is_empty() {
         let t3 = &tools[2];
-        em.active_tool_num = t3.number;
-        let _ = writeln!(em.gcode, "\n(OP4: 3-ACHS SCHLICHT-ABZEILEN - {})", t3.name);
-        let _ = writeln!(em.gcode, "T{:02} M06", t3.number);
-        let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t3.number, safe_y);
-        let _ = writeln!(em.gcode, "S{} M03", t3.rpm);
+        em.begin_tool_op(
+            t3.number,
+            t3.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!("OP4: 3-ACHS SCHLICHT-ABZEILEN - {}", t3.name),
+            4,
+        );
 
         let lines = 12usize;
         let samples = 24usize;
@@ -2545,15 +4592,18 @@ pub fn generate_cam_program(
         .collect();
     if config.enable_5axis_indexed && !tilted_faces.is_empty() {
         let t5 = &tools[4];
-        em.active_tool_num = t5.number;
-        let _ = writeln!(
-            em.gcode,
-            "\n(OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN)",
-            tilted_faces.len()
+        em.begin_tool_op(
+            t5.number,
+            t5.rpm,
+            "M03",
+            safe_y,
+            true,
+            &format!(
+                "OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN",
+                tilted_faces.len()
+            ),
+            5,
         );
-        let _ = writeln!(em.gcode, "T{:02} M06", t5.number);
-        let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t5.number, safe_y);
-        let _ = writeln!(em.gcode, "S{} M03", t5.rpm);
         for (idx, f) in tilted_faces.iter().enumerate() {
             let nlen = ((f.normal[0] as f64).powi(2)
                 + (f.normal[1] as f64).powi(2)
@@ -2701,22 +4751,26 @@ pub fn generate_cam_program(
 
     let _ = writeln!(em.gcode, "\nM09");
     let _ = writeln!(em.gcode, "M05");
+    let _ = writeln!(em.gcode, "G80 G40 G49");
     let _ = writeln!(em.gcode, "G00 Z{:.3}", safe_y + 20.0);
     let _ = writeln!(em.gcode, "G00 X0.000 Y0.000");
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
-    // Safety validation: exact continuous swept-capsule 2.5D stock, holder, fixture & target-solid gouge checks
+    // Safety validation: exact continuous swept-capsule 2.5D stock, unremoved-stock engagement,
+    // holder, fixture & target-solid gouge checks
     let mut safety_tools = tools.clone();
     safety_tools.extend(extra_safety_tap_tools);
-    let mut safety = validate_toolpath_safety_with_tool_nums(
+    let mut safety = validate_toolpath_safety_detailed(
         &em.segments,
         Some(&em.seg_tool_nums),
+        Some(&em.seg_axes_mc),
         &safety_tools,
         stock_min,
         stock_max,
         config.machine_envelope,
         &config.fixtures,
+        Some(config.stepdown_mm.clamp(1.0, 25.0)),
     );
     safety.apply_gouge_warnings(check_ball_mill_gouges(
         &em.segments,
@@ -2740,6 +4794,11 @@ pub fn generate_cam_program(
     safety.postprocessor_warnings =
         validate_postprocessor_output(&final_gcode, config.post_processor);
     if !safety.postprocessor_warnings.is_empty() {
+        safety.envelope_checks_passed = false;
+    }
+    safety.controller_modal_errors =
+        validate_controller_modal_states(&final_gcode, config.post_processor);
+    if !safety.controller_modal_errors.is_empty() {
         safety.envelope_checks_passed = false;
     }
 
@@ -2804,7 +4863,11 @@ pub fn generate_cam_program(
         safety.tridexel_verification = Some(tri_rep);
     }
 
-    CamResult {
+    let unremoved_stock_violations = safety.unremoved_stock_violations.clone();
+    let controller_modal_errors = safety.controller_modal_errors.clone();
+    let build_identity = compute_cam_build_identity(part_doc, None, mesh, mp, config, 0);
+
+    let mut res = CamResult {
         tools,
         segments: em.segments,
         gcode: final_gcode,
@@ -2818,7 +4881,13 @@ pub fn generate_cam_program(
         stock_max,
         post_processor: config.post_processor,
         safety,
-    }
+        build_identity: Some(build_identity.clone()),
+        unremoved_stock_violations,
+        controller_modal_errors,
+        export_safety: CamExportSafetyVerdict::default(),
+    };
+    res.export_safety = validate_cam_export_safety(&res, Some(&build_identity));
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2845,7 +4914,7 @@ fn postprocess_gcode(
             );
             let safe_pname = sanitize_nc_comment_text(part_name);
             let _ = writeln!(out, "; WERKSTUECK: {}", safe_pname);
-            let _ = writeln!(out, "G54 G90 G17 G71");
+            let _ = writeln!(out, "G90 G17 G40 G71 G54");
             let siemens_drill_feed = tools
                 .get(3)
                 .map(|t| (t.feed_mm_min * 0.7).round())
@@ -2855,11 +4924,30 @@ fn postprocess_gcode(
             let mut tilt_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
-                if t == "%" || t.starts_with('O') || t.starts_with("M29 ") {
+                if t == "%"
+                    || t.starts_with('O')
+                    || t.starts_with("M29 ")
+                    || t == "G80"
+                    || (t.starts_with("G90 ") && (t.contains("G49") || t.contains("G80")))
+                {
                     continue;
                 }
                 if t.starts_with('(') && t.ends_with(')') {
                     let _ = writeln!(out, "; {}", &t[1..t.len() - 1]);
+                } else if t == "G80 G40 G49" || t == "G49" {
+                    let _ = writeln!(out, "G40 D0");
+                } else if t == "M05" {
+                    let _ = writeln!(out, "M5");
+                } else if t == "M09" {
+                    let _ = writeln!(out, "M9");
+                } else if t == "M08" {
+                    let _ = writeln!(out, "M8");
+                } else if t.starts_with('T') && t.contains("M06") {
+                    let _ = writeln!(out, "{}", t.replace("M06", "M6"));
+                } else if t.starts_with('S') && t.contains("M03") {
+                    let _ = writeln!(out, "{}", t.replace("M03", "M3"));
+                } else if t.starts_with('S') && t.contains("M04") {
+                    let _ = writeln!(out, "{}", t.replace("M04", "M4"));
                 } else if t.starts_with("G83 ") {
                     if let Some(h) = drill_holes.get(hole_idx) {
                         let rtp = safe_y;
@@ -2884,6 +4972,9 @@ fn postprocess_gcode(
                     hole_idx += 1;
                 } else if t.starts_with("G43 ") {
                     let _ = writeln!(out, "D1 ; WERKZEUGLAENGENKORREKTUR AKTIV");
+                    if let Some(z_tok) = t.split_whitespace().find(|tok| tok.starts_with('Z')) {
+                        let _ = writeln!(out, "G00 {z_tok}");
+                    }
                 } else if t.starts_with("G84 ") || t.starts_with("G74 ") {
                     if let Some(tap) = tap_ops.get(tap_idx) {
                         let (tx, ty, rtp, rfp, dp) = if tap.is_tilted {
@@ -2983,6 +5074,8 @@ fn postprocess_gcode(
             let mut hole_idx = 0usize;
             let mut tap_idx = 0usize;
             let mut tilt_idx = 0usize;
+            let mut hh_tool_loaded = false;
+            let mut hh_spindle_on = false;
             for line in iso.lines() {
                 let t = line.trim();
                 if t.is_empty()
@@ -2990,6 +5083,8 @@ fn postprocess_gcode(
                     || t.starts_with('O')
                     || t.starts_with("G90")
                     || t.starts_with("G43 ")
+                    || t.starts_with("G49")
+                    || t.starts_with("G40")
                     || t.starts_with("G80")
                     || t.starts_with("M29 ")
                 {
@@ -2998,6 +5093,13 @@ fn postprocess_gcode(
                 if t.starts_with('(') && t.ends_with(')') {
                     emit(&format!("; {}", &t[1..t.len() - 1]));
                 } else if t.starts_with('T') && t.contains("M06") {
+                    if hh_tool_loaded {
+                        if hh_spindle_on {
+                            emit("M5");
+                            hh_spindle_on = false;
+                        }
+                        emit("L Z+0 R0 FMAX M91");
+                    }
                     let tnum: u32 = t
                         .split_whitespace()
                         .next()
@@ -3018,14 +5120,21 @@ fn postprocess_gcode(
                             .unwrap_or(cur_rpm);
                     }
                     emit(&format!("TOOL CALL {tnum} Z S{cur_rpm}"));
+                    hh_tool_loaded = true;
                 } else if t.starts_with('S') && (t.contains("M03") || t.contains("M04")) {
                     if t.contains("M04") {
                         emit("M4");
                     } else {
                         emit("M3");
                     }
+                    hh_spindle_on = true;
                 } else if t == "M08" {
                     emit("M8");
+                } else if t == "M09" {
+                    emit("M9");
+                } else if t == "M05" {
+                    emit("M5");
+                    hh_spindle_on = false;
                 } else if t.starts_with("G68.2 ") {
                     if let Some(op) = tilted_ops.get(tilt_idx) {
                         emit(&format!(
@@ -3123,8 +5232,6 @@ fn postprocess_gcode(
                         ));
                     }
                     tap_idx += 1;
-                } else if t == "M09" || t == "M05" {
-                    emit(t);
                 } else if t == "M30" {
                     emit("M30");
                 }

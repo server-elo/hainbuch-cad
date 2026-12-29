@@ -32,6 +32,81 @@ pub enum CheckStatus {
     Fail,
 }
 
+/// Authoritative typed overall engineering verdict combining deterministic verification checks,
+/// optional coupled multi-physics envelope criteria, and optional Evidence Graph / Release Policy
+/// gates (`industrial_release`, `safety_critical_production`, etc.).
+///
+/// Strict fail-closed precedence:
+/// 1. `Fail`: at least one check or coupled-envelope criterion explicitly failed.
+/// 2. `NotVerified`: no hard failure, but at least one check is `CheckStatus::NotVerified`
+///    (indeterminate ISO 14253-1 guard band, unresolved/stale PMI datum or target, or missing PMI
+///    when explicitly required).
+/// 3. `ReleaseBlocked`: core checks did not fail or remain unverified, but an active Evidence
+///    Graph or Validation Policy denied release (`release_allowed == false`).
+/// 4. `Pass`: zero failures, zero `NotVerified` checks, and all active evidence/policy gates pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OverallEngineeringVerdict {
+    Pass,
+    Fail,
+    #[default]
+    NotVerified,
+    ReleaseBlocked,
+}
+
+impl OverallEngineeringVerdict {
+    /// Returns `true` ONLY for `OverallEngineeringVerdict::Pass` (strict fail-closed).
+    pub const fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    /// Returns `true` whenever release/export/save artifacts MUST be blocked (`!self.is_pass()`).
+    pub const fn blocks_release(self) -> bool {
+        !self.is_pass()
+    }
+
+    /// Canonical `SCREAMING_SNAKE_CASE` wire label matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::NotVerified => "NOT_VERIFIED",
+            Self::ReleaseBlocked => "RELEASE_BLOCKED",
+        }
+    }
+
+    /// Parses a wire string (`PASS`, `FAIL`, `NOT_VERIFIED`, `RELEASE_BLOCKED`, case-insensitive).
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PASS" => Some(Self::Pass),
+            "FAIL" => Some(Self::Fail),
+            "NOT_VERIFIED" => Some(Self::NotVerified),
+            "RELEASE_BLOCKED" => Some(Self::ReleaseBlocked),
+            _ => None,
+        }
+    }
+
+    /// Derives the authoritative [`OverallEngineeringVerdict`] strictly from core check verdict,
+    /// optional coupled-envelope pass flag, optional Evidence Graph `release_allowed`, and
+    /// optional Release Policy `release_allowed`.
+    pub fn evaluate(
+        core_verdict: CheckStatus,
+        coupled_envelope_passed: Option<bool>,
+        evidence_release_allowed: Option<bool>,
+        policy_release_allowed: Option<bool>,
+    ) -> Self {
+        if core_verdict == CheckStatus::Fail || coupled_envelope_passed == Some(false) {
+            Self::Fail
+        } else if core_verdict == CheckStatus::NotVerified {
+            Self::NotVerified
+        } else if evidence_release_allowed == Some(false) || policy_release_allowed == Some(false) {
+            Self::ReleaseBlocked
+        } else {
+            Self::Pass
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Iso286FitRequirement {
     pub nominal_dia_mm: f64,
@@ -178,6 +253,22 @@ pub struct EngineeringSpec {
     pub target_balancing_grade: Option<crate::metrology::Iso1940Grade>,
     #[serde(default = "default_true")]
     pub verify_pmi_gdt: bool,
+    /// When `true`, an empty `doc.pmi_gdt` (0 authored/verifiable PMI GD&T callouts) MUST emit
+    /// an explicit `CheckStatus::NotVerified` check and block `OverallEngineeringVerdict::Pass`.
+    /// Defaults to `false` so non-PMI geometry/FEM specs built from `EngineeringSpec::default()`
+    /// remain valid on unannotated parts while `gdt_metrology.overall_passed` still strictly
+    /// reports `false` (`NotVerified`) for 0 GD&T checks.
+    #[serde(default)]
+    pub require_pmi_gdt_present: bool,
+    /// When `true` (strict / industrial release mode), any PMI GD&T check whose target face or
+    /// referenced datum relied on an unproven legacy heuristic (`LegacyNoteHeuristic` /
+    /// `LegacyPrimaryDatumFallback`) MUST be reported as `CheckStatus::NotVerified` rather than
+    /// `CheckStatus::Pass`, blocking `OverallEngineeringVerdict::Pass`.
+    /// Defaults to `false` for backward compatibility with legacy unbound `.hcad` fixtures while
+    /// still transparently marking heuristic matches on `gdt_metrology` and blocking non-concept
+    /// release gates in [`EngineeringVerificationReport::apply_evidence_gates`].
+    #[serde(default)]
+    pub require_authoritative_gdt_bindings: bool,
 }
 
 impl Default for EngineeringSpec {
@@ -208,6 +299,8 @@ impl Default for EngineeringSpec {
             balancing_rpm: None,
             target_balancing_grade: None,
             verify_pmi_gdt: true,
+            require_pmi_gdt_present: false,
+            require_authoritative_gdt_bindings: false,
         }
     }
 }
@@ -227,6 +320,13 @@ pub struct VerificationCheckResult {
 pub struct EngineeringVerificationReport {
     pub part_name: String,
     pub verdict: CheckStatus,
+    /// Authoritative typed overall verdict (`PASS` | `FAIL` | `NOT_VERIFIED` | `RELEASE_BLOCKED`).
+    /// Legacy JSON payloads missing this field fail closed to `NotVerified`.
+    #[serde(default)]
+    pub overall_verdict: OverallEngineeringVerdict,
+    /// Convenience boolean mirror of `overall_verdict == OverallEngineeringVerdict::Pass`.
+    #[serde(default)]
+    pub overall_passed: bool,
     pub passed_count: usize,
     pub warn_count: usize,
     #[serde(default)]
@@ -253,6 +353,84 @@ pub struct EngineeringVerificationReport {
     pub balancing_report: Option<crate::metrology::BalancingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_metrology: Option<crate::metrology::BrepMetrologyReport>,
+}
+
+impl EngineeringVerificationReport {
+    /// Evaluates the combined [`OverallEngineeringVerdict`] with optional coupled-envelope,
+    /// Evidence Graph, and Validation Policy release gate outcomes.
+    pub fn evaluate_overall_verdict(
+        &self,
+        coupled_envelope_passed: Option<bool>,
+        evidence_release_allowed: Option<bool>,
+        policy_release_allowed: Option<bool>,
+    ) -> OverallEngineeringVerdict {
+        OverallEngineeringVerdict::evaluate(
+            self.verdict,
+            coupled_envelope_passed,
+            evidence_release_allowed,
+            policy_release_allowed,
+        )
+    }
+
+    /// Updates `self.overall_verdict` and `self.overall_passed` from external release gates
+    /// (`industrial_release` with `release_allowed == false` => `ReleaseBlocked` & `overall_passed = false`).
+    pub fn apply_release_gates(
+        &mut self,
+        coupled_envelope_passed: Option<bool>,
+        evidence_release_allowed: Option<bool>,
+        policy_release_allowed: Option<bool>,
+    ) -> OverallEngineeringVerdict {
+        let ov = self.evaluate_overall_verdict(
+            coupled_envelope_passed,
+            evidence_release_allowed,
+            policy_release_allowed,
+        );
+        self.overall_verdict = ov;
+        self.overall_passed = ov.is_pass();
+        ov
+    }
+
+    /// Applies typed [`crate::evidence::EngineeringEvidenceGraph`] and
+    /// [`crate::evidence::ReleaseDecision`] gates directly onto `self.overall_verdict` and `self.overall_passed`.
+    ///
+    /// For any release-grade policy (`policy_name != "concept_design"`, e.g. `industrial_release`),
+    /// unproven legacy-heuristic GD&T bindings (`LegacyNoteHeuristic` / `LegacyPrimaryDatumFallback`)
+    /// are transparently flagged in `remediation_hints` and can NEVER achieve
+    /// [`OverallEngineeringVerdict::Pass`] (demoted fail-closed to [`OverallEngineeringVerdict::NotVerified`]).
+    pub fn apply_evidence_gates(
+        &mut self,
+        coupled_envelope_passed: Option<bool>,
+        evidence_graph: Option<&crate::evidence::EngineeringEvidenceGraph>,
+        release_decision: Option<&crate::evidence::ReleaseDecision>,
+    ) -> OverallEngineeringVerdict {
+        let mut ov = self.apply_release_gates(
+            coupled_envelope_passed,
+            evidence_graph.map(|g| g.release_allowed),
+            release_decision.map(|d| d.release_allowed),
+        );
+        let release_policy_name = release_decision
+            .map(|d| d.policy_report.policy_name.as_str())
+            .filter(|name| *name != "concept_design");
+        if let Some(policy_name) = release_policy_name {
+            if let Some(gdt) = self.gdt_metrology.as_ref() {
+                if gdt.has_legacy_heuristic_gdt() {
+                    let hint = format!(
+                        "GD&T NOT_VERIFIED für Industriefreigabe ({policy_name}): {} von {} GD&T-Prüfungen nutzen ungebundene Legacy-Heuristiken (kein belegter Ziel-/Bezugsflächen-Nachweis — TNP-/Signatur-/FaceID-Bindung erforderlich)",
+                        gdt.legacy_heuristic_gdt_count, gdt.evaluated_gdt_count
+                    );
+                    if !self.remediation_hints.iter().any(|h| h == &hint) {
+                        self.remediation_hints.push(hint);
+                    }
+                    if ov == OverallEngineeringVerdict::Pass {
+                        ov = OverallEngineeringVerdict::NotVerified;
+                        self.overall_verdict = ov;
+                        self.overall_passed = false;
+                    }
+                }
+            }
+        }
+        ov
+    }
 }
 
 /// Runs an independent, deterministic engineering verification audit of `doc` against `spec`.
@@ -579,86 +757,158 @@ pub fn verify_part_engineering(
         }
     }
 
-    // 2d. 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology Audit (adaptive ISO 14253-1 guard-band)
-    let gdt_metrology = crate::metrology::inspect_brep_metrology_adaptive(
+    // 2d. 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology Audit (TNP-bound + adaptive ISO 14253-1 guard-band)
+    let gdt_metrology = crate::metrology::inspect_brep_metrology_adaptive_with_tnp(
         solid,
         &out.mesh,
         &doc.pmi_datums,
         &doc.pmi_gdt,
         None,
+        Some(&out.tnp_registry),
     );
-    if spec.verify_pmi_gdt && !doc.pmi_gdt.is_empty() {
-        for item in &gdt_metrology.gdt_checks {
-            if !item.passed {
-                if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
-                    hints.push(format!(
-                        "GD&T {} ({}) indeterminate per ISO 14253-1: measured {:.4} mm with U(k=2)=+/-{:.1} um overlaps tol {:.4} mm",
-                        item.symbol.label_de(),
-                        item.note,
-                        item.measured_mm,
-                        item.expanded_uncertainty_um,
-                        item.tolerance_mm
-                    ));
-                } else if item.face_id.is_none() {
-                    hints.push(format!(
-                        "GD&T {} ({}) failed: no matching B-Rep face found ({})",
-                        item.symbol.label_de(),
-                        item.note,
-                        item.detail_de
-                    ));
+    if spec.verify_pmi_gdt {
+        if doc.pmi_gdt.is_empty() {
+            // Fail closed whenever PMI GD&T presence is explicitly required OR datums exist without
+            // any GD&T callouts to verify; never fabricate a PASS check for 0 verifiable PMI items.
+            if spec.require_pmi_gdt_present || !doc.pmi_datums.is_empty() {
+                let reason = if !doc.pmi_datums.is_empty() {
+                    format!(
+                        "{} PMI-Bezug/Bezüge vorhanden, aber 0 prüfbare PMI-GD&T-Toleranzen auf dem Modell",
+                        doc.pmi_datums.len()
+                    )
                 } else {
-                    hints.push(format!(
-                        "GD&T {} ({}) failed: measured {:.4} mm > tol {:.4} mm",
-                        item.symbol.label_de(),
-                        item.note,
-                        item.measured_mm,
-                        item.tolerance_mm
-                    ));
-                }
+                    "PMI-GD&T-Prüfung explizit angefordert, aber 0 prüfbare PMI-GD&T-Toleranzen vorhanden"
+                        .to_string()
+                };
+                hints.push(format!(
+                    "GD&T NOT_VERIFIED: {reason} — mindestens eine gültig gebundene PMI-GD&T-Toleranz anlegen"
+                ));
+                checks.push(VerificationCheckResult {
+                    category: "GD&T".into(),
+                    name: "ISO 1101 PMI GD&T Coverage".into(),
+                    status: CheckStatus::NotVerified,
+                    actual: "0 prüfbare PMI-GD&T-Toleranzen".into(),
+                    expected: ">= 1 gültig gebundene PMI-GD&T-Toleranz".into(),
+                    margin: "NOT_VERIFIED".into(),
+                    detail: reason,
+                });
             }
+        } else if gdt_metrology.gdt_checks.is_empty() {
+            hints.push(
+                "GD&T NOT_VERIFIED: PMI-GD&T vorhanden, aber 0 auswertbare GD&T-Prüfergebnisse erzeugt"
+                    .into(),
+            );
             checks.push(VerificationCheckResult {
                 category: "GD&T".into(),
-                name: format!(
-                    "ISO 1101 {} ({})",
-                    item.symbol.label_de(),
-                    if item.note.is_empty() {
-                        item.datum.as_str()
-                    } else {
-                        item.note.as_str()
-                    }
-                ),
-                status: match item.status {
-                    crate::metrology::MetrologyStatus::Pass => CheckStatus::Pass,
-                    crate::metrology::MetrologyStatus::NotVerified => CheckStatus::NotVerified,
-                    crate::metrology::MetrologyStatus::Fail => CheckStatus::Fail,
-                },
-                actual: if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
-                    format!(
-                        "{:.4} mm (INDETERMINATE: U(k=2)=+/-{:.1} um overlaps tol)",
-                        item.measured_mm, item.expanded_uncertainty_um
-                    )
-                } else if item.status == crate::metrology::MetrologyStatus::NotVerified {
-                    "NOT_VERIFIED (no measurable B-Rep face)".to_string()
-                } else {
-                    format!(
-                        "{:.4} mm ({:.1} um, U(k=2)=+/-{:.1} um)",
-                        item.measured_mm,
-                        item.measured_mm * 1000.0,
-                        item.expanded_uncertainty_um
-                    )
-                },
-                expected: format!(
-                    "<= {:.4} mm (datum {})",
-                    item.tolerance_mm,
-                    if item.datum.is_empty() {
-                        "-"
-                    } else {
-                        item.datum.as_str()
-                    }
-                ),
-                margin: format!("{:+.4} mm", item.margin_mm),
-                detail: item.detail_de.clone(),
+                name: "ISO 1101 PMI GD&T Coverage".into(),
+                status: CheckStatus::NotVerified,
+                actual: format!("0 / {} ausgewertet", doc.pmi_gdt.len()),
+                expected: format!("{} / {} ausgewertet", doc.pmi_gdt.len(), doc.pmi_gdt.len()),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Keine auswertbaren GD&T-Prüfungen erzeugt".into(),
             });
+        } else {
+            for item in &gdt_metrology.gdt_checks {
+                let effective_status = if spec.require_authoritative_gdt_bindings {
+                    item.release_grade_status()
+                } else {
+                    item.status
+                };
+                let heuristic_downgraded = effective_status
+                    == crate::metrology::MetrologyStatus::NotVerified
+                    && item.status == crate::metrology::MetrologyStatus::Pass;
+                if heuristic_downgraded {
+                    hints.push(format!(
+                        "GD&T {} ({}) NOT_VERIFIED (Legacy-Heuristik): Ziel-/Bezugsbindung nicht autoritativ belegt — TNP-/Signatur-/FaceID-Bindung für Industriefreigabe erforderlich",
+                        item.symbol.label_de(),
+                        item.note
+                    ));
+                } else if !item.passed {
+                    if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
+                        hints.push(format!(
+                            "GD&T {} ({}) indeterminate per ISO 14253-1: measured {:.4} mm with U(k=2)=+/-{:.1} um overlaps tol {:.4} mm",
+                            item.symbol.label_de(),
+                            item.note,
+                            item.measured_mm,
+                            item.expanded_uncertainty_um,
+                            item.tolerance_mm
+                        ));
+                    } else if item.status == crate::metrology::MetrologyStatus::NotVerified {
+                        hints.push(format!(
+                            "GD&T {} ({}) NOT_VERIFIED: {}",
+                            item.symbol.label_de(),
+                            item.note,
+                            item.detail_de
+                        ));
+                    } else {
+                        hints.push(format!(
+                            "GD&T {} ({}) failed: measured {:.4} mm > tol {:.4} mm",
+                            item.symbol.label_de(),
+                            item.note,
+                            item.measured_mm,
+                            item.tolerance_mm
+                        ));
+                    }
+                }
+                checks.push(VerificationCheckResult {
+                    category: "GD&T".into(),
+                    name: format!(
+                        "ISO 1101 {} ({})",
+                        item.symbol.label_de(),
+                        if item.note.is_empty() {
+                            item.datum.as_str()
+                        } else {
+                            item.note.as_str()
+                        }
+                    ),
+                    status: match effective_status {
+                        crate::metrology::MetrologyStatus::Pass => CheckStatus::Pass,
+                        crate::metrology::MetrologyStatus::NotVerified => CheckStatus::NotVerified,
+                        crate::metrology::MetrologyStatus::Fail => CheckStatus::Fail,
+                    },
+                    actual: if heuristic_downgraded {
+                        format!(
+                            "NOT_VERIFIED (Legacy-Heuristik auf F#{} — {:.4} mm nicht autoritativ an Zielfläche/Bezug gebunden)",
+                            item.face_id.unwrap_or(0),
+                            item.measured_mm
+                        )
+                    } else if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
+                        format!(
+                            "{:.4} mm (INDETERMINATE: U(k=2)=+/-{:.1} um overlaps tol)",
+                            item.measured_mm, item.expanded_uncertainty_um
+                        )
+                    } else if item.status == crate::metrology::MetrologyStatus::NotVerified {
+                        format!(
+                            "NOT_VERIFIED ({})",
+                            item.selection_reason
+                                .as_deref()
+                                .unwrap_or("nicht auflösbare Ziel-/Bezugsbindung")
+                        )
+                    } else {
+                        format!(
+                            "{:.4} mm ({:.1} um, U(k=2)=+/-{:.1} um)",
+                            item.measured_mm,
+                            item.measured_mm * 1000.0,
+                            item.expanded_uncertainty_um
+                        )
+                    },
+                    expected: format!(
+                        "<= {:.4} mm (datum {})",
+                        item.tolerance_mm,
+                        if item.datum.is_empty() {
+                            "-"
+                        } else {
+                            item.datum.as_str()
+                        }
+                    ),
+                    margin: if heuristic_downgraded {
+                        "NOT_VERIFIED".into()
+                    } else {
+                        format!("{:+.4} mm", item.margin_mm)
+                    },
+                    detail: item.detail_de.clone(),
+                });
+            }
         }
     }
 
@@ -1617,19 +1867,22 @@ fn finalize_report(
         .count();
     let verdict = if failed_count > 0 {
         CheckStatus::Fail
-    } else if not_verified_count > 0 {
+    } else if not_verified_count > 0 || checks.is_empty() {
         CheckStatus::NotVerified
     } else if warn_count > 0 {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
     };
+    let overall_verdict = OverallEngineeringVerdict::evaluate(verdict, None, None, None);
+    let overall_passed = overall_verdict.is_pass();
     let cert_payload = serde_json::json!({
         "hainbuch_version": env!("CARGO_PKG_VERSION"),
         "model_fingerprint_sha256": &fingerprint,
         "material": doc.material,
         "spec": spec,
         "verdict": verdict,
+        "overall_verdict": overall_verdict,
         "checks": checks.iter().map(|c| (&c.category, &c.name, c.status, &c.actual, &c.expected)).collect::<Vec<_>>(),
     });
     let verification_certificate_sha256 =
@@ -1637,6 +1890,8 @@ fn finalize_report(
     EngineeringVerificationReport {
         part_name: doc.name.clone(),
         verdict,
+        overall_verdict,
+        overall_passed,
         passed_count,
         warn_count,
         not_verified_count,

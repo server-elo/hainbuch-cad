@@ -536,9 +536,103 @@ pub enum Iso14253Zone {
     NotApplicable,
 }
 
+/// Authoritative provenance describing how a PMI target face or Datum face was bound to a live B-Rep face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum GdtBindingMethod {
+    /// Bound deterministically via a persistent [`crate::tnp::TnpFaceKey`] (`ExactOne` in `TnpRegistry`).
+    TnpKey,
+    /// Bound deterministically via a stored geometric [`crate::FaceSignature`] verified against live geometry.
+    FaceSignature,
+    /// Bound via an explicit 1-based B-Rep `target_face_id` (or `#id` token in legacy notes).
+    ExplicitFaceId,
+    /// Bound in legacy compatibility mode via callout note heuristics (diameter/coordinate/keyword/functional)
+    /// only when NO structured binding (`tnp_face_key` / `target_face_signature` / `target_face_id`) was provided.
+    LegacyNoteHeuristic,
+    /// Bound in legacy compatibility mode via the default primary datum (largest cylinder/cone or orthogonal plane)
+    /// only when a Datum carries NO structured binding (`tnp_face_key` / `target_face_signature` / `target_face_id`).
+    LegacyPrimaryDatumFallback,
+    /// Binding failed (deleted/missing/ambiguous TNP key, mismatched signature, missing face ID, or missing datum).
+    #[default]
+    Unresolved,
+}
+
+impl GdtBindingMethod {
+    /// Returns `true` ONLY for authoritative explicit face bindings (`TnpKey`, `FaceSignature`,
+    /// or `ExplicitFaceId`).
+    pub const fn is_authoritative(self) -> bool {
+        matches!(
+            self,
+            Self::TnpKey | Self::FaceSignature | Self::ExplicitFaceId
+        )
+    }
+
+    /// Returns `true` when resolution relied on an unproven legacy note heuristic or unbound
+    /// primary-datum fallback (NOT acceptable as release-grade physical proof).
+    pub const fn is_legacy_heuristic(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyNoteHeuristic | Self::LegacyPrimaryDatumFallback
+        )
+    }
+}
+
+/// Structured audit trace recording both target-face and datum-face binding provenance for one GD&T check.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GdtBindingTrace {
+    pub target_method: GdtBindingMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tnp_key: Option<String>,
+    #[serde(default)]
+    pub target_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_letter: Option<String>,
+    pub datum_method: GdtBindingMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_tnp_key: Option<String>,
+    #[serde(default)]
+    pub datum_detail: String,
+}
+
+impl GdtBindingTrace {
+    /// Returns `true` when either target-face or referenced datum-face selection relied on an
+    /// unproven legacy heuristic (`LegacyNoteHeuristic` / `LegacyPrimaryDatumFallback`).
+    pub fn uses_legacy_heuristic(&self) -> bool {
+        self.target_method.is_legacy_heuristic()
+            || (self.datum_letter.is_some() && self.datum_method.is_legacy_heuristic())
+    }
+
+    /// Returns `true` ONLY when the target face is authoritatively bound AND any referenced datum
+    /// face is also authoritatively bound.
+    pub fn is_authoritative(&self) -> bool {
+        self.target_method.is_authoritative()
+            && (self.datum_letter.is_none() || self.datum_method.is_authoritative())
+    }
+}
+
+/// Per-datum resolution record stored on [`BrepMetrologyReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatumResolutionEntry {
+    pub letter: String,
+    pub method: GdtBindingMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_key: Option<String>,
+    pub status: MetrologyStatus,
+    pub detail: String,
+}
+
 /// Audit verdict for a single ISO 1101 PMI GD&T feature control frame against measured B-Rep geometry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GdtVerificationItem {
+    /// Deterministic stable PMI identifier matching `GdtCallout::stable_pmi_id()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi_id: Option<String>,
     pub symbol: GdtSymbol,
     pub datum: String,
     pub tolerance_mm: f64,
@@ -563,6 +657,21 @@ pub struct GdtVerificationItem {
     pub decision_zone: Iso14253Zone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id: Option<u32>,
+    /// Resolved 1-based B-Rep face ID of the inspected feature (explicit alias of `face_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_target_face_id: Option<u32>,
+    /// Resolved 1-based B-Rep face ID of the referenced primary Datum face (e.g. Datum `A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_datum_face_id: Option<u32>,
+    /// Structured binding provenance trace (`TnpKey` / `FaceSignature` / `ExplicitFaceId` / legacy / `Unresolved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_trace: Option<GdtBindingTrace>,
+    /// `true` whenever target-face or referenced datum-face selection relied on an unproven legacy
+    /// heuristic (`LegacyNoteHeuristic` / `LegacyPrimaryDatumFallback`) rather than an authoritative
+    /// `TnpKey` / `FaceSignature` / `ExplicitFaceId` binding. Legacy heuristic matches are NOT
+    /// release-grade physical proof and fail closed to `NotVerified` under industrial release gates.
+    #[serde(default)]
+    pub uses_legacy_heuristic_binding: bool,
     /// Semantic type of the selected B-Rep face (e.g. `"Innenzylinder (Bohrung)"`, `"Ebene"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_face_type: Option<String>,
@@ -571,6 +680,29 @@ pub struct GdtVerificationItem {
     pub selection_reason: Option<String>,
     pub note: String,
     pub detail_de: String,
+}
+
+impl GdtVerificationItem {
+    /// Strict industrial-release status for this GD&T item: unproven legacy-heuristic passes
+    /// downgrade transparently to [`MetrologyStatus::NotVerified`].
+    pub fn release_grade_status(&self) -> MetrologyStatus {
+        match self.status {
+            MetrologyStatus::Fail => MetrologyStatus::Fail,
+            MetrologyStatus::NotVerified => MetrologyStatus::NotVerified,
+            MetrologyStatus::Pass => {
+                if self.uses_legacy_heuristic_binding
+                    || self
+                        .binding_trace
+                        .as_ref()
+                        .is_some_and(GdtBindingTrace::uses_legacy_heuristic)
+                {
+                    MetrologyStatus::NotVerified
+                } else {
+                    MetrologyStatus::Pass
+                }
+            }
+        }
+    }
 }
 
 /// Full 3D B-Rep GD&T and Rundlauf (`TIR`) inspection report.
@@ -591,7 +723,88 @@ pub struct BrepMetrologyReport {
     /// Estimated B-Rep vertex / `f32` quantization metrology uncertainty floor in `µm`.
     #[serde(default)]
     pub measurement_uncertainty_um: f64,
+    /// Explicit 3-state overall GD&T metrology verdict (`Pass`, `Fail`, or `NotVerified`).
+    /// Zero evaluated checks ALWAYS yields `NotVerified` (never vacuous `Pass`).
+    #[serde(default)]
+    pub overall_status: MetrologyStatus,
+    /// Number of persistent model PMI GD&T callouts supplied to metrology (`Soll`).
+    #[serde(default)]
+    pub annotated_model_pmi_count: usize,
+    /// Number of GD&T checks actually evaluated (`Ist`).
+    #[serde(default)]
+    pub evaluated_gdt_count: usize,
+    /// Number of evaluated GD&T checks with `MetrologyStatus::Pass`.
+    #[serde(default)]
+    pub passed_gdt_count: usize,
+    /// Number of evaluated GD&T checks with `MetrologyStatus::NotVerified`.
+    #[serde(default)]
+    pub not_verified_gdt_count: usize,
+    /// Number of evaluated GD&T checks with `MetrologyStatus::Fail`.
+    #[serde(default)]
+    pub failed_gdt_count: usize,
+    /// Number of evaluated GD&T checks backed by authoritative target & datum bindings
+    /// (`TnpKey` / `FaceSignature` / `ExplicitFaceId`).
+    #[serde(default)]
+    pub authoritative_gdt_count: usize,
+    /// Number of evaluated GD&T checks that relied on unproven legacy heuristics
+    /// (`LegacyNoteHeuristic` / `LegacyPrimaryDatumFallback`) — NOT release-grade physical proof.
+    #[serde(default)]
+    pub legacy_heuristic_gdt_count: usize,
+    /// Per-datum resolution audit trail for every supplied `DatumTag`.
+    #[serde(default)]
+    pub resolved_datums: Vec<DatumResolutionEntry>,
     pub overall_passed: bool,
+}
+
+impl BrepMetrologyReport {
+    /// Returns `true` if any evaluated GD&T check relied on an unproven legacy note heuristic or
+    /// unbound primary-datum fallback instead of an authoritative `TnpKey` / `FaceSignature` /
+    /// `ExplicitFaceId` binding.
+    pub fn has_legacy_heuristic_gdt(&self) -> bool {
+        self.legacy_heuristic_gdt_count > 0
+            || self.gdt_checks.iter().any(|c| {
+                c.uses_legacy_heuristic_binding
+                    || c.binding_trace
+                        .as_ref()
+                        .is_some_and(GdtBindingTrace::uses_legacy_heuristic)
+            })
+    }
+
+    /// Strict industrial-release GD&T status: any unproven legacy-heuristic binding downgrades an
+    /// otherwise-passing legacy report to [`MetrologyStatus::NotVerified`] (fail-closed).
+    pub fn release_grade_status(&self) -> MetrologyStatus {
+        match self.overall_status {
+            MetrologyStatus::Fail => MetrologyStatus::Fail,
+            MetrologyStatus::NotVerified => MetrologyStatus::NotVerified,
+            MetrologyStatus::Pass => {
+                if self.has_legacy_heuristic_gdt() {
+                    MetrologyStatus::NotVerified
+                } else {
+                    MetrologyStatus::Pass
+                }
+            }
+        }
+    }
+
+    /// Human-readable Soll-Ist audit summary (e.g. `"5 annotiert / 5 geprüft (4 PASS, 1 NOT_VERIFIED, 0 FAIL)"`).
+    pub fn soll_ist_summary(&self) -> String {
+        let base = format!(
+            "{} annotiert / {} geprüft ({} PASS, {} NOT_VERIFIED, {} FAIL)",
+            self.annotated_model_pmi_count,
+            self.evaluated_gdt_count,
+            self.passed_gdt_count,
+            self.not_verified_gdt_count,
+            self.failed_gdt_count
+        );
+        if self.legacy_heuristic_gdt_count > 0 {
+            format!(
+                "{base} [davon {} LEGACY-HEURISTIK — nicht industriefreigabefähig]",
+                self.legacy_heuristic_gdt_count
+            )
+        } else {
+            base
+        }
+    }
 }
 
 /// Inspects 3D B-Rep GD&T metrology with lazy two-pass adaptive metrology-grade refinement.
@@ -610,6 +823,27 @@ pub fn inspect_brep_metrology_adaptive(
     gdt_callouts: &[GdtCallout],
     datum_axis_face_id: Option<u32>,
 ) -> BrepMetrologyReport {
+    inspect_brep_metrology_adaptive_with_tnp(
+        solid,
+        display_mesh,
+        datums,
+        gdt_callouts,
+        datum_axis_face_id,
+        None,
+    )
+}
+
+/// TNP-aware variant of [`inspect_brep_metrology_adaptive`]: resolves `DatumTag` and `GdtCallout`
+/// bindings strictly via `tnp_face_key` (when `tnp_registry` is provided) -> `target_face_signature`
+/// -> `target_face_id`, failing closed to `NotVerified` on deleted/missing/ambiguous bindings.
+pub fn inspect_brep_metrology_adaptive_with_tnp(
+    solid: &BrepSolid,
+    display_mesh: &RenderMesh,
+    datums: &[DatumTag],
+    gdt_callouts: &[GdtCallout],
+    datum_axis_face_id: Option<u32>,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> BrepMetrologyReport {
     if display_mesh.faces.is_empty() || display_mesh.positions.is_empty() {
         let min_tol = gdt_callouts
             .iter()
@@ -622,15 +856,23 @@ pub fn inspect_brep_metrology_adaptive(
             0.004
         };
         let fine_mesh = solid.tessellate(target_lin, 0.12);
-        return inspect_brep_metrology(solid, &fine_mesh, datums, gdt_callouts, datum_axis_face_id);
+        return inspect_brep_metrology_with_tnp(
+            solid,
+            &fine_mesh,
+            datums,
+            gdt_callouts,
+            datum_axis_face_id,
+            tnp_registry,
+        );
     }
 
-    let first_pass = inspect_brep_metrology(
+    let first_pass = inspect_brep_metrology_with_tnp(
         solid,
         display_mesh,
         datums,
         gdt_callouts,
         datum_axis_face_id,
+        tnp_registry,
     );
     let min_indet_tol_mm = first_pass
         .gdt_checks
@@ -648,12 +890,13 @@ pub fn inspect_brep_metrology_adaptive(
         let target_lin = (min_indet_tol_mm * 0.12).clamp(0.0005, 0.004);
         let fine_mesh = solid.tessellate(target_lin, 0.12);
         if !fine_mesh.faces.is_empty() && !fine_mesh.positions.is_empty() {
-            return inspect_brep_metrology(
+            return inspect_brep_metrology_with_tnp(
                 solid,
                 &fine_mesh,
                 datums,
                 gdt_callouts,
                 datum_axis_face_id,
+                tnp_registry,
             );
         }
     }
@@ -669,6 +912,18 @@ pub fn inspect_brep_metrology(
     datums: &[DatumTag],
     gdt_callouts: &[GdtCallout],
     datum_axis_face_id: Option<u32>,
+) -> BrepMetrologyReport {
+    inspect_brep_metrology_with_tnp(solid, mesh, datums, gdt_callouts, datum_axis_face_id, None)
+}
+
+/// TNP-aware variant of [`inspect_brep_metrology`].
+pub fn inspect_brep_metrology_with_tnp(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    datums: &[DatumTag],
+    gdt_callouts: &[GdtCallout],
+    datum_axis_face_id: Option<u32>,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
 ) -> BrepMetrologyReport {
     let owned_mesh;
     let fallback_deflection_um;
@@ -743,44 +998,298 @@ pub fn inspect_brep_metrology(
         }
     }
 
-    // 1. Select primary datum axis A (strict explicit face ID when supplied; otherwise largest-area cylinder/cone)
-    let datum_face_opt: Option<&FaceInfo> = match datum_axis_face_id {
-        Some(req_id) => work_mesh.faces.iter().find(|f| {
-            f.id == req_id
-                && (f.is_cylindrical
-                    || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone))
-        }),
-        None => work_mesh
+    // 1. Resolve every explicit PMI DatumTag strictly (`tnp_face_key` -> `target_face_signature` -> `target_face_id`),
+    //    never silently falling back to the largest cylinder when a structured binding is present!
+    let char_len_mm = crate::naming::mesh_bbox_diagonal_f64(work_mesh)
+        .map(|d| d.max(1.0))
+        .unwrap_or(100.0);
+    let legacy_largest_cyl_opt: Option<&FaceInfo> = work_mesh
+        .faces
+        .iter()
+        .filter(|f| {
+            f.is_cylindrical || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone)
+        })
+        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
+
+    let extract_datum_geom = |df: &FaceInfo| -> Option<ResolvedDatumGeometry> {
+        let kind = if df.is_planar {
+            SurfaceKind::Plane
+        } else if df.is_cylindrical {
+            SurfaceKind::Cylinder
+        } else {
+            df.surface_type
+        };
+        match kind {
+            SurfaceKind::Cylinder => {
+                let dir = canonical_unit_dir(f32_to_f64_3(df.normal)).unwrap_or([0.0, 1.0, 0.0]);
+                let orig = f32_to_f64_3(df.axis_origin);
+                Some(ResolvedDatumGeometry {
+                    face_id: df.id,
+                    is_planar: false,
+                    origin_mm: orig,
+                    dir,
+                    radius_mm: df.radius_mm.max(1.0),
+                })
+            }
+            SurfaceKind::Cone => {
+                let dir = canonical_unit_dir(f32_to_f64_3(df.normal)).unwrap_or([0.0, 1.0, 0.0]);
+                let pts = face_verts.get(&df.id).map(Vec::as_slice).unwrap_or(&[]);
+                let fit = fit_cone_axis(pts, dir, f32_to_f64_3(df.centroid));
+                Some(ResolvedDatumGeometry {
+                    face_id: df.id,
+                    is_planar: false,
+                    origin_mm: fit.axis_origin,
+                    dir,
+                    radius_mm: fit.mean_radius.max(1.0),
+                })
+            }
+            SurfaceKind::Plane => {
+                let n = unit_dir_or_none(f32_to_f64_3(df.normal))?;
+                Some(ResolvedDatumGeometry {
+                    face_id: df.id,
+                    is_planar: true,
+                    origin_mm: f32_to_f64_3(df.centroid),
+                    dir: n,
+                    radius_mm: 1.0,
+                })
+            }
+            _ => None,
+        }
+    };
+
+    let legacy_primary_axis_geom: Option<ResolvedDatumGeometry> = match datum_axis_face_id {
+        Some(req_id) => work_mesh
             .faces
             .iter()
-            .filter(|f| {
-                f.is_cylindrical
-                    || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone)
+            .find(|f| {
+                f.id == req_id
+                    && (f.is_cylindrical
+                        || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone))
             })
-            .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2)),
+            .and_then(extract_datum_geom),
+        None => legacy_largest_cyl_opt.and_then(extract_datum_geom),
+    };
+
+    let mut resolved_datums_map: HashMap<String, ResolvedDatumRecord> = HashMap::new();
+    let mut resolved_datums_entries: Vec<DatumResolutionEntry> = Vec::with_capacity(datums.len());
+    for dt in datums {
+        let letter = dt.letter.trim().to_ascii_uppercase();
+        if letter.is_empty() || resolved_datums_map.contains_key(&letter) {
+            continue;
+        }
+        let binding = resolve_structured_face_binding(
+            work_mesh,
+            tnp_registry,
+            char_len_mm,
+            dt.tnp_face_key.as_ref(),
+            dt.target_face_signature.as_ref(),
+            dt.target_face_id,
+        );
+        let record = match binding {
+            StructuredFaceResolution::Resolved {
+                face_id,
+                method,
+                tnp_key,
+                detail,
+            } => {
+                if let Some(geom) = work_mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == face_id)
+                    .and_then(extract_datum_geom)
+                {
+                    ResolvedDatumRecord {
+                        letter: letter.clone(),
+                        method,
+                        tnp_key,
+                        geom: Some(geom),
+                        status: MetrologyStatus::Pass,
+                        detail,
+                        structured: true,
+                    }
+                } else {
+                    ResolvedDatumRecord {
+                        letter: letter.clone(),
+                        method: GdtBindingMethod::Unresolved,
+                        tnp_key,
+                        geom: None,
+                        status: MetrologyStatus::NotVerified,
+                        detail: format!(
+                            "Bezug '{letter}' auf Fläche #{face_id} hat nicht unterstützten Flächentyp (erfordert Zylinder, Kegel oder Ebene)"
+                        ),
+                        structured: true,
+                    }
+                }
+            }
+            StructuredFaceResolution::Failed { tnp_key, detail } => ResolvedDatumRecord {
+                letter: letter.clone(),
+                method: GdtBindingMethod::Unresolved,
+                tnp_key,
+                geom: None,
+                status: MetrologyStatus::NotVerified,
+                detail: format!("Bezug '{letter}' nicht auflösbar: {detail}"),
+                structured: true,
+            },
+            StructuredFaceResolution::UnboundLegacy => {
+                if letter == "A" {
+                    if let Some(req_id) = datum_axis_face_id {
+                        if let Some(geom) = legacy_primary_axis_geom {
+                            ResolvedDatumRecord {
+                                letter: letter.clone(),
+                                method: GdtBindingMethod::ExplicitFaceId,
+                                tnp_key: None,
+                                geom: Some(geom),
+                                status: MetrologyStatus::Pass,
+                                detail: format!("Expliziter Datum-A-Parameter F#{req_id}"),
+                                structured: false,
+                            }
+                        } else {
+                            ResolvedDatumRecord {
+                                letter: letter.clone(),
+                                method: GdtBindingMethod::Unresolved,
+                                tnp_key: None,
+                                geom: None,
+                                status: MetrologyStatus::NotVerified,
+                                detail: format!(
+                                    "Expliziter Datum-A-Parameter F#{req_id} ist keine gültige Zylinder-/Kegelfläche"
+                                ),
+                                structured: true,
+                            }
+                        }
+                    } else if let Some(geom) = legacy_primary_axis_geom {
+                        ResolvedDatumRecord {
+                            letter: letter.clone(),
+                            method: GdtBindingMethod::LegacyPrimaryDatumFallback,
+                            tnp_key: None,
+                            geom: Some(geom),
+                            status: MetrologyStatus::Pass,
+                            detail: format!(
+                                "Legacy-Primärbezug A (ungebunden) → größter Zylinder/Kegel F#{}",
+                                geom.face_id
+                            ),
+                            structured: false,
+                        }
+                    } else if let Some(pf) = work_mesh
+                        .faces
+                        .iter()
+                        .filter(|f| f.is_planar || f.surface_type == SurfaceKind::Plane)
+                        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+                        .and_then(extract_datum_geom)
+                    {
+                        ResolvedDatumRecord {
+                            letter: letter.clone(),
+                            method: GdtBindingMethod::LegacyPrimaryDatumFallback,
+                            tnp_key: None,
+                            geom: Some(pf),
+                            status: MetrologyStatus::Pass,
+                            detail: format!(
+                                "Legacy-Primärbezug A (ungebunden) → größte Ebene F#{}",
+                                pf.face_id
+                            ),
+                            structured: false,
+                        }
+                    } else {
+                        ResolvedDatumRecord {
+                            letter: letter.clone(),
+                            method: GdtBindingMethod::Unresolved,
+                            tnp_key: None,
+                            geom: None,
+                            status: MetrologyStatus::NotVerified,
+                            detail:
+                                "Bezug 'A' ungebunden und keine Bezugsfläche im B-Rep vorhanden"
+                                    .to_string(),
+                            structured: false,
+                        }
+                    }
+                } else {
+                    let ref_dir = legacy_primary_axis_geom
+                        .map(|g| g.dir)
+                        .unwrap_or([0.0, 1.0, 0.0]);
+                    let plane_cand = work_mesh
+                        .faces
+                        .iter()
+                        .filter(|f| {
+                            (f.is_planar || f.surface_type == SurfaceKind::Plane)
+                                && unit_dir_or_none(f32_to_f64_3(f.normal))
+                                    .is_some_and(|n| dot3(n, ref_dir).abs() > 0.95)
+                        })
+                        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+                        .or_else(|| {
+                            work_mesh
+                                .faces
+                                .iter()
+                                .filter(|f| f.is_planar || f.surface_type == SurfaceKind::Plane)
+                                .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+                        })
+                        .and_then(extract_datum_geom);
+                    if let Some(geom) = plane_cand {
+                        ResolvedDatumRecord {
+                            letter: letter.clone(),
+                            method: GdtBindingMethod::LegacyPrimaryDatumFallback,
+                            tnp_key: None,
+                            geom: Some(geom),
+                            status: MetrologyStatus::Pass,
+                            detail: format!(
+                                "Legacy-Bezug {letter} (ungebunden) → Bezugsebene F#{}",
+                                geom.face_id
+                            ),
+                            structured: false,
+                        }
+                    } else {
+                        ResolvedDatumRecord {
+                            letter: letter.clone(),
+                            method: GdtBindingMethod::Unresolved,
+                            tnp_key: None,
+                            geom: None,
+                            status: MetrologyStatus::NotVerified,
+                            detail: format!(
+                                "Bezug '{letter}' ungebunden und keine passende Bezugsebene vorhanden"
+                            ),
+                            structured: false,
+                        }
+                    }
+                }
+            }
+        };
+        resolved_datums_entries.push(DatumResolutionEntry {
+            letter: record.letter.clone(),
+            method: record.method,
+            resolved_face_id: record.geom.map(|g| g.face_id),
+            tnp_key: record.tnp_key.clone(),
+            status: record.status,
+            detail: record.detail.clone(),
+        });
+        resolved_datums_map.insert(letter, record);
+    }
+
+    // Select report-level primary datum axis A:
+    // 1) Explicit `datum_axis_face_id` parameter if supplied,
+    // 2) Structured DatumTag "A" (fail-closed: if structured Datum A failed to resolve, do NOT
+    //    silently hijack the largest cylinder!),
+    // 3) First resolved non-planar structured DatumTag if no Datum A exists,
+    // 4) Legacy fallback to largest cylinder/cone ONLY when no structured Datum A failed.
+    let datum_a_rec = resolved_datums_map.get("A");
+    let primary_axis_geom_opt: Option<ResolvedDatumGeometry> = if datum_axis_face_id.is_some() {
+        legacy_primary_axis_geom
+    } else if let Some(da) = datum_a_rec {
+        if da.structured {
+            da.geom.filter(|g| !g.is_planar)
+        } else {
+            da.geom
+                .filter(|g| !g.is_planar)
+                .or(legacy_primary_axis_geom)
+        }
+    } else if resolved_datums_map.values().any(|r| r.structured) {
+        resolved_datums_map
+            .values()
+            .find_map(|r| r.geom.filter(|g| !g.is_planar))
+    } else {
+        legacy_primary_axis_geom
     };
 
     let (datum_axis_face_id_out, datum_axis_origin_mm, datum_axis_dir, datum_radius_mm) =
-        if let Some(df) = datum_face_opt {
-            let dir = canonical_unit_dir([
-                f64::from(df.normal[0]),
-                f64::from(df.normal[1]),
-                f64::from(df.normal[2]),
-            ])
-            .unwrap_or([0.0, 1.0, 0.0]);
-            if df.is_cylindrical || df.surface_type == SurfaceKind::Cylinder {
-                let orig = [
-                    f64::from(df.axis_origin[0]),
-                    f64::from(df.axis_origin[1]),
-                    f64::from(df.axis_origin[2]),
-                ];
-                (Some(df.id), orig, dir, df.radius_mm.max(1.0))
-            } else {
-                // Cone: fit cone axis from vertices
-                let pts = face_verts.get(&df.id).map(Vec::as_slice).unwrap_or(&[]);
-                let fit = fit_cone_axis(pts, dir, f32_to_f64_3(df.centroid));
-                (Some(df.id), fit.axis_origin, dir, fit.mean_radius.max(1.0))
-            }
+        if let Some(g) = primary_axis_geom_opt {
+            (Some(g.face_id), g.origin_mm, g.dir, g.radius_mm)
         } else {
             let mp = solid.mass_properties();
             let mid = [
@@ -796,16 +1305,27 @@ pub fn inspect_brep_metrology(
             (None, mid, [0.0, 1.0, 0.0], r_est)
         };
 
-    // 2. Select primary datum plane B (largest planar face normal to datum axis A: |dot(n, A)| > 0.95)
-    let datum_plane_face_opt: Option<&FaceInfo> = work_mesh
-        .faces
-        .iter()
-        .filter(|f| {
-            (f.is_planar || f.surface_type == SurfaceKind::Plane)
-                && unit_dir_or_none(f32_to_f64_3(f.normal))
-                    .is_some_and(|n| dot3(n, datum_axis_dir).abs() > 0.95)
-        })
-        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
+    // 2. Select primary datum plane (explicit planar Datum A/B if structured, else largest planar face normal to datum axis A)
+    let explicit_planar_datum_geom = datum_a_rec
+        .and_then(|r| r.geom.filter(|g| g.is_planar))
+        .or_else(|| {
+            resolved_datums_map
+                .get("B")
+                .and_then(|r| r.geom.filter(|g| g.is_planar))
+        });
+    let datum_plane_face_opt: Option<&FaceInfo> = if let Some(pg) = explicit_planar_datum_geom {
+        work_mesh.faces.iter().find(|f| f.id == pg.face_id)
+    } else {
+        work_mesh
+            .faces
+            .iter()
+            .filter(|f| {
+                (f.is_planar || f.surface_type == SurfaceKind::Plane)
+                    && unit_dir_or_none(f32_to_f64_3(f.normal))
+                        .is_some_and(|n| dot3(n, datum_axis_dir).abs() > 0.95)
+            })
+            .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+    };
 
     let datum_plane_face_id = datum_plane_face_opt.map(|f| f.id);
     let datum_plane_normal = datum_plane_face_opt
@@ -1103,26 +1623,65 @@ pub fn inspect_brep_metrology(
         entries.push(entry);
     }
 
-    // 4. Audit every PMI GdtCallout against measured B-Rep faces
+    // 4. Audit every PMI GdtCallout against measured B-Rep faces with real Datum + Target binding
     let datum_letters: Vec<String> = datums.iter().map(|d| d.letter.clone()).collect();
     let mut gdt_checks: Vec<GdtVerificationItem> = Vec::with_capacity(gdt_callouts.len());
     for callout in gdt_callouts {
         let check = evaluate_gdt_callout(
             callout,
+            work_mesh,
+            tnp_registry,
+            char_len_mm,
             &entries,
             &face_info_map,
             &face_verts,
-            datum_axis_face_id_out,
-            datum_axis_origin_mm,
-            datum_axis_dir,
-            datum_radius_mm,
+            &resolved_datums_map,
+            datum_axis_face_id,
+            primary_axis_geom_opt,
+            datum_plane_normal,
             &datum_letters,
             quant_uncertainty_um,
         );
         gdt_checks.push(check);
     }
 
-    let overall_passed = gdt_checks.iter().all(|c| c.status == MetrologyStatus::Pass);
+    let annotated_model_pmi_count = gdt_callouts.len();
+    let evaluated_gdt_count = gdt_checks.len();
+    let passed_gdt_count = gdt_checks
+        .iter()
+        .filter(|c| c.status == MetrologyStatus::Pass)
+        .count();
+    let not_verified_gdt_count = gdt_checks
+        .iter()
+        .filter(|c| c.status == MetrologyStatus::NotVerified)
+        .count();
+    let failed_gdt_count = gdt_checks
+        .iter()
+        .filter(|c| c.status == MetrologyStatus::Fail)
+        .count();
+    let legacy_heuristic_gdt_count = gdt_checks
+        .iter()
+        .filter(|c| c.uses_legacy_heuristic_binding)
+        .count();
+    let authoritative_gdt_count = gdt_checks
+        .iter()
+        .filter(|c| {
+            c.binding_trace
+                .as_ref()
+                .is_some_and(GdtBindingTrace::is_authoritative)
+        })
+        .count();
+    let overall_status = if failed_gdt_count > 0 {
+        MetrologyStatus::Fail
+    } else if evaluated_gdt_count == 0
+        || not_verified_gdt_count > 0
+        || annotated_model_pmi_count != evaluated_gdt_count
+    {
+        MetrologyStatus::NotVerified
+    } else {
+        MetrologyStatus::Pass
+    };
+    let overall_passed = overall_status == MetrologyStatus::Pass;
     let report_uncertainty_um = if !gdt_checks.is_empty() {
         gdt_checks
             .iter()
@@ -1147,7 +1706,465 @@ pub fn inspect_brep_metrology(
         max_flatness_um,
         max_concentricity_um,
         measurement_uncertainty_um: report_uncertainty_um,
+        overall_status,
+        annotated_model_pmi_count,
+        evaluated_gdt_count,
+        passed_gdt_count,
+        not_verified_gdt_count,
+        failed_gdt_count,
+        authoritative_gdt_count,
+        legacy_heuristic_gdt_count,
+        resolved_datums: resolved_datums_entries,
         overall_passed,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedDatumGeometry {
+    face_id: u32,
+    is_planar: bool,
+    origin_mm: [f64; 3],
+    dir: [f64; 3],
+    radius_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedDatumRecord {
+    letter: String,
+    method: GdtBindingMethod,
+    tnp_key: Option<String>,
+    geom: Option<ResolvedDatumGeometry>,
+    status: MetrologyStatus,
+    detail: String,
+    structured: bool,
+}
+
+enum StructuredFaceResolution {
+    Resolved {
+        face_id: u32,
+        method: GdtBindingMethod,
+        tnp_key: Option<String>,
+        detail: String,
+    },
+    Failed {
+        tnp_key: Option<String>,
+        detail: String,
+    },
+    UnboundLegacy,
+}
+
+/// Resolves a structured face reference with strict priority:
+/// `tnp_face_key` -> `target_face_signature` -> `target_face_id`.
+///
+/// Cycle-2 TNP fail-closed law: whenever a live `tnp_registry` is supplied and `tnp_face_key`
+/// resolves to `Missing` or `AmbiguousSplit`, this returns `Failed` immediately with ZERO
+/// fallback to `target_face_signature`, `target_face_id`, or any heuristic face.
+fn resolve_structured_face_binding(
+    mesh: &RenderMesh,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    char_len_mm: f64,
+    tnp_face_key: Option<&crate::tnp::TnpFaceKey>,
+    target_face_signature: Option<&crate::FaceSignature>,
+    target_face_id: Option<u32>,
+) -> StructuredFaceResolution {
+    let clean_sig = target_face_signature.filter(|s| !s.is_cleared());
+    if let Some(tk) = tnp_face_key {
+        let tk_str = tk.to_string();
+        if let Some(reg) = tnp_registry {
+            return match reg
+                .resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
+            {
+                crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                    let fid = hits[0];
+                    if mesh.faces.iter().any(|f| f.id == fid) {
+                        StructuredFaceResolution::Resolved {
+                            face_id: fid,
+                            method: GdtBindingMethod::TnpKey,
+                            tnp_key: Some(tk_str.clone()),
+                            detail: format!("TNP ExactOne {tk_str} → F#{fid}"),
+                        }
+                    } else {
+                        StructuredFaceResolution::Failed {
+                            tnp_key: Some(tk_str.clone()),
+                            detail: format!(
+                                "TNP-Schlüssel {tk_str} verweist auf fehlende Mesh-Fläche F#{fid}"
+                            ),
+                        }
+                    }
+                }
+                crate::tnp::TnpResolutionOutcome::AmbiguousSplit(hits) => {
+                    StructuredFaceResolution::Failed {
+                        tnp_key: Some(tk_str.clone()),
+                        detail: format!(
+                            "TNP-Schlüssel {tk_str} mehrdeutig aufgespalten ({hits:?}) — kein stiller Fallback"
+                        ),
+                    }
+                }
+                crate::tnp::TnpResolutionOutcome::Missing
+                | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                    StructuredFaceResolution::Failed {
+                        tnp_key: Some(tk_str.clone()),
+                        detail: format!(
+                            "TNP-Schlüssel {tk_str} gelöscht/fehlend — kein stiller Fallback"
+                        ),
+                    }
+                }
+            };
+        }
+        // No TnpRegistry provided (e.g. direct B-Rep inspection without rebuild TNP):
+        // allow verified FaceSignature or explicit face ID if supplied, otherwise fail closed.
+        if let Some(sig) = clean_sig {
+            return resolve_by_face_signature(mesh, sig, char_len_mm, Some(tk_str));
+        }
+        if let Some(fid) = target_face_id {
+            if fid > 0 && mesh.faces.iter().any(|f| f.id == fid) {
+                return StructuredFaceResolution::Resolved {
+                    face_id: fid,
+                    method: GdtBindingMethod::ExplicitFaceId,
+                    tnp_key: Some(tk_str),
+                    detail: format!("Explizite Face-ID F#{fid} (ohne TnpRegistry)"),
+                };
+            }
+            return StructuredFaceResolution::Failed {
+                tnp_key: Some(tk_str),
+                detail: format!("Explizite Face-ID F#{fid} nicht im B-Rep vorhanden"),
+            };
+        }
+        return StructuredFaceResolution::Failed {
+            tnp_key: Some(tk_str.clone()),
+            detail: format!("TNP-Schlüssel {tk_str} angegeben, aber kein TnpRegistry übergeben"),
+        };
+    }
+
+    if let Some(sig) = clean_sig {
+        return resolve_by_face_signature(mesh, sig, char_len_mm, None);
+    }
+
+    if let Some(fid) = target_face_id {
+        if fid > 0 && mesh.faces.iter().any(|f| f.id == fid) {
+            return StructuredFaceResolution::Resolved {
+                face_id: fid,
+                method: GdtBindingMethod::ExplicitFaceId,
+                tnp_key: None,
+                detail: format!("Explizite Face-ID F#{fid}"),
+            };
+        }
+        return StructuredFaceResolution::Failed {
+            tnp_key: None,
+            detail: format!("Explizite Face-ID F#{fid} nicht im B-Rep vorhanden"),
+        };
+    }
+
+    StructuredFaceResolution::UnboundLegacy
+}
+
+fn resolve_by_face_signature(
+    mesh: &RenderMesh,
+    sig: &crate::FaceSignature,
+    char_len_mm: f64,
+    tnp_key: Option<String>,
+) -> StructuredFaceResolution {
+    let matches: Vec<u32> = mesh
+        .faces
+        .iter()
+        .filter(|f| sig.matches_live_face(f, char_len_mm))
+        .map(|f| f.id)
+        .collect();
+    match matches.len() {
+        1 => StructuredFaceResolution::Resolved {
+            face_id: matches[0],
+            method: GdtBindingMethod::FaceSignature,
+            tnp_key,
+            detail: format!("Verifizierte Geometriesignatur → F#{}", matches[0]),
+        },
+        0 => StructuredFaceResolution::Failed {
+            tnp_key,
+            detail: "Geometriesignatur passt zu keiner lebenden B-Rep-Fläche (veraltet/gelöscht)"
+                .to_string(),
+        },
+        n => StructuredFaceResolution::Failed {
+            tnp_key,
+            detail: format!("Geometriesignatur mehrdeutig ({n} passende Flächen: {matches:?})"),
+        },
+    }
+}
+
+fn parse_datum_reference_letters(datum_field: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in datum_field.split(['-', '|', '/', ',', ' ']) {
+        let t = tok.trim().to_ascii_uppercase();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn compute_axis_worst_endpoint_ecc_mm(
+    pts: &[[f64; 3]],
+    ax_orig: [f64; 3],
+    ax_dir: [f64; 3],
+    datum_origin: [f64; 3],
+    datum_dir: [f64; 3],
+) -> f64 {
+    if !pts.is_empty() {
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        for &p in pts {
+            let s = dot3(sub3(p, ax_orig), ax_dir);
+            if s.is_finite() {
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+            }
+        }
+        if s_min.is_finite() && s_max.is_finite() {
+            let p_lo = add3(ax_orig, scale3(ax_dir, s_min));
+            let p_hi = add3(ax_orig, scale3(ax_dir, s_max));
+            let d_lo = point_to_line_distance(p_lo, datum_origin, datum_dir);
+            let d_hi = point_to_line_distance(p_hi, datum_origin, datum_dir);
+            return d_lo.max(d_hi);
+        }
+    }
+    point_to_line_distance(ax_orig, datum_origin, datum_dir)
+}
+
+/// Cosine alignment threshold for faces nominally perpendicular to a datum axis
+/// or nominally parallel to a datum plane (`acos(0.985) ≈ 9.93°`), matching ISO 1101
+/// nominal orientation filtering so intentional chamfers/tapers/bevels (`11°–30°`)
+/// never hijack perpendicularity, parallelism, or axial runout checks.
+const NOMINAL_ALIGN_COS_MIN: f64 = 0.985;
+/// Cosine orthogonality threshold for faces nominally parallel to a datum axis
+/// or nominally perpendicular to a datum plane (`asin(0.15) ≈ 8.63°`).
+const NOMINAL_ORTHO_COS_MAX: f64 = 0.15;
+
+#[allow(clippy::too_many_arguments)]
+fn measure_face_metric_against_datum(
+    symbol: GdtSymbol,
+    entry: &FaceMetrologyEntry,
+    face: &FaceInfo,
+    pts: &[[f64; 3]],
+    datum_geom: Option<ResolvedDatumGeometry>,
+    fallback_datum_plane_normal: [f64; 3],
+    has_datum: bool,
+    is_non_coaxial_position_note: bool,
+    is_explicit_target: bool,
+) -> Option<f64> {
+    match symbol {
+        GdtSymbol::Flatness => entry.flatness_um,
+        GdtSymbol::Circularity => entry.circularity_um,
+        GdtSymbol::Cylindricity => entry.cylindricity_um,
+        GdtSymbol::Straightness => entry.flatness_um.or(entry.cylindricity_um),
+        // ISO 1101 Angularity requires BOTH a datum reference AND an explicit theoretically exact
+        // nominal angle (TED); without a nominal TED angle on `GdtCallout`, honestly return None.
+        GdtSymbol::Angularity => None,
+        GdtSymbol::Runout => {
+            let dg = datum_geom?;
+            if dg.is_planar {
+                // A single planar datum defines a direction normal, not a 3D rotation axis.
+                return None;
+            }
+            if pts.is_empty() {
+                return None;
+            }
+            match entry.surface_kind {
+                SurfaceKind::Cylinder => {
+                    Some(radial_range_around_axis(pts, dg.origin_mm, dg.dir) * 1000.0)
+                }
+                SurfaceKind::Cone => {
+                    Some(conical_residual_range_mm(pts, dg.origin_mm, dg.dir) * 1000.0)
+                }
+                SurfaceKind::Plane => {
+                    // ISO 1101 axial runout (Planlauf) applies ONLY to a planar face that is
+                    // explicitly targeted AND nominally perpendicular to the datum axis
+                    // (`|dot(n, A)| > 0.985`, within `9.93°`). Never allow planar chamfers or
+                    // bevel facets to hijack unbound legacy radial runout searches.
+                    if !is_explicit_target {
+                        return None;
+                    }
+                    let n_face = unit_dir_or_none(f32_to_f64_3(face.normal))?;
+                    if dot3(n_face, dg.dir).abs() > NOMINAL_ALIGN_COS_MIN {
+                        Some(projection_range_mm(pts, f32_to_f64_3(face.centroid), dg.dir) * 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        GdtSymbol::Concentricity => {
+            let dg = datum_geom?;
+            if dg.is_planar {
+                return None;
+            }
+            match entry.surface_kind {
+                SurfaceKind::Cylinder => {
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(dg.dir);
+                    let ax_orig = f32_to_f64_3(face.axis_origin);
+                    let worst_ecc = compute_axis_worst_endpoint_ecc_mm(
+                        pts,
+                        ax_orig,
+                        ax_dir,
+                        dg.origin_mm,
+                        dg.dir,
+                    );
+                    Some(2.0 * worst_ecc * 1000.0)
+                }
+                SurfaceKind::Cone => {
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(dg.dir);
+                    let fit = fit_cone_axis(pts, ax_dir, f32_to_f64_3(face.centroid));
+                    let worst_ecc = compute_axis_worst_endpoint_ecc_mm(
+                        pts,
+                        fit.axis_origin,
+                        ax_dir,
+                        dg.origin_mm,
+                        dg.dir,
+                    );
+                    Some(2.0 * worst_ecc * 1000.0)
+                }
+                _ => None,
+            }
+        }
+        GdtSymbol::Position => {
+            if !has_datum || is_non_coaxial_position_note {
+                return None;
+            }
+            let dg = datum_geom?;
+            if dg.is_planar {
+                return None;
+            }
+            match entry.surface_kind {
+                SurfaceKind::Cylinder => {
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(dg.dir);
+                    let ax_orig = f32_to_f64_3(face.axis_origin);
+                    let worst_ecc = compute_axis_worst_endpoint_ecc_mm(
+                        pts,
+                        ax_orig,
+                        ax_dir,
+                        dg.origin_mm,
+                        dg.dir,
+                    );
+                    Some(2.0 * worst_ecc * 1000.0)
+                }
+                SurfaceKind::Cone => {
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(dg.dir);
+                    let fit = fit_cone_axis(pts, ax_dir, f32_to_f64_3(face.centroid));
+                    let worst_ecc = compute_axis_worst_endpoint_ecc_mm(
+                        pts,
+                        fit.axis_origin,
+                        ax_dir,
+                        dg.origin_mm,
+                        dg.dir,
+                    );
+                    Some(2.0 * worst_ecc * 1000.0)
+                }
+                _ => None,
+            }
+        }
+        GdtSymbol::Perpendicularity => {
+            let dg = datum_geom?;
+            match entry.surface_kind {
+                SurfaceKind::Plane => {
+                    let n_face = unit_dir_or_none(f32_to_f64_3(face.normal))?;
+                    let c = f32_to_f64_3(face.centroid);
+                    let align = dot3(n_face, dg.dir).abs();
+                    if !dg.is_planar {
+                        if align > NOMINAL_ALIGN_COS_MIN {
+                            Some(projection_range_mm(pts, c, dg.dir) * 1000.0)
+                        } else {
+                            None
+                        }
+                    } else if align < NOMINAL_ORTHO_COS_MAX {
+                        let n_orth_raw = sub3(n_face, scale3(dg.dir, dot3(n_face, dg.dir)));
+                        let n_ideal = unit_dir_or_none(n_orth_raw)?;
+                        Some(projection_range_mm(pts, c, n_ideal) * 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                SurfaceKind::Cylinder => {
+                    if !is_explicit_target {
+                        return None;
+                    }
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal))?;
+                    let span = entry.axial_span_mm?;
+                    let align = dot3(ax_dir, dg.dir).abs().clamp(0.0, 1.0);
+                    if dg.is_planar && align > NOMINAL_ALIGN_COS_MIN {
+                        let sin_tilt = (1.0 - align * align).max(0.0).sqrt();
+                        Some(span * sin_tilt * 1000.0)
+                    } else if !dg.is_planar && align < NOMINAL_ORTHO_COS_MAX {
+                        Some(span * align * 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        GdtSymbol::Parallelism => {
+            let dg = datum_geom?;
+            match entry.surface_kind {
+                SurfaceKind::Plane => {
+                    let n_face = unit_dir_or_none(f32_to_f64_3(face.normal))?;
+                    let c = f32_to_f64_3(face.centroid);
+                    let align = dot3(n_face, dg.dir).abs();
+                    if dg.is_planar {
+                        if align > NOMINAL_ALIGN_COS_MIN {
+                            Some(projection_range_mm(pts, c, dg.dir) * 1000.0)
+                        } else {
+                            None
+                        }
+                    } else if align > NOMINAL_ALIGN_COS_MIN {
+                        Some(projection_range_mm(pts, c, fallback_datum_plane_normal) * 1000.0)
+                    } else if align < NOMINAL_ORTHO_COS_MAX {
+                        let n_orth_raw = sub3(n_face, scale3(dg.dir, dot3(n_face, dg.dir)));
+                        let n_orth = unit_dir_or_none(n_orth_raw)?;
+                        Some(projection_range_mm(pts, c, n_orth) * 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                SurfaceKind::Cylinder => {
+                    if !is_explicit_target {
+                        return None;
+                    }
+                    let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal))?;
+                    let span = entry.axial_span_mm?;
+                    let align = dot3(ax_dir, dg.dir).abs().clamp(0.0, 1.0);
+                    if !dg.is_planar && align > NOMINAL_ALIGN_COS_MIN {
+                        let sin_tilt = (1.0 - align * align).max(0.0).sqrt();
+                        Some(span * sin_tilt * 1000.0)
+                    } else if dg.is_planar && align < NOMINAL_ORTHO_COS_MAX {
+                        Some(span * align * 1000.0)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        GdtSymbol::ProfileLine | GdtSymbol::ProfileSurface => {
+            if let Some(dg) = datum_geom {
+                if !dg.is_planar && !pts.is_empty() {
+                    match entry.surface_kind {
+                        SurfaceKind::Cylinder => {
+                            return Some(
+                                radial_range_around_axis(pts, dg.origin_mm, dg.dir) * 1000.0,
+                            );
+                        }
+                        SurfaceKind::Cone => {
+                            return Some(
+                                conical_residual_range_mm(pts, dg.origin_mm, dg.dir) * 1000.0,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            entry
+                .total_runout_um
+                .or(entry.cylindricity_um)
+                .or(entry.flatness_um)
+        }
     }
 }
 
@@ -1194,21 +2211,38 @@ fn is_functional_coaxial_candidate(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_gdt_callout(
     callout: &GdtCallout,
+    work_mesh: &RenderMesh,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    char_len_mm: f64,
     entries: &[FaceMetrologyEntry],
     face_info_map: &HashMap<u32, &FaceInfo>,
     face_verts: &HashMap<u32, Vec<[f64; 3]>>,
-    datum_axis_face_id: Option<u32>,
-    datum_origin: [f64; 3],
-    datum_dir: [f64; 3],
-    datum_radius_mm: f64,
+    resolved_datums: &HashMap<String, ResolvedDatumRecord>,
+    explicit_datum_axis_param: Option<u32>,
+    fallback_primary_axis: Option<ResolvedDatumGeometry>,
+    fallback_datum_plane_normal: [f64; 3],
     datum_letters: &[String],
     base_uncertainty_um: f64,
 ) -> GdtVerificationItem {
+    let pmi_id = Some(callout.stable_pmi_id());
     let note_lower = callout.note.to_ascii_lowercase();
-    let explicit_face_id = parse_explicit_face_id(&callout.note);
+    let has_structured_target = callout.has_structured_binding();
+    let explicit_note_face_id = parse_explicit_face_id(&callout.note);
     let dia_hint = parse_diameter_hint(&callout.note);
     let coord_hint = parse_axis_coord_hint(&callout.note);
-    let has_datum = !callout.datum.trim().is_empty();
+    let ref_datum_letters = parse_datum_reference_letters(&callout.datum);
+    let has_datum = !ref_datum_letters.is_empty();
+    let primary_datum_letter = ref_datum_letters.first().cloned();
+    let requires_datum = matches!(
+        callout.symbol,
+        GdtSymbol::Runout
+            | GdtSymbol::Concentricity
+            | GdtSymbol::Perpendicularity
+            | GdtSymbol::Parallelism
+            | GdtSymbol::Position
+            | GdtSymbol::Angularity
+    );
+
     let is_non_coaxial_position_note = note_lower.contains("lochbild")
         || note_lower.contains("teilkreis")
         || note_lower.contains("schlitz")
@@ -1242,235 +2276,414 @@ fn evaluate_gdt_callout(
         true
     };
 
-    let pick_metric = |e: &FaceMetrologyEntry| -> Option<f64> {
-        match callout.symbol {
-            GdtSymbol::Flatness => e.flatness_um,
-            GdtSymbol::Perpendicularity => e.perpendicularity_um,
-            GdtSymbol::Parallelism => e.parallelism_um,
-            GdtSymbol::Runout => e.total_runout_um,
-            GdtSymbol::Concentricity => e.concentricity_um,
-            GdtSymbol::Circularity => e.circularity_um,
-            GdtSymbol::Cylindricity => e.cylindricity_um,
-            // ISO 1101 Position requires a datum reference and TEDs; without explicit TEDs,
-            // only coaxial features (TED = 0,0 to datum axis A) can be verified analytically.
-            // Non-coaxial bolt patterns/slots without TEDs honestly return None -> NotVerified.
-            GdtSymbol::Position => {
-                if !has_datum || datum_axis_face_id.is_none() || is_non_coaxial_position_note {
-                    None
-                } else {
-                    // `concentricity_um` is already evaluated as `2 * max(d_lo, d_hi)` over both
-                    // true axial endpoints of the cylinder (exact ISO 1101 cylindrical zone).
-                    e.concentricity_um.or_else(|| {
-                        let ecc_mm = e.axis_eccentricity_um? * 1e-3;
-                        let tilt_rad = e.axis_tilt_deg.unwrap_or(0.0).to_radians();
-                        let span_mm = e.axial_span_mm.unwrap_or(0.0);
-                        Some(2.0 * (ecc_mm + 0.5 * span_mm * tilt_rad.sin().abs()) * 1000.0)
-                    })
+    // --- Step 1: Resolve referenced Datum(s) fail-closed ---
+    let mut resolved_datum_geom: Option<ResolvedDatumGeometry> = None;
+    let mut datum_method = GdtBindingMethod::Unresolved;
+    let mut datum_tnp_key: Option<String> = None;
+    let mut datum_detail = String::new();
+    let mut datum_block_reason: Option<String> = None;
+
+    if has_datum {
+        // First check if ANY referenced datum letter is declared in `resolved_datums` and FAILED to resolve.
+        for ref_let in &ref_datum_letters {
+            if let Some(rec) = resolved_datums.get(ref_let) {
+                if rec.status != MetrologyStatus::Pass || rec.geom.is_none() {
+                    datum_method = GdtBindingMethod::Unresolved;
+                    datum_tnp_key = rec.tnp_key.clone();
+                    datum_detail = rec.detail.clone();
+                    datum_block_reason = Some(rec.detail.clone());
+                    break;
                 }
-            }
-            GdtSymbol::Straightness => e.flatness_um.or(e.cylindricity_um),
-            // ISO 1101 Angularity requires BOTH a datum reference AND an explicit theoretically
-            // exact nominal angle (TED) to define the inclined tolerance zone; without a nominal
-            // TED angle on `GdtCallout`, honestly return None (`NotVerified`) rather than returning
-            // 0 um PASS on coaxial cones or unrelated 90° faces.
-            GdtSymbol::Angularity => None,
-            GdtSymbol::ProfileLine | GdtSymbol::ProfileSurface => {
-                e.total_runout_um.or(e.cylindricity_um).or(e.flatness_um)
+            } else if has_structured_target
+                || (!resolved_datums.is_empty() && explicit_datum_axis_param.is_none())
+            {
+                let msg = format!(
+                    "Referenzierter Bezug '{ref_let}' ist nicht im PMI-Bezugssystem definiert — kein stiller Fallback"
+                );
+                datum_method = GdtBindingMethod::Unresolved;
+                datum_detail = msg.clone();
+                datum_block_reason = Some(msg);
+                break;
             }
         }
+
+        if datum_block_reason.is_none() {
+            if let Some(ref primary_let) = primary_datum_letter {
+                if let Some(rec) = resolved_datums.get(primary_let) {
+                    resolved_datum_geom = rec.geom;
+                    datum_method = rec.method;
+                    datum_tnp_key = rec.tnp_key.clone();
+                    datum_detail = rec.detail.clone();
+                } else if let Some(req_id) = explicit_datum_axis_param {
+                    if let Some(g) = fallback_primary_axis {
+                        resolved_datum_geom = Some(g);
+                        datum_method = GdtBindingMethod::ExplicitFaceId;
+                        datum_detail = format!("Expliziter Bezugsparameter F#{req_id}");
+                    } else {
+                        let msg = format!(
+                            "Expliziter Bezugsparameter F#{req_id} für Bezug '{primary_let}' ungültig"
+                        );
+                        datum_detail = msg.clone();
+                        datum_block_reason = Some(msg);
+                    }
+                } else if !has_structured_target && resolved_datums.is_empty() {
+                    // Controlled legacy compatibility ONLY when both callout and datum list are unannotated legacy.
+                    if let Some(g) = fallback_primary_axis {
+                        resolved_datum_geom = Some(g);
+                        datum_method = GdtBindingMethod::LegacyPrimaryDatumFallback;
+                        datum_detail = format!(
+                            "Legacy-Fallback Bezug '{primary_let}' → Hauptzylinder/-kegel F#{}",
+                            g.face_id
+                        );
+                    } else {
+                        let msg = format!(
+                            "Kein Bezugszylinder/-kegel im B-Rep für Bezug '{primary_let}' vorhanden"
+                        );
+                        datum_detail = msg.clone();
+                        datum_block_reason = Some(msg);
+                    }
+                } else {
+                    let msg =
+                        format!("Bezug '{primary_let}' nicht auflösbar — kein stiller Fallback");
+                    datum_detail = msg.clone();
+                    datum_block_reason = Some(msg);
+                }
+            }
+        }
+    } else if requires_datum {
+        let msg = format!(
+            "ISO 1101 {} erfordert einen gültigen Bezug (Datum)",
+            callout.symbol.label_de()
+        );
+        datum_detail = msg.clone();
+        datum_block_reason = Some(msg);
+    } else {
+        datum_detail = "Formtoleranz ohne Bezug".to_string();
+    }
+
+    let resolved_datum_face_id = resolved_datum_geom.map(|g| g.face_id);
+    let eff_datum_origin = resolved_datum_geom
+        .map(|g| g.origin_mm)
+        .or_else(|| fallback_primary_axis.map(|g| g.origin_mm))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let eff_datum_dir = resolved_datum_geom
+        .map(|g| g.dir)
+        .or_else(|| fallback_primary_axis.map(|g| g.dir))
+        .unwrap_or([0.0, 1.0, 0.0]);
+    let eff_datum_radius_mm = resolved_datum_geom
+        .map(|g| g.radius_mm)
+        .or_else(|| fallback_primary_axis.map(|g| g.radius_mm))
+        .unwrap_or(10.0);
+
+    let is_explicit_target = has_structured_target || explicit_note_face_id.is_some();
+    let pick_metric = |e: &FaceMetrologyEntry| -> Option<f64> {
+        let fi = face_info_map.get(&e.face_id).copied()?;
+        let pts = face_verts.get(&e.face_id).map(Vec::as_slice).unwrap_or(&[]);
+        measure_face_metric_against_datum(
+            callout.symbol,
+            e,
+            fi,
+            pts,
+            resolved_datum_geom,
+            fallback_datum_plane_normal,
+            has_datum,
+            is_non_coaxial_position_note,
+            is_explicit_target,
+        )
     };
 
     let is_planar_symbol = matches!(
         callout.symbol,
         GdtSymbol::Flatness | GdtSymbol::Perpendicularity | GdtSymbol::Parallelism
     );
+    let is_coaxial_rotational_symbol = matches!(
+        callout.symbol,
+        GdtSymbol::Runout
+            | GdtSymbol::Concentricity
+            | GdtSymbol::Circularity
+            | GdtSymbol::Cylindricity
+            | GdtSymbol::Position
+    );
 
-    // 1. Explicit #face_id match (strict: never silently fall through to another face)
+    // --- Step 2: Resolve target face (`tnp_face_key` -> `target_face_signature` -> `target_face_id`;
+    //     ZERO fallback to worst-case when ANY structured binding is present!) ---
     let mut selection_reason: Option<String> = None;
-    let mut selected: Option<(&FaceMetrologyEntry, f64)> = explicit_face_id.and_then(|fid| {
-        entries
-            .iter()
-            .find(|e| e.face_id == fid)
-            .and_then(|e| pick_metric(e).map(|m| (e, m)))
-    });
-    if selected.is_some() {
-        selection_reason = Some(format!(
-            "Explizite Face-ID #{}",
-            explicit_face_id.unwrap_or(0)
-        ));
-    }
+    let mut target_method = GdtBindingMethod::Unresolved;
+    let mut target_tnp_key: Option<String> = callout.tnp_face_key.as_ref().map(ToString::to_string);
+    let mut target_detail = String::new();
+    let mut target_block_reason: Option<String> = None;
+    let mut selected: Option<(&FaceMetrologyEntry, f64)> = None;
 
-    // 2. Diameter hint match for cylindrical/conical symbols (respecting strict internal/external hint)
-    if explicit_face_id.is_none() && selected.is_none() && !is_planar_symbol {
-        if let Some(target_dia) = dia_hint {
-            let tol = (target_dia * 0.05).max(2.0);
-            selected = entries
-                .iter()
-                .filter_map(|e| {
-                    let fi = face_info_map.get(&e.face_id)?;
-                    if !matches_internal_external(fi) {
-                        return None;
-                    }
-                    let r = e.radius_mm?;
-                    let err = (2.0 * r - target_dia).abs();
-                    if err <= tol {
-                        pick_metric(e).map(|m| (e, m, err))
+    if has_structured_target {
+        match resolve_structured_face_binding(
+            work_mesh,
+            tnp_registry,
+            char_len_mm,
+            callout.tnp_face_key.as_ref(),
+            callout.target_face_signature.as_ref(),
+            callout.target_face_id,
+        ) {
+            StructuredFaceResolution::Resolved {
+                face_id: fid,
+                method,
+                tnp_key,
+                detail,
+            } => {
+                target_method = method;
+                target_tnp_key = tnp_key;
+                target_detail = detail.clone();
+                if datum_block_reason.is_none() {
+                    if let Some(entry) = entries.iter().find(|e| e.face_id == fid) {
+                        if let Some(metric) = pick_metric(entry) {
+                            selected = Some((entry, metric));
+                            selection_reason = Some(detail);
+                        } else {
+                            let msg = format!(
+                                "Gebundene Zielfläche F#{fid} ({:?}) ist für ISO 1101 {} gegen Bezug '{}' nicht messbar/unterstützt",
+                                entry.surface_kind,
+                                callout.symbol.label_de(),
+                                if callout.datum.trim().is_empty() {
+                                    "-"
+                                } else {
+                                    callout.datum.trim()
+                                }
+                            );
+                            target_block_reason = Some(msg);
+                        }
                     } else {
-                        None
+                        target_block_reason = Some(format!(
+                            "Gebundene Zielfläche F#{fid} fehlt im Metrologie-Eintrag"
+                        ));
                     }
-                })
-                .min_by(|a, b| {
-                    a.2.total_cmp(&b.2)
-                        .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
-                })
-                .map(|(e, m, _)| (e, m));
-            if selected.is_some() {
-                selection_reason = Some(if strict_internal_only {
-                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm + Innenmerkmal-Filter")
-                } else if strict_external_only {
-                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm + Außenmerkmal-Filter")
-                } else {
-                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm")
-                });
+                }
             }
-        }
-    }
-
-    // 3. Coordinate hint match (e.g. "Y=111 mm") for planar symbols
-    if explicit_face_id.is_none() && selected.is_none() && is_planar_symbol {
-        if let Some((axis_idx, coord_val)) = coord_hint {
-            selected = entries
-                .iter()
-                .filter_map(|e| {
-                    let fi = face_info_map.get(&e.face_id)?;
-                    if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
-                        return None;
-                    }
-                    let c = f64::from(fi.centroid[axis_idx]);
-                    let err = (c - coord_val).abs();
-                    if err <= 2.5 {
-                        pick_metric(e).map(|m| (e, m, err))
-                    } else {
-                        None
-                    }
-                })
-                .min_by(|a, b| {
-                    a.2.total_cmp(&b.2)
-                        .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
-                })
-                .map(|(e, m, _)| (e, m));
-            if selected.is_some() {
-                const AX_LBL: [&str; 3] = ["X", "Y", "Z"];
-                selection_reason = Some(format!(
-                    "Koordinaten-Hinweis {}={coord_val:.1} mm",
-                    AX_LBL[axis_idx]
+            StructuredFaceResolution::Failed { tnp_key, detail } => {
+                target_method = GdtBindingMethod::Unresolved;
+                target_tnp_key = tnp_key;
+                target_detail = detail.clone();
+                target_block_reason = Some(format!(
+                    "Strukturierte Zielbindung fehlgeschlagen: {detail}"
                 ));
             }
+            StructuredFaceResolution::UnboundLegacy => {}
         }
-    }
+    } else if datum_block_reason.is_none() {
+        // Controlled legacy compatibility ONLY for unbound notes without structured binding fields.
+        // 1. Explicit #face_id match in legacy note (strict: never silently fall through)
+        if let Some(fid) = explicit_note_face_id {
+            target_method = GdtBindingMethod::ExplicitFaceId;
+            target_detail = format!("Explizite Face-ID #{fid} aus Notiz");
+            selected = entries
+                .iter()
+                .find(|e| e.face_id == fid)
+                .and_then(|e| pick_metric(e).map(|m| (e, m)));
+            if selected.is_some() {
+                selection_reason = Some(format!("Explizite Face-ID #{fid}"));
+            } else {
+                target_method = GdtBindingMethod::Unresolved;
+            }
+        }
 
-    // 4. Keyword position hint for planar faces (front/top vs spindle/bottom)
-    if explicit_face_id.is_none() && selected.is_none() && is_planar_symbol {
-        let wants_max = note_lower.contains("front")
-            || note_lower.contains("oben")
-            || note_lower.contains("top")
-            || note_lower.contains("anschlag");
-        let wants_min = note_lower.contains("spindel")
-            || note_lower.contains("ap140")
-            || note_lower.contains("hinten")
-            || note_lower.contains("unten")
-            || note_lower.contains("bottom")
-            || note_lower.contains("basis");
-        if wants_max || wants_min {
-            let candidates: Vec<(&FaceMetrologyEntry, f64, f64)> = entries
+        // 2. Diameter hint match for cylindrical/conical symbols
+        if explicit_note_face_id.is_none() && selected.is_none() && !is_planar_symbol {
+            if let Some(target_dia) = dia_hint {
+                let tol = (target_dia * 0.05).max(2.0);
+                selected = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let fi = face_info_map.get(&e.face_id)?;
+                        if !matches_internal_external(fi) {
+                            return None;
+                        }
+                        let r = e.radius_mm?;
+                        let err = (2.0 * r - target_dia).abs();
+                        if err <= tol {
+                            pick_metric(e).map(|m| (e, m, err))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| {
+                        a.2.total_cmp(&b.2)
+                            .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
+                    })
+                    .map(|(e, m, _)| (e, m));
+                if selected.is_some() {
+                    target_method = GdtBindingMethod::LegacyNoteHeuristic;
+                    let lbl = if strict_internal_only {
+                        format!(
+                            "Legacy-Hinweis: Durchmesser Ø{target_dia:.1} mm + Innenmerkmal-Filter"
+                        )
+                    } else if strict_external_only {
+                        format!(
+                            "Legacy-Hinweis: Durchmesser Ø{target_dia:.1} mm + Außenmerkmal-Filter"
+                        )
+                    } else {
+                        format!("Legacy-Hinweis: Durchmesser Ø{target_dia:.1} mm")
+                    };
+                    target_detail = lbl.clone();
+                    selection_reason = Some(lbl);
+                }
+            }
+        }
+
+        // 3. Coordinate hint match (e.g. "Y=111 mm") for planar symbols
+        if explicit_note_face_id.is_none() && selected.is_none() && is_planar_symbol {
+            if let Some((axis_idx, coord_val)) = coord_hint {
+                selected = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let fi = face_info_map.get(&e.face_id)?;
+                        if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
+                            return None;
+                        }
+                        let c = f64::from(fi.centroid[axis_idx]);
+                        let err = (c - coord_val).abs();
+                        if err <= 2.5 {
+                            pick_metric(e).map(|m| (e, m, err))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| {
+                        a.2.total_cmp(&b.2)
+                            .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
+                    })
+                    .map(|(e, m, _)| (e, m));
+                if selected.is_some() {
+                    const AX_LBL: [&str; 3] = ["X", "Y", "Z"];
+                    target_method = GdtBindingMethod::LegacyNoteHeuristic;
+                    let lbl = format!(
+                        "Legacy-Hinweis: Koordinate {}={coord_val:.1} mm",
+                        AX_LBL[axis_idx]
+                    );
+                    target_detail = lbl.clone();
+                    selection_reason = Some(lbl);
+                }
+            }
+        }
+
+        // 4. Keyword position hint for planar faces (front/top vs spindle/bottom)
+        if explicit_note_face_id.is_none() && selected.is_none() && is_planar_symbol {
+            let wants_max = note_lower.contains("front")
+                || note_lower.contains("oben")
+                || note_lower.contains("top")
+                || note_lower.contains("anschlag");
+            let wants_min = note_lower.contains("spindel")
+                || note_lower.contains("ap140")
+                || note_lower.contains("hinten")
+                || note_lower.contains("unten")
+                || note_lower.contains("bottom")
+                || note_lower.contains("basis");
+            if wants_max || wants_min {
+                let candidates: Vec<(&FaceMetrologyEntry, f64, f64)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let fi = face_info_map.get(&e.face_id)?;
+                        if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
+                            return None;
+                        }
+                        let m = pick_metric(e)?;
+                        let s = dot3(
+                            sub3(f32_to_f64_3(fi.centroid), eff_datum_origin),
+                            eff_datum_dir,
+                        );
+                        Some((e, m, s))
+                    })
+                    .collect();
+                if !candidates.is_empty() {
+                    selected = if wants_max {
+                        candidates
+                            .into_iter()
+                            .max_by(|a, b| a.2.total_cmp(&b.2))
+                            .map(|(e, m, _)| (e, m))
+                    } else {
+                        candidates
+                            .into_iter()
+                            .min_by(|a, b| a.2.total_cmp(&b.2))
+                            .map(|(e, m, _)| (e, m))
+                    };
+                    if selected.is_some() {
+                        target_method = GdtBindingMethod::LegacyNoteHeuristic;
+                        let lbl = if wants_max {
+                            "Legacy-Hinweis: Lage (Stirn-/Anschlagfläche)".to_string()
+                        } else {
+                            "Legacy-Hinweis: Lage (Spindel-/Basisfläche)".to_string()
+                        };
+                        target_detail = lbl.clone();
+                        selection_reason = Some(lbl);
+                    }
+                }
+            }
+        }
+
+        // 5. General functional selection for unbound legacy notes ONLY
+        if explicit_note_face_id.is_none() && selected.is_none() {
+            let mut functional: Vec<(&FaceMetrologyEntry, f64)> = entries
                 .iter()
                 .filter_map(|e| {
-                    let fi = face_info_map.get(&e.face_id)?;
-                    if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
+                    if is_coaxial_rotational_symbol
+                        && !matches!(e.surface_kind, SurfaceKind::Cylinder | SurfaceKind::Cone)
+                    {
+                        return None;
+                    }
+                    if is_planar_symbol && e.surface_kind != SurfaceKind::Plane {
                         return None;
                     }
                     let m = pick_metric(e)?;
-                    let s = dot3(sub3(f32_to_f64_3(fi.centroid), datum_origin), datum_dir);
-                    Some((e, m, s))
+                    let fi = face_info_map.get(&e.face_id)?;
+                    if !is_planar_symbol {
+                        let tilt = e.axis_tilt_deg.unwrap_or(0.0);
+                        let ecc_mm = e.axis_eccentricity_um.unwrap_or(0.0) * 1e-3;
+                        if !is_functional_coaxial_candidate(
+                            fi,
+                            e.radius_mm.unwrap_or(fi.radius_mm),
+                            tilt,
+                            ecc_mm,
+                            eff_datum_radius_mm,
+                        ) {
+                            return None;
+                        }
+                        if !matches_internal_external(fi) {
+                            return None;
+                        }
+                    }
+                    Some((e, m))
                 })
                 .collect();
-            if !candidates.is_empty() {
-                selected = if wants_max {
-                    candidates
-                        .into_iter()
-                        .max_by(|a, b| a.2.total_cmp(&b.2))
-                        .map(|(e, m, _)| (e, m))
-                } else {
-                    candidates
-                        .into_iter()
-                        .min_by(|a, b| a.2.total_cmp(&b.2))
-                        .map(|(e, m, _)| (e, m))
-                };
-                if selected.is_some() {
-                    selection_reason = Some(if wants_max {
-                        "Lage-Hinweis (Stirn-/Anschlagfläche)".to_string()
-                    } else {
-                        "Lage-Hinweis (Spindel-/Basisfläche)".to_string()
-                    });
+
+            if matches!(callout.symbol, GdtSymbol::Runout | GdtSymbol::Concentricity) {
+                if let Some(da_id) = resolved_datum_face_id {
+                    let non_datum: Vec<(&FaceMetrologyEntry, f64)> = functional
+                        .iter()
+                        .copied()
+                        .filter(|(e, _)| e.face_id != da_id)
+                        .collect();
+                    if !non_datum.is_empty() {
+                        functional = non_datum;
+                    }
                 }
+            }
+
+            selected = functional.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+            if selected.is_some() {
+                target_method = GdtBindingMethod::LegacyNoteHeuristic;
+                let lbl = if strict_internal_only {
+                    "Legacy-Hinweis: Funktionale Worst-Case-Innenfläche".to_string()
+                } else if strict_external_only {
+                    "Legacy-Hinweis: Funktionale Worst-Case-Außenfläche".to_string()
+                } else {
+                    "Legacy-Hinweis: Funktionale Worst-Case-Fläche".to_string()
+                };
+                target_detail = lbl.clone();
+                selection_reason = Some(lbl);
             }
         }
     }
 
-    // 5. General worst-case functional face selection for the requested GD&T symbol
-    // Strictly preserves explicit internal/external semantic hints — NEVER silently falls back
-    // from an internal bore hint to an external shaft face (returns NotVerified instead).
-    if explicit_face_id.is_none() && selected.is_none() {
-        let mut functional: Vec<(&FaceMetrologyEntry, f64)> = entries
-            .iter()
-            .filter_map(|e| {
-                let m = pick_metric(e)?;
-                let fi = face_info_map.get(&e.face_id)?;
-                if !is_planar_symbol {
-                    let tilt = e.axis_tilt_deg.unwrap_or(0.0);
-                    let ecc_mm = e.axis_eccentricity_um.unwrap_or(0.0) * 1e-3;
-                    if !is_functional_coaxial_candidate(
-                        fi,
-                        e.radius_mm.unwrap_or(fi.radius_mm),
-                        tilt,
-                        ecc_mm,
-                        datum_radius_mm,
-                    ) {
-                        return None;
-                    }
-                    if !matches_internal_external(fi) {
-                        return None;
-                    }
-                }
-                Some((e, m))
-            })
-            .collect();
-
-        // For relative datum checks (Runout / Concentricity), prefer non-datum functional faces
-        // when at least one exists so eccentric features are never masked by datum A itself.
-        if matches!(callout.symbol, GdtSymbol::Runout | GdtSymbol::Concentricity) {
-            if let Some(da_id) = datum_axis_face_id {
-                let non_datum: Vec<(&FaceMetrologyEntry, f64)> = functional
-                    .iter()
-                    .copied()
-                    .filter(|(e, _)| e.face_id != da_id)
-                    .collect();
-                if !non_datum.is_empty() {
-                    functional = non_datum;
-                }
-            }
-        }
-
-        selected = functional.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
-        if selected.is_some() {
-            selection_reason = Some(if strict_internal_only {
-                "Funktionale Worst-Case-Innenfläche".to_string()
-            } else if strict_external_only {
-                "Funktionale Worst-Case-Außenfläche".to_string()
-            } else {
-                "Funktionale Worst-Case-Fläche".to_string()
-            });
-        }
+    // If datum failed, force selected = None so fail-closed NotVerified is guaranteed
+    if datum_block_reason.is_some() {
+        selected = None;
     }
 
     let (
@@ -1497,10 +2710,6 @@ fn evaluate_gdt_callout(
                 fi_opt.map(|fi| fi.is_internal).unwrap_or(false),
             );
             let vert_count = face_verts.get(&entry.face_id).map(|v| v.len()).unwrap_or(0);
-            // Combine three ISO GUM uncertainty sources in quadrature:
-            //   1) coordinate / f32 kernel quantization (`base_uncertainty_um`),
-            //   2) mesh tessellation chordal sag (`tess_um`, 0 for exact analytic cylinder axis checks & planes),
-            //   3) method / sampling approximation error (`method_um`: sparse sampling, cone fit, angular span).
             let uses_analytic_cylinder_axis_only = entry.surface_kind == SurfaceKind::Cylinder
                 && matches!(
                     callout.symbol,
@@ -1534,7 +2743,6 @@ fn evaluate_gdt_callout(
                 sparse_um + cone_fit_um
             };
             let unc_um = (base_uncertainty_um.powi(2) + tess_um.powi(2) + method_um.powi(2)).sqrt();
-            // ISO GUM / ISO 14253-1:2017 expanded uncertainty U = k * u_c (k = 2, ~95% confidence)
             let expanded_unc_um = 2.0 * unc_um;
             let guard_mm = expanded_unc_um * 1e-3;
 
@@ -1558,10 +2766,6 @@ fn evaluate_gdt_callout(
                     ),
                 )
             } else {
-                // ISO 14253-1:2017 guard-band decision rule for unilateral tolerance [0, T]:
-                //   - Conformance:     measured + U <= T  -> PASS
-                //   - NonConformance:  measured - U >  T  -> FAIL
-                //   - Indeterminate:   T - U < measured <= T + U -> NOT_VERIFIED (guard band violated)
                 let margin = callout.tolerance_mm - meas_mm;
                 let (zone, st, ok, zone_de) = if meas_mm + guard_mm <= callout.tolerance_mm + 1e-6 {
                     (
@@ -1591,6 +2795,11 @@ fn evaluate_gdt_callout(
                     .unwrap_or_default();
                 let datum_ctx = if callout.datum.is_empty() {
                     String::new()
+                } else if let Some(dfid) = resolved_datum_face_id {
+                    format!(
+                        " [Bezug {} → F#{} ({:?})]",
+                        callout.datum, dfid, datum_method
+                    )
                 } else if datum_letters.is_empty() {
                     format!(" [Bezug {}]", callout.datum)
                 } else {
@@ -1639,7 +2848,25 @@ fn evaluate_gdt_callout(
             }
         }
         None => {
-            let (reason, sel_fail_reason) = if let Some(fid) = explicit_face_id {
+            let (reason, sel_fail_reason) = if let Some(ref dblock) = datum_block_reason {
+                (
+                    format!(
+                        "NOT_VERIFIED: {} ({}) — {dblock}",
+                        callout.symbol.label_de(),
+                        callout.note
+                    ),
+                    dblock.clone(),
+                )
+            } else if let Some(ref tblock) = target_block_reason {
+                (
+                    format!(
+                        "NOT_VERIFIED: {} ({}) — {tblock}",
+                        callout.symbol.label_de(),
+                        callout.note
+                    ),
+                    tblock.clone(),
+                )
+            } else if let Some(fid) = explicit_note_face_id {
                 (
                     format!(
                         "NOT_VERIFIED: Explizite Fläche #{fid} nicht vorhanden oder nicht für {} ({}) messbar",
@@ -1658,13 +2885,13 @@ fn evaluate_gdt_callout(
                     ),
                     "Fehlende TED-Referenzmaße oder Bezugssystem".to_string(),
                 )
-            } else if callout.symbol == GdtSymbol::Angularity && !has_datum {
+            } else if callout.symbol == GdtSymbol::Angularity {
                 (
                     format!(
-                        "NOT_VERIFIED: ISO 1101 Neigung ({}) erfordert einen gültigen Bezug (Datum)",
+                        "NOT_VERIFIED: ISO 1101 Neigung ({}) erfordert theoretisch genauen Nennwinkel (TED) und gültigen Bezug",
                         callout.note
                     ),
-                    "Fehlender Bezug (Datum)".to_string(),
+                    "Fehlender Nennwinkel (TED) oder Bezug (Datum)".to_string(),
                 )
             } else if !is_planar_symbol && strict_internal_only {
                 (
@@ -1718,7 +2945,32 @@ fn evaluate_gdt_callout(
         }
     };
 
+    let binding_trace = GdtBindingTrace {
+        target_method,
+        target_face_id: face_id,
+        target_tnp_key,
+        target_detail: if target_detail.is_empty() {
+            final_selection_reason.clone().unwrap_or_default()
+        } else {
+            target_detail
+        },
+        datum_letter: primary_datum_letter,
+        datum_method,
+        datum_face_id: resolved_datum_face_id,
+        datum_tnp_key,
+        datum_detail,
+    };
+    let uses_legacy_heuristic_binding = binding_trace.uses_legacy_heuristic();
+    let detail_de = if uses_legacy_heuristic_binding && status == MetrologyStatus::Pass {
+        format!(
+            "{detail_de} [LEGACY-HEURISTIK: ungebundene Ziel-/Bezugsfläche — kein belegter Nachweis für Industriefreigabe (NOT_VERIFIED unter Industrial Release)]"
+        )
+    } else {
+        detail_de
+    };
+
     GdtVerificationItem {
+        pmi_id,
         symbol: callout.symbol,
         datum: callout.datum.clone(),
         tolerance_mm: callout.tolerance_mm,
@@ -1732,6 +2984,10 @@ fn evaluate_gdt_callout(
         guard_band_mm,
         decision_zone,
         face_id,
+        resolved_target_face_id: face_id,
+        resolved_datum_face_id,
+        binding_trace: Some(binding_trace),
+        uses_legacy_heuristic_binding,
         selected_face_type,
         selection_reason: final_selection_reason,
         note: callout.note.clone(),

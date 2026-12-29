@@ -1099,6 +1099,22 @@ pub struct DetectedThread {
 }
 
 impl DetectedThread {
+    /// Returns `true` iff this thread comes from an authoritative engineering definition
+    /// (`ExplicitFeature` or modeled 3D helical thread geometry `Modeled3DHelix`), matching
+    /// CAM tapping eligibility. Pure geometric diameter matches (`IsoCoreDrillMatch` /
+    /// `IsoExternalNominalMatch`) return `false` and MUST be treated strictly as unverified hints.
+    pub const fn is_authoritative(&self) -> bool {
+        matches!(
+            self.source,
+            ThreadDetectionSource::ExplicitFeature | ThreadDetectionSource::Modeled3DHelix
+        )
+    }
+
+    /// Returns `true` iff this entry is an unverified geometric diameter heuristic hint.
+    pub const fn is_heuristic(&self) -> bool {
+        !self.is_authoritative()
+    }
+
     /// Constructs an authoritative `ExplicitFeature` thread (`confidence = 1.0`).
     #[allow(clippy::too_many_arguments)]
     pub fn explicit(
@@ -2250,7 +2266,9 @@ fn overlaps_existing(
         }
         if let Some(u) = v3_normalize(t.axis_dir) {
             let axial_dist = v3_dot(v3_sub(axis_origin, t.axis_origin), u).abs();
-            if axial_dist <= 0.5 * (t.length_mm + length_mm) + 1.5 {
+            // Require true axial overlap or direct contact (<= 0.25 mm gap) so two opposing
+            // coaxial blind holes separated by a thin solid web (e.g. 1.0 mm) stay distinct.
+            if axial_dist <= 0.5 * (t.length_mm + length_mm) + 0.25 {
                 return true;
             }
         }
@@ -2258,24 +2276,134 @@ fn overlaps_existing(
     false
 }
 
+fn thread_source_priority(source: ThreadDetectionSource) -> u8 {
+    match source {
+        ThreadDetectionSource::ExplicitFeature => 3,
+        ThreadDetectionSource::Modeled3DHelix => 2,
+        ThreadDetectionSource::IsoCoreDrillMatch => 1,
+        ThreadDetectionSource::IsoExternalNominalMatch => 0,
+    }
+}
+
+/// Deduplicates coaxial, axially overlapping or contacting threads on the same internal/external
+/// side (e.g. two 180° circumferentially split STEP half-cylinders or axially split through-bore
+/// segments), preserving authoritative sources first while keeping opposing blind holes separated
+/// by a solid web (> 0.25 mm axial gap) strictly distinct.
+pub fn deduplicate_coaxial_threads(mut threads: Vec<DetectedThread>) -> Vec<DetectedThread> {
+    if threads.len() <= 1 {
+        return threads;
+    }
+    threads.sort_by(|a, b| {
+        thread_source_priority(b.source)
+            .cmp(&thread_source_priority(a.source))
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| {
+                let fa = if a.face_id == 0 { u32::MAX } else { a.face_id };
+                let fb = if b.face_id == 0 { u32::MAX } else { b.face_id };
+                fa.cmp(&fb)
+            })
+            .then_with(|| a.designation.cmp(&b.designation))
+    });
+
+    let mut deduped: Vec<DetectedThread> = Vec::with_capacity(threads.len());
+    for cand in threads {
+        let mut merged_into: Option<usize> = None;
+        for (idx, existing) in deduped.iter().enumerate() {
+            if existing.is_internal != cand.is_internal {
+                continue;
+            }
+            let radial_tol = (0.25 * existing.nominal_dia_mm.max(cand.nominal_dia_mm)).max(0.75);
+            if !axes_coaxial(
+                existing.axis_origin,
+                existing.axis_dir,
+                cand.axis_origin,
+                cand.axis_dir,
+                0.985,
+                radial_tol,
+            ) {
+                continue;
+            }
+            if let Some(u) = v3_normalize(existing.axis_dir) {
+                let axial_dist = v3_dot(v3_sub(cand.axis_origin, existing.axis_origin), u).abs();
+                if axial_dist <= 0.5 * (existing.length_mm + cand.length_mm) + 0.25 {
+                    merged_into = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = merged_into {
+            let ex = &mut deduped[idx];
+            if cand.face_id != 0
+                && (ex.face_id == 0 || (cand.face_id < ex.face_id && cand.source == ex.source))
+            {
+                ex.face_id = cand.face_id;
+            }
+            // If both entries describe the same thread across axially split segments, union their axial span.
+            if ex.designation.eq_ignore_ascii_case(&cand.designation)
+                && ex.left_hand == cand.left_hand
+                && (ex.pitch_mm - cand.pitch_mm).abs() <= 0.05
+            {
+                if let Some(u) = v3_normalize(ex.axis_dir) {
+                    let ex_lo = -0.5 * ex.length_mm.max(0.0);
+                    let ex_hi = 0.5 * ex.length_mm.max(0.0);
+                    let c_mid = v3_dot(v3_sub(cand.axis_origin, ex.axis_origin), u);
+                    let c_half = 0.5 * cand.length_mm.max(0.0);
+                    let u_lo = ex_lo.min(c_mid - c_half);
+                    let u_hi = ex_hi.max(c_mid + c_half);
+                    let new_len = (u_hi - u_lo).max(ex.length_mm);
+                    let shift = 0.5 * (u_lo + u_hi);
+                    ex.axis_origin = v3_add(ex.axis_origin, v3_scale(u, shift));
+                    ex.length_mm = new_len;
+                }
+            }
+        } else {
+            deduped.push(cand);
+        }
+    }
+    deduped
+}
+
+/// Partitions a thread list strictly into `(authoritative_threads, heuristic_thread_hints)`.
+///
+/// Authoritative threads (`ExplicitFeature` | `Modeled3DHelix`) are safe for manufacturing
+/// drawings (SVG/PDF/DXF/hole table), STEP AP242 `THREAD:` annotations, PMI JSON `"threads"`,
+/// and CAM tapping. Pure diameter matches (`IsoCoreDrillMatch` / `IsoExternalNominalMatch`) are
+/// separated into unverified `heuristic_thread_hints`.
+pub fn partition_authoritative_and_heuristic_threads(
+    threads: &[DetectedThread],
+) -> (Vec<DetectedThread>, Vec<DetectedThread>) {
+    let mut authoritative = Vec::new();
+    let mut heuristic = Vec::new();
+    for t in threads {
+        if t.is_authoritative() {
+            authoritative.push(t.clone());
+        } else {
+            heuristic.push(t.clone());
+        }
+    }
+    (authoritative, heuristic)
+}
+
 /// Automatically recognizes ISO threads across **all 3D axes** (X, Y, Z, and arbitrary tilted axes)
 /// from a tessellated [`RenderMesh`], combined with any explicit parametric [`DetectedThread`]s.
 ///
 /// Pipeline:
-/// 1. Preserves all `explicit` threads (`ExplicitFeature`) with top priority.
+/// 1. Preserves and deduplicates all `explicit` threads (`ExplicitFeature`) with top priority
+///    (merging duplicate annotations on 2×180° split through-cylinders while keeping opposing
+///    blind holes separated by a solid web strictly distinct).
 /// 2. Deduplicates coaxial split-cylinder faces (e.g. two 180° half-cylinders merge into one bore/shaft).
 /// 3. Detects modeled 3D helical thread face clusters (`BSpline` / `Other` narrow axial-band faces
 ///    with periodic pitch spacing -> `Modeled3DHelix`, `confidence = 0.75`).
 /// 4. Matches internal full cylindrical bores against `ISO_THREAD_SPECS` DIN 336 core drill diameters
 ///    within `±0.12 mm` (`IsoCoreDrillMatch`, `confidence = 0.85`).
-/// 5. Detects external cylindrical shafts matching standard ISO external nominal diameters when
+/// 5. Detects external cylindrical shafts matching standard ISO nominal diameters when
 ///    cylindrical span `>= 1.5 * pitch` and not already covered (`IsoExternalNominalMatch`,
 ///    `confidence = 0.65`).
 pub fn recognize_threads_from_mesh(
     mesh: &RenderMesh,
     explicit: &[DetectedThread],
 ) -> Vec<DetectedThread> {
-    let mut detected: Vec<DetectedThread> = explicit.to_vec();
+    let mut detected: Vec<DetectedThread> = deduplicate_coaxial_threads(explicit.to_vec());
     let cyl_groups = group_coaxial_cylinders(mesh);
 
     // 1. Detect modeled 3D helical thread clusters (BSpline / Other periodic axial bands)

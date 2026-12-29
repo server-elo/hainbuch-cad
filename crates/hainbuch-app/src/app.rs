@@ -121,6 +121,7 @@ pub struct HainbuchCadApp {
     last_workholding_identity_sha256: Option<String>,
     in_flight_motion_job: Option<InFlightMotionJob>,
     in_flight_design_table_job: Option<InFlightDesignTableJob>,
+    cam_invalidation_epoch: u64,
     last_motion_asm_doc_gen: u64,
     last_motion_asm_revision: u64,
     live_sync: LiveSyncBridge,
@@ -887,6 +888,7 @@ impl HainbuchCadApp {
             last_workholding_identity_sha256: None,
             in_flight_motion_job: None,
             in_flight_design_table_job: None,
+            cam_invalidation_epoch: 0,
             last_motion_asm_doc_gen,
             last_motion_asm_revision: last_published_asm_rev,
             live_sync,
@@ -1014,6 +1016,7 @@ impl HainbuchCadApp {
             last_workholding_identity_sha256: None,
             in_flight_motion_job: None,
             in_flight_design_table_job: None,
+            cam_invalidation_epoch: 0,
             last_motion_asm_doc_gen,
             last_motion_asm_revision: last_published_asm_rev,
             live_sync: LiveSyncBridge::noop_for_test(),
@@ -1139,9 +1142,12 @@ impl HainbuchCadApp {
         self.workspaces.calculix_lab.reset_for_new_document();
         self.workspaces.openfoam_lab.reset_for_new_document();
         self.workspaces.optimize.clear_results();
+        self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
         self.workspaces.cam.clear_results();
         self.workspaces.cam.cam_cfg.fixtures.clear();
         self.workspaces.drawing.drawing_out = None;
+        self.workspaces.drawing.drawing_only_datums.clear();
+        self.workspaces.drawing.drawing_only_gdt.clear();
         self.workspaces.drawing.last_freshness = None;
         self.workspaces.drawing.last_live_identity = None;
         self.workspaces.drawing.last_export_error = None;
@@ -1187,8 +1193,10 @@ impl HainbuchCadApp {
     }
 
     pub(crate) fn sync_pmi_from_part_to_drawing(&mut self) {
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
         self.bump_drawing_job_generation_and_cancel_if_active();
         self.sync_drawing_freshness();
         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
@@ -2238,6 +2246,7 @@ impl HainbuchCadApp {
         self.sync_drawing_freshness();
         self.sync_featureworks_freshness();
         self.sync_tolerance_scan_freshness();
+        self.sync_cam_freshness();
 
         let has_graph = self.workspaces.optimize.evidence_graph.is_some();
         if !has_graph {
@@ -2605,8 +2614,13 @@ impl HainbuchCadApp {
         if cfg.title.trim().is_empty() {
             cfg.title = self.ctrl.doc.name.clone();
         }
-        cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let (datums, gdts) = crate::workspaces::drawing::merge_model_and_drawing_only_pmi(
+            &self.ctrl.doc,
+            &self.workspaces.drawing.drawing_only_datums,
+            &self.workspaces.drawing.drawing_only_gdt,
+        );
+        cfg.datum_tags = datums;
+        cfg.gdt_callouts = gdts;
         cfg
     }
 
@@ -2645,8 +2659,10 @@ impl HainbuchCadApp {
     /// and bumps `drawing_job_generation` + cancels any superseded in-flight async HLR job whenever
     /// any identity component (geometry, B-Rep, material, title/rev/sheet/config, PMI, BOM, approval) drifts.
     pub(crate) fn sync_drawing_freshness(&mut self) {
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
         let live_id = self.live_drawing_identity();
         let live_sha = live_id
             .as_ref()
@@ -2686,8 +2702,10 @@ impl HainbuchCadApp {
         if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
             self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
         }
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
         let Some(captured_id) = self.live_drawing_identity() else {
             let msg = "Live-Zeichnungsidentitaet konnte nicht berechnet werden".to_string();
             self.status_toast = format!("Async-HLR Fehler: {msg}");
@@ -2836,8 +2854,10 @@ impl HainbuchCadApp {
         if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
             self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
         }
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
 
         if let Some(reason) = self.active_invalid_sketch_gate_reason() {
             let msg = format!(
@@ -2965,11 +2985,19 @@ impl HainbuchCadApp {
 
     fn show_drawing_panel(&mut self, ctx: &egui::Context) {
         let pre_pmi_snap = self.ctrl.doc.clone();
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
         let mut outcome = crate::workspaces::drawing::DrawingUiOutcome::default();
         let effective_geom_stale =
             self.ctrl.geometry_stale || self.active_invalid_sketch_gate_reason().is_some();
+        let active_metrology = self
+            .workspaces
+            .metrology
+            .brep_report
+            .as_ref()
+            .or(self.dimxpert.metrology_report.as_ref());
         egui::CentralPanel::default().show(ctx, |ui| {
             outcome = crate::workspaces::drawing::ui_drawing(
                 &mut self.workspaces.drawing,
@@ -2982,14 +3010,22 @@ impl HainbuchCadApp {
                 &self.ctrl.mass_props,
                 self.ctrl.mass_grams,
                 Some(&self.ctrl.tnp_registry),
+                active_metrology,
                 self.worker.is_busy(),
                 self.worker.active_label(),
                 &mut self.status_toast,
             );
         });
         if outcome.pmi_mutated {
-            self.ctrl.doc.pmi_datums = self.workspaces.drawing.drawing_cfg.datum_tags.clone();
-            self.ctrl.doc.pmi_gdt = self.workspaces.drawing.drawing_cfg.gdt_callouts.clone();
+            let (model_datums, model_gdts) =
+                crate::workspaces::drawing::extract_model_pmi_from_drawing_state(
+                    &self.workspaces.drawing,
+                );
+            self.ctrl.doc.pmi_datums = model_datums;
+            self.ctrl.doc.pmi_gdt = model_gdts;
+            self.ctrl
+                .doc
+                .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
             self.ctrl
                 .push_undo_snapshot_labeled(pre_pmi_snap, "2D-Zeichnung PMI/GD&T");
             self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
@@ -3030,6 +3066,154 @@ impl HainbuchCadApp {
                     .save_file()
                 {
                     let _ = self.export_drawing_to_path(format, policy, auto_regen_if_stale, &p);
+                }
+            }
+        }
+    }
+
+    fn cam_doc_revision(&self) -> u64 {
+        self.ctrl
+            .mesh_revision
+            .wrapping_add(self.cam_invalidation_epoch)
+    }
+
+    pub(crate) fn live_cam_identity(&self) -> Option<hainbuch_core::cam::CamBuildIdentity> {
+        if self.ctrl.solid.is_none()
+            || self.ctrl.geometry_stale
+            || self.active_invalid_sketch_gate_reason().is_some()
+        {
+            return None;
+        }
+        Some(hainbuch_core::cam::compute_cam_build_identity(
+            &self.ctrl.doc,
+            self.ctrl.solid.as_ref(),
+            &self.ctrl.mesh,
+            &self.ctrl.mass_props,
+            &self.workspaces.cam.cam_cfg,
+            self.cam_doc_revision(),
+        ))
+    }
+
+    pub(crate) fn sync_cam_freshness(&mut self) {
+        if self.workspaces.cam.cam_out.is_none() {
+            self.workspaces.cam.last_live_identity = None;
+            self.workspaces.cam.last_export_verdict = None;
+            return;
+        }
+        let live_id = self.live_cam_identity();
+        let _ = self.workspaces.cam.sync_freshness(live_id.as_ref());
+    }
+
+    /// Unified fail-closed Desktop NC G-code export gate used by BOTH UI file dialogs and
+    /// headless multi-frame egui E2E tests.
+    ///
+    /// Evaluates [`hainbuch_core::cam::validate_cam_export_safety`] against the live
+    /// [`hainbuch_core::cam::CamBuildIdentity`] and writes exclusively via
+    /// [`hainbuch_core::cam::write_verified_cam_gcode_file`]: on ANY collision, unremoved-stock,
+    /// controller-modal, travel/syntax, cancelled, or stale/missing block, writes **0 bytes**
+    /// and leaves any existing target file (sentinel) 100 % byte-identical.
+    pub(crate) fn export_cam_gcode_to_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<usize, String> {
+        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+            let msg =
+                format!("NC-Export blockiert (fehlerhafte Skizze - 0 Bytes geschrieben): {reason}");
+            self.workspaces.cam.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        if self.workspaces.cam.cam_out.is_none() {
+            let msg = "NC-Export blockiert (kein CAM-Programm erzeugt - 0 Bytes geschrieben)."
+                .to_string();
+            self.workspaces.cam.last_live_identity = None;
+            self.workspaces.cam.last_export_verdict = None;
+            self.workspaces.cam.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+        let Some(live_id) = self.live_cam_identity() else {
+            let msg =
+                "NC-Export blockiert (kein gueltiger aktueller 3D-Koerper - 0 Bytes geschrieben)."
+                    .to_string();
+            self.workspaces.cam.sync_freshness(None);
+            self.workspaces.cam.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let _ = self.workspaces.cam.sync_freshness(Some(&live_id));
+        let Some(ref cam_res) = self.workspaces.cam.cam_out else {
+            let msg = "NC-Export blockiert (kein CAM-Programm erzeugt - 0 Bytes geschrieben)."
+                .to_string();
+            self.workspaces.cam.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let verdict = hainbuch_core::cam::validate_cam_export_safety(cam_res, Some(&live_id));
+        self.workspaces.cam.last_export_verdict = Some(verdict.clone());
+        match hainbuch_core::cam::write_verified_cam_gcode_file(path, cam_res, Some(&live_id)) {
+            Ok(bytes) => {
+                self.workspaces.cam.last_export_error = None;
+                self.workspaces.cam.last_export_path = Some(path.to_path_buf());
+                self.workspaces.cam.last_export_bytes = Some(bytes);
+                self.status_toast = format!(
+                    "CNC-Entwurf ({bytes} Bytes, NICHT maschinengeprueft) atomar exportiert: {}",
+                    path.display()
+                );
+                Ok(bytes)
+            }
+            Err(err) => {
+                self.workspaces.cam.last_export_error = Some(err.clone());
+                self.status_toast = err.clone();
+                Err(err)
+            }
+        }
+    }
+
+    fn show_cam_panel(&mut self, ctx: &egui::Context) {
+        let effective_geom_stale =
+            self.ctrl.geometry_stale || self.active_invalid_sketch_gate_reason().is_some();
+        let doc_rev = self.cam_doc_revision();
+        let mut outcome = crate::workspaces::cam::CamUiOutcome::default();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                outcome = crate::workspaces::cam::ui_cam(
+                    &mut self.workspaces.cam,
+                    ui,
+                    &self.ctrl.doc,
+                    self.ctrl.solid.as_ref(),
+                    effective_geom_stale,
+                    &self.ctrl.mesh,
+                    &self.ctrl.mass_props,
+                    doc_rev,
+                    &mut self.status_toast,
+                );
+            });
+        });
+        if outcome.cfg_mutated || outcome.cancelled {
+            self.sync_cam_freshness();
+        }
+        match outcome.action {
+            crate::workspaces::cam::CamUiAction::None => {}
+            crate::workspaces::cam::CamUiAction::Open3DOverlay => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.status_toast = "3D CAM-Werkzeugwege im Viewport aktiviert".into();
+            }
+            crate::workspaces::cam::CamUiAction::ExportGcode => {
+                let ext = self
+                    .workspaces
+                    .cam
+                    .cam_out
+                    .as_ref()
+                    .map(|c| c.post_processor.file_ext())
+                    .unwrap_or("nc");
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}_ENTWURF.{ext}", self.ctrl.doc.name))
+                    .add_filter("CNC Programm", &[ext])
+                    .save_file()
+                {
+                    let _ = self.export_cam_gcode_to_path(&p);
                 }
             }
         }
@@ -3139,8 +3323,13 @@ impl HainbuchCadApp {
         path: &std::path::Path,
     ) -> Result<hainbuch_core::project::ProjectManifest, String> {
         let mut drawing_cfg = self.workspaces.drawing.drawing_cfg.clone();
-        drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let (datums, gdts) = crate::workspaces::drawing::merge_model_and_drawing_only_pmi(
+            &self.ctrl.doc,
+            &self.workspaces.drawing.drawing_only_datums,
+            &self.workspaces.drawing.drawing_only_gdt,
+        );
+        drawing_cfg.datum_tags = datums;
+        drawing_cfg.gdt_callouts = gdts;
         let pkg = ProjectPackage::from_part_with_evidence(
             self.ctrl.doc.clone(),
             Some(drawing_cfg.clone()),
@@ -7163,20 +7352,23 @@ impl HainbuchCadApp {
         self.ctrl
             .doc
             .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
-        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
         let Some(ref solid) = self.ctrl.solid else {
             let msg = "Kein gueltiger 3D-Koerper fuer STEP-AP242-Export vorhanden".to_string();
             self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {msg}");
             return Err(msg);
         };
-        let drw = hainbuch_core::drawing::generate_drawing(
+        let drw = hainbuch_core::drawing::generate_drawing_with_tnp(
             &self.ctrl.doc,
             solid,
             &self.ctrl.mesh,
             &self.ctrl.mass_props,
             self.ctrl.mass_grams,
             &self.workspaces.drawing.drawing_cfg,
+            Some(&self.ctrl.tnp_registry),
         );
         let policy = if allow_lossy {
             hainbuch_core::drawing::StepAp242ExportFidelityPolicy::ExploratoryAllowLoss
@@ -8048,6 +8240,7 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.undo_step() {
+                        self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
@@ -8086,6 +8279,7 @@ impl HainbuchCadApp {
                     self.cancel_pending_cmd(ctx);
                     let done = self.ctrl.undo_steps(n);
                     if done > 0 {
+                        self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
@@ -8114,6 +8308,7 @@ impl HainbuchCadApp {
                 } else {
                     self.cancel_pending_cmd(ctx);
                     if self.ctrl.redo_step() {
+                        self.cam_invalidation_epoch = self.cam_invalidation_epoch.wrapping_add(1);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.sync_featureworks_freshness();
                         self.sync_pmi_from_part_to_drawing();
@@ -9437,7 +9632,14 @@ impl HainbuchCadApp {
                     self.workspaces.cam.overlay_revision
                 };
                 let thread_overlay_lines = if self.show_cosmetic_threads {
-                    build_cosmetic_thread_rings(&self.ctrl.detected_threads)
+                    let authoritative_threads: Vec<_> = self
+                        .ctrl
+                        .detected_threads
+                        .iter()
+                        .filter(|t| t.is_authoritative())
+                        .cloned()
+                        .collect();
+                    build_cosmetic_thread_rings(&authoritative_threads)
                 } else {
                     Vec::new()
                 };
@@ -12730,24 +12932,7 @@ impl eframe::App for HainbuchCadApp {
                 self.show_optimize_panel(ctx);
             }
             CenterMode::Cam => {
-                let mut open_3d_cam = false;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        open_3d_cam = crate::workspaces::cam::ui_cam(
-                            &mut self.workspaces.cam,
-                            ui,
-                            &self.ctrl.doc,
-                            &self.ctrl.mesh,
-                            &self.ctrl.mass_props,
-                            &mut self.status_toast,
-                        );
-                    });
-                });
-                if open_3d_cam {
-                    self.center_mode = CenterMode::Viewport3D;
-                    self.ribbon_tab = RibbonTab::Features;
-                    self.status_toast = "3D CAM-Werkzeugwege im Viewport aktiviert".into();
-                }
+                self.show_cam_panel(ctx);
             }
         }
 
@@ -12811,6 +12996,9 @@ impl eframe::App for HainbuchCadApp {
             || self.config_state.design_table.captured_identity.is_some()
         {
             let _ = self.sync_design_table_freshness();
+        }
+        if self.workspaces.cam.cam_out.is_some() {
+            self.sync_cam_freshness();
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
@@ -29142,5 +29330,1228 @@ So
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // =========================================================================
+    // Cycle 19B2 (`v19.25.2`-candidate — "OK trotz falsch"):
+    // Purely manual Desktop UI & E2E tests (ZERO AI / MCP dependency, slim real
+    // OCCT fixtures so default-parallel `hainbuch-app` stays fast & contention-free):
+    //   1. Point 2: Crossed-Datum GD&T Soll-Ist, TnpKey Trace, Deleted-Datum NOT_VERIFIED
+    //      & Persistent Model-PMI vs. Drawing-Only separation (5 annotated vs. 4 passed).
+    //   2. Point 4: Offline CAM Collision, 43 mm Unremoved Stock, Frame-0 STALE & Cancel
+    //      Export Blocks with 100 % Untouched Sentinel + Visible 3D Diagnostics.
+    //   3. Point 7: Authoritative Threads vs. Heuristic Core-Drill Hints across 3D Rings,
+    //      DimXpert/FeatureManager/StatusBar/Drawing UI, SVG/PDF/DXF & STEP AP242/PMI-JSON.
+    // =========================================================================
+
+    fn c19b2_run_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+        include_left_manager: bool,
+    ) -> egui::FullOutput {
+        ctx.run(raw, |ctx| {
+            if include_left_manager {
+                let mgr_out = crate::ui::manager_tabs::draw_left_manager_panel(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.panels,
+                    &mut app.tree_state,
+                    &mut app.pending_cmd,
+                    &app.selection,
+                    &mut app.section,
+                    &mut app.config_state,
+                    &mut app.dimxpert,
+                );
+                if let crate::ui::manager_tabs::DimXpertAction::Toast(msg) = mgr_out.dimxpert_action
+                {
+                    app.status_toast = msg;
+                }
+                if app.dimxpert.take_pmi_changed() {
+                    app.sync_pmi_from_part_to_drawing();
+                }
+            }
+            match app.center_mode {
+                CenterMode::Metrology => {
+                    let datum_a_hint = app
+                        .dimxpert
+                        .datums
+                        .iter()
+                        .find(|d| d.label.eq_ignore_ascii_case("A"))
+                        .and_then(|d| d.face_id);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let _ = crate::workspaces::metrology::ui_metrology_lab(
+                                &mut app.workspaces.metrology,
+                                ui,
+                                &app.ctrl,
+                                datum_a_hint,
+                                app.show_mesh_wireframe,
+                                &mut app.status_toast,
+                            );
+                        });
+                    });
+                }
+                CenterMode::Drawing => {
+                    app.show_drawing_panel(ctx);
+                }
+                CenterMode::Cam => {
+                    app.show_cam_panel(ctx);
+                }
+                _ => {}
+            }
+            if app.workspaces.cam.cam_out.is_some() {
+                app.sync_cam_freshness();
+            }
+        })
+    }
+
+    fn c19b2_click_text(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        needle: &str,
+        occurrence: usize,
+        include_left_manager: bool,
+    ) -> egui::FullOutput {
+        let out0 = c19b2_run_frame(ctx, app, c19b_raw_input_tall(), include_left_manager);
+        let rect = c18_find_nth_text_rect_containing(&out0, needle, occurrence);
+        let _ = c19b2_run_frame(
+            ctx,
+            app,
+            c19b_click_raw_input_tall(rect.center()),
+            include_left_manager,
+        );
+        c19b2_run_frame(ctx, app, c19b_raw_input_tall(), include_left_manager)
+    }
+
+    /// Slim genuine OCCT Crossed-Datum control solid:
+    /// - Large outer cylinder Ø60 (`Y in [0, 25]`) coaxial to inspected bore Ø30 (`Y in [5, 25]`)
+    /// - Smaller eccentric Datum `A` cylinder Ø20 centered at `(ecc_x_mm, 0)` (`Y in [-20, 0]`)
+    fn c19b2_build_crossed_datum_doc(ecc_x_mm: f64) -> PartDocument {
+        let mut doc = PartDocument::empty("C19B2_CrossedDatum");
+        let mut sk_od = Sketch2D::new();
+        sk_od.add_circle(0.0, 0.0, 30.0, false);
+        let sk_od_id = doc.push_feature(
+            "SkOD60",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_od,
+            },
+        );
+        doc.push_feature(
+            "ExtOD60",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_od_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut sk_bore = Sketch2D::new();
+        sk_bore.add_circle(0.0, 0.0, 15.0, false);
+        let sk_bore_id = doc.push_feature(
+            "SkBore30",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 25.0),
+                plane_feature_id: None,
+                sketch: sk_bore,
+            },
+        );
+        doc.push_feature(
+            "CutBore30",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_bore_id,
+                depth_mm: 20.0,
+                through_all: false,
+                symmetric: false,
+                reverse: true,
+            },
+        );
+
+        let mut sk_datum = Sketch2D::new();
+        sk_datum.add_circle(ecc_x_mm, 0.0, 10.0, false);
+        let sk_datum_id = doc.push_feature(
+            "SkDatumA20",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_datum,
+            },
+        );
+        doc.push_feature(
+            "ExtDatumA20",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_datum_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: true,
+            },
+        );
+        doc
+    }
+
+    /// Slim genuine OCCT stepped CAM fixture block (`80×80×18 mm` lower shelf + `40×40×28 mm`
+    /// central boss => total `Y in [0, 46]`, parametric `Boss_H = 28 mm`).
+    /// With `stock_allowance_mm = 15 mm`, stock top sits at `Y = 61 mm` so finishing down to
+    /// `Y = 18 mm` without roughing hits `43 mm` of unremoved raw stock.
+    fn c19b2_build_stepped_cam_block() -> PartDocument {
+        let mut doc = PartDocument::empty("C19B2_SteppedCamBlock");
+        doc.material = hainbuch_core::MaterialKind::AlloySteel42CrMo4;
+        doc.set_parameter("Boss_H", "28", "mm", "Zentrale Boss-Hoehe");
+
+        let mut sk_base = Sketch2D::new();
+        sk_base.add_rectangle(0.0, 0.0, 80.0, 80.0, false);
+        let sk_base_id = doc.push_feature(
+            "SkShelf80",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_base,
+            },
+        );
+        doc.push_feature(
+            "ExtShelf18",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_base_id,
+                depth_mm: 18.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut sk_boss = Sketch2D::new();
+        sk_boss.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk_boss_id = doc.push_feature(
+            "SkBoss40",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 18.0),
+                plane_feature_id: None,
+                sketch: sk_boss,
+            },
+        );
+        let boss_id = doc.push_feature(
+            "ExtBoss28",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_boss_id,
+                depth_mm: 28.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.bind_parameter(boss_id, "depth_mm", "Boss_H");
+        doc
+    }
+
+    #[test]
+    fn c19b2_desktop_gdt_crossed_datum_soll_ist_and_not_verified_e2e() {
+        use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
+        use hainbuch_core::metrology::{GdtBindingMethod, MetrologyStatus};
+
+        let doc = c19b2_build_crossed_datum_doc(0.080);
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        let ctx = egui::Context::default();
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab =
+            crate::workspaces::metrology::MetrologySubTab::RunoutAndGdt;
+        app.panels.show_feature_manager = true;
+        app.panels.select_left_tab(LeftManagerTab::DimXpertManager);
+
+        // 1. Zero GD&T callouts MUST explicitly report NOT_VERIFIED (NEVER vacuous PASS!)
+        let out_empty = c19b2_click_text(&ctx, &mut app, "3D-B-Rep vermessen", 0, true);
+        let rep_empty = app
+            .workspaces
+            .metrology
+            .brep_report
+            .as_ref()
+            .expect("empty metrology report");
+        assert_eq!(rep_empty.overall_status, MetrologyStatus::NotVerified);
+        assert!(!rep_empty.overall_passed);
+        assert_eq!(rep_empty.evaluated_gdt_count, 0);
+        let texts_empty = c18_all_texts(&out_empty);
+        assert!(
+            texts_empty
+                .iter()
+                .any(|t| t.contains("PMI GESAMTBEWERTUNG: NOT_VERIFIED")),
+            "0 GD&T checks must explicitly render NOT_VERIFIED: {texts_empty:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_empty, "PMI GESAMTBEWERTUNG: NOT_VERIFIED"),
+            Some(CAD_AMBER)
+        );
+
+        // 2. Bind eccentric Ø20 cylinder as Datum A + Ø30 bore Runout 0.050 | A via TNP keys
+        let large_cyl_id = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal && (2.0 * f.radius_mm - 60.0).abs() < 0.5)
+            .expect("Ø60 outer cylinder")
+            .id;
+        let bore_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal && (2.0 * f.radius_mm - 30.0).abs() < 0.5)
+            .expect("Ø30 bore cylinder")
+            .clone();
+        let datum_a_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal && (2.0 * f.radius_mm - 20.0).abs() < 0.5)
+            .expect("Ø20 eccentric Datum A cylinder")
+            .clone();
+        let bore_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&bore_face.id)
+            .cloned()
+            .expect("bore TNP key");
+        let datum_a_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&datum_a_face.id)
+            .cloned()
+            .expect("datum A TNP key");
+
+        app.ctrl.doc.pmi_datums = vec![DatumTag {
+            letter: "A".into(),
+            x_mm: 55.0,
+            y_mm: 48.0,
+            target_face_id: Some(datum_a_face.id),
+            tnp_face_key: Some(datum_a_tnp.clone()),
+            target_face_signature: Some(FaceSignature::from(&datum_a_face)),
+        }];
+        app.ctrl.doc.pmi_gdt = vec![GdtCallout {
+            symbol: GdtSymbol::Runout,
+            tolerance_mm: 0.050,
+            datum: "A".into(),
+            note: "Pruefbohrung Ø30 gegen exzentrisches Datum A".into(),
+            target_face_id: Some(bore_face.id),
+            tnp_face_key: Some(bore_tnp.clone()),
+            target_face_signature: Some(FaceSignature::from(&bore_face)),
+        }];
+        app.sync_pmi_from_part_to_drawing();
+
+        // Click both CenterMode::Metrology and Tab 4 DimXpert audit buttons via real egui clicks
+        let out_fail = c19b2_click_text(&ctx, &mut app, "3D-B-Rep vermessen", 0, true);
+        let out_dimx = c19b2_click_text(&ctx, &mut app, "3D-Rundlauf & GD&T pruefen", 0, true);
+        for (src, rep) in [
+            (
+                "MetrologyLab",
+                app.workspaces
+                    .metrology
+                    .brep_report
+                    .as_ref()
+                    .expect("metrology lab report"),
+            ),
+            (
+                "DimXpert",
+                app.dimxpert
+                    .metrology_report
+                    .as_ref()
+                    .expect("dimxpert report"),
+            ),
+        ] {
+            assert_eq!(
+                rep.overall_status,
+                MetrologyStatus::Fail,
+                "{src}: Crossed-Datum control MUST FAIL, got {rep:?}"
+            );
+            assert!(!rep.overall_passed);
+            assert_eq!(rep.datum_axis_face_id, Some(datum_a_face.id));
+            assert_ne!(rep.datum_axis_face_id, Some(large_cyl_id));
+            assert_eq!(rep.gdt_checks.len(), 1);
+            let chk = &rep.gdt_checks[0];
+            assert_eq!(chk.status, MetrologyStatus::Fail);
+            assert!(
+                (chk.measured_mm - 0.160).abs() < 0.020,
+                "{src}: expected ~0.160 mm TIR against 0.080 mm eccentric Datum A, got {:.5} mm",
+                chk.measured_mm
+            );
+            assert_eq!(chk.resolved_target_face_id, Some(bore_face.id));
+            assert_eq!(chk.resolved_datum_face_id, Some(datum_a_face.id));
+            let tr = chk.binding_trace.as_ref().expect("binding_trace");
+            assert_eq!(tr.target_method, GdtBindingMethod::TnpKey);
+            assert_eq!(tr.datum_method, GdtBindingMethod::TnpKey);
+        }
+        let fail_tir_mm = app
+            .workspaces
+            .metrology
+            .brep_report
+            .as_ref()
+            .expect("metrology lab report")
+            .gdt_checks[0]
+            .measured_mm;
+        let texts_fail = c18_all_texts(&out_fail);
+        assert!(texts_fail
+            .iter()
+            .any(|t| t.contains("PMI GESAMTBEWERTUNG: FAIL")));
+        assert_eq!(
+            c19b_text_color_matching(&out_fail, "PMI GESAMTBEWERTUNG: FAIL"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(
+            texts_fail.iter().any(|t| {
+                t.contains(&format!("Ziel:F#{}(TnpKey)", bore_face.id))
+                    && t.contains(&format!("A:F#{}(TnpKey)", datum_a_face.id))
+            }),
+            "Metrology UI must show resolved target & datum Face IDs + TnpKey trace: {texts_fail:?}"
+        );
+        assert!(
+            c18_all_texts(&out_dimx)
+                .iter()
+                .any(|t| t.contains("GESAMT: FAIL")),
+            "DimXpert UI must show GESAMT: FAIL"
+        );
+
+        // 3. Delete Datum A -> re-audit MUST flip immediately to NOT_VERIFIED (no silent fallback!)
+        app.ctrl.doc.pmi_datums.clear();
+        app.sync_pmi_from_part_to_drawing();
+        let out_del = c19b2_click_text(&ctx, &mut app, "3D-B-Rep vermessen", 0, true);
+        let rep_del = app
+            .workspaces
+            .metrology
+            .brep_report
+            .as_ref()
+            .expect("deleted datum report");
+        assert_eq!(rep_del.overall_status, MetrologyStatus::NotVerified);
+        assert!(!rep_del.overall_passed);
+        assert_eq!(rep_del.not_verified_gdt_count, 1);
+        assert_eq!(rep_del.gdt_checks[0].status, MetrologyStatus::NotVerified);
+        assert!(c18_all_texts(&out_del)
+            .iter()
+            .any(|t| t.contains("PMI GESAMTBEWERTUNG: NOT_VERIFIED")));
+
+        // 4. 5 annotated Model-PMI (4 PASS + 1 stale-TNP NOT_VERIFIED -> overall NOT_VERIFIED, NO PASS!)
+        //    + 1 pure Drawing-Only annotation (cleanly separated, ZERO double-counting!)
+        let planar_faces: Vec<_> = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_planar)
+            .take(2)
+            .cloned()
+            .collect();
+        assert!(planar_faces.len() >= 2, "expected >= 2 planar faces");
+        let p0_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_faces[0].id)
+            .cloned();
+        let p1_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_faces[1].id)
+            .cloned();
+        let od_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id == large_cyl_id)
+            .expect("OD face")
+            .clone();
+        let od_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&od_face.id)
+            .cloned();
+
+        app.ctrl.doc.pmi_datums = vec![DatumTag {
+            letter: "A".into(),
+            x_mm: 55.0,
+            y_mm: 48.0,
+            target_face_id: Some(datum_a_face.id),
+            tnp_face_key: Some(datum_a_tnp),
+            target_face_signature: Some(FaceSignature::from(&datum_a_face)),
+        }];
+        let mut stale_tnp = bore_tnp.clone();
+        stale_tnp.feature_id = 999;
+        app.ctrl.doc.pmi_gdt = vec![
+            GdtCallout {
+                symbol: GdtSymbol::Flatness,
+                tolerance_mm: 0.050,
+                datum: String::new(),
+                note: "Planflaeche 1".into(),
+                target_face_id: Some(planar_faces[0].id),
+                tnp_face_key: p0_tnp,
+                target_face_signature: Some(FaceSignature::from(&planar_faces[0])),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Flatness,
+                tolerance_mm: 0.050,
+                datum: String::new(),
+                note: "Planflaeche 2".into(),
+                target_face_id: Some(planar_faces[1].id),
+                tnp_face_key: p1_tnp,
+                target_face_signature: Some(FaceSignature::from(&planar_faces[1])),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.500,
+                datum: "A".into(),
+                note: "Bohrung Ø30 grosszuegige Tol".into(),
+                target_face_id: Some(bore_face.id),
+                tnp_face_key: Some(bore_tnp),
+                target_face_signature: Some(FaceSignature::from(&bore_face)),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.500,
+                datum: "A".into(),
+                note: "Aussen Ø60 grosszuegige Tol".into(),
+                target_face_id: Some(od_face.id),
+                tnp_face_key: od_tnp,
+                target_face_signature: Some(FaceSignature::from(&od_face)),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Cylindricity,
+                tolerance_mm: 0.050,
+                datum: String::new(),
+                note: "Veraltete TNP-Bindung".into(),
+                target_face_id: Some(9999),
+                tnp_face_key: Some(stale_tnp),
+                target_face_signature: None,
+            },
+        ];
+        app.sync_pmi_from_part_to_drawing();
+
+        let out_5v4 = c19b2_click_text(&ctx, &mut app, "3D-B-Rep vermessen", 0, false);
+        let rep_5v4 = app
+            .workspaces
+            .metrology
+            .brep_report
+            .as_ref()
+            .expect("5v4 metrology report");
+        assert_eq!(rep_5v4.annotated_model_pmi_count, 5);
+        assert_eq!(rep_5v4.evaluated_gdt_count, 5);
+        assert_eq!(rep_5v4.passed_gdt_count, 4);
+        assert_eq!(rep_5v4.not_verified_gdt_count, 1);
+        assert_eq!(rep_5v4.failed_gdt_count, 0);
+        assert_eq!(rep_5v4.overall_status, MetrologyStatus::NotVerified);
+        assert!(!rep_5v4.overall_passed);
+        let rep_5v4_summary = rep_5v4.soll_ist_summary();
+        assert!(
+            c18_all_texts(&out_5v4)
+                .iter()
+                .any(|t| t.contains("5 annotiert / 5 geprüft (4 PASS, 1 NOT_VERIFIED, 0 FAIL)")),
+            "Metrology UI must display exact 5-annotated / 4-PASS / 1-NOT_VERIFIED Soll-Ist summary"
+        );
+
+        // Switch to Drawing workspace & add 1 Drawing-Only annotation via real UI button click
+        app.center_mode = CenterMode::Drawing;
+        app.workspaces.drawing.new_gdt_sym = GdtSymbol::Angularity;
+        app.workspaces.drawing.new_gdt_tol = 0.05;
+        app.workspaces.drawing.new_gdt_datum = "A".into();
+        app.workspaces.drawing.new_gdt_note = "Drawing-Only-Notiz".into();
+        let out_drw = c19b2_click_text(&ctx, &mut app, "+ Nur Zeichnung", 0, false);
+        assert_eq!(
+            app.ctrl.doc.pmi_gdt.len(),
+            5,
+            "Drawing-Only annotation MUST NOT pollute persistent Model PMI"
+        );
+        let drw_out = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("drawing_out generated");
+        assert_eq!(drw_out.pmi_partition.model_pmi_gdt_count, 5);
+        assert_eq!(drw_out.pmi_partition.drawing_only_gdt_count, 1);
+        assert_eq!(drw_out.pmi_partition.deduplicated_total_gdt_count, 6);
+        let drw_texts = c18_all_texts(&out_drw);
+        assert!(
+            drw_texts.iter().any(|t| t.contains(
+                "Modell-PMI: 5 GD&T / 1 Bezuege | Drawing-Only: 1 GD&T / 0 Bezuege | Gesamt (dedupliziert): 6 GD&T"
+            )),
+            "Drawing UI must clearly separate Model-PMI vs Drawing-Only with zero double-counting: {drw_texts:?}"
+        );
+        assert!(
+            drw_texts
+                .iter()
+                .any(|t| t.contains("GD&T-Pruefung: NOT_VERIFIED")),
+            "Drawing UI must surface NOT_VERIFIED when 1 of 5 Model-PMI checks is unresolved"
+        );
+
+        eprintln!(
+            "[c19b2-p2] crossed_datum_tir={fail_tir_mm:.4}mm(FAIL,TnpKey F#{}->A:F#{}) | del_datum=NOT_VERIFIED | 5v4={rep_5v4_summary} | partition=5_model+1_drawing_only=6",
+            bore_face.id,
+            datum_a_face.id
+        );
+    }
+
+    #[test]
+    fn c19b2_desktop_cam_collision_unremoved_stock_and_stale_export_block_e2e() {
+        use hainbuch_core::cam::{
+            validate_controller_modal_states, CamExportStatus, FixtureBox, PostProcessor,
+        };
+
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_c19b2_cam_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create cam test dir");
+        let sentinel_nc = tmp.join("sentinel_existing.nc");
+        let sentinel_bytes = b"SENTINEL_C19B2_NC_MUST_STAY_BYTE_IDENTICAL\n";
+        std::fs::write(&sentinel_nc, sentinel_bytes).expect("write sentinel nc");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(c19b2_build_stepped_cam_block());
+        let ctx = egui::Context::default();
+        app.center_mode = CenterMode::Cam;
+
+        // 0. Regression proof: when `cam_out.is_none()`, `sync_cam_freshness()`, idle `ui_cam`,
+        //    and blocked export MUST perform ZERO OCCT kernel mutex acquisitions on the UI thread
+        //    while staying strictly fail-closed (`0` bytes written, sentinel 100 % untouched)!
+        assert!(app.workspaces.cam.cam_out.is_none());
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        app.sync_cam_freshness();
+        let _ = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert!(
+            !app.workspaces.cam.is_export_currently_allowed(),
+            "idle CAM workspace without generated program must never allow export"
+        );
+        assert!(
+            app.export_cam_gcode_to_path(&sentinel_nc).is_err(),
+            "missing CAM program must fail-closed before touching target file"
+        );
+        let idle_cam_occt_acqs = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        assert_eq!(
+            idle_cam_occt_acqs, 0,
+            "sync_cam_freshness() & idle ui_cam with cam_out=None MUST acquire OCCT mutex 0 times (got {idle_cam_occt_acqs})"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after idle fail-closed check"),
+            sentinel_bytes
+        );
+
+        // 1. Fixture Collision -> BlockedCollision, RED UI banner, sentinel 100% untouched,
+        //    3D diagnostic toolpath overlay remains visible!
+        app.workspaces.cam.cam_cfg.stock_allowance_mm = 2.0;
+        app.workspaces.cam.cam_cfg.stepdown_mm = 3.0;
+        app.workspaces.cam.cam_cfg.enable_facing = true;
+        app.workspaces.cam.cam_cfg.enable_contour_25d = true;
+        app.workspaces.cam.cam_cfg.enable_drilling = false;
+        app.workspaces.cam.cam_cfg.enable_3axis_surface = false;
+        app.workspaces.cam.cam_cfg.enable_5axis_indexed = false;
+        app.workspaces.cam.cam_cfg.fixtures = vec![FixtureBox {
+            name: "Kollisions-Spannbacke".into(),
+            min_cad: [-42.0, 0.0, -42.0],
+            max_cad: [42.0, 52.0, 42.0],
+        }];
+        let out_col = c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedCollision)
+        );
+        assert!(!app.workspaces.cam.is_export_currently_allowed());
+        assert_eq!(
+            c19b_text_color_matching(&out_col, "NC-EXPORT BLOCKIERT - KOLLISION / GOUGE ERKANNT"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(
+            !app.workspaces.cam.build_3d_overlay_lines().is_empty(),
+            "3D diagnostic overlay MUST remain visible on collision block"
+        );
+        assert!(
+            app.export_cam_gcode_to_path(&sentinel_nc).is_err(),
+            "Collision-blocked CAM must refuse file write"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after collision"),
+            sentinel_bytes
+        );
+
+        // 2. Finishing without Roughing (61 mm stock top -> 18 mm shelf = 43 mm unremoved stock!)
+        //    -> BlockedUnremovedStock, RED UI banner, sentinel 100% untouched, 3D diagnostics visible!
+        app.workspaces.cam.cam_cfg.fixtures.clear();
+        app.workspaces.cam.cam_cfg.stock_allowance_mm = 15.0;
+        app.workspaces.cam.cam_cfg.enable_facing = false;
+        app.workspaces.cam.cam_cfg.enable_contour_25d = false;
+        app.workspaces.cam.cam_cfg.enable_drilling = false;
+        app.workspaces.cam.cam_cfg.enable_3axis_surface = true;
+        app.workspaces.cam.cam_cfg.enable_5axis_indexed = false;
+        let out_stock =
+            c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        let stock_res = app
+            .workspaces
+            .cam
+            .cam_out
+            .as_ref()
+            .expect("stock cam result");
+        assert!(
+            (stock_res.stock_max[1] - 61.0).abs() < 0.1,
+            "expected 61 mm stock top, got {:.2}",
+            stock_res.stock_max[1]
+        );
+        assert!(!stock_res.unremoved_stock_violations.is_empty());
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedUnremovedStock)
+        );
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_stock,
+                "NC-EXPORT BLOCKIERT - UNGESCHRUPPTES ROHMATERIAL"
+            ),
+            Some(HAINBUCH_RED)
+        );
+        assert!(!app.workspaces.cam.build_3d_overlay_lines().is_empty());
+        assert!(app.export_cam_gcode_to_path(&sentinel_nc).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after unremoved stock"),
+            sentinel_bytes
+        );
+
+        // 3. Safe Draft -> Frame-0 STALE after Config Edit -> Frame-0 STALE after Geometry Edit ->
+        //    BlockedCancelled after Cancel Click -> Safe Atomic Export writes valid `.nc`!
+        app.workspaces.cam.cam_cfg.stock_allowance_mm = 2.0;
+        app.workspaces.cam.cam_cfg.enable_facing = true;
+        app.workspaces.cam.cam_cfg.enable_contour_25d = true;
+        app.workspaces.cam.cam_cfg.enable_drilling = false;
+        app.workspaces.cam.cam_cfg.enable_3axis_surface = false;
+        app.workspaces.cam.cam_cfg.enable_5axis_indexed = false;
+        let out_safe =
+            c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::SafeDraftExportable)
+        );
+        assert!(app.workspaces.cam.is_export_currently_allowed());
+        assert!(
+            c18_all_texts(&out_safe)
+                .iter()
+                .any(|t| t.contains("KEINE MASCHINENFREIGABE!")),
+            "Safe CAM banner must explicitly state no machine release claim"
+        );
+
+        // 3a. Config mutation -> Frame 0 STALE (`BlockedStaleOrMissing`), sentinel untouched
+        app.workspaces.cam.cam_draft_ack = true;
+        app.workspaces.cam.cam_cfg.stock_allowance_mm = 3.5;
+        let out_cfg_stale = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedStaleOrMissing)
+        );
+        assert!(!app.workspaces.cam.cam_draft_ack);
+        assert_eq!(
+            c19b_text_color_matching(&out_cfg_stale, "VERALTET / STALE - NC-EXPORT BLOCKIERT"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app.export_cam_gcode_to_path(&sentinel_nc).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after config stale"),
+            sentinel_bytes
+        );
+
+        // 3b. Regenerate, then mutate 3D geometry (`Boss_H: 28 -> 32 mm`) -> Frame 0 STALE
+        let _ = c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert!(app.workspaces.cam.is_export_currently_allowed());
+        app.ctrl.push_undo_labeled("Boss_H 28->32");
+        app.ctrl
+            .doc
+            .set_parameter("Boss_H", "32", "mm", "Geaenderte Boss-Hoehe");
+        app.ctrl.rebuild();
+        app.sync_fem_and_evidence_freshness();
+        let out_geom_stale = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedStaleOrMissing)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_geom_stale, "VERALTET / STALE - NC-EXPORT BLOCKIERT"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app.export_cam_gcode_to_path(&sentinel_nc).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after geom stale"),
+            sentinel_bytes
+        );
+
+        // 3c. Regenerate, then Undo (`RibbonAction::Undo`) -> Frame 0 STALE (`BlockedStaleOrMissing`)
+        let _ = c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert!(app.workspaces.cam.is_export_currently_allowed());
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        let out_undo_stale = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedStaleOrMissing)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_undo_stale, "VERALTET / STALE - NC-EXPORT BLOCKIERT"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app.export_cam_gcode_to_path(&sentinel_nc).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after undo stale"),
+            sentinel_bytes
+        );
+
+        // 3d. Regenerate, then click "CAM abbrechen" -> BlockedCancelled, sentinel untouched
+        let _ = c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert!(app.workspaces.cam.is_export_currently_allowed());
+        let out_cancel = c19b2_click_text(&ctx, &mut app, "CAM abbrechen", 0, false);
+        assert_eq!(
+            app.workspaces
+                .cam
+                .last_export_verdict
+                .as_ref()
+                .map(|v| v.status),
+            Some(CamExportStatus::BlockedCancelled)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_cancel, "ABGEBROCHEN - NC-EXPORT BLOCKIERT"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app.export_cam_gcode_to_path(&sentinel_nc).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("read sentinel after cancel"),
+            sentinel_bytes
+        );
+
+        // 3e. Regenerate safe draft -> atomic export writes verified `.nc` with 0 modal errors!
+        let _ = c19b2_click_text(&ctx, &mut app, "NC-Programm & Vorschau erzeugen", 0, false);
+        assert!(app.workspaces.cam.is_export_currently_allowed());
+        let verified_nc = tmp.join("verified_safe_draft.nc");
+        let written = app
+            .export_cam_gcode_to_path(&verified_nc)
+            .expect("verified safe CAM draft must export atomically");
+        let gcode = std::fs::read_to_string(&verified_nc).expect("read verified nc");
+        assert_eq!(written, gcode.len());
+        assert!(written > 100);
+        assert!(
+            validate_controller_modal_states(&gcode, PostProcessor::IsoFanuc).is_empty(),
+            "exported desktop NC draft must pass modal-state validation"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_nc).expect("sentinel still untouched at end"),
+            sentinel_bytes
+        );
+
+        eprintln!(
+            "[c19b2-p4] idle_occt_acqs={idle_cam_occt_acqs} collision=BlockedCollision stock43mm=BlockedUnremovedStock cfg/geom/undo=BlockedStaleOrMissing cancel=BlockedCancelled safe_export={written}B sentinel=untouched"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c19b2_desktop_authoritative_threads_vs_heuristic_hints_and_exports_e2e() {
+        use hainbuch_core::drawing::{DrawingExportFormat, DrawingExportPolicy};
+
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_c19b2_threads_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create threads test dir");
+
+        // === Part A: C19 Opposed-Blind-Hole Block (40×21×40 mm, 1 mm web) ===
+        // Bottom Ø10×10 blind hole stays SMOOTH; top Ø10×10 blind hole gets explicit M12 thread.
+        let mut doc_a = PartDocument::empty("C19B2_OpposedBlind21");
+        let mut sk_blk = Sketch2D::new();
+        sk_blk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk_blk_id = doc_a.push_feature(
+            "SkBlk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_blk,
+            },
+        );
+        doc_a.push_feature(
+            "ExtBlk21",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_blk_id,
+                depth_mm: 21.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_bot = Sketch2D::new();
+        sk_bot.add_circle(0.0, 0.0, 5.0, false);
+        let sk_bot_id = doc_a.push_feature(
+            "SkBotBlind",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_bot,
+            },
+        );
+        doc_a.push_feature(
+            "CutBotBlind",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_bot_id,
+                depth_mm: 10.0,
+                through_all: false,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_top = Sketch2D::new();
+        sk_top.add_circle(0.0, 0.0, 5.0, false);
+        let sk_top_id = doc_a.push_feature(
+            "SkTopBlind",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 21.0),
+                plane_feature_id: None,
+                sketch: sk_top,
+            },
+        );
+        doc_a.push_feature(
+            "CutTopBlind",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_top_id,
+                depth_mm: 10.0,
+                through_all: false,
+                symmetric: false,
+                reverse: true,
+            },
+        );
+        let pre_a = doc_a.rebuild(0.25);
+        let top_face = pre_a
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal && f.centroid[1] > 12.0)
+            .expect("top blind hole face");
+        let th_id = doc_a.push_feature(
+            "Gewinde_Oben_M12",
+            FeatureKind::Thread {
+                face_id: top_face.id,
+                face_signature: Some(FaceSignature::from(top_face)),
+                plane: PlaneRef::new(BasePlane::Top, 21.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                designation: "M12".into(),
+                nominal_dia_mm: 12.0,
+                pitch_mm: 1.75,
+                length_mm: 10.0,
+                through_all: false,
+                is_internal: true,
+                left_hand: false,
+                modeled_3d: false,
+                add_chamfer_lead: false,
+            },
+        );
+        doc_a.auto_bind_tnp_for_feature(th_id, &pre_a.tnp_registry);
+
+        let mut app_a = HainbuchCadApp::new_headless_for_test(doc_a);
+        let ctx = egui::Context::default();
+        app_a.center_mode = CenterMode::Drawing;
+        app_a.workspaces.drawing.drawing_cfg.show_hole_table = true;
+        app_a.panels.show_feature_manager = true;
+        app_a
+            .panels
+            .select_left_tab(LeftManagerTab::DimXpertManager);
+
+        // 3D cosmetic thread rings: ONLY the 1 authoritative explicit thread (56 segments)!
+        let rings_a = build_cosmetic_thread_rings(&app_a.ctrl.detected_threads);
+        assert_eq!(
+            rings_a.len(),
+            56,
+            "Exactly 1 authoritative cosmetic M12 thread must produce 56 3D ring segments"
+        );
+
+        let out_a = c19b2_run_frame(&ctx, &mut app_a, c19b_raw_input_tall(), true);
+        let texts_a = c18_all_texts(&out_a);
+        assert!(
+            texts_a
+                .iter()
+                .any(|t| t.contains("[G] Verifizierte ISO-Gewinde (1)")),
+            "DimXpert must display exactly 1 verified thread: {texts_a:?}"
+        );
+        assert!(
+            texts_a
+                .iter()
+                .any(|t| t.contains("Verifizierte Gewinde (SVG/PDF/DXF/STEP): 1 (M12x1.75)")),
+            "Drawing UI must show exactly 1 authoritative M12 thread: {texts_a:?}"
+        );
+        let drw_a = app_a
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("drawing_out A");
+        assert_eq!(drw_a.detected_threads.len(), 1);
+        assert_eq!(drw_a.hole_table.len(), 2);
+        assert_eq!(
+            drw_a
+                .hole_table
+                .iter()
+                .filter(|r| r.thread_label.as_deref() == Some("M12"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            drw_a
+                .hole_table
+                .iter()
+                .filter(|r| r.thread_label.is_none())
+                .count(),
+            1
+        );
+
+        // Real Desktop exports (SVG, PDF, DXF, STEP AP242 + PMI-JSON) for Opposed Blind Block
+        let svg_a = tmp.join("opposed_21.svg");
+        let pdf_a = tmp.join("opposed_21.pdf");
+        let dxf_a = tmp.join("opposed_21.dxf");
+        let step_a = tmp.join("opposed_21.step");
+        app_a
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &svg_a,
+            )
+            .expect("export SVG A");
+        app_a
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &pdf_a,
+            )
+            .expect("export PDF A");
+        app_a
+            .export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &dxf_a,
+            )
+            .expect("export DXF A");
+        app_a
+            .export_step_ap242_to_path(&step_a, false)
+            .expect("export STEP AP242 A");
+
+        let svg_a_str = std::fs::read_to_string(&svg_a).expect("read svg A");
+        let pdf_a_str =
+            String::from_utf8_lossy(&std::fs::read(&pdf_a).expect("read pdf A")).into_owned();
+        let dxf_a_str = std::fs::read_to_string(&dxf_a).expect("read dxf A");
+        let step_a_str = std::fs::read_to_string(&step_a).expect("read step A");
+        let pmi_a_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(step_a.with_extension("pmi.json")).expect("read pmi A"),
+        )
+        .expect("parse pmi A");
+        assert!(svg_a_str.contains("M12"));
+        assert!(pdf_a_str.contains("M12"));
+        assert!(dxf_a_str.contains("M12"));
+        assert_eq!(step_a_str.matches("THREAD:").count(), 1);
+        assert_eq!(pmi_a_val["threads"].as_array().expect("threads A").len(), 1);
+        assert_eq!(pmi_a_val["threads"][0]["designation"], "M12");
+
+        // === Part B: Smooth Ø10.5 Control Block (2 smooth Ø10.5 through-holes, 0 explicit threads!) ===
+        let mut doc_b = PartDocument::empty("C19B2_Smooth105Block");
+        let mut sk_b = Sketch2D::new();
+        sk_b.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+        let sk_b_id = doc_b.push_feature(
+            "SkBlkB",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_b,
+            },
+        );
+        doc_b.push_feature(
+            "ExtBlkB",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_b_id,
+                depth_mm: 18.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc_b.push_feature(
+            "SmoothHoles105",
+            FeatureKind::CircularHolePattern {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                bolt_circle_dia_mm: 34.0,
+                hole_dia_mm: 10.5,
+                count: 2,
+                start_angle_deg: 0.0,
+                depth_mm: 24.0,
+                through_all: true,
+            },
+        );
+
+        let mut app_b = HainbuchCadApp::new_headless_for_test(doc_b);
+        app_b.center_mode = CenterMode::Drawing;
+        app_b.workspaces.drawing.drawing_cfg.show_hole_table = true;
+        app_b.panels.show_feature_manager = true;
+        app_b
+            .panels
+            .select_left_tab(LeftManagerTab::DimXpertManager);
+
+        // 0 authoritative threads, 2 heuristic M12x1.5 hints, 0 cosmetic 3D rings!
+        let (auth_b, heur_b) =
+            hainbuch_core::threads::partition_authoritative_and_heuristic_threads(
+                &app_b.ctrl.detected_threads,
+            );
+        assert!(
+            auth_b.is_empty(),
+            "smooth Ø10.5 bores must have 0 authoritative threads"
+        );
+        assert_eq!(
+            heur_b.len(),
+            2,
+            "expected 2 heuristic M12x1.5 core-drill hints"
+        );
+        assert!(
+            build_cosmetic_thread_rings(&app_b.ctrl.detected_threads).is_empty(),
+            "smooth Ø10.5 bores MUST produce 0 cosmetic 3D thread rings!"
+        );
+
+        // Status bar banner clearly marks selected smooth Ø10.5 face as unverified heuristic hint
+        let sel_b = SelectionEngine {
+            selected_faces: vec![heur_b[0].face_id],
+            ..Default::default()
+        };
+        let banner_b = crate::ui::status_bar::format_detected_thread_banner(
+            &app_b.ctrl.detected_threads,
+            &sel_b,
+        )
+        .expect("heuristic status banner");
+        assert!(
+            banner_b.contains("Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)"),
+            "Status bar must label smooth Ø10.5 hole as unverified heuristic hint: {banner_b}"
+        );
+
+        // Multi-frame UI: both DimXpert + Drawing + FeatureManager separate verified (0) vs heuristic (2)!
+        let out_b_dimx = c19b2_run_frame(&ctx, &mut app_b, c19b_raw_input_tall(), true);
+        let texts_b = c18_all_texts(&out_b_dimx);
+        assert!(
+            texts_b
+                .iter()
+                .any(|t| t.contains("[G] Verifizierte ISO-Gewinde (0)")),
+            "DimXpert must report 0 verified threads on smooth Ø10.5 block: {texts_b:?}"
+        );
+        assert!(
+            texts_b
+                .iter()
+                .any(|t| t.contains("Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)")),
+            "Desktop UI must clearly label heuristic core-drill hints: {texts_b:?}"
+        );
+        assert!(
+            texts_b
+                .iter()
+                .any(|t| t.contains("Verifizierte Gewinde (SVG/PDF/DXF/STEP): 0")),
+            "Drawing UI must report 0 verified threads for export"
+        );
+
+        app_b.panels.select_left_tab(LeftManagerTab::FeatureManager);
+        let out_b_fm = c19b2_run_frame(&ctx, &mut app_b, c19b_raw_input_tall(), true);
+        assert!(c18_all_texts(&out_b_fm)
+            .iter()
+            .any(|t| t.contains("Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde)")));
+
+        // Real Desktop exports for smooth Ø10.5 block: ZERO M12x1.5 in SVG, PDF, DXF, STEP!
+        let svg_b = tmp.join("smooth_105.svg");
+        let pdf_b = tmp.join("smooth_105.pdf");
+        let dxf_b = tmp.join("smooth_105.dxf");
+        let step_b = tmp.join("smooth_105.step");
+        app_b
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &svg_b,
+            )
+            .expect("export SVG B");
+        app_b
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &pdf_b,
+            )
+            .expect("export PDF B");
+        app_b
+            .export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &dxf_b,
+            )
+            .expect("export DXF B");
+        app_b
+            .export_step_ap242_to_path(&step_b, false)
+            .expect("export STEP AP242 B");
+
+        let svg_b_str = std::fs::read_to_string(&svg_b).expect("read svg B");
+        let pdf_b_str =
+            String::from_utf8_lossy(&std::fs::read(&pdf_b).expect("read pdf B")).into_owned();
+        let dxf_b_str = std::fs::read_to_string(&dxf_b).expect("read dxf B");
+        let step_b_str = std::fs::read_to_string(&step_b).expect("read step B");
+        let pmi_b_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(step_b.with_extension("pmi.json")).expect("read pmi B"),
+        )
+        .expect("parse pmi B");
+
+        assert_eq!(
+            svg_b_str.matches("M12x1.5").count(),
+            0,
+            "SVG B leaked M12x1.5"
+        );
+        assert_eq!(
+            pdf_b_str.matches("M12x1.5").count(),
+            0,
+            "PDF B leaked M12x1.5"
+        );
+        assert_eq!(
+            dxf_b_str.matches("M12x1.5").count(),
+            0,
+            "DXF B leaked M12x1.5"
+        );
+        assert_eq!(
+            step_b_str.matches("THREAD:").count(),
+            0,
+            "STEP B leaked THREAD:"
+        );
+        assert!(!step_b_str.contains("M12x1.5"));
+        assert_eq!(pmi_b_val["threads"].as_array().expect("threads B").len(), 0);
+        let hints_b = pmi_b_val["heuristic_thread_hints"]
+            .as_array()
+            .expect("heuristic_thread_hints B");
+        assert_eq!(hints_b.len(), 2);
+        assert!(hints_b
+            .iter()
+            .all(|h| h["authoritative"] == false && h["unverified_hint"] == true));
+
+        eprintln!(
+            "[c19b2-p7] opposed_21mm(auth=1 M12, rings=56, holes=2, step_THREAD=1) | smooth_10.5mm(auth=0, hints=2, rings=0, svg/pdf/dxf/step_M12x1.5=0)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

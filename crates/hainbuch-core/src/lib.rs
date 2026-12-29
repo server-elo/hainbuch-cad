@@ -84,13 +84,15 @@ pub use params::{
 };
 pub use sheet_metal::{FlatPattern2D, SheetMetalParams, SheetMetalPart};
 pub use threads::{
-    lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread, IsoThreadSpec,
-    KnurlPattern, ThreadDetectionSource, DIN82_PITCHES_MM, ISO_THREAD_SPECS,
+    deduplicate_coaxial_threads, lookup_thread_spec, partition_authoritative_and_heuristic_threads,
+    recognize_threads_from_mesh, DetectedKnurl, DetectedThread, IsoThreadSpec, KnurlPattern,
+    ThreadDetectionSource, DIN82_PITCHES_MM, ISO_THREAD_SPECS,
 };
 pub use toolbox::{
     generate_toolbox_part_document, generate_toolbox_solid, list_toolbox_catalog,
     ToolboxCatalogEntry, ToolboxSpec,
 };
+pub use verify::OverallEngineeringVerdict;
 
 use crate::eval::valid_coord;
 use crate::naming::resolve_faces;

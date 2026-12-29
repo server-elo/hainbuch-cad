@@ -15,7 +15,11 @@ use hainbuch_core::{
         bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem,
         ComponentRenderData,
     },
-    cam::{generate_cam_program, CamConfig, CamResult},
+    cam::{
+        compute_cam_build_identity, generate_cam_program_with_identity, validate_cam_export_safety,
+        CamBuildIdentity, CamConfig, CamExportSafetyVerdict, CamExportStatus, CamResult,
+        CAM_DRAFT_DISCLAIMER,
+    },
     drawing::{
         export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
     },
@@ -440,6 +444,15 @@ impl Default for SectionConfig {
     }
 }
 
+#[derive(Clone)]
+struct StoredCamBuild {
+    result: CamResult,
+    doc_revision: u64,
+    cam_seq: u64,
+    config: CamConfig,
+    identity: CamBuildIdentity,
+}
+
 struct ServerState {
     doc: PartDocument,
     undo_stack: Vec<PartDocument>,
@@ -458,7 +471,7 @@ struct ServerState {
     assembly: AssemblyDocument,
     last_assembly: Option<AssemblyBuildOutput>,
     last_drawing: Option<DrawingOutput>,
-    last_cam: Option<CamResult>,
+    last_cam: Option<StoredCamBuild>,
     import_temp_dirs: Vec<PrivateTempDir>,
 }
 
@@ -2393,6 +2406,7 @@ fn apply_build(
             // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
             guard.last_drawing = None;
             guard.last_cam = None;
+            guard.cam_seq += 1;
             if purge_unreferenced_imports {
                 // Drop any private import temp dirs no longer referenced by active part or assembly paths
                 let mut referenced = HashSet::new();
@@ -2616,7 +2630,16 @@ fn handle_export(
         "brep" => solid.export_brep(&tmp),
         "obj" => solid.export_obj(&tmp),
         "gltf" => solid.export_gltf(&tmp),
-        _ => unreachable!(),
+        other => {
+            json_error(
+                stream,
+                cors_origin,
+                "400 Bad Request",
+                "unsupported_export",
+                &format!("Unbekanntes Exportformat: {other}"),
+            );
+            return;
+        }
     };
 
     match res {
@@ -3683,6 +3706,7 @@ fn handle_client_with_timeout_and_token(
                     guard.cache = stage_cache;
                     guard.last_drawing = None;
                     guard.last_cam = None;
+                    guard.cam_seq += 1;
                 }
                 (serialize_state(&guard), is_stale)
             };
@@ -3740,6 +3764,7 @@ fn handle_client_with_timeout_and_token(
                     guard.cache = stage_cache;
                     guard.last_drawing = None;
                     guard.last_cam = None;
+                    guard.cam_seq += 1;
                 }
                 (serialize_state(&guard), is_stale)
             };
@@ -3851,6 +3876,7 @@ fn handle_client_with_timeout_and_token(
                                             guard.cache = stage_cache;
                                             guard.last_drawing = None;
                                             guard.last_cam = None;
+                                            guard.cam_seq += 1;
                                         }
                                     } else {
                                         receipt.committed = false;
@@ -4658,56 +4684,183 @@ fn handle_client_with_timeout_and_token(
                 );
                 return;
             }
-            let (rev, cam_seq, doc, mesh, mp) = {
+            let (rev, cam_seq, doc, solid_opt, mesh, mp) = {
                 let mut guard = lock_state(&state);
                 guard.cam_seq += 1;
+                guard.last_cam = None;
+                let solid_copy = guard
+                    .last_build
+                    .solid
+                    .as_ref()
+                    .and_then(|s| s.deep_copy().ok());
                 (
                     guard.doc_revision,
                     guard.cam_seq,
                     guard.doc.clone(),
+                    solid_copy,
                     guard.last_build.mesh.clone(),
                     guard.last_build.mass_props,
                 )
             };
-            let res = generate_cam_program(&doc, &mesh, &mp, &cfg);
-            let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
-            {
+            let mut res =
+                generate_cam_program_with_identity(&doc, solid_opt.as_ref(), &mesh, &mp, &cfg, rev);
+            let identity = res.build_identity.clone().unwrap_or_else(|| {
+                compute_cam_build_identity(&doc, solid_opt.as_ref(), &mesh, &mp, &cfg, rev)
+            });
+            let is_stale = {
                 let mut guard = lock_state(&state);
-                if guard.doc_revision == rev && guard.cam_seq == cam_seq {
-                    guard.last_cam = Some(res);
+                let stale = guard.doc_revision != rev || guard.cam_seq != cam_seq;
+                if !stale {
+                    guard.last_cam = Some(StoredCamBuild {
+                        result: res.clone(),
+                        doc_revision: rev,
+                        cam_seq,
+                        config: cfg,
+                        identity,
+                    });
                 }
+                stale
+            };
+            if is_stale {
+                res.export_safety = CamExportSafetyVerdict {
+                    export_allowed: false,
+                    status: CamExportStatus::BlockedStaleOrMissing,
+                    blocking_reasons: vec![
+                        "Modell oder CAM-Setup wurde waehrend der Berechnung geaendert — Ergebnis ist veraltet (stale) und wurde nicht gespeichert."
+                            .into(),
+                    ],
+                    disclaimer: res.safety.disclaimer.clone(),
+                };
+                res.gcode.clear();
+            } else if !res.export_safety.is_safe_to_export() {
+                // Keep 3D segments & safety diagnostics readable while refusing unsafe NC G-code emission
+                res.gcode.clear();
             }
-            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+            let extra = if is_stale {
+                format!("{cookie_extra}X-Hainbuch-Stale: 1\r\n")
+            } else {
+                cookie_extra.to_string()
+            };
+            let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
+            send_response(&mut stream, co, "200 OK", "application/json", &extra, &json);
         }
         ("GET", "/api/cam/export/gcode") => {
-            let cam_opt = {
+            let export_snapshot = {
                 let guard = lock_state(&state);
-                guard.last_cam.clone()
+                guard.last_cam.as_ref().map(|stored| {
+                    let expected_identity = compute_cam_build_identity(
+                        &guard.doc,
+                        guard.last_build.solid.as_ref(),
+                        &guard.last_build.mesh,
+                        &guard.last_build.mass_props,
+                        &stored.config,
+                        guard.doc_revision,
+                    );
+                    (
+                        stored.clone(),
+                        guard.doc_revision,
+                        guard.cam_seq,
+                        expected_identity,
+                    )
+                })
             };
-            let cam = match cam_opt {
-                Some(c) => c,
-                None => {
-                    let (rev, cam_seq, doc, mesh, mp) = {
-                        let mut guard = lock_state(&state);
-                        guard.cam_seq += 1;
-                        (
-                            guard.doc_revision,
-                            guard.cam_seq,
-                            guard.doc.clone(),
-                            guard.last_build.mesh.clone(),
-                            guard.last_build.mass_props,
-                        )
-                    };
-                    let res = generate_cam_program(&doc, &mesh, &mp, &CamConfig::default());
-                    let mut guard = lock_state(&state);
-                    if guard.doc_revision == rev && guard.cam_seq == cam_seq {
-                        guard.last_cam = Some(res.clone());
-                    }
-                    res
+            let Some((stored, live_rev, live_cam_seq, expected_identity)) = export_snapshot else {
+                let payload = serde_json::json!({
+                    "error": "cam_export_stale_or_missing",
+                    "code": "cam_export_stale_or_missing",
+                    "status": CamExportStatus::BlockedStaleOrMissing,
+                    "export_allowed": false,
+                    "blocking_reasons": [
+                        "Kein aktuelles CAM-Programm vorhanden — bitte zuerst POST /api/cam/generate fuer das aktuelle Modell ausfuehren (kein automatischer NC-Export)."
+                    ],
+                    "disclaimer": CAM_DRAFT_DISCLAIMER,
+                });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                send_response(
+                    &mut stream,
+                    co,
+                    "409 Conflict",
+                    "application/json",
+                    cookie_extra,
+                    &bytes,
+                );
+                return;
+            };
+
+            if stored.doc_revision != live_rev
+                || stored.cam_seq != live_cam_seq
+                || stored.identity != expected_identity
+            {
+                let mut reasons = Vec::new();
+                if stored.doc_revision != live_rev {
+                    reasons.push(format!(
+                        "CAM-Dokumentrevision veraltet (CAM Rev {} != aktuell Rev {}).",
+                        stored.doc_revision, live_rev
+                    ));
                 }
-            };
+                if stored.cam_seq != live_cam_seq {
+                    reasons.push(format!(
+                        "CAM-Berechnungssequenz veraltet (CAM Seq {} != aktuell Seq {}).",
+                        stored.cam_seq, live_cam_seq
+                    ));
+                }
+                if stored.identity != expected_identity {
+                    reasons.push(
+                        "CAM-Build-Identitaet stimmt nicht mit dem aktuellen Modell oder Setup ueberein."
+                            .to_string(),
+                    );
+                }
+                let payload = serde_json::json!({
+                    "error": "cam_export_stale_or_missing",
+                    "code": "cam_export_stale_or_missing",
+                    "status": CamExportStatus::BlockedStaleOrMissing,
+                    "export_allowed": false,
+                    "blocking_reasons": reasons,
+                    "disclaimer": CAM_DRAFT_DISCLAIMER,
+                });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                send_response(
+                    &mut stream,
+                    co,
+                    "409 Conflict",
+                    "application/json",
+                    cookie_extra,
+                    &bytes,
+                );
+                return;
+            }
+
+            let verdict = validate_cam_export_safety(&stored.result, Some(&expected_identity));
+            if !verdict.is_safe_to_export() {
+                let (http_status, err_code) = match verdict.status {
+                    CamExportStatus::BlockedStaleOrMissing => {
+                        ("409 Conflict", "cam_export_stale_or_missing")
+                    }
+                    _ => ("422 Unprocessable Entity", "cam_export_blocked_unsafe"),
+                };
+                let payload = serde_json::json!({
+                    "error": err_code,
+                    "code": err_code,
+                    "status": verdict.status,
+                    "export_allowed": false,
+                    "blocking_reasons": verdict.blocking_reasons,
+                    "disclaimer": verdict.disclaimer,
+                });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                send_response(
+                    &mut stream,
+                    co,
+                    http_status,
+                    "application/json",
+                    cookie_extra,
+                    &bytes,
+                );
+                return;
+            }
+
+            let ext = stored.result.post_processor.file_ext();
             let disp = format!(
-                "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n{cookie_extra}"
+                "Content-Disposition: attachment; filename=\"hainbuch_cnc.{ext}\"\r\n{cookie_extra}"
             );
             send_response(
                 &mut stream,
@@ -4715,7 +4868,7 @@ fn handle_client_with_timeout_and_token(
                 "200 OK",
                 "text/plain; charset=utf-8",
                 &disp,
-                cam.gcode.as_bytes(),
+                stored.result.gcode.as_bytes(),
             );
         }
         ("POST", "/api/pick") => match serde_json::from_slice::<WebPickRequest>(&body) {
@@ -8018,5 +8171,235 @@ console.log(JSON.stringify(report));
         assert!(em["ortho_linear_err_um"].as_f64().expect("ortho err") < 0.1);
         assert_eq!(em["tie_persp_front_won"], true);
         assert_eq!(em["tie_ortho_front_won"], true);
+    }
+
+    #[test]
+    fn http_cam_export_blocks_missing_collision_unremoved_stock_and_stale_allows_safe_draft() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // 1. GET /api/cam/export/gcode BEFORE any POST /api/cam/generate -> 409 Conflict, 0 NC bytes, no attachment
+        let resp_missing = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_missing.status_line, "HTTP/1.1 409 Conflict",
+            "GET /api/cam/export/gcode before generate MUST return 409 Conflict"
+        );
+        assert!(
+            !resp_missing.headers.contains_key("content-disposition"),
+            "409 response must NOT carry Content-Disposition attachment"
+        );
+        let miss_json: serde_json::Value =
+            serde_json::from_slice(&resp_missing.body).expect("valid 409 json");
+        assert_eq!(miss_json["export_allowed"], false);
+        assert_eq!(miss_json["status"], "BlockedStaleOrMissing");
+        assert!(
+            !String::from_utf8_lossy(&resp_missing.body).contains("G90 G17"),
+            "409 response must leak 0 G-code bytes"
+        );
+        assert!(
+            lock_state(&isolated).last_cam.is_none(),
+            "GET /api/cam/export/gcode must NEVER auto-generate last_cam"
+        );
+
+        // 2. POST /api/cam/generate with colliding fixture -> blocked in JSON (gcode empty) + GET export -> 422
+        let collision_cfg = CamConfig {
+            fixtures: vec![hainbuch_core::cam::FixtureBox {
+                name: "KollisionsSpannbacke".into(),
+                min_cad: [-65.0, 0.0, -30.0],
+                max_cad: [65.0, 50.0, 30.0],
+            }],
+            ..CamConfig::default()
+        };
+        let col_body = serde_json::to_vec(&collision_cfg).expect("serialize collision cfg");
+        let resp_col_gen = send_http(
+            &isolated,
+            "POST",
+            "/api/cam/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &col_body,
+        );
+        assert_eq!(resp_col_gen.status_line, "HTTP/1.1 200 OK");
+        let col_res: CamResult =
+            serde_json::from_slice(&resp_col_gen.body).expect("deserialize collision CamResult");
+        assert!(!col_res.export_safety.export_allowed);
+        assert_eq!(
+            col_res.export_safety.status,
+            CamExportStatus::BlockedCollision
+        );
+        assert!(
+            col_res.gcode.is_empty(),
+            "blocked POST /api/cam/generate must not leak unsafe NC gcode"
+        );
+        assert!(
+            !col_res.segments.is_empty(),
+            "3D diagnostic toolpath segments must remain readable for viewport inspection"
+        );
+
+        let resp_col_exp = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_col_exp.status_line, "HTTP/1.1 422 Unprocessable Entity",
+            "unsafe colliding CAM must fail export with 422 Unprocessable Entity"
+        );
+        assert!(!resp_col_exp.headers.contains_key("content-disposition"));
+        let col_exp_json: serde_json::Value =
+            serde_json::from_slice(&resp_col_exp.body).expect("valid 422 json");
+        assert_eq!(col_exp_json["export_allowed"], false);
+        assert_eq!(col_exp_json["status"], "BlockedCollision");
+        assert!(!String::from_utf8_lossy(&resp_col_exp.body).contains("M30"));
+
+        // 3. POST /api/cam/generate finishing WITHOUT roughing (43 mm unremoved stock) -> BlockedUnremovedStock + 422
+        let unroughed_cfg = CamConfig {
+            stock_allowance_mm: 15.0,
+            enable_facing: false,
+            enable_contour_25d: false,
+            enable_drilling: false,
+            enable_3axis_surface: true,
+            enable_5axis_indexed: false,
+            ..CamConfig::default()
+        };
+        let unrough_body = serde_json::to_vec(&unroughed_cfg).expect("serialize unroughed cfg");
+        let resp_ur_gen = send_http(
+            &isolated,
+            "POST",
+            "/api/cam/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &unrough_body,
+        );
+        assert_eq!(resp_ur_gen.status_line, "HTTP/1.1 200 OK");
+        let ur_res: CamResult =
+            serde_json::from_slice(&resp_ur_gen.body).expect("deserialize unroughed CamResult");
+        assert!(!ur_res.export_safety.export_allowed);
+        assert_eq!(
+            ur_res.export_safety.status,
+            CamExportStatus::BlockedUnremovedStock
+        );
+        assert!(!ur_res.unremoved_stock_violations.is_empty());
+        assert!(ur_res.gcode.is_empty());
+
+        let resp_ur_exp = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_ur_exp.status_line, "HTTP/1.1 422 Unprocessable Entity",
+            "unremoved stock finishing without roughing must return 422"
+        );
+        assert!(!resp_ur_exp.headers.contains_key("content-disposition"));
+        let ur_exp_json: serde_json::Value =
+            serde_json::from_slice(&resp_ur_exp.body).expect("valid 422 json");
+        assert_eq!(ur_exp_json["status"], "BlockedUnremovedStock");
+
+        // 4. Valid safe draft after POST /api/cam/generate -> 200 OK Attachment with valid NC G-code!
+        let safe_body = serde_json::to_vec(&CamConfig::default()).expect("serialize default cfg");
+        let resp_ok_gen = send_http(
+            &isolated,
+            "POST",
+            "/api/cam/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &safe_body,
+        );
+        assert_eq!(resp_ok_gen.status_line, "HTTP/1.1 200 OK");
+        let ok_res: CamResult =
+            serde_json::from_slice(&resp_ok_gen.body).expect("deserialize safe CamResult");
+        assert!(
+            ok_res.export_safety.is_safe_to_export(),
+            "default flange CAM must be SafeDraftExportable, got: {:?}",
+            ok_res.export_safety
+        );
+        assert!(!ok_res.gcode.is_empty());
+
+        let resp_ok_exp = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_ok_exp.status_line, "HTTP/1.1 200 OK",
+            "safe draft after POST /api/cam/generate must download with 200 OK"
+        );
+        assert!(
+            resp_ok_exp
+                .headers
+                .get("content-disposition")
+                .is_some_and(|v| v.contains("attachment") && v.contains("hainbuch_cnc.nc")),
+            "expected attachment header, got: {:?}",
+            resp_ok_exp.headers.get("content-disposition")
+        );
+        let dl_text = String::from_utf8(resp_ok_exp.body).expect("valid utf-8 gcode");
+        assert!(dl_text.contains("NICHT MASCHINENGEPRUEFT"));
+        assert!(dl_text.contains("G90 G17 G40 G49 G80"));
+        assert!(dl_text.contains("M30"));
+
+        // 5. Race / stale-revision test: advance doc_revision without regenerating CAM -> 409 Conflict!
+        {
+            let mut guard = lock_state(&isolated);
+            guard.doc_revision += 1;
+        }
+        let resp_stale_rev = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_stale_rev.status_line, "HTTP/1.1 409 Conflict",
+            "stale doc_revision mismatch MUST block export with 409 Conflict"
+        );
+        assert!(!resp_stale_rev.headers.contains_key("content-disposition"));
+        let stale_json: serde_json::Value =
+            serde_json::from_slice(&resp_stale_rev.body).expect("valid 409 stale json");
+        assert_eq!(stale_json["export_allowed"], false);
+        assert_eq!(stale_json["status"], "BlockedStaleOrMissing");
+
+        // 6. Real model mutation via POST /api/preset/collet invalidates last_cam -> 409 Conflict!
+        let _ = send_http(
+            &isolated,
+            "POST",
+            "/api/cam/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &safe_body,
+        );
+        assert!(lock_state(&isolated).last_cam.is_some());
+        let resp_preset = send_http(
+            &isolated,
+            "POST",
+            "/api/preset/collet",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(resp_preset.status_line, "HTTP/1.1 200 OK");
+        assert!(
+            lock_state(&isolated).last_cam.is_none(),
+            "model mutation MUST invalidate last_cam immediately"
+        );
+        let resp_after_mut = send_http(
+            &isolated,
+            "GET",
+            "/api/cam/export/gcode",
+            |_| String::new(),
+            b"",
+        );
+        assert_eq!(
+            resp_after_mut.status_line, "HTTP/1.1 409 Conflict",
+            "GET /api/cam/export/gcode after model mutation MUST return 409 Conflict"
+        );
+        assert!(!resp_after_mut.headers.contains_key("content-disposition"));
     }
 }

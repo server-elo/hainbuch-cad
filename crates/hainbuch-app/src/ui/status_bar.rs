@@ -72,10 +72,17 @@ pub fn format_detected_thread_banner(
         .trim_end_matches('0')
         .trim_end_matches('.')
         .replace('.', ",");
-    Some(format!(
-        "Gewinde erkannt: {} x {} ({io_tag}, {src_tag})",
-        t.designation, pitch_s
-    ))
+    if t.is_authoritative() {
+        Some(format!(
+            "Gewinde erkannt: {} x {} ({io_tag}, {src_tag})",
+            t.designation, pitch_s
+        ))
+    } else {
+        Some(format!(
+            "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde): ~{} x {} ({io_tag}, {src_tag})",
+            t.designation, pitch_s
+        ))
+    }
 }
 
 /// Formats live 3D cursor world coordinates for the status bar in the active unit system.
@@ -416,8 +423,13 @@ mod tests {
 
         sel.selected_faces = vec![9];
         assert_eq!(
+            format_detected_thread_banner(&[t.clone()], &sel).as_deref(),
+            Some("Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde): ~M8 x 1,25 (Innen, Kernloch)")
+        );
+        t.source = ThreadDetectionSource::ExplicitFeature;
+        assert_eq!(
             format_detected_thread_banner(&[t], &sel).as_deref(),
-            Some("Gewinde erkannt: M8 x 1,25 (Innen, Kernloch)")
+            Some("Gewinde erkannt: M8 x 1,25 (Innen, Feature)")
         );
     }
 }
