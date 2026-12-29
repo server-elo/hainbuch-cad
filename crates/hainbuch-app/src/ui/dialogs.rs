@@ -7,10 +7,12 @@ use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAIN
 use crate::ui::ViewportTool;
 use crate::viewport::{OrbitCamera, PickPrecision, StandardView};
 use egui::{RichText, Vec2};
-use hainbuch_core::featureworks::{FeatureWorksReport, RecognizedHole};
+use hainbuch_core::featureworks::{
+    FeatureWorksRecognitionStatus, FeatureWorksReport, RecognizedHole,
+};
 use hainbuch_core::library::builtin_library;
 use hainbuch_core::metrology::{compute_balancing_report, BalancingAxis, Iso1940Grade};
-use hainbuch_core::{HoleClassification, MeshQualityGrade};
+use hainbuch_core::{GeometrySourceProvenance, HoleClassification, MeshQualityGrade};
 
 /// Persistent UI controls for the upgraded Mass Properties dialog (ISO 1940-1 balancing).
 #[derive(Debug, Clone)]
@@ -252,18 +254,84 @@ pub fn draw_dialogs(
             .resizable(true)
             .show(ctx, |ui| {
                 let mp = ctrl.mass_props;
-                let density = ctrl.doc.material.density_g_cm3();
+                let mat_verified = ctrl.doc.has_verified_material();
+                let verified_mass_kg = ctrl.verified_mass_kg();
+                let prov = ctrl.doc.material_provenance_effective();
                 egui::ScrollArea::vertical()
                     .max_height(560.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new(ctrl.doc.material.name()).strong().color(CAD_NAVY));
+                        if mat_verified {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} [{:?}]",
+                                    ctrl.doc.material_display_name(),
+                                    ctrl.doc.material_status
+                                ))
+                                .strong()
+                                .color(CAD_NAVY),
+                            );
+                            if !prov.source_detail.is_empty() {
+                                ui.label(
+                                    RichText::new(&prov.source_detail)
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                            }
+                        } else {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(254, 240, 240))
+                                .stroke(egui::Stroke::new(1.2_f32, HAINBUCH_RED))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.colored_label(
+                                        HAINBUCH_RED,
+                                        RichText::new(
+                                            "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                                        )
+                                        .strong(),
+                                    );
+                                    if !prov.source_detail.is_empty() {
+                                        ui.label(
+                                            RichText::new(&prov.source_detail)
+                                                .small()
+                                                .color(CAD_NAVY),
+                                        );
+                                    }
+                                    if let Some(ref rej) = prov.sidecar_rejection_reason {
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            RichText::new(format!("Sidecar abgelehnt: {rej}"))
+                                                .small(),
+                                        );
+                                    }
+                                });
+                        }
+                        if let Some(ref rej) = prov.sidecar_rejection_reason {
+                            if mat_verified {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!("Sidecar-Hinweis: {rej}")).small(),
+                                );
+                            }
+                        }
                         ui.separator();
                         egui::Grid::new("mass_props_basic_grid")
                             .striped(true)
                             .spacing([12.0, 3.0])
                             .show(ui, |ui| {
                                 ui.strong(t("Masse:", "Mass:"));
-                                ui.label(unit.format_mass_grams(ctrl.mass_grams));
+                                if let Some(kg) = verified_mass_kg {
+                                    ui.label(unit.format_mass_grams(kg * 1000.0));
+                                } else {
+                                    ui.colored_label(
+                                        HAINBUCH_RED,
+                                        RichText::new(
+                                            "Masse nicht verifiziert (Werkstoff unbekannt)",
+                                        )
+                                        .strong(),
+                                    );
+                                }
                                 ui.end_row();
                                 ui.strong(t("Volumen:", "Volume:"));
                                 ui.label(unit.format_volume_mm3(mp.volume_mm3));
@@ -306,7 +374,17 @@ pub fn draw_dialogs(
                         )
                         .default_open(true)
                         .show(ui, |ui| {
-                            if let Some(ref tensor) = ctrl.inertia_tensor {
+                            if !mat_verified {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(
+                                        "NOT_VERIFIED — Werkstoff unbekannt. Bitte zuerst Werkstoff manuell zuweisen.",
+                                    )
+                                    .small()
+                                    .strong(),
+                                );
+                            } else if let Some(ref tensor) = ctrl.inertia_tensor {
+                                let density = ctrl.doc.material.density_g_cm3();
                                 if tensor.valid {
                                     let mi = tensor.mass_inertia_kg_mm2(density);
                                     let rg = tensor.radii_of_gyration_mm(mp.volume_mm3);
@@ -403,7 +481,17 @@ pub fn draw_dialogs(
                                     });
                             });
 
-                            if let Some(ref tensor) = ctrl.inertia_tensor {
+                            if !mat_verified {
+                                ui.add_space(4.0);
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(
+                                        "[NOT_VERIFIED] ISO 1940-1 Auswuchtung gesperrt — Werkstoff UNBEKANNT / nicht zugeordnet.",
+                                    )
+                                    .strong(),
+                                );
+                            } else if let Some(ref tensor) = ctrl.inertia_tensor {
+                                let density = ctrl.doc.material.density_g_cm3();
                                 let rep = compute_balancing_report(
                                     &mp,
                                     tensor,
@@ -783,7 +871,89 @@ pub fn draw_dialogs(
                     ui.colored_label(HAINBUCH_RED, RichText::new(format!("[!] {err}")).small());
                 }
 
+                // Honest Source-Geometry Provenance Banner (Faceted STL vs Neutral IGES/STEP vs Native)
+                match &ctrl.doc.geometry_provenance {
+                    GeometrySourceProvenance::NativeParametricBRep => {}
+                    GeometrySourceProvenance::ImportedFacetedMesh {
+                        format,
+                        triangle_face_count,
+                        format_limitations,
+                        ..
+                    } => {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(254, 240, 240))
+                            .stroke(egui::Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "FacetedMeshNotAnalyticBRep — {} ({triangle_face_count} Dreiecksflaechen, KEIN analytischer B-Rep)",
+                                        format.label()
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                for lim in format_limitations {
+                                    ui.label(RichText::new(format!("- {lim}")).small().color(CAD_NAVY));
+                                }
+                            });
+                    }
+                    GeometrySourceProvenance::ImportedNeutralBRep {
+                        format,
+                        has_native_feature_history,
+                        format_limitations,
+                        ..
+                    } => {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(255, 248, 232))
+                            .stroke(egui::Stroke::new(1.1_f32, CAD_AMBER))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    CAD_AMBER,
+                                    RichText::new(format!(
+                                        "Neutral-B-Rep-Import: {} | Native Feature-Historie: {}",
+                                        format.label(),
+                                        if *has_native_feature_history { "Ja" } else { "Nein" }
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                for lim in format_limitations {
+                                    ui.label(RichText::new(format!("- {lim}")).small().color(CAD_NAVY));
+                                }
+                            });
+                    }
+                }
+
                 if let Some(rep) = featureworks_report {
+                    if rep.recognition_status
+                        == FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep
+                    {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(254, 240, 240))
+                            .stroke(egui::Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(
+                                        "FeatureWorks-Status: FacetedMeshNotAnalyticBRep — Analytische Feature-Erkennung auf facettiertem STL-Netz blockiert (0 halluzinierte Fasen/Bohrungen)",
+                                    )
+                                    .small()
+                                    .strong(),
+                                );
+                                if let Some(ref diag) = rep.recognition_diagnostic {
+                                    ui.label(RichText::new(diag).small().color(CAD_NAVY));
+                                }
+                            });
+                    } else if let Some(ref diag) = rep.recognition_diagnostic {
+                        ui.colored_label(CAD_AMBER, RichText::new(diag).small());
+                    }
                     ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
                 }
                 if let Some(ref hr) = ctrl.last_heal_report {

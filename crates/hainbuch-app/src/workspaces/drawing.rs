@@ -1149,12 +1149,19 @@ pub fn ui_drawing(
         }
         let release_ok = ver_rep.overall_verdict.is_pass()
             && ver_rep.drawing_release_allowed
-            && ver_rep.unverified_drawing_only_gdt_count == 0;
+            && ver_rep.unverified_drawing_only_gdt_count == 0
+            && ver_rep.material_status.is_verified();
         let (v_bg, v_col, v_title) = if release_ok {
             (
                 Color32::from_rgb(235, 249, 240),
                 CAD_GREEN,
                 "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
+            )
+        } else if !ver_rep.material_status.is_verified() {
+            (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet (drawing_release_allowed=false)",
             )
         } else if matches!(
             ver_rep.overall_verdict,

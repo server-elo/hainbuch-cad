@@ -28,12 +28,14 @@
 
 use hainbuch_core::fem::{
     assess_modal_mesh_convergence, assess_modal_mesh_convergence_series,
-    evaluate_combined_modal_campbell_verdict, find_gmsh_binary, run_fem_analysis,
-    run_fem_analysis_for_document, run_modal_analysis_for_document, validate_campbell_rpm_inputs,
-    validate_fem_grid_resolution, validate_modal_num_modes, validate_opt_fem_grid_resolution,
-    validate_opt_modal_num_modes, BoundarySide, FemConfig, FemMesherKind,
-    FemPhysicalValidityVerdict, FemStatus, ModalConvergenceStatus, ModalElementType,
-    ModalFemConfig, ModalModelKind, LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
+    compute_modal_amplitude_mac, compute_modal_subspace_mac, compute_modal_vector_mac,
+    evaluate_combined_modal_campbell_verdict, find_gmsh_binary, modal_spatial_grid_dims,
+    run_fem_analysis, run_fem_analysis_for_document, run_modal_analysis_for_document,
+    validate_campbell_rpm_inputs, validate_fem_grid_resolution, validate_modal_num_modes,
+    validate_opt_fem_grid_resolution, validate_opt_modal_num_modes, BoundarySide, FemConfig,
+    FemMesherKind, FemPhysicalValidityVerdict, FemStatus, ModalAnalysisResult,
+    ModalConvergenceStatus, ModalElementType, ModalFemConfig, ModalMode, ModalModelKind,
+    ModalModelProvenance, ModalVectorFieldSet, LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
 };
 use hainbuch_core::job::JobContext;
 use hainbuch_core::rotordynamics::{
@@ -714,4 +716,761 @@ fn task4_strict_parsers_and_shared_dfm_blocking_verdict() {
     assert_eq!(dfm.advisory_score, 85);
     assert_eq!(dfm.advisory_grade, "B");
     assert!(dfm.score_is_advisory_only);
+}
+
+/// Analytical Euler-Bernoulli cantilever beam eigenfunction `phi_n(xi)` for `xi = x / L ∈ [0, 1]`.
+fn cantilever_eb_mode_shape(beta_l: f64, xi: f64) -> f64 {
+    let bx = beta_l * xi;
+    let sigma = (beta_l.cosh() + beta_l.cos()) / (beta_l.sinh() + beta_l.sin());
+    (bx.cosh() - bx.cos()) - sigma * (bx.sinh() - bx.sin())
+}
+
+/// Builds a synthetic 3D [`ModalVectorFieldSet`] over `[bbox_min, bbox_max]` by evaluating
+/// `field_fns[m](x, y, z) -> [ux, uy, uz]` at each physical reference grid cell center.
+fn build_synthetic_modal_vector_field(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    field_fns: &[&dyn Fn(f64, f64, f64) -> [f64; 3]],
+) -> ModalVectorFieldSet {
+    let grid_dims = modal_spatial_grid_dims(bbox_min, bbox_max);
+    let [nx, ny, nz] = grid_dims;
+    let total = nx * ny * nz;
+    let step = [
+        (bbox_max[0] - bbox_min[0]) / (nx as f64),
+        (bbox_max[1] - bbox_min[1]) / (ny as f64),
+        (bbox_max[2] - bbox_min[2]) / (nz as f64),
+    ];
+    let mut mode_vectors = Vec::with_capacity(field_fns.len());
+    for f in field_fns {
+        let mut raw = vec![[0.0_f64; 3]; total];
+        let mut max_nrm = 0.0_f64;
+        for iz in 0..nz {
+            let pz = bbox_min[2] + (iz as f64 + 0.5) * step[2];
+            for iy in 0..ny {
+                let py = bbox_min[1] + (iy as f64 + 0.5) * step[1];
+                for ix in 0..nx {
+                    let px = bbox_min[0] + (ix as f64 + 0.5) * step[0];
+                    let sidx = ix + nx * (iy + ny * iz);
+                    let v = f(px, py, pz);
+                    let nrm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    max_nrm = max_nrm.max(nrm);
+                    raw[sidx] = v;
+                }
+            }
+        }
+        let inv = if max_nrm > 1e-15 { 1.0 / max_nrm } else { 1.0 };
+        mode_vectors.push(
+            raw.into_iter()
+                .map(|v| {
+                    [
+                        (v[0] * inv) as f32,
+                        (v[1] * inv) as f32,
+                        (v[2] * inv) as f32,
+                    ]
+                })
+                .collect(),
+        );
+    }
+    ModalVectorFieldSet {
+        bbox_min,
+        bbox_max,
+        grid_dims,
+        sample_valid: vec![true; total],
+        mode_vectors,
+        boundary_degenerate_companions: Vec::new(),
+    }
+}
+
+fn build_synthetic_modal_result(
+    num_elements: usize,
+    num_nodes: usize,
+    material: MaterialKind,
+    boundary_condition: &str,
+    freqs_hz: &[f64],
+    amplitudes: Vec<Vec<f32>>,
+    mode_shape_fields: Option<ModalVectorFieldSet>,
+) -> ModalAnalysisResult {
+    let modes = freqs_hz
+        .iter()
+        .zip(amplitudes)
+        .enumerate()
+        .map(|(i, (&f, vertex_amplitudes))| ModalMode {
+            mode_index: i + 1,
+            frequency_hz: f,
+            omega_rad_s: f * std::f64::consts::TAU,
+            vertex_amplitudes,
+        })
+        .collect();
+    ModalAnalysisResult {
+        status: FemStatus::Valid,
+        mesher_used: "Conformal Tet10 (synthetic regression)".into(),
+        num_elements,
+        num_nodes,
+        modes,
+        elapsed_ms: 1.0,
+        warnings: Vec::new(),
+        integrity: None,
+        numerical_eigen_converged: true,
+        model_provenance: ModalModelProvenance {
+            model_kind: ModalModelKind::Continuum3DFea,
+            element_type: ModalElementType::Tet10,
+            mesher_used: "Conformal Tet10 (synthetic regression)".into(),
+            num_elements,
+            num_nodes,
+            grid_resolution: 8,
+            boundary_condition: boundary_condition.into(),
+            material_name: material.name().into(),
+            youngs_modulus_mpa: material.youngs_modulus_mpa(),
+            poissons_ratio: material.poissons_ratio(),
+            density_g_cm3: material.density_g_cm3(),
+            mass_source: "HRZ diagonal lumped mass matrix (quadratic Tet10)".into(),
+            not_equivalent_to_1d_campbell: true,
+            externally_physically_validated: false,
+        },
+        mode_shape_fields,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn task5a_linux_degenerate_doublet_and_higher_mode_vector_subspace_regression() {
+    // Reproduces the exact Linux OCCT 7.8.1 / Gmsh 4.13.1 failure on the square cantilever beam:
+    //   Coarse (200 Tet10 elems): [834.868816, 835.019757, 5001.505090] Hz
+    //   Fine   (246 Tet10 elems): [834.153190, 834.254014, 4998.740948] Hz
+    //   Analytical f1 = 835.516594 Hz
+    // Legacy unsigned `|u|` MAC gave ~0.99955–0.999996 across ALL pairs, causing `fine2 -> coarse3`
+    // (499.518% drift) and `fine3 -> coarse1` (83.298% drift)!
+    let bbox_min = [0.0, 0.0, -5.0];
+    let bbox_max = [100.0, 10.0, 5.0];
+    let l_mm = 100.0_f64;
+    let beta1 = 1.875_104_068_711_961_f64;
+    let beta2 = 4.694_091_132_974_175_f64;
+
+    // Coarse 1st-bending doublet rotated at 15° / 105° in (Y, Z) + 2nd bending along Y (lobe reversal)
+    let tc = 15.0_f64.to_radians();
+    let c_m1 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta1, x / l_mm);
+        [0.0, tc.cos() * p, tc.sin() * p]
+    };
+    let c_m2 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta1, x / l_mm);
+        [0.0, -tc.sin() * p, tc.cos() * p]
+    };
+    let c_m3 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, p, 0.0]
+    };
+
+    // Fine 1st-bending doublet arbitrarily rotated by +45° (60° / 150° -> raw pairwise vector MAC = 0.50!)
+    // plus 2nd bending with flipped global eigenvector sign (`-phi_2(x)` -> sign-invariant MAC = 1.0).
+    let tf = 60.0_f64.to_radians();
+    let f_m1 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta1, x / l_mm);
+        [0.0, tf.cos() * p, tf.sin() * p]
+    };
+    let f_m2 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta1, x / l_mm);
+        [0.0, -tf.sin() * p, tf.cos() * p]
+    };
+    let f_m3 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, -p, 0.0]
+    };
+
+    let vf_coarse = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&c_m1, &c_m2, &c_m3]);
+    let vf_fine = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&f_m1, &f_m2, &f_m3]);
+
+    // Verify signed 3D vector MAC genuinely separates 1st bending from 2nd bending (< 0.05)
+    // while canonical subspace MAC scores the 45°-rotated 1st-bending doublet > 0.999!
+    let cross_1_vs_2 =
+        compute_modal_vector_mac(&vf_coarse.mode_vectors[0], &vf_fine.mode_vectors[2], None)
+            .expect("1st vs 2nd bending vector MAC");
+    assert!(
+        cross_1_vs_2 < 0.05,
+        "Signed 3D vector MAC must separate 1st vs 2nd bending, got {cross_1_vs_2:.4}"
+    );
+    let raw_rot45 =
+        compute_modal_vector_mac(&vf_coarse.mode_vectors[0], &vf_fine.mode_vectors[0], None)
+            .expect("45deg rotated raw vector MAC");
+    assert!(
+        (raw_rot45 - 0.5).abs() < 0.02,
+        "45°-rotated single-mode raw MAC should be ~0.50, got {raw_rot45:.4}"
+    );
+    let sub_doublet = compute_modal_subspace_mac(
+        &[&vf_coarse.mode_vectors[0], &vf_coarse.mode_vectors[1]],
+        &[&vf_fine.mode_vectors[0], &vf_fine.mode_vectors[1]],
+        None,
+    )
+    .expect("degenerate doublet subspace MAC");
+    assert!(
+        sub_doublet > 0.999,
+        "Invariant subspace MAC for 45°-rotated 1st-bending doublet must be ~1.0, got {sub_doublet:.5}"
+    );
+
+    // Deliberately inject deceptive unsigned `|u|` scalar amplitudes that mimic the Linux box-corner
+    // failure (where `fine2` has slightly higher unsigned MAC with `coarse3` than with `coarse2`!).
+    let amp_c1 = vec![0.0, 0.0, 0.0, 0.0, 0.998, 1.000, 0.999, 1.000];
+    let amp_c2 = vec![0.0, 0.0, 0.0, 0.0, 0.995, 0.999, 1.000, 0.996];
+    let amp_c3 = vec![0.0, 0.0, 0.0, 0.0, 1.000, 1.000, 1.000, 1.000];
+    let amp_f1 = vec![0.0, 0.0, 0.0, 0.0, 0.995, 0.999, 1.000, 0.996];
+    let amp_f2 = vec![0.0, 0.0, 0.0, 0.0, 1.000, 1.000, 1.000, 1.000];
+    let amp_f3 = vec![0.0, 0.0, 0.0, 0.0, 0.998, 1.000, 0.999, 1.000];
+    // Confirm the adversarial unsigned amplitude trap really has ~0.9999+ cross-mode MAC!
+    assert!(compute_modal_amplitude_mac(&amp_f2, &amp_c3).unwrap_or(0.0) > 0.9999);
+    assert!(compute_modal_amplitude_mac(&amp_f3, &amp_c1).unwrap_or(0.0) > 0.9999);
+
+    let coarse = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[834.868816, 835.019757, 5001.505090],
+        vec![amp_c1, amp_c2, amp_c3],
+        Some(vf_coarse),
+    );
+    let mut fine = build_synthetic_modal_result(
+        246,
+        640,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[834.153190, 834.254014, 4998.740948],
+        vec![amp_f1, amp_f2, amp_f3],
+        Some(vf_fine),
+    );
+
+    let ev = assess_modal_mesh_convergence(&coarse, &fine, 3.0, 0.90, Some(835.516594));
+    assert_eq!(
+        ev.status,
+        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking,
+        "Exact Linux degenerate-doublet + 2nd-bending case must converge cleanly: {:?}",
+        ev
+    );
+    assert!(ev.converged);
+    assert!(
+        ev.max_frequency_change_pct.is_some_and(|d| d < 0.15),
+        "Expected < 0.15% drift (never 499.5% cross-group swap!), got {:?}",
+        ev.max_frequency_change_pct
+    );
+    assert!(
+        ev.min_mode_shape_correlation_mac.is_some_and(|m| m > 0.99),
+        "Expected directional/subspace MAC > 0.99, got {:?}",
+        ev.min_mode_shape_correlation_mac
+    );
+    assert_eq!(ev.tracked_modes.len(), 3);
+    // Fine Modes 1 & 2 MUST match inside Coarse doublet {1, 2}; Fine Mode 3 MUST match Coarse Mode 3!
+    assert!(matches!(
+        ev.tracked_modes[0].matched_coarse_mode_index,
+        1 | 2
+    ));
+    assert!(matches!(
+        ev.tracked_modes[1].matched_coarse_mode_index,
+        1 | 2
+    ));
+    assert_ne!(
+        ev.tracked_modes[0].matched_coarse_mode_index,
+        ev.tracked_modes[1].matched_coarse_mode_index
+    );
+    assert_eq!(ev.tracked_modes[2].fine_mode_index, 3);
+    assert_eq!(ev.tracked_modes[2].matched_coarse_mode_index, 3);
+    assert!(ev.tracked_modes[2].relative_frequency_change_pct < 0.1);
+
+    // Also verify genuine nearby mode-crossing tracking (Y-bending and torsion swap frequency order)
+    let bend_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta1, x / l_mm), 0.0];
+    let torsion_x = |x: f64, y: f64, z: f64| {
+        let th = (0.5 * PI * x / l_mm).sin();
+        let dy = y - 5.0;
+        [0.0, -z * th, dy * th]
+    };
+    let vf_cross_c = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend_y, &torsion_x]);
+    let vf_cross_f = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&torsion_x, &bend_y]);
+    let cross_c = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[1000.0, 1040.0],
+        vec![vec![1.0; 8], vec![1.0; 8]],
+        Some(vf_cross_c),
+    );
+    let cross_f = build_synthetic_modal_result(
+        280,
+        700,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[1020.0, 1025.0],
+        vec![vec![1.0; 8], vec![1.0; 8]],
+        Some(vf_cross_f),
+    );
+    let ev_cross = assess_modal_mesh_convergence(&cross_c, &cross_f, 3.0, 0.90, None);
+    assert_eq!(
+        ev_cross.status,
+        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking,
+        "Mode crossing must track swapped shapes cleanly: {:?}",
+        ev_cross
+    );
+    assert_eq!(ev_cross.tracked_modes[0].matched_coarse_mode_index, 2);
+    assert_eq!(ev_cross.tracked_modes[1].matched_coarse_mode_index, 1);
+
+    // Attach convergence evidence to fine (synthetic unbound -> OverallEngineeringVerdict::Pass, release_bindable=false)
+    fine.apply_convergence_evidence(ev);
+    assert_eq!(fine.overall_verdict, OverallEngineeringVerdict::Pass);
+    assert!(
+        !fine.release_bindable,
+        "Unbound synthetic result must remain release_bindable=false"
+    );
+
+    // Also verify boundary-truncated 2nd-bending doublet completion (Mode 3 rotated 54° in Y-Z plane
+    // with Mode 4 boundary companion, matching real 3-mode square-cantilever solves across Linux/macOS)
+    let a_c = 10.0_f64.to_radians();
+    let a_f = 64.0_f64.to_radians(); // 54° rotation -> raw single-vector MAC = cos^2(54°) ≈ 0.345!
+    let c_b2_1 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, a_c.cos() * p, a_c.sin() * p]
+    };
+    let c_b2_2 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, -a_c.sin() * p, a_c.cos() * p]
+    };
+    let f_b2_1 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, a_f.cos() * p, a_f.sin() * p]
+    };
+    let f_b2_2 = |x: f64, _y: f64, _z: f64| {
+        let p = cantilever_eb_mode_shape(beta2, x / l_mm);
+        [0.0, -a_f.sin() * p, a_f.cos() * p]
+    };
+    let vf_bc_full =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&c_m1, &c_m2, &c_b2_1, &c_b2_2]);
+    let vf_bf_full =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&f_m1, &f_m2, &f_b2_1, &f_b2_2]);
+    let mut vf_bc_trunc = vf_bc_full.clone();
+    let comp_c = vf_bc_trunc.mode_vectors.pop().expect("4th coarse mode");
+    vf_bc_trunc
+        .boundary_degenerate_companions
+        .push((5001.9, comp_c));
+    let mut vf_bf_trunc = vf_bf_full.clone();
+    let comp_f = vf_bf_trunc.mode_vectors.pop().expect("4th fine mode");
+    vf_bf_trunc
+        .boundary_degenerate_companions
+        .push((4999.1, comp_f));
+    let trunc_c = build_synthetic_modal_result(
+        204,
+        540,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[834.868816, 835.019757, 5001.505090],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_bc_trunc),
+    );
+    let trunc_f = build_synthetic_modal_result(
+        246,
+        640,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[834.153190, 834.254014, 4998.740948],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_bf_trunc),
+    );
+    let ev_trunc = assess_modal_mesh_convergence(&trunc_c, &trunc_f, 3.0, 0.90, Some(835.516594));
+    assert_eq!(
+        ev_trunc.status,
+        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking,
+        "Boundary-truncated 54°-rotated 2nd bending doublet must converge via canonical subspace MAC: {:?}",
+        ev_trunc
+    );
+    assert!(ev_trunc
+        .min_mode_shape_correlation_mac
+        .is_some_and(|m| m > 0.99));
+    assert_eq!(ev_trunc.tracked_modes[2].matched_coarse_mode_index, 3);
+
+    // Also verify exact Hungarian assignment for > 6 modes (n = 8, zero greedy degradation)
+    let beta3 = 7.854_757_438_237_613_f64;
+    let m_ax1 = |x: f64, _y: f64, _z: f64| [(0.5 * PI * x / l_mm).sin(), 0.0, 0.0];
+    let m_b3_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta3, x / l_mm), 0.0];
+    let m_b3_z = |x: f64, _y: f64, _z: f64| [0.0, 0.0, cantilever_eb_mode_shape(beta3, x / l_mm)];
+    let vf_8c = build_synthetic_modal_vector_field(
+        bbox_min,
+        bbox_max,
+        &[
+            &c_m1, &c_m2, &c_b2_1, &c_b2_2, &torsion_x, &m_ax1, &m_b3_y, &m_b3_z,
+        ],
+    );
+    // Swap modes 5 & 6 (torsion <-> axial) and rotate both doublets in fine
+    let vf_8f = build_synthetic_modal_vector_field(
+        bbox_min,
+        bbox_max,
+        &[
+            &f_m1, &f_m2, &f_b2_1, &f_b2_2, &m_ax1, &torsion_x, &m_b3_z, &m_b3_y,
+        ],
+    );
+    let res_8c = build_synthetic_modal_result(
+        300,
+        800,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[
+            834.9, 835.0, 5001.5, 5001.9, 7350.0, 7500.0, 13800.0, 13805.0,
+        ],
+        vec![vec![1.0; 8]; 8],
+        Some(vf_8c),
+    );
+    let res_8f = build_synthetic_modal_result(
+        420,
+        1100,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[
+            834.2, 834.3, 4998.7, 4999.1, 7420.0, 7430.0, 13780.0, 13784.0,
+        ],
+        vec![vec![1.0; 8]; 8],
+        Some(vf_8f),
+    );
+    let ev_8 = assess_modal_mesh_convergence(&res_8c, &res_8f, 3.0, 0.90, None);
+    assert_eq!(
+        ev_8.status,
+        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking,
+        "8-mode (>6) exact Hungarian tracking with rotated doublets + mode crossing must converge: {:?}",
+        ev_8
+    );
+    assert_eq!(ev_8.tracked_modes.len(), 8);
+    assert_eq!(ev_8.tracked_modes[4].matched_coarse_mode_index, 6);
+    assert_eq!(ev_8.tracked_modes[5].matched_coarse_mode_index, 5);
+}
+
+#[test]
+fn task5b_equal_frequency_swapped_orthogonal_shapes_must_fail_closed() {
+    // Negative control: IDENTICAL frequencies [835.0, 835.0, 5000.0] Hz, but orthogonal/swapped
+    // 3D mode shapes (axial/torsional vs transverse bending, or partial doublet replacement).
+    // Proves zero frequency-only cheating!
+    let bbox_min = [0.0, 0.0, -5.0];
+    let bbox_max = [100.0, 10.0, 5.0];
+    let l_mm = 100.0_f64;
+    let beta1 = 1.875_104_068_711_961_f64;
+    let beta2 = 4.694_091_132_974_175_f64;
+
+    let bend1_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta1, x / l_mm), 0.0];
+    let bend1_z = |x: f64, _y: f64, _z: f64| [0.0, 0.0, cantilever_eb_mode_shape(beta1, x / l_mm)];
+    let bend2_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta2, x / l_mm), 0.0];
+    let bend2_z = |x: f64, _y: f64, _z: f64| [0.0, 0.0, cantilever_eb_mode_shape(beta2, x / l_mm)];
+    let axial_x = |x: f64, _y: f64, _z: f64| [(0.5 * PI * x / l_mm).sin(), 0.0, 0.0];
+    let torsion_x = |x: f64, y: f64, z: f64| {
+        let th = (0.5 * PI * x / l_mm).sin();
+        let dy = y - 5.0;
+        [0.0, -z * th, dy * th]
+    };
+
+    let vf_coarse =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend1_y, &bend1_z, &bend2_y]);
+    let coarse = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_coarse.clone()),
+    );
+
+    // 1. Fully orthogonal shapes at IDENTICAL frequencies (axial + torsion + 2nd-Z vs 1st-Y + 1st-Z + 2nd-Y)
+    let vf_orth =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&axial_x, &torsion_x, &bend2_z]);
+    let mut fine_orth = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_orth),
+    );
+    let ev_orth = assess_modal_mesh_convergence(&coarse, &fine_orth, 3.0, 0.80, None);
+    assert_eq!(
+        ev_orth.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Orthogonal 3D mode shapes at identical frequencies MUST fail closed: {:?}",
+        ev_orth
+    );
+    assert!(!ev_orth.converged);
+    assert!(
+        ev_orth
+            .min_mode_shape_correlation_mac
+            .is_some_and(|m| m < 0.05),
+        "Expected near-zero MAC for orthogonal shapes, got {:?}",
+        ev_orth.min_mode_shape_correlation_mac
+    );
+    fine_orth.apply_convergence_evidence(ev_orth);
+    assert_eq!(
+        fine_orth.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_orth.release_bindable);
+
+    // 2. Partial doublet corruption: keep 1st-Y and 2nd-Y identical, swap ONLY 1st-Z -> axial-X
+    //    at identical [835.0, 835.0, 5000.0] Hz! Subspace min principal cosine MUST collapse to 0!
+    let vf_partial =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend1_y, &axial_x, &bend2_y]);
+    let mut fine_partial = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_partial),
+    );
+    let ev_partial = assess_modal_mesh_convergence(&coarse, &fine_partial, 3.0, 0.80, None);
+    assert_eq!(
+        ev_partial.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Partial orthogonal replacement inside a degenerate doublet MUST fail closed: {:?}",
+        ev_partial
+    );
+    assert!(!ev_partial.converged);
+    assert!(ev_partial
+        .min_mode_shape_correlation_mac
+        .is_some_and(|m| m < 0.05));
+    fine_partial.apply_convergence_evidence(ev_partial);
+    assert_eq!(
+        fine_partial.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_partial.release_bindable);
+
+    // 3. Rank-deficient duplicate mode vector inside doublet (bend1_y, bend1_y) MUST fail closed!
+    let vf_dup =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend1_y, &bend1_y, &bend2_y]);
+    assert!(
+        compute_modal_subspace_mac(
+            &[&vf_coarse.mode_vectors[0], &vf_coarse.mode_vectors[1]],
+            &[&vf_dup.mode_vectors[0], &vf_dup.mode_vectors[1]],
+            None,
+        )
+        .is_none(),
+        "Rank-deficient duplicate doublet vectors must be rejected by compute_modal_subspace_mac"
+    );
+    let fine_dup = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_dup),
+    );
+    let ev_dup = assess_modal_mesh_convergence(&coarse, &fine_dup, 3.0, 0.80, None);
+    assert_eq!(ev_dup.status, ModalConvergenceStatus::MultiMeshUnconverged);
+    assert!(!ev_dup.converged);
+
+    // 4. Orthogonal boundary-degenerate companion at Mode 3 (axial instead of 2nd-bending-Z) MUST fail closed!
+    let mut vf_c_comp = vf_coarse.clone();
+    let vf_b2z = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend2_z]);
+    let vf_ax = build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&axial_x]);
+    vf_c_comp
+        .boundary_degenerate_companions
+        .push((5001.0, vf_b2z.mode_vectors[0].clone()));
+    let mut vf_f_bad_comp = vf_coarse.clone();
+    vf_f_bad_comp
+        .boundary_degenerate_companions
+        .push((5001.0, vf_ax.mode_vectors[0].clone()));
+    let coarse_comp = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_c_comp),
+    );
+    let fine_bad_comp = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.0, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_f_bad_comp),
+    );
+    let ev_bad_comp = assess_modal_mesh_convergence(&coarse_comp, &fine_bad_comp, 3.0, 0.80, None);
+    assert_eq!(
+        ev_bad_comp.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Orthogonal boundary companion must fail closed: {:?}",
+        ev_bad_comp
+    );
+    assert!(!ev_bad_comp.converged);
+}
+
+#[test]
+fn task5c_missing_directional_vectors_and_provenance_mismatch_fail_closed() {
+    let bbox_min = [0.0, 0.0, -5.0];
+    let bbox_max = [100.0, 10.0, 5.0];
+    let l_mm = 100.0_f64;
+    let beta1 = 1.875_104_068_711_961_f64;
+    let beta2 = 4.694_091_132_974_175_f64;
+
+    let bend1_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta1, x / l_mm), 0.0];
+    let bend1_z = |x: f64, _y: f64, _z: f64| [0.0, 0.0, cantilever_eb_mode_shape(beta1, x / l_mm)];
+    let bend2_y = |x: f64, _y: f64, _z: f64| [0.0, cantilever_eb_mode_shape(beta2, x / l_mm), 0.0];
+    let vf_ok =
+        build_synthetic_modal_vector_field(bbox_min, bbox_max, &[&bend1_y, &bend1_z, &bend2_y]);
+
+    // 1. Scalar-only without directional 3D vector mode-shape evidence -> MUST fail closed!
+    let coarse_scalar = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![0.1, 0.5, 1.0, 0.8]; 3],
+        None,
+    );
+    let mut fine_scalar = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![0.1, 0.5, 1.0, 0.8]; 3],
+        None,
+    );
+    let ev_scalar = assess_modal_mesh_convergence(&coarse_scalar, &fine_scalar, 3.0, 0.80, None);
+    assert_eq!(
+        ev_scalar.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Scalar-only without directional 3D vectors must fail closed: {:?}",
+        ev_scalar
+    );
+    assert!(!ev_scalar.converged);
+    assert!(ev_scalar.min_mode_shape_correlation_mac.is_none());
+    assert!(ev_scalar.summary.contains("Missing directional 3D vector"));
+    fine_scalar.apply_convergence_evidence(ev_scalar);
+    assert_eq!(
+        fine_scalar.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_scalar.release_bindable);
+
+    // 2. Material provenance mismatch (Steel 42CrMo4 vs Aluminum 6061) -> MUST fail closed!
+    let coarse_steel = build_synthetic_modal_result(
+        200,
+        520,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_ok.clone()),
+    );
+    let mut fine_alu = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::Aluminum6061,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_ok.clone()),
+    );
+    let ev_mat = assess_modal_mesh_convergence(&coarse_steel, &fine_alu, 3.0, 0.80, None);
+    assert_eq!(
+        ev_mat.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Material provenance mismatch must fail closed: {:?}",
+        ev_mat
+    );
+    assert!(!ev_mat.converged);
+    assert!(ev_mat.summary.contains("Material"));
+    fine_alu.apply_convergence_evidence(ev_mat);
+    assert_eq!(
+        fine_alu.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_alu.release_bindable);
+
+    // 3. Boundary-condition provenance mismatch (LeftX vs BottomY) -> MUST fail closed!
+    let mut fine_bc = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::BottomY)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_ok.clone()),
+    );
+    let ev_bc = assess_modal_mesh_convergence(&coarse_steel, &fine_bc, 3.0, 0.80, None);
+    assert_eq!(
+        ev_bc.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Boundary-condition provenance mismatch must fail closed: {:?}",
+        ev_bc
+    );
+    assert!(!ev_bc.converged);
+    assert!(ev_bc.summary.contains("Boundary-condition"));
+    fine_bc.apply_convergence_evidence(ev_bc);
+    assert_eq!(
+        fine_bc.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_bc.release_bindable);
+
+    // 4. Physical bounding-box mismatch (100x10x10 vs 200x20x20) -> MUST fail closed!
+    let vf_scaled = build_synthetic_modal_vector_field(
+        [0.0, 0.0, -10.0],
+        [200.0, 20.0, 10.0],
+        &[&bend1_y, &bend1_z, &bend2_y],
+    );
+    let mut fine_bbox = build_synthetic_modal_result(
+        260,
+        680,
+        MaterialKind::AlloySteel42CrMo4,
+        "RigidClamp(BoundarySide::LeftX)",
+        &[835.0, 835.1, 5000.0],
+        vec![vec![1.0; 8]; 3],
+        Some(vf_scaled),
+    );
+    let ev_bbox = assess_modal_mesh_convergence(&coarse_steel, &fine_bbox, 3.0, 0.80, None);
+    assert_eq!(
+        ev_bbox.status,
+        ModalConvergenceStatus::MultiMeshUnconverged,
+        "Physical bounding-box mismatch must fail closed: {:?}",
+        ev_bbox
+    );
+    assert!(!ev_bbox.converged);
+    fine_bbox.apply_convergence_evidence(ev_bbox);
+    assert_eq!(
+        fine_bbox.overall_verdict,
+        OverallEngineeringVerdict::NotVerified
+    );
+    assert!(!fine_bbox.release_bindable);
+
+    // 5. Real document-bound modal result: tampering mode_shape_fields MUST invalidate Schema v3 seal!
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.2);
+    let ctx = JobContext::new();
+    let mcfg = ModalFemConfig::from_fem_config(
+        FemConfig {
+            grid_resolution: 4,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            material: doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        },
+        3,
+    );
+    let real_modal =
+        run_modal_analysis_for_document(&doc, &out, &mcfg, &ctx).expect("real DN110 modal");
+    assert!(real_modal.verify_integrity());
+    assert!(
+        real_modal.mode_shape_fields.is_some(),
+        "Real modal solve must populate directional 3D mode_shape_fields"
+    );
+    let mut tampered = real_modal.clone();
+    if let Some(ref mut vf) = tampered.mode_shape_fields {
+        if let Some(first_vec) = vf.mode_vectors.first_mut().and_then(|m| m.first_mut()) {
+            first_vec[0] += 0.25;
+        }
+    }
+    assert!(
+        !tampered.verify_integrity(),
+        "Post-solve tampering of mode_shape_fields must break Schema v3 cryptographic seal"
+    );
 }

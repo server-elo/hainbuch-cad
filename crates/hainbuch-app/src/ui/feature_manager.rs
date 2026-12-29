@@ -271,15 +271,24 @@ pub fn draw_feature_manager_contents(
             });
         }
     });
-    ui.label(
-        RichText::new(format!(
-            "Werkstoff: {} ({:.3} kg)",
-            ctrl.doc.material.name(),
-            ctrl.mass_grams / 1000.0
-        ))
-        .small()
-        .color(CAD_MUTED),
-    );
+    if ctrl.doc.has_verified_material() {
+        let mass_kg = ctrl.verified_mass_kg().unwrap_or(0.0);
+        ui.label(
+            RichText::new(format!(
+                "Werkstoff: {} ({mass_kg:.3} kg)",
+                ctrl.doc.material_display_name(),
+            ))
+            .small()
+            .color(CAD_MUTED),
+        );
+    } else {
+        ui.colored_label(
+            HAINBUCH_RED,
+            RichText::new("Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert")
+                .small()
+                .strong(),
+        );
+    }
 
     // Configurations selector (all mutations and CSV I/O routed through authoritative app.rs path)
     ui.horizontal(|ui| {
@@ -518,13 +527,17 @@ pub fn draw_feature_manager_contents(
                                 );
                                 ui.horizontal(|ui| {
                                     draw_inline_icon(ui, CadIcon::SolidBody, 14.0, None);
+                                    let mass_tip = if let Some(kg) = ctrl.verified_mass_kg() {
+                                        format!("{:.2} g", kg * 1000.0)
+                                    } else {
+                                        "nicht verifiziert (Werkstoff unbekannt)".to_string()
+                                    };
                                     let resp = ui
                                         .selectable_label(body_selected, status_lbl)
                                         .on_hover_text(format!(
-                                            "Volumen: {:.2} mm³ | Oberflaeche: {:.1} mm² | Masse: {:.2} g\nKlicken zum Markieren im 3D-Viewport",
+                                            "Volumen: {:.2} mm³ | Oberflaeche: {:.1} mm² | Masse: {mass_tip}\nKlicken zum Markieren im 3D-Viewport",
                                             ctrl.mass_props.volume_mm3,
                                             ctrl.mass_props.surface_area_mm2,
-                                            ctrl.mass_grams
                                         ));
                                     if resp.clicked() {
                                         action = FeatureTreeAction::SelectBody;

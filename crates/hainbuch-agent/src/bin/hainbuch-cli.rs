@@ -6,14 +6,14 @@
 //!
 //! Commands:
 //!   hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material MAT]
-//!   hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]
+//!   hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
-//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]
+//!   hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]
-//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
+//!   hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
 //!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
-//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]
+//!   hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]
 //!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--dry-run] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]
@@ -413,10 +413,11 @@ const SPEC_NEW: CommandSpec = CommandSpec {
 
 const SPEC_INSPECT: CommandSpec = CommandSpec {
     name: "inspect",
-    usage: "hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
+    usage: "hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
+        FlagSpec::val("--material"),
         FlagSpec::num("--balancing-rpm"),
         FlagSpec::axis_or_side("--axis"),
         FlagSpec::val("--balancing-grade"),
@@ -454,10 +455,15 @@ const SPEC_RENDER: CommandSpec = CommandSpec {
 
 const SPEC_EXPORT: CommandSpec = CommandSpec {
     name: "export",
-    usage: "hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]",
+    usage: "hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]",
     min_positionals: 2,
     max_positionals: 2,
-    flags: &[FlagSpec::bool("--ap242"), FlagSpec::num("--deflection")],
+    flags: &[
+        FlagSpec::val("--format"),
+        FlagSpec::bool("--ap242"),
+        FlagSpec::val("--material"),
+        FlagSpec::num("--deflection"),
+    ],
 };
 
 const SPEC_DFM: CommandSpec = CommandSpec {
@@ -475,10 +481,11 @@ const SPEC_DFM: CommandSpec = CommandSpec {
 
 const SPEC_VERIFY: CommandSpec = CommandSpec {
     name: "verify",
-    usage: "hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--require-pmi-gdt] [--pmi-verification-scope model_and_drawing_annotations|model_pmi_only_concept]",
+    usage: "hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--require-pmi-gdt] [--pmi-verification-scope model_and_drawing_annotations|model_pmi_only_concept]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
+        FlagSpec::val("--material"),
         FlagSpec::bool("--step-roundtrip"),
         FlagSpec::num("--min-wall"),
         FlagSpec::num("--target-vol"),
@@ -525,7 +532,7 @@ const SPEC_TOLERANCE_SCAN: CommandSpec = CommandSpec {
 
 const SPEC_OPENFOAM: CommandSpec = CommandSpec {
     name: "openfoam",
-    usage: "hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]",
+    usage: "hainbuch-cli openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -538,6 +545,9 @@ const SPEC_OPENFOAM: CommandSpec = CommandSpec {
         FlagSpec::num("--bore-dia"),
         FlagSpec::num("--bore-len"),
         FlagSpec::num("--bore-roughness-um"),
+        FlagSpec::repeatable_val("--confirm-passage-face"),
+        FlagSpec::val("--expected-brep-sha256"),
+        FlagSpec::val("--confirmed-by"),
         FlagSpec::num("--timeout"),
         FlagSpec::val("--export-dir"),
         FlagSpec::bool("--run-solver"),
@@ -605,10 +615,11 @@ const SPEC_CAM: CommandSpec = CommandSpec {
 
 const SPEC_FEM: CommandSpec = CommandSpec {
     name: "fem",
-    usage: "hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
+    usage: "hainbuch-cli fem <file.hcad|.hcproj|.step> [--material MAT] [--mesher auto|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
+        FlagSpec::val("--material"),
         FlagSpec::val("--mesher"),
         FlagSpec::num("--res"),
         FlagSpec::val("--analysis-type"),
@@ -623,10 +634,11 @@ const SPEC_FEM: CommandSpec = CommandSpec {
 
 const SPEC_MODAL: CommandSpec = CommandSpec {
     name: "modal",
-    usage: "hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
+    usage: "hainbuch-cli modal <file.hcad|.hcproj|.step> [--material MAT] [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
+        FlagSpec::val("--material"),
         FlagSpec::num("--modes"),
         FlagSpec::val("--mesher"),
         FlagSpec::num("--res"),
@@ -704,6 +716,9 @@ const ALL_SPECS: &[&CommandSpec] = &[
 ];
 
 fn find_command_spec(name: &str) -> Option<&'static CommandSpec> {
+    if name == "cfd" {
+        return Some(&SPEC_OPENFOAM);
+    }
     ALL_SPECS.iter().copied().find(|s| s.name == name)
 }
 
@@ -962,8 +977,37 @@ fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
     if res.payload.get("deck_valid").and_then(Value::as_bool) == Some(false) {
         return ExitCode::FAILURE;
     }
+    if res
+        .payload
+        .get("model_validity")
+        .and_then(|v| v.get("incompressible_model_valid"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return ExitCode::FAILURE;
+    }
+    if res
+        .payload
+        .get("case_suitability")
+        .and_then(|v| v.get("case_export_allowed"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return ExitCode::FAILURE;
+    }
+    if let Some(outcome) = res.payload.get("solver_outcome").and_then(Value::as_str) {
+        if matches!(
+            outcome,
+            "BLOCKED_BEFORE_EXPORT" | "SOLVER_NOT_INSTALLED" | "FAILED"
+        ) {
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(sr) = res.payload.get("solve_result").filter(|v| v.is_object()) {
         if sr.get("converged").and_then(Value::as_bool) != Some(true) {
+            return ExitCode::FAILURE;
+        }
+        if sr.get("continuity_ok").and_then(Value::as_bool) == Some(false) {
             return ExitCode::FAILURE;
         }
         if sr.get("exit_code").and_then(Value::as_i64) != Some(0) {
@@ -979,6 +1023,9 @@ fn evaluate_solver_tool_exit_code(res: &ToolResult) -> ExitCode {
         if !conv {
             return ExitCode::FAILURE;
         }
+    }
+    if res.payload.get("continuity_ok").and_then(Value::as_bool) == Some(false) {
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -1379,6 +1426,33 @@ fn open_session(path: &str, ws_root: Option<PathBuf>) -> Result<AgentSession, To
     }
 }
 
+fn open_session_with_material(
+    path: &str,
+    material_opt: Option<&str>,
+    ws_root: Option<PathBuf>,
+) -> Result<AgentSession, ToolResult> {
+    let parsed_mat = match material_opt {
+        Some(raw) => {
+            validate_material(raw)?;
+            match hainbuch_core::MaterialKind::from_str_alias(raw) {
+                Some(m) => Some(m),
+                None => {
+                    return Err(ToolResult::err(
+                        format!("Invalid value '{raw}' for '--material'"),
+                        json!({ "flag": "--material", "value": raw }),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let mut sess = open_session(path, ws_root)?;
+    if let Some(mat) = parsed_mat {
+        sess.set_material(mat);
+    }
+    Ok(sess)
+}
+
 fn run_batch_with_opts(
     script_path: &str,
     continue_on_error: bool,
@@ -1717,6 +1791,59 @@ fn run_openfoam_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
         Ok(v) => v,
         Err(e) => return e,
     };
+    let mut confirmed_passage_faces: Vec<u32> = Vec::new();
+    let mut seen_confirm_faces: HashSet<u32> = HashSet::new();
+    for raw_face_val in parsed.vals("--confirm-passage-face") {
+        for tok in raw_face_val.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                return ToolResult::err(
+                    "Flag '--confirm-passage-face' requires a positive integer face ID (>= 1)",
+                    json!({ "flag": "--confirm-passage-face", "value": raw_face_val }),
+                );
+            }
+            let fid: u32 = match trimmed.parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return ToolResult::err(
+                        format!(
+                            "Invalid face ID '{trimmed}' for '--confirm-passage-face' (expected positive integer >= 1)"
+                        ),
+                        json!({ "flag": "--confirm-passage-face", "value": trimmed }),
+                    );
+                }
+            };
+            if seen_confirm_faces.insert(fid) {
+                confirmed_passage_faces.push(fid);
+            }
+        }
+    }
+    let expected_brep_sha256 = match parsed.val("--expected-brep-sha256") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return ToolResult::err(
+                    "Flag '--expected-brep-sha256' cannot be empty",
+                    json!({ "flag": "--expected-brep-sha256" }),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let confirmed_by = match parsed.val("--confirmed-by") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return ToolResult::err(
+                    "Flag '--confirmed-by' cannot be empty",
+                    json!({ "flag": "--confirmed-by" }),
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     let export_dir = parsed.val("--export-dir");
     let mode = if parsed.has("--run-solver") {
         "run_solver"
@@ -1762,6 +1889,15 @@ fn run_openfoam_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolRes
     if let Some(v) = bore_roughness {
         cfd_args["bore_roughness_um"] = json!(v);
     }
+    if !confirmed_passage_faces.is_empty() {
+        cfd_args["confirmed_passage_face_ids"] = json!(confirmed_passage_faces);
+    }
+    if let Some(ref sha) = expected_brep_sha256 {
+        cfd_args["expected_geometry_brep_sha256"] = json!(sha);
+    }
+    if let Some(ref who) = confirmed_by {
+        cfd_args["confirmed_by"] = json!(who);
+    }
     if let Some(v) = timeout {
         cfd_args["timeout_secs"] = json!(v);
     }
@@ -1786,19 +1922,47 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
 }
 
 fn print_openfoam_human(payload: &Value) {
-    let mode = payload
+    let root = payload.get("details").unwrap_or(payload);
+    let mode = root
         .get("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("analyze");
-    let part = payload
+    let part = root
         .get("part_name")
         .and_then(|v| v.as_str())
         .unwrap_or("Part");
-    let report = payload.get("export_report").unwrap_or(payload);
+    let report = root
+        .get("export_report")
+        .filter(|v| v.is_object())
+        .unwrap_or(root);
     let quick = report
         .get("quick_analysis")
-        .or_else(|| payload.get("quick_analysis"))
-        .unwrap_or(payload);
+        .or_else(|| root.get("quick_analysis"))
+        .filter(|v| v.is_object())
+        .unwrap_or(root);
+
+    let overall_verdict = root
+        .get("overall_verdict")
+        .or_else(|| quick.get("overall_verdict"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("NOT_VERIFIED");
+    let flushing_verdict = root
+        .get("flushing_verdict")
+        .or_else(|| quick.get("flushing_verdict"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("NOT_VERIFIED");
+    let estimation = root.get("estimation").or_else(|| quick.get("estimation"));
+    let model_validity = root
+        .get("model_validity")
+        .or_else(|| quick.get("model_validity"));
+    let case_suitability = root
+        .get("case_suitability")
+        .or_else(|| quick.get("case_suitability"));
+    let solver_outcome = root
+        .get("solver_outcome")
+        .or_else(|| quick.get("solver_outcome"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("NOT_RUN");
 
     let fluid = quick
         .get("fluid_name")
@@ -1854,34 +2018,119 @@ fn print_openfoam_human(payload: &Value) {
         .unwrap_or("");
 
     println!("=== Hainbuch CAD OpenFOAM KSS & Windage CFD ({part}, mode={mode}) ===");
+    println!("Verdicts       : overall={overall_verdict} | flushing={flushing_verdict} | solver_outcome={solver_outcome}");
+    if let Some(est) = estimation {
+        let scope = est
+            .get("scope_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("1D analytical hydraulic screening estimate only");
+        let prov = est
+            .get("passage_provenance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let conf_cnt = est
+            .get("confirmed_passage_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cand_cnt = est
+            .get("discovered_candidate_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("Layer 1 (1D)   : {scope} | provenance={prov} | confirmed={conf_cnt} / discovered={cand_cnt}");
+    }
+    if let Some(mv) = model_validity {
+        let st = mv
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let valid = mv
+            .get("incompressible_model_valid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ma = mv
+            .get("mach_number")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let pr = mv
+            .get("pressure_ratio")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        println!("Layer 2 (Model): status={st} | valid={valid} | Ma={ma:.4} | P_abs/P_atm={pr:.3}");
+    }
+    if let Some(cs) = case_suitability {
+        let exp_ok = cs
+            .get("case_export_allowed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let launch_ok = cs
+            .get("solver_launch_allowed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let geom_ok = cs
+            .get("geometry_binding_verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        println!("Layer 3 (Case) : export_allowed={exp_ok} | launch_allowed={launch_ok} | geometry_bound={geom_ok}");
+        if let Some(reasons) = cs.get("blocking_reasons").and_then(|v| v.as_array()) {
+            for r in reasons {
+                if let Some(txt) = r.as_str() {
+                    println!("  BLOCKED      : {txt}");
+                }
+            }
+        }
+    }
     println!("Fluid / Load   : {fluid} @ {p_bar:.1} bar, {rpm:.0} rpm");
     println!("KSS Flushing   : v_jet={v_jet:.2} m/s | Q={flow:.2} l/min | Re={re:.0} ({regime})");
     println!(
         "Seal & Windage : gap leakage={leak:.2} ml/min (ingress_risk={ingress}) | windage={wind_w:.1} W ({wind_nm:.3} Nm)"
     );
     println!("Score / Verdict: {score:.0}/100 — {verdict}");
+    if let Some(cands) = root
+        .get("discovered_candidates")
+        .or_else(|| quick.get("discovered_candidates"))
+        .and_then(|v| v.as_array())
+    {
+        if !cands.is_empty() {
+            println!("Discovered Bores ({}):", cands.len());
+            for c in cands {
+                let fid = c.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let len = c.get("length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let role = c.get("role").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+                let reason = c.get("role_reason").and_then(|v| v.as_str()).unwrap_or("");
+                println!("  face #{fid}: D={dia:.2} mm x L={len:.2} mm [{role}] {reason}");
+            }
+        }
+    }
     if let Some(case_dir) = report
         .get("case_dir")
-        .or_else(|| payload.get("case_dir"))
+        .or_else(|| root.get("case_dir"))
         .and_then(|v| v.as_str())
     {
         let tris = report
             .get("stl_triangle_count")
-            .or_else(|| payload.get("stl_triangle_count"))
+            .or_else(|| root.get("stl_triangle_count"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let nfiles = report
             .get("files_written")
-            .or_else(|| payload.get("files_written"))
+            .or_else(|| root.get("files_written"))
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        println!("Exported Case  : {case_dir} ({nfiles} files, {tris} STL triangles)");
+        println!("Exported Draft : {case_dir} ({nfiles} files, {tris} STL triangles; offline case draft only — NOT 3D CFD proof)");
     }
-    let solve = payload.get("solve_result").unwrap_or(payload);
+    let solve = root
+        .get("solve_result")
+        .filter(|v| v.is_object())
+        .unwrap_or(root);
     if let Some(exit_code) = solve.get("exit_code").and_then(|v| v.as_i64()) {
         let converged = solve
             .get("converged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let continuity_ok = solve
+            .get("continuity_ok")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let elapsed_s = solve
@@ -1899,8 +2148,10 @@ fn print_openfoam_human(payload: &Value) {
             .map(|v| format!("{v:.4} Nm"))
             .unwrap_or_else(|| "n/a".to_string());
         println!(
-            "OpenFOAM Solve : exit={exit_code} | converged={converged} | elapsed={elapsed_s:.2}s | dP={dp_str} | M_drag={tq_str}"
+            "Layer 4 (Solve): outcome={solver_outcome} | exit={exit_code} | converged={converged} | continuity_ok={continuity_ok} | elapsed={elapsed_s:.2}s | dP={dp_str} | M_drag={tq_str}"
         );
+    } else {
+        println!("Layer 4 (Solve): outcome={solver_outcome}");
     }
 }
 
@@ -2562,14 +2813,14 @@ fn print_usage() {
            --help | -h | --version | -V\n\n\
          COMMANDS:\n  \
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
-           inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
+           inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
-           export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]\n  \
+           export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]\n  \
-           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
+           verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
            tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
-           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]\n  \
+           openfoam <file.hcad|.hcproj|.step> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--seal-len 18] [--bore-count N] [--bore-dia MM] [--bore-len MM] [--bore-roughness-um 3.2] [--confirm-passage-face ID]... [--expected-brep-sha256 SHA256] [--confirmed-by NAME] [--export-dir <dir>] [--run-solver] [--timeout 300] [--no-defeature] [--json]\n  \
            optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--axis Y] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--seed 0] [--confirm-spec SPEC_ID] [--material <mat>] [--param K=V] [--from-top] [--commit-best] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
@@ -2707,7 +2958,7 @@ fn main() -> ExitCode {
                     return print_result(&e);
                 }
             }
-            match open_session(path, ws_root) {
+            match open_session_with_material(path, parsed.val("--material"), ws_root) {
                 Ok(mut s) => {
                     let mut st = s.call_tool("cad_get_state", &json!({}));
                     if !st.is_error {
@@ -2987,7 +3238,7 @@ fn main() -> ExitCode {
             if let Some(v) = unbalance {
                 modal_args["residual_unbalance_g_mm"] = json!(v);
             }
-            match open_session(path, ws_root) {
+            match open_session_with_material(path, parsed.val("--material"), ws_root) {
                 Ok(mut s) => print_solver_result(&s.call_tool("cad_modal_analysis", &modal_args)),
                 Err(e) => print_result(&e),
             }
@@ -3044,15 +3295,32 @@ fn main() -> ExitCode {
                 Err(e) => return print_result(&e),
             };
             let is_ap242 = parsed.has("--ap242");
+            let explicit_format = parsed
+                .val("--format")
+                .map(|s| s.trim().to_ascii_lowercase());
+            if is_ap242 {
+                if let Some(ref fmt) = explicit_format {
+                    if !matches!(fmt.as_str(), "step_ap242" | "ap242" | "step-ap242") {
+                        return print_result(&ToolResult::err(
+                            format!(
+                                "Incompatible flags: '--ap242' cannot be combined with '--format {fmt}'"
+                            ),
+                            json!({ "command": "export", "format": fmt, "file_written": false, "bytes_written": 0 }),
+                        ));
+                    }
+                }
+            }
             let mut exp_args = if is_ap242 {
                 json!({ "output_path": out_file, "format": "step_ap242" })
+            } else if let Some(ref fmt) = explicit_format {
+                json!({ "output_path": out_file, "format": fmt })
             } else {
                 json!({ "output_path": out_file })
             };
             if let Some(d) = defl {
                 exp_args["deflection_mm"] = json!(d);
             }
-            match open_session(path, ws_root) {
+            match open_session_with_material(path, parsed.val("--material"), ws_root) {
                 Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
                 Err(e) => print_result(&e),
             }
@@ -3134,7 +3402,7 @@ fn main() -> ExitCode {
             if let Some(at) = parsed.val("--analysis-type") {
                 fem_args["analysis_type"] = json!(at);
             }
-            match open_session(path, ws_root) {
+            match open_session_with_material(path, parsed.val("--material"), ws_root) {
                 Ok(mut s) => print_solver_result(&s.call_tool("cad_run_fem", &fem_args)),
                 Err(e) => print_result(&e),
             }
@@ -3386,7 +3654,8 @@ fn main() -> ExitCode {
                     json!({ "command": "verify" }),
                 ));
             }
-            let mut sess = match open_session(file, ws_root) {
+            let mut sess = match open_session_with_material(file, parsed.val("--material"), ws_root)
+            {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
             };
@@ -3488,7 +3757,7 @@ fn main() -> ExitCode {
             }
             code
         }
-        "openfoam" => {
+        "openfoam" | "cfd" => {
             let parsed = match parse_or_help(&SPEC_OPENFOAM, sub_tokens) {
                 Ok(Some(p)) => p,
                 Ok(None) => return ExitCode::SUCCESS,
@@ -3789,8 +4058,8 @@ mod tests {
         let part_path = ws.join("flange.hcad");
         part.save_to_file(&part_path).unwrap();
 
-        // 1. openfoam analyze
-        let cfd_an = run_openfoam_command(
+        // 1. openfoam analyze on DN110 bolt-hole-only flange MUST fail closed (0 confirmed KSS passages!)
+        let cfd_dn110 = run_openfoam_command(
             &svec(&[
                 "openfoam",
                 "flange.hcad",
@@ -3807,48 +4076,59 @@ mod tests {
             Some(ws.clone()),
         );
         assert!(
-            !cfd_an.is_error,
-            "CLI openfoam analyze failed: {}",
-            cfd_an.payload
+            !cfd_dn110.is_error,
+            "CLI openfoam analyze should return structured fail-closed payload: {}",
+            cfd_dn110.payload
         );
-        assert!(cfd_an.payload["jet_velocity_m_s"].as_f64().unwrap_or(0.0) > 10.0);
+        assert_eq!(cfd_dn110.payload["ok"], false);
+        assert_eq!(cfd_dn110.payload["overall_verdict"], "NOT_VERIFIED");
+        assert_eq!(cfd_dn110.payload["chip_evacuation_score"], 0.0);
+        assert_eq!(cfd_dn110.payload["jet_velocity_m_s"], 0.0);
+        assert_eq!(
+            cfd_dn110.payload["case_suitability"]["case_export_allowed"],
+            false
+        );
+        assert_eq!(
+            cfd_dn110.payload["confirmed_passages"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(0)
+        );
+        assert!(
+            cfd_dn110.payload["discovered_candidates"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()
+                    && a.iter()
+                        .all(|c| c["role"] == "BOLT_OR_FASTENER_HOLE_EXCLUDED")),
+            "DN110 bolt holes must be excluded as BOLT_OR_FASTENER_HOLE_EXCLUDED: {}",
+            cfd_dn110.payload["discovered_candidates"]
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&cfd_dn110),
+            ExitCode::FAILURE
+        );
 
-        // 2. openfoam --export-dir inside workspace + traversal rejection
-        let cfd_exp = run_openfoam_command(
+        let cfd_dn110_exp = run_openfoam_command(
             &svec(&[
                 "openfoam",
                 "flange.hcad",
                 "--export-dir",
-                "cfd_case",
+                "cfd_blocked_dn110",
                 "--json",
             ]),
             Some(ws.clone()),
         );
         assert!(
-            !cfd_exp.is_error,
-            "CLI openfoam export failed: {}",
-            cfd_exp.payload
+            cfd_dn110_exp.is_error,
+            "DN110 export without confirmed KSS passages must fail closed"
         );
-        assert!(ws.join("cfd_case/Allrun").is_file());
-        assert!(ws.join("cfd_case/system/controlDict").is_file());
+        assert_eq!(
+            cfd_dn110_exp.payload["details"]["solver_outcome"],
+            "BLOCKED_BEFORE_EXPORT"
+        );
+        assert!(!ws.join("cfd_blocked_dn110").exists());
 
-        let cfd_bad = run_openfoam_command(
-            &svec(&[
-                "openfoam",
-                "flange.hcad",
-                "--export-dir",
-                "../escaped_cfd",
-                "--json",
-            ]),
-            Some(ws.clone()),
-        );
-        assert!(
-            cfd_bad.is_error,
-            "CLI openfoam --export-dir path traversal must fail"
-        );
-        assert!(!base.join("escaped_cfd").exists());
-
-        // 3. optimize add-kss + save --out inside workspace + traversal rejection
+        // 2. optimize add-kss -> produces explicit KSS passages, then openfoam analyze & export succeed honestly
         let opt_kss = run_optimize_command(
             &svec(&[
                 "optimize",
@@ -3875,6 +4155,81 @@ mod tests {
         );
         assert_eq!(opt_kss.payload["applied"], true);
         assert!(ws.join("flange_kss.hcad").is_file());
+
+        // 3. openfoam analyze + export on explicit-KSS part (positive control) + traversal rejection
+        let cfd_kss_an = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange_kss.hcad",
+                "--fluid",
+                "emulsion",
+                "--pressure",
+                "40",
+                "--rpm",
+                "6000",
+                "--gap-um",
+                "5",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !cfd_kss_an.is_error && cfd_kss_an.payload["ok"] == true,
+            "CLI openfoam analyze on explicit-KSS part failed: {}",
+            cfd_kss_an.payload
+        );
+        assert_eq!(cfd_kss_an.payload["overall_verdict"], "NOT_VERIFIED");
+        assert_eq!(
+            cfd_kss_an.payload["case_suitability"]["case_export_allowed"],
+            true
+        );
+        assert!(
+            cfd_kss_an.payload["jet_velocity_m_s"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 10.0
+        );
+        assert_eq!(
+            evaluate_solver_tool_exit_code(&cfd_kss_an),
+            ExitCode::SUCCESS
+        );
+
+        let cfd_exp = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange_kss.hcad",
+                "--export-dir",
+                "cfd_case",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !cfd_exp.is_error && cfd_exp.payload["ok"] == true,
+            "CLI openfoam export on explicit-KSS part failed: {}",
+            cfd_exp.payload
+        );
+        assert_eq!(cfd_exp.payload["overall_verdict"], "NOT_VERIFIED");
+        assert_eq!(cfd_exp.payload["offline_case_draft_only"], true);
+        assert!(ws.join("cfd_case/Allrun").is_file());
+        assert!(ws.join("cfd_case/system/controlDict").is_file());
+        assert!(ws.join("cfd_case/hainbuch_case_manifest.json").is_file());
+
+        let cfd_bad = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange_kss.hcad",
+                "--export-dir",
+                "../escaped_cfd",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            cfd_bad.is_error,
+            "CLI openfoam --export-dir path traversal must fail"
+        );
+        assert!(!base.join("escaped_cfd").exists());
 
         // 4. optimize apply-tolerances (read-only preview by default, 0 sentinel overwrite) & tune
         let sentinel_tol = ws.join("flange_tol_sentinel.hcad");

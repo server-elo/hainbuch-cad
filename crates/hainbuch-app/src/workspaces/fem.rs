@@ -1397,14 +1397,26 @@ pub fn ui_fem(
                             .range(-100.0..=1200.0),
                     );
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "Werkstoff: k={:.1} W/(m*K), alpha={:.2e} 1/K",
-                        doc.material.thermal_conductivity_w_mk(),
-                        doc.material.thermal_expansion_per_k()
-                    ))
-                    .small(),
-                );
+                if doc.has_verified_material() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Werkstoff: {} | k={:.1} W/(m*K), alpha={:.2e} 1/K",
+                            doc.material_display_name(),
+                            doc.material.thermal_conductivity_w_mk(),
+                            doc.material.thermal_expansion_per_k()
+                        ))
+                        .small(),
+                    );
+                } else {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(
+                            "Werkstoff: UNBEKANNT / nicht zugeordnet — thermische Stoffwerte gesperrt",
+                        )
+                        .small()
+                        .strong(),
+                    );
+                }
             });
         }
         FemPhysicsMode::Elastoplastic => {
@@ -1419,16 +1431,27 @@ pub fn ui_fem(
                 ui.label("Lastschritte:");
                 ui.add(egui::Slider::new(&mut state.num_load_steps, 2..=12));
                 let unit = active_unit_system();
-                ui.label(
-                    RichText::new(format!(
-                        "Streckgrenze Rp0.2 = {}, Et = {}",
-                        unit.format_stress_mpa(doc.material.yield_strength_mpa()),
-                        unit.format_stress_mpa(
-                            doc.material.youngs_modulus_mpa() * state.tangent_modulus_ratio
+                if doc.has_verified_material() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Streckgrenze Rp0.2 = {}, Et = {}",
+                            unit.format_stress_mpa(doc.material.yield_strength_mpa()),
+                            unit.format_stress_mpa(
+                                doc.material.youngs_modulus_mpa() * state.tangent_modulus_ratio
+                            )
+                        ))
+                        .small(),
+                    );
+                } else {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(
+                            "Werkstoff: UNBEKANNT / nicht zugeordnet — Streckgrenze/E-Modul gesperrt",
                         )
-                    ))
-                    .small(),
-                );
+                        .small()
+                        .strong(),
+                    );
+                }
             });
         }
         FemPhysicsMode::Nlgeom => {
@@ -1465,6 +1488,32 @@ pub fn ui_fem(
         tnp_registry,
         mesh_revision,
     );
+
+    let material_verified = doc.has_verified_material();
+    if !material_verified {
+        Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "NOT_VERIFIED / GESPERRT — Material: UNBEKANNT / nicht zugeordnet (Masse nicht verifiziert)",
+                    )
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Statik-FEM, Modalanalyse, Thermik, J2-Plastizitaet, NLGEOM und Beulen sind blockiert, bis ein verifizierter Werkstoff manuell zugewiesen wird.",
+                    )
+                    .small()
+                    .color(CAD_NAVY),
+                );
+            });
+        ui.add_space(4.0);
+    }
 
     let require_distinct_bc = matches!(
         state.physics_mode,
@@ -1513,7 +1562,7 @@ pub fn ui_fem(
         };
         if ui
             .add_enabled(
-                has_solid && !worker_busy && live_fem_input_err.is_none(),
+                has_solid && material_verified && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new(RichText::new(primary_label).strong()),
             )
             .clicked()
@@ -1536,7 +1585,7 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy && live_fem_input_err.is_none(),
+                has_solid && material_verified && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new("3-Stufen Netzkonvergenz (6 / 9 / 12)"),
             )
             .clicked()
@@ -1545,7 +1594,7 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy && live_fem_input_err.is_none(),
+                has_solid && material_verified && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new("Adaptive Konvergenz (Auto)"),
             )
             .on_hover_text(
@@ -1557,7 +1606,7 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy && live_modal_input_err.is_none(),
+                has_solid && material_verified && !worker_busy && live_modal_input_err.is_none(),
                 egui::Button::new(
                     RichText::new(format!("Modalanalyse ({} Moden)", state.modal_num_modes))
                         .strong()
@@ -1712,27 +1761,35 @@ pub fn ui_fem(
             let mass_kg = mass_grams / 1000.0;
 
             // Strict visual separation: Numerical solver completion vs Physical engineering usability!
-            let (ov_bg, ov_col, ov_lbl) = match r.overall_verdict {
-                OverallEngineeringVerdict::Pass if is_current && r.safety_release_allowed => (
-                    Color32::from_rgb(235, 249, 240),
-                    CAD_GREEN,
-                    "STATIK-FEM GESAMT-VERDICT: PASS (safety_release_allowed=true)",
-                ),
-                OverallEngineeringVerdict::Fail => (
+            let (ov_bg, ov_col, ov_lbl) = if !material_verified {
+                (
                     Color32::from_rgb(254, 240, 240),
                     HAINBUCH_RED,
-                    "STATIK-FEM GESAMT-VERDICT: FAIL (safety_release_allowed=false)",
-                ),
-                OverallEngineeringVerdict::ReleaseBlocked => (
-                    Color32::from_rgb(254, 240, 240),
-                    HAINBUCH_RED,
-                    "STATIK-FEM GESAMT-VERDICT: RELEASE_BLOCKED (safety_release_allowed=false)",
-                ),
-                _ => (
-                    Color32::from_rgb(255, 248, 232),
-                    CAD_AMBER,
-                    "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (safety_release_allowed=false)",
-                ),
+                    "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (Werkstoff unbekannt | safety_release_allowed=false)",
+                )
+            } else {
+                match r.overall_verdict {
+                    OverallEngineeringVerdict::Pass if is_current && r.safety_release_allowed => (
+                        Color32::from_rgb(235, 249, 240),
+                        CAD_GREEN,
+                        "STATIK-FEM GESAMT-VERDICT: PASS (safety_release_allowed=true)",
+                    ),
+                    OverallEngineeringVerdict::Fail => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "STATIK-FEM GESAMT-VERDICT: FAIL (safety_release_allowed=false)",
+                    ),
+                    OverallEngineeringVerdict::ReleaseBlocked => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "STATIK-FEM GESAMT-VERDICT: RELEASE_BLOCKED (safety_release_allowed=false)",
+                    ),
+                    _ => (
+                        Color32::from_rgb(255, 248, 232),
+                        CAD_AMBER,
+                        "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (safety_release_allowed=false)",
+                    ),
+                }
             };
             let (pv_col, pv_lbl) = match r.physical_validity.verdict {
                 FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => (

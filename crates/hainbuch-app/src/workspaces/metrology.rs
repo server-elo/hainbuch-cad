@@ -346,7 +346,7 @@ fn draw_balancing_and_inertia_tab(
     action: &mut MetrologyAction,
 ) {
     let mp = ctrl.mass_props;
-    let density = ctrl.doc.material.density_g_cm3();
+    let mat_verified = ctrl.doc.has_verified_material();
     let unit = active_unit_system();
 
     ui.columns(2, |cols| {
@@ -414,9 +414,12 @@ fn draw_balancing_and_inertia_tab(
                 .fill(HAINBUCH_RED)
                 .corner_radius(CornerRadius::same(4));
                 if ui
-                    .add_enabled(ctrl.solid.is_some(), opt_btn)
+                    .add_enabled(ctrl.solid.is_some() && mat_verified, opt_btn)
                     .on_hover_text(
                         "Wechselt zum Bauteil-Optimierer mit den eingestellten Drehzahl- und Wuchtguete-Daten",
+                    )
+                    .on_disabled_hover_text(
+                        "Gesperrt: Werkstoff ist UNBEKANNT / nicht zugeordnet — bitte zuerst Werkstoff manuell zuweisen.",
                     )
                     .clicked()
                 {
@@ -435,88 +438,143 @@ fn draw_balancing_and_inertia_tab(
             &mut cols[0],
             "OCCT 3x3 Traegheitstensor & Masseneigenschaften",
             |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Werkstoff: {} (rho = {:.2} g/cm^3)",
-                        ctrl.doc.material.name(),
-                        density
-                    ))
-                    .small()
-                    .color(CAD_MUTED),
-                );
-                ui.add_space(4.0);
-                if let Some(ref tensor) = ctrl.inertia_tensor {
-                    if tensor.valid {
-                        let mi = tensor.mass_inertia_kg_mm2(density);
-                        let rg = tensor.radii_of_gyration_mm(mp.volume_mm3);
-                        egui::Grid::new("metro_inertia_tensor_grid")
-                            .striped(true)
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.strong("Masse / Volumen:");
-                                ui.label(format!(
-                                    "{} | {}",
-                                    unit.format_mass_grams(ctrl.mass_grams),
-                                    unit.format_volume_mm3(mp.volume_mm3)
-                                ));
-                                ui.end_row();
-
-                                ui.strong("Schwerpunkt (CoG):");
-                                ui.label(format!(
-                                    "({}, {}, {})",
+                if !mat_verified {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(
+                                    "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                                )
+                                .strong()
+                                .small(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Volumen: {} | Schwerpunkt: ({}, {}, {}) | Traegheitstensor gesperrt bis Werkstoff zugewiesen wird.",
+                                    unit.format_volume_mm3(mp.volume_mm3),
                                     unit.format_length(mp.center_of_mass[0]),
                                     unit.format_length(mp.center_of_mass[1]),
-                                    unit.format_length(mp.center_of_mass[2])
-                                ));
-                                ui.end_row();
+                                    unit.format_length(mp.center_of_mass[2]),
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                        });
+                } else {
+                    let density = ctrl.doc.material.density_g_cm3();
+                    ui.label(
+                        RichText::new(format!(
+                            "Werkstoff: {} (rho = {:.2} g/cm^3)",
+                            ctrl.doc.material_display_name(),
+                            density
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(ref tensor) = ctrl.inertia_tensor {
+                        if tensor.valid {
+                            let mi = tensor.mass_inertia_kg_mm2(density);
+                            let rg = tensor.radii_of_gyration_mm(mp.volume_mm3);
+                            egui::Grid::new("metro_inertia_tensor_grid")
+                                .striped(true)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Masse / Volumen:");
+                                    ui.label(format!(
+                                        "{} | {}",
+                                        unit.format_mass_grams(ctrl.mass_grams),
+                                        unit.format_volume_mm3(mp.volume_mm3)
+                                    ));
+                                    ui.end_row();
 
-                                ui.strong("Ixx / Iyy / Izz:");
-                                ui.label(format!(
-                                    "{:.2} / {:.2} / {:.2} kg*mm^2",
-                                    mi.ixx, mi.iyy, mi.izz
-                                ));
-                                ui.end_row();
+                                    ui.strong("Schwerpunkt (CoG):");
+                                    ui.label(format!(
+                                        "({}, {}, {})",
+                                        unit.format_length(mp.center_of_mass[0]),
+                                        unit.format_length(mp.center_of_mass[1]),
+                                        unit.format_length(mp.center_of_mass[2])
+                                    ));
+                                    ui.end_row();
 
-                                ui.strong("Ixy / Ixz / Iyz:");
-                                ui.label(format!(
-                                    "{:.2} / {:.2} / {:.2} kg*mm^2",
-                                    mi.ixy, mi.ixz, mi.iyz
-                                ));
-                                ui.end_row();
+                                    ui.strong("Ixx / Iyy / Izz:");
+                                    ui.label(format!(
+                                        "{:.2} / {:.2} / {:.2} kg*mm^2",
+                                        mi.ixx, mi.iyy, mi.izz
+                                    ));
+                                    ui.end_row();
 
-                                ui.strong("Hauptmomente (I1, I2, I3):");
-                                ui.label(format!(
-                                    "{:.2} / {:.2} / {:.2} kg*mm^2",
-                                    mi.i1, mi.i2, mi.i3
-                                ));
-                                ui.end_row();
+                                    ui.strong("Ixy / Ixz / Iyz:");
+                                    ui.label(format!(
+                                        "{:.2} / {:.2} / {:.2} kg*mm^2",
+                                        mi.ixy, mi.ixz, mi.iyz
+                                    ));
+                                    ui.end_row();
 
-                                ui.strong("Traegheitsradien (r1, r2, r3):");
-                                ui.label(format!(
-                                    "{:.2} / {:.2} / {:.2} mm",
-                                    rg[0], rg[1], rg[2]
-                                ));
-                                ui.end_row();
-                            });
+                                    ui.strong("Hauptmomente (I1, I2, I3):");
+                                    ui.label(format!(
+                                        "{:.2} / {:.2} / {:.2} kg*mm^2",
+                                        mi.i1, mi.i2, mi.i3
+                                    ));
+                                    ui.end_row();
+
+                                    ui.strong("Traegheitsradien (r1, r2, r3):");
+                                    ui.label(format!(
+                                        "{:.2} / {:.2} / {:.2} mm",
+                                        rg[0], rg[1], rg[2]
+                                    ));
+                                    ui.end_row();
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Traegheitstensor nicht verfuegbar (leerer oder ungueltiger Koerper).",
+                                )
+                                .color(CAD_MUTED),
+                            );
+                        }
                     } else {
                         ui.label(
-                            RichText::new(
-                                "Traegheitstensor nicht verfuegbar (leerer oder ungueltiger Koerper).",
-                            )
-                            .color(CAD_MUTED),
+                            RichText::new("Kein aktiver 3D-Volumenkoerper vorhanden.").color(CAD_MUTED),
                         );
                     }
-                } else {
-                    ui.label(
-                        RichText::new("Kein aktiver 3D-Volumenkoerper vorhanden.").color(CAD_MUTED),
-                    );
                 }
             },
         );
 
         // Right Column: Spacious Live ISO 1940-1 Balancing Scorecard
         studio_card(&mut cols[1], "ISO 1940-1 Wuchtguete-Scorecard (Live)", |ui| {
-            if let Some(ref tensor) = ctrl.inertia_tensor {
+            if !mat_verified {
+                Frame::NONE
+                    .fill(Color32::from_rgb(254, 240, 240))
+                    .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(
+                                "NOT_VERIFIED — ISO 1940-1 Wuchtguete gesperrt (Material: UNBEKANNT / nicht zugeordnet)",
+                            )
+                            .strong()
+                            .size(13.0),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Ohne verifizierten Werkstoff (Dichte) darf keine Unwucht oder Wuchtguete als OK ausgewiesen werden. Bitte Werkstoff manuell zuweisen.",
+                            )
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    });
+            } else if let Some(ref tensor) = ctrl.inertia_tensor {
+                let density = ctrl.doc.material.density_g_cm3();
                 let corr_r = state
                     .use_custom_corr_radius
                     .then_some(state.custom_corr_radius_mm);
@@ -1804,14 +1862,42 @@ fn draw_rotordynamics_and_cmm_tab(
                     });
 
                 ui.add_space(6.0);
+                let campbell_mat_verified = ctrl.doc.has_verified_material();
+                if !campbell_mat_verified {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(
+                                    "NOT_VERIFIED — Campbell-Rotordynamik gesperrt (Material: UNBEKANNT / nicht zugeordnet)",
+                                )
+                                .small()
+                                .strong(),
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
                 if ui
-                    .button(
-                        RichText::new("Campbell-Diagramm berechnen")
-                            .strong()
-                            .color(CAD_NAVY),
+                    .add_enabled(
+                        campbell_mat_verified && ctrl.inertia_tensor.is_some(),
+                        egui::Button::new(
+                            RichText::new("Campbell-Diagramm berechnen")
+                                .strong()
+                                .color(CAD_NAVY),
+                        ),
                     )
                     .clicked()
                 {
+                    if !campbell_mat_verified {
+                        let err = "NOT_VERIFIED: Werkstoff unbekannt — Campbell-Diagramm gesperrt.".to_string();
+                        state.campbell_validation_error = Some(err.clone());
+                        state.campbell_report = None;
+                        *status_toast = err;
+                    } else {
                     let rpm_validation = validate_campbell_rpm_inputs(
                         state.campbell_cfg.operating_rpm,
                         Some(state.campbell_cfg.max_rpm),
@@ -1856,6 +1942,7 @@ fn draw_rotordynamics_and_cmm_tab(
                             }
                         }
                     }
+                    }
                 }
 
                 if let Some(ref val_err) = state.campbell_validation_error {
@@ -1880,33 +1967,41 @@ fn draw_rotordynamics_and_cmm_tab(
 
                 if let Some(ref rep) = state.campbell_report {
                     ui.add_space(6.0);
-                    let (ov_bg, ov_col, ov_lbl) = match rep.overall_verdict {
-                        OverallEngineeringVerdict::Pass
-                            if rep.operational_release_allowed
-                                && rep.physical_validity.verdict
-                                    == CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope =>
-                        {
-                            (
-                                Color32::from_rgb(235, 249, 240),
-                                CAD_GREEN,
-                                "CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
-                            )
+                    let (ov_bg, ov_col, ov_lbl) = if !campbell_mat_verified {
+                        (
+                            Color32::from_rgb(254, 240, 240),
+                            HAINBUCH_RED,
+                            "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (Werkstoff unbekannt | operational_release_allowed=false)",
+                        )
+                    } else {
+                        match rep.overall_verdict {
+                            OverallEngineeringVerdict::Pass
+                                if rep.operational_release_allowed
+                                    && rep.physical_validity.verdict
+                                        == CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope =>
+                            {
+                                (
+                                    Color32::from_rgb(235, 249, 240),
+                                    CAD_GREEN,
+                                    "CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
+                                )
+                            }
+                            OverallEngineeringVerdict::Fail => (
+                                Color32::from_rgb(254, 240, 240),
+                                HAINBUCH_RED,
+                                "CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
+                            ),
+                            OverallEngineeringVerdict::ReleaseBlocked => (
+                                Color32::from_rgb(254, 240, 240),
+                                HAINBUCH_RED,
+                                "CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
+                            ),
+                            _ => (
+                                Color32::from_rgb(255, 248, 232),
+                                CAD_AMBER,
+                                "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
+                            ),
                         }
-                        OverallEngineeringVerdict::Fail => (
-                            Color32::from_rgb(254, 240, 240),
-                            HAINBUCH_RED,
-                            "CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
-                        ),
-                        OverallEngineeringVerdict::ReleaseBlocked => (
-                            Color32::from_rgb(254, 240, 240),
-                            HAINBUCH_RED,
-                            "CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
-                        ),
-                        _ => (
-                            Color32::from_rgb(255, 248, 232),
-                            CAD_AMBER,
-                            "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
-                        ),
                     };
                     Frame::NONE
                         .fill(ov_bg)

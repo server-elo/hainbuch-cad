@@ -331,20 +331,45 @@ pub fn draw_status_bar(
                     );
                     ui.separator();
 
-                    ui.label(
-                        RichText::new(format!(
-                            "{} | {} | {}F/{}E | {:.1} ms",
-                            panels.unit_system.format_mass_grams(ctrl.mass_grams),
-                            panels
-                                .unit_system
-                                .format_volume_mm3(ctrl.mass_props.volume_mm3),
-                            ctrl.mass_props.num_faces,
-                            ctrl.mass_props.num_edges,
-                            ctrl.rebuild_ms,
-                        ))
-                        .small()
-                        .color(CAD_NAVY),
-                    );
+                    if ctrl.doc.has_verified_material() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} | {} | {}F/{}E | {:.1} ms",
+                                panels.unit_system.format_mass_grams(ctrl.mass_grams),
+                                panels
+                                    .unit_system
+                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                                ctrl.mass_props.num_faces,
+                                ctrl.mass_props.num_edges,
+                                ctrl.rebuild_ms,
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                            )
+                            .small()
+                            .strong()
+                            .color(HAINBUCH_RED),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} | {}F/{}E | {:.1} ms",
+                                panels
+                                    .unit_system
+                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                                ctrl.mass_props.num_faces,
+                                ctrl.mass_props.num_edges,
+                                ctrl.rebuild_ms,
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    }
                 });
             });
         });

@@ -434,11 +434,14 @@ fn featureworks_worker_loop(mailbox: std::sync::Arc<FeatureWorksWorkerMailbox>) 
                 if worker_sha.as_deref() != Some(job.identity.canonical_brep_sha256.as_str()) {
                     Err("B-Rep-Identitaet im Hintergrund-Worker weicht ab (fail-closed)".into())
                 } else {
-                    Ok(hainbuch_core::featureworks::recognize_brep_features(
-                        solid,
-                        &job.mesh,
-                        &job.detected_threads,
-                    ))
+                    Ok(
+                        hainbuch_core::featureworks::recognize_brep_features_with_provenance(
+                            solid,
+                            &job.mesh,
+                            &job.detected_threads,
+                            Some(&job.doc.geometry_provenance),
+                        ),
+                    )
                 }
             }
             None => Err("Hintergrund-FeatureWorks konnte keinen 3D-Koerper aufbauen".into()),
@@ -1302,6 +1305,7 @@ impl HainbuchCadApp {
     fn live_fem_binding(&mut self) -> Option<hainbuch_core::fem::FemModelBindingContext> {
         if self.ctrl.solid.is_none()
             || self.ctrl.geometry_stale
+            || !self.ctrl.doc.has_verified_material()
             || self.active_invalid_sketch_gate_reason().is_some()
         {
             self.cached_fem_binding = None;
@@ -2405,10 +2409,55 @@ impl HainbuchCadApp {
         self.sync_optimize_freshness();
     }
 
+    fn ensure_verified_material_for_analysis(
+        &mut self,
+        analysis_label: &str,
+    ) -> Result<(), String> {
+        if self.ctrl.doc.has_verified_material() {
+            return Ok(());
+        }
+        let msg = format!(
+            "NOT_VERIFIED: {analysis_label} blockiert — Material: UNBEKANNT / nicht zugeordnet (Masse nicht verifiziert). Bitte zuerst Werkstoff manuell zuweisen."
+        );
+        self.workspaces.fem.last_validation_error = Some(msg.clone());
+        self.status_toast = msg.clone();
+        Err(msg)
+    }
+
+    /// Explicitly assigns a material as a manual Desktop user action with Undo/Redo and full
+    /// workspace/evidence/drawing freshness synchronization.
+    pub(crate) fn assign_material_explicit_manual(
+        &mut self,
+        mat: hainbuch_core::MaterialKind,
+        undo_label: impl Into<String>,
+        clear_appearance_override: bool,
+    ) -> bool {
+        if !self
+            .ctrl
+            .assign_material_explicit_with_undo(mat, undo_label)
+        {
+            return false;
+        }
+        if clear_appearance_override {
+            self.appearance_override_rgb = None;
+            self.appearance_override_pbr = None;
+        }
+        self.workspaces.fem.last_validation_error = None;
+        self.workspaces.optimize.force_resync();
+        self.sync_fem_and_evidence_freshness();
+        self.sync_drawing_freshness();
+        self.bump_design_table_generation_and_cancel_if_active(
+            "Hintergrund-Design-Table-Validierung wegen Werkstoffaenderung abgebrochen.",
+        );
+        self.status_toast = format!("Werkstoff explizit zugewiesen: {}", mat.name());
+        true
+    }
+
     /// Submits a background static 3D FEM job stamped with a monotonic `fem_job_generation`,
     /// immutable composite [`FemWorkspaceIdentity`], and captured [`FemConfig`]. Fails closed
-    /// without spawning a worker if no valid current 3D solid or live identity exists.
+    /// without spawning a worker if no valid current 3D solid, verified material, or live identity exists.
     fn submit_async_fem_analysis(&mut self) -> Result<u64, String> {
+        self.ensure_verified_material_for_analysis("3D-FEM")?;
         if let Some(reason) = self.active_invalid_sketch_gate_reason() {
             let msg = format!("3D-FEM blockiert (fehlerhafte Skizze): {reason}");
             self.status_toast = format!("FEM-Startfehler: {msg}");
@@ -2997,6 +3046,19 @@ impl HainbuchCadApp {
         &mut self,
         verify_pmi_gdt: bool,
     ) -> hainbuch_core::verify::EngineeringVerificationReport {
+        let spec = hainbuch_core::verify::EngineeringSpec {
+            verify_pmi_gdt,
+            ..Default::default()
+        };
+        self.run_desktop_engineering_verification_with_spec(&spec)
+    }
+
+    /// Runs independent engineering verification for an explicit [`EngineeringSpec`] (supporting
+    /// mass/material/FEM/PMI gates) and reconciles separate `DrawingOnly` GD&T annotations.
+    pub(crate) fn run_desktop_engineering_verification_with_spec(
+        &mut self,
+        spec: &hainbuch_core::verify::EngineeringSpec,
+    ) -> hainbuch_core::verify::EngineeringVerificationReport {
         crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
             &self.ctrl.doc,
             &mut self.workspaces.drawing,
@@ -3006,19 +3068,15 @@ impl HainbuchCadApp {
             &self.workspaces.drawing.drawing_cfg,
         )
         .drawing_only_gdt_count;
-        let spec = hainbuch_core::verify::EngineeringSpec {
-            verify_pmi_gdt,
-            ..Default::default()
-        };
         let mut report = hainbuch_core::verify::verify_part_engineering(
             &self.ctrl.doc,
-            &spec,
+            spec,
             self.ctrl.mesh_quality_preset.deflection_mm(),
         );
         report.apply_drawing_only_gdt_gate(
             drawing_only_count,
             self.workspaces.drawing.pmi_verification_scope,
-            verify_pmi_gdt,
+            spec.verify_pmi_gdt,
         );
         if let Some(ref gdt_met) = report.gdt_metrology {
             self.workspaces.metrology.brep_report = Some(gdt_met.clone());
@@ -3033,8 +3091,9 @@ impl HainbuchCadApp {
             .as_ref()
             .map_or(0, |g| g.annotated_model_pmi_count);
         self.status_toast = format!(
-            "Engineering-Verifikation: {:?} | Modell-PMI {model_eval}/{model_ann} | Drawing-Only {} (ungeprueft {}) | drawing_release_allowed={}",
+            "Engineering-Verifikation: {:?} | Material: {:?} | Modell-PMI {model_eval}/{model_ann} | Drawing-Only {} (ungeprueft {}) | drawing_release_allowed={}",
             report.overall_verdict,
+            report.material_status,
             report.drawing_only_gdt_count,
             report.unverified_drawing_only_gdt_count,
             report.drawing_release_allowed
@@ -3522,7 +3581,12 @@ impl HainbuchCadApp {
                 let _ = self.submit_async_fem_analysis();
             }
             FemAction::RunConvergence => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("FEM-Netzkonvergenz")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("FEM-Netzkonvergenz blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
@@ -3549,7 +3613,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunAdaptiveConvergence => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("Adaptive FEM")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Adaptive FEM blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
@@ -3575,7 +3644,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunModal => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("Modalanalyse")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Modalanalyse blockiert (fehlerhafte Skizze): {reason}");
                 } else {
@@ -3610,7 +3684,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunThermal => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("Thermik-FEM")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Thermik-FEM blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(false) {
@@ -3639,7 +3718,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunThermoMechanical => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("Thermo-Mechanik-FEM")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Thermo-Mechanik blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(false) {
@@ -3672,7 +3756,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunElastoplastic => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("J2-Elastoplastizitaet-FEM")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Elastoplastizitaet blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
@@ -3704,7 +3793,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunNlgeom => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("NLGEOM-FEM")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast = format!("NLGEOM blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
                     self.workspaces.fem.last_validation_error = Some(err.clone());
@@ -3730,7 +3824,12 @@ impl HainbuchCadApp {
                 }
             }
             FemAction::RunBuckling => {
-                if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                if self
+                    .ensure_verified_material_for_analysis("Beulanalyse")
+                    .is_err()
+                {
+                    // fail-closed: material unknown
+                } else if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Beulanalyse blockiert (fehlerhafte Skizze): {reason}");
                 } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
@@ -5512,8 +5611,8 @@ impl HainbuchCadApp {
             OptimizeAction::RunMaterialAndParams => {
                 let pre_snap = self.ctrl.doc.clone();
                 let cfg = self.workspaces.optimize.balance_cfg.clone();
-                let mat_opt = (self.workspaces.optimize.selected_material
-                    != self.ctrl.doc.material)
+                let mat_opt = (!self.ctrl.doc.has_verified_material()
+                    || self.workspaces.optimize.selected_material != self.ctrl.doc.material)
                     .then_some(self.workspaces.optimize.selected_material);
                 let param_updates: Vec<(String, f64)> = self
                     .workspaces
@@ -5534,7 +5633,15 @@ impl HainbuchCadApp {
                     cfg.axis,
                     cfg.target_grade,
                 ) {
-                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Ok(res) => {
+                        if res.applied {
+                            if let Some(mat) = mat_opt {
+                                self.ctrl.doc.assign_material_explicit(mat);
+                                self.workspaces.fem.last_validation_error = None;
+                            }
+                        }
+                        self.finish_optimize_mutation(pre_snap, res);
+                    }
                     Err(e) => {
                         self.ctrl.doc = pre_snap;
                         self.workspaces.optimize.last_error = Some(e.to_string());
@@ -7403,15 +7510,17 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
-                self.ctrl.replace_document(doc, None, None, true);
+                self.ctrl.replace_document_from_cad_import(doc, path, true);
                 let pmi_note = self.hydrate_step_pmi_if_applicable(path);
                 self.reset_workspaces_for_standalone_part();
+                self.sync_fem_and_evidence_freshness();
                 self.tree_state.selected_feature = Some(id);
                 self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
                 self.status_toast = format!(
-                    "CAD-Modell '{fname}' importiert{pmi_note} (Tipp: als .hcproj speichern)"
+                    "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern)"
                 );
             }
             StartupFileKind::Unsupported => {
@@ -7516,11 +7625,153 @@ impl HainbuchCadApp {
     ///   losslessly.
     /// - When `allow_lossy` is `true`, performs an explicit exploratory export and surfaces the
     ///   exact quantified semantic-loss warning visibly in `self.status_toast`.
+    fn material_provenance_toast_note(doc: &PartDocument) -> String {
+        if doc.has_verified_material() {
+            format!(
+                " | Werkstoff verifiziert: {} ({:?})",
+                doc.material_display_name(),
+                doc.material_status
+            )
+        } else {
+            let prov = doc.material_provenance_effective();
+            match prov.sidecar_rejection_reason {
+                Some(rej) => {
+                    format!(" | Material: UNBEKANNT / nicht zugeordnet (Sidecar abgelehnt: {rej})")
+                }
+                None => " | Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert"
+                    .to_string(),
+            }
+        }
+    }
+
+    /// Unified fail-closed CAD export validating `format` against `path`'s file extension BEFORE
+    /// touching disk (`0` bytes written & pre-existing sentinel untouched on mismatch!), and
+    /// enriching STEP AP214 with ISO 10303-214 semantic material via `export_step_with_semantic_material`.
+    pub(crate) fn export_cad_to_path(
+        &mut self,
+        format: &str,
+        p: &std::path::Path,
+    ) -> Result<hainbuch_core::CanonicalExportFormat, String> {
+        let canonical =
+            hainbuch_core::validate_export_format_extension(format, p).map_err(|e| {
+                let msg =
+                    format!("Export blockiert (Format-/Endungskonflikt, 0 Bytes geschrieben): {e}");
+                self.status_toast = msg.clone();
+                msg
+            })?;
+        self.export_production_cad_gate(canonical.as_str())?;
+        let Some(ref solid) = self.ctrl.solid else {
+            let msg = format!(
+                "{}-Export blockiert: Kein gueltiger 3D-Koerper vorhanden",
+                canonical.as_str()
+            );
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        match canonical {
+            hainbuch_core::CanonicalExportFormat::Step => {
+                match hainbuch_core::export_step_with_semantic_material(&self.ctrl.doc, solid, p) {
+                    Ok(rep) => {
+                        let mat_txt = if rep.semantic_material_injected {
+                            format!(
+                                "inkl. ISO 10303 Werkstoff ({})",
+                                self.ctrl.doc.material_display_name()
+                            )
+                        } else {
+                            "ohne Werkstoff-Entitaeten (Material UNBEKANNT)".to_string()
+                        };
+                        self.status_toast = format!(
+                            "STEP (CAx-IF GVP={}, {mat_txt}) exportiert: {}",
+                            rep.caxif_gvp_injected,
+                            p.display()
+                        );
+                        Ok(canonical)
+                    }
+                    Err(e) => {
+                        let msg = format!("STEP-Export fehlgeschlagen: {e}");
+                        self.status_toast = msg.clone();
+                        Err(msg)
+                    }
+                }
+            }
+            _ => match hainbuch_core::export_part_cad_checked(
+                &self.ctrl.doc,
+                solid,
+                format,
+                p,
+                Some(0.08),
+            ) {
+                Ok(fmt) => {
+                    self.status_toast = format!(
+                        "{} exportiert: {}",
+                        fmt.as_str().to_uppercase(),
+                        p.display()
+                    );
+                    Ok(fmt)
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "{}-Export fehlgeschlagen: {e}",
+                        canonical.as_str().to_uppercase()
+                    );
+                    self.status_toast = msg.clone();
+                    Err(msg)
+                }
+            },
+        }
+    }
+
+    pub(crate) fn export_3mf_to_path(
+        &mut self,
+        p: &std::path::Path,
+    ) -> Result<hainbuch_core::export_3mf::Export3mfReport, String> {
+        hainbuch_core::validate_export_format_extension("3mf", p).map_err(|e| {
+            let msg =
+                format!("3MF-Export blockiert (Format-/Endungskonflikt, 0 Bytes geschrieben): {e}");
+            self.status_toast = msg.clone();
+            msg
+        })?;
+        self.export_production_cad_gate("3MF")?;
+        let Some(ref solid) = self.ctrl.solid else {
+            let msg = "3MF-Export blockiert: Kein gueltiger 3D-Koerper vorhanden".to_string();
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+        let mesh = solid.tessellate(0.10, 0.25);
+        match hainbuch_core::export_3mf::export_mesh_3mf(
+            &mesh,
+            self.ctrl.doc.material,
+            &self.ctrl.doc.name,
+            p,
+        ) {
+            Ok(rep) => {
+                self.status_toast = format!(
+                    "3MF exportiert ({} Dreiecke): {}",
+                    rep.triangle_count,
+                    p.display()
+                );
+                Ok(rep)
+            }
+            Err(e) => {
+                let msg = format!("3MF-Export fehlgeschlagen: {e}");
+                self.status_toast = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
     pub(crate) fn export_step_ap242_to_path(
         &mut self,
         p: &std::path::Path,
         allow_lossy: bool,
     ) -> Result<hainbuch_core::drawing::StepPmiExportReport, String> {
+        hainbuch_core::validate_export_format_extension("step_ap242", p).map_err(|e| {
+            let msg = format!(
+                "STEP-AP242-Export blockiert (Format-/Endungskonflikt, 0 Bytes geschrieben): {e}"
+            );
+            self.status_toast = msg.clone();
+            msg
+        })?;
         self.export_production_cad_gate("STEP AP242")?;
         self.ctrl
             .doc
@@ -7601,14 +7852,17 @@ impl HainbuchCadApp {
         self.tree_state.selected_feature = Some(id);
         self.ribbon_tab = RibbonTab::Features;
         self.center_mode = CenterMode::Viewport3D;
-        self.ctrl.rebuild();
+        self.ctrl
+            .rebuild_and_apply_cad_import_provenance(&step_path_for_pmi);
         self.sync_featureworks_freshness();
+        self.sync_fem_and_evidence_freshness();
         let pmi_note = self.hydrate_step_pmi_if_applicable(&step_path_for_pmi);
         self.sync_pmi_from_part_to_drawing();
         self.camera
             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+        let mat_note = Self::material_provenance_toast_note(&self.ctrl.doc);
         self.status_toast = format!(
-            "CAD-Modell '{fname}' importiert{pmi_note} (Tipp: als .hcproj speichern fuer portable Einbettung)"
+            "CAD-Modell '{fname}' importiert{pmi_note}{mat_note} (Tipp: als .hcproj speichern fuer portable Einbettung)"
         );
     }
 
@@ -8037,162 +8291,84 @@ impl HainbuchCadApp {
                 if self.export_production_cad_gate("STEP").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.step", self.ctrl.doc.name))
-                        .add_filter("STEP AP214", &["step", "stp"])
-                        .save_file(),
-                ) {
-                    match solid.export_step(&p) {
-                        Ok(()) => {
-                            let mp = solid.mass_properties();
-                            let gvp_note = std::fs::read_to_string(&p)
-                                .map_err(|e| e.to_string())
-                                .and_then(|raw| {
-                                    hainbuch_core::step_validation::inject_step_validation_properties(
-                                        &raw,
-                                        mp.volume_mm3,
-                                        mp.surface_area_mm2,
-                                        mp.center_of_mass,
-                                    )
-                                })
-                                .and_then(|with_gvp| {
-                                    std::fs::write(&p, with_gvp).map_err(|e| e.to_string())
-                                });
-                            match gvp_note {
-                                Ok(()) => {
-                                    self.status_toast = format!(
-                                        "STEP inkl. CAx-IF GVP exportiert: {}",
-                                        p.display()
-                                    );
-                                }
-                                Err(gvp_err) => {
-                                    self.status_toast = format!(
-                                        "STEP exportiert (CAx-IF GVP Hinweis: {gvp_err}): {}",
-                                        p.display()
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => self.status_toast = format!("STEP-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.step", self.ctrl.doc.name))
+                    .add_filter("STEP AP214", &["step", "stp"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("step", &p);
                 }
             }
             RibbonAction::ExportStl => {
                 if self.export_production_cad_gate("STL").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.stl", self.ctrl.doc.name))
-                        .add_filter("STL Mesh", &["stl"])
-                        .save_file(),
-                ) {
-                    match solid.export_stl(&p, 0.08) {
-                        Ok(()) => self.status_toast = format!("STL exportiert: {}", p.display()),
-                        Err(e) => self.status_toast = format!("STL-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.stl", self.ctrl.doc.name))
+                    .add_filter("STL Mesh", &["stl"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("stl", &p);
                 }
             }
             RibbonAction::ExportIges => {
                 if self.export_production_cad_gate("IGES").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.igs", self.ctrl.doc.name))
-                        .add_filter("IGES CAD", &["igs", "iges"])
-                        .save_file(),
-                ) {
-                    match solid.export_iges(&p) {
-                        Ok(()) => self.status_toast = format!("IGES exportiert: {}", p.display()),
-                        Err(e) => self.status_toast = format!("IGES-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.igs", self.ctrl.doc.name))
+                    .add_filter("IGES CAD", &["igs", "iges"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("iges", &p);
                 }
             }
             RibbonAction::ExportBrep => {
                 if self.export_production_cad_gate("BREP").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.brep", self.ctrl.doc.name))
-                        .add_filter("OpenCASCADE BREP", &["brep", "brp"])
-                        .save_file(),
-                ) {
-                    match solid.export_brep(&p) {
-                        Ok(()) => self.status_toast = format!("BREP exportiert: {}", p.display()),
-                        Err(e) => self.status_toast = format!("BREP-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.brep", self.ctrl.doc.name))
+                    .add_filter("OpenCASCADE BREP", &["brep", "brp"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("brep", &p);
                 }
             }
             RibbonAction::ExportObj => {
                 if self.export_production_cad_gate("OBJ").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.obj", self.ctrl.doc.name))
-                        .add_filter("Wavefront OBJ Mesh", &["obj"])
-                        .save_file(),
-                ) {
-                    match solid.export_obj(&p) {
-                        Ok(()) => self.status_toast = format!("OBJ exportiert: {}", p.display()),
-                        Err(e) => self.status_toast = format!("OBJ-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.obj", self.ctrl.doc.name))
+                    .add_filter("Wavefront OBJ Mesh", &["obj"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("obj", &p);
                 }
             }
             RibbonAction::ExportGltf => {
                 if self.export_production_cad_gate("glTF").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.gltf", self.ctrl.doc.name))
-                        .add_filter("glTF 2.0", &["gltf"])
-                        .save_file(),
-                ) {
-                    match solid.export_gltf(&p) {
-                        Ok(()) => {
-                            self.status_toast = format!("glTF 2.0 exportiert: {}", p.display())
-                        }
-                        Err(e) => self.status_toast = format!("glTF-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.gltf", self.ctrl.doc.name))
+                    .add_filter("glTF 2.0", &["gltf"])
+                    .save_file()
+                {
+                    let _ = self.export_cad_to_path("gltf", &p);
                 }
             }
             RibbonAction::Export3mf => {
                 if self.export_production_cad_gate("3MF").is_err() {
                     return;
                 }
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.3mf", self.ctrl.doc.name))
-                        .add_filter("3MF 3D-Druck", &["3mf"])
-                        .save_file(),
-                ) {
-                    let mesh = solid.tessellate(0.10, 0.25);
-                    match hainbuch_core::export_3mf::export_mesh_3mf(
-                        &mesh,
-                        self.ctrl.doc.material,
-                        &self.ctrl.doc.name,
-                        &p,
-                    ) {
-                        Ok(rep) => {
-                            self.status_toast = format!(
-                                "3MF exportiert ({} Dreiecke): {}",
-                                rep.triangle_count,
-                                p.display()
-                            )
-                        }
-                        Err(e) => self.status_toast = format!("3MF-Export fehlgeschlagen: {e}"),
-                    }
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.3mf", self.ctrl.doc.name))
+                    .add_filter("3MF 3D-Druck", &["3mf"])
+                    .save_file()
+                {
+                    let _ = self.export_3mf_to_path(&p);
                 }
             }
             RibbonAction::ExportStepAp242 => {
@@ -8294,9 +8470,16 @@ impl HainbuchCadApp {
             RibbonAction::MaterialChanged => {
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
+                if self.ctrl.doc.has_verified_material() {
+                    self.workspaces.fem.last_validation_error = None;
+                }
                 self.workspaces.optimize.force_resync();
                 self.sync_fem_and_evidence_freshness();
-                self.status_toast = format!("Werkstoff: {}", self.ctrl.doc.material.name());
+                self.sync_drawing_freshness();
+                self.bump_design_table_generation_and_cancel_if_active(
+                    "Hintergrund-Design-Table-Validierung wegen Werkstoffaenderung abgebrochen.",
+                );
+                self.status_toast = format!("Werkstoff: {}", self.ctrl.doc.material_display_name());
             }
             RibbonAction::OpenViewPopup => {
                 self.center_mode = CenterMode::Viewport3D;
@@ -12750,20 +12933,11 @@ impl eframe::App for HainbuchCadApp {
                     preset.roughness.clamp(0.04, 1.0),
                 ));
                 if let Some(mat) = preset.material_hint {
-                    if self.ctrl.doc.material != mat {
-                        self.ctrl
-                            .push_undo_labeled(format!("Erscheinungsbild: {}", preset.name));
-                        self.ctrl.doc.material = mat;
-                        self.ctrl.mass_grams = (self.ctrl.mass_props.volume_mm3 / 1000.0)
-                            * self.ctrl.doc.material.density_g_cm3();
-                        self.ctrl.refresh_provenance_hashes_after_visual_edit();
-                        self.ctrl.dirty = true;
-                        self.workspaces.optimize.force_resync();
-                        self.sync_fem_and_evidence_freshness();
-                        self.bump_design_table_generation_and_cancel_if_active(
-                            "Hintergrund-Design-Table-Validierung wegen Werkstoffaenderung abgebrochen.",
-                        );
-                    }
+                    let _ = self.assign_material_explicit_manual(
+                        mat,
+                        format!("Erscheinungsbild: {}", preset.name),
+                        false,
+                    );
                     self.status_toast = format!(
                         "Erscheinungsbild '{}' zugewiesen (Werkstoff: {})",
                         preset.name,
@@ -13068,6 +13242,7 @@ impl eframe::App for HainbuchCadApp {
                             ui,
                             &self.ctrl.doc,
                             self.ctrl.solid.is_some(),
+                            self.ctrl.mesh_revision,
                             linked_gap,
                             &mut self.status_toast,
                         );
@@ -14508,6 +14683,7 @@ mod tests {
                             ui,
                             &app.ctrl.doc,
                             app.ctrl.solid.is_some(),
+                            app.ctrl.mesh_revision,
                             app.workspaces.calculix_lab.latest_joint_gap_um(),
                             &mut app.status_toast,
                         );
@@ -27142,6 +27318,16 @@ So
 
         app.import_step_path(step_21mm.clone());
         assert!(app.ctrl.solid.is_some());
+        // Cycle 19B4: raw OCCT STEP without ISO 10303 material enters UnassignedUnknown;
+        // explicitly assign a verified material before establishing baseline FEM gate.
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            hainbuch_core::MaterialAssignmentStatus::UnassignedUnknown
+        );
+        app.ctrl
+            .doc
+            .assign_material_explicit(hainbuch_core::MaterialKind::AlloySteel42CrMo4);
+        app.ctrl.sync_mass_grams_from_doc();
         let base_material = app.ctrl.doc.material;
         let base_vol = app.ctrl.mass_props.volume_mm3;
         let base_sha = app
@@ -31700,6 +31886,1013 @@ So
         eprintln!(
             "[c19b3-t3] baseline=4/4_PASS(GREEN) | 5v4_default=NOT_VERIFIED(AMBER,release=false) | concept=AMBER(release=false) | draft_exports=SVG({}B)/PDF({}B)/DXF({}B)",
             svg_rec.bytes_written, pdf_rec.bytes_written, dxf_rec.bytes_written
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // =========================================================================
+    // Cycle 19B4 (`v19.25.4`-candidate — OpenFOAM CFD Integrity & CAD Interchange
+    // Material/Format/STL/IGES Provenance):
+    // Purely manual Desktop UI & E2E tests (ZERO AI / MCP dependency, ZERO
+    // `std::env::set_var`/`remove_var`, real multi-frame `egui` clicks & Undo/Redo):
+    //   1. `c19b4_desktop_openfoam_phantom_bolt_air40_stale_and_positive_confirmed_e2e`
+    //   2. `c19b4_desktop_step_material_unknown_explicit_assign_format_conflict_and_stl_iges_e2e`
+    // =========================================================================
+
+    fn c19b4_make_solid_box_doc(name: &str, with_through_bore_dia: Option<f64>) -> PartDocument {
+        use hainbuch_core::{BasePlane, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 50.0, 40.0, false);
+        let sk_id = doc.push_feature(
+            "BoxSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BoxExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        if let Some(dia) = with_through_bore_dia {
+            doc.push_feature(
+                "CentralThroughBore",
+                FeatureKind::HoleWizard {
+                    plane: PlaneRef::new(BasePlane::Top, 20.0),
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    diameter_mm: dia,
+                    depth_mm: 25.0,
+                    through_all: true,
+                    counterbore_dia_mm: 0.0,
+                    counterbore_depth_mm: 0.0,
+                    thread_designation: None,
+                    countersink_dia_mm: 0.0,
+                    countersink_angle_deg: 90.0,
+                    modeled_thread_3d: false,
+                },
+            );
+        }
+        doc
+    }
+
+    fn c19b4_run_openfoam_frame(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let _ = crate::workspaces::openfoam_lab::ui_openfoam_lab(
+                        &mut app.workspaces.openfoam_lab,
+                        ui,
+                        &app.ctrl.doc,
+                        app.ctrl.solid.is_some(),
+                        app.ctrl.mesh_revision,
+                        app.workspaces.calculix_lab.latest_joint_gap_um(),
+                        &mut app.status_toast,
+                    );
+                });
+            });
+        })
+    }
+
+    fn c19b4_has_text_with_color(
+        out: &egui::FullOutput,
+        needle: &str,
+        expected: egui::Color32,
+    ) -> bool {
+        fn walk(shape: &egui::epaint::Shape, needle: &str, expected: egui::Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(ts.fallback_color);
+                        let effective = if col == egui::Color32::PLACEHOLDER {
+                            ts.fallback_color
+                        } else {
+                            col
+                        };
+                        if effective == expected {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, needle, expected)),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|c| walk(&c.shape, needle, expected))
+    }
+
+    fn c19b4_click_openfoam_text(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        needle: &str,
+        occurrence: usize,
+    ) -> egui::FullOutput {
+        let _ = c19b4_run_openfoam_frame(ctx, app, c19b_raw_input_tall());
+        let out_layout = c19b4_run_openfoam_frame(ctx, app, c19b_raw_input_tall());
+        let rect = c18_find_nth_text_rect_containing(&out_layout, needle, occurrence);
+        let _ = c19b4_run_openfoam_frame(ctx, app, c19b_click_raw_input_tall(rect.center()));
+        c19b4_run_openfoam_frame(ctx, app, c19b_raw_input_tall())
+    }
+
+    #[test]
+    fn c19b4_desktop_openfoam_phantom_bolt_air40_stale_and_positive_confirmed_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::openfoam_lab::OpenFoamFluidChoice;
+        use hainbuch_core::openfoam::{
+            CoolantPassageProvenance, CoolantPassageRole, OpenFoamModelValidityStatus,
+            OpenFoamOverallVerdict, OpenFoamSolverOutcome, ANALYTICAL_SCREENING_SCOPE_LABEL,
+        };
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19b4_desktop_openfoam_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19b4 openfoam temp dir");
+
+        // Hermetic spy OpenFOAM binary: fails test immediately if ever invoked on a blocked case!
+        let spy_marker = tmp.join("spy_invoked.marker");
+        let spy_bin = tmp.join("spy_simpleFoam.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &spy_bin,
+                format!(
+                    "#!/bin/sh\necho INVOKED > \"{}\"\nexit 0\n",
+                    spy_marker.display()
+                ),
+            )
+            .expect("write spy openfoam");
+            std::fs::set_permissions(&spy_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod spy openfoam");
+        }
+
+        let sentinel_dir = tmp.join("blocked_case_sentinel");
+        std::fs::create_dir_all(&sentinel_dir).expect("create sentinel dir");
+        let sentinel_file = sentinel_dir.join("sentinel.txt");
+        let sentinel_bytes = b"C19B4_OPENFOAM_SENTINEL_UNTOUCHED\n";
+        std::fs::write(&sentinel_file, sentinel_bytes).expect("write sentinel");
+
+        let count_entries = |dir: &std::path::Path| -> usize {
+            std::fs::read_dir(dir)
+                .map(|rd| rd.filter_map(Result::ok).count())
+                .unwrap_or(0)
+        };
+
+        // 1. Solid 50x40x20 box (0 holes), Emulsion 40 bar -> 0 phantom channels, blocked export/solve!
+        let mut app_box = HainbuchCadApp::new_headless_for_test(c19b4_make_solid_box_doc(
+            "SolidBox50x40x20",
+            None,
+        ));
+        app_box.center_mode = CenterMode::OpenFoamLab;
+        app_box
+            .workspaces
+            .openfoam_lab
+            .set_solver_bin_override(Some(spy_bin.clone()));
+        app_box.workspaces.openfoam_lab.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
+        app_box.workspaces.openfoam_lab.cfg.supply_pressure_bar = 40.0;
+        let out_box = c19b4_run_openfoam_frame(&ctx, &mut app_box, c19b_raw_input_tall());
+        let q_box = app_box
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("solid box quick result")
+            .clone();
+        assert!(q_box.discovered_candidates.is_empty());
+        assert!(q_box.confirmed_passages.is_empty());
+        assert_eq!(app_box.workspaces.openfoam_lab.cfg.flush_bore_count, 0);
+        assert_eq!(
+            q_box.case_suitability.passage_provenance,
+            CoolantPassageProvenance::NoneConfirmed
+        );
+        assert_eq!(q_box.chip_evacuation_score, 0.0);
+        assert_eq!(q_box.jet_velocity_m_s, 0.0);
+        assert_eq!(q_box.total_flow_l_min, 0.0);
+        assert!(!q_box.case_suitability.case_export_allowed);
+        assert_eq!(q_box.overall_verdict, OpenFoamOverallVerdict::NotVerified);
+
+        let box_texts = c18_all_texts(&out_box);
+        assert!(
+            box_texts
+                .iter()
+                .any(|t| t.contains(ANALYTICAL_SCREENING_SCOPE_LABEL)),
+            "Layer 1 1D screening disclaimer must be visible: {box_texts:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_box, "CASE EXPORT BLOCKIERT"),
+            Some(HAINBUCH_RED)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_box, "GESAMT-VERDICT: NOT_VERIFIED"),
+            Some(CAD_AMBER)
+        );
+        assert!(app_box
+            .workspaces
+            .openfoam_lab
+            .export_case_to_dir(&app_box.ctrl.doc, &sentinel_dir)
+            .is_err());
+        let wf_box = app_box
+            .workspaces
+            .openfoam_lab
+            .run_workflow_in_dir(&app_box.ctrl.doc, &sentinel_dir);
+        assert_eq!(
+            wf_box.solver_outcome,
+            OpenFoamSolverOutcome::BlockedBeforeExport
+        );
+        assert_eq!(wf_box.files_written_count, 0);
+        assert!(
+            !spy_marker.exists(),
+            "spy solver MUST NOT run on solid box!"
+        );
+        assert_eq!(count_entries(&sentinel_dir), 1);
+        assert_eq!(
+            std::fs::read(&sentinel_file).expect("read sentinel"),
+            sentinel_bytes
+        );
+
+        // 2. DN110 (6x Ø10.5 bolt holes) -> BoltOrFastenerHoleExcluded, NEVER auto-checked, blocked!
+        let mut app_dn =
+            HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app_dn.center_mode = CenterMode::OpenFoamLab;
+        app_dn
+            .workspaces
+            .openfoam_lab
+            .set_solver_bin_override(Some(spy_bin.clone()));
+        app_dn.workspaces.openfoam_lab.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
+        app_dn.workspaces.openfoam_lab.cfg.supply_pressure_bar = 40.0;
+        let out_dn = c19b4_run_openfoam_frame(&ctx, &mut app_dn, c19b_raw_input_tall());
+        let q_dn = app_dn
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("dn110 quick result")
+            .clone();
+        assert!(
+            q_dn.discovered_candidates
+                .iter()
+                .filter(|c| c.role == CoolantPassageRole::BoltOrFastenerHoleExcluded)
+                .count()
+                >= 6,
+            "DN110 6x M10 bolt holes must appear as BoltOrFastenerHoleExcluded: {:?}",
+            q_dn.discovered_candidates
+        );
+        assert!(q_dn.confirmed_passages.is_empty());
+        assert_eq!(app_dn.workspaces.openfoam_lab.cfg.flush_bore_count, 0);
+        assert_eq!(q_dn.chip_evacuation_score, 0.0);
+        assert!(!q_dn.case_suitability.case_export_allowed);
+        assert_eq!(
+            c19b_text_color_matching(&out_dn, "[BoltOrFastenerHoleExcluded]"),
+            Some(HAINBUCH_RED)
+        );
+        let wf_dn = app_dn
+            .workspaces
+            .openfoam_lab
+            .run_workflow_in_dir(&app_dn.ctrl.doc, &sentinel_dir);
+        assert_eq!(
+            wf_dn.solver_outcome,
+            OpenFoamSolverOutcome::BlockedBeforeExport
+        );
+        assert_eq!(wf_dn.files_written_count, 0);
+        assert!(
+            !spy_marker.exists(),
+            "spy solver MUST NOT run on DN110 bolt holes!"
+        );
+        assert_eq!(count_entries(&sentinel_dir), 1);
+
+        // 3. Positive control: 50x40x20 box + real Ø5x20 through-bore (fresh egui::Context)
+        let ctx_pos = egui::Context::default();
+        let mut app_pos = HainbuchCadApp::new_headless_for_test(c19b4_make_solid_box_doc(
+            "PositiveBore50x40x20",
+            Some(5.0),
+        ));
+        app_pos.center_mode = CenterMode::OpenFoamLab;
+        app_pos
+            .workspaces
+            .openfoam_lab
+            .set_solver_bin_override(Some(spy_bin.clone()));
+
+        // (a) Before user confirmation: CandidateThroughHoleUnconfirmed -> blocked!
+        let _ = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        let out_unconf = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        let q_unconf = app_pos
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("unconfirmed bore quick")
+            .clone();
+        assert_eq!(q_unconf.discovered_candidates.len(), 1);
+        assert_eq!(
+            q_unconf.discovered_candidates[0].role,
+            CoolantPassageRole::CandidateThroughHoleUnconfirmed
+        );
+        assert!(!q_unconf.case_suitability.case_export_allowed);
+        assert_eq!(
+            c19b_text_color_matching(&out_unconf, "[CandidateThroughHoleUnconfirmed]"),
+            Some(CAD_AMBER)
+        );
+
+        // (b) Real egui checkbox click -> explicit user confirmation -> UserConfirmedGeometryBound!
+        let out_conf = c19b4_click_openfoam_text(&ctx_pos, &mut app_pos, "KSS-Kanal Face #", 0);
+        assert_eq!(
+            app_pos.workspaces.openfoam_lab.cfg.flush_bore_count, 1,
+            "checkbox click must confirm passage; toast='{}' err={:?}",
+            app_pos.status_toast, app_pos.workspaces.openfoam_lab.last_error
+        );
+        assert_eq!(
+            app_pos.workspaces.openfoam_lab.cfg.passage_provenance,
+            CoolantPassageProvenance::UserConfirmedGeometryBound
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_conf, "[UserConfirmedGeometryBound]"),
+            Some(CAD_BLUE)
+        );
+
+        // (c) Air 40 bar -> RED IncompressibleModelInvalidCompressibleRegime (Ma ~ 6.1), 0 files, 0 spy!
+        app_pos.workspaces.openfoam_lab.fluid_choice = OpenFoamFluidChoice::CompressedAir;
+        app_pos.workspaces.openfoam_lab.cfg.supply_pressure_bar = 40.0;
+        let out_air = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        let q_air = app_pos
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("air 40 bar quick")
+            .clone();
+        assert_eq!(
+            q_air.model_validity.status,
+            OpenFoamModelValidityStatus::IncompressibleModelInvalidCompressibleRegime
+        );
+        assert!(
+            q_air.model_validity.mach_number > 5.0,
+            "Air 40 bar raw Mach must be > 5.0 (~6.1), got {}",
+            q_air.model_validity.mach_number
+        );
+        assert!(!q_air.model_validity.incompressible_model_valid);
+        assert!(!q_air.case_suitability.case_export_allowed);
+        assert_eq!(q_air.overall_verdict, OpenFoamOverallVerdict::Fail);
+        assert_eq!(
+            c19b_text_color_matching(&out_air, "IncompressibleModelInvalidCompressibleRegime"),
+            Some(HAINBUCH_RED)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_air, "GESAMT-VERDICT: FAIL"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app_pos
+            .workspaces
+            .openfoam_lab
+            .export_case_to_dir(&app_pos.ctrl.doc, &sentinel_dir)
+            .is_err());
+        let wf_air = app_pos
+            .workspaces
+            .openfoam_lab
+            .run_workflow_in_dir(&app_pos.ctrl.doc, &sentinel_dir);
+        assert_eq!(
+            wf_air.solver_outcome,
+            OpenFoamSolverOutcome::BlockedBeforeExport
+        );
+        assert_eq!(wf_air.files_written_count, 0);
+        assert!(
+            !spy_marker.exists(),
+            "spy solver MUST NOT run on Air 40 bar!"
+        );
+        assert_eq!(count_entries(&sentinel_dir), 1);
+
+        // (d) Emulsion 2 bar -> valid low-Mach incompressible screening + offline case export (NOT_VERIFIED)!
+        app_pos.workspaces.openfoam_lab.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
+        app_pos.workspaces.openfoam_lab.cfg.supply_pressure_bar = 2.0;
+        let out_em2 = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        let q_em2 = app_pos
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("emulsion 2 bar quick")
+            .clone();
+        assert_eq!(
+            q_em2.model_validity.status,
+            OpenFoamModelValidityStatus::IncompressibleValid
+        );
+        assert!(q_em2.model_validity.mach_number < 0.05);
+        assert!(q_em2.case_suitability.case_export_allowed);
+        assert!((q_em2.jet_velocity_m_s - 15.92).abs() < 0.5);
+        assert!((q_em2.total_flow_l_min - 18.75).abs() < 0.6);
+        assert_eq!(q_em2.overall_verdict, OpenFoamOverallVerdict::NotVerified);
+        assert_eq!(
+            c19b_text_color_matching(&out_em2, "IncompressibleValid"),
+            Some(CAD_GREEN)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_em2, "CASE EXPORT BEREIT"),
+            Some(CAD_BLUE)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_em2, "GESAMT-VERDICT: NOT_VERIFIED"),
+            Some(CAD_AMBER)
+        );
+
+        // Idle frame in OpenFOAM Lab with unchanged state must perform 0 OCCT acquisitions!
+        hainbuch_kernel::reset_occt_thread_mutex_profile();
+        let _ = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        assert_eq!(
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions,
+            0,
+            "idle OpenFOAM Lab frame must cache live evaluation with 0 OCCT calls"
+        );
+
+        let valid_export_dir = tmp.join("valid_emulsion_2bar_case");
+        let exp_rep = app_pos
+            .workspaces
+            .openfoam_lab
+            .export_case_to_dir(&app_pos.ctrl.doc, &valid_export_dir)
+            .expect("valid confirmed Emulsion 2 bar case export must succeed");
+        assert!(exp_rep.files_written.len() >= 15);
+        assert_eq!(exp_rep.overall_verdict, OpenFoamOverallVerdict::NotVerified);
+        assert_eq!(exp_rep.solver_outcome, OpenFoamSolverOutcome::NotRun);
+        assert!(valid_export_dir.join("0/U").is_file());
+        assert!(valid_export_dir.join("Allrun").is_file());
+        assert!(valid_export_dir
+            .join(hainbuch_core::openfoam::OPENFOAM_CASE_MANIFEST_FILENAME)
+            .is_file());
+
+        // Missing solver binary -> honest SolverNotInstalled + NotVerified (never green Pass!)
+        let missing_bin = tmp.join("definitely_missing_openfoam_bin");
+        app_pos
+            .workspaces
+            .openfoam_lab
+            .set_solver_bin_override(Some(missing_bin));
+        let wf_missing = app_pos
+            .workspaces
+            .openfoam_lab
+            .run_workflow_in_dir(&app_pos.ctrl.doc, &tmp.join("valid_missing_solver_case"));
+        assert_eq!(
+            wf_missing.solver_outcome,
+            OpenFoamSolverOutcome::SolverNotInstalled
+        );
+        assert_eq!(
+            wf_missing.overall_verdict,
+            OpenFoamOverallVerdict::NotVerified
+        );
+        assert!(wf_missing.files_written_count >= 15);
+
+        // (e) Stale geometry mutation after confirmation -> RED STALE GEOMETRY BINDING, 0 files, 0 spy!
+        app_pos
+            .workspaces
+            .openfoam_lab
+            .set_solver_bin_override(Some(spy_bin.clone()));
+        let bore_fid = app_pos
+            .ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::HoleWizard { .. }))
+            .expect("through-bore feature")
+            .id;
+        app_pos
+            .ctrl
+            .delete_feature_checked_with_undo(bore_fid)
+            .expect("delete through-bore to make confirmed binding stale");
+        let out_stale = c19b4_run_openfoam_frame(&ctx_pos, &mut app_pos, c19b_raw_input_tall());
+        let q_stale = app_pos
+            .workspaces
+            .openfoam_lab
+            .last_quick_result
+            .as_ref()
+            .expect("stale quick result")
+            .clone();
+        assert_eq!(
+            q_stale.case_suitability.passage_provenance,
+            CoolantPassageProvenance::StaleGeometryBinding
+        );
+        assert!(!q_stale.case_suitability.case_export_allowed);
+        assert_eq!(q_stale.overall_verdict, OpenFoamOverallVerdict::Fail);
+        assert_eq!(
+            c19b_text_color_matching(&out_stale, "STALE GEOMETRY BINDING"),
+            Some(HAINBUCH_RED)
+        );
+        let wf_stale = app_pos
+            .workspaces
+            .openfoam_lab
+            .run_workflow_in_dir(&app_pos.ctrl.doc, &sentinel_dir);
+        assert_eq!(
+            wf_stale.solver_outcome,
+            OpenFoamSolverOutcome::BlockedBeforeExport
+        );
+        assert_eq!(wf_stale.files_written_count, 0);
+        assert!(
+            !spy_marker.exists(),
+            "spy solver MUST NOT run on stale geometry!"
+        );
+        assert_eq!(count_entries(&sentinel_dir), 1);
+
+        eprintln!(
+            "[c19b4-t1] box=0ch_blocked | dn110=6_bolt_excluded | air40=Ma{:.2}_RED_blocked | em2_confirmed=v{:.2}m/s_Q{:.2}L/min_exported({}f) | stale=RED_blocked | spy=0_runs",
+            q_air.model_validity.mach_number,
+            q_em2.jet_velocity_m_s,
+            q_em2.total_flow_l_min,
+            exp_rep.files_written.len()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn c19b4_desktop_step_material_unknown_explicit_assign_format_conflict_and_stl_iges_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::metrology::MetrologySubTab;
+        use hainbuch_core::featureworks::FeatureWorksRecognitionStatus;
+        use hainbuch_core::verify::{EngineeringSpec, OverallEngineeringVerdict};
+        use hainbuch_core::{
+            GeometrySourceProvenance, MaterialAssignmentStatus, MaterialKind, NeutralCadFormat,
+        };
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19b4_desktop_interchange_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19b4 interchange temp dir");
+
+        // 1. Load native Alu DN110 (~0.559 kg) & verify Format-Conflict Pre-Write Guard!
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let mut dn110_doc = PartDocument::load_from_file(&dn110_path)
+            .expect("load examples/spannflansch_dn110.hcad");
+        dn110_doc.assign_material_explicit(MaterialKind::Aluminum6061);
+        let mut app = HainbuchCadApp::new_headless_for_test(dn110_doc);
+        assert_eq!(app.ctrl.doc.material, MaterialKind::Aluminum6061);
+        assert!(app.ctrl.doc.has_verified_material());
+        let native_mass = app.ctrl.verified_mass_kg().expect("native Alu mass");
+        assert!(
+            (native_mass - 0.559).abs() < 0.015,
+            "native DN110 Alu mass expected ~0.559 kg, got {native_mass:.4} kg"
+        );
+
+        let mislabeled_stl = tmp.join("mislabeled.stl");
+        let sentinel_bytes = b"PREEXISTING_SENTINEL_DO_NOT_OVERWRITE_C19B4\n";
+        std::fs::write(&mislabeled_stl, sentinel_bytes).expect("write mislabeled sentinel");
+        assert!(
+            app.export_cad_to_path("step", &mislabeled_stl).is_err(),
+            "format='step' to .stl MUST fail closed BEFORE touching disk!"
+        );
+        assert_eq!(
+            std::fs::read(&mislabeled_stl).expect("read sentinel after step->stl block"),
+            sentinel_bytes
+        );
+        assert!(
+            app.export_step_ap242_to_path(&mislabeled_stl, false)
+                .is_err(),
+            "AP242 export to .stl MUST fail closed BEFORE touching disk!"
+        );
+        assert_eq!(
+            std::fs::read(&mislabeled_stl).expect("read sentinel after ap242->stl block"),
+            sentinel_bytes
+        );
+
+        // Export valid semantic STEP (no sidecar), plain stripped STEP, tampered-sidecar STEP, STL, IGES
+        let semantic_step = tmp.join("dn110_alu_semantic.step");
+        app.export_cad_to_path("step", &semantic_step)
+            .expect("export semantic STEP AP214");
+        let semantic_txt = std::fs::read_to_string(&semantic_step).expect("read semantic STEP");
+        assert!(semantic_txt.contains("MATERIAL_DESIGNATION"));
+        assert!(semantic_txt.contains("MASS_DENSITY_MEASURE"));
+
+        // Plain neutral STEP without ISO 10303 material entities (simulate third-party CAD export)
+        let plain_step = tmp.join("dn110_plain_no_mat.step");
+        app.ctrl
+            .solid
+            .as_ref()
+            .expect("solid")
+            .export_step(&plain_step)
+            .expect("raw OCCT plain STEP");
+
+        // Tampered sidecar next to plain STEP (wrong step_sha256 -> MUST be rejected!)
+        let tampered_step = tmp.join("dn110_tampered_sidecar.step");
+        std::fs::copy(&plain_step, &tampered_step).expect("copy plain STEP");
+        let tampered_sidecar = tampered_step.with_extension("pmi.json");
+        std::fs::write(
+            &tampered_sidecar,
+            r#"{"material":"Aluminum6061","step_sha256":"0000000000000000000000000000000000000000000000000000000000000000","sidecar_material_seal_sha256":"deadbeef"}"#,
+        )
+        .expect("write tampered sidecar");
+
+        let dn110_stl = tmp.join("dn110_faceted.stl");
+        app.export_cad_to_path("stl", &dn110_stl)
+            .expect("export STL");
+
+        let dn110_igs = tmp.join("dn110_neutral.igs");
+        app.export_cad_to_path("iges", &dn110_igs)
+            .expect("export IGES");
+
+        // 2. Import semantic STEP without sidecar -> ImportedStepSemanticVerified (Alu ~0.559 kg)
+        app.open_part_or_project_path(&semantic_step);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ImportedStepSemanticVerified
+        );
+        assert_eq!(app.ctrl.doc.material, MaterialKind::Aluminum6061);
+        let sem_mass = app.ctrl.verified_mass_kg().expect("semantic STEP Alu mass");
+        assert!((sem_mass - native_mass).abs() < 0.005);
+        let rep_sem_max = app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+            max_mass_kg: Some(1.0),
+            verify_pmi_gdt: false,
+            ..Default::default()
+        });
+        assert_eq!(rep_sem_max.overall_verdict, OverallEngineeringVerdict::Pass);
+        assert!(rep_sem_max.overall_passed);
+
+        // 3. Import tampered-sidecar STEP -> sidecar rejected + UnassignedUnknown (0.0 g, NEVER Steel!)
+        app.open_part_or_project_path(&tampered_step);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(app.ctrl.verified_mass_kg().is_none());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+        assert!(app
+            .ctrl
+            .doc
+            .material_provenance_effective()
+            .sidecar_rejection_reason
+            .is_some());
+
+        // 4. Import plain STEP without material -> UnassignedUnknown across ALL Desktop UI surfaces!
+        app.open_part_or_project_path(&plain_step);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(!app.ctrl.doc.has_verified_material());
+        assert!(app.ctrl.verified_mass_kg().is_none());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+        assert!(matches!(
+            app.ctrl.doc.geometry_provenance,
+            GeometrySourceProvenance::ImportedNeutralBRep {
+                format: NeutralCadFormat::Step,
+                has_native_feature_history: false,
+                ..
+            }
+        ));
+
+        // StatusBar + FeatureManager + Mass Properties Modal -> RED UnassignedUnknown, NEVER fake Steel!
+        app.show_mass_modal = true;
+        let run_chrome_frame = |app: &mut HainbuchCadApp| {
+            ctx.run(c19b_raw_input_tall(), |ctx| {
+                crate::ui::status_bar::draw_status_bar(
+                    ctx,
+                    &app.ctrl,
+                    &mut app.panels,
+                    app.pending_cmd.as_ref(),
+                    app.awaiting_sketch_plane,
+                    app.worker.active_label(),
+                    app.tool,
+                    &app.selection,
+                    app.selected_plane,
+                    None,
+                    app.cursor_world_pos,
+                    &app.bvh,
+                    &app.status_toast,
+                    app.gpu_backend_name.as_str(),
+                    0,
+                );
+                let _ = crate::ui::feature_manager::draw_feature_manager(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.tree_state,
+                    &mut true,
+                    app.selection.body_selected,
+                    &app.selection.selected_faces,
+                );
+                let _ = crate::ui::dialogs::draw_dialogs(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.camera,
+                    &mut app.new_view_name,
+                    app.tool,
+                    &mut app.measure_picks,
+                    &mut app.show_mass_modal,
+                    &mut app.mass_dialog_state,
+                    &mut false,
+                    &mut false,
+                    None,
+                    crate::ui::dialogs::FeatureWorksDialogStatus::default(),
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                );
+            })
+        };
+        // 2 frames so newly opened egui::Window ("Masseneigenschaften") completes its sizing pass
+        let _ = run_chrome_frame(&mut app);
+        let out_chrome = run_chrome_frame(&mut app);
+        let chrome_texts = c18_all_texts(&out_chrome);
+        assert!(
+            c19b4_has_text_with_color(
+                &out_chrome,
+                "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                HAINBUCH_RED
+            ),
+            "StatusBar/FeatureManager/MassModal must render RED UnassignedUnknown banner: {chrome_texts:?}"
+        );
+        assert!(
+            !chrome_texts
+                .iter()
+                .any(|t| t.contains("1.625") || t.contains("1.626")),
+            "UI MUST NEVER display fake Steel 1.6255 kg mass on UnassignedUnknown: {chrome_texts:?}"
+        );
+        assert!(
+            c19b4_has_text_with_color(
+                &out_chrome,
+                "[NOT_VERIFIED] ISO 1940-1 Auswuchtung gesperrt",
+                HAINBUCH_RED
+            ),
+            "Mass Modal balancing must render RED [NOT_VERIFIED]: {chrome_texts:?}"
+        );
+        app.show_mass_modal = false;
+
+        // Metrology Balancing & Campbell tabs -> RED NOT_VERIFIED (NEVER green!)
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab = MetrologySubTab::BalancingAndInertia;
+        let out_bal = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(&out_bal, "NOT_VERIFIED — ISO 1940-1 Wuchtguete gesperrt"),
+            Some(HAINBUCH_RED)
+        );
+        app.workspaces.metrology.active_tab = MetrologySubTab::RotordynamicsAndCmm;
+        let out_cb = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(&out_cb, "NOT_VERIFIED — Campbell-Rotordynamik gesperrt"),
+            Some(HAINBUCH_RED)
+        );
+
+        // FEM workspace -> RED NOT_VERIFIED / GESPERRT, live_fem_binding=None, submit blocked!
+        app.center_mode = CenterMode::Fem;
+        let out_fem_unk = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_fem_unk,
+                "NOT_VERIFIED / GESPERRT — Material: UNBEKANNT / nicht zugeordnet"
+            ),
+            Some(HAINBUCH_RED)
+        );
+        assert!(app.live_fem_binding().is_none());
+        assert!(app.submit_async_fem_analysis().is_err());
+
+        // Engineering Verification (`min 1 kg` & `max 1 kg`) -> NOT_VERIFIED, NEVER green!
+        let rep_unk_min = app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+            min_mass_kg: Some(1.0),
+            verify_pmi_gdt: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            rep_unk_min.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!rep_unk_min.overall_passed);
+        assert!(rep_unk_min.verified_mass_kg.is_none());
+        app.center_mode = CenterMode::Drawing;
+        let out_drw_unk = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_drw_unk,
+                "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet"
+            ),
+            Some(HAINBUCH_RED)
+        );
+
+        // Geometry stays 100% editable while UnassignedUnknown (add + rebuild + undo)!
+        let base_vol_unk = app.ctrl.mass_props.volume_mm3;
+        app.ctrl
+            .push_undo_labeled("Test-Bohrung bei UnassignedUnknown");
+        app.ctrl.doc.push_feature(
+            "EditWhileUnknown",
+            FeatureKind::HoleWizard {
+                plane: hainbuch_core::PlaneRef::new(hainbuch_core::BasePlane::Top, 0.0),
+                x_mm: 20.0,
+                y_mm: 0.0,
+                diameter_mm: 4.0,
+                depth_mm: 10.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        app.ctrl.rebuild();
+        assert!(app.ctrl.solid.is_some());
+        assert!(app.ctrl.mass_props.volume_mm3 < base_vol_unk);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(
+            app.ctrl.undo_step(),
+            "undo geometry edit on UnassignedUnknown"
+        );
+        assert!((app.ctrl.mass_props.volume_mm3 - base_vol_unk).abs() < 1.0);
+
+        // 5. Explicit manual Desktop material assignment (`Aluminum6061`) -> ~0.559 kg + Undo/Redo!
+        assert!(app.assign_material_explicit_manual(
+            MaterialKind::Aluminum6061,
+            "Werkstoff: Aluminium 6061",
+            true
+        ));
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ExplicitUserAssigned
+        );
+        let assigned_mass = app.ctrl.verified_mass_kg().expect("assigned Alu mass");
+        assert!((assigned_mass - 0.559).abs() < 0.015);
+        assert!(app.live_fem_binding().is_some());
+        let rep_assigned_max =
+            app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+                max_mass_kg: Some(1.0),
+                verify_pmi_gdt: false,
+                ..Default::default()
+            });
+        assert_eq!(
+            rep_assigned_max.overall_verdict,
+            OverallEngineeringVerdict::Pass
+        );
+        let out_drw_ok = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_drw_ok,
+                "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true"
+            ),
+            Some(CAD_GREEN)
+        );
+        let rep_assigned_min =
+            app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+                min_mass_kg: Some(1.0),
+                verify_pmi_gdt: false,
+                ..Default::default()
+            });
+        assert_eq!(
+            rep_assigned_min.overall_verdict,
+            OverallEngineeringVerdict::Fail
+        );
+
+        // Undo returns cleanly to UnassignedUnknown (mass 0.0 g); Optimizer RunMaterialAndParams
+        // ALSO routes through assign_material_explicit -> ExplicitUserAssigned (~0.559 kg)!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(app.ctrl.verified_mass_kg().is_none());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+
+        app.workspaces.optimize.selected_material = MaterialKind::Aluminum6061;
+        app.handle_optimize_action(&ctx, OptimizeAction::RunMaterialAndParams);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ExplicitUserAssigned
+        );
+        assert!((app.ctrl.verified_mass_kg().expect("opt Alu mass") - 0.559).abs() < 0.015);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ExplicitUserAssigned
+        );
+        assert!((app.ctrl.verified_mass_kg().expect("redo Alu mass") - 0.559).abs() < 0.015);
+
+        // 6. Faceted STL Import -> ImportedFacetedMesh + FeatureWorks FacetedMeshNotAnalyticBRep (0 chamfers!)
+        app.open_part_or_project_path(&dn110_stl);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(app.ctrl.doc.geometry_provenance.is_faceted_mesh());
+        app.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        assert!(app.show_featureworks_modal);
+        let _ = c19_settle_featureworks_scan(&mut app);
+        let rep_stl = app
+            .featureworks_report
+            .as_ref()
+            .expect("STL FeatureWorks report")
+            .clone();
+        assert_eq!(
+            rep_stl.recognition_status,
+            FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep
+        );
+        assert!(
+            rep_stl.chamfers.is_empty()
+                && rep_stl.holes.is_empty()
+                && rep_stl.fillets.is_empty()
+                && rep_stl.pockets.is_empty(),
+            "Faceted STL MUST produce 0 hallucinated chamfers/holes/fillets/pockets: {rep_stl:?}"
+        );
+        assert!(rep_stl.recognition_diagnostic.is_some());
+        let run_fw_modal = |app: &mut HainbuchCadApp| {
+            ctx.run(c19b_raw_input_tall(), |ctx| {
+                let live_fw_id = app.live_featureworks_scan_identity();
+                let fw_status = crate::ui::dialogs::FeatureWorksDialogStatus {
+                    scan_identity: app.featureworks_scan_identity.as_ref(),
+                    live_identity: live_fw_id.as_ref(),
+                    scan_running: app.is_featureworks_scan_running(),
+                    last_submit_ms: app.featureworks_last_submit_ms,
+                    last_compute_ms: app.featureworks_last_compute_ms,
+                    last_error: app.featureworks_last_error.as_deref(),
+                };
+                let _ = crate::ui::dialogs::draw_dialogs(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.camera,
+                    &mut app.new_view_name,
+                    app.tool,
+                    &mut app.measure_picks,
+                    &mut false,
+                    &mut app.mass_dialog_state,
+                    &mut false,
+                    &mut app.show_featureworks_modal,
+                    app.featureworks_report.as_ref(),
+                    fw_status,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                );
+            })
+        };
+        let _ = run_fw_modal(&mut app);
+        let out_fw_stl = run_fw_modal(&mut app);
+        assert!(
+            c19b4_has_text_with_color(
+                &out_fw_stl,
+                "FeatureWorks-Status: FacetedMeshNotAnalyticBRep",
+                HAINBUCH_RED
+            ),
+            "FeatureWorks modal must show RED FacetedMeshNotAnalyticBRep on STL: {:?}",
+            c18_all_texts(&out_fw_stl)
+        );
+        app.show_featureworks_modal = false;
+
+        // 7. IGES Import -> ImportedNeutralBRep + honest IGES format limitations in FeatureWorks Modal
+        app.open_part_or_project_path(&dn110_igs);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(matches!(
+            app.ctrl.doc.geometry_provenance,
+            GeometrySourceProvenance::ImportedNeutralBRep {
+                format: NeutralCadFormat::Iges,
+                has_native_feature_history: false,
+                ref format_limitations,
+                ..
+            } if !format_limitations.is_empty()
+        ));
+        app.handle_ribbon_action(&ctx, RibbonAction::ToggleFeatureWorksModal);
+        let _ = c19_settle_featureworks_scan(&mut app);
+        let _ = run_fw_modal(&mut app);
+        let out_fw_igs = run_fw_modal(&mut app);
+        assert!(
+            c19b4_has_text_with_color(&out_fw_igs, "Neutral-B-Rep-Import: IGES 5.3", CAD_AMBER),
+            "FeatureWorks modal must show AMBER IGES Neutral-B-Rep provenance: {:?}",
+            c18_all_texts(&out_fw_igs)
+        );
+
+        eprintln!(
+            "[c19b4-t2] sem_step={sem_mass:.4}kg | plain_step=UnassignedUnknown(RED) | assign_alu={assigned_mass:.4}kg+undo/redo | format_conflict=0B | stl=FacetedMeshNotAnalyticBRep(0_chamfers) | iges=ImportedNeutralBRep(AMBER)"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

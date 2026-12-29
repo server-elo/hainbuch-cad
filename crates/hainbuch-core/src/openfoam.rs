@@ -12,14 +12,29 @@
 //!   `snappyHexMesh` case export with real binary STL geometry from OpenCASCADE.
 
 use crate::eval::RebuildOutput;
+use crate::tnp::{TnpFaceKey, TnpRole};
 use crate::tolerance_scan::{defeature_for_simulation, DefeatureConfig};
-use crate::{CoreError, PartDocument};
+use crate::{CoreError, FeatureKind, FeatureNode, PartDocument};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Standard ambient reference pressure (`1.01325 bar` = `101 325 Pa`).
+pub const AMBIENT_PRESSURE_BAR: f64 = 1.01325;
+/// Maximum Mach number permitted for the incompressible pipe / `simpleFoam` (`incompressibleFluid`) model.
+pub const MAX_INCOMPRESSIBLE_MACH: f64 = 0.30;
+/// Maximum absolute supply-to-ambient pressure ratio permitted for incompressible gas flow
+/// (`(1 + 0.2 * 0.30^2)^3.5 ≈ 1.0644 <= 1.07`, keeping Δρ/ρ < 5%).
+pub const MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO: f64 = 1.07;
+/// Explicit Layer-1 scope disclaimer so 1D screening is never misrepresented as a 3D CFD proof.
+pub const ANALYTICAL_SCREENING_SCOPE_LABEL: &str =
+    "1D analytical hydraulic screening estimate only (not a 3D CFD proof)";
+/// Manifest filename written inside validated exported OpenFOAM cases so `run_openfoam_case`
+/// can verify suitability and model validity prior to solver launch.
+pub const OPENFOAM_CASE_MANIFEST_FILENAME: &str = "hainbuch_case_manifest.json";
 
 // ============================================================================
 // 1. Coolant Fluid & OpenFOAM Configuration
@@ -84,6 +99,37 @@ impl CoolantFluid {
         self.density_kg_m3() * self.kinematic_viscosity_m2_s()
     }
 
+    /// Reference speed of sound `c` in `m/s` at nominal shop conditions (~20 °C).
+    /// - Emulsion / Water: `1 480 m/s`
+    /// - Neat Cutting Oil: `1 350 m/s`
+    /// - Compressed Air: `343 m/s`
+    /// - Custom fluid: `343 m/s` if gas-like (`ρ < 50 kg/m³`), else `1 350 m/s`.
+    pub fn speed_of_sound_m_s(&self) -> f64 {
+        match self {
+            CoolantFluid::Emulsion5Pct => 1480.0,
+            CoolantFluid::NeatCuttingOil => 1350.0,
+            CoolantFluid::CompressedAir => 343.0,
+            CoolantFluid::Custom { density_kg_m3, .. } => {
+                if density_kg_m3.is_finite() && *density_kg_m3 > 0.0 && *density_kg_m3 < 50.0 {
+                    343.0
+                } else {
+                    1350.0
+                }
+            }
+        }
+    }
+
+    /// Returns `true` for compressible gas working fluids (air or low-density custom gases `< 50 kg/m³`).
+    pub fn is_compressible_gas(&self) -> bool {
+        match self {
+            CoolantFluid::CompressedAir => true,
+            CoolantFluid::Emulsion5Pct | CoolantFluid::NeatCuttingOil => false,
+            CoolantFluid::Custom { density_kg_m3, .. } => {
+                density_kg_m3.is_finite() && *density_kg_m3 > 0.0 && *density_kg_m3 < 50.0
+            }
+        }
+    }
+
     /// German display label for engineering reports and UI.
     pub fn label_de(&self) -> String {
         match self {
@@ -107,6 +153,263 @@ fn default_bore_roughness_um() -> f64 {
     3.2
 }
 
+/// Semantic role of a cylindrical internal bore discovered on a live B-Rep part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoolantPassageRole {
+    /// Confirmed coolant passage originating from an explicit KSS / coolant flushing CAD feature.
+    ExplicitKssFeature,
+    /// Confirmed coolant passage explicitly designated by the user and bound to live B-Rep geometry.
+    UserConfirmedGeometryBound,
+    /// Unconfirmed internal cylindrical through-hole / bore candidate (NOT automatically promoted).
+    CandidateThroughHoleUnconfirmed,
+    /// Mounting, bolt-circle, threaded fastener, counterbore, balance, or grease-nipple hole excluded from KSS.
+    BoltOrFastenerHoleExcluded,
+}
+
+impl CoolantPassageRole {
+    /// Returns `true` only for explicitly confirmed coolant passages.
+    pub const fn is_confirmed(self) -> bool {
+        matches!(
+            self,
+            Self::ExplicitKssFeature | Self::UserConfirmedGeometryBound
+        )
+    }
+}
+
+/// A cylindrical internal bore discovered on a rebuilt B-Rep with full topological provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoolantPassageCandidate {
+    /// Primary live B-Rep face ID of this coaxial bore.
+    pub face_id: u32,
+    /// All live B-Rep face IDs belonging to this coaxial bore (handles split cylinders).
+    #[serde(default)]
+    pub all_face_ids: Vec<u32>,
+    /// Originating parametric feature ID resolved via `TnpRegistry` (if present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<u32>,
+    /// Originating parametric feature name (if resolved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_name: Option<String>,
+    /// Persistent topological face key (`TnpFaceKey`) for the primary bore face (if available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<TnpFaceKey>,
+    pub diameter_mm: f64,
+    pub length_mm: f64,
+    pub axis: [f64; 3],
+    #[serde(default)]
+    pub axis_origin_mm: [f64; 3],
+    /// `true` if the bore spans through the local part extent along its axis (or feature `through_all`).
+    #[serde(default)]
+    pub is_through_bore: bool,
+    pub role: CoolantPassageRole,
+    #[serde(default)]
+    pub role_reason: String,
+}
+
+/// Explicit user confirmation binding a live B-Rep bore face to a coolant passage role.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmedCoolantPassageBinding {
+    pub face_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+}
+
+/// Provenance classification describing how coolant passage inputs in [`OpenFoamConfig`] were obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CoolantPassageProvenance {
+    /// Confirmed passages derived directly from explicit KSS / coolant flushing CAD features.
+    ExplicitKssFeature,
+    /// Confirmed passages explicitly designated by the user and verified against live B-Rep geometry.
+    UserConfirmedGeometryBound,
+    /// Unbound manual / default 1D screening preset (permitted for standalone 1D math only;
+    /// NEVER accepted as verified part geometry for `export_openfoam_case` / solver launch!).
+    #[default]
+    UnboundManualPreset,
+    /// Zero confirmed coolant passages exist on the live part (solid block, explicit 0 channels,
+    /// or only excluded bolt/mounting holes / unconfirmed candidates).
+    NoneConfirmed,
+    /// Geometry binding (`expected_geometry_brep_sha256` or confirmed passage bindings) is stale
+    /// or mismatched against the live B-Rep solid.
+    StaleGeometryBinding,
+}
+
+impl CoolantPassageProvenance {
+    /// Returns `true` ONLY when passages are bound to and confirmed on live B-Rep geometry.
+    pub const fn is_geometry_confirmed(self) -> bool {
+        matches!(
+            self,
+            Self::ExplicitKssFeature | Self::UserConfirmedGeometryBound
+        )
+    }
+}
+
+/// Unmistakable top-level verdict across all 4 OpenFOAM / KSS CFD layers.
+/// A 1D analytical screening estimate or offline case draft without a real converged 3D CFD
+/// solver run MUST NEVER report `Pass` or grant production approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OpenFoamOverallVerdict {
+    /// Reserved exclusively for a real 3D OpenFOAM solver run that converged with verified mass
+    /// conservation on a valid incompressible case with confirmed live-geometry passages.
+    Pass,
+    /// Hard failure: invalid physical regime (compressible/high-Mach), stale geometry binding,
+    /// invalid input parameters, or failed/unconverged solver execution.
+    Fail,
+    /// Not verified: 1D analytical screening only, offline case draft only, zero confirmed
+    /// coolant passages, solver not installed, or missing continuity diagnostics.
+    #[default]
+    NotVerified,
+}
+
+/// Flushing-specific hydraulic screening verdict (strictly distinct from 3D CFD verification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FlushingVerdict {
+    /// 1D screening estimate indicates adequate jet velocity, flow, and sealing (NOT a 3D CFD proof).
+    ScreeningAdequate,
+    /// 1D screening estimate indicates marginal flushing performance.
+    ScreeningMarginal,
+    /// Hard failure: invalid physical regime (compressible/high-Mach) or sealing chip-ingress risk.
+    Fail,
+    /// Not verified: zero confirmed coolant passages or stale geometry binding.
+    #[default]
+    NotVerified,
+}
+
+/// Layer 1: Explicitly scoped 1D analytical hydraulic screening estimate metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenFoamAnalyticalEstimation {
+    pub scope_label: String,
+    pub is_3d_cfd_proof: bool,
+    pub grants_production_approval: bool,
+    pub passage_provenance: CoolantPassageProvenance,
+    pub confirmed_passage_count: u32,
+    pub discovered_candidate_count: usize,
+    pub estimate_valid: bool,
+    pub flushing_verdict: FlushingVerdict,
+}
+
+impl Default for OpenFoamAnalyticalEstimation {
+    fn default() -> Self {
+        Self {
+            scope_label: ANALYTICAL_SCREENING_SCOPE_LABEL.to_string(),
+            is_3d_cfd_proof: false,
+            grants_production_approval: false,
+            passage_provenance: CoolantPassageProvenance::UnboundManualPreset,
+            confirmed_passage_count: 0,
+            discovered_candidate_count: 0,
+            estimate_valid: false,
+            flushing_verdict: FlushingVerdict::NotVerified,
+        }
+    }
+}
+
+/// Layer 2: Physical validity status of the incompressible pipe / `simpleFoam` (`incompressibleFluid`) model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OpenFoamModelValidityStatus {
+    /// Low-Mach incompressible regime (`Ma < 0.30` and, for gases, `pressure_ratio <= 1.07`).
+    #[default]
+    IncompressibleValid,
+    /// High-Mach or compressible gas pressure-ratio regime where incompressible `simpleFoam` /
+    /// `incompressibleFluid` is physically invalid (`Ma >= 0.30` or gas `pressure_ratio > 1.07`).
+    IncompressibleModelInvalidCompressibleRegime,
+    /// Non-finite or out-of-range physical inputs.
+    InvalidInputs,
+}
+
+/// Layer 2: Compressibility & Mach-number applicability gate for incompressible OpenFOAM modeling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenFoamModelValidity {
+    pub status: OpenFoamModelValidityStatus,
+    pub incompressible_model_valid: bool,
+    pub is_compressible_gas: bool,
+    pub speed_of_sound_m_s: f64,
+    /// Raw incompressible screening velocity evaluated for the Mach-number check (`m/s`).
+    pub evaluated_jet_velocity_m_s: f64,
+    pub mach_number: f64,
+    pub max_incompressible_mach: f64,
+    /// Absolute supply-to-ambient pressure ratio `(P_atm + ΔP) / P_atm`.
+    pub pressure_ratio: f64,
+    pub max_incompressible_gas_pressure_ratio: f64,
+    pub reason: String,
+}
+
+impl Default for OpenFoamModelValidity {
+    fn default() -> Self {
+        Self {
+            status: OpenFoamModelValidityStatus::IncompressibleValid,
+            incompressible_model_valid: true,
+            is_compressible_gas: false,
+            speed_of_sound_m_s: 1480.0,
+            evaluated_jet_velocity_m_s: 0.0,
+            mach_number: 0.0,
+            max_incompressible_mach: MAX_INCOMPRESSIBLE_MACH,
+            pressure_ratio: 1.0,
+            max_incompressible_gas_pressure_ratio: MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO,
+            reason: String::new(),
+        }
+    }
+}
+
+/// Layer 3: Pre-export & pre-solve case suitability and live B-Rep SHA-256 geometry binding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenFoamCaseSuitability {
+    pub case_export_allowed: bool,
+    pub solver_launch_allowed: bool,
+    pub passage_provenance: CoolantPassageProvenance,
+    pub confirmed_passage_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_geometry_brep_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_geometry_brep_sha256: Option<String>,
+    pub geometry_binding_verified: bool,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+}
+
+impl Default for OpenFoamCaseSuitability {
+    fn default() -> Self {
+        Self {
+            case_export_allowed: false,
+            solver_launch_allowed: false,
+            passage_provenance: CoolantPassageProvenance::UnboundManualPreset,
+            confirmed_passage_count: 0,
+            expected_geometry_brep_sha256: None,
+            live_geometry_brep_sha256: None,
+            geometry_binding_verified: false,
+            blocking_reasons: Vec::new(),
+        }
+    }
+}
+
+/// Layer 4: OpenFOAM 3D solver execution lifecycle outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OpenFoamSolverOutcome {
+    /// No 3D OpenFOAM solver execution was attempted (1D screening or offline case draft only).
+    #[default]
+    NotRun,
+    /// Pre-export validation failed closed BEFORE writing any files or invoking any solver binary.
+    BlockedBeforeExport,
+    /// Case passed pre-export suitability, but no local OpenFOAM binary (`simpleFoam`/`foamRun`) is installed.
+    SolverNotInstalled,
+    /// Local OpenFOAM solver process ran and completed (check `convergence_status` for convergence).
+    Completed,
+    /// Local OpenFOAM solver process failed, aborted, timed out, or was cancelled.
+    Failed,
+}
+
 /// Complete physical and meshing configuration for OpenFOAM CFD & quick KSS/windage analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFoamConfig {
@@ -128,6 +431,24 @@ pub struct OpenFoamConfig {
     pub mesh_base_cells: [u32; 3],
     pub end_time_iters: u32,
     pub auto_defeature: bool,
+    /// How active coolant passages were sourced (`UnboundManualPreset` by default — blocked for part-bound export!).
+    #[serde(default)]
+    pub passage_provenance: CoolantPassageProvenance,
+    /// All cylindrical internal bores discovered on the part (confirmed, unconfirmed, and excluded bolt holes).
+    #[serde(default)]
+    pub discovered_candidates: Vec<CoolantPassageCandidate>,
+    /// Confirmed active coolant passages bound to live B-Rep geometry.
+    #[serde(default)]
+    pub confirmed_passages: Vec<CoolantPassageCandidate>,
+    /// Explicit live-geometry B-Rep face IDs confirmed by the user as coolant passages.
+    #[serde(default)]
+    pub confirmed_passage_face_ids: Vec<u32>,
+    /// Explicit structured user-confirmed passage bindings verified against live B-Rep & SHA-256.
+    #[serde(default)]
+    pub confirmed_passage_bindings: Vec<ConfirmedCoolantPassageBinding>,
+    /// Canonical B-Rep SHA-256 of the live `PartDocument` solid to which this config is bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_geometry_brep_sha256: Option<String>,
 }
 
 impl Default for OpenFoamConfig {
@@ -149,6 +470,12 @@ impl Default for OpenFoamConfig {
             mesh_base_cells: [28, 28, 28],
             end_time_iters: 300,
             auto_defeature: true,
+            passage_provenance: CoolantPassageProvenance::UnboundManualPreset,
+            discovered_candidates: Vec::new(),
+            confirmed_passages: Vec::new(),
+            confirmed_passage_face_ids: Vec::new(),
+            confirmed_passage_bindings: Vec::new(),
+            expected_geometry_brep_sha256: None,
         }
     }
 }
@@ -160,6 +487,8 @@ pub struct ValidatedOpenFoamConfig {
     pub fluid_name: String,
     pub rho_kg_m3: f64,
     pub nu_m2_s: f64,
+    pub speed_of_sound_m_s: f64,
+    pub is_compressible_gas: bool,
     pub supply_pressure_bar: f64,
     pub spindle_rpm: f64,
     pub flush_bore_count: u32,
@@ -170,6 +499,10 @@ pub struct ValidatedOpenFoamConfig {
     pub body_length_mm: f64,
     pub joint_gap_um: f64,
     pub gap_seal_length_mm: f64,
+    pub passage_provenance: CoolantPassageProvenance,
+    pub discovered_candidates: Vec<CoolantPassageCandidate>,
+    pub confirmed_passages: Vec<CoolantPassageCandidate>,
+    pub expected_geometry_brep_sha256: Option<String>,
 }
 
 /// Validates every physical parameter in [`OpenFoamConfig`] without silent fallback substitution.
@@ -267,6 +600,8 @@ pub fn validate_openfoam_config(cfg: &OpenFoamConfig) -> Result<ValidatedOpenFoa
         fluid_name: cfg.fluid.label_de(),
         rho_kg_m3,
         nu_m2_s,
+        speed_of_sound_m_s: cfg.fluid.speed_of_sound_m_s(),
+        is_compressible_gas: cfg.fluid.is_compressible_gas(),
         supply_pressure_bar: cfg.supply_pressure_bar,
         spindle_rpm: cfg.spindle_rpm,
         flush_bore_count: cfg.flush_bore_count,
@@ -289,31 +624,676 @@ pub fn validate_openfoam_config(cfg: &OpenFoamConfig) -> Result<ValidatedOpenFoa
         } else {
             cfg.gap_seal_length_mm.max(0.1)
         },
+        passage_provenance: cfg.passage_provenance,
+        discovered_candidates: cfg.discovered_candidates.clone(),
+        confirmed_passages: cfg.confirmed_passages.clone(),
+        expected_geometry_brep_sha256: cfg.expected_geometry_brep_sha256.clone(),
     })
 }
 
 // ============================================================================
-// 2. Geometry-Driven Config Inference from PartDocument
+// 2. Geometry-Driven Bore Discovery, Classification & Config Inference
 // ============================================================================
 
 #[derive(Debug, Clone)]
 struct DetectedBoreGroup {
+    face_ids: Vec<u32>,
     axis_origin: [f64; 3],
     axis_dir: [f64; 3],
     radius_mm: f64,
     min_proj: f64,
     max_proj: f64,
     total_area_mm2: f64,
+    total_u_span_rad: f64,
+    has_closed_circular_edge: bool,
 }
 
-/// Infers realistic OpenFOAM CFD dimensions and coolant/flushing bore counts directly from a
-/// rebuilt `PartDocument` B-Rep (`mass_props` bounding box + internal cylindrical faces with
-/// `radius_mm` in `1.0..=8.0 mm`).
+fn normalize_german_ascii_lower(raw: &str) -> String {
+    raw.to_lowercase()
+        .replace('ä', "ae")
+        .replace('ö', "oe")
+        .replace('ü', "ue")
+        .replace('ß', "ss")
+}
+
+fn has_metric_fastener_token(norm: &str) -> bool {
+    const METRIC_TOKENS: &[&str] = &[
+        "m3", "m4", "m5", "m6", "m8", "m10", "m12", "m14", "m16", "m18", "m20", "m24", "din912",
+        "iso4762",
+    ];
+    for tok in norm.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if METRIC_TOKENS.contains(&tok) {
+            return true;
+        }
+        // Catch compact patterns like "6xm10", "8xm8", "9xm8", "4xm6", "3xm8"
+        if let Some(pos) = tok.find("xm") {
+            let prefix = &tok[..pos];
+            let suffix = &tok[pos + 1..];
+            if !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_digit())
+                && METRIC_TOKENS.contains(&suffix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_bore_generating_feature(feat: &FeatureNode) -> bool {
+    matches!(
+        feat.kind,
+        FeatureKind::CircularHolePattern { .. }
+            | FeatureKind::ExtrudeCut { .. }
+            | FeatureKind::HoleWizard { .. }
+            | FeatureKind::SweepPipe { cut: true, .. }
+            | FeatureKind::SweepProfile { cut: true, .. }
+    )
+}
+
+fn is_explicit_kss_feature(feat: &FeatureNode) -> bool {
+    if !is_bore_generating_feature(feat) {
+        return false;
+    }
+    if let FeatureKind::HoleWizard {
+        thread_designation: Some(_),
+        ..
+    } = &feat.kind
+    {
+        return false;
+    }
+    let norm = normalize_german_ascii_lower(&feat.name);
+    const KSS_KEYWORDS: &[&str] = &[
+        "kss",
+        "coolant",
+        "spuel",
+        "kuehlmittel",
+        "kuehlkanal",
+        "flush_bore",
+        "flush_channel",
+        "flushing",
+    ];
+    KSS_KEYWORDS.iter().any(|kw| norm.contains(kw))
+}
+
+fn is_bolt_or_fastener_feature(feat: &FeatureNode) -> Option<String> {
+    if let FeatureKind::HoleWizard {
+        thread_designation,
+        counterbore_dia_mm,
+        countersink_dia_mm,
+        ..
+    } = &feat.kind
+    {
+        if let Some(thr) = thread_designation {
+            return Some(format!(
+                "Threaded HoleWizard feature '{}' ({thr}) excluded from coolant passages",
+                feat.name
+            ));
+        }
+        if *counterbore_dia_mm > 0.0 || *countersink_dia_mm > 0.0 {
+            return Some(format!(
+                "Counterbored/countersunk fastener HoleWizard feature '{}' excluded from coolant passages",
+                feat.name
+            ));
+        }
+    }
+
+    let norm = normalize_german_ascii_lower(&feat.name);
+    const EXCLUDED_KEYWORDS: &[&str] = &[
+        "lochkreis",
+        "bolt",
+        "screw",
+        "fastener",
+        "mount",
+        "thread",
+        "dowel",
+        "schraub",
+        "gewinde",
+        "flanschbohr",
+        "spindelloch",
+        "frontanschlag",
+        "klemmschraube",
+        "kernbohr",
+        "befestig",
+        "passstift",
+        "wucht",
+        "balance",
+        "schmiernippel",
+        "grease",
+        "senk",
+    ];
+    if let Some(kw) = EXCLUDED_KEYWORDS.iter().find(|kw| norm.contains(**kw)) {
+        return Some(format!(
+            "Feature '{}' matched excluded fastener/mounting/balance keyword '{kw}'",
+            feat.name
+        ));
+    }
+    if has_metric_fastener_token(&norm) {
+        return Some(format!(
+            "Feature '{}' carries ISO metric fastener token and is excluded from coolant passages",
+            feat.name
+        ));
+    }
+    None
+}
+
+fn classify_bore_candidate(
+    doc: &PartDocument,
+    out: &RebuildOutput,
+    face_ids: &[u32],
+    feature_id: Option<u32>,
+) -> (CoolantPassageRole, Option<String>, String) {
+    // Authoritative internal threads are always fastener holes, never KSS channels.
+    let auth_threads = out.authoritative_threads();
+    if auth_threads.iter().any(|t| face_ids.contains(&t.face_id)) {
+        return (
+            CoolantPassageRole::BoltOrFastenerHoleExcluded,
+            feature_id.and_then(|fid| {
+                doc.features
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map(|f| f.name.clone())
+            }),
+            "Authoritative threaded bore excluded from coolant passages".to_string(),
+        );
+    }
+
+    if let Some(fid) = feature_id {
+        if let Some(feat) = doc.features.iter().find(|f| f.id == fid) {
+            if is_explicit_kss_feature(feat) {
+                return (
+                    CoolantPassageRole::ExplicitKssFeature,
+                    Some(feat.name.clone()),
+                    format!(
+                        "Explicit KSS/coolant flushing feature '{}' (#{})",
+                        feat.name, feat.id
+                    ),
+                );
+            }
+            if let Some(reason) = is_bolt_or_fastener_feature(feat) {
+                return (
+                    CoolantPassageRole::BoltOrFastenerHoleExcluded,
+                    Some(feat.name.clone()),
+                    reason,
+                );
+            }
+            return (
+                CoolantPassageRole::CandidateThroughHoleUnconfirmed,
+                Some(feat.name.clone()),
+                format!(
+                    "Unconfirmed bore candidate from feature '{}' (#{}) — explicit user confirmation required",
+                    feat.name, feat.id
+                ),
+            );
+        }
+    }
+
+    (
+        CoolantPassageRole::CandidateThroughHoleUnconfirmed,
+        None,
+        "Unconfirmed neutral/imported internal bore — explicit user confirmation required"
+            .to_string(),
+    )
+}
+
+/// Resolves the exact originating unsuppressed parametric hole feature (`CircularHolePattern` or
+/// `HoleWizard`) for a live cylindrical bore when `TnpRegistry` fell back to `TnpRole::Unknown`
+/// (e.g., after a downstream 3D helical thread cut that did not emit OCCT `BRepTools_History` for
+/// unmodified faces). Uses strict 3D axis alignment, coaxial offset, diameter, and axial-span match.
+fn resolve_parametric_hole_feature_for_bore(
+    doc: &PartDocument,
+    bore_origin: [f64; 3],
+    bore_axis: [f64; 3],
+    bore_dia_mm: f64,
+    bore_len_mm: f64,
+) -> Option<u32> {
+    let mut best_match: Option<(f64, u32)> = None;
+
+    let check_candidate_hole = |best: &mut Option<(f64, u32)>,
+                                feat_id: u32,
+                                hole_origin: [f64; 3],
+                                hole_dir: [f64; 3],
+                                hole_dia_mm: f64,
+                                hole_depth_mm: f64,
+                                through_all: bool| {
+        let Some(unit_dir) = normalize3(hole_dir) else {
+            return;
+        };
+        let align = dot3(bore_axis, unit_dir).abs();
+        if align < 0.995 {
+            return;
+        }
+        let dia_diff = (bore_dia_mm - hole_dia_mm).abs();
+        if dia_diff > 0.20 {
+            return;
+        }
+        let axis_dist = point_to_line_dist(bore_origin, hole_origin, unit_dir);
+        if axis_dist > 0.45 {
+            return;
+        }
+        let len_penalty = if through_all {
+            0.0
+        } else {
+            let len_diff = (bore_len_mm - hole_depth_mm).abs();
+            // Reject shallow balance holes vs deep KSS bores even if near the same diameter
+            if len_diff > (hole_depth_mm * 0.25).max(3.5) {
+                return;
+            }
+            len_diff * 0.05
+        };
+        let score = axis_dist + dia_diff * 2.0 + len_penalty;
+        if best.is_none_or(|(best_s, _)| score < best_s) {
+            *best = Some((score, feat_id));
+        }
+    };
+
+    for feat in &doc.features {
+        if feat.suppressed {
+            continue;
+        }
+        match &feat.kind {
+            FeatureKind::CircularHolePattern {
+                plane,
+                bolt_circle_dia_mm,
+                hole_dia_mm,
+                count,
+                start_angle_deg,
+                depth_mm,
+                through_all,
+            } => {
+                if !plane.is_valid() || *count == 0 || *count > 256 {
+                    continue;
+                }
+                let frame = plane.to_frame();
+                let bcr = 0.5 * *bolt_circle_dia_mm;
+                let n = *count;
+                for i in 0..n {
+                    let ang = (*start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
+                    let cx = bcr * ang.cos();
+                    let cy = bcr * ang.sin();
+                    let origin = frame.to_world(cx, cy).to_array();
+                    check_candidate_hole(
+                        &mut best_match,
+                        feat.id,
+                        origin,
+                        frame.normal,
+                        *hole_dia_mm,
+                        *depth_mm,
+                        *through_all,
+                    );
+                }
+            }
+            FeatureKind::HoleWizard {
+                plane,
+                x_mm,
+                y_mm,
+                diameter_mm,
+                depth_mm,
+                through_all,
+                counterbore_dia_mm,
+                counterbore_depth_mm,
+                ..
+            } => {
+                if !plane.is_valid() {
+                    continue;
+                }
+                let frame = plane.to_frame();
+                let origin = frame.to_world(*x_mm, *y_mm).to_array();
+                check_candidate_hole(
+                    &mut best_match,
+                    feat.id,
+                    origin,
+                    frame.normal,
+                    *diameter_mm,
+                    *depth_mm,
+                    *through_all,
+                );
+                if *counterbore_dia_mm > 0.0 && *counterbore_depth_mm > 0.0 {
+                    check_candidate_hole(
+                        &mut best_match,
+                        feat.id,
+                        origin,
+                        frame.normal,
+                        *counterbore_dia_mm,
+                        *counterbore_depth_mm,
+                        false,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best_match.map(|(_, fid)| fid)
+}
+
+/// Discovers all internal cylindrical bore candidates (`Ø1..24 mm`) on a rebuilt `PartDocument`,
+/// classifying each bore strictly into `ExplicitKssFeature`, `BoltOrFastenerHoleExcluded`, or
+/// `CandidateThroughHoleUnconfirmed`, and returns `(candidates, live_canonical_brep_sha256)`.
+pub fn discover_coolant_passage_candidates(
+    doc: &PartDocument,
+    build: Option<&RebuildOutput>,
+) -> (Vec<CoolantPassageCandidate>, Option<String>) {
+    let owned_build;
+    let out = match build {
+        Some(b) => b,
+        None => {
+            owned_build = doc.rebuild(0.3);
+            &owned_build
+        }
+    };
+
+    let live_sha = out
+        .solid
+        .as_ref()
+        .and_then(|s| s.canonical_brep_sha256().ok());
+
+    let mp = &out.mass_props;
+    let part_bmin = mp.bbox_min;
+    let part_bmax = mp.bbox_max;
+
+    // Group coaxial internal cylindrical faces (r in 0.5..=12.0 mm -> Ø1..24 mm bores)
+    // so split half-cylinders on the same axis count as a single physical bore.
+    let mut bores: Vec<DetectedBoreGroup> = Vec::new();
+    for face in &out.mesh.faces {
+        if !face.is_cylindrical || !face.is_internal {
+            continue;
+        }
+        if !face.radius_mm.is_finite() || !(0.5..=12.0).contains(&face.radius_mm) {
+            continue;
+        }
+        if !face.area_mm2.is_finite() || face.area_mm2 < 3.0 {
+            continue;
+        }
+        // Exclude concave fillet blends (quarter-cylinder edge fillets are NEVER bores!).
+        if let Some(key) = out.tnp_registry.face_id_to_key.get(&face.id) {
+            if key.role == TnpRole::FilletBlend {
+                continue;
+            }
+            if key.role != TnpRole::Imported
+                && key.feature_id > 0
+                && doc
+                    .features
+                    .iter()
+                    .find(|f| f.id == key.feature_id)
+                    .is_some_and(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+            {
+                continue;
+            }
+        }
+        let u_span = if face.cyl_u_span_rad.is_finite() && face.cyl_u_span_rad > 0.0 {
+            face.cyl_u_span_rad
+        } else {
+            0.0
+        };
+        let Some(dir) = normalize3([
+            f64::from(face.normal[0]),
+            f64::from(face.normal[1]),
+            f64::from(face.normal[2]),
+        ]) else {
+            continue;
+        };
+        let orig = face.axis_origin_f64.unwrap_or([
+            f64::from(face.axis_origin[0]),
+            f64::from(face.axis_origin[1]),
+            f64::from(face.axis_origin[2]),
+        ]);
+        if !orig.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let fbmin = face.bbox_min_f64.unwrap_or([
+            f64::from(face.bbox_min[0]),
+            f64::from(face.bbox_min[1]),
+            f64::from(face.bbox_min[2]),
+        ]);
+        let fbmax = face.bbox_max_f64.unwrap_or([
+            f64::from(face.bbox_max[0]),
+            f64::from(face.bbox_max[1]),
+            f64::from(face.bbox_max[2]),
+        ]);
+        let (p_min, p_max) = project_bbox_onto_dir(fbmin, fbmax, dir);
+
+        let mut merged = false;
+        for grp in &mut bores {
+            let align = dot3(grp.axis_dir, dir).abs();
+            let rad_close = (grp.radius_mm - face.radius_mm).abs() <= 0.2;
+            let axis_dist = point_to_line_dist(orig, grp.axis_origin, grp.axis_dir);
+            if align > 0.985 && rad_close && axis_dist <= 0.5 {
+                let (gp_min, gp_max) = project_bbox_onto_dir(fbmin, fbmax, grp.axis_dir);
+                grp.min_proj = grp.min_proj.min(gp_min);
+                grp.max_proj = grp.max_proj.max(gp_max);
+                grp.total_area_mm2 += face.area_mm2;
+                grp.total_u_span_rad += u_span;
+                grp.has_closed_circular_edge |= face.has_closed_circular_edge;
+                if !grp.face_ids.contains(&face.id) {
+                    grp.face_ids.push(face.id);
+                }
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            bores.push(DetectedBoreGroup {
+                face_ids: vec![face.id],
+                axis_origin: orig,
+                axis_dir: dir,
+                radius_mm: face.radius_mm,
+                min_proj: p_min,
+                max_proj: p_max,
+                total_area_mm2: face.area_mm2,
+                total_u_span_rad: u_span,
+                has_closed_circular_edge: face.has_closed_circular_edge,
+            });
+        }
+    }
+
+    let mut candidates: Vec<CoolantPassageCandidate> = Vec::with_capacity(bores.len());
+    for mut grp in bores {
+        let span = (grp.max_proj - grp.min_proj).abs();
+        let is_genuine_bore = if grp.has_closed_circular_edge {
+            true
+        } else if grp.total_u_span_rad > 0.0 {
+            // Genuine cylindrical bores wrap at least ~270 deg (rejecting 90/180 deg concave fillets/slots).
+            grp.total_u_span_rad >= 1.5 * PI - 0.1
+        } else if span > 0.5 {
+            let full_cyl_area = 2.0 * PI * grp.radius_mm.max(0.25) * span;
+            grp.total_area_mm2 >= 0.70 * full_cyl_area
+        } else {
+            false
+        };
+        if !is_genuine_bore {
+            continue;
+        }
+        grp.face_ids.sort_unstable();
+        let Some(&primary_face_id) = grp.face_ids.first() else {
+            continue;
+        };
+        let tnp_face_key = grp
+            .face_ids
+            .iter()
+            .find_map(|fid| out.tnp_registry.face_id_to_key.get(fid).cloned());
+        let area_len = grp.total_area_mm2 / (2.0 * PI * grp.radius_mm.max(0.25));
+        let length_mm = if span > 0.5 { span } else { area_len };
+        let diameter_mm = 2.0 * grp.radius_mm;
+
+        let tnp_feature_id = tnp_face_key
+            .as_ref()
+            .filter(|k| {
+                k.role != TnpRole::Imported && k.role != TnpRole::Unknown && k.feature_id > 0
+            })
+            .map(|k| k.feature_id)
+            .filter(|fid| {
+                doc.features
+                    .iter()
+                    .find(|f| f.id == *fid)
+                    .is_some_and(is_bore_generating_feature)
+            });
+        let feature_id = tnp_feature_id.or_else(|| {
+            resolve_parametric_hole_feature_for_bore(
+                doc,
+                grp.axis_origin,
+                grp.axis_dir,
+                diameter_mm,
+                length_mm,
+            )
+        });
+        let (role, feature_name, role_reason) =
+            classify_bore_candidate(doc, out, &grp.face_ids, feature_id);
+
+        let (part_lo, part_hi) = project_bbox_onto_dir(part_bmin, part_bmax, grp.axis_dir);
+        let part_span = (part_hi - part_lo).abs();
+        let feat_through = feature_id
+            .and_then(|fid| doc.features.iter().find(|f| f.id == fid))
+            .is_some_and(|f| match f.kind {
+                FeatureKind::ExtrudeCut { through_all, .. }
+                | FeatureKind::HoleWizard { through_all, .. }
+                | FeatureKind::CircularHolePattern { through_all, .. } => through_all,
+                _ => false,
+            });
+        let is_through_bore = feat_through || (part_span > 1.0 && span >= 0.95 * part_span);
+
+        candidates.push(CoolantPassageCandidate {
+            face_id: primary_face_id,
+            all_face_ids: grp.face_ids,
+            feature_id,
+            feature_name,
+            tnp_face_key,
+            diameter_mm,
+            length_mm,
+            axis: grp.axis_dir,
+            axis_origin_mm: grp.axis_origin,
+            is_through_bore,
+            role,
+            role_reason,
+        });
+    }
+
+    candidates.sort_by_key(|c| c.face_id);
+    (candidates, live_sha)
+}
+
+/// Explicitly confirms one or more live B-Rep bore face IDs as geometry-bound coolant passages,
+/// verifying each face against the live rebuilt solid and locking `expected_geometry_brep_sha256`.
+pub fn confirm_coolant_passages_for_part(
+    doc: &PartDocument,
+    build: Option<&RebuildOutput>,
+    cfg: &mut OpenFoamConfig,
+    face_ids: &[u32],
+    confirmed_by: Option<&str>,
+) -> Result<Vec<CoolantPassageCandidate>, CoreError> {
+    if face_ids.is_empty() {
+        return Err(CoreError::InvalidDocument(
+            "Bestätigung von KSS-Kanälen fehlgeschlagen: mindestens eine B-Rep-Bohrungsfläche (face_id) erforderlich."
+                .into(),
+        ));
+    }
+
+    let owned_build;
+    let out = match build {
+        Some(b) => b,
+        None => {
+            owned_build = doc.rebuild(0.3);
+            &owned_build
+        }
+    };
+    let solid = out.solid.as_ref().ok_or_else(|| {
+        CoreError::InvalidDocument(
+            "Bestätigung von KSS-Kanälen fehlgeschlagen: kein gültiger B-Rep-Festkörper vorhanden."
+                .into(),
+        )
+    })?;
+    let live_sha = solid.canonical_brep_sha256().map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "Kanonischer B-Rep-SHA-256 konnte nicht berechnet werden: {e}"
+        ))
+    })?;
+
+    let (mut candidates, _) = discover_coolant_passage_candidates(doc, Some(out));
+    let mut confirmed: Vec<CoolantPassageCandidate> = Vec::new();
+    let mut bindings: Vec<ConfirmedCoolantPassageBinding> = Vec::new();
+    let mut canonical_face_ids: Vec<u32> = Vec::new();
+
+    for &fid in face_ids {
+        let Some(cand) = candidates
+            .iter_mut()
+            .find(|c| c.face_id == fid || c.all_face_ids.contains(&fid))
+        else {
+            return Err(CoreError::InvalidDocument(format!(
+                "Fläche face_id={fid} entspricht keiner internen zylindrischen Bohrung am aktuellen B-Rep."
+            )));
+        };
+        if canonical_face_ids.contains(&cand.face_id) {
+            continue;
+        }
+        cand.role = CoolantPassageRole::UserConfirmedGeometryBound;
+        cand.role_reason = match confirmed_by {
+            Some(who) if !who.trim().is_empty() => format!(
+                "User-confirmed coolant passage bound to live face #{} (confirmed by {})",
+                cand.face_id,
+                who.trim()
+            ),
+            _ => format!(
+                "User-confirmed coolant passage bound to live face #{}",
+                cand.face_id
+            ),
+        };
+        canonical_face_ids.push(cand.face_id);
+        bindings.push(ConfirmedCoolantPassageBinding {
+            face_id: cand.face_id,
+            feature_id: cand.feature_id,
+            tnp_face_key: cand.tnp_face_key.clone(),
+            expected_diameter_mm: Some(cand.diameter_mm),
+            expected_length_mm: Some(cand.length_mm),
+            confirmed_by: confirmed_by.map(|s| s.trim().to_string()),
+        });
+        confirmed.push(cand.clone());
+    }
+
+    let count = confirmed.len() as u32;
+    let mean_dia = confirmed.iter().map(|c| c.diameter_mm).sum::<f64>() / (count as f64);
+    let mean_len = confirmed.iter().map(|c| c.length_mm).sum::<f64>() / (count as f64);
+
+    cfg.flush_bore_count = count;
+    cfg.flush_bore_dia_mm = mean_dia;
+    cfg.flush_bore_length_mm = mean_len;
+    cfg.passage_provenance = CoolantPassageProvenance::UserConfirmedGeometryBound;
+    cfg.discovered_candidates = candidates;
+    cfg.confirmed_passages = confirmed.clone();
+    cfg.confirmed_passage_face_ids = canonical_face_ids;
+    cfg.confirmed_passage_bindings = bindings;
+    cfg.expected_geometry_brep_sha256 = Some(live_sha);
+
+    Ok(confirmed)
+}
+
+/// Infers realistic OpenFOAM CFD dimensions and ONLY explicitly confirmed KSS coolant/flushing
+/// passages directly from a rebuilt `PartDocument` B-Rep.
+///
+/// Integrity guarantees:
+/// - NEVER fabricates phantom `6 × Ø5 mm` channels on a solid block with `0` holes.
+/// - NEVER promotes mounting/bolt holes (e.g. DN110 `6 × Ø10.5` bolt circle) or unconfirmed
+///   through-holes into confirmed KSS coolant passages.
+/// - Exposes every discovered internal cylindrical bore in `discovered_candidates` with its
+///   explicit [`CoolantPassageRole`] and locks `expected_geometry_brep_sha256` to the live solid.
 pub fn infer_openfoam_config_from_part(
     doc: &PartDocument,
     build: Option<&RebuildOutput>,
 ) -> OpenFoamConfig {
-    let mut cfg = OpenFoamConfig::default();
+    let mut cfg = OpenFoamConfig {
+        flush_bore_count: 0,
+        flush_bore_dia_mm: 0.0,
+        flush_bore_length_mm: 0.0,
+        passage_provenance: CoolantPassageProvenance::NoneConfirmed,
+        discovered_candidates: Vec::new(),
+        confirmed_passages: Vec::new(),
+        confirmed_passage_face_ids: Vec::new(),
+        confirmed_passage_bindings: Vec::new(),
+        expected_geometry_brep_sha256: None,
+        ..OpenFoamConfig::default()
+    };
     let safe = sanitize_case_identifier(&doc.name);
     if !safe.is_empty() {
         cfg.case_name = format!("{safe}_cfd");
@@ -338,136 +1318,27 @@ pub fn infer_openfoam_config_from_part(
     }
     if dy.is_finite() && dy > 1.0 {
         cfg.body_length_mm = dy;
-        cfg.flush_bore_length_mm = (dy * 0.75).clamp(dy.min(12.0), dy);
     }
 
-    // Group coaxial internal cylindrical faces (r in 1.0..=8.0 mm -> Ø2..16 mm flush/coolant bores)
-    // so split half-cylinders on the same axis count as a single physical bore.
-    let mut bores: Vec<DetectedBoreGroup> = Vec::new();
-    for face in &out.mesh.faces {
-        if !face.is_cylindrical || !face.is_internal {
-            continue;
-        }
-        if !face.radius_mm.is_finite() || !(1.0..=8.0).contains(&face.radius_mm) {
-            continue;
-        }
-        if !face.area_mm2.is_finite() || face.area_mm2 < 5.0 {
-            continue;
-        }
-        let Some(dir) = normalize3([
-            f64::from(face.normal[0]),
-            f64::from(face.normal[1]),
-            f64::from(face.normal[2]),
-        ]) else {
-            continue;
-        };
-        let orig = [
-            f64::from(face.axis_origin[0]),
-            f64::from(face.axis_origin[1]),
-            f64::from(face.axis_origin[2]),
-        ];
-        if !orig.iter().all(|v| v.is_finite()) {
-            continue;
-        }
+    let (candidates, live_sha) = discover_coolant_passage_candidates(doc, Some(out));
+    cfg.expected_geometry_brep_sha256 = live_sha;
+    cfg.discovered_candidates = candidates.clone();
 
-        let (p_min, p_max) = project_bbox_onto_dir(
-            [
-                f64::from(face.bbox_min[0]),
-                f64::from(face.bbox_min[1]),
-                f64::from(face.bbox_min[2]),
-            ],
-            [
-                f64::from(face.bbox_max[0]),
-                f64::from(face.bbox_max[1]),
-                f64::from(face.bbox_max[2]),
-            ],
-            dir,
-        );
+    let explicit_kss: Vec<CoolantPassageCandidate> = candidates
+        .into_iter()
+        .filter(|c| c.role == CoolantPassageRole::ExplicitKssFeature)
+        .collect();
 
-        let mut merged = false;
-        for grp in &mut bores {
-            let align = dot3(grp.axis_dir, dir).abs();
-            let rad_close = (grp.radius_mm - face.radius_mm).abs() <= 0.2;
-            let axis_dist = point_to_line_dist(orig, grp.axis_origin, grp.axis_dir);
-            if align > 0.985 && rad_close && axis_dist <= 0.5 {
-                let (gp_min, gp_max) = project_bbox_onto_dir(
-                    [
-                        f64::from(face.bbox_min[0]),
-                        f64::from(face.bbox_min[1]),
-                        f64::from(face.bbox_min[2]),
-                    ],
-                    [
-                        f64::from(face.bbox_max[0]),
-                        f64::from(face.bbox_max[1]),
-                        f64::from(face.bbox_max[2]),
-                    ],
-                    grp.axis_dir,
-                );
-                grp.min_proj = grp.min_proj.min(gp_min);
-                grp.max_proj = grp.max_proj.max(gp_max);
-                grp.total_area_mm2 += face.area_mm2;
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            bores.push(DetectedBoreGroup {
-                axis_origin: orig,
-                axis_dir: dir,
-                radius_mm: face.radius_mm,
-                min_proj: p_min,
-                max_proj: p_max,
-                total_area_mm2: face.area_mm2,
-            });
-        }
-    }
+    if !explicit_kss.is_empty() {
+        let count = explicit_kss.len() as u32;
+        let mean_dia = explicit_kss.iter().map(|b| b.diameter_mm).sum::<f64>() / (count as f64);
+        let mean_len = explicit_kss.iter().map(|b| b.length_mm).sum::<f64>() / (count as f64);
 
-    if !bores.is_empty() {
-        // Cluster detected bores by diameter (±0.25 mm) and prefer the largest symmetric group
-        // (e.g. 6x Ø5 mm KSS channels over isolated radial set-screws).
-        let mut best_cluster: Vec<&DetectedBoreGroup> = Vec::new();
-        for seed in &bores {
-            let cluster: Vec<&DetectedBoreGroup> = bores
-                .iter()
-                .filter(|b| (b.radius_mm - seed.radius_mm).abs() <= 0.15)
-                .collect();
-            let better = cluster.len() > best_cluster.len()
-                || (cluster.len() == best_cluster.len()
-                    && cluster.first().map(|b| b.radius_mm).unwrap_or(f64::MAX)
-                        < best_cluster
-                            .first()
-                            .map(|b| b.radius_mm)
-                            .unwrap_or(f64::MAX));
-            if better {
-                best_cluster = cluster;
-            }
-        }
-
-        let selected: Vec<&DetectedBoreGroup> = if best_cluster.len() >= 2 {
-            best_cluster
-        } else {
-            bores.iter().collect()
-        };
-
-        let count = selected.len() as u32;
-        let mean_dia = selected.iter().map(|b| 2.0 * b.radius_mm).sum::<f64>() / (count as f64);
-        let mean_len = selected
-            .iter()
-            .map(|b| {
-                let span = (b.max_proj - b.min_proj).abs();
-                let area_len = b.total_area_mm2 / (2.0 * PI * b.radius_mm.max(0.5));
-                if span > 1.0 {
-                    span
-                } else {
-                    area_len
-                }
-            })
-            .sum::<f64>()
-            / (count as f64);
-
-        cfg.flush_bore_count = count.max(1);
-        cfg.flush_bore_dia_mm = mean_dia.clamp(2.0, 16.0);
-        cfg.flush_bore_length_mm = mean_len.clamp(5.0, cfg.body_length_mm.max(10.0));
+        cfg.flush_bore_count = count;
+        cfg.flush_bore_dia_mm = mean_dia.clamp(0.5, 24.0);
+        cfg.flush_bore_length_mm = mean_len.clamp(0.5, cfg.body_length_mm.max(10.0));
+        cfg.passage_provenance = CoolantPassageProvenance::ExplicitKssFeature;
+        cfg.confirmed_passages = explicit_kss;
     }
 
     cfg
@@ -519,6 +1390,30 @@ pub struct OpenFoamQuickResult {
     /// Explicit input-validation warnings (empty when all inputs passed strict validation).
     #[serde(default)]
     pub input_warnings: Vec<String>,
+    /// Unmistakable top-level verdict (`NotVerified` for valid 1D screening — NEVER `Pass`; `Fail` on invalid regime/binding).
+    #[serde(default)]
+    pub overall_verdict: OpenFoamOverallVerdict,
+    /// Flushing-specific hydraulic screening verdict.
+    #[serde(default)]
+    pub flushing_verdict: FlushingVerdict,
+    /// Layer 1: Explicitly scoped 1D analytical hydraulic screening estimate metadata.
+    #[serde(default)]
+    pub estimation: OpenFoamAnalyticalEstimation,
+    /// Layer 2: Physical validity of the incompressible pipe / `simpleFoam` model (Mach & pressure ratio).
+    #[serde(default)]
+    pub model_validity: OpenFoamModelValidity,
+    /// Layer 3: Case export & solver launch suitability and geometry binding check.
+    #[serde(default)]
+    pub case_suitability: OpenFoamCaseSuitability,
+    /// Layer 4: 3D solver execution lifecycle outcome (`NotRun` for quick 1D screening).
+    #[serde(default)]
+    pub solver_outcome: OpenFoamSolverOutcome,
+    /// All cylindrical bore candidates discovered on the part (when inferred from part geometry).
+    #[serde(default)]
+    pub discovered_candidates: Vec<CoolantPassageCandidate>,
+    /// Confirmed active coolant passages bound to live geometry.
+    #[serde(default)]
+    pub confirmed_passages: Vec<CoolantPassageCandidate>,
     pub verdict_de: String,
     pub recommendations_de: Vec<String>,
 }
@@ -658,6 +1553,8 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         fluid_name: cfg.fluid.label_de(),
         rho_kg_m3: cfg.fluid.density_kg_m3().max(1e-3),
         nu_m2_s: cfg.fluid.kinematic_viscosity_m2_s().max(1e-12),
+        speed_of_sound_m_s: cfg.fluid.speed_of_sound_m_s(),
+        is_compressible_gas: cfg.fluid.is_compressible_gas(),
         supply_pressure_bar,
         spindle_rpm,
         flush_bore_count: cfg.flush_bore_count,
@@ -668,14 +1565,80 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         body_length_mm,
         joint_gap_um,
         gap_seal_length_mm,
+        passage_provenance: cfg.passage_provenance,
+        discovered_candidates: cfg.discovered_candidates.clone(),
+        confirmed_passages: cfg.confirmed_passages.clone(),
+        expected_geometry_brep_sha256: cfg.expected_geometry_brep_sha256.clone(),
     };
     compute_kss_windage_from_validated(&valid, !input_warnings.is_empty(), input_warnings)
+}
+
+fn evaluate_model_validity(
+    vcfg: &ValidatedOpenFoamConfig,
+    raw_jet_velocity_m_s: f64,
+) -> OpenFoamModelValidity {
+    let c_sound = vcfg.speed_of_sound_m_s.max(1.0);
+    let mach_number = if raw_jet_velocity_m_s.is_finite() {
+        raw_jet_velocity_m_s.abs() / c_sound
+    } else {
+        f64::INFINITY
+    };
+    let pressure_ratio = (AMBIENT_PRESSURE_BAR + vcfg.supply_pressure_bar) / AMBIENT_PRESSURE_BAR;
+
+    let mach_violated = !mach_number.is_finite() || mach_number >= MAX_INCOMPRESSIBLE_MACH;
+    let gas_pr_violated = vcfg.is_compressible_gas
+        && (!pressure_ratio.is_finite() || pressure_ratio > MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO);
+
+    if mach_violated || gas_pr_violated {
+        let mut details: Vec<String> = Vec::new();
+        if mach_violated {
+            details.push(format!(
+                "Ma = {mach_number:.3} >= {MAX_INCOMPRESSIBLE_MACH:.2} (raw incompressible v = {raw_jet_velocity_m_s:.2} m/s vs c_sound = {c_sound:.1} m/s)"
+            ));
+        }
+        if gas_pr_violated {
+            details.push(format!(
+                "gas pressure ratio P_abs/P_atm = {pressure_ratio:.3} > {MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO:.2} (supply ΔP = {:.2} bar)",
+                vcfg.supply_pressure_bar
+            ));
+        }
+        OpenFoamModelValidity {
+            status: OpenFoamModelValidityStatus::IncompressibleModelInvalidCompressibleRegime,
+            incompressible_model_valid: false,
+            is_compressible_gas: vcfg.is_compressible_gas,
+            speed_of_sound_m_s: c_sound,
+            evaluated_jet_velocity_m_s: raw_jet_velocity_m_s,
+            mach_number,
+            max_incompressible_mach: MAX_INCOMPRESSIBLE_MACH,
+            pressure_ratio,
+            max_incompressible_gas_pressure_ratio: MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO,
+            reason: format!(
+                "Incompressible pipe flow & OpenFOAM simpleFoam/incompressibleFluid are physically INVALID in the compressible/high-Mach regime ({}); no compressible CFD solver is provided.",
+                details.join("; ")
+            ),
+        }
+    } else {
+        OpenFoamModelValidity {
+            status: OpenFoamModelValidityStatus::IncompressibleValid,
+            incompressible_model_valid: true,
+            is_compressible_gas: vcfg.is_compressible_gas,
+            speed_of_sound_m_s: c_sound,
+            evaluated_jet_velocity_m_s: raw_jet_velocity_m_s,
+            mach_number,
+            max_incompressible_mach: MAX_INCOMPRESSIBLE_MACH,
+            pressure_ratio,
+            max_incompressible_gas_pressure_ratio: MAX_INCOMPRESSIBLE_GAS_PRESSURE_RATIO,
+            reason: format!(
+                "Low-Mach incompressible regime satisfied (Ma = {mach_number:.4} < {MAX_INCOMPRESSIBLE_MACH:.2}, c_sound = {c_sound:.1} m/s, P_abs/P_atm = {pressure_ratio:.3})."
+            ),
+        }
+    }
 }
 
 fn compute_kss_windage_from_validated(
     vcfg: &ValidatedOpenFoamConfig,
     used_fallback_defaults: bool,
-    input_warnings: Vec<String>,
+    mut input_warnings: Vec<String>,
 ) -> OpenFoamQuickResult {
     let rho = vcfg.rho_kg_m3;
     let nu = vcfg.nu_m2_s;
@@ -698,7 +1661,7 @@ fn compute_kss_windage_from_validated(
     const K_TOTAL: f64 = 1.5;
 
     // 1. Fixed-point solution of Δp = (f(Re) * L/D + K_TOTAL) * 0.5 * ρ * v²
-    let (jet_velocity_m_s, reynolds_bore, f_darcy) = if dp_pa <= 0.0 || bore_count == 0 {
+    let (raw_jet_velocity_m_s, raw_reynolds_bore, f_darcy) = if dp_pa <= 0.0 || bore_count == 0 {
         (0.0, 0.0, 0.0)
     } else {
         let mut v = (2.0 * dp_pa / (rho * (0.025 * l_over_d + K_TOTAL))).sqrt();
@@ -720,7 +1683,27 @@ fn compute_kss_windage_from_validated(
         (v, re, f)
     };
 
-    let flow_regime = if reynolds_bore <= 1.0e-6 {
+    // Layer 2: Physical validity check (speed of sound, Mach number, gas pressure ratio).
+    let model_validity = evaluate_model_validity(vcfg, raw_jet_velocity_m_s);
+
+    // Fail-closed suppression of unphysical supersonic/compressible incompressible-formula outputs:
+    // keep raw diagnostic velocity inside `model_validity.evaluated_jet_velocity_m_s` and `mach_number`,
+    // while zeroing reported flow rates so downstream consumers never treat Mach 6 incompressible numbers as valid.
+    let (jet_velocity_m_s, reynolds_bore) = if model_validity.incompressible_model_valid {
+        (raw_jet_velocity_m_s, raw_reynolds_bore)
+    } else {
+        input_warnings.push(model_validity.reason.clone());
+        (0.0, 0.0)
+    };
+
+    let flow_regime = if !model_validity.incompressible_model_valid {
+        format!(
+            "UNGÜLTIG: Kompressibles Regime (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2})",
+            model_validity.mach_number,
+            model_validity.max_incompressible_mach,
+            model_validity.pressure_ratio
+        )
+    } else if reynolds_bore <= 1.0e-6 {
         "Kein Durchfluss".to_string()
     } else if reynolds_bore < 2300.0 {
         "Laminar (Re < 2300)".to_string()
@@ -731,11 +1714,13 @@ fn compute_kss_windage_from_validated(
     };
 
     let bore_area_m2 = 0.25 * PI * d_m * d_m;
-    let total_flow_m3_s = if bore_count == 0 || jet_velocity_m_s == 0.0 {
-        0.0
-    } else {
-        (bore_count as f64) * bore_area_m2 * jet_velocity_m_s
-    };
+    let total_flow_m3_s =
+        if !model_validity.incompressible_model_valid || bore_count == 0 || jet_velocity_m_s == 0.0
+        {
+            0.0
+        } else {
+            (bore_count as f64) * bore_area_m2 * jet_velocity_m_s
+        };
     let total_flow_l_min = total_flow_m3_s * 60_000.0;
 
     // Consistent hydraulic energy balance from UNCLAMPED physical loss terms so conservation
@@ -744,21 +1729,41 @@ fn compute_kss_windage_from_validated(
     // where K_TOTAL = K_ENTRANCE (0.5) + K_EXIT (1.0) = 1.5.
     const K_EXIT: f64 = 1.0;
     let q_dyn_pa = 0.5 * rho * jet_velocity_m_s * jet_velocity_m_s;
-    let raw_friction_loss_bar = f_darcy * l_over_d * q_dyn_pa * 1.0e-5;
-    let raw_entrance_loss_bar = K_ENTRANCE * q_dyn_pa * 1.0e-5;
-    let raw_exit_jet_bar = K_EXIT * q_dyn_pa * 1.0e-5;
+    let raw_friction_loss_bar = if model_validity.incompressible_model_valid {
+        f_darcy * l_over_d * q_dyn_pa * 1.0e-5
+    } else {
+        0.0
+    };
+    let raw_entrance_loss_bar = if model_validity.incompressible_model_valid {
+        K_ENTRANCE * q_dyn_pa * 1.0e-5
+    } else {
+        0.0
+    };
+    let raw_exit_jet_bar = if model_validity.incompressible_model_valid {
+        K_EXIT * q_dyn_pa * 1.0e-5
+    } else {
+        0.0
+    };
     let total_loss_balance_bar = raw_friction_loss_bar + raw_entrance_loss_bar + raw_exit_jet_bar;
     let friction_loss_bar = raw_friction_loss_bar.max(0.0);
     let entrance_loss_bar = raw_entrance_loss_bar.max(0.0);
     let pressure_drop_bar = friction_loss_bar + entrance_loss_bar;
     let exit_jet_dynamic_pressure_bar = raw_exit_jet_bar.max(0.0);
-    let outlet_pressure_bar = (supply_pressure_bar - pressure_drop_bar).max(0.0);
-    let energy_balance_error_rel = if supply_pressure_bar > 1e-9 && bore_count > 0 {
+    let outlet_pressure_bar = if model_validity.incompressible_model_valid {
+        (supply_pressure_bar - pressure_drop_bar).max(0.0)
+    } else {
+        0.0
+    };
+    let energy_balance_error_rel = if model_validity.incompressible_model_valid
+        && supply_pressure_bar > 1e-9
+        && bore_count > 0
+    {
         (total_loss_balance_bar - supply_pressure_bar).abs() / supply_pressure_bar
     } else {
         0.0
     };
-    let conservation_passed = energy_balance_error_rel.is_finite()
+    let conservation_passed = model_validity.incompressible_model_valid
+        && energy_balance_error_rel.is_finite()
         && energy_balance_error_rel <= 1.0e-4
         && total_flow_l_min.is_finite()
         && jet_velocity_m_s.is_finite();
@@ -771,7 +1776,11 @@ fn compute_kss_windage_from_validated(
     let joint_gap_um = vcfg.joint_gap_um;
     let h_m = joint_gap_um * 1.0e-6;
     let l_seal_m = vcfg.gap_seal_length_mm * 1.0e-3;
-    let q_leak_m3_s = (PI * d_seal_m * h_m * h_m * h_m * dp_pa) / (12.0 * mu * l_seal_m);
+    let q_leak_m3_s = if model_validity.incompressible_model_valid {
+        (PI * d_seal_m * h_m * h_m * h_m * dp_pa) / (12.0 * mu * l_seal_m)
+    } else {
+        0.0
+    };
     let gap_leakage_ml_min = q_leak_m3_s * 6.0e7;
     let chip_ingress_risk = joint_gap_um > 10.0 || gap_leakage_ml_min > 50.0;
 
@@ -799,77 +1808,210 @@ fn compute_kss_windage_from_validated(
         * (2.0 * PI * body_l_m / r_outer + 1.0);
     let windage_power_loss_w = windage_torque_nm * omega;
 
-    // 4. Chip evacuation score (0..100) & actionable German engineering recommendations
-    let vel_pts = if jet_velocity_m_s >= 30.0 {
-        55.0
-    } else if jet_velocity_m_s >= 15.0 {
-        35.0 + 20.0 * (jet_velocity_m_s - 15.0) / 15.0
+    // Layer 3: Case suitability & passage provenance checks (fail-closed!).
+    let confirmed_passage_count = if bore_count == 0 {
+        0
+    } else if vcfg.passage_provenance.is_geometry_confirmed() {
+        if vcfg.confirmed_passages.is_empty() {
+            bore_count
+        } else {
+            vcfg.confirmed_passages.len() as u32
+        }
     } else {
-        35.0 * (jet_velocity_m_s / 15.0).clamp(0.0, 1.0)
+        0
     };
-    let flow_pts = 25.0 * (total_flow_l_min / 20.0).clamp(0.0, 1.0);
-    let seal_pts = if !chip_ingress_risk {
-        20.0
-    } else if joint_gap_um <= 15.0 && gap_leakage_ml_min <= 200.0 {
-        8.0
-    } else {
+
+    let mut blocking_reasons: Vec<String> = Vec::new();
+    if vcfg.passage_provenance == CoolantPassageProvenance::StaleGeometryBinding {
+        blocking_reasons.push(
+            "stale_geometry_binding: confirmed coolant passage binding or B-Rep SHA-256 is stale"
+                .to_string(),
+        );
+    }
+    if bore_count == 0 || vcfg.passage_provenance == CoolantPassageProvenance::NoneConfirmed {
+        blocking_reasons.push(
+            "no_confirmed_coolant_passages: zero confirmed coolant passages on part (phantom defaults and mounting/bolt holes are excluded)"
+                .to_string(),
+        );
+    } else if vcfg.passage_provenance == CoolantPassageProvenance::UnboundManualPreset {
+        blocking_reasons.push(
+            "unbound_manual_preset: manual/default screening parameters are not bound to live confirmed B-Rep coolant geometry"
+                .to_string(),
+        );
+    } else if confirmed_passage_count == 0 {
+        blocking_reasons.push(
+            "no_confirmed_coolant_passages: zero confirmed coolant passages verified".to_string(),
+        );
+    }
+    if vcfg.passage_provenance.is_geometry_confirmed()
+        && vcfg.expected_geometry_brep_sha256.is_none()
+    {
+        blocking_reasons.push(
+            "missing_geometry_brep_sha256: live canonical B-Rep SHA-256 binding is required for case export"
+                .to_string(),
+        );
+    }
+    if !model_validity.incompressible_model_valid {
+        blocking_reasons.push(format!(
+            "incompressible_model_invalid_compressible_regime: {}",
+            model_validity.reason
+        ));
+    }
+
+    let geometry_binding_verified = vcfg.passage_provenance.is_geometry_confirmed()
+        && confirmed_passage_count > 0
+        && vcfg.expected_geometry_brep_sha256.is_some();
+    let case_export_allowed = blocking_reasons.is_empty() && geometry_binding_verified;
+    let solver_launch_allowed = case_export_allowed;
+
+    let case_suitability = OpenFoamCaseSuitability {
+        case_export_allowed,
+        solver_launch_allowed,
+        passage_provenance: vcfg.passage_provenance,
+        confirmed_passage_count,
+        expected_geometry_brep_sha256: vcfg.expected_geometry_brep_sha256.clone(),
+        live_geometry_brep_sha256: vcfg.expected_geometry_brep_sha256.clone(),
+        geometry_binding_verified,
+        blocking_reasons,
+    };
+
+    // 4. Chip evacuation score (0..100) & fail-closed flushing/overall verdicts
+    // Zero coolant passages, stale geometry, or compressible/invalid regime MUST ALWAYS score 0.0
+    // (never award 20 pts for sealing alone or 80/100 pts for unphysical Mach-6 gas!).
+    let no_active_passages = bore_count == 0
+        || vcfg.passage_provenance == CoolantPassageProvenance::NoneConfirmed
+        || vcfg.passage_provenance == CoolantPassageProvenance::StaleGeometryBinding;
+
+    let chip_evacuation_score = if !model_validity.incompressible_model_valid || no_active_passages
+    {
         0.0
-    };
-    let windage_penalty = if windage_power_loss_w > 1500.0 {
-        ((windage_power_loss_w - 1500.0) / 150.0).min(10.0)
     } else {
-        0.0
+        let vel_pts = if jet_velocity_m_s >= 30.0 {
+            55.0
+        } else if jet_velocity_m_s >= 15.0 {
+            35.0 + 20.0 * (jet_velocity_m_s - 15.0) / 15.0
+        } else {
+            35.0 * (jet_velocity_m_s / 15.0).clamp(0.0, 1.0)
+        };
+        let flow_pts = 25.0 * (total_flow_l_min / 20.0).clamp(0.0, 1.0);
+        let seal_pts = if !chip_ingress_risk {
+            20.0
+        } else if joint_gap_um <= 15.0 && gap_leakage_ml_min <= 200.0 {
+            8.0
+        } else {
+            0.0
+        };
+        let windage_penalty = if windage_power_loss_w > 1500.0 {
+            ((windage_power_loss_w - 1500.0) / 150.0).min(10.0)
+        } else {
+            0.0
+        };
+        (vel_pts + flow_pts + seal_pts - windage_penalty).clamp(0.0, 100.0)
     };
-    let chip_evacuation_score = (vel_pts + flow_pts + seal_pts - windage_penalty).clamp(0.0, 100.0);
+
+    let flushing_verdict = if !model_validity.incompressible_model_valid {
+        FlushingVerdict::Fail
+    } else if no_active_passages {
+        FlushingVerdict::NotVerified
+    } else if chip_ingress_risk {
+        FlushingVerdict::Fail
+    } else if chip_evacuation_score >= 80.0 {
+        FlushingVerdict::ScreeningAdequate
+    } else {
+        FlushingVerdict::ScreeningMarginal
+    };
+
+    // Unmistakable top-level verdict: 1D analytical screening NEVER returns `Pass` (no 3D CFD proof!).
+    let overall_verdict = if !model_validity.incompressible_model_valid
+        || vcfg.passage_provenance == CoolantPassageProvenance::StaleGeometryBinding
+    {
+        OpenFoamOverallVerdict::Fail
+    } else {
+        OpenFoamOverallVerdict::NotVerified
+    };
+
+    let estimation = OpenFoamAnalyticalEstimation {
+        scope_label: ANALYTICAL_SCREENING_SCOPE_LABEL.to_string(),
+        is_3d_cfd_proof: false,
+        grants_production_approval: false,
+        passage_provenance: vcfg.passage_provenance,
+        confirmed_passage_count,
+        discovered_candidate_count: vcfg.discovered_candidates.len(),
+        estimate_valid: model_validity.incompressible_model_valid && !no_active_passages,
+        flushing_verdict,
+    };
 
     let mut recommendations_de: Vec<String> = Vec::new();
-    if chip_ingress_risk {
+    if !model_validity.incompressible_model_valid {
         recommendations_de.push(format!(
-            "Spaltklaffen ({:.1} µm → {:.1} ml/min Leckage, kubisches h³-Gesetz): Flansch-Schraubenvorspannung erhöhen oder Dichtlippe/O-Ring vorsehen, um Späne- und KSS-Eintritt zu verhindern.",
-            joint_gap_um, gap_leakage_ml_min
+            "BLOCKIERT (kompressibles Regime, Ma = {:.2}, P_abs/P_atm = {:.2}): Inkompressible Rohrformel und OpenFOAM simpleFoam/incompressibleFluid sind physikalisch ungültig. Druckluft-/Hochdruck-Gasströmungen erfordern einen kompressiblen Solver (nicht implementiert) oder ein flüssiges inkompressibles Kühlmittel bei Ma < 0,30.",
+            model_validity.mach_number, model_validity.pressure_ratio
         ));
-    }
-    if jet_velocity_m_s < 15.0 {
-        recommendations_de.push(format!(
-            "Strahlgeschwindigkeit ({jet_velocity_m_s:.1} m/s) unter Zielwert ≥ 15 m/s: KSS-Versorgungsdruck erhöhen oder Düsen-/Spülbohrungsdurchmesser reduzieren."
-        ));
-    } else if jet_velocity_m_s < 30.0 {
-        recommendations_de.push(format!(
-            "Strahlgeschwindigkeit ({jet_velocity_m_s:.1} m/s) gut; für schwere Langspan-Abfuhr (≥ 30 m/s) KSS-Druck auf ≥ 40 bar anheben."
-        ));
-    }
-    if total_flow_l_min < 15.0 {
-        recommendations_de.push(format!(
-            "Gesamtvolumenstrom ({total_flow_l_min:.1} l/min) gering: zusätzliche Spülkanäle (z. B. 6× Ø5 mm) am Umfang anordnen."
-        ));
-    }
-    if windage_power_loss_w > 500.0 {
-        recommendations_de.push(format!(
-            "Hohe aerodynamische Ventilationsverluste ({windage_power_loss_w:.0} W / {windage_torque_nm:.2} Nm bei {spindle_rpm:.0} rpm): Außenkontur glätten und Schraubenköpfe bündig versenken."
-        ));
-    }
-    if recommendations_de.is_empty() {
-        recommendations_de.push(format!(
-            "KSS-Auslegung optimal: {jet_velocity_m_s:.1} m/s Strahlgeschwindigkeit, {total_flow_l_min:.1} l/min Durchfluss und dichter Fügespalt ({gap_leakage_ml_min:.1} ml/min)."
-        ));
+    } else if no_active_passages {
+        recommendations_de.push(
+            "NICHT VERIFIZIERT (no_confirmed_coolant_passages): Keine bestätigten KSS-Spülkanäle am Bauteil erkannt. Schrauben-/Befestigungsbohrungen werden nicht automatisch als KSS-Kanäle gewertet — bitte explizites KSS-Feature erstellen oder reale Durchgangsbohrung explizit an der Live-Geometrie bestätigen."
+                .to_string(),
+        );
+    } else {
+        if chip_ingress_risk {
+            recommendations_de.push(format!(
+                "Spaltklaffen ({:.1} µm → {:.1} ml/min Leckage, kubisches h³-Gesetz): Flansch-Schraubenvorspannung erhöhen oder Dichtlippe/O-Ring vorsehen, um Späne- und KSS-Eintritt zu verhindern.",
+                joint_gap_um, gap_leakage_ml_min
+            ));
+        }
+        if jet_velocity_m_s < 15.0 {
+            recommendations_de.push(format!(
+                "Strahlgeschwindigkeit ({jet_velocity_m_s:.1} m/s) unter Zielwert ≥ 15 m/s: KSS-Versorgungsdruck erhöhen oder Düsen-/Spülbohrungsdurchmesser reduzieren."
+            ));
+        } else if jet_velocity_m_s < 30.0 {
+            recommendations_de.push(format!(
+                "Strahlgeschwindigkeit ({jet_velocity_m_s:.1} m/s) gut; für schwere Langspan-Abfuhr (≥ 30 m/s) KSS-Druck auf ≥ 40 bar anheben."
+            ));
+        }
+        if total_flow_l_min < 15.0 {
+            recommendations_de.push(format!(
+                "Gesamtvolumenstrom ({total_flow_l_min:.1} l/min) gering: zusätzliche Spülkanäle (z. B. 6× Ø5 mm) am Umfang anordnen."
+            ));
+        }
+        if windage_power_loss_w > 500.0 {
+            recommendations_de.push(format!(
+                "Hohe aerodynamische Ventilationsverluste ({windage_power_loss_w:.0} W / {windage_torque_nm:.2} Nm bei {spindle_rpm:.0} rpm): Außenkontur glätten und Schraubenköpfe bündig versenken."
+            ));
+        }
+        if recommendations_de.is_empty() {
+            recommendations_de.push(format!(
+                "1D-Screening-Schätzung (kein 3D-CFD-Nachweis): {jet_velocity_m_s:.1} m/s Strahlgeschwindigkeit, {total_flow_l_min:.1} l/min Durchfluss und dichter Fügespalt ({gap_leakage_ml_min:.1} ml/min)."
+            ));
+        }
     }
 
-    let verdict_de = if chip_ingress_risk {
+    let verdict_de = if !model_validity.incompressible_model_valid {
         format!(
-            "KRITISCH (Score {chip_evacuation_score:.0}/100): Späne-/KSS-Eintrittsrisiko am Fügespalt ({:.1} µm, {gap_leakage_ml_min:.1} ml/min).",
+            "UNGÜLTIG / BLOCKIERT (Score 0/100): Inkompressibles Modell im kompressiblen Regime ungültig (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2}) — kein Case-Export und kein Solver-Start.",
+            model_validity.mach_number,
+            model_validity.max_incompressible_mach,
+            model_validity.pressure_ratio
+        )
+    } else if vcfg.passage_provenance == CoolantPassageProvenance::StaleGeometryBinding {
+        "UNGÜLTIG / BLOCKIERT (Score 0/100): Veraltete Geometriebindung (B-Rep SHA-256 stimmt nicht mit dem aktuellen Bauteil überein).".to_string()
+    } else if no_active_passages {
+        "NICHT VERIFIZIERT (Score 0/100): Keine bestätigten KSS-Spülkanäle (no_confirmed_coolant_passages) — kein Case-Export und keine Solver-Freigabe.".to_string()
+    } else if chip_ingress_risk {
+        format!(
+            "KRITISCH / 1D-SCREENING (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): Späne-/KSS-Eintrittsrisiko am Fügespalt ({:.1} µm, {gap_leakage_ml_min:.1} ml/min).",
             joint_gap_um
         )
     } else if chip_evacuation_score >= 80.0 {
         format!(
-            "EXZELLENT (Score {chip_evacuation_score:.0}/100): Sichere Spanabfuhr ({jet_velocity_m_s:.1} m/s) bei dichtem Flansch ({gap_leakage_ml_min:.1} ml/min) und {windage_power_loss_w:.0} W Windage."
+            "1D-SCREENING AUSREICHEND (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): {jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min, dichter Flansch ({gap_leakage_ml_min:.1} ml/min), {windage_power_loss_w:.0} W Windage."
         )
     } else if chip_evacuation_score >= 55.0 {
         format!(
-            "GUT (Score {chip_evacuation_score:.0}/100): Ausreichende Spülwirkung ({jet_velocity_m_s:.1} m/s), Optimierungspotenzial vorhanden."
+            "1D-SCREENING GRENZWERTIG (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): {jet_velocity_m_s:.1} m/s, Optimierungspotenzial vorhanden."
         )
     } else {
         format!(
-            "UNZUREICHEND (Score {chip_evacuation_score:.0}/100): Spülleistung zu niedrig ({jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min)."
+            "1D-SCREENING UNZUREICHEND (Score {chip_evacuation_score:.0}/100, kein 3D-CFD-Nachweis): Spülleistung zu niedrig ({jet_velocity_m_s:.1} m/s, {total_flow_l_min:.1} l/min)."
         )
     };
 
@@ -896,6 +2038,14 @@ fn compute_kss_windage_from_validated(
         chip_evacuation_score,
         used_fallback_defaults,
         input_warnings,
+        overall_verdict,
+        flushing_verdict,
+        estimation,
+        model_validity,
+        case_suitability,
+        solver_outcome: OpenFoamSolverOutcome::NotRun,
+        discovered_candidates: vcfg.discovered_candidates.clone(),
+        confirmed_passages: vcfg.confirmed_passages.clone(),
         verdict_de,
         recommendations_de,
     }
@@ -944,25 +2094,347 @@ pub struct OpenFoamExportReport {
     /// Whether an active MRF cellZone (`rotorZone`) is enabled in `constant/MRFProperties`.
     #[serde(default)]
     pub mrf_zone_generated: bool,
+    /// Unmistakable top-level verdict (always `NotVerified` for an offline case export — NOT a 3D CFD proof!).
+    #[serde(default)]
+    pub overall_verdict: OpenFoamOverallVerdict,
+    /// Layer 1: Explicitly scoped 1D analytical hydraulic screening estimate metadata.
+    #[serde(default)]
+    pub estimation: OpenFoamAnalyticalEstimation,
+    /// Layer 2: Physical validity of the incompressible OpenFOAM model.
+    #[serde(default)]
+    pub model_validity: OpenFoamModelValidity,
+    /// Layer 3: Verified case suitability & live B-Rep SHA-256 geometry binding.
+    #[serde(default)]
+    pub case_suitability: OpenFoamCaseSuitability,
+    /// Layer 4: Solver lifecycle outcome (always `NotRun` for `export_openfoam_case`).
+    #[serde(default)]
+    pub solver_outcome: OpenFoamSolverOutcome,
+    /// Path to `hainbuch_case_manifest.json` written inside the validated case directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_manifest_path: Option<String>,
     pub quick_analysis: OpenFoamQuickResult,
 }
 
-/// Exports a syntactically valid, solver-ready OpenFOAM (`v2312` / `OpenFOAM-11`) steady-state
+/// Machine-readable manifest written inside validated exported OpenFOAM case directories so
+/// `run_openfoam_case*` can enforce pre-launch model & suitability checks before invoking a solver.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenFoamCaseManifest {
+    pub part_name: String,
+    pub case_name: String,
+    pub fluid_name: String,
+    pub estimation: OpenFoamAnalyticalEstimation,
+    pub model_validity: OpenFoamModelValidity,
+    pub case_suitability: OpenFoamCaseSuitability,
+    pub confirmed_passages: Vec<CoolantPassageCandidate>,
+}
+
+/// Evaluates all 4 integrity layers (`estimation`, `model_validity`, `case_suitability`,
+/// `solver_outcome = NotRun`) against a live `PartDocument` B-Rep IN MEMORY — writing **0 files**
+/// and invoking **0 solvers**.
+///
+/// Enforces:
+/// - No phantom coolant passages and no silent promotion of mounting/bolt holes.
+/// - Live verification of `expected_geometry_brep_sha256` against the rebuilt solid (stale -> fail closed!).
+/// - Live verification of every user-confirmed passage binding (`face_id`, `tnp_face_key`,
+///   `feature_id`, diameter, length) against discovered internal cylindrical bores.
+/// - Low-Mach incompressible regime check (`Ma < 0.30` and for gases `P_abs/P_atm <= 1.07`).
+pub fn evaluate_openfoam_for_part(
+    doc: &PartDocument,
+    build: Option<&RebuildOutput>,
+    cfg: &OpenFoamConfig,
+) -> Result<OpenFoamQuickResult, CoreError> {
+    let (quick, _) = evaluate_openfoam_for_part_internal(doc, build, cfg)?;
+    Ok(quick)
+}
+
+fn evaluate_openfoam_for_part_internal(
+    doc: &PartDocument,
+    build: Option<&RebuildOutput>,
+    cfg: &OpenFoamConfig,
+) -> Result<(OpenFoamQuickResult, Option<RebuildOutput>), CoreError> {
+    let mut owned_build: Option<RebuildOutput> = None;
+    let out: &RebuildOutput = match build {
+        Some(b) => b,
+        None => {
+            owned_build = Some(doc.rebuild(0.3));
+            owned_build.as_ref().ok_or_else(|| {
+                CoreError::InvalidDocument("Interner Rebuild-Zustand fehlt.".into())
+            })?
+        }
+    };
+
+    let solid = out.solid.as_ref().ok_or_else(|| {
+        CoreError::InvalidDocument(
+            "OpenFOAM-Prüfung fehlgeschlagen: Bauteil erzeugt keinen gültigen B-Rep-Festkörper."
+                .into(),
+        )
+    })?;
+    let live_sha = solid.canonical_brep_sha256().map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "Kanonischer B-Rep-SHA-256 konnte nicht berechnet werden: {e}"
+        ))
+    })?;
+
+    let (mut live_candidates, _) = discover_coolant_passage_candidates(doc, Some(out));
+
+    let mut live_blocking: Vec<String> = Vec::new();
+    let mut stale_geometry = false;
+
+    if let Some(ref expected_sha) = cfg.expected_geometry_brep_sha256 {
+        if expected_sha != &live_sha {
+            stale_geometry = true;
+            live_blocking.push(format!(
+                "stale_geometry_brep_sha256_mismatch: expected {expected_sha}, live B-Rep is {live_sha}"
+            ));
+        }
+    } else {
+        live_blocking.push(
+            "missing_geometry_brep_sha256: config is not bound to live canonical B-Rep SHA-256"
+                .to_string(),
+        );
+    }
+
+    let has_user_bindings =
+        !cfg.confirmed_passage_bindings.is_empty() || !cfg.confirmed_passage_face_ids.is_empty();
+    let mut verified_confirmed: Vec<CoolantPassageCandidate> = Vec::new();
+    let mut seen_primary_fids: Vec<u32> = Vec::new();
+
+    if has_user_bindings {
+        for binding in &cfg.confirmed_passage_bindings {
+            let Some(cand) = live_candidates.iter_mut().find(|c| {
+                c.face_id == binding.face_id || c.all_face_ids.contains(&binding.face_id)
+            }) else {
+                stale_geometry = true;
+                live_blocking.push(format!(
+                    "stale_confirmed_passage_binding: face_id={} not found among live internal bores",
+                    binding.face_id
+                ));
+                continue;
+            };
+            if let Some(ref exp_tnp) = binding.tnp_face_key {
+                let tnp_ok = cand.tnp_face_key.as_ref() == Some(exp_tnp)
+                    || out
+                        .tnp_registry
+                        .key_to_face_ids
+                        .get(exp_tnp)
+                        .is_some_and(|fids| fids.iter().any(|f| cand.all_face_ids.contains(f)));
+                if !tnp_ok {
+                    stale_geometry = true;
+                    live_blocking.push(format!(
+                        "stale_confirmed_passage_tnp_key: TNP key {exp_tnp} no longer resolves to live bore face_id={}",
+                        cand.face_id
+                    ));
+                    continue;
+                }
+            }
+            if let Some(exp_feat_id) = binding.feature_id {
+                if cand.feature_id != Some(exp_feat_id) {
+                    stale_geometry = true;
+                    live_blocking.push(format!(
+                        "stale_confirmed_passage_feature_id: expected feature #{exp_feat_id}, live bore has {:?}",
+                        cand.feature_id
+                    ));
+                    continue;
+                }
+            }
+            if let Some(exp_dia) = binding.expected_diameter_mm {
+                if !exp_dia.is_finite() || (cand.diameter_mm - exp_dia).abs() > 0.15 {
+                    stale_geometry = true;
+                    live_blocking.push(format!(
+                        "confirmed_passage_diameter_mismatch: expected Ø{exp_dia:.2} mm, live bore is Ø{:.2} mm",
+                        cand.diameter_mm
+                    ));
+                    continue;
+                }
+            }
+            if let Some(exp_len) = binding.expected_length_mm {
+                if !exp_len.is_finite() || (cand.length_mm - exp_len).abs() > 0.25 {
+                    stale_geometry = true;
+                    live_blocking.push(format!(
+                        "confirmed_passage_length_mismatch: expected L={exp_len:.2} mm, live bore is L={:.2} mm",
+                        cand.length_mm
+                    ));
+                    continue;
+                }
+            }
+            cand.role = CoolantPassageRole::UserConfirmedGeometryBound;
+            if !seen_primary_fids.contains(&cand.face_id) {
+                seen_primary_fids.push(cand.face_id);
+                verified_confirmed.push(cand.clone());
+            }
+        }
+
+        for &fid in &cfg.confirmed_passage_face_ids {
+            let Some(cand) = live_candidates
+                .iter_mut()
+                .find(|c| c.face_id == fid || c.all_face_ids.contains(&fid))
+            else {
+                stale_geometry = true;
+                live_blocking.push(format!(
+                    "stale_confirmed_passage_face_id: face_id={fid} not found among live internal bores"
+                ));
+                continue;
+            };
+            cand.role = CoolantPassageRole::UserConfirmedGeometryBound;
+            if !seen_primary_fids.contains(&cand.face_id) {
+                seen_primary_fids.push(cand.face_id);
+                verified_confirmed.push(cand.clone());
+            }
+        }
+    } else if cfg.passage_provenance == CoolantPassageProvenance::UnboundManualPreset {
+        live_blocking.push(
+            "unbound_manual_preset: manual/default OpenFOAM preset is not bound to confirmed live part coolant geometry"
+                .to_string(),
+        );
+    } else {
+        for cand in &live_candidates {
+            if cand.role == CoolantPassageRole::ExplicitKssFeature {
+                verified_confirmed.push(cand.clone());
+            }
+        }
+        if verified_confirmed.is_empty() {
+            live_blocking.push(
+                "no_confirmed_coolant_passages: zero explicit KSS features and zero user-confirmed geometry-bound passages on live part"
+                    .to_string(),
+            );
+        }
+    }
+
+    if cfg.flush_bore_count == 0 {
+        live_blocking.push("no_confirmed_coolant_passages: flush_bore_count is 0".to_string());
+    } else if !verified_confirmed.is_empty() {
+        let live_count = verified_confirmed.len() as u32;
+        if cfg.flush_bore_count != live_count {
+            stale_geometry = true;
+            live_blocking.push(format!(
+                "confirmed_passage_count_mismatch: config specifies {} bores, live verified geometry has {live_count}",
+                cfg.flush_bore_count
+            ));
+        } else {
+            let live_mean_dia = verified_confirmed
+                .iter()
+                .map(|c| c.diameter_mm)
+                .sum::<f64>()
+                / (live_count as f64);
+            let live_mean_len =
+                verified_confirmed.iter().map(|c| c.length_mm).sum::<f64>() / (live_count as f64);
+            if (cfg.flush_bore_dia_mm - live_mean_dia).abs() > 0.25 {
+                stale_geometry = true;
+                live_blocking.push(format!(
+                    "confirmed_passage_diameter_drift: config Ø{:.2} mm vs live geometry Ø{live_mean_dia:.2} mm",
+                    cfg.flush_bore_dia_mm
+                ));
+            }
+            if (cfg.flush_bore_length_mm - live_mean_len).abs() > 0.5 {
+                stale_geometry = true;
+                live_blocking.push(format!(
+                    "confirmed_passage_length_drift: config L={:.2} mm vs live geometry L={live_mean_len:.2} mm",
+                    cfg.flush_bore_length_mm
+                ));
+            }
+        }
+    }
+
+    let effective_provenance = if stale_geometry {
+        CoolantPassageProvenance::StaleGeometryBinding
+    } else if cfg.passage_provenance == CoolantPassageProvenance::UnboundManualPreset
+        && !has_user_bindings
+    {
+        CoolantPassageProvenance::UnboundManualPreset
+    } else if verified_confirmed.is_empty() || cfg.flush_bore_count == 0 {
+        CoolantPassageProvenance::NoneConfirmed
+    } else if has_user_bindings {
+        CoolantPassageProvenance::UserConfirmedGeometryBound
+    } else {
+        CoolantPassageProvenance::ExplicitKssFeature
+    };
+
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.passage_provenance = effective_provenance;
+    effective_cfg.discovered_candidates = live_candidates;
+    effective_cfg.confirmed_passages = if effective_provenance.is_geometry_confirmed() {
+        verified_confirmed.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut quick =
+        compute_kss_windage_analysis_strict(&effective_cfg).map_err(CoreError::InvalidDocument)?;
+
+    for reason in &live_blocking {
+        if !quick.case_suitability.blocking_reasons.contains(reason) {
+            quick.case_suitability.blocking_reasons.push(reason.clone());
+        }
+    }
+    quick.case_suitability.expected_geometry_brep_sha256 =
+        cfg.expected_geometry_brep_sha256.clone();
+    quick.case_suitability.live_geometry_brep_sha256 = Some(live_sha);
+    quick.case_suitability.passage_provenance = effective_provenance;
+    quick.case_suitability.confirmed_passage_count = if effective_provenance.is_geometry_confirmed()
+    {
+        verified_confirmed.len() as u32
+    } else {
+        0
+    };
+    quick.case_suitability.geometry_binding_verified = !stale_geometry
+        && cfg.expected_geometry_brep_sha256.is_some()
+        && effective_provenance.is_geometry_confirmed()
+        && !verified_confirmed.is_empty()
+        && live_blocking.is_empty();
+    quick.case_suitability.case_export_allowed = quick.case_suitability.blocking_reasons.is_empty()
+        && quick.model_validity.incompressible_model_valid
+        && quick.case_suitability.geometry_binding_verified;
+    quick.case_suitability.solver_launch_allowed = quick.case_suitability.case_export_allowed;
+
+    if stale_geometry {
+        quick.overall_verdict = OpenFoamOverallVerdict::Fail;
+        quick.flushing_verdict = FlushingVerdict::NotVerified;
+        quick.estimation.estimate_valid = false;
+        quick.estimation.flushing_verdict = FlushingVerdict::NotVerified;
+        quick.chip_evacuation_score = 0.0;
+        quick.jet_velocity_m_s = 0.0;
+        quick.total_flow_l_min = 0.0;
+        quick.conservation_passed = false;
+    }
+
+    Ok((quick, owned_build))
+}
+
+/// Exports a syntactically valid, incompressible OpenFOAM (`v2312` / `OpenFOAM-11`) steady-state
 /// rotating-chuck CFD case tree with binary STL surface geometry extracted from `doc`.
+///
+/// **Fail-closed guarantee:** Validates confirmed live-geometry passages, canonical B-Rep SHA-256
+/// binding, and low-Mach incompressible model validity **BEFORE** creating ANY directory or
+/// writing ANY file (`0/U`, `Allrun`, STL, `system/*`). Invalid/unconfirmed/compressible/stale
+/// cases write **0 files** and leave any pre-existing directory/sentinel 100% untouched.
 pub fn export_openfoam_case(
     doc: &PartDocument,
     cfg: &OpenFoamConfig,
     case_dir: &Path,
 ) -> Result<OpenFoamExportReport, CoreError> {
-    let working_doc = if cfg.auto_defeature {
-        let (def, _rep) = defeature_for_simulation(doc, &DefeatureConfig::default(), false);
-        def
-    } else {
-        doc.clone()
-    };
+    // 1. Validate live part geometry binding, confirmed passages & incompressible model validity
+    //    STRICTLY BEFORE touching the filesystem!
+    let (quick_analysis, live_build_opt) = evaluate_openfoam_for_part_internal(doc, None, cfg)?;
 
-    let rebuild = working_doc.rebuild(0.3);
-    let solid = rebuild.solid.as_ref().ok_or_else(|| {
+    if !quick_analysis.case_suitability.case_export_allowed
+        || !quick_analysis.model_validity.incompressible_model_valid
+    {
+        return Err(CoreError::InvalidDocument(format!(
+            "OpenFOAM-Case-Export blockiert (0 Dateien geschrieben): {}",
+            quick_analysis.case_suitability.blocking_reasons.join("; ")
+        )));
+    }
+
+    // 2. Only AFTER all fail-closed checks pass, prepare STL geometry (optionally defeatured).
+    let export_rebuild = if cfg.auto_defeature {
+        let (def, _rep) = defeature_for_simulation(doc, &DefeatureConfig::default(), false);
+        def.rebuild(0.3)
+    } else if let Some(b) = live_build_opt {
+        b
+    } else {
+        doc.rebuild(0.3)
+    };
+    let solid = export_rebuild.solid.as_ref().ok_or_else(|| {
         CoreError::InvalidDocument(
             "OpenFOAM-Export fehlgeschlagen: Bauteil erzeugt keinen gültigen B-Rep-Festkörper."
                 .into(),
@@ -982,11 +2454,6 @@ pub fn export_openfoam_case(
             s
         }
     };
-
-    // Validate config strictly BEFORE creating directories or exporting STL files so invalid
-    // configs never leave partial case artifacts on disk.
-    let quick_analysis =
-        compute_kss_windage_analysis_strict(cfg).map_err(CoreError::InvalidDocument)?;
 
     let dir_0 = case_dir.join("0");
     let dir_const = case_dir.join("constant");
@@ -1803,7 +3270,9 @@ surfaceFeatureExtract
 snappyHexMesh -overwrite
 checkMesh
 
-if command -v simpleFoam >/dev/null 2>&1; then
+if [ -n "${HAINBUCH_OPENFOAM_SOLVER_BIN:-}" ] && [ -x "${HAINBUCH_OPENFOAM_SOLVER_BIN}" ]; then
+    "${HAINBUCH_OPENFOAM_SOLVER_BIN}"
+elif command -v simpleFoam >/dev/null 2>&1; then
     simpleFoam
 elif command -v foamRun >/dev/null 2>&1; then
     foamRun -solver incompressibleFluid
@@ -1824,14 +3293,32 @@ fi
     #[cfg(not(unix))]
     let _ = allrun_path;
 
+    let manifest = OpenFoamCaseManifest {
+        part_name: doc.name.clone(),
+        case_name: safe_name,
+        fluid_name: quick_analysis.fluid_name.clone(),
+        estimation: quick_analysis.estimation.clone(),
+        model_validity: quick_analysis.model_validity.clone(),
+        case_suitability: quick_analysis.case_suitability.clone(),
+        confirmed_passages: quick_analysis.confirmed_passages.clone(),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    let manifest_path = write_case_file(OPENFOAM_CASE_MANIFEST_FILENAME, manifest_json)?;
+
     Ok(OpenFoamExportReport {
         case_dir: case_dir.to_string_lossy().to_string(),
         stl_path: stl_path.to_string_lossy().to_string(),
         files_written,
         stl_triangle_count,
         omega_rad_s,
-        domain_scope: "external_rotating_wall (chuckWall rotatingWallVelocity in SI meters; internal KSS flushing & annular gap leakage evaluated analytically)".to_string(),
+        domain_scope: "external_rotating_wall (offline incompressible OpenFOAM case draft; 1D analytical KSS screening estimate only — NOT a converged 3D CFD proof)".to_string(),
         mrf_zone_generated: false,
+        overall_verdict: OpenFoamOverallVerdict::NotVerified,
+        estimation: quick_analysis.estimation.clone(),
+        model_validity: quick_analysis.model_validity.clone(),
+        case_suitability: quick_analysis.case_suitability.clone(),
+        solver_outcome: OpenFoamSolverOutcome::NotRun,
+        case_manifest_path: Some(manifest_path.to_string_lossy().to_string()),
         quick_analysis,
     })
 }
@@ -1840,29 +3327,29 @@ fi
 // 5. OpenFOAM Binary Discovery & Live Case Solver Runner
 // ============================================================================
 
+fn is_executable_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Locates an installed OpenFOAM incompressible solver (`simpleFoam` or `foamRun`) via
 /// `HAINBUCH_OPENFOAM_BIN`, `PATH`, `/opt/openfoam*`, and `/usr/lib/openfoam`.
 pub fn find_openfoam_binary() -> Option<PathBuf> {
-    let is_exec_file = |p: &Path| -> bool {
-        if !p.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(p)
-                .map(|m| (m.permissions().mode() & 0o111) != 0)
-                .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
-
     if let Some(env_bin) = std::env::var_os("HAINBUCH_OPENFOAM_BIN") {
         let p = PathBuf::from(env_bin);
-        if is_exec_file(&p) {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -1872,7 +3359,7 @@ pub fn find_openfoam_binary() -> Option<PathBuf> {
     let scan_bin_dir = |dir: &Path| -> Option<PathBuf> {
         for name in SOLVER_NAMES {
             let p = dir.join(name);
-            if is_exec_file(&p) {
+            if is_executable_file(&p) {
                 return Some(p);
             }
         }
@@ -2005,6 +3492,39 @@ pub struct OpenFoamSolveResult {
     pub drag_torque_nm: Option<f64>,
     pub stdout_tail: String,
     pub stderr_tail: String,
+    /// Unmistakable top-level verdict (`Pass` ONLY on converged + verified-continuity real 3D solve).
+    #[serde(default)]
+    pub overall_verdict: OpenFoamOverallVerdict,
+    /// Layer 1: 1D analytical screening metadata (populated from case manifest when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimation: Option<OpenFoamAnalyticalEstimation>,
+    /// Layer 2: Incompressible physical model validity (populated from case manifest when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_validity: Option<OpenFoamModelValidity>,
+    /// Layer 3: Case export & solver launch suitability (populated from case manifest when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_suitability: Option<OpenFoamCaseSuitability>,
+    /// Layer 4: Solver execution lifecycle outcome.
+    #[serde(default)]
+    pub solver_outcome: OpenFoamSolverOutcome,
+}
+
+/// Complete 4-layer end-to-end OpenFOAM workflow report returned by [`run_openfoam_workflow_for_part`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenFoamWorkflowReport {
+    pub overall_verdict: OpenFoamOverallVerdict,
+    pub estimation: OpenFoamAnalyticalEstimation,
+    pub model_validity: OpenFoamModelValidity,
+    pub case_suitability: OpenFoamCaseSuitability,
+    pub solver_outcome: OpenFoamSolverOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_analysis: Option<OpenFoamQuickResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_report: Option<OpenFoamExportReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_result: Option<OpenFoamSolveResult>,
+    pub files_written_count: usize,
+    pub summary: String,
 }
 
 /// Runs `Allrun` inside `case_dir` with a bounded wall-clock timeout if an OpenFOAM binary is
@@ -2013,7 +3533,7 @@ pub fn run_openfoam_case(
     case_dir: &Path,
     timeout_secs: u64,
 ) -> Result<OpenFoamSolveResult, CoreError> {
-    run_openfoam_case_with_context(case_dir, timeout_secs, &crate::job::JobContext::new())
+    run_openfoam_case_with_solver_bin(case_dir, timeout_secs, &crate::job::JobContext::new(), None)
 }
 
 /// Runs `Allrun` inside `case_dir` with cooperative [`crate::job::JobContext`] cancellation and
@@ -2022,6 +3542,22 @@ pub fn run_openfoam_case_with_context(
     case_dir: &Path,
     timeout_secs: u64,
     ctx: &crate::job::JobContext,
+) -> Result<OpenFoamSolveResult, CoreError> {
+    run_openfoam_case_with_solver_bin(case_dir, timeout_secs, ctx, None)
+}
+
+/// Runs `Allrun` inside `case_dir` with cooperative [`crate::job::JobContext`] cancellation and
+/// an optional explicit `solver_bin_override` (ZERO global `std::env::set_var` mutation — safe for
+/// concurrent/offline tests and custom solver binary paths).
+///
+/// If `hainbuch_case_manifest.json` is present inside `case_dir`, enforces
+/// `case_suitability.solver_launch_allowed && model_validity.incompressible_model_valid` BEFORE
+/// spawning any subprocess.
+pub fn run_openfoam_case_with_solver_bin(
+    case_dir: &Path,
+    timeout_secs: u64,
+    ctx: &crate::job::JobContext,
+    solver_bin_override: Option<&Path>,
 ) -> Result<OpenFoamSolveResult, CoreError> {
     if let Err(je) = ctx.check() {
         return Err(CoreError::InvalidDocument(format!("OpenFOAM {je}")));
@@ -2040,12 +3576,47 @@ pub fn run_openfoam_case_with_context(
         )));
     }
 
-    let solver_bin = find_openfoam_binary().ok_or_else(|| {
-        CoreError::InvalidDocument(
-            "OpenFOAM-Solver (simpleFoam / foamRun) nicht gefunden. Bitte OpenFOAM (z. B. OpenFOAM v2312, Linux-Paket oder Docker-Image `opencfd/openfoam-default`) installieren oder `HAINBUCH_OPENFOAM_BIN` setzen."
-                .into(),
-        )
-    })?;
+    // Fail-closed pre-launch gate on exported case manifest (if present) BEFORE invoking any binary.
+    let manifest_path = case_dir.join(OPENFOAM_CASE_MANIFEST_FILENAME);
+    let manifest: Option<OpenFoamCaseManifest> = if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path)?;
+        let parsed: OpenFoamCaseManifest = serde_json::from_str(&raw).map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "OpenFOAM-Case-Manifest beschädigt ({}): {e}",
+                manifest_path.display()
+            ))
+        })?;
+        if !parsed.case_suitability.solver_launch_allowed
+            || !parsed.model_validity.incompressible_model_valid
+        {
+            return Err(CoreError::InvalidDocument(format!(
+                "OpenFOAM-Solver-Start blockiert (Manifest ungültig): {}",
+                parsed.case_suitability.blocking_reasons.join("; ")
+            )));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let solver_bin = match solver_bin_override {
+        Some(p) => {
+            if is_executable_file(p) {
+                p.to_path_buf()
+            } else {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Angegebenes OpenFOAM-Solver-Binary nicht ausführbar oder nicht gefunden: {}",
+                    p.display()
+                )));
+            }
+        }
+        None => find_openfoam_binary().ok_or_else(|| {
+            CoreError::InvalidDocument(
+                "OpenFOAM-Solver (simpleFoam / foamRun) nicht gefunden. Bitte OpenFOAM (z. B. OpenFOAM v2312, Linux-Paket oder Docker-Image `opencfd/openfoam-default`) installieren oder `HAINBUCH_OPENFOAM_BIN` setzen."
+                    .into(),
+            )
+        })?,
+    };
 
     let t0 = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 7200));
@@ -2054,6 +3625,7 @@ pub fn run_openfoam_case_with_context(
     let mut cmd = Command::new("bash");
     cmd.arg("./Allrun")
         .current_dir(case_dir)
+        .env("HAINBUCH_OPENFOAM_SOLVER_BIN", &solver_bin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -2166,6 +3738,24 @@ pub fn run_openfoam_case_with_context(
     };
     let drag_torque_nm = parse_latest_drag_torque_y(&case_dir.join("postProcessing/forces"));
 
+    let solver_outcome = if log_analysis.completed {
+        OpenFoamSolverOutcome::Completed
+    } else {
+        OpenFoamSolverOutcome::Failed
+    };
+    let manifest_ok = manifest.as_ref().is_none_or(|m| {
+        m.model_validity.incompressible_model_valid && m.case_suitability.solver_launch_allowed
+    });
+    let overall_verdict = match log_analysis.status {
+        OpenFoamConvergenceStatus::Converged
+            if log_analysis.converged && log_analysis.continuity_ok && manifest_ok =>
+        {
+            OpenFoamOverallVerdict::Pass
+        }
+        OpenFoamConvergenceStatus::NotVerified => OpenFoamOverallVerdict::NotVerified,
+        _ => OpenFoamOverallVerdict::Fail,
+    };
+
     Ok(OpenFoamSolveResult {
         solver_binary: solver_bin.to_string_lossy().to_string(),
         exit_code,
@@ -2184,7 +3774,166 @@ pub fn run_openfoam_case_with_context(
         drag_torque_nm,
         stdout_tail: tail_lines(&stdout_str, 40),
         stderr_tail: tail_lines(&stderr_str, 40),
+        overall_verdict,
+        estimation: manifest.as_ref().map(|m| m.estimation.clone()),
+        model_validity: manifest.as_ref().map(|m| m.model_validity.clone()),
+        case_suitability: manifest.as_ref().map(|m| m.case_suitability.clone()),
+        solver_outcome,
     })
+}
+
+/// End-to-end fail-closed OpenFOAM workflow for a live `PartDocument`:
+/// 1. Validates confirmed passages, live canonical B-Rep SHA-256, and incompressible model validity
+///    in memory **BEFORE** creating any directory/file or checking/invoking any solver binary.
+/// 2. If invalid/unconfirmed/compressible/stale: writes **0 files**, invokes solver **0 times**,
+///    and returns `solver_outcome = BlockedBeforeExport`.
+/// 3. If valid and no solver binary is available: exports the validated offline case draft and
+///    reports `solver_outcome = SolverNotInstalled` + `overall_verdict = NotVerified` honestly
+///    (never falsely claiming the solver ran or passed!).
+/// 4. If valid and solver binary is available (or supplied via `solver_bin_override` with ZERO
+///    `std::env::set_var`): runs `Allrun` and returns full 4-layer convergence & continuity verdict.
+pub fn run_openfoam_workflow_for_part(
+    doc: &PartDocument,
+    cfg: &OpenFoamConfig,
+    case_dir: &Path,
+    timeout_secs: u64,
+    ctx: &crate::job::JobContext,
+    solver_bin_override: Option<&Path>,
+) -> OpenFoamWorkflowReport {
+    let quick = match evaluate_openfoam_for_part(doc, None, cfg) {
+        Ok(q) => q,
+        Err(e) => {
+            let msg = format!("OpenFOAM-Vorprüfung fehlgeschlagen (0 Dateien geschrieben): {e}");
+            return OpenFoamWorkflowReport {
+                overall_verdict: OpenFoamOverallVerdict::Fail,
+                estimation: OpenFoamAnalyticalEstimation::default(),
+                model_validity: OpenFoamModelValidity {
+                    status: OpenFoamModelValidityStatus::InvalidInputs,
+                    incompressible_model_valid: false,
+                    reason: msg.clone(),
+                    ..OpenFoamModelValidity::default()
+                },
+                case_suitability: OpenFoamCaseSuitability {
+                    case_export_allowed: false,
+                    solver_launch_allowed: false,
+                    blocking_reasons: vec![msg.clone()],
+                    ..OpenFoamCaseSuitability::default()
+                },
+                solver_outcome: OpenFoamSolverOutcome::BlockedBeforeExport,
+                quick_analysis: None,
+                export_report: None,
+                solve_result: None,
+                files_written_count: 0,
+                summary: msg,
+            };
+        }
+    };
+
+    // Fail closed BEFORE any filesystem creation or solver spawn!
+    if !quick.case_suitability.case_export_allowed
+        || !quick.case_suitability.solver_launch_allowed
+        || !quick.model_validity.incompressible_model_valid
+    {
+        let summary = format!(
+            "Blockiert vor Case-Export (0 Dateien geschrieben, 0 Solver-Aufrufe): {}",
+            quick.case_suitability.blocking_reasons.join("; ")
+        );
+        return OpenFoamWorkflowReport {
+            overall_verdict: quick.overall_verdict,
+            estimation: quick.estimation.clone(),
+            model_validity: quick.model_validity.clone(),
+            case_suitability: quick.case_suitability.clone(),
+            solver_outcome: OpenFoamSolverOutcome::BlockedBeforeExport,
+            quick_analysis: Some(quick),
+            export_report: None,
+            solve_result: None,
+            files_written_count: 0,
+            summary,
+        };
+    }
+
+    // Valid case: export files first, then check/run solver.
+    let export_report = match export_openfoam_case(doc, cfg, case_dir) {
+        Ok(rep) => rep,
+        Err(e) => {
+            let msg = format!("OpenFOAM-Case-Export fehlgeschlagen: {e}");
+            return OpenFoamWorkflowReport {
+                overall_verdict: OpenFoamOverallVerdict::Fail,
+                estimation: quick.estimation.clone(),
+                model_validity: quick.model_validity.clone(),
+                case_suitability: quick.case_suitability.clone(),
+                solver_outcome: OpenFoamSolverOutcome::BlockedBeforeExport,
+                quick_analysis: Some(quick),
+                export_report: None,
+                solve_result: None,
+                files_written_count: 0,
+                summary: msg,
+            };
+        }
+    };
+    let files_written_count = export_report.files_written.len();
+
+    let resolved_solver = match solver_bin_override {
+        Some(p) if is_executable_file(p) => Some(p.to_path_buf()),
+        Some(_) => None,
+        None => find_openfoam_binary(),
+    };
+
+    let Some(solver_path) = resolved_solver else {
+        return OpenFoamWorkflowReport {
+            overall_verdict: OpenFoamOverallVerdict::NotVerified,
+            estimation: export_report.estimation.clone(),
+            model_validity: export_report.model_validity.clone(),
+            case_suitability: export_report.case_suitability.clone(),
+            solver_outcome: OpenFoamSolverOutcome::SolverNotInstalled,
+            quick_analysis: Some(export_report.quick_analysis.clone()),
+            export_report: Some(export_report),
+            solve_result: None,
+            files_written_count,
+            summary: "OpenFOAM solver (simpleFoam / foamRun) not installed: solver did NOT run (NOT_VERIFIED). Validated offline case files exported as draft only — no 3D CFD proof or production approval."
+                .to_string(),
+        };
+    };
+
+    match run_openfoam_case_with_solver_bin(case_dir, timeout_secs, ctx, Some(&solver_path)) {
+        Ok(solve) => {
+            let summary = format!(
+                "OpenFOAM {:?} (exit {}, {} iters, verdict={:?}): {}",
+                solve.solver_outcome,
+                solve.exit_code,
+                solve.iterations,
+                solve.overall_verdict,
+                solve.termination_reason
+            );
+            OpenFoamWorkflowReport {
+                overall_verdict: solve.overall_verdict,
+                estimation: export_report.estimation.clone(),
+                model_validity: export_report.model_validity.clone(),
+                case_suitability: export_report.case_suitability.clone(),
+                solver_outcome: solve.solver_outcome,
+                quick_analysis: Some(export_report.quick_analysis.clone()),
+                export_report: Some(export_report),
+                solve_result: Some(solve),
+                files_written_count,
+                summary,
+            }
+        }
+        Err(e) => {
+            let summary = format!("OpenFOAM-Solver-Ausführung fehlgeschlagen: {e}");
+            OpenFoamWorkflowReport {
+                overall_verdict: OpenFoamOverallVerdict::Fail,
+                estimation: export_report.estimation.clone(),
+                model_validity: export_report.model_validity.clone(),
+                case_suitability: export_report.case_suitability.clone(),
+                solver_outcome: OpenFoamSolverOutcome::Failed,
+                quick_analysis: Some(export_report.quick_analysis.clone()),
+                export_report: Some(export_report),
+                solve_result: None,
+                files_written_count,
+                summary,
+            }
+        }
+    }
 }
 
 struct OpenFoamLogAnalysis {
@@ -3113,7 +4862,15 @@ mod tests {
         );
         let cfg = infer_openfoam_config_from_part(&thin, None);
         assert!((cfg.body_length_mm - 6.0).abs() < 0.1);
-        assert!(cfg.flush_bore_length_mm > 0.0 && cfg.flush_bore_length_mm <= 6.0);
+        assert_eq!(
+            cfg.flush_bore_count, 0,
+            "Solid thin washer with 0 holes must NOT fabricate phantom coolant channels"
+        );
+        assert_eq!(
+            cfg.passage_provenance,
+            CoolantPassageProvenance::NoneConfirmed
+        );
+        assert!(cfg.flush_bore_length_mm >= 0.0 && cfg.flush_bore_length_mm <= 6.0);
 
         // Regression: leading '-' or digits must not break OpenFOAM dict keys
         assert_eq!(sanitize_case_identifier("-10000747"), "part_10000747");

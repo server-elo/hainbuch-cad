@@ -83,6 +83,19 @@ pub struct RecognizedPocket {
     pub label_de: String,
 }
 
+/// Recognition status distinguishing analytic B-Rep evaluation from fail-closed faceted-mesh
+/// rejection (e.g. STL triangle meshes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureWorksRecognitionStatus {
+    /// Input geometry was evaluated as an analytic B-Rep solid.
+    #[default]
+    AnalyticBRepCompleted,
+    /// Input geometry is a faceted triangle mesh (e.g. STL), NOT an analytic parametric B-Rep.
+    /// Analytic hole/fillet/chamfer/pocket recognition is blocked fail-closed (`0` features).
+    FacetedMeshNotAnalyticBRep,
+}
+
 /// Complete FeatureWorks B-Rep recognition and geometry quality audit report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureWorksReport {
@@ -94,6 +107,10 @@ pub struct FeatureWorksReport {
     pub chamfers: Vec<RecognizedChamfer>,
     pub pockets: Vec<RecognizedPocket>,
     pub geometry_audit: GeometryAuditReport,
+    #[serde(default)]
+    pub recognition_status: FeatureWorksRecognitionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition_diagnostic: Option<String>,
     pub summary_de: String,
 }
 
@@ -267,15 +284,161 @@ fn sort_recognized_holes(list: &mut [RecognizedHole]) {
     });
 }
 
+/// Detects imported faceted triangle meshes (e.g. STL converted to planar triangle B-Rep faces)
+/// so analytic FeatureWorks recognition never hallucinates parametric chamfers, fillets, or holes
+/// on tessellated triangles.
+///
+/// Strict zero-false-positive criteria for analytic B-Rep solids:
+/// - Zero curved analytic surfaces (`Plane` only) AND zero circular/curved edges (`Line` only).
+/// - At least `48` faces total with `>= 32` literal 3-edge triangular faces (`>= 65%` of faces).
+/// - At least `24` adjacent triangle-to-triangle seams meeting at shallow dihedral angles
+///   (`0.5°..=35.0°`), confirming triangulated curvature approximation rather than prismatic faces.
+fn detect_faceted_triangle_mesh(
+    mesh: &RenderMesh,
+    face_by_id: &HashMap<u32, &FaceInfo>,
+    adj_faces: &HashMap<u32, Vec<u32>>,
+    face_edges: &HashMap<u32, Vec<&EdgeInfo>>,
+) -> Option<String> {
+    let total_faces = mesh.faces.len();
+    if total_faces < 48 {
+        return None;
+    }
+    let has_any_curved_face = mesh
+        .faces
+        .iter()
+        .any(|f| !f.is_planar || f.surface_type != SurfaceKind::Plane);
+    if has_any_curved_face {
+        return None;
+    }
+    let has_any_curved_edge = mesh
+        .edges
+        .iter()
+        .any(|e| e.is_circular || e.curve_type != hainbuch_kernel::CurveKind::Line);
+    if has_any_curved_edge {
+        return None;
+    }
+
+    let mut tri_face_ids: HashSet<u32> = HashSet::with_capacity(total_faces);
+    for face in &mesh.faces {
+        if face_edges.get(&face.id).map_or(0, Vec::len) == 3 {
+            tri_face_ids.insert(face.id);
+        }
+    }
+    let tri_count = tri_face_ids.len();
+    let tri_ratio = (tri_count as f64) / (total_faces as f64);
+    if tri_count < 32 || tri_ratio < 0.65 {
+        return None;
+    }
+
+    let mut shallow_tri_seams = 0usize;
+    for &fid in &tri_face_ids {
+        let Some(f) = face_by_id.get(&fid) else {
+            continue;
+        };
+        let n_a = normalize3(f32_to_f64_3(f.normal));
+        if let Some(nbs) = adj_faces.get(&fid) {
+            for &nb_id in nbs {
+                if nb_id <= fid || !tri_face_ids.contains(&nb_id) {
+                    continue;
+                }
+                let Some(nb) = face_by_id.get(&nb_id) else {
+                    continue;
+                };
+                let n_b = normalize3(f32_to_f64_3(nb.normal));
+                let ang = dot3(n_a, n_b).clamp(-1.0, 1.0).acos().to_degrees();
+                if ang.is_finite() && (0.5..=35.0).contains(&ang) {
+                    shallow_tri_seams += 1;
+                }
+            }
+        }
+    }
+    if shallow_tri_seams < 24 {
+        return None;
+    }
+
+    Some(format!(
+        "FacetedMeshNotAnalyticBRep: Geometrie besteht aus {total_faces} rein planaren Dreiecksfacetten ({tri_count} 3-Kanten-Dreiecke = {:.1}%, {shallow_tri_seams} flache Facettenwinkel <= 35°, 0 analytische Kurven-/Zylinderflaechen) — typisches tesselliertes STL-Dreiecksnetz, kein analytischer parametrischer B-Rep.",
+        tri_ratio * 100.0
+    ))
+}
+
+fn faceted_mesh_blocked_report(
+    geometry_audit: GeometryAuditReport,
+    diagnostic: String,
+) -> FeatureWorksReport {
+    let validity_de = if geometry_audit.is_valid {
+        "Gültig (wasserdichtes Facettennetz)"
+    } else {
+        "Fehler erkannt"
+    };
+    let summary_de = format!(
+        "Feature-Erkennung blockiert (FacetedMeshNotAnalyticBRep): 0 Bohrungen, 0 Gewinde, 0 Verrundungen, 0 Fasen, 0 Taschen — Dreiecksnetz (STL) ist kein analytischer parametrischer B-Rep | Geometrie: {validity_de}"
+    );
+    FeatureWorksReport {
+        holes: Vec::new(),
+        uncertain_holes: Vec::new(),
+        threads: Vec::new(),
+        fillets: Vec::new(),
+        chamfers: Vec::new(),
+        pockets: Vec::new(),
+        geometry_audit,
+        recognition_status: FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep,
+        recognition_diagnostic: Some(diagnostic),
+        summary_de,
+    }
+}
+
 /// Runs automatic B-Rep FeatureWorks recognition on `solid` and `mesh`, integrating
 /// `threads::recognize_threads_from_mesh` and `solid.validate_geometry_report()`.
+///
+/// Includes a built-in geometric faceted-mesh guard so tessellated STL meshes fail closed as
+/// [`FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep`] with `0` hallucinated features.
+/// When document [`crate::GeometrySourceProvenance`] is available, prefer
+/// [`recognize_brep_features_with_provenance`].
 pub fn recognize_brep_features(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     explicit_threads: &[DetectedThread],
 ) -> FeatureWorksReport {
+    recognize_brep_features_with_provenance(solid, mesh, explicit_threads, None)
+}
+
+/// Alias for [`recognize_brep_features_with_provenance`] for ergonomics across CLI/MCP/Desktop callers.
+pub fn recognize_features_with_provenance(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    explicit_threads: &[DetectedThread],
+    provenance: Option<&crate::GeometrySourceProvenance>,
+) -> FeatureWorksReport {
+    recognize_brep_features_with_provenance(solid, mesh, explicit_threads, provenance)
+}
+
+/// Runs automatic B-Rep FeatureWorks recognition with explicit [`crate::GeometrySourceProvenance`]
+/// awareness: immediately blocks faceted meshes (`ImportedFacetedMesh` such as STL) fail-closed
+/// with [`FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep`] and `0` recognized features,
+/// and additionally applies the geometric faceted-triangle-mesh guard when provenance is omitted.
+pub fn recognize_brep_features_with_provenance(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    explicit_threads: &[DetectedThread],
+    provenance: Option<&crate::GeometrySourceProvenance>,
+) -> FeatureWorksReport {
     let geometry_audit = solid.validate_geometry_report();
-    let threads = recognize_threads_from_mesh(mesh, explicit_threads);
+
+    if let Some(crate::GeometrySourceProvenance::ImportedFacetedMesh {
+        format,
+        triangle_face_count,
+        ..
+    }) = provenance
+    {
+        return faceted_mesh_blocked_report(
+            geometry_audit,
+            format!(
+                "FacetedMeshNotAnalyticBRep: Importiertes {} ({triangle_face_count} Dreiecksfacetten) ist ein tesselliertes Facettennetz und kein analytischer parametrischer B-Rep; analytische FeatureWorks-Erkennung blockiert.",
+                format.label()
+            ),
+        );
+    }
 
     let face_by_id: HashMap<u32, &FaceInfo> = mesh.faces.iter().map(|f| (f.id, f)).collect();
     let mut adj_faces: HashMap<u32, Vec<u32>> = HashMap::with_capacity(mesh.faces.len());
@@ -300,6 +463,14 @@ pub fn recognize_brep_features(
             }
         }
     }
+
+    if let Some(faceted_diag) =
+        detect_faceted_triangle_mesh(mesh, &face_by_id, &adj_faces, &face_edges)
+    {
+        return faceted_mesh_blocked_report(geometry_audit, faceted_diag);
+    }
+
+    let threads = recognize_threads_from_mesh(mesh, explicit_threads);
 
     // -------------------------------------------------------------------------
     // 1. Blend Fillet Recognition (Cylindrical & Toroidal small-radius blends)
@@ -695,6 +866,8 @@ pub fn recognize_brep_features(
         chamfers,
         pockets,
         geometry_audit,
+        recognition_status: FeatureWorksRecognitionStatus::AnalyticBRepCompleted,
+        recognition_diagnostic: None,
         summary_de,
     }
 }

@@ -2120,6 +2120,17 @@ pub fn ui_optimize_lab(
             &mut cols[0],
             "4. Werkstoff & Globale Parameter direkt tunen",
             |ui| {
+                if !ctrl.doc.has_verified_material() {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(
+                            "Material: UNBEKANNT / nicht zugeordnet — Auswahl unten weist Werkstoff explizit zu.",
+                        )
+                        .small()
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Werkstoff:");
                     egui::ComboBox::from_id_salt("opt_material_cb")

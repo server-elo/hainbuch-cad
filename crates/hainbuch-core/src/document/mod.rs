@@ -986,12 +986,356 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Neutral / interchange CAD file format tracked in [`GeometrySourceProvenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeutralCadFormat {
+    Step,
+    StepAp242,
+    Iges,
+    Stl,
+    Brep,
+}
+
+impl NeutralCadFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())?;
+        match ext.as_str() {
+            "step" | "stp" => Some(Self::Step),
+            "iges" | "igs" => Some(Self::Iges),
+            "stl" => Some(Self::Stl),
+            "brep" | "brp" => Some(Self::Brep),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Step => "STEP (ISO 10303-214)",
+            Self::StepAp242 => "STEP AP242 (ISO 10303-242)",
+            Self::Iges => "IGES 5.3",
+            Self::Stl => "STL (Faceted Triangle Mesh)",
+            Self::Brep => "OpenCASCADE BREP",
+        }
+    }
+}
+
+/// Authoritative provenance status of [`PartDocument::material`].
+///
+/// Backward-compatibility: legacy native `.hcad` / `.hcproj` files deserialize via
+/// `#[serde(default)]` as [`Self::NativeDocumentAuthoritative`].
+/// Neutral CAD imports (`STEP`/`IGES`/`STL`/`BREP`) without verified semantic material MUST use
+/// [`Self::UnassignedUnknown`] — NEVER silently defaulting to Steel!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialAssignmentStatus {
+    /// Material authored natively in a Hainbuch `.hcad` / `.hcproj` document.
+    #[default]
+    NativeDocumentAuthoritative,
+    /// Material explicitly assigned or confirmed by the user after import or edit.
+    ExplicitUserAssigned,
+    /// Material parsed and verified directly from standard ISO 10303-214 / AP242 Part-21 entities
+    /// (`MATERIAL_DESIGNATION`, `MASS_DENSITY_MEASURE`, etc.) inside the imported STEP file.
+    ImportedStepSemanticVerified,
+    /// Material restored from a cryptographically (`step_sha256`) and geometrically
+    /// (`volume_mm3` + `face_count`) verified `.pmi.json` sidecar bound to the exact STEP file.
+    ImportedSidecarVerified,
+    /// Imported neutral CAD file had NO verified material; `PartDocument::material` MUST NOT be
+    /// trusted for mass, inertia, balancing, FEM, or engineering release verification.
+    UnassignedUnknown,
+}
+
+impl MaterialAssignmentStatus {
+    pub const fn is_verified(self) -> bool {
+        !matches!(self, Self::UnassignedUnknown)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeDocumentAuthoritative => "native_document_authoritative",
+            Self::ExplicitUserAssigned => "explicit_user_assigned",
+            Self::ImportedStepSemanticVerified => "imported_step_semantic_verified",
+            Self::ImportedSidecarVerified => "imported_sidecar_verified",
+            Self::UnassignedUnknown => "unassigned_unknown",
+        }
+    }
+}
+
+/// Detailed provenance audit record for [`PartDocument::material`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialProvenanceRecord {
+    #[serde(default)]
+    pub status: MaterialAssignmentStatus,
+    #[serde(default)]
+    pub source_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_material_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_density_g_cm3: Option<f64>,
+    #[serde(default)]
+    pub sidecar_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_rejection_reason: Option<String>,
+}
+
+impl Default for MaterialProvenanceRecord {
+    fn default() -> Self {
+        Self {
+            status: MaterialAssignmentStatus::NativeDocumentAuthoritative,
+            source_detail: "Native Hainbuch .hcad document material".into(),
+            step_material_name: None,
+            step_density_g_cm3: None,
+            sidecar_verified: false,
+            sidecar_rejection_reason: None,
+        }
+    }
+}
+
+/// Honest geometry source provenance separating native parametric B-Rep models from imported
+/// neutral B-Rep files (STEP/IGES/BREP) and faceted triangle meshes (STL).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GeometrySourceProvenance {
+    /// Native parametric Hainbuch feature tree with exact analytic B-Rep history.
+    #[default]
+    NativeParametricBRep,
+    /// Imported neutral B-Rep (STEP, IGES, BREP): carries B-Rep geometry only, NO native
+    /// parametric feature history.
+    ImportedNeutralBRep {
+        format: NeutralCadFormat,
+        original_path: String,
+        #[serde(default)]
+        has_native_feature_history: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        format_limitations: Vec<String>,
+    },
+    /// Imported faceted triangle mesh (STL): approximate tessellation, NOT an analytic B-Rep,
+    /// NO native feature history, and blocked from analytic FeatureWorks recognition.
+    ImportedFacetedMesh {
+        format: NeutralCadFormat,
+        original_path: String,
+        triangle_face_count: usize,
+        #[serde(default)]
+        has_native_feature_history: bool,
+        #[serde(default = "default_true")]
+        is_faceted_mesh: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        format_limitations: Vec<String>,
+    },
+}
+
+impl GeometrySourceProvenance {
+    pub const fn is_faceted_mesh(&self) -> bool {
+        matches!(self, Self::ImportedFacetedMesh { .. })
+    }
+
+    pub const fn has_native_feature_history(&self) -> bool {
+        match self {
+            Self::NativeParametricBRep => true,
+            Self::ImportedNeutralBRep {
+                has_native_feature_history,
+                ..
+            }
+            | Self::ImportedFacetedMesh {
+                has_native_feature_history,
+                ..
+            } => *has_native_feature_history,
+        }
+    }
+
+    pub const fn neutral_format(&self) -> Option<NeutralCadFormat> {
+        match self {
+            Self::NativeParametricBRep => None,
+            Self::ImportedNeutralBRep { format, .. } | Self::ImportedFacetedMesh { format, .. } => {
+                Some(*format)
+            }
+        }
+    }
+}
+
+/// Structured result of [`export_step_with_semantic_material`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepExportMaterialReport {
+    pub path: String,
+    pub step_sha256: String,
+    pub caxif_gvp_injected: bool,
+    pub semantic_material_injected: bool,
+    pub material_status: MaterialAssignmentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_material: Option<MaterialKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_density_g_cm3: Option<f64>,
+}
+
+fn is_native_material_status(s: &MaterialAssignmentStatus) -> bool {
+    *s == MaterialAssignmentStatus::NativeDocumentAuthoritative
+}
+
+fn is_native_geometry_provenance(g: &GeometrySourceProvenance) -> bool {
+    *g == GeometrySourceProvenance::NativeParametricBRep
+}
+
+fn ensure_export_target_not_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Export abgelehnt: Zielpfad '{}' ist ein Symlink.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exports a STEP AP214 file with CAx-IF Geometric Validation Properties AND standard ISO 10303-214
+/// semantic material entities (`MATERIAL_DESIGNATION`, `PROPERTY_DEFINITION`,
+/// `MASS_DENSITY_MEASURE` in SI `kg/m³`) whenever `doc.has_verified_material()`.
+///
+/// - Strictly validates the target file extension (`.step` / `.stp`) BEFORE touching disk.
+/// - When `doc.material_status == MaterialAssignmentStatus::UnassignedUnknown`, exports clean
+///   geometry + CAx-IF GVP WITHOUT fabricating fake Steel material entities!
+pub fn export_step_with_semantic_material(
+    doc: &PartDocument,
+    solid: &BrepSolid,
+    path: &Path,
+) -> Result<StepExportMaterialReport, String> {
+    crate::step_validation::validate_export_format_extension("step", path)?;
+    ensure_export_target_not_symlink(path)?;
+    solid
+        .export_step(path)
+        .map_err(|e| format!("STEP-Export fehlgeschlagen: {e}"))?;
+
+    let mut step_txt = std::fs::read_to_string(path)
+        .map_err(|e| format!("Exportierte STEP-Datei konnte nicht gelesen werden: {e}"))?;
+    let mp = solid.mass_properties();
+    let mut caxif_gvp_injected = false;
+    if let Ok(with_gvp) = crate::step_validation::inject_step_validation_properties(
+        &step_txt,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+    ) {
+        step_txt = with_gvp;
+        caxif_gvp_injected = true;
+    }
+
+    let mut semantic_material_injected = false;
+    let mut exported_material = None;
+    let mut exported_density_g_cm3 = None;
+    if doc.has_verified_material() {
+        step_txt = crate::step_validation::inject_step_semantic_material(&step_txt, doc.material)?;
+        semantic_material_injected = true;
+        exported_material = Some(doc.material);
+        exported_density_g_cm3 = Some(doc.material.density_g_cm3());
+    }
+
+    ensure_export_target_not_symlink(path)?;
+    std::fs::write(path, step_txt.as_bytes()).map_err(|e| {
+        format!("STEP-Datei konnte nach Anreicherung nicht geschrieben werden: {e}")
+    })?;
+    let step_sha256 = crate::drawing::sha256_hex(step_txt.as_bytes());
+    Ok(StepExportMaterialReport {
+        path: path.display().to_string(),
+        step_sha256,
+        caxif_gvp_injected,
+        semantic_material_injected,
+        material_status: doc.material_status,
+        exported_material,
+        exported_density_g_cm3,
+    })
+}
+
+/// Shared fail-closed CAD export dispatcher that strictly validates `format` against `path`'s
+/// file extension BEFORE creating or truncating any file (`0` bytes written on mismatch!).
+pub fn export_part_cad_checked(
+    doc: &PartDocument,
+    solid: &BrepSolid,
+    format: &str,
+    path: &Path,
+    deflection_mm: Option<f64>,
+) -> Result<crate::step_validation::CanonicalExportFormat, String> {
+    let canonical = crate::step_validation::validate_export_format_extension(format, path)?;
+    ensure_export_target_not_symlink(path)?;
+    match canonical {
+        crate::step_validation::CanonicalExportFormat::Step => {
+            export_step_with_semantic_material(doc, solid, path)?;
+            Ok(canonical)
+        }
+        crate::step_validation::CanonicalExportFormat::Stl => {
+            let defl = deflection_mm
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.1)
+                .clamp(0.005, 5.0);
+            solid
+                .export_stl(path, defl)
+                .map_err(|e| format!("STL-Export fehlgeschlagen: {e}"))?;
+            Ok(canonical)
+        }
+        crate::step_validation::CanonicalExportFormat::Iges => {
+            solid
+                .export_iges(path)
+                .map_err(|e| format!("IGES-Export fehlgeschlagen: {e}"))?;
+            Ok(canonical)
+        }
+        crate::step_validation::CanonicalExportFormat::Brep => {
+            solid
+                .export_brep(path)
+                .map_err(|e| format!("BREP-Export fehlgeschlagen: {e}"))?;
+            Ok(canonical)
+        }
+        crate::step_validation::CanonicalExportFormat::Obj => {
+            if let Some(d) = deflection_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                solid
+                    .export_obj_with_deflection(path, d.clamp(0.005, 2.0))
+                    .map_err(|e| format!("OBJ-Export fehlgeschlagen: {e}"))?;
+            } else {
+                solid
+                    .export_obj(path)
+                    .map_err(|e| format!("OBJ-Export fehlgeschlagen: {e}"))?;
+            }
+            Ok(canonical)
+        }
+        crate::step_validation::CanonicalExportFormat::Gltf => {
+            if let Some(d) = deflection_mm.filter(|d| d.is_finite() && *d > 0.0) {
+                solid
+                    .export_gltf_with_deflection(path, d.clamp(0.005, 2.0))
+                    .map_err(|e| format!("glTF-Export fehlgeschlagen: {e}"))?;
+            } else {
+                solid
+                    .export_gltf(path)
+                    .map_err(|e| format!("glTF-Export fehlgeschlagen: {e}"))?;
+            }
+            Ok(canonical)
+        }
+        other => Err(format!(
+            "Format '{}' wird ueber den spezialisierten Exporter (AP242/3MF/Drawing/Project) ausgegeben.",
+            other.as_str()
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartDocument {
     #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
     pub name: String,
     pub material: MaterialKind,
+    /// Authoritative provenance status of `self.material`.
+    /// Defaults to `NativeDocumentAuthoritative` for native `.hcad` documents; neutral CAD imports
+    /// without verified material MUST use `UnassignedUnknown` (never silently Steel!).
+    #[serde(default, skip_serializing_if = "is_native_material_status")]
+    pub material_status: MaterialAssignmentStatus,
+    /// Detailed material provenance record (ISO 10303 semantic entities, sidecar verification,
+    /// or explicit rejection/unassigned reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_provenance: Option<MaterialProvenanceRecord>,
+    /// Honest source-geometry provenance (`NativeParametricBRep`, `ImportedNeutralBRep`, or
+    /// `ImportedFacetedMesh` for STL).
+    #[serde(default, skip_serializing_if = "is_native_geometry_provenance")]
+    pub geometry_provenance: GeometrySourceProvenance,
     pub features: Vec<FeatureNode>,
     /// Optional rollback cutoff (number of features evaluated from the start).
     pub rollback_count: Option<usize>,
@@ -1084,6 +1428,9 @@ impl PartDocument {
             schema_version: CURRENT_SCHEMA_VERSION,
             name: name.into(),
             material: MaterialKind::AlloySteel42CrMo4,
+            material_status: MaterialAssignmentStatus::NativeDocumentAuthoritative,
+            material_provenance: None,
+            geometry_provenance: GeometrySourceProvenance::NativeParametricBRep,
             features: Vec::new(),
             rollback_count: None,
             configurations: Vec::new(),
@@ -1109,6 +1456,438 @@ impl PartDocument {
             step_import_provenance: Vec::new(),
             next_id: 1,
         }
+    }
+
+    /// Explicitly assigns a material as an authoritative user decision (replacing any prior
+    /// `UnassignedUnknown` or imported material status).
+    pub fn assign_material_explicit(&mut self, mat: MaterialKind) {
+        self.material = mat;
+        self.material_status = MaterialAssignmentStatus::ExplicitUserAssigned;
+        self.material_provenance = Some(MaterialProvenanceRecord {
+            status: MaterialAssignmentStatus::ExplicitUserAssigned,
+            source_detail: format!("Explicitly assigned by user: {}", mat.name()),
+            step_material_name: None,
+            step_density_g_cm3: None,
+            sidecar_verified: false,
+            sidecar_rejection_reason: None,
+        });
+    }
+
+    /// Returns `true` iff `self.material` has verified provenance (native document, explicit user
+    /// assignment, verified ISO 10303 STEP semantic material, or cryptographically & geometrically
+    /// verified sidecar). Returns `false` for `MaterialAssignmentStatus::UnassignedUnknown`.
+    pub const fn has_verified_material(&self) -> bool {
+        self.material_status.is_verified()
+    }
+
+    /// Returns `Some(self.material)` only when `self.has_verified_material()`; `None` when
+    /// `MaterialAssignmentStatus::UnassignedUnknown`.
+    pub const fn verified_material(&self) -> Option<MaterialKind> {
+        if self.material_status.is_verified() {
+            Some(self.material)
+        } else {
+            None
+        }
+    }
+
+    /// Computes authoritative solid mass in kilograms ONLY when `self.has_verified_material()` and
+    /// `build` has a valid positive-volume 3D solid; returns `None` for `UnassignedUnknown`
+    /// (NEVER returning fake default-Steel mass!).
+    pub fn verified_mass_kg(&self, build: &RebuildOutput) -> Option<f64> {
+        if !self.has_verified_material() || build.solid.is_none() {
+            return None;
+        }
+        let vol = build.mass_props.volume_mm3;
+        if !vol.is_finite() || vol <= 0.0 {
+            return None;
+        }
+        let mass = vol * self.material.density_g_cm3() * 1e-6;
+        mass.is_finite().then_some(mass)
+    }
+
+    /// Human-readable material label honoring `UnassignedUnknown` fail-closed semantics.
+    pub fn material_display_name(&self) -> &'static str {
+        if self.has_verified_material() {
+            self.material.name()
+        } else {
+            "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)"
+        }
+    }
+
+    /// Returns the effective [`MaterialProvenanceRecord`] for this document.
+    pub fn material_provenance_effective(&self) -> MaterialProvenanceRecord {
+        if let Some(ref rec) = self.material_provenance {
+            let mut out = rec.clone();
+            out.status = self.material_status;
+            return out;
+        }
+        match self.material_status {
+            MaterialAssignmentStatus::NativeDocumentAuthoritative => {
+                MaterialProvenanceRecord::default()
+            }
+            MaterialAssignmentStatus::ExplicitUserAssigned => MaterialProvenanceRecord {
+                status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                source_detail: format!("Explicitly assigned by user: {}", self.material.name()),
+                step_material_name: None,
+                step_density_g_cm3: None,
+                sidecar_verified: false,
+                sidecar_rejection_reason: None,
+            },
+            MaterialAssignmentStatus::ImportedStepSemanticVerified => MaterialProvenanceRecord {
+                status: MaterialAssignmentStatus::ImportedStepSemanticVerified,
+                source_detail: format!(
+                    "Verified ISO 10303-214/AP242 semantic material: {}",
+                    self.material.step_designation()
+                ),
+                step_material_name: Some(self.material.step_designation().to_string()),
+                step_density_g_cm3: Some(self.material.density_g_cm3()),
+                sidecar_verified: false,
+                sidecar_rejection_reason: None,
+            },
+            MaterialAssignmentStatus::ImportedSidecarVerified => MaterialProvenanceRecord {
+                status: MaterialAssignmentStatus::ImportedSidecarVerified,
+                source_detail: format!(
+                    "Verified STEP .pmi.json sidecar material: {}",
+                    self.material.name()
+                ),
+                step_material_name: None,
+                step_density_g_cm3: Some(self.material.density_g_cm3()),
+                sidecar_verified: true,
+                sidecar_rejection_reason: None,
+            },
+            MaterialAssignmentStatus::UnassignedUnknown => MaterialProvenanceRecord {
+                status: MaterialAssignmentStatus::UnassignedUnknown,
+                source_detail: "Unassigned / unknown material (neutral CAD import without verified material provenance)".into(),
+                step_material_name: None,
+                step_density_g_cm3: None,
+                sidecar_verified: false,
+                sidecar_rejection_reason: None,
+            },
+        }
+    }
+
+    /// Inspects an imported neutral CAD file (`STEP`/`IGES`/`STL`/`BREP`) together with its
+    /// rebuilt solid metrics and sets authoritative `geometry_provenance`, `material_status`,
+    /// `material_provenance`, and (only when verified!) `material`.
+    ///
+    /// Precedence for STEP/AP242:
+    /// 1. Standard ISO 10303-214 / AP242 semantic material entities (`MATERIAL_DESIGNATION` +
+    ///    `MASS_DENSITY_MEASURE`) inside the STEP file itself.
+    /// 2. Cryptographically (`step_sha256`) and geometrically (`volume_mm3` + `face_count`)
+    ///    verified `.pmi.json` sidecar (NEVER allowed to override verified STEP semantic material
+    ///    or contradict STEP material declarations!).
+    /// 3. Fail closed to [`MaterialAssignmentStatus::UnassignedUnknown`] (NEVER silently Steel!).
+    pub fn apply_cad_import_provenance(&mut self, path: &Path, build: &RebuildOutput) {
+        let orig_path = path.display().to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        match ext.as_str() {
+            "step" | "stp" => {
+                let raw_bytes = std::fs::read(path).ok();
+                let actual_sha256 = raw_bytes.as_deref().map(crate::drawing::sha256_hex);
+                let step_txt = raw_bytes
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                let sem = crate::step_validation::parse_step_semantic_material(&step_txt);
+                let neutral_fmt = if sem.is_ap242 {
+                    NeutralCadFormat::StepAp242
+                } else {
+                    NeutralCadFormat::Step
+                };
+                self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
+                    format: neutral_fmt,
+                    original_path: orig_path,
+                    has_native_feature_history: false,
+                    format_limitations: vec![
+                        "STEP (ISO 10303) transfers exact B-Rep geometry (and optional AP242 PMI / semantic material), not native parametric Hainbuch sketch/feature history.".into(),
+                    ],
+                };
+
+                let sidecar_path = path.with_extension("pmi.json");
+                let sidecar_check = if let Some(ref sha) = actual_sha256 {
+                    crate::step_validation::verify_step_material_sidecar(
+                        &sidecar_path,
+                        sha,
+                        build.mass_props.volume_mm3,
+                        build.mass_props.num_faces,
+                    )
+                } else {
+                    crate::step_validation::StepSidecarMaterialCheck::NotPresent
+                };
+
+                if let Some(step_mat) = sem.resolved_material {
+                    // Verified ISO 10303 semantic material inside STEP ALWAYS takes precedence!
+                    // Still audit any present sidecar so tampered/conflicting sidecars are surfaced.
+                    let (sidecar_verified, sidecar_rejection_reason) = match sidecar_check {
+                        crate::step_validation::StepSidecarMaterialCheck::NotPresent => {
+                            (false, None)
+                        }
+                        crate::step_validation::StepSidecarMaterialCheck::Verified {
+                            material: sidecar_mat,
+                            ..
+                        } => {
+                            if sidecar_mat == step_mat {
+                                (true, None)
+                            } else {
+                                (
+                                    false,
+                                    Some(format!(
+                                        "Sidecar material ({sidecar_mat:?}) conflicts with verified ISO 10303 STEP semantic material ({step_mat:?}); STEP semantic material retained."
+                                    )),
+                                )
+                            }
+                        }
+                        crate::step_validation::StepSidecarMaterialCheck::Rejected { reason } => {
+                            (false, Some(reason))
+                        }
+                    };
+                    self.material = step_mat;
+                    self.material_status = MaterialAssignmentStatus::ImportedStepSemanticVerified;
+                    self.material_provenance = Some(MaterialProvenanceRecord {
+                        status: MaterialAssignmentStatus::ImportedStepSemanticVerified,
+                        source_detail: format!(
+                            "Verified ISO 10303-214/AP242 semantic material '{}' (density: {} g/cm³)",
+                            sem.primary_material_name
+                                .as_deref()
+                                .unwrap_or_else(|| step_mat.step_designation()),
+                            sem.density_g_cm3
+                                .map(|d| format!("{d:.4}"))
+                                .unwrap_or_else(|| format!("{:.2} [from designation]", step_mat.density_g_cm3()))
+                        ),
+                        step_material_name: sem.primary_material_name,
+                        step_density_g_cm3: sem.density_g_cm3,
+                        sidecar_verified,
+                        sidecar_rejection_reason,
+                    });
+                } else {
+                    // No verified STEP semantic material -> check verified sidecar ONLY if STEP
+                    // did not declare a conflicting/unrecognized semantic material!
+                    match sidecar_check {
+                        crate::step_validation::StepSidecarMaterialCheck::Verified {
+                            material: sidecar_mat,
+                            ..
+                        } if !sem.found_semantic_entities => {
+                            self.material = sidecar_mat;
+                            self.material_status =
+                                MaterialAssignmentStatus::ImportedSidecarVerified;
+                            self.material_provenance = Some(MaterialProvenanceRecord {
+                                status: MaterialAssignmentStatus::ImportedSidecarVerified,
+                                source_detail: format!(
+                                    "Verified cryptographic (step_sha256) + geometric (volume/faces) .pmi.json sidecar material: {}",
+                                    sidecar_mat.name()
+                                ),
+                                step_material_name: None,
+                                step_density_g_cm3: Some(sidecar_mat.density_g_cm3()),
+                                sidecar_verified: true,
+                                sidecar_rejection_reason: None,
+                            });
+                        }
+                        crate::step_validation::StepSidecarMaterialCheck::Verified {
+                            material: sidecar_mat,
+                            ..
+                        } => {
+                            let reason = format!(
+                                "Sidecar material ({sidecar_mat:?}) rejected because STEP file itself contained unresolved/conflicting ISO 10303 material entities ({})",
+                                sem.warnings
+                                    .iter()
+                                    .chain(sem.unit_errors.iter())
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            );
+                            self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                            self.material_provenance = Some(MaterialProvenanceRecord {
+                                status: MaterialAssignmentStatus::UnassignedUnknown,
+                                source_detail: format!(
+                                    "UnassignedUnknown: STEP semantic material could not be verified ({reason})"
+                                ),
+                                step_material_name: sem.primary_material_name,
+                                step_density_g_cm3: sem.density_g_cm3,
+                                sidecar_verified: false,
+                                sidecar_rejection_reason: Some(reason),
+                            });
+                        }
+                        crate::step_validation::StepSidecarMaterialCheck::Rejected { reason } => {
+                            self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                            self.material_provenance = Some(MaterialProvenanceRecord {
+                                status: MaterialAssignmentStatus::UnassignedUnknown,
+                                source_detail: format!(
+                                    "UnassignedUnknown: no verified ISO 10303 STEP semantic material and sidecar rejected ({reason})"
+                                ),
+                                step_material_name: sem.primary_material_name,
+                                step_density_g_cm3: sem.density_g_cm3,
+                                sidecar_verified: false,
+                                sidecar_rejection_reason: Some(reason),
+                            });
+                        }
+                        crate::step_validation::StepSidecarMaterialCheck::NotPresent => {
+                            let extra = sem
+                                .warnings
+                                .iter()
+                                .chain(sem.unit_errors.iter())
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let detail = if extra.is_empty() {
+                                "UnassignedUnknown: imported STEP file contains no ISO 10303 semantic material entities and no verified sidecar; explicit user material assignment required.".to_string()
+                            } else {
+                                format!("UnassignedUnknown: STEP semantic material not verified ({extra})")
+                            };
+                            self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                            self.material_provenance = Some(MaterialProvenanceRecord {
+                                status: MaterialAssignmentStatus::UnassignedUnknown,
+                                source_detail: detail,
+                                step_material_name: sem.primary_material_name,
+                                step_density_g_cm3: sem.density_g_cm3,
+                                sidecar_verified: false,
+                                sidecar_rejection_reason: None,
+                            });
+                        }
+                    }
+                }
+            }
+            "stl" => {
+                let tri_faces = build.mass_props.num_faces as usize;
+                self.geometry_provenance = GeometrySourceProvenance::ImportedFacetedMesh {
+                    format: NeutralCadFormat::Stl,
+                    original_path: orig_path,
+                    triangle_face_count: tri_faces,
+                    has_native_feature_history: false,
+                    is_faceted_mesh: true,
+                    format_limitations: vec![
+                        "STL represents geometry solely as faceted planar triangles (approximate tessellation, not an analytic parametric B-Rep).".into(),
+                        "No native parametric feature history, no analytic cylinders/fillets/chamfers, and no engineering material metadata survive STL interchange.".into(),
+                        "Analytic FeatureWorks recognition is blocked on faceted STL meshes (FacetedMeshNotAnalyticBRep) to prevent hallucinated chamfers or features.".into(),
+                    ],
+                };
+                self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                self.material_provenance = Some(MaterialProvenanceRecord {
+                    status: MaterialAssignmentStatus::UnassignedUnknown,
+                    source_detail: "UnassignedUnknown: STL faceted mesh format carries no engineering material or density metadata; explicit user material assignment required.".into(),
+                    step_material_name: None,
+                    step_density_g_cm3: None,
+                    sidecar_verified: false,
+                    sidecar_rejection_reason: None,
+                });
+            }
+            "iges" | "igs" => {
+                self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
+                    format: NeutralCadFormat::Iges,
+                    original_path: orig_path,
+                    has_native_feature_history: false,
+                    format_limitations: vec![
+                        "IGES 5.3 is a geometry-only neutral interchange format without native parametric feature history or verified engineering material metadata.".into(),
+                        "OCCT IGES trimmed-surface export (Type 144) represents analytic cylinders, cones, and tori as Type 120 Surfaces of Revolution, which loses analytic surface classification for FeatureWorks and uses parametric quadrature in BRepGProp volume/CoM integration.".into(),
+                    ],
+                };
+                self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                self.material_provenance = Some(MaterialProvenanceRecord {
+                    status: MaterialAssignmentStatus::UnassignedUnknown,
+                    source_detail: "UnassignedUnknown: IGES 5.3 interchange format carries no verified engineering material or density metadata; explicit user material assignment required.".into(),
+                    step_material_name: None,
+                    step_density_g_cm3: None,
+                    sidecar_verified: false,
+                    sidecar_rejection_reason: None,
+                });
+            }
+            "brep" | "brp" => {
+                self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
+                    format: NeutralCadFormat::Brep,
+                    original_path: orig_path,
+                    has_native_feature_history: false,
+                    format_limitations: vec![
+                        "OpenCASCADE native BREP carries exact B-Rep geometry only without parametric feature history or engineering material metadata.".into(),
+                    ],
+                };
+                self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                self.material_provenance = Some(MaterialProvenanceRecord {
+                    status: MaterialAssignmentStatus::UnassignedUnknown,
+                    source_detail: "UnassignedUnknown: BREP geometry file carries no engineering material metadata; explicit user material assignment required.".into(),
+                    step_material_name: None,
+                    step_density_g_cm3: None,
+                    sidecar_verified: false,
+                    sidecar_rejection_reason: None,
+                });
+            }
+            _ => {
+                self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+                self.material_provenance = Some(MaterialProvenanceRecord {
+                    status: MaterialAssignmentStatus::UnassignedUnknown,
+                    source_detail:
+                        "UnassignedUnknown: imported CAD file has no verified material provenance."
+                            .into(),
+                    step_material_name: None,
+                    step_density_g_cm3: None,
+                    sidecar_verified: false,
+                    sidecar_rejection_reason: None,
+                });
+            }
+        }
+    }
+
+    /// Canonical one-shot importer for neutral CAD files (`.step`/`.stp`/`.iges`/`.igs`/`.stl`/
+    /// `.brep`/`.brp`):
+    /// - Rebuilds the imported solid through OpenCASCADE.
+    /// - Records STEP supplemental-surface provenance (`step_import_provenance`).
+    /// - Resolves ISO 10303-214/AP242 semantic material (first) and strictly verified `.pmi.json`
+    ///   sidecar (second), failing closed to [`MaterialAssignmentStatus::UnassignedUnknown`] when
+    ///   no verified material exists (NEVER silently defaulting to Steel!).
+    /// - Records honest [`GeometrySourceProvenance`] (`ImportedNeutralBRep` vs `ImportedFacetedMesh`).
+    /// - Hydrates ISO 10303-242 semantic PMI when present on STEP files.
+    pub fn import_from_cad_file(
+        path: &Path,
+        linear_deflection: f64,
+    ) -> Result<(Self, RebuildOutput), String> {
+        if !path.is_file() {
+            return Err(format!("CAD-Datei nicht gefunden: {}", path.display()));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ImportedCAD");
+        let mut doc = Self::empty(stem);
+        // Fail closed upfront until verified material provenance is confirmed!
+        doc.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+        doc.push_feature(
+            format!("CAD_Import_{stem}"),
+            FeatureKind::ImportedStep {
+                path: path.to_path_buf(),
+            },
+        );
+        let mut build = doc.rebuild(linear_deflection);
+        if build.solid.is_none() {
+            let errs: Vec<String> = build
+                .diagnostics
+                .iter()
+                .map(|d| d.message.clone())
+                .collect();
+            return Err(format!(
+                "CAD-Import '{}' lieferte keinen gueltigen 3D-Koerper ({})",
+                path.display(),
+                errs.join("; ")
+            ));
+        }
+        doc.record_step_import_provenance(&build.step_import_reports);
+        doc.apply_cad_import_provenance(path, &build);
+        build.mass_grams = if doc.has_verified_material() {
+            (build.mass_props.volume_mm3 / 1000.0) * doc.material.density_g_cm3()
+        } else {
+            0.0
+        };
+        let is_step = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+        if is_step {
+            let _ = doc.hydrate_step_semantic_pmi(path, &build.mesh, &build.tnp_registry);
+        }
+        Ok((doc, build))
     }
 
     /// Binds exact OCCT `BRepTools_History` TNP face keys to a downstream feature (`SketchOnFace`,
@@ -2530,6 +3309,9 @@ impl PartDocument {
         // Apply per-configuration material override, or cleanly restore baseline material.
         if let Some(mat) = cfg.material_override {
             self.material = mat;
+            if !self.material_status.is_verified() {
+                self.material_status = MaterialAssignmentStatus::ExplicitUserAssigned;
+            }
         } else if let Some(base_mat) = self.config_baseline_material {
             self.material = base_mat;
         }

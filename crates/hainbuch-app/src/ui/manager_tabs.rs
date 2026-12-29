@@ -1121,10 +1121,15 @@ pub fn draw_configuration_manager_contents(
                                 );
                             });
 
-                            let mat_str = cfg
-                                .material_override
-                                .map(|m| m.name())
-                                .unwrap_or("Standard-Werkstoff");
+                            let mat_str = cfg.material_override.map(|m| m.name()).unwrap_or_else(
+                                || {
+                                    if ctrl.doc.has_verified_material() {
+                                        "Standard-Werkstoff"
+                                    } else {
+                                        "UNBEKANNT / nicht zugeordnet"
+                                    }
+                                },
+                            );
                             ui.label(
                                 RichText::new(format!(
                                     "Param.: {} | Unterdr.: {} | {}",

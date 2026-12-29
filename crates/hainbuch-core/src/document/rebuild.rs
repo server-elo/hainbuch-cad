@@ -954,7 +954,11 @@ impl PartDocument {
         }
 
         // 1 cm³ = 1000 mm³
-        let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
+        let mass_grams = if self.has_verified_material() {
+            (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3()
+        } else {
+            0.0
+        };
 
         for up in &mut state.resolved_user_planes {
             if let Some(fid) = up.feature_id {
@@ -1540,7 +1544,11 @@ impl PartDocument {
             }
         }
 
-        let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
+        let mass_grams = if self.has_verified_material() {
+            (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3()
+        } else {
+            0.0
+        };
 
         for up in &mut state.resolved_user_planes {
             if let Some(fid) = up.feature_id {

@@ -593,6 +593,7 @@ fn parse_si_unit_args(text_up: &str) -> Option<(f64, String)> {
         ".MICRO." => 1e-6,
         ".NANO." => 1e-9,
         ".KILO." => 1e3,
+        ".MEGA." => 1e6,
         _ => return None,
     };
     Some((mult, name))
@@ -621,7 +622,8 @@ fn extract_measure_with_unit_args(mwu: &P21Entity) -> Option<(f64, u64)> {
         extract_clause_paren_inner(&mwu.args_raw, "MEASURE_WITH_UNIT")
             .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "LENGTH_MEASURE_WITH_UNIT"))
             .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "AREA_MEASURE_WITH_UNIT"))
-            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "VOLUME_MEASURE_WITH_UNIT"))?
+            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "VOLUME_MEASURE_WITH_UNIT"))
+            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "MASS_MEASURE_WITH_UNIT"))?
     } else {
         mwu.args_raw.as_str()
     };
@@ -5525,6 +5527,1238 @@ pub fn hydrate_step_semantic_pmi_file(
     ))
 }
 
+// ============================================================================
+// Shared Strict Export Format vs File Extension Validation
+// ============================================================================
+
+/// Canonical CAD / drawing / project export format validated against target file extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalExportFormat {
+    Step,
+    StepAp242,
+    Stl,
+    Iges,
+    ThreeMf,
+    Brep,
+    Obj,
+    Gltf,
+    Svg,
+    Pdf,
+    Dxf,
+    Hcad,
+    Hcproj,
+    Hcasm,
+}
+
+impl CanonicalExportFormat {
+    /// Strictly parses an export format string without silent fallback.
+    pub fn parse_strict(format: &str) -> Result<Self, String> {
+        let low = format.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "step" | "stp" | "step_ap214" | "ap214" => Ok(Self::Step),
+            "step_ap242" | "ap242" | "step-ap242" => Ok(Self::StepAp242),
+            "stl" => Ok(Self::Stl),
+            "iges" | "igs" => Ok(Self::Iges),
+            "3mf" => Ok(Self::ThreeMf),
+            "brep" | "brp" => Ok(Self::Brep),
+            "obj" => Ok(Self::Obj),
+            "gltf" => Ok(Self::Gltf),
+            "svg" => Ok(Self::Svg),
+            "pdf" => Ok(Self::Pdf),
+            "dxf" => Ok(Self::Dxf),
+            "hcad" => Ok(Self::Hcad),
+            "hcproj" => Ok(Self::Hcproj),
+            "hcasm" => Ok(Self::Hcasm),
+            _ => Err(format!(
+                "Unsupported export format '{format}' (supported: step|stp|step_ap242|ap242|stl|iges|igs|3mf|brep|obj|gltf|svg|pdf|dxf|hcad|hcproj|hcasm)"
+            )),
+        }
+    }
+
+    /// Canonical lowercase file extensions permitted for this export format.
+    pub const fn allowed_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Step | Self::StepAp242 => &["step", "stp"],
+            Self::Stl => &["stl"],
+            Self::Iges => &["iges", "igs"],
+            Self::ThreeMf => &["3mf"],
+            Self::Brep => &["brep", "brp"],
+            Self::Obj => &["obj"],
+            Self::Gltf => &["gltf"],
+            Self::Svg => &["svg"],
+            Self::Pdf => &["pdf"],
+            Self::Dxf => &["dxf"],
+            Self::Hcad => &["hcad"],
+            Self::Hcproj => &["hcproj"],
+            Self::Hcasm => &["hcasm"],
+        }
+    }
+
+    /// Canonical format identifier string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::StepAp242 => "step_ap242",
+            Self::Stl => "stl",
+            Self::Iges => "iges",
+            Self::ThreeMf => "3mf",
+            Self::Brep => "brep",
+            Self::Obj => "obj",
+            Self::Gltf => "gltf",
+            Self::Svg => "svg",
+            Self::Pdf => "pdf",
+            Self::Dxf => "dxf",
+            Self::Hcad => "hcad",
+            Self::Hcproj => "hcproj",
+            Self::Hcasm => "hcasm",
+        }
+    }
+}
+
+/// Strictly validates that `format` and `path`'s file extension agree BEFORE any file is created,
+/// opened, or truncated.
+///
+/// Examples:
+/// - `("step", "part.step")` -> `Ok(CanonicalExportFormat::Step)`
+/// - `("step_ap242", "part.stp")` -> `Ok(CanonicalExportFormat::StepAp242)`
+/// - `("step", "mislabeled.stl")` -> `Err(...)` (fail-closed BEFORE writing 0 bytes!)
+pub fn validate_export_format_extension(
+    format: &str,
+    path: &std::path::Path,
+) -> Result<CanonicalExportFormat, String> {
+    let canonical = CanonicalExportFormat::parse_strict(format)?;
+    let allowed = canonical.allowed_extensions();
+    let expected_list = allowed
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let raw_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let Some(ext) = raw_ext else {
+        return Err(format!(
+            "Export format/extension conflict: target path '{}' has no file extension for format '{}' (expected {expected_list}); no file written.",
+            path.display(),
+            canonical.as_str()
+        ));
+    };
+    let ext_low = ext.to_ascii_lowercase();
+    if !allowed.iter().any(|&a| a == ext_low) {
+        return Err(format!(
+            "Export format/extension conflict: requested format '{}' conflicts with target extension '.{}' on '{}' (expected {expected_list}); no file written.",
+            canonical.as_str(),
+            ext,
+            path.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+// ============================================================================
+// ISO 10303-214 / AP242 Semantic Material Provenance & Verified Sidecar Checks
+// ============================================================================
+
+/// Structured report produced by [`parse_step_semantic_material`] from standard ISO 10303-214 /
+/// AP242 Part-21 semantic entities (strictly ignoring `/* ... */` comments and sidecar files).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepSemanticMaterialReport {
+    /// `true` iff at least one standard ISO 10303 material entity (`MATERIAL_DESIGNATION`,
+    /// `MATERIAL_PROPERTY`, `PROPERTY_DEFINITION('material ...')`, or `MASS_DENSITY_MEASURE`)
+    /// was found in the STEP `DATA;` section.
+    pub found_semantic_entities: bool,
+    /// `true` when the STEP `FILE_SCHEMA` declares AP242.
+    pub is_ap242: bool,
+    /// Distinct non-empty material designation / descriptive strings parsed from Part-21 entities.
+    pub material_names: Vec<String>,
+    /// Primary material designation string (if present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_material_name: Option<String>,
+    /// Parsed mass density normalized to `g/cm³` (if present and unit-verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_g_cm3: Option<f64>,
+    /// Authoritative [`crate::MaterialKind`] ONLY when semantic name & optional density match
+    /// cleanly without conflict or unit error (`None` => fail-closed `UnassignedUnknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_material: Option<crate::MaterialKind>,
+    /// Unit resolution errors encountered while parsing density units (fail-closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_errors: Vec<String>,
+    /// Conflict or mapping diagnostics explaining why material could not be verified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Outcome of cryptographically & geometrically verifying an optional `.pmi.json` sidecar file
+/// against an imported STEP file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StepSidecarMaterialCheck {
+    /// No `<stem>.pmi.json` sidecar file exists alongside the STEP file.
+    NotPresent,
+    /// Sidecar matched exact `step_sha256`, `volume_mm3` (within 0.1%), `face_count`, seal,
+    /// and declared a verified [`crate::MaterialKind`].
+    Verified {
+        material: crate::MaterialKind,
+        step_sha256: String,
+        volume_mm3: f64,
+        face_count: u32,
+    },
+    /// Sidecar existed but failed cryptographic, geometric, schema, or consistency verification.
+    Rejected { reason: String },
+}
+
+/// Computes the deterministic SHA-256 material-binding seal stored in `.pmi.json` sidecars to
+/// detect single-field tampering of sidecar material metadata.
+pub fn compute_sidecar_material_seal_sha256(
+    step_sha256: &str,
+    volume_mm3: f64,
+    face_count: u32,
+    material: crate::MaterialKind,
+    density_g_cm3: f64,
+) -> String {
+    let mat_json = serde_json::to_string(&material).unwrap_or_else(|_| format!("{material:?}"));
+    let payload = format!(
+        "hainbuch-pmi-sidecar-material-v1|{}|{:.6}|{}|{}|{:.6}",
+        step_sha256.trim().to_ascii_lowercase(),
+        volume_mm3,
+        face_count,
+        mat_json,
+        density_g_cm3
+    );
+    crate::drawing::sha256_hex(payload.as_bytes())
+}
+
+fn escape_p21_string(raw: &str) -> String {
+    raw.replace('\'', "''").replace(['\r', '\n'], " ")
+}
+
+/// Resolves a STEP mass unit entity to grams (`g`) per file mass unit with strict cycle detection
+/// and bounded recursion depth.
+fn resolve_mass_unit_grams_checked(
+    entities: &BTreeMap<u64, P21Entity>,
+    unit_id: u64,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+        return Err(format!(
+            "STEP-Masseneinheiten-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei #{unit_id}"
+        ));
+    }
+    if !visited.insert(unit_id) {
+        return Err(format!(
+            "Zyklische STEP-Masseneinheitenreferenz bei #{unit_id}"
+        ));
+    }
+    let result = (|| {
+        let Some(ent) = entities.get(&unit_id) else {
+            return Err(format!("Fehlende STEP-Masseneinheit #{unit_id}"));
+        };
+        let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if up.contains("SI_UNIT") {
+            let Some((prefix_mult, unit_name)) = parse_si_unit_args(&up) else {
+                return Err(format!(
+                    "Unbekanntes STEP-SI_UNIT-Praefix fuer Masseneinheit #{unit_id}"
+                ));
+            };
+            if unit_name == ".GRAM." {
+                return Ok(prefix_mult);
+            }
+            return Err(format!(
+                "STEP-SI_UNIT #{unit_id} ist keine Masseneinheit ({unit_name})"
+            ));
+        }
+        if up.contains("CONVERSION_BASED_UNIT") {
+            let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
+                ent.args_raw.as_str()
+            } else {
+                extract_clause_paren_inner(&ent.args_raw, "CONVERSION_BASED_UNIT")
+                    .unwrap_or(ent.args_raw.as_str())
+            };
+            let args = split_p21_args(raw);
+            let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) else {
+                return Err(format!(
+                    "STEP-Masseneinheit CONVERSION_BASED_UNIT #{unit_id} ohne MEASURE_WITH_UNIT"
+                ));
+            };
+            if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+                return Err(format!(
+                    "STEP-Masseneinheiten-Rekursionstiefe ueberschritten bei #{mwu_id}"
+                ));
+            }
+            if !visited.insert(mwu_id) {
+                return Err(format!(
+                    "Zyklische STEP-Masseneinheitenreferenz bei #{mwu_id}"
+                ));
+            }
+            let mwu_res = match entities.get(&mwu_id).and_then(extract_measure_with_unit_args) {
+                Some((factor, base_uid)) => {
+                    resolve_mass_unit_grams_checked(entities, base_uid, visited).and_then(|base| {
+                        let v = factor * base;
+                        if v.is_finite() && v > 0.0 {
+                            Ok(v)
+                        } else {
+                            Err(format!(
+                                "Ungueltiger Massenumrechnungsfaktor in MEASURE_WITH_UNIT #{mwu_id}"
+                            ))
+                        }
+                    })
+                }
+                None => Err(format!(
+                    "Fehlende oder ungueltige STEP-MEASURE_WITH_UNIT #{mwu_id} fuer Masseneinheit #{unit_id}"
+                )),
+            };
+            visited.remove(&mwu_id);
+            return mwu_res;
+        }
+        Err(format!(
+            "Unbekannte STEP-Masseneinheit #{unit_id} ({})",
+            ent.kind
+        ))
+    })();
+    visited.remove(&unit_id);
+    result
+}
+
+/// Resolves a STEP density unit (`DERIVED_UNIT` of `mass^1 * length^-3` or `mass^1 * volume^-1`,
+/// or a `CONVERSION_BASED_UNIT` thereof) to a multiplier converting native numeric values into
+/// `g/cm³` (`1 kg/m³ = 1e-3 g/cm³`, `1 g/cm³ = 1.0 g/cm³`, `1 lb/in³ ≈ 27.6799 g/cm³`).
+fn resolve_density_unit_to_g_cm3_checked(
+    entities: &BTreeMap<u64, P21Entity>,
+    unit_id: u64,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+        return Err(format!(
+            "STEP-Dichteeinheiten-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei #{unit_id}"
+        ));
+    }
+    if !visited.insert(unit_id) {
+        return Err(format!(
+            "Zyklische STEP-Dichteeinheitenreferenz bei #{unit_id}"
+        ));
+    }
+    let result = (|| {
+        let Some(ent) = entities.get(&unit_id) else {
+            return Err(format!("Fehlende STEP-Dichteeinheit #{unit_id}"));
+        };
+        let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if ent.kind == "DERIVED_UNIT" || (ent.kind == "__COMPLEX__" && up.contains("DERIVED_UNIT"))
+        {
+            let derived_raw = if ent.kind == "DERIVED_UNIT" {
+                ent.args_raw.as_str()
+            } else {
+                extract_clause_paren_inner(&ent.args_raw, "DERIVED_UNIT")
+                    .ok_or_else(|| format!("Ungueltige komplexe STEP-DERIVED_UNIT in #{unit_id}"))?
+            };
+            let args = split_p21_args(derived_raw);
+            let Some(elems_raw) = args.first() else {
+                return Err(format!("Leere STEP-DERIVED_UNIT #{unit_id}"));
+            };
+            let elem_ids = parse_p21_ref_list(elems_raw);
+            if elem_ids.is_empty() {
+                return Err(format!("STEP-DERIVED_UNIT #{unit_id} ohne Elemente"));
+            }
+            let mut mass_exp: i32 = 0;
+            let mut len_exp: i32 = 0;
+            let mut total_factor: f64 = 1.0;
+
+            for elem_id in elem_ids {
+                let Some(elem) = entities.get(&elem_id) else {
+                    return Err(format!("Fehlendes STEP-DERIVED_UNIT_ELEMENT #{elem_id}"));
+                };
+                if elem.kind != "DERIVED_UNIT_ELEMENT" {
+                    return Err(format!(
+                        "Ungueltiger Typ '{}' fuer DERIVED_UNIT_ELEMENT #{elem_id}",
+                        elem.kind
+                    ));
+                }
+                let eargs = split_p21_args(&elem.args_raw);
+                let Some(base_uid) = eargs.first().and_then(|s| parse_p21_ref(s)) else {
+                    return Err(format!(
+                        "Fehlende Einheitsreferenz in DERIVED_UNIT_ELEMENT #{elem_id}"
+                    ));
+                };
+                let Some(exp_f) = eargs.get(1).and_then(|s| parse_p21_f64(s)) else {
+                    return Err(format!(
+                        "Fehlender Exponent in DERIVED_UNIT_ELEMENT #{elem_id}"
+                    ));
+                };
+                let exp = exp_f.round() as i32;
+                if !exp_f.is_finite()
+                    || (exp_f - f64::from(exp)).abs() > 1e-6
+                    || exp == 0
+                    || exp.abs() > 12
+                {
+                    return Err(format!(
+                        "Ungueltiger Exponent {exp_f} in DERIVED_UNIT_ELEMENT #{elem_id}"
+                    ));
+                }
+                let Some(base_ent) = entities.get(&base_uid) else {
+                    return Err(format!(
+                        "Fehlende Basiseinheit #{base_uid} in DERIVED_UNIT_ELEMENT #{elem_id}"
+                    ));
+                };
+                let base_up =
+                    format!("{}({})", base_ent.kind, base_ent.args_raw).to_ascii_uppercase();
+                let is_mass = base_up.contains("MASS_UNIT") || base_up.contains(".GRAM.");
+                let is_vol = base_up.contains("VOLUME_UNIT") || base_up.contains(".CUBIC_METRE.");
+                if is_mass {
+                    let g_per_unit = resolve_mass_unit_grams_checked(entities, base_uid, visited)?;
+                    let factor = g_per_unit.powi(exp);
+                    if !factor.is_finite() || factor <= 0.0 {
+                        return Err(format!(
+                            "Uebergelaufener Massenfaktor in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
+                    total_factor *= factor;
+                    mass_exp = mass_exp.saturating_add(exp);
+                } else if is_vol {
+                    let mm3_per_unit =
+                        resolve_measure_unit_scale_checked(entities, base_uid, 3, visited)?;
+                    let cm3_per_unit = mm3_per_unit * 1e-3;
+                    let factor = cm3_per_unit.powi(exp);
+                    if !factor.is_finite() || factor <= 0.0 {
+                        return Err(format!(
+                            "Uebergelaufener Volumenfaktor in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
+                    total_factor *= factor;
+                    len_exp = len_exp.saturating_add(3 * exp);
+                } else {
+                    let mm_per_unit = resolve_length_scale_mm_checked(entities, base_uid, visited)?;
+                    let cm_per_unit = mm_per_unit * 0.1;
+                    let factor = cm_per_unit.powi(exp);
+                    if !factor.is_finite() || factor <= 0.0 {
+                        return Err(format!(
+                            "Uebergelaufener Laengenfaktor in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
+                    total_factor *= factor;
+                    len_exp = len_exp.saturating_add(exp);
+                }
+            }
+            if mass_exp != 1 || len_exp != -3 {
+                return Err(format!(
+                    "STEP-DERIVED_UNIT #{unit_id} hat Dimension mass^{mass_exp} * length^{len_exp} (erwartet mass^1 * length^-3 fuer Dichte)"
+                ));
+            }
+            if !total_factor.is_finite() || total_factor <= 0.0 {
+                return Err(format!(
+                    "Ungueltiger Dichte-Umrechnungsfaktor fuer STEP-DERIVED_UNIT #{unit_id}"
+                ));
+            }
+            return Ok(total_factor);
+        }
+        if up.contains("CONVERSION_BASED_UNIT") {
+            let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
+                ent.args_raw.as_str()
+            } else {
+                extract_clause_paren_inner(&ent.args_raw, "CONVERSION_BASED_UNIT")
+                    .unwrap_or(ent.args_raw.as_str())
+            };
+            let args = split_p21_args(raw);
+            let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) else {
+                return Err(format!(
+                    "STEP-Dichteeinheit CONVERSION_BASED_UNIT #{unit_id} ohne MEASURE_WITH_UNIT"
+                ));
+            };
+            let Some((factor, base_uid)) = entities
+                .get(&mwu_id)
+                .and_then(extract_measure_with_unit_args)
+            else {
+                return Err(format!(
+                    "Ungueltige MEASURE_WITH_UNIT #{mwu_id} fuer Dichteeinheit #{unit_id}"
+                ));
+            };
+            let base_scale = resolve_density_unit_to_g_cm3_checked(entities, base_uid, visited)?;
+            let scaled = factor * base_scale;
+            if scaled.is_finite() && scaled > 0.0 {
+                return Ok(scaled);
+            }
+            return Err(format!(
+                "Ungueltiger Dichtefaktor in CONVERSION_BASED_UNIT #{unit_id}"
+            ));
+        }
+        Err(format!(
+            "Unbekannte STEP-Dichteeinheit #{unit_id} ({})",
+            ent.kind
+        ))
+    })();
+    visited.remove(&unit_id);
+    result
+}
+
+fn is_material_property_label(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    low.contains("material")
+        || low.contains("werkstoff")
+        || low == "density"
+        || low == "mass density"
+        || low == "mass_density"
+        || low == "dichte"
+        || low == "physical property"
+        || low == "physical_property"
+        || low == "mechanical property"
+        || low == "mechanical_property"
+}
+
+fn is_density_item_label(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    (low.contains("density") || low.contains("dichte"))
+        && !low.contains("linear")
+        && !low.contains("surface")
+        && !low.contains("area")
+        && !low.contains("flux")
+        && !low.contains("current")
+}
+
+fn extract_measure_rep_item_fields(ent: &P21Entity) -> Option<(String, String, Option<u64>)> {
+    if ent.kind == "MEASURE_REPRESENTATION_ITEM" {
+        let args = split_p21_args(&ent.args_raw);
+        let name = args
+            .first()
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default();
+        let val_expr = args.get(1)?.trim().to_string();
+        let unit_id = args.get(2).and_then(|a| parse_p21_ref(a));
+        return Some((name, val_expr, unit_id));
+    }
+    if ent.kind == "__COMPLEX__" {
+        let up = ent.args_raw.to_ascii_uppercase();
+        if up.contains("MEASURE_REPRESENTATION_ITEM") || up.contains("MEASURE_WITH_UNIT") {
+            let mwu_raw = extract_clause_paren_inner(&ent.args_raw, "MEASURE_WITH_UNIT")?;
+            let margs = split_p21_args(mwu_raw);
+            let val_expr = margs.first()?.trim().to_string();
+            let unit_id = margs.get(1).and_then(|a| parse_p21_ref(a));
+            let name = extract_clause_paren_inner(&ent.args_raw, "REPRESENTATION_ITEM")
+                .and_then(|r| split_p21_args(r).first().and_then(|a| parse_p21_string(a)))
+                .unwrap_or_default();
+            return Some((name, val_expr, unit_id));
+        }
+    }
+    None
+}
+
+fn extract_descriptive_rep_item_fields(ent: &P21Entity) -> Option<(String, String)> {
+    if ent.kind == "DESCRIPTIVE_REPRESENTATION_ITEM" {
+        let args = split_p21_args(&ent.args_raw);
+        let name = args
+            .first()
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default();
+        let desc = args
+            .get(1)
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default();
+        return Some((name, desc));
+    }
+    if ent.kind == "__COMPLEX__"
+        && ent
+            .args_raw
+            .to_ascii_uppercase()
+            .contains("DESCRIPTIVE_REPRESENTATION_ITEM")
+    {
+        let raw = extract_clause_paren_inner(&ent.args_raw, "DESCRIPTIVE_REPRESENTATION_ITEM")?;
+        let args = split_p21_args(raw);
+        let desc = args
+            .first()
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default();
+        let name = extract_clause_paren_inner(&ent.args_raw, "REPRESENTATION_ITEM")
+            .and_then(|r| split_p21_args(r).first().and_then(|a| parse_p21_string(a)))
+            .unwrap_or_default();
+        return Some((name, desc));
+    }
+    None
+}
+
+/// Parses standard ISO 10303-214 / AP242 semantic material entities (`MATERIAL_DESIGNATION`,
+/// `MATERIAL_PROPERTY`, `PROPERTY_DEFINITION` + `PROPERTY_DEFINITION_REPRESENTATION` /
+/// `MATERIAL_PROPERTY_REPRESENTATION` -> `DESCRIPTIVE_REPRESENTATION_ITEM` +
+/// `MEASURE_REPRESENTATION_ITEM` with `MASS_DENSITY_MEASURE` / `DENSITY_MEASURE`) from `step_text`.
+///
+/// Strictly ignores `/* ... */` comments (never relies on Hainbuch-only comment blocks or sidecars)
+/// and fails closed (`resolved_material = None`) on missing entities, unrecognized alloy names,
+/// invalid density units, or conflicting name vs density declarations.
+pub fn parse_step_semantic_material(step_text: &str) -> StepSemanticMaterialReport {
+    let clean = strip_p21_comments(step_text);
+    let schema_names = extract_header_file_schemas(&clean);
+    let is_ap242 = schema_names.iter().any(|s| {
+        let up = s.to_ascii_uppercase();
+        up.contains("AP242") || up.contains("MANAGED_MODEL_BASED_3D_ENGINEERING")
+    });
+    let entities = parse_p21_entities(step_text);
+
+    let mut found_semantic_entities = false;
+    let mut material_names: Vec<String> = Vec::new();
+    let mut densities_g_cm3: Vec<f64> = Vec::new();
+    let mut unit_errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let mut push_name = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && !material_names.iter().any(|existing| existing == t) {
+            material_names.push(t.to_string());
+        }
+    };
+
+    // Map PROPERTY_DEFINITION #id linked via GENERAL_PROPERTY_ASSOCIATION -> GENERAL_PROPERTY('material...')
+    let mut general_material_prop_ids: BTreeSet<u64> = BTreeSet::new();
+    for ent in entities.values() {
+        if ent.kind == "GENERAL_PROPERTY_ASSOCIATION" {
+            let args = split_p21_args(&ent.args_raw);
+            let gp_id = args.get(2).and_then(|a| parse_p21_ref(a));
+            let pd_id = args.get(3).and_then(|a| parse_p21_ref(a));
+            if let (Some(gpid), Some(pdid)) = (gp_id, pd_id) {
+                if let Some(gp) = entities.get(&gpid) {
+                    let gargs = split_p21_args(&gp.args_raw);
+                    let gp_name = gargs
+                        .get(1)
+                        .and_then(|a| parse_p21_string(a))
+                        .unwrap_or_default();
+                    let gp_desc = gargs
+                        .get(2)
+                        .and_then(|a| parse_p21_string(a))
+                        .unwrap_or_default();
+                    if is_material_property_label(&gp_name) || is_material_property_label(&gp_desc)
+                    {
+                        general_material_prop_ids.insert(pdid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Scan MATERIAL_DESIGNATION and MATERIAL_PROPERTY entities directly
+    let mut material_prop_ids: BTreeSet<u64> = general_material_prop_ids;
+    for ent in entities.values() {
+        if ent.kind == "MATERIAL_DESIGNATION" {
+            found_semantic_entities = true;
+            let args = split_p21_args(&ent.args_raw);
+            if let Some(name) = args.first().and_then(|a| parse_p21_string(a)) {
+                push_name(&name);
+            }
+        } else if ent.kind == "__COMPLEX__"
+            && ent
+                .args_raw
+                .to_ascii_uppercase()
+                .contains("MATERIAL_DESIGNATION(")
+        {
+            found_semantic_entities = true;
+            if let Some(inner) = extract_clause_paren_inner(&ent.args_raw, "MATERIAL_DESIGNATION") {
+                let args = split_p21_args(inner);
+                if let Some(name) = args.first().and_then(|a| parse_p21_string(a)) {
+                    push_name(&name);
+                }
+            }
+        } else if ent.kind == "MATERIAL_PROPERTY"
+            || (ent.kind == "__COMPLEX__"
+                && ent
+                    .args_raw
+                    .to_ascii_uppercase()
+                    .contains("MATERIAL_PROPERTY"))
+        {
+            found_semantic_entities = true;
+            material_prop_ids.insert(ent.id);
+            let raw = if ent.kind == "MATERIAL_PROPERTY" {
+                ent.args_raw.as_str()
+            } else {
+                extract_clause_paren_inner(&ent.args_raw, "PROPERTY_DEFINITION")
+                    .or_else(|| extract_clause_paren_inner(&ent.args_raw, "MATERIAL_PROPERTY"))
+                    .unwrap_or("")
+            };
+            let args = split_p21_args(raw);
+            if let Some(name) = args.first().and_then(|a| parse_p21_string(a)) {
+                if !is_material_property_label(&name) {
+                    push_name(&name);
+                }
+            }
+        } else if ent.kind == "MATERIAL_DESIGNATION_CHARACTERIZATION" {
+            found_semantic_entities = true;
+            let args = split_p21_args(&ent.args_raw);
+            if let Some(prop_id) = args.get(3).and_then(|a| parse_p21_ref(a)) {
+                material_prop_ids.insert(prop_id);
+            }
+        } else if ent.kind == "PROPERTY_DEFINITION" {
+            let args = split_p21_args(&ent.args_raw);
+            let pname = args
+                .first()
+                .and_then(|a| parse_p21_string(a))
+                .unwrap_or_default();
+            let pdesc = args
+                .get(1)
+                .and_then(|a| parse_p21_string(a))
+                .unwrap_or_default();
+            if is_material_property_label(&pname) || is_material_property_label(&pdesc) {
+                found_semantic_entities = true;
+                material_prop_ids.insert(ent.id);
+            }
+        }
+    }
+
+    // 2. Follow PROPERTY_DEFINITION_REPRESENTATION & MATERIAL_PROPERTY_REPRESENTATION -> REPRESENTATION
+    let mut visited_rep_items: BTreeSet<u64> = BTreeSet::new();
+    for ent in entities.values() {
+        let is_pdr = ent.kind == "PROPERTY_DEFINITION_REPRESENTATION"
+            || ent.kind == "MATERIAL_PROPERTY_REPRESENTATION"
+            || (ent.kind == "__COMPLEX__"
+                && (ent
+                    .args_raw
+                    .to_ascii_uppercase()
+                    .contains("PROPERTY_DEFINITION_REPRESENTATION")
+                    || ent
+                        .args_raw
+                        .to_ascii_uppercase()
+                        .contains("MATERIAL_PROPERTY_REPRESENTATION")));
+        if !is_pdr {
+            continue;
+        }
+        let raw = if ent.kind == "__COMPLEX__" {
+            extract_clause_paren_inner(&ent.args_raw, "PROPERTY_DEFINITION_REPRESENTATION")
+                .or_else(|| {
+                    extract_clause_paren_inner(&ent.args_raw, "MATERIAL_PROPERTY_REPRESENTATION")
+                })
+                .unwrap_or("")
+        } else {
+            ent.args_raw.as_str()
+        };
+        let args = split_p21_args(raw);
+        let Some(prop_id) = args.first().and_then(|a| parse_p21_ref(a)) else {
+            continue;
+        };
+        let Some(rep_id) = args.get(1).and_then(|a| parse_p21_ref(a)) else {
+            continue;
+        };
+        let Some(rep) = entities.get(&rep_id) else {
+            continue;
+        };
+        let rep_raw = if rep.kind == "__COMPLEX__" {
+            extract_clause_paren_inner(&rep.args_raw, "REPRESENTATION").unwrap_or("")
+        } else {
+            rep.args_raw.as_str()
+        };
+        let rargs = split_p21_args(rep_raw);
+        let rep_name = rargs
+            .first()
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default();
+        let item_ids = rargs
+            .get(1)
+            .map(|a| parse_p21_ref_list(a))
+            .unwrap_or_default();
+
+        // Check if this property/representation is material-related OR directly holds a density measure
+        let rep_has_density_measure = item_ids.iter().any(|iid| {
+            entities
+                .get(iid)
+                .and_then(extract_measure_rep_item_fields)
+                .is_some_and(|(iname, vexpr, _)| {
+                    let vu = vexpr.to_ascii_uppercase();
+                    vu.contains("MASS_DENSITY_MEASURE")
+                        || vu.contains("DENSITY_MEASURE")
+                        || is_density_item_label(&iname)
+                })
+        });
+        let is_mat_rep = ent.kind == "MATERIAL_PROPERTY_REPRESENTATION"
+            || material_prop_ids.contains(&prop_id)
+            || is_material_property_label(&rep_name)
+            || rep_has_density_measure;
+        if !is_mat_rep {
+            continue;
+        }
+        found_semantic_entities = true;
+
+        for item_id in item_ids {
+            if !visited_rep_items.insert(item_id) {
+                continue;
+            }
+            let Some(item) = entities.get(&item_id) else {
+                continue;
+            };
+            if let Some((iname, idesc)) = extract_descriptive_rep_item_fields(item) {
+                let iname_low = iname.trim().to_ascii_lowercase();
+                let accepts_desc = iname_low.is_empty()
+                    || iname_low.contains("material")
+                    || iname_low.contains("name")
+                    || iname_low.contains("designation")
+                    || iname_low.contains("grade")
+                    || iname_low.contains("alloy")
+                    || iname_low.contains("spec")
+                    || iname_low.contains("standard")
+                    || iname_low.contains("werkstoff");
+                if accepts_desc && !idesc.trim().is_empty() {
+                    push_name(&idesc);
+                }
+            } else if let Some((iname, val_expr, unit_id_opt)) =
+                extract_measure_rep_item_fields(item)
+            {
+                let vu = val_expr.to_ascii_uppercase();
+                let is_density_typed =
+                    vu.contains("MASS_DENSITY_MEASURE") || vu.contains("DENSITY_MEASURE");
+                let is_density_named = is_density_item_label(&iname);
+                let is_density_unit = unit_id_opt.is_some_and(|uid| {
+                    resolve_density_unit_to_g_cm3_checked(&entities, uid, &mut BTreeSet::new())
+                        .is_ok()
+                });
+                if is_density_typed || is_density_named || is_density_unit {
+                    let Some(raw_val) = parse_p21_f64(&val_expr) else {
+                        unit_errors.push(format!(
+                            "STEP-Dichte-Entitaet #{item_id} enthaelt keinen gueltigen Zahlenwert ('{val_expr}')"
+                        ));
+                        continue;
+                    };
+                    let Some(uid) = unit_id_opt else {
+                        unit_errors.push(format!(
+                            "STEP-Dichte-Entitaet #{item_id} besitzt keine explizite Dichteeinheit (fail-closed)"
+                        ));
+                        continue;
+                    };
+                    match resolve_density_unit_to_g_cm3_checked(
+                        &entities,
+                        uid,
+                        &mut BTreeSet::new(),
+                    ) {
+                        Ok(scale_g_cm3) => {
+                            let rho = raw_val * scale_g_cm3;
+                            if rho.is_finite() && (0.05..=25.0).contains(&rho) {
+                                densities_g_cm3.push(rho);
+                            } else {
+                                unit_errors.push(format!(
+                                    "STEP-Dichte-Entitaet #{item_id} liefert unphysikalische Dichte {rho:.6} g/cm³"
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            unit_errors.push(format!("STEP-Dichte-Entitaet #{item_id}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Reconcile parsed material names and densities strictly (fail-closed on conflict/unknown)
+    let primary_material_name = material_names.first().cloned();
+    let mut distinct_densities: Vec<f64> = Vec::new();
+    for rho in densities_g_cm3 {
+        if !distinct_densities
+            .iter()
+            .any(|&d| ((rho - d) / d.max(1e-9)).abs() <= 1e-3)
+        {
+            distinct_densities.push(rho);
+        }
+    }
+    let density_g_cm3 = if distinct_densities.len() == 1 {
+        Some(distinct_densities[0])
+    } else if distinct_densities.len() > 1 {
+        warnings.push(format!(
+            "Widerspruechliche STEP-Dichtewerte erkannt ({:?} g/cm³) — fail-closed UnassignedUnknown",
+            distinct_densities
+        ));
+        None
+    } else {
+        None
+    };
+
+    let mut matched_kinds: Vec<crate::MaterialKind> = Vec::new();
+    for name in &material_names {
+        if let Some(mk) = crate::MaterialKind::from_step_designation(name) {
+            if !matched_kinds.contains(&mk) {
+                matched_kinds.push(mk);
+            }
+        }
+    }
+
+    let mut resolved_material: Option<crate::MaterialKind> = None;
+    if matched_kinds.len() > 1 {
+        warnings.push(format!(
+            "Mehrdeutige/widerspruechliche STEP-Werkstoffangaben ({:?}) — fail-closed UnassignedUnknown",
+            matched_kinds
+        ));
+    } else if matched_kinds.len() == 1 {
+        let candidate = matched_kinds[0];
+        if !unit_errors.is_empty() || !warnings.is_empty() {
+            warnings.push(format!(
+                "STEP-Werkstoff {:?} wegen Einheiten- oder Dichtekonflikt nicht verifiziert",
+                candidate
+            ));
+        } else if let Some(rho) = density_g_cm3 {
+            let expected = candidate.density_g_cm3();
+            let rel_diff = ((rho - expected) / expected).abs();
+            if rel_diff <= 0.05 {
+                resolved_material = Some(candidate);
+            } else {
+                warnings.push(format!(
+                    "STEP-Werkstoffkonflikt: Bezeichnung '{}' ({:?}, Soll-Dichte {:.2} g/cm³) widerspricht STEP MASS_DENSITY_MEASURE {:.4} g/cm³ (Abweichung {:.1}% > 5%)",
+                    primary_material_name.as_deref().unwrap_or(""),
+                    candidate,
+                    expected,
+                    rho,
+                    rel_diff * 100.0
+                ));
+            }
+        } else {
+            resolved_material = Some(candidate);
+        }
+    } else if found_semantic_entities {
+        warnings.push(format!(
+            "STEP-Werkstoffangabe '{}' (Dichte: {:?} g/cm³) konnte keinem bekannten Hainbuch-Werkstoff eindeutig zugeordnet werden — fail-closed UnassignedUnknown",
+            primary_material_name.as_deref().unwrap_or("<ohne Bezeichnung>"),
+            density_g_cm3
+        ));
+    }
+
+    StepSemanticMaterialReport {
+        found_semantic_entities,
+        is_ap242,
+        material_names,
+        primary_material_name,
+        density_g_cm3,
+        resolved_material,
+        unit_errors,
+        warnings,
+    }
+}
+
+/// Injects standard ISO 10303-214 / AP242 semantic material entities (`MATERIAL_DESIGNATION`,
+/// `PROPERTY_DEFINITION`, `PROPERTY_DEFINITION_REPRESENTATION`, `REPRESENTATION`,
+/// `DESCRIPTIVE_REPRESENTATION_ITEM`, and `MEASURE_REPRESENTATION_ITEM` with `MASS_DENSITY_MEASURE`
+/// in SI `kg/m³` via `DERIVED_UNIT`) into a STEP Part-21 exchange string.
+///
+/// Anchors cleanly to the file's existing `PRODUCT_DEFINITION` / `PRODUCT_DEFINITION_SHAPE` and
+/// 3D `GEOMETRIC_REPRESENTATION_CONTEXT` with strictly fresh sequential `#id`s (`0` dangling refs).
+pub fn inject_step_semantic_material(
+    step_text: &str,
+    material: crate::MaterialKind,
+) -> Result<String, String> {
+    let entities = parse_p21_entities(step_text);
+    if entities.is_empty() {
+        return Err("STEP-Datei enthaelt keine gueltige DATA-Sektion".into());
+    }
+
+    // Idempotent when identical semantic material is already present
+    let existing = parse_step_semantic_material(step_text);
+    if existing.resolved_material == Some(material) && existing.density_g_cm3.is_some() {
+        return Ok(step_text.to_string());
+    }
+
+    let max_id = entities.keys().next_back().copied().unwrap_or(0);
+    let pds_id = entities
+        .values()
+        .find(|e| e.kind == "PRODUCT_DEFINITION_SHAPE")
+        .map(|e| e.id)
+        .ok_or_else(|| "Keine PRODUCT_DEFINITION_SHAPE in STEP-Datei gefunden".to_string())?;
+    let pd_from_pds = entities.get(&pds_id).and_then(|pds| {
+        let args = split_p21_args(&pds.args_raw);
+        args.get(2)
+            .and_then(|a| parse_p21_ref(a))
+            .filter(|id| entities.contains_key(id))
+    });
+    let anchor_pd_id = pd_from_pds
+        .or_else(|| {
+            entities
+                .values()
+                .find(|e| e.kind == "PRODUCT_DEFINITION")
+                .map(|e| e.id)
+        })
+        .unwrap_or(pds_id);
+
+    let ctx_id = entities
+        .values()
+        .find(|e| {
+            if e.kind != "__COMPLEX__" {
+                return false;
+            }
+            let up = e.args_raw.to_ascii_uppercase();
+            up.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                && up.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        })
+        .or_else(|| {
+            entities.values().find(|e| {
+                e.kind == "GEOMETRIC_REPRESENTATION_CONTEXT"
+                    || (e.kind == "__COMPLEX__"
+                        && e.args_raw
+                            .to_ascii_uppercase()
+                            .contains("GEOMETRIC_REPRESENTATION_CONTEXT"))
+            })
+        })
+        .map(|e| e.id)
+        .ok_or_else(|| {
+            "Kein GEOMETRIC_REPRESENTATION_CONTEXT in STEP-Datei gefunden".to_string()
+        })?;
+
+    let (_, data_after) = find_p21_section_marker_outside_strings(step_text, "DATA", 0)
+        .ok_or_else(|| "DATA;-Abschnitt in STEP-Datei fehlt".to_string())?;
+    let (insert_at, _) =
+        find_p21_section_marker_outside_strings(step_text, "ENDSEC", data_after)
+            .ok_or_else(|| "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt".to_string())?;
+
+    let designation = escape_p21_string(material.step_designation());
+    let density_kg_m3 = material.density_g_cm3() * 1000.0;
+    if !density_kg_m3.is_finite() || density_kg_m3 <= 0.0 {
+        return Err(format!(
+            "Ungueltige Werkstoffdichte ({density_kg_m3} kg/m³) fuer {:?}",
+            material
+        ));
+    }
+
+    let id_mass_unit = max_id + 1;
+    let id_len_unit = max_id + 2;
+    let id_dm = max_id + 3;
+    let id_dl = max_id + 4;
+    let id_dens_unit = max_id + 5;
+    let id_desc = max_id + 6;
+    let id_dens = max_id + 7;
+    let id_rep = max_id + 8;
+    let id_prop = max_id + 9;
+    let id_pdr = max_id + 10;
+    let id_desig = max_id + 11;
+
+    let block = format!(
+        "#{id_mass_unit} = ( MASS_UNIT() NAMED_UNIT(*) SI_UNIT(.KILO.,.GRAM.) );\n\
+         #{id_len_unit} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.) );\n\
+         #{id_dm} = DERIVED_UNIT_ELEMENT(#{id_mass_unit},1.0);\n\
+         #{id_dl} = DERIVED_UNIT_ELEMENT(#{id_len_unit},-3.0);\n\
+         #{id_dens_unit} = DERIVED_UNIT((#{id_dm},#{id_dl}));\n\
+         #{id_desc} = DESCRIPTIVE_REPRESENTATION_ITEM('material name','{designation}');\n\
+         #{id_dens} = MEASURE_REPRESENTATION_ITEM('mass density',MASS_DENSITY_MEASURE({density_kg_m3:.6}),#{id_dens_unit});\n\
+         #{id_rep} = REPRESENTATION('material property',(#{id_desc},#{id_dens}),#{ctx_id});\n\
+         #{id_prop} = PROPERTY_DEFINITION('material property','ISO 10303-214/AP242 material definition',#{pds_id});\n\
+         #{id_pdr} = PROPERTY_DEFINITION_REPRESENTATION(#{id_prop},#{id_rep});\n\
+         #{id_desig} = MATERIAL_DESIGNATION('{designation}',(#{anchor_pd_id}));\n"
+    );
+
+    let mut out = String::with_capacity(step_text.len() + block.len() + 16);
+    out.push_str(&step_text[..insert_at]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&block);
+    out.push_str(&step_text[insert_at..]);
+    Ok(out)
+}
+
+/// Cryptographically and geometrically verifies an optional `.pmi.json` sidecar alongside a STEP
+/// file against the STEP file's exact `actual_step_sha256`, `actual_volume_mm3`, and
+/// `actual_face_count`.
+///
+/// Strict fail-closed policy:
+/// - Rejects symlinks, non-regular files, oversized (> 16 MiB) files, and invalid JSON.
+/// - Requires exact `step_sha256` match AND `geometry_binding.{volume_mm3, face_count}` match
+///   (`<= 0.1%` volume relative tolerance and exact `face_count`).
+/// - Rejects sidecars whose `material_verified` is `false`, `material_status` is
+///   `UnassignedUnknown`, `density_g_cm3` contradicts `material_kind`, or `sidecar_material_seal_sha256`
+///   does not match!
+pub fn verify_step_material_sidecar(
+    sidecar_path: &std::path::Path,
+    actual_step_sha256: &str,
+    actual_volume_mm3: f64,
+    actual_face_count: u32,
+) -> StepSidecarMaterialCheck {
+    const MAX_SIDECAR_BYTES: usize = 16 * 1024 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(sidecar_path) else {
+        return StepSidecarMaterialCheck::NotPresent;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: format!(
+                "Sidecar '{}' rejected: symlink or non-regular file",
+                sidecar_path.display()
+            ),
+        };
+    }
+    let raw = match crate::project::read_regular_text_bounded(
+        sidecar_path,
+        MAX_SIDECAR_BYTES,
+        "STEP PMI sidecar (.pmi.json)",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: format!("Sidecar read failed: {e}"),
+            };
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: format!("Malformed sidecar JSON: {e}"),
+            };
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: "Sidecar JSON root is not an object".into(),
+        };
+    };
+
+    // 1. Cryptographic STEP SHA-256 match (mandatory!)
+    let geom_obj = obj.get("geometry_binding").and_then(|v| v.as_object());
+    let sidecar_sha = obj.get("step_sha256").and_then(|v| v.as_str()).or_else(|| {
+        geom_obj
+            .and_then(|g| g.get("step_sha256"))
+            .and_then(|v| v.as_str())
+    });
+    let Some(sidecar_sha) = sidecar_sha else {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: "Sidecar missing mandatory cryptographic step_sha256 binding".into(),
+        };
+    };
+    if sidecar_sha.len() != 64
+        || !sidecar_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || !sidecar_sha.eq_ignore_ascii_case(actual_step_sha256.trim())
+    {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: format!(
+                "Sidecar step_sha256 mismatch (sidecar={}, actual={})",
+                sidecar_sha,
+                actual_step_sha256.trim()
+            ),
+        };
+    }
+    if let Some(g_sha) = geom_obj
+        .and_then(|g| g.get("step_sha256"))
+        .and_then(|v| v.as_str())
+    {
+        if !g_sha.eq_ignore_ascii_case(actual_step_sha256.trim()) {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: format!(
+                    "Sidecar geometry_binding.step_sha256 mismatch ({g_sha} != {})",
+                    actual_step_sha256.trim()
+                ),
+            };
+        }
+    }
+
+    // 2. Geometry binding match (volume_mm3 + face_count mandatory!)
+    let sidecar_vol = geom_obj
+        .and_then(|g| g.get("volume_mm3"))
+        .or_else(|| obj.get("volume_mm3"))
+        .and_then(|v| v.as_f64());
+    let sidecar_faces = geom_obj
+        .and_then(|g| g.get("face_count"))
+        .or_else(|| obj.get("face_count"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let (Some(svol), Some(sfaces)) = (sidecar_vol, sidecar_faces) else {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: "Sidecar missing mandatory geometry_binding (volume_mm3 / face_count)".into(),
+        };
+    };
+    if !svol.is_finite()
+        || svol <= 0.0
+        || !actual_volume_mm3.is_finite()
+        || actual_volume_mm3 <= 0.0
+    {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: format!(
+                "Sidecar invalid volume_mm3 binding (sidecar={svol}, actual={actual_volume_mm3})"
+            ),
+        };
+    }
+    let vol_rel_err = ((svol - actual_volume_mm3) / actual_volume_mm3).abs();
+    if vol_rel_err > CAXIF_DEFAULT_REL_TOL {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: format!(
+                "Sidecar volume_mm3 mismatch (sidecar={svol:.4} mm³ vs actual={actual_volume_mm3:.4} mm³, rel_err={:.4}% > 0.10%)",
+                vol_rel_err * 100.0
+            ),
+        };
+    }
+    if sfaces != actual_face_count {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: format!(
+                "Sidecar face_count mismatch (sidecar={sfaces} vs actual={actual_face_count})"
+            ),
+        };
+    }
+
+    // 3. Verified material claim check (NEVER accept unassigned/unverified!)
+    if obj.get("material_verified").and_then(|v| v.as_bool()) == Some(false) {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: "Sidecar explicitly marks material_verified=false (UnassignedUnknown)".into(),
+        };
+    }
+    if let Some(st_val) = obj.get("material_status") {
+        if let Ok(status) =
+            serde_json::from_value::<crate::MaterialAssignmentStatus>(st_val.clone())
+        {
+            if !status.is_verified() {
+                return StepSidecarMaterialCheck::Rejected {
+                    reason: "Sidecar material_status is UnassignedUnknown".into(),
+                };
+            }
+        }
+    }
+
+    let mat_from_kind = obj
+        .get("material_kind")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<crate::MaterialKind>(v.clone()).ok());
+    let mat_from_name = obj
+        .get("material")
+        .and_then(|v| v.as_str())
+        .and_then(crate::MaterialKind::from_step_designation);
+    if let (Some(mk), Some(mn)) = (mat_from_kind, mat_from_name) {
+        if mk != mn {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: format!(
+                    "Sidecar material_kind ({mk:?}) conflicts with sidecar material name ({mn:?})"
+                ),
+            };
+        }
+    }
+    let Some(material) = mat_from_kind.or(mat_from_name) else {
+        return StepSidecarMaterialCheck::Rejected {
+            reason: "Sidecar contains no recognized verified material_kind".into(),
+        };
+    };
+
+    // 4. Density consistency check
+    let sidecar_density = obj.get("density_g_cm3").and_then(|v| v.as_f64());
+    if let Some(sd) = sidecar_density {
+        let expected = material.density_g_cm3();
+        if !sd.is_finite() || ((sd - expected) / expected).abs() > 0.02 {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: format!(
+                    "Sidecar density_g_cm3 ({sd:.4}) conflicts with {:?} ({expected:.2} g/cm³)",
+                    material
+                ),
+            };
+        }
+    }
+
+    // 5. Optional integrity seal check (always present on Hainbuch-exported AP242 sidecars)
+    if let Some(seal) = obj
+        .get("sidecar_material_seal_sha256")
+        .and_then(|v| v.as_str())
+    {
+        let expected_seal = compute_sidecar_material_seal_sha256(
+            sidecar_sha,
+            svol,
+            sfaces,
+            material,
+            sidecar_density.unwrap_or_else(|| material.density_g_cm3()),
+        );
+        if !seal.eq_ignore_ascii_case(&expected_seal) {
+            return StepSidecarMaterialCheck::Rejected {
+                reason: "Sidecar material integrity seal mismatch (tampered .pmi.json)".into(),
+            };
+        }
+    }
+
+    StepSidecarMaterialCheck::Verified {
+        material,
+        step_sha256: sidecar_sha.to_ascii_lowercase(),
+        volume_mm3: svol,
+        face_count: sfaces,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5781,5 +7015,107 @@ END-ISO-10303-21;\n";
         let bad_audit = audit_step_part21_graph(&broken);
         assert!(bad_audit.dangling_refs.contains(&(63, 99999)));
         assert!(!bad_audit.issues.is_empty());
+    }
+
+    #[test]
+    fn semantic_material_inject_parse_units_conflicts_and_format_extension_validation() {
+        // 1. Inject ISO 10303-214/AP242 semantic material into SAMPLE_STEP & audit graph (0 dangling refs!)
+        let enriched =
+            inject_step_semantic_material(SAMPLE_STEP, crate::MaterialKind::Aluminum6061)
+                .expect("inject semantic material");
+        let parsed = parse_step_semantic_material(&enriched);
+        assert!(parsed.found_semantic_entities);
+        assert_eq!(
+            parsed.resolved_material,
+            Some(crate::MaterialKind::Aluminum6061)
+        );
+        assert!((parsed.density_g_cm3.expect("density") - 2.70).abs() < 1e-4);
+        assert!(parsed.unit_errors.is_empty() && parsed.warnings.is_empty());
+        // Idempotent re-injection must not duplicate entities
+        let enriched2 = inject_step_semantic_material(&enriched, crate::MaterialKind::Aluminum6061)
+            .expect("idempotent re-inject");
+        assert_eq!(enriched, enriched2);
+
+        // 2. Third-party ISO 10303 STEP with imperial lb/in^3 density (0.0975 lb/in^3 ~= 2.70 g/cm^3)
+        let third_party_imperial = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION('design','',#2,#3);\n\
+#4 = PRODUCT_DEFINITION_SHAPE('','',#1);\n\
+#5 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10)) REPRESENTATION_CONTEXT('','3D') );\n\
+#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#10);\n\
+#12 = ( CONVERSION_BASED_UNIT('INCH',#11) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#13 = ( MASS_UNIT() NAMED_UNIT(*) SI_UNIT(.KILO.,.GRAM.) );\n\
+#14 = MASS_MEASURE_WITH_UNIT(MASS_MEASURE(0.45359237),#13);\n\
+#15 = ( CONVERSION_BASED_UNIT('POUND',#14) MASS_UNIT() NAMED_UNIT(*) );\n\
+#16 = DERIVED_UNIT_ELEMENT(#15,1.0);\n\
+#17 = DERIVED_UNIT_ELEMENT(#12,-3.0);\n\
+#18 = DERIVED_UNIT((#16,#17));\n\
+#19 = MEASURE_REPRESENTATION_ITEM('density',MASS_DENSITY_MEASURE(0.097544),#18);\n\
+#20 = REPRESENTATION('material property',(#19),#5);\n\
+#21 = PROPERTY_DEFINITION('material property','',#4);\n\
+#22 = PROPERTY_DEFINITION_REPRESENTATION(#21,#20);\n\
+#23 = MATERIAL_DESIGNATION('AA 6061-T6',(#1));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let imp_rep = parse_step_semantic_material(third_party_imperial);
+        assert_eq!(
+            imp_rep.resolved_material,
+            Some(crate::MaterialKind::Aluminum6061)
+        );
+        assert!((imp_rep.density_g_cm3.expect("imperial density") - 2.70).abs() < 0.01);
+
+        // 3. Conflicting name vs density (Aluminum 6061 name + Steel 7850 kg/m^3 density) -> FAIL CLOSED!
+        let conflicting = enriched.replace(
+            "MASS_DENSITY_MEASURE(2700.000000)",
+            "MASS_DENSITY_MEASURE(7850.000000)",
+        );
+        let conf_rep = parse_step_semantic_material(&conflicting);
+        assert_eq!(conf_rep.resolved_material, None);
+        assert!(!conf_rep.warnings.is_empty());
+
+        // 4. Comment-only material MUST NEVER be parsed as semantic ISO 10303 material!
+        let comment_only = format!("/* MATERIAL: Aluminium 6061-T6 */\n{SAMPLE_STEP}");
+        let com_rep = parse_step_semantic_material(&comment_only);
+        assert!(!com_rep.found_semantic_entities);
+        assert_eq!(com_rep.resolved_material, None);
+
+        // 5. Strict export format vs file extension validation
+        assert_eq!(
+            validate_export_format_extension("step", std::path::Path::new("part.step")).unwrap(),
+            CanonicalExportFormat::Step
+        );
+        assert_eq!(
+            validate_export_format_extension("ap242", std::path::Path::new("part.STP")).unwrap(),
+            CanonicalExportFormat::StepAp242
+        );
+        assert_eq!(
+            validate_export_format_extension("iges", std::path::Path::new("part.igs")).unwrap(),
+            CanonicalExportFormat::Iges
+        );
+        assert_eq!(
+            validate_export_format_extension("stl", std::path::Path::new("part.stl")).unwrap(),
+            CanonicalExportFormat::Stl
+        );
+        assert!(
+            validate_export_format_extension("step", std::path::Path::new("mislabeled.stl"))
+                .is_err()
+        );
+        assert!(validate_export_format_extension(
+            "step_ap242",
+            std::path::Path::new("mislabeled.stl")
+        )
+        .is_err());
+        assert!(
+            validate_export_format_extension("stl", std::path::Path::new("mislabeled.step"))
+                .is_err()
+        );
+        assert!(
+            validate_export_format_extension("3mf", std::path::Path::new("wrong.stl")).is_err()
+        );
+        assert!(
+            validate_export_format_extension("svg", std::path::Path::new("wrong.pdf")).is_err()
+        );
+        assert!(
+            validate_export_format_extension("step", std::path::Path::new("no_extension")).is_err()
+        );
     }
 }

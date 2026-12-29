@@ -5244,6 +5244,7 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
     use hainbuch_core::metrology::{BalancingAxis, Iso1940Grade};
     use hainbuch_core::openfoam::{
         compute_kss_windage_analysis_strict, infer_openfoam_config_from_part,
+        CoolantPassageProvenance, FlushingVerdict, OpenFoamOverallVerdict,
     };
     use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig, CampbellStatus};
     use hainbuch_core::tolerance_scan::{
@@ -5495,15 +5496,43 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
         cfd_cfg.supply_pressure_bar = 40.0;
         let cfd_rep = compute_kss_windage_analysis_strict(&cfd_cfg)
             .unwrap_or_else(|e| panic!("{file_name} strict CFD failed: {e}"));
-        assert!(
-            cfd_rep.conservation_passed
-                && cfd_rep.energy_balance_error_rel < 1e-6
-                && cfd_rep.jet_velocity_m_s > 40.0
-                && !cfd_rep.used_fallback_defaults,
-            "{file_name} KSS-CFD failed: v={:.1} m/s, err={:.2e}",
-            cfd_rep.jet_velocity_m_s,
-            cfd_rep.energy_balance_error_rel
-        );
+        if file_name == "futterkoerper_toplus_mini_65_ap140_10000747.hcad" {
+            // AP140 10000747 has ZERO KSS coolant channels (only mounting/bolt holes, balance
+            // holes, and blind grease nipples) -> MUST fail closed with 0 confirmed passages!
+            assert_eq!(
+                cfd_cfg.flush_bore_count, 0,
+                "{file_name} must not promote bolt/mounting holes to KSS channels"
+            );
+            assert!(cfd_cfg.confirmed_passages.is_empty());
+            assert_eq!(
+                cfd_cfg.passage_provenance,
+                CoolantPassageProvenance::NoneConfirmed
+            );
+            assert_eq!(cfd_rep.jet_velocity_m_s, 0.0);
+            assert_eq!(cfd_rep.total_flow_l_min, 0.0);
+            assert_eq!(cfd_rep.flushing_verdict, FlushingVerdict::NotVerified);
+            assert_eq!(cfd_rep.overall_verdict, OpenFoamOverallVerdict::NotVerified);
+            assert!(!cfd_rep.case_suitability.case_export_allowed);
+            assert!(!cfd_rep.used_fallback_defaults);
+        } else {
+            // EVO Pro & EVO Serie carry explicit EVO_KSS_Hochdruck_Spuelkanaele_* features
+            assert_eq!(
+                cfd_cfg.passage_provenance,
+                CoolantPassageProvenance::ExplicitKssFeature,
+                "{file_name} must recognize explicit KSS flush channels"
+            );
+            assert_eq!(cfd_cfg.confirmed_passages.len(), 6);
+            assert!(cfd_rep.case_suitability.case_export_allowed);
+            assert!(
+                cfd_rep.conservation_passed
+                    && cfd_rep.energy_balance_error_rel < 1e-6
+                    && cfd_rep.jet_velocity_m_s > 40.0
+                    && !cfd_rep.used_fallback_defaults,
+                "{file_name} KSS-CFD failed: v={:.1} m/s, err={:.2e}",
+                cfd_rep.jet_velocity_m_s,
+                cfd_rep.energy_balance_error_rel
+            );
+        }
 
         // 2d. Engineering Evidence Graph Integrity, B-Rep Wall Thickness & Zero Solver Errors
         // Run full B-Rep ray-cast wall thickness + Evidence Graph on the 2-piece EVO SERIE body

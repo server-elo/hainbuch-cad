@@ -7,7 +7,8 @@ use crate::commands::{PendingFeatureType, SketchTool};
 use crate::document::{DocumentController, MeshQualityPreset};
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    active_theme_tokens, ThemeMode, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
+    active_theme_tokens, ThemeMode, CAD_AMBER, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
+    SW_BORDER,
 };
 use crate::ui::{tr, CenterMode, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
@@ -1961,25 +1962,65 @@ pub fn draw_command_ribbon(
                             ui.selectable_value(&mut selection.filter, f, f.label_de());
                         }
                         ui.separator();
-                        ui.label(RichText::new("Werkstoff:").small().color(CAD_MUTED));
-                        egui::ComboBox::from_id_salt("material_combo_v4")
-                            .selected_text(ctrl.doc.material.name())
-                            .width(165.0)
+                        ui.label(
+                            RichText::new("Werkstoff:").small().color(
+                                if ctrl.doc.has_verified_material() {
+                                    CAD_MUTED
+                                } else {
+                                    HAINBUCH_RED
+                                },
+                            ),
+                        );
+                        let mat_selected_txt = if ctrl.doc.has_verified_material() {
+                            RichText::new(ctrl.doc.material_display_name())
+                        } else {
+                            RichText::new("UNBEKANNT / nicht zugeordnet")
+                                .strong()
+                                .color(HAINBUCH_RED)
+                        };
+                        let mat_resp = egui::ComboBox::from_id_salt("material_combo_v4")
+                            .selected_text(mat_selected_txt)
+                            .width(195.0)
                             .show_ui(ui, |ui| {
+                                if !ctrl.doc.has_verified_material() {
+                                    ui.colored_label(
+                                        CAD_AMBER,
+                                        RichText::new(
+                                            "Werkstoff unbekannt — bitte explizit zuweisen:",
+                                        )
+                                        .small()
+                                        .strong(),
+                                    );
+                                    ui.separator();
+                                }
                                 for mat in MaterialKind::ALL {
-                                    let is_cur = ctrl.doc.material == mat;
-                                    if ui.selectable_label(is_cur, mat.name()).clicked() && !is_cur
+                                    let is_cur = ctrl.doc.has_verified_material()
+                                        && ctrl.doc.material == mat;
+                                    if ui.selectable_label(is_cur, mat.name()).clicked()
+                                        && !is_cur
+                                        && ctrl.assign_material_explicit_with_undo(
+                                            mat,
+                                            format!("Werkstoff: {}", mat.name()),
+                                        )
                                     {
-                                        ctrl.push_undo_atomic();
-                                        ctrl.doc.material = mat;
-                                        ctrl.mass_grams = (ctrl.mass_props.volume_mm3 / 1000.0)
-                                            * ctrl.doc.material.density_g_cm3();
-                                        ctrl.refresh_provenance_hashes_after_visual_edit();
-                                        ctrl.dirty = true;
                                         action = RibbonAction::MaterialChanged;
                                     }
                                 }
                             });
+                        if !ctrl.doc.has_verified_material() {
+                            let prov = ctrl.doc.material_provenance_effective();
+                            let tip = match prov.sidecar_rejection_reason {
+                                Some(ref reason) => format!(
+                                    "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert\n{}\nSidecar abgelehnt: {reason}",
+                                    prov.source_detail
+                                ),
+                                None => format!(
+                                    "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert\n{}",
+                                    prov.source_detail
+                                ),
+                            };
+                            let _ = mat_resp.response.on_hover_text(tip);
+                        }
                     }
 
                     RibbonTab::View => {

@@ -16,7 +16,7 @@ use hainbuch_core::drawing::{
     AuxiliaryViewSpec, DatumTag, DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol,
     ManualDimension, ManualDimensionKind, SheetOrientation, SheetSize,
 };
-use hainbuch_core::featureworks::recognize_brep_features;
+use hainbuch_core::featureworks::recognize_brep_features_with_provenance;
 use hainbuch_core::fem::{
     evaluate_combined_modal_campbell_verdict, validate_opt_fem_grid_resolution,
     validate_opt_modal_num_modes, BoundarySide, BucklingFemConfig, ElastoplasticFemConfig,
@@ -32,8 +32,9 @@ use hainbuch_core::metrology::{
     BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
 };
 use hainbuch_core::openfoam::{
-    compute_kss_windage_analysis_strict, export_openfoam_case, find_openfoam_binary,
-    infer_openfoam_config_from_part, run_openfoam_case, CoolantFluid, OpenFoamConfig,
+    confirm_coolant_passages_for_part, evaluate_openfoam_for_part, export_openfoam_case,
+    find_openfoam_binary, infer_openfoam_config_from_part, run_openfoam_workflow_for_part,
+    CoolantFluid, OpenFoamConfig, OpenFoamOverallVerdict, OpenFoamSolverOutcome,
 };
 use hainbuch_core::optimizer::{
     apply_auto_balance_hole, apply_kss_flush_channels, apply_material_and_parameters,
@@ -64,9 +65,11 @@ use hainbuch_core::tolerance_scan::{
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVerificationScope};
 use hainbuch_core::{
-    lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
-    FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
-    RebuildCache, RebuildOutput, RefPlaneDef, Severity, Sketch3D, SurfaceKind, UndoHistory,
+    export_step_with_semantic_material, lookup_thread_spec, validate_export_format_extension,
+    BasePlane, BooleanOp, CanonicalExportFormat, DependencyGraph, EdgeSignature, FaceSignature,
+    FeatureId, FeatureKind, KnurlPattern, MaterialAssignmentStatus, MaterialKind, PartDocument,
+    PlaneRef, ProjectedCurve2D, RebuildCache, RebuildOutput, RefPlaneDef, Severity, Sketch3D,
+    SurfaceKind, UndoHistory,
 };
 use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
@@ -452,6 +455,8 @@ pub struct AgentSession {
     last_verification_invalidation_reason: Option<String>,
     hcproj_temp_dir: Option<PrivateTempDir>,
     lightweight_cache_dir: Option<PrivateTempDir>,
+    /// Optional explicit OpenFOAM solver binary override (used by hermetic tests without `env::set_var`).
+    openfoam_solver_bin_override: Option<PathBuf>,
 }
 
 impl Default for AgentSession {
@@ -485,6 +490,7 @@ impl AgentSession {
             last_verification_invalidation_reason: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
+            openfoam_solver_bin_override: None,
         }
     }
 
@@ -512,7 +518,38 @@ impl AgentSession {
             last_verification_invalidation_reason: None,
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
+            openfoam_solver_bin_override: None,
         }
+    }
+
+    /// Configures an optional explicit OpenFOAM solver binary override (hermetic, zero `env::set_var`).
+    pub fn with_openfoam_solver_bin_override(mut self, path: Option<PathBuf>) -> Self {
+        self.openfoam_solver_bin_override = path;
+        self
+    }
+
+    /// Sets or clears an explicit OpenFOAM solver binary override on this session.
+    pub fn set_openfoam_solver_bin_override(&mut self, path: Option<PathBuf>) {
+        self.openfoam_solver_bin_override = path;
+    }
+
+    /// Explicitly assigns a verified engineering material on the active document, transitioning
+    /// `UnassignedUnknown` -> `ExplicitUserAssigned`, updating mass properties, and invalidating
+    /// any stale verification binding.
+    pub fn set_material(&mut self, mat: MaterialKind) {
+        self.history.push(self.doc.clone());
+        self.doc.assign_material_explicit(mat);
+        self.last_build.mass_grams = if self.doc.has_verified_material()
+            && self.last_build.solid.is_some()
+            && self.last_build.mass_props.volume_mm3.is_finite()
+            && self.last_build.mass_props.volume_mm3 > 0.0
+        {
+            (self.last_build.mass_props.volume_mm3 / 1000.0) * self.doc.material.density_g_cm3()
+        } else {
+            0.0
+        };
+        self.bump_doc_revision_and_invalidate_verification("set_material");
+        self.sync_session_evidence_if_present();
     }
 
     /// Enables or disables fail-closed release-artifact gating inside `call_tool` once a
@@ -1101,9 +1138,50 @@ impl AgentSession {
             brep_sha256,
             model_fingerprint_sha256: self.model_fingerprint(),
             active_configuration: self.doc.active_configuration.clone(),
-            material: format!("{:?}", self.doc.material),
+            material: if self.doc.has_verified_material() {
+                format!("{:?}", self.doc.material)
+            } else {
+                format!("{:?}", self.doc.material_status)
+            },
             pmi_digest_sha256: self.pmi_digest_sha256(),
         }
+    }
+
+    fn geometry_provenance_json(&self) -> Value {
+        let mut val =
+            serde_json::to_value(&self.doc.geometry_provenance).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("has_native_feature_history").or_insert_with(|| {
+                json!(self.doc.geometry_provenance.has_native_feature_history())
+            });
+            obj.entry("is_faceted_mesh")
+                .or_insert_with(|| json!(self.doc.geometry_provenance.is_faceted_mesh()));
+            obj.entry("format_limitations").or_insert_with(|| json!([]));
+        }
+        val
+    }
+
+    fn attach_document_provenance_fields(&self, obj: &mut serde_json::Map<String, Value>) {
+        obj.insert(
+            "material_status".into(),
+            serde_json::to_value(self.doc.material_status).unwrap_or_default(),
+        );
+        obj.insert(
+            "material_provenance".into(),
+            serde_json::to_value(self.doc.material_provenance_effective()).unwrap_or_default(),
+        );
+        obj.insert(
+            "verified_mass_kg".into(),
+            json!(self.doc.verified_mass_kg(&self.last_build)),
+        );
+        obj.insert(
+            "material_display_name".into(),
+            json!(self.doc.material_display_name()),
+        );
+        obj.insert(
+            "geometry_provenance".into(),
+            self.geometry_provenance_json(),
+        );
     }
 
     fn bump_doc_revision_and_invalidate_verification(&mut self, trigger: &str) {
@@ -1266,18 +1344,22 @@ impl AgentSession {
                 "brep_volume_error_pct": mq.brep_volume_error_pct,
                 "grade": mq.grade,
             });
-            let inertia = solid.inertia_tensor();
-            let mi = inertia.mass_inertia_kg_mm2(self.doc.material.density_g_cm3());
-            let rog = inertia.radii_of_gyration_mm(mp.volume_mm3);
-            let inertia_json = json!({
-                "ixx": mi.ixx,
-                "iyy": mi.iyy,
-                "izz": mi.izz,
-                "i1": mi.i1,
-                "i2": mi.i2,
-                "i3": mi.i3,
-                "radii_of_gyration_mm": rog,
-            });
+            let inertia_json = if self.doc.has_verified_material() {
+                let inertia = solid.inertia_tensor();
+                let mi = inertia.mass_inertia_kg_mm2(self.doc.material.density_g_cm3());
+                let rog = inertia.radii_of_gyration_mm(mp.volume_mm3);
+                json!({
+                    "ixx": mi.ixx,
+                    "iyy": mi.iyy,
+                    "izz": mi.izz,
+                    "i1": mi.i1,
+                    "i2": mi.i2,
+                    "i3": mi.i3,
+                    "radii_of_gyration_mm": rog,
+                })
+            } else {
+                Value::Null
+            };
             (mq_json, inertia_json)
         } else {
             (Value::Null, Value::Null)
@@ -1311,16 +1393,36 @@ impl AgentSession {
             },
         });
 
+        let mut mass_props = Self::mass_props_json(&self.last_build);
+        if let Some(mp_obj) = mass_props.as_object_mut() {
+            mp_obj.insert(
+                "verified_mass_kg".into(),
+                json!(self.doc.verified_mass_kg(&self.last_build)),
+            );
+            mp_obj.insert(
+                "material_status".into(),
+                serde_json::to_value(self.doc.material_status).unwrap_or_default(),
+            );
+        }
         let mut summary = json!({
             "ok": !self.last_build.has_errors(),
             "geometry_stale": self.last_build.geometry_stale,
             "blocked_feature_ids": self.last_build.blocked_feature_ids,
             "selective_cache_hits": self.last_build.selective_cache_hits,
             "part_name": self.doc.name,
-            "material": format!("{:?}", self.doc.material),
-            "material_label": self.doc.material.name(),
+            "material": if self.doc.has_verified_material() {
+                json!(format!("{:?}", self.doc.material))
+            } else {
+                Value::Null
+            },
+            "material_label": self.doc.material_display_name(),
+            "material_display_name": self.doc.material_display_name(),
+            "material_status": self.doc.material_status,
+            "material_provenance": self.doc.material_provenance_effective(),
+            "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+            "geometry_provenance": self.geometry_provenance_json(),
             "model_fingerprint_sha256": self.model_fingerprint(),
-            "mass_properties": Self::mass_props_json(&self.last_build),
+            "mass_properties": mass_props,
             "mesh_quality": mesh_quality,
             "inertia_kg_mm2": inertia_kg_mm2,
             "memory_telemetry": memory_telemetry,
@@ -1584,7 +1686,7 @@ impl AgentSession {
             _ => PartDocument::empty(name),
         };
         if let Some(m) = parsed_material {
-            next_doc.material = m;
+            next_doc.assign_material_explicit(m);
         }
 
         self.history.push(self.doc.clone());
@@ -1640,6 +1742,8 @@ impl AgentSession {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("ImportedCAD");
             let mut imported_doc = PartDocument::empty(stem);
+            // Fail closed upfront until verified ISO 10303 material or verified sidecar is proven.
+            imported_doc.material_status = MaterialAssignmentStatus::UnassignedUnknown;
             imported_doc.push_feature(
                 format!("CAD_Import_{stem}"),
                 FeatureKind::ImportedStep { path: path.clone() },
@@ -1662,6 +1766,16 @@ impl AgentSession {
             }
             self.doc
                 .record_step_import_provenance(&self.last_build.step_import_reports);
+            self.doc
+                .apply_cad_import_provenance(&path, &self.last_build);
+            self.last_build.mass_grams = if self.doc.has_verified_material()
+                && self.last_build.mass_props.volume_mm3.is_finite()
+                && self.last_build.mass_props.volume_mm3 > 0.0
+            {
+                (self.last_build.mass_props.volume_mm3 / 1000.0) * self.doc.material.density_g_cm3()
+            } else {
+                0.0
+            };
             if matches!(ext.as_str(), "step" | "stp") {
                 let _ = self.doc.hydrate_step_semantic_pmi(
                     &path,
@@ -2899,29 +3013,49 @@ impl AgentSession {
             Err(msg) => return ToolResult::err(msg, json!({ "type": ftype })),
         };
 
-        let imported_step_path = match &kind {
-            FeatureKind::ImportedStep { path }
-                if !dry_run
-                    && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                        e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
-                    }) =>
-            {
-                Some(path.clone())
-            }
+        let imported_cad_path = match &kind {
+            FeatureKind::ImportedStep { path } if !dry_run => Some(path.clone()),
             _ => None,
         };
+        let had_no_prior_features = self.doc.features.is_empty();
 
         match self.run_transactional(dry_run, auto_rollback, |doc| {
             let fid = doc.push_feature(name, kind);
             Ok((Some(fid), json!({ "type": ftype })))
         }) {
             Ok((_fid, mut payload)) => {
-                if let Some(step_path) = imported_step_path {
+                if let Some(cad_path) = imported_cad_path {
+                    let is_step = cad_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
+                        });
                     self.doc
                         .record_step_import_provenance(&self.last_build.step_import_reports);
-                    if self.last_build.solid.is_some() && !self.last_build.mesh.faces.is_empty() {
+                    if had_no_prior_features
+                        && self.doc.material_status
+                            != MaterialAssignmentStatus::ExplicitUserAssigned
+                    {
+                        self.doc
+                            .apply_cad_import_provenance(&cad_path, &self.last_build);
+                        self.last_build.mass_grams = if self.doc.has_verified_material()
+                            && self.last_build.solid.is_some()
+                            && self.last_build.mass_props.volume_mm3.is_finite()
+                            && self.last_build.mass_props.volume_mm3 > 0.0
+                        {
+                            (self.last_build.mass_props.volume_mm3 / 1000.0)
+                                * self.doc.material.density_g_cm3()
+                        } else {
+                            0.0
+                        };
+                    }
+                    if is_step
+                        && self.last_build.solid.is_some()
+                        && !self.last_build.mesh.faces.is_empty()
+                    {
                         if let Ok(hyd_rep) = self.doc.hydrate_step_semantic_pmi(
-                            &step_path,
+                            &cad_path,
                             &self.last_build.mesh,
                             &self.last_build.tnp_registry,
                         ) {
@@ -2933,8 +3067,9 @@ impl AgentSession {
                             }
                         }
                     }
-                    if !self.doc.step_import_provenance.is_empty() {
-                        if let Some(obj) = payload.as_object_mut() {
+                    if let Some(obj) = payload.as_object_mut() {
+                        self.attach_document_provenance_fields(obj);
+                        if !self.doc.step_import_provenance.is_empty() {
                             obj.insert(
                                 "step_import_provenance".into(),
                                 serde_json::to_value(&self.doc.step_import_provenance)
@@ -4528,9 +4663,29 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let explicit_material: Option<MaterialKind> = match args.get("material") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(mat_str) = v.as_str() else {
+                    return ToolResult::err("'material' must be a string", json!({}));
+                };
+                match parse_material(mat_str) {
+                    Some(mat) => Some(mat),
+                    None => {
+                        return ToolResult::err(
+                            format!("Unknown material '{mat_str}'"),
+                            json!({ "material": mat_str }),
+                        );
+                    }
+                }
+            }
+        };
         let args_cloned = args.clone();
 
         match self.run_transactional(dry_run, auto_rollback, move |doc| {
+            if let Some(mat) = explicit_material {
+                doc.assign_material_explicit(mat);
+            }
             if let (Some(name), Some(expr)) = (
                 args_cloned.get("name").and_then(|v| v.as_str()),
                 args_cloned.get("expr").and_then(|v| v.as_str()),
@@ -4573,6 +4728,9 @@ impl AgentSession {
             Ok((_, mut payload)) => {
                 if !dry_run {
                     payload["evaluated_parameters"] = json!(self.last_build.resolved_parameters);
+                    if let Some(obj) = payload.as_object_mut() {
+                        self.attach_document_provenance_fields(obj);
+                    }
                     if let Some(ref eg) = self.evidence_graph {
                         payload["model_hash"] = json!(eg.model_hash.as_str());
                         payload["evidence_release_allowed"] = json!(eg.release_allowed);
@@ -4777,6 +4935,21 @@ impl AgentSession {
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for FEM analysis", json!({}));
         };
+        if !self.doc.has_verified_material() {
+            return ToolResult::err(
+                format!(
+                    "FEM analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material first.",
+                    self.doc.material_display_name()
+                ),
+                json!({
+                    "material_status": self.doc.material_status,
+                    "material_provenance": self.doc.material_provenance_effective(),
+                    "verified_mass_kg": Value::Null,
+                    "material_display_name": self.doc.material_display_name(),
+                    "geometry_provenance": self.geometry_provenance_json(),
+                }),
+            );
+        }
         let mut cfg = FemConfig {
             material: self.doc.material,
             ..Default::default()
@@ -5588,7 +5761,19 @@ impl AgentSession {
             Err(e) => return e,
         };
         let bound_snapshot = if cfg.material == self.doc.material {
-            hainbuch_core::fem::FemSolveSnapshot::capture(&self.doc, &self.last_build).ok()
+            match hainbuch_core::fem::FemSolveSnapshot::capture(&self.doc, &self.last_build) {
+                Ok(snap) => Some(snap),
+                Err(e) => {
+                    return ToolResult::err(
+                        format!("Static FEM pre-solve snapshot binding blocked: {e}"),
+                        json!({
+                            "analysis_type": "static",
+                            "material_status": self.doc.material_status,
+                            "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+                        }),
+                    );
+                }
+            }
         } else {
             None
         };
@@ -5894,6 +6079,16 @@ impl AgentSession {
     // Tool 16: cad_measure
     // -------------------------------------------------------------------------
     fn tool_measure(&self, args: &Value) -> ToolResult {
+        let mut res = self.tool_measure_inner(args);
+        if !res.is_error {
+            if let Some(obj) = res.payload.as_object_mut() {
+                self.attach_document_provenance_fields(obj);
+            }
+        }
+        res
+    }
+
+    fn tool_measure_inner(&self, args: &Value) -> ToolResult {
         let face_a_id = match parse_opt_strict_u32(args, "face_a") {
             Ok(v) => v,
             Err(e) => return ToolResult::err(e, json!({})),
@@ -6202,6 +6397,25 @@ impl AgentSession {
                     },
                 };
                 let mp = &self.last_build.mass_props;
+                if !self.doc.has_verified_material() {
+                    return ToolResult::err(
+                        format!(
+                            "Mass, inertia, and ISO 1940-1 balancing require a verified material (current status: {}). Explicitly assign a verified engineering material first.",
+                            self.doc.material_display_name()
+                        ),
+                        json!({
+                            "mode": "mass_inertia_balancing",
+                            "material": Value::Null,
+                            "material_status": self.doc.material_status,
+                            "material_provenance": self.doc.material_provenance_effective(),
+                            "material_display_name": self.doc.material_display_name(),
+                            "verified_mass_kg": Value::Null,
+                            "geometry_provenance": self.geometry_provenance_json(),
+                            "volume_mm3": mp.volume_mm3,
+                            "center_of_mass_mm": mp.center_of_mass,
+                        }),
+                    );
+                }
                 let density = self.doc.material.density_g_cm3();
                 let inertia_tensor = solid.inertia_tensor();
                 let inertia_kg_mm2 = inertia_tensor.mass_inertia_kg_mm2(density);
@@ -6893,8 +7107,11 @@ impl AgentSession {
         let buy_to_fly_bbox = bbox_vol / part_vol;
         let buy_to_fly_stock = stock_vol / part_vol;
         let removal_pct = ((1.0 - (part_vol / stock_vol)).clamp(0.0, 1.0)) * 100.0;
-        let density = self.doc.material.density_g_cm3();
-        let stock_mass_g = stock_vol * 1e-3 * density;
+        let stock_mass_g = if self.doc.has_verified_material() {
+            Some(stock_vol * 1e-3 * self.doc.material.density_g_cm3())
+        } else {
+            None
+        };
 
         // Deduplicate coaxial cylindrical surfaces using exact OCCT B-Rep parametric UV spans
         // and circular-edge topology (FIX-11) to distinguish true bores (closed circular edge or
@@ -7357,11 +7574,15 @@ impl AgentSession {
             ));
         }
 
-        // 7. Machinability notice for hard alloys
-        if matches!(
-            self.doc.material,
-            MaterialKind::TitaniumTi6Al4V | MaterialKind::Stainless304 | MaterialKind::Inconel718
-        ) {
+        // 7. Machinability notice for hard alloys (only when material is verified)
+        if self.doc.has_verified_material()
+            && matches!(
+                self.doc.material,
+                MaterialKind::TitaniumTi6Al4V
+                    | MaterialKind::Stainless304
+                    | MaterialKind::Inconel718
+            )
+        {
             recommendations.push(format!(
                 "{} exhibits low thermal conductivity / work hardening — use rigid clamping, climb milling, and high-pressure coolant.",
                 self.doc.material.name()
@@ -7406,8 +7627,15 @@ impl AgentSession {
             "dfm_score_note": "advisory_only_non_gating",
             "grade": verdict_summary.advisory_grade,
             "part_name": self.doc.name,
-            "material": format!("{:?}", self.doc.material),
-            "material_label": self.doc.material.name(),
+            "material": if self.doc.has_verified_material() {
+                json!(format!("{:?}", self.doc.material))
+            } else {
+                Value::Null
+            },
+            "material_label": self.doc.material_display_name(),
+            "material_display_name": self.doc.material_display_name(),
+            "material_status": self.doc.material_status,
+            "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
             "mass_grams": self.last_build.mass_grams,
             "stock_mass_grams": stock_mass_g,
             "part_bbox_mm": [dx, dy, dz],
@@ -8805,18 +9033,64 @@ impl AgentSession {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
         };
-        let format = args
-            .get("format")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| {
-                p.extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("step")
-                    .to_ascii_lowercase()
-            });
+        let format = match args.get("format") {
+            None | Some(Value::Null) => p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase(),
+            Some(v) => {
+                let Some(s) = v.as_str() else {
+                    return ToolResult::err(
+                        "'format' must be a string (step|step_ap242|iges|stl|3mf|brep|obj|gltf)",
+                        json!({ "output_path": out_path, "file_written": false, "bytes_written": 0 }),
+                    );
+                };
+                s.trim().to_ascii_lowercase()
+            }
+        };
 
-        if format == "step_ap242" || format == "ap242" {
+        // Fail closed on format-vs-extension conflict BEFORE creating any directory or touching/truncating any file!
+        let canonical_format = match validate_export_format_extension(&format, &p) {
+            Ok(fmt) => fmt,
+            Err(e) => {
+                return ToolResult::err(
+                    e,
+                    json!({
+                        "format": format,
+                        "output_path": out_path,
+                        "file_written": false,
+                        "bytes_written": 0,
+                    }),
+                );
+            }
+        };
+        if !matches!(
+            canonical_format,
+            CanonicalExportFormat::Step
+                | CanonicalExportFormat::StepAp242
+                | CanonicalExportFormat::Stl
+                | CanonicalExportFormat::Iges
+                | CanonicalExportFormat::ThreeMf
+                | CanonicalExportFormat::Brep
+                | CanonicalExportFormat::Obj
+                | CanonicalExportFormat::Gltf
+        ) {
+            return ToolResult::err(
+                format!(
+                    "Unsupported export format '{format}' for cad_export (supported: step|step_ap242|iges|stl|3mf|brep|obj|gltf)"
+                ),
+                json!({
+                    "format": format,
+                    "output_path": out_path,
+                    "file_written": false,
+                    "bytes_written": 0,
+                }),
+            );
+        }
+
+        if canonical_format == CanonicalExportFormat::StepAp242 {
             let pmi_candidate = p.with_extension("pmi.json");
             let Some(pmi_str) = pmi_candidate.to_str() else {
                 return ToolResult::err(
@@ -8852,22 +9126,21 @@ impl AgentSession {
             }
         }
 
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-
-        if matches!(format.as_str(), "step" | "stp") {
+        if canonical_format == CanonicalExportFormat::Step {
             if let (Some(ref asm_build), Some(ref asm)) =
                 (&self.last_assembly_build, &self.last_assembly)
             {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
                 return match asm_build.export_assembly_step(&p, &asm.name) {
                     Ok(()) => {
                         let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                         ToolResult::ok(json!({
                             "ok": true,
-                            "format": format,
+                            "format": "step",
                             "output_path": p.to_string_lossy(),
                             "bytes_written": size,
                             "assembly_name": asm.name,
@@ -8885,7 +9158,13 @@ impl AgentSession {
             return ToolResult::err("No valid 3D solid available to export", json!({}));
         };
 
-        if format == "3mf" {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+
+        if canonical_format == CanonicalExportFormat::ThreeMf {
             let defl = args
                 .get("deflection_mm")
                 .or_else(|| args.get("deflection"))
@@ -8907,7 +9186,13 @@ impl AgentSession {
                     "bytes_written": rep.archive_bytes,
                     "vertex_count": rep.vertex_count,
                     "triangle_count": rep.triangle_count,
-                    "material_name": rep.material_name,
+                    "material_name": if self.doc.has_verified_material() {
+                        rep.material_name
+                    } else {
+                        self.doc.material_display_name().to_string()
+                    },
+                    "material_status": self.doc.material_status,
+                    "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
                     "color_hex": rep.color_hex,
                     "model_fingerprint_sha256": self.model_fingerprint(),
                     "mass_properties": Self::mass_props_json(&self.last_build),
@@ -8916,7 +9201,7 @@ impl AgentSession {
             };
         }
 
-        if format == "step_ap242" || format == "ap242" {
+        if canonical_format == CanonicalExportFormat::StepAp242 {
             let mut drw_cfg = self
                 .last_drawing
                 .clone()
@@ -8969,6 +9254,10 @@ impl AgentSession {
                         "output_path": p.to_string_lossy(),
                         "pmi_sidecar_path": pmi_json_path.to_string_lossy(),
                         "bytes_written": size,
+                        "material_status": self.doc.material_status,
+                        "material_display_name": self.doc.material_display_name(),
+                        "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+                        "semantic_material_injected": self.doc.has_verified_material(),
                         "fidelity_policy": pmi_rep.semantic_loss_report.policy,
                         "is_lossless_pmi": pmi_rep.semantic_loss_report.is_lossless,
                         "semantic_loss_report": pmi_rep.semantic_loss_report,
@@ -9010,36 +9299,36 @@ impl AgentSession {
             };
         }
 
-        let mut caxif_gvp_injected: Option<bool> = None;
-        let mut caxif_gvp_warning: Option<String> = None;
-        let res = match format.as_str() {
-            "step" | "stp" => solid.export_step(&p).map(|()| {
-                // Embed CAx-IF Geometric Validation Properties (volume, surface area, centroid)
-                // so downstream CAD systems can verify imported B-Rep fidelity, and surface any
-                // injection failure transparently in the tool payload.
-                let mp = solid.mass_properties();
-                match std::fs::read_to_string(&p)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw_step| {
-                        hainbuch_core::step_validation::inject_step_validation_properties(
-                            &raw_step,
-                            mp.volume_mm3,
-                            mp.surface_area_mm2,
-                            mp.center_of_mass,
-                        )
-                    })
-                    .and_then(|with_gvp| std::fs::write(&p, with_gvp).map_err(|e| e.to_string()))
-                {
-                    Ok(()) => {
-                        caxif_gvp_injected = Some(true);
-                    }
-                    Err(err) => {
-                        caxif_gvp_injected = Some(false);
-                        caxif_gvp_warning = Some(err);
-                    }
+        if canonical_format == CanonicalExportFormat::Step {
+            return match export_step_with_semantic_material(&self.doc, solid, &p) {
+                Ok(rep) => {
+                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    ToolResult::ok(json!({
+                        "ok": true,
+                        "format": "step",
+                        "output_path": p.to_string_lossy(),
+                        "bytes_written": size,
+                        "step_sha256": rep.step_sha256,
+                        "caxif_gvp_injected": rep.caxif_gvp_injected,
+                        "semantic_material_injected": rep.semantic_material_injected,
+                        "material_status": rep.material_status,
+                        "material_display_name": self.doc.material_display_name(),
+                        "exported_material": rep.exported_material.map(|m| format!("{m:?}")),
+                        "exported_density_g_cm3": rep.exported_density_g_cm3,
+                        "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+                        "model_fingerprint_sha256": self.model_fingerprint(),
+                        "mass_properties": Self::mass_props_json(&self.last_build),
+                    }))
                 }
-            }),
-            "stl" => {
+                Err(e) => ToolResult::err(
+                    format!("Export failed: {e}"),
+                    json!({ "format": "step", "output_path": out_path, "file_written": false }),
+                ),
+            };
+        }
+
+        let res = match canonical_format {
+            CanonicalExportFormat::Stl => {
                 let defl = args
                     .get("deflection_mm")
                     .or_else(|| args.get("deflection"))
@@ -9049,9 +9338,9 @@ impl AgentSession {
                     .clamp(0.005, 5.0);
                 solid.export_stl(&p, defl)
             }
-            "iges" | "igs" => solid.export_iges(&p),
-            "brep" | "brp" => solid.export_brep(&p),
-            "obj" => {
+            CanonicalExportFormat::Iges => solid.export_iges(&p),
+            CanonicalExportFormat::Brep => solid.export_brep(&p),
+            CanonicalExportFormat::Obj => {
                 if let Some(d) = args
                     .get("deflection_mm")
                     .or_else(|| args.get("deflection"))
@@ -9063,7 +9352,7 @@ impl AgentSession {
                     solid.export_obj(&p)
                 }
             }
-            "gltf" => {
+            CanonicalExportFormat::Gltf => {
                 if let Some(d) = args
                     .get("deflection_mm")
                     .or_else(|| args.get("deflection"))
@@ -9075,10 +9364,10 @@ impl AgentSession {
                     solid.export_gltf(&p)
                 }
             }
-            other => {
+            _ => {
                 return ToolResult::err(
-                    format!("Unsupported export format '{other}' (step|step_ap242|iges|stl|3mf|brep|obj|gltf)"),
-                    json!({}),
+                    format!("Unsupported export format '{format}' (step|step_ap242|iges|stl|3mf|brep|obj|gltf)"),
+                    json!({ "format": format, "file_written": false, "bytes_written": 0 }),
                 );
             }
         };
@@ -9086,23 +9375,16 @@ impl AgentSession {
         match res {
             Ok(()) => {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let mut payload = json!({
+                ToolResult::ok(json!({
                     "ok": true,
-                    "format": format,
+                    "format": canonical_format.as_str(),
                     "output_path": p.to_string_lossy(),
                     "bytes_written": size,
+                    "material_status": self.doc.material_status,
+                    "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
                     "model_fingerprint_sha256": self.model_fingerprint(),
                     "mass_properties": Self::mass_props_json(&self.last_build),
-                });
-                if let Some(injected) = caxif_gvp_injected {
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("caxif_gvp_injected".to_string(), json!(injected));
-                        if let Some(warn) = caxif_gvp_warning {
-                            map.insert("caxif_gvp_warning".to_string(), json!(warn));
-                        }
-                    }
-                }
-                ToolResult::ok(payload)
+                }))
             }
             Err(e) => ToolResult::err(format!("Export failed: {e}"), json!({})),
         }
@@ -9185,7 +9467,7 @@ impl AgentSession {
                     let mut part = PartDocument::empty(&cname);
                     if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
                         if let Some(m) = parse_material(ms) {
-                            part.material = m;
+                            part.assign_material_explicit(m);
                         }
                     }
                     let mut sk = Sketch2D::new();
@@ -9242,7 +9524,7 @@ impl AgentSession {
                     let mut part = PartDocument::empty(&cname);
                     if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
                         if let Some(m) = parse_material(ms) {
-                            part.material = m;
+                            part.assign_material_explicit(m);
                         }
                     }
                     let mut sk = Sketch2D::new();
@@ -9506,14 +9788,22 @@ impl AgentSession {
                 json!({}),
             );
         };
-        let report = recognize_brep_features(
+        let report = recognize_brep_features_with_provenance(
             solid,
             &self.last_build.mesh,
             &self.last_build.detected_threads,
+            Some(&self.doc.geometry_provenance),
         );
         ToolResult::ok(json!({
             "ok": true,
             "part_name": self.doc.name,
+            "recognition_status": report.recognition_status,
+            "recognition_diagnostic": report.recognition_diagnostic,
+            "geometry_provenance": self.geometry_provenance_json(),
+            "material_status": self.doc.material_status,
+            "material_provenance": self.doc.material_provenance_effective(),
+            "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+            "material_display_name": self.doc.material_display_name(),
             "hole_count": report.holes.len(),
             "thread_count": report.threads.len(),
             "fillet_count": report.fillets.len(),
@@ -9638,6 +9928,14 @@ impl AgentSession {
                         json!({ "available": available }),
                     );
                 }
+                if let Some(mat_override) = working
+                    .configurations
+                    .iter()
+                    .find(|c| c.name == cfg_name)
+                    .and_then(|c| c.material_override)
+                {
+                    working.assign_material_explicit(mat_override);
+                }
                 if let Err(msg) = self.canonicalize_part_paths_in_place(
                     &mut working,
                     self.hcproj_temp_dir.as_ref().map(|d| d.path()),
@@ -9716,6 +10014,21 @@ impl AgentSession {
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for modal analysis", json!({}));
         };
+        if !self.doc.has_verified_material() {
+            return ToolResult::err(
+                format!(
+                    "Modal analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material first.",
+                    self.doc.material_display_name()
+                ),
+                json!({
+                    "material_status": self.doc.material_status,
+                    "material_provenance": self.doc.material_provenance_effective(),
+                    "verified_mass_kg": Value::Null,
+                    "material_display_name": self.doc.material_display_name(),
+                    "geometry_provenance": self.geometry_provenance_json(),
+                }),
+            );
+        }
         let raw_num_modes = match parse_opt_strict_usize(obj, "num_modes") {
             Ok(v) => v,
             Err(e) => return e,
@@ -11260,6 +11573,7 @@ impl AgentSession {
             );
             obj.insert("overall_passed".into(), json!(passed));
             obj.insert("release_allowed".into(), json!(release_allowed));
+            self.attach_document_provenance_fields(obj);
             obj.insert(
                 "annotated_model_pmi_count".into(),
                 json!(annotated_model_pmi_count),
@@ -12417,7 +12731,7 @@ impl AgentSession {
             );
         }
 
-        // Security: validate output_dir strictly through workspace sandbox + symlink guard
+        // Security: validate output_dir strictly through workspace sandbox + symlink guard (read-only!)
         let validated_out_dir: Option<PathBuf> = match args.get("output_dir") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -12438,14 +12752,88 @@ impl AgentSession {
             );
         }
 
-        let mut cfg: OpenFoamConfig = infer_openfoam_config_from_part(
-            &self.doc,
-            if self.last_build.solid.is_some() {
-                Some(&self.last_build)
-            } else {
-                None
+        let confirmed_passage_face_ids =
+            match parse_opt_strict_u32_array(args, "confirmed_passage_face_ids", 256) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ToolResult::err(e, json!({ "parameter": "confirmed_passage_face_ids" }))
+                }
+            };
+        if confirmed_passage_face_ids.contains(&0) {
+            return ToolResult::err(
+                "'confirmed_passage_face_ids' must contain 1-based positive B-Rep face IDs (>= 1)",
+                json!({ "parameter": "confirmed_passage_face_ids" }),
+            );
+        }
+        let confirmed_by: Option<String> = match args.get("confirmed_by") {
+            None | Some(Value::Null) => Some("user".to_string()),
+            Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => Some(s.to_string()),
+                None => {
+                    return ToolResult::err(
+                        "'confirmed_by' must be a non-empty string",
+                        json!({ "parameter": "confirmed_by" }),
+                    );
+                }
             },
-        );
+        };
+        let expected_geometry_brep_sha256: Option<String> =
+            match args.get("expected_geometry_brep_sha256") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => Some(s.to_string()),
+                    None => {
+                        return ToolResult::err(
+                            "'expected_geometry_brep_sha256' must be a non-empty SHA-256 string",
+                            json!({ "parameter": "expected_geometry_brep_sha256" }),
+                        );
+                    }
+                },
+            };
+
+        let live_build = if self.last_build.solid.is_some() {
+            Some(&self.last_build)
+        } else {
+            None
+        };
+        let mut cfg: OpenFoamConfig = infer_openfoam_config_from_part(&self.doc, live_build);
+        let live_sha = cfg.expected_geometry_brep_sha256.clone();
+
+        let sha_mismatched = expected_geometry_brep_sha256
+            .as_ref()
+            .is_some_and(|exp| live_sha.as_deref() != Some(exp.as_str()));
+
+        if !confirmed_passage_face_ids.is_empty() {
+            if sha_mismatched {
+                // Preserve stale-SHA mismatch so evaluate_openfoam_for_part / run_openfoam_workflow_for_part
+                // reports structured StaleGeometryBinding fail-closed across all 4 layers without touching disk.
+                cfg.confirmed_passage_face_ids = confirmed_passage_face_ids;
+                cfg.expected_geometry_brep_sha256 = expected_geometry_brep_sha256.clone();
+            } else if let Err(e) = confirm_coolant_passages_for_part(
+                &self.doc,
+                live_build,
+                &mut cfg,
+                &confirmed_passage_face_ids,
+                confirmed_by.as_deref(),
+            ) {
+                return ToolResult::err(
+                    format!("Coolant passage confirmation failed: {e}"),
+                    json!({
+                        "mode": mode,
+                        "part_name": self.doc.name,
+                        "overall_verdict": OpenFoamOverallVerdict::Fail,
+                        "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                        "files_written_count": 0,
+                        "confirmed_passage_face_ids": confirmed_passage_face_ids,
+                        "discovered_candidates": cfg.discovered_candidates,
+                        "confirmed_passages": cfg.confirmed_passages,
+                        "config": cfg,
+                    }),
+                );
+            }
+        } else if let Some(ref exp_sha) = expected_geometry_brep_sha256 {
+            cfg.expected_geometry_brep_sha256 = Some(exp_sha.clone());
+        }
 
         let parse_f64_opt = |key: &str, min: f64, max: f64| -> Result<Option<f64>, ToolResult> {
             match args.get(key) {
@@ -12561,21 +12949,42 @@ impl AgentSession {
             .unwrap_or(300)
             .clamp(10, 3600);
 
-        let openfoam_bin = find_openfoam_binary();
+        let openfoam_bin = match self.openfoam_solver_bin_override {
+            Some(ref p) if p.is_file() => Some(p.clone()),
+            Some(_) => None,
+            None => find_openfoam_binary(),
+        };
         let openfoam_installed = openfoam_bin.is_some();
 
         match mode.as_str() {
             "analyze" => {
-                let quick = match compute_kss_windage_analysis_strict(&cfg) {
+                let quick = match evaluate_openfoam_for_part(&self.doc, live_build, &cfg) {
                     Ok(q) => q,
-                    Err(msg) => return ToolResult::err(msg, json!({ "config": cfg })),
+                    Err(msg) => {
+                        return ToolResult::err(
+                            format!("OpenFOAM analysis failed: {msg}"),
+                            json!({
+                                "mode": "analyze",
+                                "part_name": self.doc.name,
+                                "overall_verdict": OpenFoamOverallVerdict::Fail,
+                                "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                                "files_written_count": 0,
+                                "config": cfg,
+                            }),
+                        );
+                    }
                 };
+                let analyze_ok = quick.overall_verdict != OpenFoamOverallVerdict::Fail
+                    && quick.model_validity.incompressible_model_valid
+                    && quick.estimation.estimate_valid
+                    && quick.case_suitability.case_export_allowed;
                 let mut payload = serde_json::to_value(&quick).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("ok".into(), json!(true));
+                    obj.insert("ok".into(), json!(analyze_ok));
                     obj.insert("mode".into(), json!("analyze"));
                     obj.insert("part_name".into(), json!(self.doc.name));
                     obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                    obj.insert("files_written_count".into(), json!(0));
                     if let Some(ref bin) = openfoam_bin {
                         obj.insert(
                             "openfoam_binary".into(),
@@ -12591,16 +13000,87 @@ impl AgentSession {
             }
             "export_case" => {
                 let Some(out_dir) = validated_out_dir else {
-                    return ToolResult::err("Missing 'out_dir' for export_case action", json!({}));
+                    return ToolResult::err(
+                        "Missing 'output_dir' for export_case action",
+                        json!({}),
+                    );
                 };
+                // Fail-closed in-memory pre-export gate BEFORE touching disk!
+                let quick = match evaluate_openfoam_for_part(&self.doc, live_build, &cfg) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("OpenFOAM case export blocked before writing files (0 files written): {e}"),
+                            json!({
+                                "mode": "export_case",
+                                "part_name": self.doc.name,
+                                "output_dir": out_dir.to_string_lossy(),
+                                "openfoam_installed": openfoam_installed,
+                                "overall_verdict": OpenFoamOverallVerdict::Fail,
+                                "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                                "files_written_count": 0,
+                                "config": cfg,
+                            }),
+                        );
+                    }
+                };
+                if !quick.case_suitability.case_export_allowed
+                    || !quick.model_validity.incompressible_model_valid
+                {
+                    let reasons = if quick.case_suitability.blocking_reasons.is_empty() {
+                        quick.model_validity.reason.clone()
+                    } else {
+                        quick.case_suitability.blocking_reasons.join("; ")
+                    };
+                    return ToolResult::err(
+                        format!("OpenFOAM case export blocked before writing files (0 files written): {reasons}"),
+                        json!({
+                            "mode": "export_case",
+                            "part_name": self.doc.name,
+                            "output_dir": out_dir.to_string_lossy(),
+                            "openfoam_installed": openfoam_installed,
+                            "overall_verdict": quick.overall_verdict,
+                            "flushing_verdict": quick.flushing_verdict,
+                            "estimation": quick.estimation,
+                            "model_validity": quick.model_validity,
+                            "case_suitability": quick.case_suitability,
+                            "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                            "discovered_candidates": quick.discovered_candidates,
+                            "confirmed_passages": quick.confirmed_passages,
+                            "quick_analysis": quick,
+                            "files_written_count": 0,
+                            "config": cfg,
+                        }),
+                    );
+                }
                 match export_openfoam_case(&self.doc, &cfg, &out_dir) {
                     Ok(report) => {
+                        let files_written_count = report.files_written.len();
                         let mut payload = serde_json::to_value(&report).unwrap_or_default();
                         if let Some(obj) = payload.as_object_mut() {
                             obj.insert("ok".into(), json!(true));
                             obj.insert("mode".into(), json!("export_case"));
                             obj.insert("part_name".into(), json!(self.doc.name));
                             obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                            obj.insert("files_written_count".into(), json!(files_written_count));
+                            obj.insert(
+                                "flushing_verdict".into(),
+                                serde_json::to_value(report.quick_analysis.flushing_verdict)
+                                    .unwrap_or_default(),
+                            );
+                            obj.insert(
+                                "discovered_candidates".into(),
+                                serde_json::to_value(&report.quick_analysis.discovered_candidates)
+                                    .unwrap_or_default(),
+                            );
+                            obj.insert(
+                                "confirmed_passages".into(),
+                                serde_json::to_value(&report.quick_analysis.confirmed_passages)
+                                    .unwrap_or_default(),
+                            );
+                            obj.insert("offline_case_draft_only".into(), json!(true));
+                            obj.insert("is_3d_cfd_proof".into(), json!(false));
+                            obj.insert("grants_production_approval".into(), json!(false));
                             obj.insert(
                                 "config".into(),
                                 serde_json::to_value(&cfg).unwrap_or_default(),
@@ -12609,12 +13089,74 @@ impl AgentSession {
                         ToolResult::ok(payload)
                     }
                     Err(e) => ToolResult::err(
-                        format!("OpenFOAM case export failed: {e}"),
-                        json!({ "output_dir": out_dir.to_string_lossy() }),
+                        format!("OpenFOAM case export failed (0 files written): {e}"),
+                        json!({
+                            "mode": "export_case",
+                            "part_name": self.doc.name,
+                            "output_dir": out_dir.to_string_lossy(),
+                            "openfoam_installed": openfoam_installed,
+                            "overall_verdict": OpenFoamOverallVerdict::Fail,
+                            "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                            "files_written_count": 0,
+                            "config": cfg,
+                        }),
                     ),
                 }
             }
             "run_solver" => {
+                // Fail-closed in-memory pre-export gate BEFORE allocating temp dirs, writing ANY file,
+                // or checking/invoking any solver binary!
+                let pre_quick = match evaluate_openfoam_for_part(&self.doc, live_build, &cfg) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("OpenFOAM solver workflow blocked before export (0 files written, 0 solver invocations): {e}"),
+                            json!({
+                                "mode": "run_solver",
+                                "part_name": self.doc.name,
+                                "openfoam_installed": openfoam_installed,
+                                "overall_verdict": OpenFoamOverallVerdict::Fail,
+                                "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                                "files_written_count": 0,
+                                "export_report": Value::Null,
+                                "solve_result": Value::Null,
+                                "config": cfg,
+                            }),
+                        );
+                    }
+                };
+                if !pre_quick.case_suitability.case_export_allowed
+                    || !pre_quick.case_suitability.solver_launch_allowed
+                    || !pre_quick.model_validity.incompressible_model_valid
+                {
+                    let reasons = if pre_quick.case_suitability.blocking_reasons.is_empty() {
+                        pre_quick.model_validity.reason.clone()
+                    } else {
+                        pre_quick.case_suitability.blocking_reasons.join("; ")
+                    };
+                    return ToolResult::err(
+                        format!("OpenFOAM solver workflow blocked before export (0 files written, 0 solver invocations): {reasons}"),
+                        json!({
+                            "mode": "run_solver",
+                            "part_name": self.doc.name,
+                            "openfoam_installed": openfoam_installed,
+                            "overall_verdict": pre_quick.overall_verdict,
+                            "flushing_verdict": pre_quick.flushing_verdict,
+                            "estimation": pre_quick.estimation,
+                            "model_validity": pre_quick.model_validity,
+                            "case_suitability": pre_quick.case_suitability,
+                            "solver_outcome": OpenFoamSolverOutcome::BlockedBeforeExport,
+                            "discovered_candidates": pre_quick.discovered_candidates,
+                            "confirmed_passages": pre_quick.confirmed_passages,
+                            "quick_analysis": pre_quick,
+                            "export_report": Value::Null,
+                            "solve_result": Value::Null,
+                            "files_written_count": 0,
+                            "config": cfg,
+                        }),
+                    );
+                }
+
                 let _temp_dir: Option<PrivateTempDir>;
                 let case_dir = if let Some(out_dir) = validated_out_dir {
                     _temp_dir = None;
@@ -12636,61 +13178,83 @@ impl AgentSession {
                     p
                 };
 
-                let export_report = match export_openfoam_case(&self.doc, &cfg, &case_dir) {
-                    Ok(rep) => rep,
-                    Err(e) => {
-                        return ToolResult::err(
-                            format!("OpenFOAM case export failed before solve: {e}"),
-                            json!({ "case_dir": case_dir.to_string_lossy() }),
+                let job_ctx = hainbuch_core::job::JobContext::new();
+                let wf = run_openfoam_workflow_for_part(
+                    &self.doc,
+                    &cfg,
+                    &case_dir,
+                    timeout_secs,
+                    &job_ctx,
+                    self.openfoam_solver_bin_override.as_deref(),
+                );
+                let wf_discovered = wf
+                    .quick_analysis
+                    .as_ref()
+                    .map(|q| q.discovered_candidates.clone())
+                    .unwrap_or_default();
+                let wf_confirmed = wf
+                    .quick_analysis
+                    .as_ref()
+                    .map(|q| q.confirmed_passages.clone())
+                    .unwrap_or_default();
+                let wf_flushing = wf
+                    .quick_analysis
+                    .as_ref()
+                    .map(|q| q.flushing_verdict)
+                    .unwrap_or(wf.estimation.flushing_verdict);
+
+                let mut wf_payload = serde_json::to_value(&wf).unwrap_or_default();
+                if let Some(obj) = wf_payload.as_object_mut() {
+                    obj.insert("mode".into(), json!("run_solver"));
+                    obj.insert("part_name".into(), json!(self.doc.name));
+                    obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                    obj.insert(
+                        "flushing_verdict".into(),
+                        serde_json::to_value(wf_flushing).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "discovered_candidates".into(),
+                        serde_json::to_value(&wf_discovered).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "confirmed_passages".into(),
+                        serde_json::to_value(&wf_confirmed).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "config".into(),
+                        serde_json::to_value(&cfg).unwrap_or_default(),
+                    );
+                    if let Some(ref bin) = openfoam_bin {
+                        obj.insert(
+                            "openfoam_binary".into(),
+                            json!(bin.to_string_lossy().to_string()),
                         );
                     }
-                };
-
-                if !openfoam_installed {
-                    return ToolResult::err(
-                        "OpenFOAM solver (simpleFoam / foamRun) is not installed. Exported case is ready for OpenFOAM v2312 / OpenFOAM-11 (`./Allrun`) or Docker (`opencfd/openfoam-default`).",
-                        json!({
-                            "mode": "run_solver",
-                            "openfoam_installed": false,
-                            "hint": "Install OpenFOAM v2312 / OpenFOAM-11, set HAINBUCH_OPENFOAM_BIN=/path/to/simpleFoam, or run `./Allrun` inside the exported case directory.",
-                            "export_report": export_report,
-                            "config": cfg,
-                        }),
-                    );
+                    if let Some(ref sr) = wf.solve_result {
+                        obj.insert("exit_code".into(), json!(sr.exit_code));
+                        obj.insert("completed".into(), json!(sr.completed));
+                        obj.insert("converged".into(), json!(sr.converged));
+                        obj.insert("continuity_ok".into(), json!(sr.continuity_ok));
+                        obj.insert("elapsed_s".into(), json!(sr.elapsed_s));
+                        obj.insert("pressure_drop_bar".into(), json!(sr.pressure_drop_bar));
+                        obj.insert("drag_torque_nm".into(), json!(sr.drag_torque_nm));
+                    }
                 }
 
-                match run_openfoam_case(&case_dir, timeout_secs) {
-                    Ok(solve_res) => {
-                        let mut payload = serde_json::to_value(&solve_res).unwrap_or_default();
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert("ok".into(), json!(true));
-                            obj.insert("mode".into(), json!("run_solver"));
-                            obj.insert("part_name".into(), json!(self.doc.name));
-                            obj.insert("openfoam_installed".into(), json!(true));
-                            obj.insert(
-                                "config".into(),
-                                serde_json::to_value(&cfg).unwrap_or_default(),
-                            );
-                            obj.insert(
-                                "export_report".into(),
-                                serde_json::to_value(&export_report).unwrap_or_default(),
-                            );
-                            obj.insert(
-                                "solve_result".into(),
-                                serde_json::to_value(&solve_res).unwrap_or_default(),
-                            );
-                        }
-                        ToolResult::ok(payload)
+                let solve_passed = wf.solver_outcome == OpenFoamSolverOutcome::Completed
+                    && wf.overall_verdict == OpenFoamOverallVerdict::Pass
+                    && wf
+                        .solve_result
+                        .as_ref()
+                        .is_some_and(|s| s.converged && s.continuity_ok && s.exit_code == 0);
+
+                if solve_passed {
+                    if let Some(obj) = wf_payload.as_object_mut() {
+                        obj.insert("ok".into(), json!(true));
                     }
-                    Err(e) => ToolResult::err(
-                        format!("OpenFOAM solver execution failed: {e}"),
-                        json!({
-                            "mode": "run_solver",
-                            "openfoam_installed": true,
-                            "export_report": export_report,
-                            "config": cfg,
-                        }),
-                    ),
+                    ToolResult::ok(wf_payload)
+                } else {
+                    ToolResult::err(wf.summary.clone(), wf_payload)
                 }
             }
             other => ToolResult::err(
@@ -13408,14 +13972,20 @@ impl AgentSession {
                         }
                     }
                 }
-                apply_material_and_parameters(
+                let res = apply_material_and_parameters(
                     &mut working,
                     material_opt,
                     &param_updates,
                     rpm,
                     axis,
                     target_grade,
-                )
+                );
+                if res.is_ok() {
+                    if let Some(mat) = material_opt {
+                        working.assign_material_explicit(mat);
+                    }
+                }
+                res
             }
             other => {
                 return ToolResult::err(
@@ -13562,6 +14132,7 @@ impl AgentSession {
             obj.insert("committed".into(), json!(true));
             obj.insert("rolled_back".into(), json!(false));
             obj.insert("can_undo".into(), json!(self.history.can_undo()));
+            self.attach_document_provenance_fields(obj);
         }
         attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), true);
         ToolResult::ok(payload)
@@ -13609,7 +14180,7 @@ impl AgentSession {
                 }
                 if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
                     if let Some(mat) = parse_material(mat_str) {
-                        part_doc.material = mat;
+                        part_doc.assign_material_explicit(mat);
                     } else {
                         return ToolResult::err(
                             format!("Unknown material '{mat_str}'"),

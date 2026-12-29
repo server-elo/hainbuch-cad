@@ -1232,12 +1232,25 @@ pub struct FemSolveSnapshot {
     tessellation_provenance: Option<Box<hainbuch_kernel::TessellationProvenance>>,
 }
 
+fn ensure_verified_document_material(
+    doc: &crate::document::PartDocument,
+    analysis_kind: &str,
+) -> Result<(), String> {
+    if !doc.has_verified_material() {
+        return Err(format!(
+            "{analysis_kind} abgelehnt (fail-closed): PartDocument.material_status ist UnassignedUnknown — kein verifizierter Werkstoff vorhanden (bitte Werkstoff explizit zuweisen; kein stillschweigender Stahl-Fallback)."
+        ));
+    }
+    Ok(())
+}
+
 impl FemSolveSnapshot {
     /// Captures an immutable coupled snapshot directly from `(doc, rebuild)` BEFORE solving.
     pub fn capture(
         doc: &crate::document::PartDocument,
         rebuild: &crate::eval::RebuildOutput,
     ) -> Result<Self, String> {
+        ensure_verified_document_material(doc, "FEM-Snapshot")?;
         let Some(ref solid) = rebuild.solid else {
             return Err(
                 "Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden — kein FEM-Snapshot moeglich."
@@ -1265,6 +1278,7 @@ impl FemSolveSnapshot {
         mass_props: MassProperties,
         tnp_registry: crate::tnp::TnpRegistry,
     ) -> Result<Self, String> {
+        ensure_verified_document_material(doc, "FEM-Snapshot")?;
         let binding = capture_fem_model_binding_from_parts(
             doc,
             geometry_stale,
@@ -2954,6 +2968,51 @@ pub fn compute_modal_result_payload_sha256(res: &ModalAnalysisResult) -> Result<
         for &amp in &m.vertex_amplitudes {
             push_f32_canonical(&mut buf, amp, "modal.mode.vertex_amplitudes")?;
         }
+    }
+    if let Some(ref vf) = res.mode_shape_fields {
+        buf.push(1);
+        for &v in &vf.bbox_min {
+            push_f64_canonical(&mut buf, v, "modal.mode_shape_fields.bbox_min")?;
+        }
+        for &v in &vf.bbox_max {
+            push_f64_canonical(&mut buf, v, "modal.mode_shape_fields.bbox_max")?;
+        }
+        for &d in &vf.grid_dims {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        buf.extend_from_slice(&(vf.sample_valid.len() as u64).to_le_bytes());
+        for &ok in &vf.sample_valid {
+            buf.push(u8::from(ok));
+        }
+        buf.extend_from_slice(&(vf.mode_vectors.len() as u64).to_le_bytes());
+        for mv in &vf.mode_vectors {
+            buf.extend_from_slice(&(mv.len() as u64).to_le_bytes());
+            for vec3 in mv {
+                for &c in vec3 {
+                    push_f32_canonical(&mut buf, c, "modal.mode_shape_fields.mode_vectors")?;
+                }
+            }
+        }
+        buf.extend_from_slice(&(vf.boundary_degenerate_companions.len() as u64).to_le_bytes());
+        for (freq_hz, mv) in &vf.boundary_degenerate_companions {
+            push_f64_canonical(
+                &mut buf,
+                *freq_hz,
+                "modal.mode_shape_fields.boundary_companion.freq_hz",
+            )?;
+            buf.extend_from_slice(&(mv.len() as u64).to_le_bytes());
+            for vec3 in mv {
+                for &c in vec3 {
+                    push_f32_canonical(
+                        &mut buf,
+                        c,
+                        "modal.mode_shape_fields.boundary_companion.vec",
+                    )?;
+                }
+            }
+        }
+    } else {
+        buf.push(0);
     }
     Ok(crate::drawing::sha256_hex(&buf))
 }
@@ -5805,6 +5864,34 @@ impl ModalConvergenceEvidence {
     }
 }
 
+/// Canonical signed 3D vector mode-shape fields sampled onto a shared physical bounding-box
+/// reference grid for cross-mesh directional and degenerate-subspace MAC mode tracking.
+///
+/// Unlike unsigned scalar surface amplitudes (`|u|`), these signed `[ux, uy, uz]` vectors
+/// preserve both 3D vibration direction (bending-Y vs bending-Z vs axial vs torsion) and
+/// interior nodal sign reversals across higher harmonics (1st vs 2nd/3rd bending).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModalVectorFieldSet {
+    /// Physical geometry bounding box minimum `[x_min, y_min, z_min]` in mm.
+    pub bbox_min: [f64; 3],
+    /// Physical geometry bounding box maximum `[x_max, y_max, z_max]` in mm.
+    pub bbox_max: [f64; 3],
+    /// Structured physical reference grid dimensions `[nx, ny, nz]` spanning `[bbox_min, bbox_max]`.
+    pub grid_dims: [usize; 3],
+    /// Material-support mask of length `nx * ny * nz`: `true` at physical sample points supported
+    /// by the solved 3D FEM mesh, `false` in exterior/cavity regions.
+    pub sample_valid: Vec<bool>,
+    /// Per-mode signed 3D displacement vectors `[ux, uy, uz]` of length `nx * ny * nz`,
+    /// indexed identically to [`ModalAnalysisResult::modes`].
+    pub mode_vectors: Vec<Vec<[f32; 3]>>,
+    /// Optional converged companion eigenvectors `(frequency_hz, signed_3d_vectors)` that belong
+    /// to the same frequency-degenerate multiplet as the final requested mode `modes.last()` when
+    /// `num_modes` truncates through the middle of a degenerate cluster (e.g., requesting `3` modes
+    /// on a square cantilever where Modes 3 & 4 form the 2nd-bending doublet).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_degenerate_companions: Vec<(f64, Vec<[f32; 3]>)>,
+}
+
 /// Single natural vibration mode returned by [`run_modal_analysis`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModalMode {
@@ -5842,6 +5929,11 @@ pub struct ModalAnalysisResult {
     /// Authoritative typed overall engineering verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
     #[serde(default)]
     pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    /// Signed 3D vector mode-shape fields sampled on a shared physical bounding-box reference grid.
+    /// Required for multi-mesh directional & degenerate-subspace mode tracking; when absent (`None`),
+    /// multi-mesh convergence fails closed as unverified/unconverged rather than trusting unsigned `|u|`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_shape_fields: Option<ModalVectorFieldSet>,
 }
 
 impl Default for ModalAnalysisResult {
@@ -5860,6 +5952,7 @@ impl Default for ModalAnalysisResult {
             convergence: ModalConvergenceEvidence::default(),
             release_bindable: false,
             overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+            mode_shape_fields: None,
         }
     }
 }
@@ -5960,6 +6053,56 @@ impl ModalAnalysisResult {
                 ));
             }
         }
+        if let Some(ref vf) = self.mode_shape_fields {
+            let expected_samples = vf
+                .grid_dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d));
+            if vf.bbox_min.iter().any(|v| !v.is_finite())
+                || vf.bbox_max.iter().any(|v| !v.is_finite())
+                || (0..3).any(|a| vf.bbox_max[a] < vf.bbox_min[a])
+            {
+                errs.push("Ungueltige Bounding-Box in ModalVectorFieldSet.".into());
+            }
+            if expected_samples != Some(vf.sample_valid.len()) || vf.sample_valid.is_empty() {
+                errs.push(
+                    "Inkonsistente Gitterdimensionen/Sample-Maske in ModalVectorFieldSet.".into(),
+                );
+            }
+            if vf.mode_vectors.len() != self.modes.len() {
+                errs.push(format!(
+                    "Anzahl der 3D-Vektor-Eigenformen ({}) stimmt nicht mit modes.len() ({}) ueberein.",
+                    vf.mode_vectors.len(),
+                    self.modes.len()
+                ));
+            }
+            for (idx, mv) in vf.mode_vectors.iter().enumerate() {
+                if mv.len() != vf.sample_valid.len()
+                    || mv
+                        .iter()
+                        .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+                {
+                    errs.push(format!(
+                        "Mode #{} enthaelt ungueltige oder nicht-endliche 3D-Eigenformvektoren.",
+                        idx + 1
+                    ));
+                }
+            }
+            for (idx, (cfreq, mv)) in vf.boundary_degenerate_companions.iter().enumerate() {
+                if !cfreq.is_finite()
+                    || *cfreq <= 0.0
+                    || mv.len() != vf.sample_valid.len()
+                    || mv
+                        .iter()
+                        .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+                {
+                    errs.push(format!(
+                        "Boundary-Degenerate Companion #{} enthaelt ungueltige Frequenz oder nicht-endliche 3D-Vektoren.",
+                        idx + 1
+                    ));
+                }
+            }
+        }
         if errs.is_empty() {
             Ok(())
         } else {
@@ -6004,9 +6147,12 @@ impl ModalAnalysisResult {
     }
 }
 
-/// Computes the Modal Assurance Criterion (MAC, squared cosine similarity in `[0.0, 1.0]`)
-/// between two normalized mode-shape vertex-amplitude vectors mapped onto the same `RenderMesh`.
-/// Returns `None` on empty, mismatched-length, non-finite, or zero-norm vectors.
+/// Computes legacy unsigned scalar Modal Assurance Criterion (MAC, squared cosine similarity in
+/// `[0.0, 1.0]`) between two scalar vertex-amplitude arrays.
+///
+/// NOTE: Unsigned scalar amplitudes (`|u|`) collapse 3D displacement direction and interior nodal
+/// sign reversals, so authoritative multi-mesh mode tracking uses [`compute_modal_vector_mac`] and
+/// [`compute_modal_subspace_mac`] over signed 3D [`ModalVectorFieldSet`] fields instead.
 pub fn compute_modal_amplitude_mac(a: &[f32], b: &[f32]) -> Option<f64> {
     if a.is_empty() || a.len() != b.len() {
         return None;
@@ -6036,135 +6182,801 @@ pub fn compute_modal_amplitude_mac(a: &[f32], b: &[f32]) -> Option<f64> {
     }
 }
 
-fn find_best_mode_permutation(
-    mac_mat: &[Vec<f64>],
-    rel_df_mat: &[Vec<f64>],
-    min_required_mac: f64,
-) -> Vec<usize> {
-    let n = mac_mat.len();
+/// Computes the signed 3D vector Modal Assurance Criterion (`MAC ∈ [0.0, 1.0]`) between two
+/// directional 3D mode-shape fields sampled on a shared physical spatial reference.
+///
+/// Preserves both 3D vibration direction (`[ux, uy, uz]`) and opposite-sign nodal lobe reversals
+/// while remaining invariant to global eigenvector sign (`u` vs `-u`) and positive scaling.
+/// Returns `None` on empty, mismatched-length, non-finite, or zero-norm vector fields.
+pub fn compute_modal_vector_mac(
+    a: &[[f32; 3]],
+    b: &[[f32; 3]],
+    sample_mask: Option<&[bool]>,
+) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    if let Some(mask) = sample_mask {
+        if mask.len() != a.len() {
+            return None;
+        }
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    let mut active = 0usize;
+    for (idx, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+        if sample_mask.is_some_and(|m| !m[idx]) {
+            continue;
+        }
+        active += 1;
+        for c in 0..3 {
+            let fa = f64::from(va[c]);
+            let fb = f64::from(vb[c]);
+            if !fa.is_finite() || !fb.is_finite() {
+                return None;
+            }
+            dot += fa * fb;
+            na += fa * fa;
+            nb += fb * fb;
+        }
+    }
+    let denom = na * nb;
+    if active == 0 || !denom.is_finite() || denom <= 1e-30 {
+        return None;
+    }
+    let mac = (dot * dot) / denom;
+    if mac.is_finite() {
+        Some(mac.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Computes the invariant canonical subspace MAC (`min_j cos^2(theta_j) ∈ [0.0, 1.0]`, the minimum
+/// squared cosine of principal angles between two `m`-dimensional signed 3D vector eigenspaces).
+///
+/// For `m = 1`, reduces identically to [`compute_modal_vector_mac`].
+/// For `m >= 2` (e.g., frequency-degenerate bending doublets on square or axisymmetric parts whose
+/// eigenvectors rotate arbitrarily within their 2D eigenspace between meshes), orthonormalizes
+/// both subspaces (`Q_c`, `Q_f`) via two-pass Modified Gram-Schmidt and computes the minimum
+/// eigenvalue of `B^T B` where `B = Q_c^T Q_f`.
+///
+/// Fails closed (`None`) on mismatched dimensions, non-finite values, or rank-deficient
+/// (linearly dependent) mode sets so duplicated eigenvectors cannot fake a valid subspace.
+pub fn compute_modal_subspace_mac(
+    coarse_vecs: &[&[[f32; 3]]],
+    fine_vecs: &[&[[f32; 3]]],
+    sample_mask: Option<&[bool]>,
+) -> Option<f64> {
+    let m = coarse_vecs.len();
+    if m == 0 || fine_vecs.len() != m {
+        return None;
+    }
+    if m == 1 {
+        return compute_modal_vector_mac(coarse_vecs[0], fine_vecs[0], sample_mask);
+    }
+    let n_pts = coarse_vecs[0].len();
+    if n_pts == 0
+        || coarse_vecs.iter().any(|v| v.len() != n_pts)
+        || fine_vecs.iter().any(|v| v.len() != n_pts)
+    {
+        return None;
+    }
+    if let Some(mask) = sample_mask {
+        if mask.len() != n_pts {
+            return None;
+        }
+    }
+
+    let active_indices: Vec<usize> = match sample_mask {
+        Some(mask) => mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ok)| ok.then_some(i))
+            .collect(),
+        None => (0..n_pts).collect(),
+    };
+    let dim = active_indices.len().checked_mul(3)?;
+    if dim < m {
+        return None;
+    }
+
+    let orthonormalize = |vecs: &[&[[f32; 3]]]| -> Option<Vec<Vec<f64>>> {
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for &src in vecs {
+            let mut v = Vec::with_capacity(dim);
+            let mut raw_norm_sq = 0.0_f64;
+            for &idx in &active_indices {
+                let p = src[idx];
+                for &comp in &p {
+                    let fc = f64::from(comp);
+                    if !fc.is_finite() {
+                        return None;
+                    }
+                    raw_norm_sq += fc * fc;
+                    v.push(fc);
+                }
+            }
+            let raw_norm = raw_norm_sq.sqrt();
+            if !raw_norm.is_finite() || raw_norm <= 1e-15 {
+                return None;
+            }
+            // Two-pass Modified Gram-Schmidt for high numerical orthogonality
+            for _pass in 0..2 {
+                for b in &basis {
+                    let proj: f64 = v.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                    if !proj.is_finite() {
+                        return None;
+                    }
+                    for (x, &y) in v.iter_mut().zip(b.iter()) {
+                        *x -= proj * y;
+                    }
+                }
+            }
+            let res_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            // Reject rank-deficient / linearly dependent duplicate mode shapes
+            if !res_norm.is_finite() || res_norm <= 1e-4 * raw_norm {
+                return None;
+            }
+            let inv = 1.0 / res_norm;
+            for x in &mut v {
+                *x *= inv;
+            }
+            basis.push(v);
+        }
+        Some(basis)
+    };
+
+    let q_c = orthonormalize(coarse_vecs)?;
+    let q_f = orthonormalize(fine_vecs)?;
+
+    // Cross-projection B[i][j] = q_c[i] · q_f[j]
+    let mut b_mat = vec![vec![0.0_f64; m]; m];
+    for (i, qc) in q_c.iter().enumerate() {
+        for (j, qf) in q_f.iter().enumerate() {
+            let dot: f64 = qc.iter().zip(qf.iter()).map(|(x, y)| x * y).sum();
+            if !dot.is_finite() {
+                return None;
+            }
+            b_mat[i][j] = dot;
+        }
+    }
+
+    // Symmetric PSD Gram matrix G = B^T B; eigenvalues are squared cosines of canonical principal angles
+    let mut gram = vec![vec![0.0_f64; m]; m];
+    for a in 0..m {
+        for b in a..m {
+            let mut s = 0.0_f64;
+            for row in &b_mat {
+                s += row[a] * row[b];
+            }
+            gram[a][b] = s;
+            gram[b][a] = s;
+        }
+    }
+
+    let (eigvals, _) = jacobi_symmetric_eigen(gram);
+    let min_cos2 = *eigvals.first()?;
+    if min_cos2.is_finite() {
+        Some(min_cos2.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Deterministic aspect-aware physical reference grid dimensions `[nx, ny, nz]` spanning
+/// `[bbox_min, bbox_max]` (64..=512 sample points, resolving both slender beam higher harmonics
+/// and 3D cross-sectional twisting/torsion).
+pub fn modal_spatial_grid_dims(bbox_min: [f64; 3], bbox_max: [f64; 3]) -> [usize; 3] {
+    let spans = [
+        (bbox_max[0] - bbox_min[0]).abs().max(1e-6),
+        (bbox_max[1] - bbox_min[1]).abs().max(1e-6),
+        (bbox_max[2] - bbox_min[2]).abs().max(1e-6),
+    ];
+    let geo_mean = (spans[0] * spans[1] * spans[2]).cbrt().max(1e-6);
+    let mut dims = [8usize; 3];
+    for a in 0..3 {
+        let ratio = (spans[a] / geo_mean).clamp(0.05, 25.0);
+        let d = (8.0 * ratio.sqrt()).round().clamp(4.0, 16.0) as usize;
+        dims[a] = d;
+    }
+    // Keep total sample count bounded <= 512 deterministically
+    while dims[0] * dims[1] * dims[2] > 512 {
+        let max_axis = if dims[0] >= dims[1] && dims[0] >= dims[2] {
+            0
+        } else if dims[1] >= dims[2] {
+            1
+        } else {
+            2
+        };
+        if dims[max_axis] <= 4 {
+            break;
+        }
+        dims[max_axis] -= 1;
+    }
+    dims
+}
+
+/// Samples solved 3D FEM modal eigenvectors (`u_mode` at `node_coords`) onto a common physical
+/// reference grid spanning `[bbox_min, bbox_max]` using smooth k-nearest inverse-distance weighting.
+fn sample_modal_vector_field_set(
+    node_coords: &[[f64; 3]],
+    mode_dofs: &[&[f64]],
+    boundary_companions: &[(f64, &[f64])],
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    search_radius: f64,
+) -> Option<ModalVectorFieldSet> {
+    if node_coords.is_empty()
+        || mode_dofs.is_empty()
+        || bbox_min.iter().any(|v| !v.is_finite())
+        || bbox_max.iter().any(|v| !v.is_finite())
+        || (0..3).any(|a| bbox_max[a] < bbox_min[a])
+    {
+        return None;
+    }
+    let ndof = node_coords.len().checked_mul(3)?;
+    if mode_dofs.iter().any(|u| u.len() < ndof)
+        || boundary_companions
+            .iter()
+            .any(|(f, u)| !f.is_finite() || *f <= 0.0 || u.len() < ndof)
+    {
+        return None;
+    }
+
+    let grid_dims = modal_spatial_grid_dims(bbox_min, bbox_max);
+    let [nx, ny, nz] = grid_dims;
+    let total_samples = nx.checked_mul(ny)?.checked_mul(nz)?;
+    let step = [
+        (bbox_max[0] - bbox_min[0]).abs() / (nx as f64),
+        (bbox_max[1] - bbox_min[1]).abs() / (ny as f64),
+        (bbox_max[2] - bbox_min[2]).abs() / (nz as f64),
+    ];
+    let cell_diag_half = 0.5 * (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt();
+    let base_search = if search_radius.is_finite() && search_radius > 1e-4 {
+        search_radius
+    } else {
+        cell_diag_half.max(1e-3)
+    };
+    let support_radius = (1.5 * base_search).max(1.25 * cell_diag_half).max(1e-3);
+    let support_r2 = support_radius * support_radius;
+    let eps_d2 = (0.05 * support_radius).powi(2).max(1e-12);
+
+    let to_cell = |coord: f64| -> i64 {
+        let q = (coord / support_radius).floor();
+        if !q.is_finite() {
+            0
+        } else {
+            q.clamp(-1.0e12, 1.0e12) as i64
+        }
+    };
+    let mut spatial_hash: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for (nid, &nc) in node_coords.iter().enumerate() {
+        if !nc[0].is_finite() || !nc[1].is_finite() || !nc[2].is_finite() {
+            return None;
+        }
+        spatial_hash
+            .entry((to_cell(nc[0]), to_cell(nc[1]), to_cell(nc[2])))
+            .or_default()
+            .push(nid);
+    }
+
+    let mut sample_valid = vec![false; total_samples];
+    // Per-sample IDW interpolation stencil (up to 4 nearest FEM nodes within support_radius)
+    let mut stencils: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_samples];
+
+    for iz in 0..nz {
+        let pz = bbox_min[2] + (iz as f64 + 0.5) * step[2];
+        let gz = to_cell(pz);
+        for iy in 0..ny {
+            let py = bbox_min[1] + (iy as f64 + 0.5) * step[1];
+            let gy = to_cell(py);
+            for ix in 0..nx {
+                let px = bbox_min[0] + (ix as f64 + 0.5) * step[0];
+                let gx = to_cell(px);
+                let sidx = ix + nx * (iy + ny * iz);
+
+                // Keep up to 4 closest nodes within support_radius
+                let mut nearest: [(usize, f64); 4] = [(0, f64::INFINITY); 4];
+                let mut count = 0usize;
+                for dx in -1i64..=1 {
+                    for dy in -1i64..=1 {
+                        for dz in -1i64..=1 {
+                            if let Some(bucket) = spatial_hash.get(&(gx + dx, gy + dy, gz + dz)) {
+                                for &nid in bucket {
+                                    let nc = node_coords[nid];
+                                    let d2 = (nc[0] - px).powi(2)
+                                        + (nc[1] - py).powi(2)
+                                        + (nc[2] - pz).powi(2);
+                                    if d2 > support_r2 {
+                                        continue;
+                                    }
+                                    if count < 4 {
+                                        nearest[count] = (nid, d2);
+                                        count += 1;
+                                        let mut pos = count - 1;
+                                        while pos > 0 && nearest[pos].1 < nearest[pos - 1].1 {
+                                            nearest.swap(pos, pos - 1);
+                                            pos -= 1;
+                                        }
+                                    } else if d2 < nearest[3].1 {
+                                        nearest[3] = (nid, d2);
+                                        let mut pos = 3usize;
+                                        while pos > 0 && nearest[pos].1 < nearest[pos - 1].1 {
+                                            nearest.swap(pos, pos - 1);
+                                            pos -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                sample_valid[sidx] = true;
+                if nearest[0].1 <= 1e-18 {
+                    stencils[sidx].push((nearest[0].0, 1.0));
+                } else {
+                    let mut w_sum = 0.0_f64;
+                    let mut raw_w = [(0usize, 0.0_f64); 4];
+                    for k in 0..count {
+                        let w = 1.0 / (nearest[k].1 + eps_d2);
+                        raw_w[k] = (nearest[k].0, w);
+                        w_sum += w;
+                    }
+                    if w_sum > 0.0 && w_sum.is_finite() {
+                        let inv_w = 1.0 / w_sum;
+                        for &(nid, w) in raw_w.iter().take(count) {
+                            stencils[sidx].push((nid, w * inv_w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let project_mode = |u_mode: &[f64]| -> Vec<[f32; 3]> {
+        let mut raw_vecs = vec![[0.0_f64; 3]; total_samples];
+        let mut max_norm = 0.0_f64;
+        for sidx in 0..total_samples {
+            if !sample_valid[sidx] {
+                continue;
+            }
+            let mut acc = [0.0_f64; 3];
+            for &(nid, w) in &stencils[sidx] {
+                let base = 3 * nid;
+                acc[0] += w * u_mode[base];
+                acc[1] += w * u_mode[base + 1];
+                acc[2] += w * u_mode[base + 2];
+            }
+            let nrm = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+            if nrm.is_finite() && nrm > max_norm {
+                max_norm = nrm;
+            }
+            raw_vecs[sidx] = acc;
+        }
+        let inv_scale = if max_norm.is_finite() && max_norm > 1e-15 {
+            1.0 / max_norm
+        } else {
+            1.0
+        };
+        raw_vecs
+            .into_iter()
+            .map(|v| {
+                [
+                    (v[0] * inv_scale) as f32,
+                    (v[1] * inv_scale) as f32,
+                    (v[2] * inv_scale) as f32,
+                ]
+            })
+            .collect()
+    };
+
+    let mode_vectors: Vec<Vec<[f32; 3]>> = mode_dofs.iter().map(|u| project_mode(u)).collect();
+    let sampled_companions: Vec<(f64, Vec<[f32; 3]>)> = boundary_companions
+        .iter()
+        .map(|&(freq_hz, u)| (freq_hz, project_mode(u)))
+        .collect();
+
+    Some(ModalVectorFieldSet {
+        bbox_min,
+        bbox_max,
+        grid_dims,
+        sample_valid,
+        mode_vectors,
+        boundary_degenerate_companions: sampled_companions,
+    })
+}
+
+/// Tight relative spacing threshold (`2.0%`) for grouping genuinely degenerate eigenmode clusters
+/// (such as bending doublets on square or axisymmetric cross-sections).
+const DEGENERATE_CLUSTER_MAX_REL_GAP: f64 = 0.02;
+/// Maximum total relative frequency span (`2.5%`) across a single degenerate cluster to prevent
+/// chaining distinct adjacent modes into one oversized subspace.
+const DEGENERATE_CLUSTER_MAX_REL_SPAN: f64 = 0.025;
+/// Minimum number of shared physical 3D sample points required for directional mode tracking.
+const MIN_MODAL_COMMON_SPATIAL_SAMPLES: usize = 8;
+
+/// Groups sorted modal frequencies into degenerate eigenspace clusters (`<= 2.0%` adjacent gap,
+/// `<= 2.5%` total cluster span). Returns `(clusters, cluster_of_mode)`.
+fn detect_degenerate_mode_clusters(modes: &[ModalMode], n: usize) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let fa = modes.get(a).map_or(f64::INFINITY, |m| m.frequency_hz);
+        let fb = modes.get(b).map_or(f64::INFINITY, |m| m.frequency_hz);
+        fa.total_cmp(&fb).then_with(|| a.cmp(&b))
+    });
+
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    let mut cluster_of = vec![0usize; n];
+    for &idx in &order {
+        let f_cur = modes.get(idx).map_or(f64::NAN, |m| m.frequency_hz);
+        let attach = if let Some(last_cluster) = clusters.last() {
+            let first_idx = last_cluster.first().copied().unwrap_or(idx);
+            let prev_idx = last_cluster.last().copied().unwrap_or(idx);
+            let f_start = modes.get(first_idx).map_or(f64::NAN, |m| m.frequency_hz);
+            let f_prev = modes.get(prev_idx).map_or(f64::NAN, |m| m.frequency_hz);
+            if f_cur.is_finite()
+                && f_prev.is_finite()
+                && f_start.is_finite()
+                && f_cur > 1e-12
+                && f_prev > 1e-12
+                && f_start > 1e-12
+            {
+                let adj_gap = (f_cur - f_prev).abs() / f_cur.max(f_prev);
+                let total_span = (f_cur - f_start).abs() / f_cur.max(f_start);
+                adj_gap <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                    && total_span <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if attach {
+            let cid = clusters.len() - 1;
+            if let Some(c) = clusters.last_mut() {
+                c.push(idx);
+            }
+            cluster_of[idx] = cid;
+        } else {
+            let cid = clusters.len();
+            clusters.push(vec![idx]);
+            cluster_of[idx] = cid;
+        }
+    }
+    (clusters, cluster_of)
+}
+
+/// Exact `O(n^3)` Kuhn-Munkres (Hungarian) minimum-cost bipartite assignment solver.
+/// Returns a bijection `perm` where row `i` is matched to column `perm[i]`.
+fn solve_min_cost_assignment_hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
+    let n = cost.len();
     if n == 0 {
         return Vec::new();
     }
-    if n <= 6 {
-        let mut perm: Vec<usize> = (0..n).collect();
-        let mut best_perm = perm.clone();
-        let mut best_score: Option<(usize, i64, f64)> = None;
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
 
-        fn score_perm(
-            perm: &[usize],
-            mac_mat: &[Vec<f64>],
-            rel_df_mat: &[Vec<f64>],
-            min_required_mac: f64,
-        ) -> (usize, i64, f64) {
-            let mut matched = 0usize;
-            let mut mac_sum = 0.0_f64;
-            let mut max_df = 0.0_f64;
-            let mut sum_df = 0.0_f64;
-            for (fi, &ci) in perm.iter().enumerate() {
-                let mac = mac_mat
-                    .get(fi)
-                    .and_then(|r| r.get(ci))
-                    .copied()
-                    .unwrap_or(0.0);
-                let df = rel_df_mat
-                    .get(fi)
-                    .and_then(|r| r.get(ci))
-                    .copied()
-                    .unwrap_or(f64::INFINITY);
-                if mac >= min_required_mac {
-                    matched += 1;
-                }
-                mac_sum += mac;
-                max_df = max_df.max(df);
-                sum_df += df;
-            }
-            // Quantize MAC sum to 1e-3 so identical-amplitude degenerate mode pairs break ties by frequency!
-            let mac_bucket = (mac_sum * 1000.0).round() as i64;
-            let freq_neg = -(max_df + 0.1 * sum_df);
-            (matched, mac_bucket, freq_neg)
-        }
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
 
-        // Heap's algorithm (iterative, zero recursion/panics)
-        let mut c = vec![0usize; n];
-        let mut consider = |p: &[usize]| {
-            let sc = score_perm(p, mac_mat, rel_df_mat, min_required_mac);
-            let better = match best_score {
-                None => true,
-                Some((bm, bmac, bf)) => {
-                    sc.0 > bm
-                        || (sc.0 == bm && sc.1 > bmac)
-                        || (sc.0 == bm && sc.1 == bmac && sc.2 > bf)
-                }
-            };
-            if better {
-                best_score = Some(sc);
-                best_perm = p.to_vec();
+        for _step in 0..=n {
+            used[j0] = true;
+            let i0 = p[j0];
+            if i0 == 0 || i0 > n {
+                break;
             }
-        };
-        consider(&perm);
-        let mut i = 0usize;
-        while i < n {
-            if c[i] < i {
-                if i.is_multiple_of(2) {
-                    perm.swap(0, i);
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if used[j] {
+                    continue;
+                }
+                let raw_c = cost
+                    .get(i0 - 1)
+                    .and_then(|row| row.get(j - 1))
+                    .copied()
+                    .unwrap_or(1.0e6);
+                let safe_c = if raw_c.is_finite() {
+                    raw_c.clamp(-1.0e6, 1.0e6)
                 } else {
-                    perm.swap(c[i], i);
+                    1.0e6
+                };
+                let cur = safe_c - u[i0] - v[j];
+                if cur < minv[j] {
+                    minv[j] = cur;
+                    way[j] = j0;
                 }
-                consider(&perm);
-                c[i] += 1;
-                i = 0;
-            } else {
-                c[i] = 0;
-                i += 1;
+                if j1 == 0 || minv[j] < delta {
+                    delta = minv[j];
+                    j1 = j;
+                }
+            }
+            if j1 == 0 || !delta.is_finite() {
+                break;
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
             }
         }
-        return best_perm;
+
+        for _aug in 0..=n {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
     }
 
-    // Greedy fallback for > 6 modes
-    let mut used = vec![false; n];
-    let mut out = vec![0usize; n];
-    for fi in 0..n {
-        let mut best_c = 0usize;
-        let mut best_key: Option<(i64, f64)> = None;
-        for (ci, is_used) in used.iter().enumerate() {
-            if *is_used {
-                continue;
-            }
-            let mac = mac_mat
+    let mut perm = vec![0usize; n];
+    let mut seen_row = vec![false; n];
+    let mut seen_col = vec![false; n];
+    for (j, &row_1based) in p.iter().enumerate().skip(1) {
+        if row_1based >= 1 && row_1based <= n && j >= 1 && j <= n {
+            perm[row_1based - 1] = j - 1;
+            seen_row[row_1based - 1] = true;
+            seen_col[j - 1] = true;
+        }
+    }
+    if seen_row.iter().all(|&b| b) && seen_col.iter().all(|&b| b) {
+        perm
+    } else {
+        (0..n).collect()
+    }
+}
+
+/// Finds the globally optimal 1-to-1 coarse-to-fine mode pairing minimizing joint directional
+/// mode-shape mismatch and frequency/mode-group plausibility cost (exact Hungarian assignment
+/// for any `n`, never greedy and never allowing cross-group frequency jumps like `834 Hz <-> 5001 Hz`
+/// to steal a pairing on tiny MAC noise).
+fn find_best_mode_permutation(
+    shape_mac_mat: &[Vec<f64>],
+    raw_mac_mat: &[Vec<f64>],
+    rel_df_mat: &[Vec<f64>],
+    log_df_mat: &[Vec<f64>],
+    freq_tol_pct: f64,
+    min_required_mac: f64,
+) -> Vec<usize> {
+    let n = shape_mac_mat.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // Maximum plausible single-mode frequency ratio across coarse-to-fine refinement (allows
+    // genuine unconverged shifts up to ~2x while blocking cross-harmonic jumps like 6x).
+    let max_plausible_log_df = (1.0 + (freq_tol_pct / 100.0).max(0.50)).max(2.0).ln();
+
+    let mut cost = vec![vec![0.0_f64; n]; n];
+    for (fi, cost_row) in cost.iter_mut().enumerate().take(n) {
+        for (ci, slot) in cost_row.iter_mut().enumerate().take(n) {
+            let shape_mac = shape_mac_mat
                 .get(fi)
                 .and_then(|r| r.get(ci))
                 .copied()
-                .unwrap_or(0.0);
-            let df = rel_df_mat
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let raw_mac = raw_mac_mat
+                .get(fi)
+                .and_then(|r| r.get(ci))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let rel_df = rel_df_mat
                 .get(fi)
                 .and_then(|r| r.get(ci))
                 .copied()
                 .unwrap_or(f64::INFINITY);
-            let key = ((mac * 1000.0).round() as i64, -df);
-            if best_key.is_none_or(|bk| key.0 > bk.0 || (key.0 == bk.0 && key.1 > bk.1)) {
-                best_key = Some(key);
-                best_c = ci;
-            }
-        }
-        if let Some(u) = used.get_mut(best_c) {
-            *u = true;
-        }
-        if let Some(slot) = out.get_mut(fi) {
-            *slot = best_c;
+            let log_df = log_df_mat
+                .get(fi)
+                .and_then(|r| r.get(ci))
+                .copied()
+                .unwrap_or(f64::INFINITY);
+
+            let safe_log_df = if log_df.is_finite() {
+                log_df.clamp(0.0, 20.0)
+            } else {
+                20.0
+            };
+
+            // 1. Directional/subspace shape cost (primary physical identity gate)
+            let shape_cost = (1.0 - shape_mac) + 0.02 * (1.0 - raw_mac);
+            let mac_gate_penalty = if shape_mac >= min_required_mac {
+                0.0
+            } else {
+                2.0 + 4.0 * (min_required_mac - shape_mac)
+            };
+
+            // 2. Frequency/mode-group plausibility cost (blocks cross-group swaps such as
+            //    834 Hz <-> 5001 Hz while preserving genuine nearby mode-crossing tracking)
+            let freq_smooth_cost = 1.5 * safe_log_df;
+            let cross_group_penalty = if safe_log_df > max_plausible_log_df {
+                10.0 * (safe_log_df - max_plausible_log_df) + 6.0
+            } else {
+                0.0
+            };
+            let freq_tol_penalty = if rel_df.is_finite() && rel_df > freq_tol_pct {
+                (0.25 * ((rel_df - freq_tol_pct) / freq_tol_pct.max(1.0))).min(1.5)
+            } else if !rel_df.is_finite() {
+                5.0
+            } else {
+                0.0
+            };
+
+            // 3. Deterministic identity tie-breaker for exact ties inside symmetric doublets
+            let tie_break = 1e-6 * ((fi as f64) - (ci as f64)).abs();
+
+            *slot = shape_cost
+                + mac_gate_penalty
+                + freq_smooth_cost
+                + cross_group_penalty
+                + freq_tol_penalty
+                + tie_break;
         }
     }
-    out
+
+    solve_min_cost_assignment_hungarian(&cost)
 }
 
-/// Evaluates real multi-mesh modal convergence and mode-shape tracking (MAC) between a coarse
-/// and a strictly refined fine [`ModalAnalysisResult`], with optional analytical reference check.
+/// Verifies that coarse and fine [`ModalAnalysisResult`] solves represent the exact same physical
+/// model, material, boundary conditions, and (when certified) cryptographic model binding.
+fn verify_modal_convergence_provenance(
+    coarse: &ModalAnalysisResult,
+    fine: &ModalAnalysisResult,
+    fail_reasons: &mut Vec<String>,
+) {
+    let cp = &coarse.model_provenance;
+    let fp = &fine.model_provenance;
+
+    if cp.model_kind != fp.model_kind {
+        fail_reasons.push(format!(
+            "Model provenance mismatch: model_kind {:?} != {:?}.",
+            cp.model_kind, fp.model_kind
+        ));
+    }
+    let bc_invalid = |bc: &str| {
+        let t = bc.trim();
+        t.is_empty() || t == "Unspecified" || t == "FailedBeforeSolve"
+    };
+    if bc_invalid(&cp.boundary_condition) || bc_invalid(&fp.boundary_condition) {
+        fail_reasons.push(format!(
+            "Missing boundary-condition provenance (coarse='{}', fine='{}').",
+            cp.boundary_condition, fp.boundary_condition
+        ));
+    } else if cp.boundary_condition != fp.boundary_condition {
+        fail_reasons.push(format!(
+            "Boundary-condition provenance mismatch: coarse '{}' != fine '{}'.",
+            cp.boundary_condition, fp.boundary_condition
+        ));
+    }
+
+    if cp.material_name.trim().is_empty() || fp.material_name.trim().is_empty() {
+        fail_reasons.push(format!(
+            "Missing material provenance (coarse='{}', fine='{}').",
+            cp.material_name, fp.material_name
+        ));
+    } else if cp.material_name != fp.material_name {
+        fail_reasons.push(format!(
+            "Material provenance mismatch: coarse '{}' != fine '{}'.",
+            cp.material_name, fp.material_name
+        ));
+    }
+
+    let valid_mat = |p: &ModalModelProvenance| {
+        p.youngs_modulus_mpa.is_finite()
+            && p.youngs_modulus_mpa > 0.0
+            && p.poissons_ratio.is_finite()
+            && (0.0..0.5).contains(&p.poissons_ratio)
+            && p.density_g_cm3.is_finite()
+            && p.density_g_cm3 > 0.0
+    };
+    if !valid_mat(cp) || !valid_mat(fp) {
+        fail_reasons.push(
+            "Invalid or missing material elastic/density provenance constants in coarse/fine modal results."
+                .into(),
+        );
+    } else {
+        let e_rel = (cp.youngs_modulus_mpa - fp.youngs_modulus_mpa).abs()
+            / cp.youngs_modulus_mpa.max(fp.youngs_modulus_mpa);
+        let nu_abs = (cp.poissons_ratio - fp.poissons_ratio).abs();
+        let rho_rel =
+            (cp.density_g_cm3 - fp.density_g_cm3).abs() / cp.density_g_cm3.max(fp.density_g_cm3);
+        if e_rel > 1e-6 || nu_abs > 1e-6 || rho_rel > 1e-6 {
+            fail_reasons.push(format!(
+                "Material property provenance mismatch: coarse (E={:.1}, nu={:.4}, rho={:.4}) != fine (E={:.1}, nu={:.4}, rho={:.4}).",
+                cp.youngs_modulus_mpa,
+                cp.poissons_ratio,
+                cp.density_g_cm3,
+                fp.youngs_modulus_mpa,
+                fp.poissons_ratio,
+                fp.density_g_cm3
+            ));
+        }
+    }
+
+    match (&coarse.integrity, &fine.integrity) {
+        (Some(cc), Some(fc)) => {
+            if !coarse.verify_integrity() {
+                fail_reasons
+                    .push("Coarse modal Schema v3 integrity certificate is invalid.".into());
+            }
+            if !fine.verify_integrity() {
+                fail_reasons.push("Fine modal Schema v3 integrity certificate is invalid.".into());
+            }
+            if cc.model_hash != fc.model_hash {
+                fail_reasons.push(
+                    "Model binding provenance mismatch: coarse and fine modal solves have different document model_hash."
+                        .into(),
+                );
+            }
+            if !cc.brep_solid_sha256.is_empty()
+                && !fc.brep_solid_sha256.is_empty()
+                && cc.brep_solid_sha256 != fc.brep_solid_sha256
+            {
+                fail_reasons.push(
+                    "Geometry provenance mismatch: coarse and fine modal solves have different B-Rep solid SHA-256."
+                        .into(),
+                );
+            }
+            if !cc.material_fingerprint_sha256.is_empty()
+                && !fc.material_fingerprint_sha256.is_empty()
+                && cc.material_fingerprint_sha256 != fc.material_fingerprint_sha256
+            {
+                fail_reasons.push(
+                    "Material fingerprint SHA-256 mismatch between coarse and fine modal solves."
+                        .into(),
+                );
+            }
+            if !cc.tnp_registry_sha256.is_empty()
+                && !fc.tnp_registry_sha256.is_empty()
+                && cc.tnp_registry_sha256 != fc.tnp_registry_sha256
+            {
+                fail_reasons.push(
+                    "TNP topology registry SHA-256 mismatch between coarse and fine modal solves."
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            fail_reasons.push(
+                "Provenance mismatch: cannot mix certified and uncertified modal solves in convergence verification."
+                    .into(),
+            );
+        }
+        (None, None) => {}
+    }
+}
+
+/// Evaluates real multi-mesh modal convergence and signed 3D vector / degenerate-subspace
+/// mode-shape tracking (`MAC`) between a coarse and a strictly refined fine
+/// [`ModalAnalysisResult`], with optional analytical reference check.
 ///
 /// Fails closed to [`ModalConvergenceStatus::MultiMeshUnconverged`] if:
 /// - either solve failed numerical invariants or is not `FemStatus::Valid`,
 /// - `fine.num_elements <= coarse.num_elements`,
+/// - model, material, boundary-condition, or cryptographic binding provenance mismatches,
+/// - directional 3D vector mode-shape evidence ([`ModalVectorFieldSet`]) is missing, mismatched,
+///   or has insufficient shared spatial support (never falls back to unsigned scalar `|u|`),
 /// - any tracked mode shifts by more than `max_freq_change_pct`,
-/// - any tracked mode's vertex-amplitude MAC drops below `min_required_mac` (or cannot be computed),
+/// - any tracked mode's directional or degenerate-subspace MAC drops below `min_required_mac`,
 /// - or `analytical_f1_hz` deviates by more than `max_freq_change_pct.max(5.0)%`.
 pub fn assess_modal_mesh_convergence(
     coarse: &ModalAnalysisResult,
@@ -6183,6 +6995,32 @@ pub fn assess_modal_mesh_convergence(
     } else {
         0.80
     };
+
+    let make_unconverged =
+        |reasons: &[String],
+         max_df: Option<f64>,
+         min_mac: Option<f64>,
+         tracked: Vec<ModalModeTrackingPair>,
+         anal_err: Option<f64>| ModalConvergenceEvidence {
+            status: ModalConvergenceStatus::MultiMeshUnconverged,
+            converged: false,
+            mesh_levels_evaluated: 2,
+            coarse_num_elements: Some(coarse.num_elements),
+            fine_num_elements: Some(fine.num_elements),
+            max_frequency_change_pct: max_df,
+            min_mode_shape_correlation_mac: min_mac,
+            max_allowed_frequency_change_pct: freq_tol,
+            min_required_mac: mac_tol,
+            tracked_modes: tracked,
+            analytical_reference_hz: analytical_f1_hz,
+            analytical_relative_error_pct: anal_err,
+            summary: format!(
+                "MultiMeshUnconverged ({} -> {} elements): {}",
+                coarse.num_elements,
+                fine.num_elements,
+                reasons.join(" | ")
+            ),
+        };
 
     let mut fail_reasons: Vec<String> = Vec::new();
     if coarse.status != FemStatus::Valid || coarse.verify_numerical_invariants().is_err() {
@@ -6203,47 +7041,129 @@ pub fn assess_modal_mesh_convergence(
             fine.num_elements, coarse.num_elements
         ));
     }
+    verify_modal_convergence_provenance(coarse, fine, &mut fail_reasons);
 
     let n = coarse.modes.len().min(fine.modes.len());
     if n == 0 {
         fail_reasons.push("No overlapping modes available for convergence comparison.".into());
-        return ModalConvergenceEvidence {
-            status: ModalConvergenceStatus::MultiMeshUnconverged,
-            converged: false,
-            mesh_levels_evaluated: 2,
-            coarse_num_elements: Some(coarse.num_elements),
-            fine_num_elements: Some(fine.num_elements),
-            max_frequency_change_pct: None,
-            min_mode_shape_correlation_mac: None,
-            max_allowed_frequency_change_pct: freq_tol,
-            min_required_mac: mac_tol,
-            tracked_modes: Vec::new(),
-            analytical_reference_hz: analytical_f1_hz,
-            analytical_relative_error_pct: None,
-            summary: format!("MultiMeshUnconverged: {}", fail_reasons.join(" | ")),
-        };
+        return make_unconverged(&fail_reasons, None, None, Vec::new(), None);
     }
 
-    let mut mac_mat = vec![vec![0.0_f64; n]; n];
+    // Require genuine signed 3D vector mode-shape evidence on a compatible physical reference grid.
+    let (Some(coarse_vf), Some(fine_vf)) = (
+        coarse.mode_shape_fields.as_ref(),
+        fine.mode_shape_fields.as_ref(),
+    ) else {
+        fail_reasons.push(
+            "Missing directional 3D vector mode-shape evidence (unsigned scalar amplitudes alone cannot verify modal identity)."
+                .into(),
+        );
+        return make_unconverged(&fail_reasons, None, None, Vec::new(), None);
+    };
+
+    let mut field_ok = true;
+    let c_diag = ((coarse_vf.bbox_max[0] - coarse_vf.bbox_min[0]).powi(2)
+        + (coarse_vf.bbox_max[1] - coarse_vf.bbox_min[1]).powi(2)
+        + (coarse_vf.bbox_max[2] - coarse_vf.bbox_min[2]).powi(2))
+    .sqrt();
+    let f_diag = ((fine_vf.bbox_max[0] - fine_vf.bbox_min[0]).powi(2)
+        + (fine_vf.bbox_max[1] - fine_vf.bbox_min[1]).powi(2)
+        + (fine_vf.bbox_max[2] - fine_vf.bbox_min[2]).powi(2))
+    .sqrt();
+    let ref_diag = c_diag.max(f_diag);
+    if !ref_diag.is_finite() || ref_diag <= 1e-9 {
+        fail_reasons
+            .push("Degenerate or non-finite spatial bounding box in mode_shape_fields.".into());
+        field_ok = false;
+    } else if (0..3).any(|a| {
+        (coarse_vf.bbox_min[a] - fine_vf.bbox_min[a]).abs() > 0.01 * ref_diag
+            || (coarse_vf.bbox_max[a] - fine_vf.bbox_max[a]).abs() > 0.01 * ref_diag
+    }) {
+        fail_reasons.push(
+            "Physical bounding-box mismatch between coarse and fine directional mode-shape fields."
+                .into(),
+        );
+        field_ok = false;
+    }
+
+    let n_grid = coarse_vf
+        .grid_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .unwrap_or(0);
+    if coarse_vf.grid_dims != fine_vf.grid_dims
+        || n_grid == 0
+        || coarse_vf.sample_valid.len() != n_grid
+        || fine_vf.sample_valid.len() != n_grid
+        || coarse_vf.mode_vectors.len() < n
+        || fine_vf.mode_vectors.len() < n
+        || coarse_vf
+            .mode_vectors
+            .iter()
+            .take(n)
+            .any(|v| v.len() != n_grid)
+        || fine_vf
+            .mode_vectors
+            .iter()
+            .take(n)
+            .any(|v| v.len() != n_grid)
+    {
+        fail_reasons.push(
+            "Incompatible directional 3D vector mode-shape grid dimensions or vector counts between coarse and fine solves."
+                .into(),
+        );
+        field_ok = false;
+    }
+
+    let common_mask: Vec<bool> = if field_ok {
+        coarse_vf
+            .sample_valid
+            .iter()
+            .zip(fine_vf.sample_valid.iter())
+            .map(|(&c, &f)| c && f)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let coarse_valid_count = coarse_vf.sample_valid.iter().filter(|&&b| b).count();
+    let fine_valid_count = fine_vf.sample_valid.iter().filter(|&&b| b).count();
+    let common_valid_count = common_mask.iter().filter(|&&b| b).count();
+    let min_side_valid = coarse_valid_count.min(fine_valid_count);
+
+    if field_ok
+        && (common_valid_count < MIN_MODAL_COMMON_SPATIAL_SAMPLES
+            || common_valid_count * 100 < 50 * min_side_valid)
+    {
+        fail_reasons.push(format!(
+            "Insufficient shared 3D spatial support for directional mode tracking (common={common_valid_count}, coarse={coarse_valid_count}, fine={fine_valid_count})."
+        ));
+        field_ok = false;
+    }
+
+    if !field_ok {
+        return make_unconverged(&fail_reasons, None, None, Vec::new(), None);
+    }
+
+    let mut raw_mac_mat = vec![vec![0.0_f64; n]; n];
     let mut rel_df_mat = vec![vec![f64::INFINITY; n]; n];
+    let mut log_df_mat = vec![vec![f64::INFINITY; n]; n];
     let mut mac_missing = false;
     for fi in 0..n {
         for ci in 0..n {
             let f_fine = fine.modes[fi].frequency_hz;
             let f_coarse = coarse.modes[ci].frequency_hz;
-            let rel_df = if f_fine.is_finite() && f_coarse.is_finite() && f_fine > 1e-12 {
-                ((f_fine - f_coarse).abs() / f_fine) * 100.0
-            } else {
-                f64::INFINITY
-            };
-            rel_df_mat[fi][ci] = rel_df;
-            match compute_modal_amplitude_mac(
-                &fine.modes[fi].vertex_amplitudes,
-                &coarse.modes[ci].vertex_amplitudes,
+            if f_fine.is_finite() && f_coarse.is_finite() && f_fine > 1e-12 && f_coarse > 1e-12 {
+                rel_df_mat[fi][ci] = ((f_fine - f_coarse).abs() / f_fine) * 100.0;
+                log_df_mat[fi][ci] = (f_fine / f_coarse).ln().abs();
+            }
+            match compute_modal_vector_mac(
+                &fine_vf.mode_vectors[fi],
+                &coarse_vf.mode_vectors[ci],
+                Some(&common_mask),
             ) {
-                Some(m) => mac_mat[fi][ci] = m,
+                Some(m) => raw_mac_mat[fi][ci] = m,
                 None => {
-                    mac_mat[fi][ci] = 0.0;
+                    raw_mac_mat[fi][ci] = 0.0;
                     mac_missing = true;
                 }
             }
@@ -6251,12 +7171,175 @@ pub fn assess_modal_mesh_convergence(
     }
     if mac_missing {
         fail_reasons.push(
-            "Mode-shape amplitude MAC could not be evaluated (empty or mismatched vertex arrays)."
+            "Directional 3D vector MAC could not be evaluated (zero-norm or non-finite mode shape)."
                 .into(),
         );
     }
 
-    let perm = find_best_mode_permutation(&mac_mat, &rel_df_mat, mac_tol);
+    // Detect genuine frequency-degenerate mode clusters (e.g. square-beam Y/Z bending doublets)
+    // and evaluate invariant canonical principal-angle subspace MAC across equal-size clusters,
+    // including boundary-truncated degenerate companions when `n` slices through a multiplet.
+    let (fine_clusters, fine_cluster_of) = detect_degenerate_mode_clusters(&fine.modes, n);
+    let (coarse_clusters, coarse_cluster_of) = detect_degenerate_mode_clusters(&coarse.modes, n);
+
+    fn build_modal_cluster_basis<'a>(
+        modes: &[ModalMode],
+        vf: &'a ModalVectorFieldSet,
+        members: &[usize],
+        n: usize,
+        n_grid: usize,
+    ) -> Vec<&'a [[f32; 3]]> {
+        let mut basis: Vec<&'a [[f32; 3]]> = members
+            .iter()
+            .map(|&idx| vf.mode_vectors[idx].as_slice())
+            .collect();
+        // Complete a boundary-truncated degenerate multiplet ONLY for the cluster containing mode `n - 1`
+        if members.contains(&(n - 1)) {
+            let mut f_start = f64::INFINITY;
+            let mut f_prev = 0.0_f64;
+            for &idx in members {
+                let f = modes[idx].frequency_hz;
+                if f.is_finite() && f > 1e-12 {
+                    f_start = f_start.min(f);
+                    f_prev = f_prev.max(f);
+                }
+            }
+            if f_start.is_finite() && f_prev > 1e-12 {
+                let mut added = 0usize;
+                for extra_idx in n..modes.len().min(vf.mode_vectors.len()) {
+                    let f_cand = modes[extra_idx].frequency_hz;
+                    let vec_slice = vf.mode_vectors[extra_idx].as_slice();
+                    if added >= 3
+                        || vec_slice.len() != n_grid
+                        || !f_cand.is_finite()
+                        || f_cand <= 1e-12
+                    {
+                        break;
+                    }
+                    let adj_gap = (f_cand - f_prev).abs() / f_cand.max(f_prev);
+                    let total_span = (f_cand - f_start).abs() / f_cand.max(f_start);
+                    if f_cand + 1e-6 >= f_prev
+                        && adj_gap <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                        && total_span <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+                    {
+                        basis.push(vec_slice);
+                        f_prev = f_cand;
+                        added += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if modes.len() == n {
+                    for (cfreq, cvec) in &vf.boundary_degenerate_companions {
+                        let f_cand = *cfreq;
+                        let vec_slice = cvec.as_slice();
+                        if added >= 3
+                            || vec_slice.len() != n_grid
+                            || !f_cand.is_finite()
+                            || f_cand <= 1e-12
+                        {
+                            break;
+                        }
+                        let adj_gap = (f_cand - f_prev).abs() / f_cand.max(f_prev);
+                        let total_span = (f_cand - f_start).abs() / f_cand.max(f_start);
+                        if f_cand + 1e-6 >= f_prev
+                            && adj_gap <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                            && total_span <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+                        {
+                            basis.push(vec_slice);
+                            f_prev = f_cand;
+                            added += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        basis
+    }
+
+    let fine_cluster_bases: Vec<Vec<&[[f32; 3]]>> = fine_clusters
+        .iter()
+        .map(|members| build_modal_cluster_basis(&fine.modes, fine_vf, members, n, n_grid))
+        .collect();
+    let coarse_cluster_bases: Vec<Vec<&[[f32; 3]]>> = coarse_clusters
+        .iter()
+        .map(|members| build_modal_cluster_basis(&coarse.modes, coarse_vf, members, n, n_grid))
+        .collect();
+
+    let mut subspace_mac_mat: Vec<Vec<Option<f64>>> =
+        vec![vec![None; coarse_clusters.len()]; fine_clusters.len()];
+    for (fk, f_members) in fine_clusters.iter().enumerate() {
+        let f_basis = &fine_cluster_bases[fk];
+        if f_basis.len() < 2 {
+            continue;
+        }
+        for (cl, c_members) in coarse_clusters.iter().enumerate() {
+            let c_basis = &coarse_cluster_bases[cl];
+            if c_members.len() != f_members.len() || c_basis.len() != f_basis.len() {
+                continue;
+            }
+            subspace_mac_mat[fk][cl] =
+                compute_modal_subspace_mac(c_basis, f_basis, Some(&common_mask));
+        }
+    }
+
+    let mut assignment_mac_mat = raw_mac_mat.clone();
+    for fi in 0..n {
+        let fk = fine_cluster_of[fi];
+        if fine_cluster_bases[fk].len() < 2 {
+            continue;
+        }
+        for ci in 0..n {
+            let cl = coarse_cluster_of[ci];
+            if coarse_clusters[cl].len() == fine_clusters[fk].len()
+                && coarse_cluster_bases[cl].len() == fine_cluster_bases[fk].len()
+            {
+                assignment_mac_mat[fi][ci] = subspace_mac_mat[fk][cl].unwrap_or(0.0);
+            }
+        }
+    }
+
+    let perm = find_best_mode_permutation(
+        &assignment_mac_mat,
+        &raw_mac_mat,
+        &rel_df_mat,
+        &log_df_mat,
+        freq_tol,
+        mac_tol,
+    );
+
+    // Only credit invariant subspace MAC when the chosen bijection maps an entire fine degenerate
+    // cluster 1-to-1 onto a single equal-size coarse degenerate cluster with matching completed
+    // subspace dimension (>= 2).
+    let mut matched_subspace_mac_for_fine_cluster: Vec<Option<f64>> =
+        vec![None; fine_clusters.len()];
+    let mut subspace_clusters_matched = 0usize;
+    for (fk, f_members) in fine_clusters.iter().enumerate() {
+        if fine_cluster_bases[fk].len() < 2 {
+            continue;
+        }
+        let Some(&first_fi) = f_members.first() else {
+            continue;
+        };
+        let target_cl = coarse_cluster_of[perm[first_fi]];
+        if coarse_clusters[target_cl].len() == f_members.len()
+            && coarse_cluster_bases[target_cl].len() == fine_cluster_bases[fk].len()
+            && f_members
+                .iter()
+                .all(|&fi| coarse_cluster_of[perm[fi]] == target_cl)
+        {
+            // Even if subspace_mac_mat is None (rank-deficient degenerate basis!), record Some(0.0)
+            // so rank-deficient clusters fail closed instead of falling back to individual MAC.
+            let sm = subspace_mac_mat[fk][target_cl].unwrap_or(0.0);
+            matched_subspace_mac_for_fine_cluster[fk] = Some(sm);
+            if sm >= mac_tol {
+                subspace_clusters_matched += 1;
+            }
+        }
+    }
+
     let mut tracked = Vec::with_capacity(n);
     let mut max_change = 0.0_f64;
     let mut min_mac = 1.0_f64;
@@ -6267,7 +7350,8 @@ pub fn assess_modal_mesh_convergence(
         let fm = &fine.modes[fi];
         let cm = &coarse.modes[ci];
         let rel_df = rel_df_mat[fi][ci];
-        let mac = mac_mat[fi][ci];
+        let fk = fine_cluster_of[fi];
+        let mac = matched_subspace_mac_for_fine_cluster[fk].unwrap_or(raw_mac_mat[fi][ci]);
         let freq_ok = rel_df.is_finite() && rel_df <= freq_tol;
         let mac_ok = !mac_missing && mac.is_finite() && mac >= mac_tol;
         if !freq_ok {
@@ -6302,7 +7386,7 @@ pub fn assess_modal_mesh_convergence(
     }
     if !all_mac_ok {
         fail_reasons.push(format!(
-            "Mode-shape correlation min MAC={min_mac:.3} below threshold {mac_tol:.2}."
+            "Directional 3D vector/subspace mode-shape correlation min MAC={min_mac:.3} below threshold {mac_tol:.2}."
         ));
     }
 
@@ -6331,9 +7415,14 @@ pub fn assess_modal_mesh_convergence(
     } else {
         ModalConvergenceStatus::MultiMeshUnconverged
     };
+    let subspace_note = if subspace_clusters_matched > 0 {
+        format!(", degenerate_subspaces={subspace_clusters_matched}")
+    } else {
+        String::new()
+    };
     let summary = if converged {
         format!(
-            "MultiMeshConvergedWithModeTracking: {} -> {} elements, max_df={max_change:.2}% <= {freq_tol:.2}%, min_MAC={min_mac:.3} >= {mac_tol:.2}{}.",
+            "MultiMeshConvergedWithModeTracking: {} -> {} elements, max_df={max_change:.2}% <= {freq_tol:.2}%, min_vector_MAC={min_mac:.3} >= {mac_tol:.2}{subspace_note}{}.",
             coarse.num_elements,
             fine.num_elements,
             analytical_err_pct
@@ -6396,7 +7485,7 @@ pub fn assess_modal_mesh_convergence_series(
     );
     ev.mesh_levels_evaluated = n_levels;
 
-    // Verify monotonic mesh refinement across all earlier levels as well
+    // Verify monotonic mesh refinement and provenance consistency across all earlier levels as well
     for win in levels.windows(2) {
         if win[1].num_elements <= win[0].num_elements {
             ev.status = ModalConvergenceStatus::MultiMeshUnconverged;
@@ -6404,6 +7493,18 @@ pub fn assess_modal_mesh_convergence_series(
             ev.summary = format!(
                 "{} | Non-monotonic element count in refinement series ({} -> {}).",
                 ev.summary, win[0].num_elements, win[1].num_elements
+            );
+            break;
+        }
+        let mut prov_errs = Vec::new();
+        verify_modal_convergence_provenance(win[0], win[1], &mut prov_errs);
+        if !prov_errs.is_empty() {
+            ev.status = ModalConvergenceStatus::MultiMeshUnconverged;
+            ev.converged = false;
+            ev.summary = format!(
+                "{} | Series provenance mismatch: {}",
+                ev.summary,
+                prov_errs.join(" | ")
             );
             break;
         }
@@ -14009,6 +15110,7 @@ pub fn run_fem_analysis_for_document(
     config: &FemConfig,
     ctx: &crate::job::JobContext,
 ) -> Result<FemResult, String> {
+    ensure_verified_document_material(doc, "Static-FEM")?;
     if config.material != doc.material {
         return Err(format!(
             "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
@@ -17070,6 +18172,7 @@ fn fail_modal(
         },
         release_bindable: false,
         overall_verdict,
+        mode_shape_fields: None,
     }
 }
 
@@ -18178,6 +19281,7 @@ pub fn run_modal_analysis_for_document(
     config: &ModalFemConfig,
     ctx: &crate::job::JobContext,
 ) -> Result<ModalAnalysisResult, String> {
+    ensure_verified_document_material(doc, "Modal-FEM")?;
     if config.base.material != doc.material {
         return Err(format!(
             "Werkstoff-Mismatch vor Modal-FEM-Solve: ModalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
@@ -18619,7 +19723,7 @@ fn run_modal_analysis_internal_bound(
 
     let max_pcg_iters = ndof.clamp(4000, 15000);
     let max_subspace_iters = 32usize;
-    let mut prev_lambdas = vec![f64::INFINITY; k];
+    let mut prev_lambdas = vec![f64::INFINITY; q];
     let mut final_lambdas: Vec<f64> = Vec::new();
     let mut converged = false;
 
@@ -18745,25 +19849,62 @@ fn run_modal_analysis_internal_bound(
         }
         subspace = next_subspace;
 
-        // Check relative eigenvalue convergence on the lowest `k` modes
+        // Check relative eigenvalue convergence on the lowest `k` modes plus any immediate
+        // boundary-degenerate companion modes (within <= 2% frequency spacing of mode `k`).
+        let mut k_conv = k;
+        if k > 0 && lambdas.len() > k {
+            let f_last = lambdas[k - 1].max(0.0).sqrt() / std::f64::consts::TAU;
+            let mut f_cluster_start = f_last;
+            for j in (0..k - 1).rev() {
+                let fj = lambdas[j].max(0.0).sqrt() / std::f64::consts::TAU;
+                if fj.is_finite()
+                    && fj > 1e-12
+                    && (f_cluster_start - fj).abs() / f_cluster_start.max(fj)
+                        <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                    && (f_last - fj).abs() / f_last.max(fj) <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+                {
+                    f_cluster_start = fj;
+                } else {
+                    break;
+                }
+            }
+            let mut f_prev_ext = f_last;
+            while k_conv < lambdas.len() && k_conv < k + 3 && f_last.is_finite() && f_last > 1e-12 {
+                let lam_ext = lambdas[k_conv];
+                if !lam_ext.is_finite() || lam_ext <= 1e-12 {
+                    break;
+                }
+                let f_ext = lam_ext.sqrt() / std::f64::consts::TAU;
+                let adj_gap = (f_ext - f_prev_ext).abs() / f_ext.max(f_prev_ext);
+                let total_span = (f_ext - f_cluster_start).abs() / f_ext.max(f_cluster_start);
+                if adj_gap <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                    && total_span <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+                {
+                    f_prev_ext = f_ext;
+                    k_conv += 1;
+                } else {
+                    break;
+                }
+            }
+        }
         let mut max_rel_change = 0.0_f64;
         let mut all_positive = true;
-        for j in 0..k {
-            let lam = lambdas[j];
+        for (j, &lam) in lambdas.iter().enumerate().take(k_conv) {
             if !lam.is_finite() || lam <= 0.0 {
                 all_positive = false;
                 max_rel_change = f64::INFINITY;
                 continue;
             }
-            let prev = prev_lambdas[j];
+            let prev = prev_lambdas.get(j).copied().unwrap_or(f64::INFINITY);
             if prev.is_finite() && prev > 0.0 {
                 let rel = (lam - prev).abs() / lam.max(1e-12);
                 max_rel_change = max_rel_change.max(rel);
             } else {
                 max_rel_change = f64::INFINITY;
             }
-            prev_lambdas[j] = lam;
         }
+        let copy_len = prev_lambdas.len().min(lambdas.len());
+        prev_lambdas[..copy_len].copy_from_slice(&lambdas[..copy_len]);
         final_lambdas = lambdas;
         if all_positive && iter >= 2 && max_rel_change < 1e-4 {
             converged = true;
@@ -18864,6 +20005,54 @@ fn run_modal_analysis_internal_bound(
         elem_type, asm.num_elements
     ));
 
+    let mode_dof_slices: Vec<&[f64]> = subspace.iter().take(k).map(Vec::as_slice).collect();
+    // Collect any converged boundary-degenerate companion eigenvectors from `subspace[k..]`
+    // belonging to the same degenerate multiplet as the final requested mode `modes[k-1]`.
+    let mut boundary_companion_dofs: Vec<(f64, &[f64])> = Vec::new();
+    if let Some(last_mode) = modes.last() {
+        let f_last = last_mode.frequency_hz;
+        let mut f_cluster_start = f_last;
+        for m in modes.iter().rev().skip(1) {
+            let fj = m.frequency_hz;
+            if fj.is_finite()
+                && fj > 1e-12
+                && (f_cluster_start - fj).abs() / f_cluster_start.max(fj)
+                    <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                && (f_last - fj).abs() / f_last.max(fj) <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+            {
+                f_cluster_start = fj;
+            } else {
+                break;
+            }
+        }
+        let mut f_prev_ext = f_last;
+        for j in k..subspace.len().min(final_lambdas.len()).min(k + 3) {
+            let lam_ext = final_lambdas[j];
+            if !lam_ext.is_finite() || lam_ext <= 1e-12 {
+                break;
+            }
+            let f_ext = lam_ext.sqrt() / std::f64::consts::TAU;
+            let adj_gap = (f_ext - f_prev_ext).abs() / f_ext.max(f_prev_ext);
+            let total_span = (f_ext - f_cluster_start).abs() / f_ext.max(f_cluster_start);
+            if adj_gap <= DEGENERATE_CLUSTER_MAX_REL_GAP
+                && total_span <= DEGENERATE_CLUSTER_MAX_REL_SPAN
+            {
+                boundary_companion_dofs.push((f_ext, subspace[j].as_slice()));
+                f_prev_ext = f_ext;
+            } else {
+                break;
+            }
+        }
+    }
+    let mode_shape_fields = sample_modal_vector_field_set(
+        &asm.node_coords,
+        &mode_dof_slices,
+        &boundary_companion_dofs,
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        asm.search_radius,
+    );
+
     seal_result(
         ModalAnalysisResult {
             status: FemStatus::Valid,
@@ -18879,6 +20068,7 @@ fn run_modal_analysis_internal_bound(
             convergence,
             release_bindable: false,
             overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+            mode_shape_fields,
         },
         Some(discrete_proof),
     )
@@ -19117,6 +20307,7 @@ pub fn run_thermal_analysis_for_document(
     config: &ThermalFemConfig,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    ensure_verified_document_material(doc, "Thermal-FEM")?;
     if config.base.material != doc.material {
         return Err(format!(
             "Werkstoff-Mismatch vor Thermal-FEM-Solve: ThermalFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
@@ -19332,6 +20523,7 @@ pub fn run_buckling_analysis_for_document(
     config: &BucklingFemConfig,
     ctx: &crate::job::JobContext,
 ) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    ensure_verified_document_material(doc, "Buckling-FEM")?;
     if config.base.material != doc.material {
         return Err(format!(
             "Werkstoff-Mismatch vor Buckling-FEM-Solve: BucklingFemConfig.base.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",

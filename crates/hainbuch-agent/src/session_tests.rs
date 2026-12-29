@@ -2040,81 +2040,193 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
 
-    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+    // 1. DN110 sample_flange has 6×Ø10.5 bolt holes and ZERO confirmed KSS passages:
+    //    MUST fail closed (BoltOrFastenerHoleExcluded, 0 confirmed passages, score 0, 0 files created)!
+    let mut dn110_sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
     assert!(AgentSession::is_known_tool("cad_openfoam_cfd"));
 
-    // 1. Default analyze mode (5% KSS emulsion)
-    let an_default = sess.call_tool("cad_openfoam_cfd", &json!({}));
+    let an_dn110 = dn110_sess.call_tool("cad_openfoam_cfd", &json!({}));
     assert!(
-        !an_default.is_error,
-        "cad_openfoam_cfd default analyze failed: {}",
-        an_default.payload
+        !an_dn110.is_error,
+        "cad_openfoam_cfd analyze should return structured fail-closed payload: {}",
+        an_dn110.payload
     );
-    assert_eq!(an_default.payload["mode"], "analyze");
-    assert!(an_default.payload["openfoam_installed"].is_boolean());
-    assert!(
-        an_default.payload["jet_velocity_m_s"]
-            .as_f64()
-            .unwrap_or(0.0)
-            > 10.0
+    assert_eq!(an_dn110.payload["ok"], false);
+    assert_eq!(an_dn110.payload["mode"], "analyze");
+    assert!(an_dn110.payload["openfoam_installed"].is_boolean());
+    assert_eq!(an_dn110.payload["overall_verdict"], "NOT_VERIFIED");
+    assert_eq!(an_dn110.payload["flushing_verdict"], "NOT_VERIFIED");
+    assert_eq!(an_dn110.payload["chip_evacuation_score"], 0.0);
+    assert_eq!(an_dn110.payload["jet_velocity_m_s"], 0.0);
+    assert_eq!(an_dn110.payload["total_flow_l_min"], 0.0);
+    assert_eq!(
+        an_dn110.payload["case_suitability"]["case_export_allowed"],
+        false
+    );
+    assert_eq!(
+        an_dn110.payload["confirmed_passages"]
+            .as_array()
+            .map(|a| a.len()),
+        Some(0)
     );
     assert!(
-        an_default.payload["total_flow_l_min"]
-            .as_f64()
-            .unwrap_or(0.0)
-            > 5.0
-    );
-    assert!(
-        an_default.payload["windage_power_loss_w"]
-            .as_f64()
-            .unwrap_or(0.0)
-            > 0.0
+        an_dn110.payload["discovered_candidates"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()
+                && a.iter()
+                    .all(|c| c["role"] == "BOLT_OR_FASTENER_HOLE_EXCLUDED")),
+        "DN110 bolt holes must be excluded as BOLT_OR_FASTENER_HOLE_EXCLUDED: {}",
+        an_dn110.payload["discovered_candidates"]
     );
 
-    // 2. Analyze mode with fluid/pressure/rpm/gap overrides
-    let an_gap = sess.call_tool(
+    let dn110_blocked_dir = ws.join("cfd/dn110_must_not_exist");
+    let exp_dn110 = dn110_sess.call_tool(
         "cad_openfoam_cfd",
         &json!({
-            "mode": "analyze",
-            "fluid": "oil",
-            "supply_pressure_bar": 60.0,
-            "spindle_rpm": 8000.0,
-            "flush_bore_count": 6,
-            "flush_bore_dia_mm": 5.0,
-            "flush_bore_length_mm": 60.0,
-            "joint_gap_um": 25.0,
-            "gap_seal_length_mm": 12.0
+            "mode": "export_case",
+            "output_dir": "cfd/dn110_must_not_exist"
         }),
     );
     assert!(
-        !an_gap.is_error,
-        "cad_openfoam_cfd override analyze failed: {}",
-        an_gap.payload
+        exp_dn110.is_error,
+        "DN110 export_case without confirmed KSS passages must fail closed"
     );
-    assert_eq!(an_gap.payload["supply_pressure_bar"], 60.0);
-    assert_eq!(an_gap.payload["spindle_rpm"], 8000.0);
-    assert_eq!(an_gap.payload["chip_ingress_risk"], true);
-    assert!(an_gap.payload["gap_leakage_ml_min"].as_f64().unwrap_or(0.0) > 1.0);
+    assert_eq!(
+        exp_dn110.payload["details"]["solver_outcome"],
+        "BLOCKED_BEFORE_EXPORT"
+    );
+    assert_eq!(exp_dn110.payload["details"]["files_written_count"], 0);
+    assert!(
+        !dn110_blocked_dir.exists(),
+        "blocked DN110 export_case must write 0 files and not create target directory"
+    );
 
-    // 3. Export complete OpenFOAM case tree + binary STL inside workspace
+    // 2. Positive control: 50x40x20 mm box with real Ø5x20 mm through-bore + explicit user
+    //    confirmation (`confirmed_passage_face_ids`) + Emulsion 2 bar -> honest 1D screening + offline draft!
+    let mut sess = AgentSession::new_empty("BoxThroughBore").with_workspace_root(Some(ws.clone()));
+    let r_sk1 = sess.call_tool(
+        "cad_add_sketch",
+        &json!({
+            "name": "BoxSk",
+            "plane": "top",
+            "entities": [
+                { "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 50.0, "height": 40.0 }
+            ]
+        }),
+    );
+    assert!(!r_sk1.is_error, "box sketch failed: {}", r_sk1.payload);
+    let r_ext = sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "extrude_boss", "name": "BoxBoss", "depth_mm": 20.0 }),
+    );
+    assert!(!r_ext.is_error, "box extrude failed: {}", r_ext.payload);
+    let r_sk2 = sess.call_tool(
+        "cad_add_sketch",
+        &json!({
+            "name": "BoreSk",
+            "plane": "top",
+            "entities": [
+                { "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 2.5 }
+            ]
+        }),
+    );
+    assert!(!r_sk2.is_error, "bore sketch failed: {}", r_sk2.payload);
+    let r_cut = sess.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "extrude_cut",
+            "name": "ThroughBore_D5",
+            "depth_mm": 20.0,
+            "through_all": true
+        }),
+    );
+    assert!(
+        !r_cut.is_error,
+        "through-bore cut failed: {}",
+        r_cut.payload
+    );
+
+    // Unconfirmed through-bore MUST NOT auto-promote to confirmed passage
+    let an_unconf = sess.call_tool(
+        "cad_openfoam_cfd",
+        &json!({ "mode": "analyze", "fluid": "emulsion", "supply_pressure_bar": 2.0 }),
+    );
+    assert_eq!(an_unconf.payload["ok"], false);
+    assert_eq!(
+        an_unconf.payload["case_suitability"]["case_export_allowed"],
+        false
+    );
+    let bore_face_id = an_unconf.payload["discovered_candidates"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|c| c["face_id"].as_u64())
+        .expect("discovered Ø5 through-bore candidate") as u32;
+
+    // Explicit user confirmation of live bore face ID -> honest 1D screening (~15.92 m/s, ~18.75 L/min)
+    let an_conf = sess.call_tool(
+        "cad_openfoam_cfd",
+        &json!({
+            "mode": "analyze",
+            "fluid": "emulsion",
+            "supply_pressure_bar": 2.0,
+            "spindle_rpm": 6000.0,
+            "confirmed_passage_face_ids": [bore_face_id]
+        }),
+    );
+    assert!(
+        !an_conf.is_error && an_conf.payload["ok"] == true,
+        "confirmed positive control analyze failed: {}",
+        an_conf.payload
+    );
+    assert_eq!(an_conf.payload["overall_verdict"], "NOT_VERIFIED");
+    assert_eq!(an_conf.payload["estimation"]["is_3d_cfd_proof"], false);
+    assert_eq!(
+        an_conf.payload["estimation"]["grants_production_approval"],
+        false
+    );
+    assert_eq!(
+        an_conf.payload["model_validity"]["status"],
+        "INCOMPRESSIBLE_VALID"
+    );
+    assert_eq!(
+        an_conf.payload["case_suitability"]["case_export_allowed"],
+        true
+    );
+    let v_jet = an_conf.payload["jet_velocity_m_s"].as_f64().unwrap_or(0.0);
+    let q_lmin = an_conf.payload["total_flow_l_min"].as_f64().unwrap_or(0.0);
+    assert!(
+        (v_jet - 15.92).abs() < 0.25,
+        "expected ~15.92 m/s on Ø5x20 bore @ 2 bar, got {v_jet:.3}"
+    );
+    assert!(
+        (q_lmin - 18.75).abs() < 0.3,
+        "expected ~18.75 L/min on Ø5x20 bore @ 2 bar, got {q_lmin:.3}"
+    );
+
+    // 3. Export complete OpenFOAM case tree + binary STL inside workspace (explicitly marked offline draft!)
     let exp_res = sess.call_tool(
         "cad_openfoam_cfd",
         &json!({
             "mode": "export_case",
             "fluid": "emulsion",
-            "supply_pressure_bar": 50.0,
+            "supply_pressure_bar": 2.0,
             "spindle_rpm": 6000.0,
-            "output_dir": "cfd/flange_kss"
+            "confirmed_passage_face_ids": [bore_face_id],
+            "output_dir": "cfd/box_kss"
         }),
     );
     assert!(
-        !exp_res.is_error,
+        !exp_res.is_error && exp_res.payload["ok"] == true,
         "cad_openfoam_cfd export_case failed: {}",
         exp_res.payload
     );
     assert_eq!(exp_res.payload["mode"], "export_case");
+    assert_eq!(exp_res.payload["overall_verdict"], "NOT_VERIFIED");
+    assert_eq!(exp_res.payload["offline_case_draft_only"], true);
+    assert_eq!(exp_res.payload["is_3d_cfd_proof"], false);
+    assert_eq!(exp_res.payload["grants_production_approval"], false);
     assert!(exp_res.payload["stl_triangle_count"].as_u64().unwrap_or(0) > 10);
-    let case_root = ws.join("cfd/flange_kss");
+    let case_root = ws.join("cfd/box_kss");
     for rel in [
         "0/U",
         "0/p",
@@ -2130,6 +2242,7 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
         "system/fvSchemes",
         "system/fvSolution",
         "Allrun",
+        "hainbuch_case_manifest.json",
     ] {
         assert!(
             case_root.join(rel).is_file(),
@@ -2144,6 +2257,7 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
         "cad_openfoam_cfd",
         &json!({
             "mode": "export_case",
+            "confirmed_passage_face_ids": [bore_face_id],
             "output_dir": "../outside/pwned_cfd"
         }),
     );
@@ -2162,6 +2276,7 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
             "cad_openfoam_cfd",
             &json!({
                 "mode": "export_case",
+                "confirmed_passage_face_ids": [bore_face_id],
                 "output_dir": "escaped_cfd_link"
             }),
         );
@@ -2177,6 +2292,7 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
             "cad_openfoam_cfd",
             &json!({
                 "mode": "export_case",
+                "confirmed_passage_face_ids": [bore_face_id],
                 "output_dir": "poisoned_case"
             }),
         );
@@ -2187,17 +2303,28 @@ fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
         assert!(!outside.join("stolen_U").exists());
     }
 
-    // 6. run_solver returns structured hint when OpenFOAM is not installed
+    // 6. run_solver returns honest SolverNotInstalled (NOT_VERIFIED) when OpenFOAM is not installed
     if hainbuch_core::openfoam::find_openfoam_binary().is_none() {
         let run_res = sess.call_tool(
             "cad_openfoam_cfd",
             &json!({
                 "mode": "run_solver",
+                "fluid": "emulsion",
+                "supply_pressure_bar": 2.0,
+                "confirmed_passage_face_ids": [bore_face_id],
                 "output_dir": "cfd/run_hint_case"
             }),
         );
         assert!(run_res.is_error);
         assert_eq!(run_res.payload["details"]["openfoam_installed"], false);
+        assert_eq!(
+            run_res.payload["details"]["solver_outcome"],
+            "SOLVER_NOT_INSTALLED"
+        );
+        assert_eq!(
+            run_res.payload["details"]["overall_verdict"],
+            "NOT_VERIFIED"
+        );
         assert!(
             run_res.payload["details"]["export_report"]["stl_triangle_count"]
                 .as_u64()

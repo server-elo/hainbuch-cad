@@ -1004,6 +1004,7 @@ pub fn tool_definitions() -> Value {
                     "expr": { "type": "string" },
                     "unit": { "type": "string", "default": "mm" },
                     "comment": { "type": "string" },
+                    "material": { "type": "string", "description": "Optional explicit engineering material assignment (e.g. '6061', '42CrMo4', 'Ti6Al4V') transitioning UnassignedUnknown -> ExplicitUserAssigned" },
                     "bindings": {
                         "type": "array",
                         "items": {
@@ -1907,10 +1908,17 @@ pub fn tool_definitions() -> Value {
                     },
                     "supply_pressure_bar": { "type": "number", "default": 40.0, "description": "KSS coolant supply pressure in bar" },
                     "spindle_rpm": { "type": "number", "default": 6000.0, "description": "Spindle rotational speed in RPM" },
-                    "flush_bore_count": { "type": "integer", "minimum": 0, "maximum": 256, "description": "Override number of internal KSS flushing bores (inferred automatically from active part B-Rep when omitted)" },
+                    "flush_bore_count": { "type": "integer", "minimum": 0, "maximum": 256, "description": "Override number of internal KSS flushing bores (validated against confirmed live passages for case export; 0 fails closed)" },
                     "flush_bore_dia_mm": { "type": "number", "description": "Override KSS flushing bore diameter in mm" },
                     "flush_bore_length_mm": { "type": "number", "description": "Override KSS flushing bore length in mm" },
                     "bore_roughness_um": { "type": "number", "default": 3.2, "description": "Internal KSS bore surface roughness Ra/epsilon in µm for Colebrook/Haaland friction factor" },
+                    "confirmed_passage_face_ids": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "description": "Explicit live 1-based B-Rep bore face IDs confirmed by the user as coolant passages (bolt/fastener holes are never auto-promoted)"
+                    },
+                    "confirmed_by": { "type": "string", "description": "Optional author/reviewer identifier recorded on user-confirmed coolant passage bindings" },
+                    "expected_geometry_brep_sha256": { "type": "string", "description": "Optional expected canonical B-Rep SHA-256 of the live solid; fails closed before export/solve if geometry drifted" },
                     "joint_gap_um": { "type": "number", "default": 5.0, "description": "Bolted flange / clamping joint gap opening in micrometers" },
                     "gap_seal_length_mm": { "type": "number", "default": 18.0, "description": "Radial sealing land length along flange joint in mm" },
                     "case_name": { "type": "string", "description": "Optional OpenFOAM case / STL identifier" },

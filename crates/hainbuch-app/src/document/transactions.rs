@@ -931,6 +931,98 @@ impl DocumentController {
         self.apply_rebuild_output(out);
     }
 
+    /// Rebuilds the active document once, applies authoritative neutral-CAD import provenance
+    /// (`STEP` ISO 10303 semantic material, cryptographically verified `.pmi.json` sidecar,
+    /// `UnassignedUnknown` fail-closed fallback, STL faceted-mesh provenance, IGES limits),
+    /// and synchronizes `mass_grams` (`0.0` when `UnassignedUnknown` — NEVER fake Steel!).
+    pub fn rebuild_and_apply_cad_import_provenance(&mut self, path: &std::path::Path) {
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let mut out = self
+            .doc
+            .rebuild_incremental(&mut self.rebuild_cache, deflection);
+        self.doc.apply_cad_import_provenance(path, &out);
+        out.mass_grams = self
+            .doc
+            .verified_mass_kg(&out)
+            .map(|kg| kg * 1000.0)
+            .unwrap_or(0.0);
+        self.apply_rebuild_output(out);
+        self.mark_autosave_dirty();
+    }
+
+    /// Replaces the active document with a freshly imported neutral CAD document, running a single
+    /// rebuild + [`PartDocument::apply_cad_import_provenance`] pass.
+    pub fn replace_document_from_cad_import(
+        &mut self,
+        new_doc: PartDocument,
+        path: &std::path::Path,
+        push_undo: bool,
+    ) {
+        self.active_tx = None;
+        if push_undo {
+            let snap = self.doc.clone();
+            self.record_undo_entry(snap, format!("CAD-Import: {}", new_doc.name));
+        } else {
+            self.undo = UndoHistory::default();
+            self.undo_labels.clear();
+            self.redo_labels.clear();
+        }
+        self.doc = new_doc;
+        self.current_file = None;
+        self.current_project_file = None;
+        self.dirty = false;
+        self.rebuild_cache = RebuildCache::default();
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let mut out = self
+            .doc
+            .rebuild_incremental(&mut self.rebuild_cache, deflection);
+        self.doc.apply_cad_import_provenance(path, &out);
+        out.mass_grams = self
+            .doc
+            .verified_mass_kg(&out)
+            .map(|kg| kg * 1000.0)
+            .unwrap_or(0.0);
+        self.apply_rebuild_output(out);
+    }
+
+    /// Synchronizes cached `mass_grams` from `doc.has_verified_material()` and active solid volume
+    /// (`0.0` when `UnassignedUnknown` — NEVER fake default-Steel mass!).
+    pub fn sync_mass_grams_from_doc(&mut self) {
+        self.mass_grams = self.verified_mass_kg().map(|kg| kg * 1000.0).unwrap_or(0.0);
+    }
+
+    /// Authoritative solid mass in kilograms ONLY when `doc.has_verified_material()` and a valid
+    /// positive-volume solid exists; `None` when `UnassignedUnknown`.
+    pub fn verified_mass_kg(&self) -> Option<f64> {
+        if !self.doc.has_verified_material() || self.solid.is_none() {
+            return None;
+        }
+        let vol = self.mass_props.volume_mm3;
+        if !vol.is_finite() || vol <= 0.0 {
+            return None;
+        }
+        let kg = vol * self.doc.material.density_g_cm3() * 1e-6;
+        kg.is_finite().then_some(kg)
+    }
+
+    /// Explicitly assigns a material as an authoritative manual user choice with atomic Undo/Redo,
+    /// transitioning `UnassignedUnknown` cleanly to `ExplicitUserAssigned`.
+    pub fn assign_material_explicit_with_undo(
+        &mut self,
+        mat: hainbuch_core::MaterialKind,
+        label: impl Into<String>,
+    ) -> bool {
+        if self.doc.has_verified_material() && self.doc.material == mat {
+            return false;
+        }
+        self.push_undo_labeled(label.into());
+        self.doc.assign_material_explicit(mat);
+        self.sync_mass_grams_from_doc();
+        self.refresh_provenance_hashes_after_visual_edit();
+        self.dirty = true;
+        true
+    }
+
     /// Switches live tessellation quality, re-tessellating the active B-Rep solid via
     /// OCCT `BRepTools::Clean` and refreshing the cached `MeshQualityReport`.
     pub fn set_mesh_quality_preset(&mut self, preset: MeshQualityPreset) -> bool {

@@ -1835,6 +1835,8 @@ fn export_step_ap242_internal(
     strict_bindings: bool,
     fidelity_policy: StepAp242ExportFidelityPolicy,
 ) -> Result<StepPmiExportReport, String> {
+    // Strict format-vs-extension validation BEFORE creating, opening, or truncating ANY file!
+    crate::step_validation::validate_export_format_extension("step_ap242", path)?;
     let pmi_json_path = path.with_extension("pmi.json");
     ensure_not_symlink(path)?;
     ensure_not_symlink(&pmi_json_path)?;
@@ -1922,6 +1924,20 @@ fn export_step_ap242_internal(
     }
     let mut step_txt = std::fs::read_to_string(path)
         .map_err(|e| format!("STEP-Datei konnte für PMI-Anreicherung nicht gelesen werden: {e}"))?;
+    let (verified_material, effective_material_status) = if let Some(doc) = doc_opt {
+        (doc.verified_material(), doc.material_status)
+    } else if let Some(mat) = crate::MaterialKind::from_step_designation(&drw.material_name) {
+        (
+            Some(mat),
+            crate::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+        )
+    } else {
+        (None, crate::MaterialAssignmentStatus::UnassignedUnknown)
+    };
+    if let Some(mat) = verified_material {
+        step_txt = crate::step_validation::inject_step_semantic_material(&step_txt, mat)
+            .map_err(|e| format!("STEP AP242 Material-Einbettung fehlgeschlagen: {e}"))?;
+    }
     let sanitize_step_comment = |s: &str| -> String {
         s.replace("*/", "* /")
             .replace("/*", "/ *")
@@ -1950,10 +1966,13 @@ fn export_step_ap242_internal(
         "REVISION: {}",
         sanitize_step_comment(&drw.config.revision)
     );
+    let material_comment_label = verified_material
+        .map(|m| m.step_designation())
+        .unwrap_or("UNASSIGNED (not verified)");
     let _ = writeln!(
         pmi,
         "MATERIAL: {}",
-        sanitize_step_comment(&drw.material_name)
+        sanitize_step_comment(material_comment_label)
     );
     let _ = writeln!(
         pmi,
@@ -2037,57 +2056,137 @@ fn export_step_ap242_internal(
         step_txt.push_str(&pmi);
     }
     ensure_not_symlink(path)?;
-    std::fs::write(path, step_txt).map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))?;
+    std::fs::write(path, step_txt.as_bytes())
+        .map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))?;
+    let step_sha256 = sha256_hex(step_txt.as_bytes());
+    let solid_mp = solid.mass_properties();
+    let sidecar_seal = verified_material.map(|mat| {
+        crate::step_validation::compute_sidecar_material_seal_sha256(
+            &step_sha256,
+            solid_mp.volume_mm3,
+            solid_mp.num_faces,
+            mat,
+            mat.density_g_cm3(),
+        )
+    });
 
     // Write structured ISO 16792 JSON PMI sidecar alongside the AP242 STEP file
     ensure_not_symlink(&pmi_json_path)?;
-    let sidecar = serde_json::json!({
+    let geometry_binding_json = serde_json::json!({
+        "step_sha256": &step_sha256,
+        "volume_mm3": solid_mp.volume_mm3,
+        "face_count": solid_mp.num_faces,
+    });
+    let dimensions_json: Vec<String> = drw
+        .config
+        .manual_dimensions
+        .iter()
+        .map(|m| m.formatted_label())
+        .collect();
+    let threads_json: Vec<serde_json::Value> = authoritative_threads
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "designation": t.designation,
+                "nominal_dia_mm": t.nominal_dia_mm,
+                "pitch_mm": t.pitch_mm,
+                "length_mm": t.length_mm,
+                "is_internal": t.is_internal,
+                "source": t.source,
+                "authoritative": true,
+            })
+        })
+        .collect();
+    let heuristic_hints_json: Vec<serde_json::Value> = heuristic_hints_combined
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "designation": t.designation,
+                "nominal_dia_mm": t.nominal_dia_mm,
+                "pitch_mm": t.pitch_mm,
+                "core_dia_mm": t.core_dia_mm,
+                "length_mm": t.length_mm,
+                "is_internal": t.is_internal,
+                "source": t.source,
+                "authoritative": false,
+                "unverified_hint": true,
+            })
+        })
+        .collect();
+    let mut sidecar = serde_json::json!({
         "schema": "AP242DIS",
         "pmi_standard": "ISO 16792",
+        "step_sha256": step_sha256,
+        "geometry_binding": geometry_binding_json,
         "fidelity_policy": report.semantic_loss_report.policy,
         "is_lossless_pmi": report.semantic_loss_report.is_lossless,
         "semantic_loss_report": report.semantic_loss_report,
         "part_title": drw.config.title,
         "part_number": drw.config.part_number,
         "revision": drw.config.revision,
-        "material": drw.material_name,
+        "material": verified_material.map(|m| m.name()).unwrap_or("UNASSIGNED"),
+        "material_kind": verified_material,
+        "material_status": effective_material_status,
+        "material_verified": verified_material.is_some(),
+        "density_g_cm3": verified_material.map(|m| m.density_g_cm3()),
+        "sidecar_material_seal_sha256": sidecar_seal,
         "general_tolerance": drw.config.general_tolerance,
         "surface_finish": drw.config.surface_finish,
         "datum_tags": drw.config.datum_tags,
         "datum_scopes": doc_opt.map(|d| &d.pmi_datum_scopes),
         "gdt_callouts": drw.config.gdt_callouts,
         "gdt_scopes": doc_opt.map(|d| &d.pmi_gdt_scopes),
-        "pmi_partition": drw.pmi_partition,
-        "bound_gdt_modifier_count": report.bound_gdt_modifier_count,
-        "bound_dimension_count": report.bound_dimension_count,
-        "pmi_bindings": report.bindings,
-        "unbound_pmi_count": report.unbound_count,
-        "binding_warnings": report.warnings,
-        "hydrated_dimensions": doc_opt.map(|d| &d.pmi_dimensions),
-        "unsupported_or_complex": doc_opt.map(|d| &d.pmi_unsupported_or_complex),
-        "step_import_provenance": doc_opt.map(|d| &d.step_import_provenance),
-        "dimensions": drw.config.manual_dimensions.iter().map(|m| m.formatted_label()).collect::<Vec<_>>(),
-        "threads": authoritative_threads.iter().map(|t| serde_json::json!({
-            "designation": t.designation,
-            "nominal_dia_mm": t.nominal_dia_mm,
-            "pitch_mm": t.pitch_mm,
-            "length_mm": t.length_mm,
-            "is_internal": t.is_internal,
-            "source": t.source,
-            "authoritative": true,
-        })).collect::<Vec<_>>(),
-        "heuristic_thread_hints": heuristic_hints_combined.iter().map(|t| serde_json::json!({
-            "designation": t.designation,
-            "nominal_dia_mm": t.nominal_dia_mm,
-            "pitch_mm": t.pitch_mm,
-            "core_dia_mm": t.core_dia_mm,
-            "length_mm": t.length_mm,
-            "is_internal": t.is_internal,
-            "source": t.source,
-            "authoritative": false,
-            "unverified_hint": true,
-        })).collect::<Vec<_>>(),
     });
+    if let Some(obj) = sidecar.as_object_mut() {
+        obj.insert(
+            "pmi_partition".into(),
+            serde_json::to_value(&drw.pmi_partition)
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert(
+            "bound_gdt_modifier_count".into(),
+            serde_json::json!(report.bound_gdt_modifier_count),
+        );
+        obj.insert(
+            "bound_dimension_count".into(),
+            serde_json::json!(report.bound_dimension_count),
+        );
+        obj.insert(
+            "pmi_bindings".into(),
+            serde_json::to_value(&report.bindings)
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert(
+            "unbound_pmi_count".into(),
+            serde_json::json!(report.unbound_count),
+        );
+        obj.insert(
+            "binding_warnings".into(),
+            serde_json::to_value(&report.warnings)
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert(
+            "hydrated_dimensions".into(),
+            serde_json::to_value(doc_opt.map(|d| &d.pmi_dimensions))
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert(
+            "unsupported_or_complex".into(),
+            serde_json::to_value(doc_opt.map(|d| &d.pmi_unsupported_or_complex))
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert(
+            "step_import_provenance".into(),
+            serde_json::to_value(doc_opt.map(|d| &d.step_import_provenance))
+                .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?,
+        );
+        obj.insert("dimensions".into(), serde_json::json!(dimensions_json));
+        obj.insert("threads".into(), serde_json::Value::Array(threads_json));
+        obj.insert(
+            "heuristic_thread_hints".into(),
+            serde_json::Value::Array(heuristic_hints_json),
+        );
+    }
     let json_str = serde_json::to_string_pretty(&sidecar)
         .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?;
     ensure_not_symlink(&pmi_json_path)?;
@@ -2871,7 +2970,7 @@ pub fn compute_drawing_state_identity(
     let bom_sha256 = canonical_json_sha256(&(
         &cfg_norm.bom_items,
         part_doc.material,
-        part_doc.material.name(),
+        part_doc.material_display_name(),
         &mass_str,
         &cfg_norm.part_number,
     ));
@@ -4765,8 +4864,12 @@ pub fn generate_drawing_with_tnp(
         sheet_height_mm: sh,
         scale,
         scale_label,
-        material_name: part_doc.material.name().to_string(),
-        mass_grams,
+        material_name: part_doc.material_display_name().to_string(),
+        mass_grams: if part_doc.has_verified_material() {
+            mass_grams
+        } else {
+            0.0
+        },
         volume_cm3: mass_props.volume_mm3 / 1000.0,
         views,
         section_contours,

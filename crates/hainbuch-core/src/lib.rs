@@ -55,8 +55,10 @@ pub mod weldments;
 pub mod workholding;
 
 pub use document::{
-    import_cad_file, BooleanOp, BoundaryPatchMode, FeatureKind, FeatureNode, PartConfiguration,
-    PartDocument, SurfaceGuideRef, SurfaceProfileRef,
+    export_part_cad_checked, export_step_with_semantic_material, import_cad_file, BooleanOp,
+    BoundaryPatchMode, FeatureKind, FeatureNode, GeometrySourceProvenance,
+    MaterialAssignmentStatus, MaterialProvenanceRecord, NeutralCadFormat, PartConfiguration,
+    PartDocument, StepExportMaterialReport, SurfaceGuideRef, SurfaceProfileRef,
 };
 pub use eval::{
     collect_resolved_explicit_threads_and_knurls, DiagCode, FeatureDiagnostic, FeatureTiming,
@@ -75,14 +77,20 @@ pub use design_table::{
     export_configurations_csv, import_configurations_csv, DesignTableImportReport,
 };
 pub use featureworks::{
-    recognize_brep_features, FeatureWorksReport, RecognizedChamfer, RecognizedFillet,
-    RecognizedHole, RecognizedPocket,
+    recognize_brep_features, recognize_brep_features_with_provenance,
+    recognize_features_with_provenance, FeatureWorksRecognitionStatus, FeatureWorksReport,
+    RecognizedChamfer, RecognizedFillet, RecognizedHole, RecognizedPocket,
 };
 pub use library::{builtin_library, insert_library_item, DesignLibraryItem};
 pub use params::{
     eval_expression, resolve_parameters, GlobalParameter, ParamError, ParameterBinding,
 };
 pub use sheet_metal::{FlatPattern2D, SheetMetalParams, SheetMetalPart};
+pub use step_validation::{
+    inject_step_semantic_material, parse_step_semantic_material, validate_export_format_extension,
+    verify_step_material_sidecar, CanonicalExportFormat, StepSemanticMaterialReport,
+    StepSidecarMaterialCheck,
+};
 pub use threads::{
     deduplicate_coaxial_threads, lookup_thread_spec, partition_authoritative_and_heuristic_threads,
     recognize_threads_from_mesh, DetectedKnurl, DetectedThread, IsoThreadSpec, KnurlPattern,
@@ -500,7 +508,8 @@ impl MaterialKind {
     pub fn from_str_alias(s: &str) -> Option<MaterialKind> {
         match s.trim().to_ascii_lowercase().as_str() {
             "42crmo4" | "steel" | "alloysteel42crmo4" => Some(MaterialKind::AlloySteel42CrMo4),
-            "6061" | "alu" | "aluminum" | "aluminum6061" => Some(MaterialKind::Aluminum6061),
+            "6061" | "alu" | "al6061" | "aluminum" | "aluminium" | "aluminum6061"
+            | "aluminium6061" => Some(MaterialKind::Aluminum6061),
             "304" | "stainless" | "stainless304" => Some(MaterialKind::Stainless304),
             "ti6al4v" | "titanium" | "titaniumti6al4v" => Some(MaterialKind::TitaniumTi6Al4V),
             "brass" | "cuzn39pb3" | "brasscuzn39pb3" => Some(MaterialKind::BrassCuZn39Pb3),
@@ -518,6 +527,126 @@ impl MaterialKind {
             }
             _ => None,
         }
+    }
+
+    /// Standard international engineering designation written to ISO 10303-214 / AP242
+    /// `MATERIAL_DESIGNATION` and `DESCRIPTIVE_REPRESENTATION_ITEM` entities.
+    pub fn step_designation(self) -> &'static str {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => "42CrMo4 (1.7225 / AISI 4140)",
+            MaterialKind::Aluminum6061 => "Aluminium 6061-T6 (AA 6061 / EN AW-6061)",
+            MaterialKind::Stainless304 => "Stainless Steel 304 (1.4301 / AISI 304)",
+            MaterialKind::TitaniumTi6Al4V => "Titanium Ti-6Al-4V (Grade 5 / 3.7165)",
+            MaterialKind::BrassCuZn39Pb3 => "Brass CuZn39Pb3 (CW614N / 2.0401)",
+            MaterialKind::PomDelrin => "POM-C Delrin (Polyoxymethylene)",
+            MaterialKind::CarbonFiberCFRP => "Carbon Fiber Reinforced Polymer (CFRP)",
+            MaterialKind::Inconel718 => "Inconel 718 (UNS N07718 / 2.4668)",
+            MaterialKind::MagnesiumAZ91D => "Magnesium AZ91D (3.5912)",
+            MaterialKind::CarbonCeramicCCMR => "Carbon-Ceramic CCM-R",
+            MaterialKind::RubberMotorsport => "Motorsport Elastomer / Rubber",
+        }
+    }
+
+    /// Strictly maps an ISO 10303-214 / AP242 material designation string (DIN/EN/AISI/UNS/
+    /// Werkstoffnummer or Hainbuch canonical label) to a [`MaterialKind`].
+    /// Returns `None` for unknown, unassigned, or ambiguous generic strings (fail-closed).
+    pub fn from_step_designation(raw: &str) -> Option<MaterialKind> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.contains("unassigned")
+            || low.contains("unknown")
+            || low.contains("unbekannt")
+            || low.contains("nicht verifiziert")
+        {
+            return None;
+        }
+        if let Some(exact) = Self::from_str_alias(&low) {
+            return Some(exact);
+        }
+        let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if compact.is_empty() {
+            return None;
+        }
+        if compact.contains("6061")
+            || compact.contains("almg1sicu")
+            || low.contains("3.3211")
+            || compact.contains("aluminum6061")
+            || compact.contains("aluminium6061")
+        {
+            return Some(MaterialKind::Aluminum6061);
+        }
+        if compact.contains("42crmo4")
+            || low.contains("1.7225")
+            || compact.contains("aisi4140")
+            || compact.contains("sae4140")
+            || compact.contains("alloysteel42crmo4")
+        {
+            return Some(MaterialKind::AlloySteel42CrMo4);
+        }
+        if low.contains("1.4301")
+            || compact.contains("aisi304")
+            || compact.contains("stainless304")
+            || compact.contains("stainlesssteel304")
+            || compact.contains("x5crni1810")
+            || compact.contains("v2a")
+        {
+            return Some(MaterialKind::Stainless304);
+        }
+        if compact.contains("ti6al4v")
+            || low.contains("3.7165")
+            || (compact.contains("titan") && compact.contains("grade5"))
+        {
+            return Some(MaterialKind::TitaniumTi6Al4V);
+        }
+        if compact.contains("cuzn39pb3")
+            || compact.contains("cw614n")
+            || low.contains("2.0401")
+            || compact.contains("c38500")
+            || compact.contains("brasscuzn39pb3")
+        {
+            return Some(MaterialKind::BrassCuZn39Pb3);
+        }
+        if compact.contains("pomc")
+            || compact.contains("pomdelrin")
+            || compact.contains("delrin")
+            || compact.contains("polyoxymethylene")
+            || compact == "pom"
+        {
+            return Some(MaterialKind::PomDelrin);
+        }
+        if compact.contains("cfrp")
+            || compact.contains("carbonfiber")
+            || compact.contains("carbonfibre")
+            || compact.contains("carbonfaserverbund")
+            || compact.contains("cfk")
+        {
+            return Some(MaterialKind::CarbonFiberCFRP);
+        }
+        if compact.contains("inconel718")
+            || compact.contains("in718")
+            || compact.contains("n07718")
+            || low.contains("2.4668")
+            || compact.contains("alloy718")
+        {
+            return Some(MaterialKind::Inconel718);
+        }
+        if compact.contains("az91d") || compact.contains("magnesiumaz91d") || low.contains("3.5912")
+        {
+            return Some(MaterialKind::MagnesiumAZ91D);
+        }
+        if compact.contains("ccmr")
+            || compact.contains("carbonceramic")
+            || compact.contains("carbonkeramik")
+        {
+            return Some(MaterialKind::CarbonCeramicCCMR);
+        }
+        if compact.contains("rubbermotorsport") || compact.contains("motorsportelastomer") {
+            return Some(MaterialKind::RubberMotorsport);
+        }
+        None
     }
 
     pub fn name(self) -> &'static str {

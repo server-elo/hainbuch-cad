@@ -1,11 +1,10 @@
 //! Separated Engineering Studio Lab: OpenFOAM CFD & KSS-Spuelanalyse (`CenterMode::OpenFoamLab`).
 //!
-//! Calm 2-column layout:
-//! - Left: Part geometry auto-inference, fluid selector, KSS pressure / RPM / flush bore parameters,
-//!   auto-linked bolted-joint gap from CalculiX / 360-deg Tolerance Scan, and OpenFOAM Case Export / Live Solver.
-//! - Right: Live KSS & Windage Scorecard (Reynolds, jet velocity, flow rate, pressure drop, cubic `h^3`
-//!   annular gap leakage & chip-ingress alert, Bilgen-Boulos windage power/torque, chip evacuation score 0..100,
-//!   German recommendations, plus exported case & live OpenFOAM solver results).
+//! Strictly separates all 4 CFD integrity layers (Cycle 19B4):
+//! - Layer 1 (`estimation`): 1D analytical hydraulic screening estimate only (not a 3D CFD proof)
+//! - Layer 2 (`model_validity`): Fluid speed of sound, Mach number (`Ma < 0.30`), and gas pressure ratio
+//! - Layer 3 (`case_suitability`): Confirmed live-geometry passages, B-Rep SHA-256 binding, and blocking reasons
+//! - Layer 4 (`solver_outcome`): `NotRun` / `BlockedBeforeExport` / `SolverNotInstalled` / `Completed` / `Failed`
 
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
@@ -16,9 +15,14 @@ use crate::workspaces::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::openfoam::{
-    compute_kss_windage_analysis, compute_kss_windage_analysis_strict, export_openfoam_case,
-    find_openfoam_binary, infer_openfoam_config_from_part, run_openfoam_case, ConservationStatus,
-    CoolantFluid, OpenFoamConfig, OpenFoamExportReport, OpenFoamSolveResult,
+    compute_kss_windage_analysis, compute_kss_windage_analysis_strict,
+    confirm_coolant_passages_for_part, discover_coolant_passage_candidates,
+    evaluate_openfoam_for_part, export_openfoam_case, find_openfoam_binary,
+    infer_openfoam_config_from_part, run_openfoam_workflow_for_part, ConservationStatus,
+    CoolantFluid, CoolantPassageCandidate, CoolantPassageProvenance, CoolantPassageRole,
+    FlushingVerdict, OpenFoamConfig, OpenFoamExportReport, OpenFoamModelValidityStatus,
+    OpenFoamOverallVerdict, OpenFoamQuickResult, OpenFoamSolveResult, OpenFoamSolverOutcome,
+    OpenFoamWorkflowReport, ANALYTICAL_SCREENING_SCOPE_LABEL,
 };
 use hainbuch_core::PartDocument;
 use std::path::{Path, PathBuf};
@@ -53,34 +57,55 @@ pub struct OpenFoamLabState {
     pub custom_viscosity_m2_s: f64,
     pub auto_link_gap_from_calculix: bool,
     pub solver_timeout_secs: u64,
+    pub synced_from_part: bool,
+    pub last_quick_result: Option<OpenFoamQuickResult>,
     pub last_export_report: Option<OpenFoamExportReport>,
     pub last_solve_result: Option<OpenFoamSolveResult>,
+    pub last_workflow_report: Option<OpenFoamWorkflowReport>,
+    pub last_solver_outcome: OpenFoamSolverOutcome,
     pub last_error: Option<String>,
+    cached_eval_key: Option<(String, u64, String)>,
     live_temp_dir: Option<Arc<LabTempDir>>,
     openfoam_binary_cached: Option<Option<PathBuf>>,
+    solver_bin_override: Option<PathBuf>,
 }
 
 impl Default for OpenFoamLabState {
     fn default() -> Self {
         Self {
-            cfg: OpenFoamConfig::default(),
+            cfg: OpenFoamConfig {
+                flush_bore_count: 0,
+                flush_bore_dia_mm: 0.0,
+                flush_bore_length_mm: 0.0,
+                passage_provenance: CoolantPassageProvenance::NoneConfirmed,
+                ..OpenFoamConfig::default()
+            },
             fluid_choice: OpenFoamFluidChoice::Emulsion5Pct,
             custom_fluid_name: "Spezial-KSS".to_string(),
             custom_density_kg_m3: 950.0,
             custom_viscosity_m2_s: 3.0e-6,
             auto_link_gap_from_calculix: true,
             solver_timeout_secs: 180,
+            synced_from_part: false,
+            last_quick_result: None,
             last_export_report: None,
             last_solve_result: None,
+            last_workflow_report: None,
+            last_solver_outcome: OpenFoamSolverOutcome::NotRun,
             last_error: None,
+            cached_eval_key: None,
             live_temp_dir: None,
             openfoam_binary_cached: None,
+            solver_bin_override: None,
         }
     }
 }
 
 impl OpenFoamLabState {
     pub fn openfoam_binary(&mut self) -> Option<&Path> {
+        if let Some(ref ovr) = self.solver_bin_override {
+            return Some(ovr.as_path());
+        }
         self.openfoam_binary_cached
             .get_or_insert_with(find_openfoam_binary)
             .as_deref()
@@ -88,6 +113,13 @@ impl OpenFoamLabState {
 
     pub fn refresh_openfoam_binary(&mut self) {
         self.openfoam_binary_cached = Some(find_openfoam_binary());
+    }
+
+    /// Sets an explicit local solver binary override (e.g. for custom OpenFOAM installs or
+    /// hermetic spy-executable tests with ZERO `std::env::set_var` mutations).
+    #[cfg(test)]
+    pub fn set_solver_bin_override(&mut self, solver_bin: Option<PathBuf>) {
+        self.solver_bin_override = solver_bin;
     }
 
     pub fn sync_fluid_to_cfg(&mut self) {
@@ -103,6 +135,17 @@ impl OpenFoamLabState {
         };
     }
 
+    fn cfg_cache_key(&self) -> String {
+        serde_json::to_string(&self.cfg).unwrap_or_default()
+    }
+
+    pub fn invalidate_eval_cache(&mut self) {
+        self.cached_eval_key = None;
+    }
+
+    /// Discovers live B-Rep outer dimensions, internal bore candidates (with explicit role
+    /// classification), and ONLY explicit KSS features — NEVER inventing phantom channels or
+    /// auto-confirming bolt/fastener holes!
     pub fn infer_geometry_from_part(&mut self, doc: &PartDocument) {
         let inferred = infer_openfoam_config_from_part(doc, None);
         self.cfg.case_name = inferred.case_name;
@@ -111,18 +154,207 @@ impl OpenFoamLabState {
         self.cfg.flush_bore_count = inferred.flush_bore_count;
         self.cfg.flush_bore_dia_mm = inferred.flush_bore_dia_mm;
         self.cfg.flush_bore_length_mm = inferred.flush_bore_length_mm;
+        self.cfg.passage_provenance = inferred.passage_provenance;
+        self.cfg.discovered_candidates = inferred.discovered_candidates;
+        self.cfg.confirmed_passages = inferred.confirmed_passages;
+        self.cfg.confirmed_passage_face_ids = inferred.confirmed_passage_face_ids;
+        self.cfg.confirmed_passage_bindings = inferred.confirmed_passage_bindings;
+        self.cfg.expected_geometry_brep_sha256 = inferred.expected_geometry_brep_sha256;
+        self.synced_from_part = true;
+        self.clear_results();
+    }
+
+    /// Explicitly confirms one or more live B-Rep bore face IDs as geometry-bound coolant
+    /// passages via [`confirm_coolant_passages_for_part`], locking `expected_geometry_brep_sha256`.
+    pub fn confirm_passages_for_part(
+        &mut self,
+        doc: &PartDocument,
+        face_ids: &[u32],
+        confirmed_by: Option<&str>,
+    ) -> Result<Vec<CoolantPassageCandidate>, String> {
+        self.sync_fluid_to_cfg();
+        match confirm_coolant_passages_for_part(doc, None, &mut self.cfg, face_ids, confirmed_by) {
+            Ok(confirmed) => {
+                self.synced_from_part = true;
+                self.clear_results();
+                Ok(confirmed)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.last_error = Some(msg.clone());
+                self.invalidate_eval_cache();
+                Err(msg)
+            }
+        }
+    }
+
+    /// Clears all confirmed coolant passages while preserving discovered candidates and locking
+    /// `expected_geometry_brep_sha256` to the live solid (`NoneConfirmed`, `flush_bore_count = 0`).
+    pub fn clear_confirmed_passages(&mut self, doc: &PartDocument) {
+        let (candidates, live_sha) = discover_coolant_passage_candidates(doc, None);
+        self.cfg.flush_bore_count = 0;
+        self.cfg.flush_bore_dia_mm = 0.0;
+        self.cfg.flush_bore_length_mm = 0.0;
+        self.cfg.passage_provenance = CoolantPassageProvenance::NoneConfirmed;
+        self.cfg.discovered_candidates = candidates;
+        self.cfg.confirmed_passages.clear();
+        self.cfg.confirmed_passage_face_ids.clear();
+        self.cfg.confirmed_passage_bindings.clear();
+        self.cfg.expected_geometry_brep_sha256 = live_sha;
+        self.synced_from_part = true;
+        self.clear_results();
+    }
+
+    /// Evaluates all 4 integrity layers against the live `PartDocument` in memory (0 files written,
+    /// 0 solvers invoked), caching by `(doc.name, mesh_revision, cfg_json)` so idle frames do 0 OCCT calls.
+    pub fn evaluate_for_part(
+        &mut self,
+        doc: &PartDocument,
+        mesh_revision: u64,
+    ) -> Result<OpenFoamQuickResult, String> {
+        self.sync_fluid_to_cfg();
+        let key = (doc.name.clone(), mesh_revision, self.cfg_cache_key());
+        if self.cached_eval_key.as_ref() == Some(&key) {
+            if let Some(ref cached) = self.last_quick_result {
+                return Ok(cached.clone());
+            }
+        }
+        match evaluate_openfoam_for_part(doc, None, &self.cfg) {
+            Ok(quick) => {
+                self.cfg.discovered_candidates = quick.discovered_candidates.clone();
+                self.last_quick_result = Some(quick.clone());
+                self.cached_eval_key = Some(key);
+                Ok(quick)
+            }
+            Err(e) => {
+                self.last_quick_result = None;
+                self.cached_eval_key = None;
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Fail-closed OpenFOAM case exporter: checks live part suitability and model validity
+    /// STRICTLY BEFORE creating any directory or writing any file (`0` files written on block,
+    /// pre-existing target directory/sentinel 100 % untouched).
+    pub fn export_case_to_dir(
+        &mut self,
+        doc: &PartDocument,
+        folder: &Path,
+    ) -> Result<OpenFoamExportReport, String> {
+        self.sync_fluid_to_cfg();
+        let quick = evaluate_openfoam_for_part(doc, None, &self.cfg).map_err(|e| {
+            let msg = format!("OpenFOAM-Vorpruefung fehlgeschlagen (0 Dateien geschrieben): {e}");
+            self.last_solver_outcome = OpenFoamSolverOutcome::BlockedBeforeExport;
+            self.last_export_report = None;
+            self.last_solve_result = None;
+            self.last_error = Some(msg.clone());
+            msg
+        })?;
+        self.last_quick_result = Some(quick.clone());
+        self.invalidate_eval_cache();
+
+        if !quick.case_suitability.case_export_allowed
+            || !quick.model_validity.incompressible_model_valid
+        {
+            let msg = format!(
+                "OpenFOAM Case-Export blockiert vor Dateizugriff (0 Dateien geschrieben): {}",
+                quick.case_suitability.blocking_reasons.join("; ")
+            );
+            self.last_solver_outcome = OpenFoamSolverOutcome::BlockedBeforeExport;
+            self.last_export_report = None;
+            self.last_solve_result = None;
+            self.last_workflow_report = Some(OpenFoamWorkflowReport {
+                overall_verdict: quick.overall_verdict,
+                estimation: quick.estimation.clone(),
+                model_validity: quick.model_validity.clone(),
+                case_suitability: quick.case_suitability.clone(),
+                solver_outcome: OpenFoamSolverOutcome::BlockedBeforeExport,
+                quick_analysis: Some(quick),
+                export_report: None,
+                solve_result: None,
+                files_written_count: 0,
+                summary: msg.clone(),
+            });
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        match export_openfoam_case(doc, &self.cfg, folder) {
+            Ok(rep) => {
+                self.last_quick_result = Some(rep.quick_analysis.clone());
+                self.last_solver_outcome = rep.solver_outcome;
+                self.last_export_report = Some(rep.clone());
+                self.last_solve_result = None;
+                self.last_error = None;
+                Ok(rep)
+            }
+            Err(e) => {
+                let msg = format!("OpenFOAM Case-Export fehlgeschlagen: {e}");
+                self.last_solver_outcome = OpenFoamSolverOutcome::BlockedBeforeExport;
+                self.last_export_report = None;
+                self.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// End-to-end fail-closed OpenFOAM workflow (`evaluate` -> `export` -> `solve`) inside `case_dir`.
+    /// When blocked pre-export, writes **0** files, leaves `case_dir` untouched, and invokes **0** solvers.
+    pub fn run_workflow_in_dir(
+        &mut self,
+        doc: &PartDocument,
+        case_dir: &Path,
+    ) -> OpenFoamWorkflowReport {
+        self.sync_fluid_to_cfg();
+        let solver_override = self.solver_bin_override.clone();
+        let ctx = hainbuch_core::job::JobContext::new();
+        let report = run_openfoam_workflow_for_part(
+            doc,
+            &self.cfg,
+            case_dir,
+            self.solver_timeout_secs,
+            &ctx,
+            solver_override.as_deref(),
+        );
+        self.last_solver_outcome = report.solver_outcome;
+        if let Some(ref q) = report.quick_analysis {
+            self.last_quick_result = Some(q.clone());
+        }
+        self.last_export_report = report.export_report.clone();
+        self.last_solve_result = report.solve_result.clone();
+        self.last_error = match report.solver_outcome {
+            OpenFoamSolverOutcome::BlockedBeforeExport | OpenFoamSolverOutcome::Failed => {
+                Some(report.summary.clone())
+            }
+            _ => None,
+        };
+        self.last_workflow_report = Some(report.clone());
+        self.invalidate_eval_cache();
+        report
     }
 
     pub fn clear_results(&mut self) {
+        self.last_quick_result = None;
         self.last_export_report = None;
         self.last_solve_result = None;
+        self.last_workflow_report = None;
+        self.last_solver_outcome = OpenFoamSolverOutcome::NotRun;
         self.last_error = None;
+        self.cached_eval_key = None;
         self.live_temp_dir = None;
     }
 
     pub fn reset_for_new_document(&mut self) {
         self.clear_results();
-        self.cfg = OpenFoamConfig::default();
+        self.synced_from_part = false;
+        self.cfg = OpenFoamConfig {
+            flush_bore_count: 0,
+            flush_bore_dia_mm: 0.0,
+            flush_bore_length_mm: 0.0,
+            passage_provenance: CoolantPassageProvenance::NoneConfirmed,
+            ..OpenFoamConfig::default()
+        };
         self.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
     }
 }
@@ -140,11 +372,34 @@ pub enum OpenFoamLabAction {
     },
 }
 
+fn passage_role_badge(role: CoolantPassageRole) -> (&'static str, Color32) {
+    match role {
+        CoolantPassageRole::ExplicitKssFeature => ("[ExplicitKssFeature]", CAD_GREEN),
+        CoolantPassageRole::UserConfirmedGeometryBound => {
+            ("[UserConfirmedGeometryBound]", CAD_BLUE)
+        }
+        CoolantPassageRole::CandidateThroughHoleUnconfirmed => {
+            ("[CandidateThroughHoleUnconfirmed]", CAD_AMBER)
+        }
+        CoolantPassageRole::BoltOrFastenerHoleExcluded => {
+            ("[BoltOrFastenerHoleExcluded]", HAINBUCH_RED)
+        }
+    }
+}
+
+fn short_sha_opt(sha: Option<&str>) -> String {
+    match sha {
+        Some(s) if !s.is_empty() => format!("{}...", &s[..s.len().min(12)]),
+        _ => "fehlt".to_string(),
+    }
+}
+
 pub fn ui_openfoam_lab(
     state: &mut OpenFoamLabState,
     ui: &mut egui::Ui,
     doc: &PartDocument,
     has_solid: bool,
+    mesh_revision: u64,
     linked_joint_gap_um: Option<f64>,
     status_toast: &mut String,
 ) -> OpenFoamLabAction {
@@ -153,13 +408,19 @@ pub fn ui_openfoam_lab(
     let nav = draw_studio_header(
         ui,
         "OpenFOAM CFD & KSS-Spuelanalyse",
-        "KSS-Strahlgeschwindigkeit, kubische Poiseuille Spalt-Leckage (h^3), Rotations-Windage & OpenFOAM Case-Export",
+        "4-Schichten-Integritaet: 1D-Vorabschaetzung, Mach-/Kompressibilitaets-Gate, B-Rep-Kanalbindung & Offline-Case-Export",
         Some(("Im Optimierer verbessern ->", CenterMode::Optimize)),
     );
     match nav {
         StudioNavAction::None => {}
         StudioNavAction::BackTo3D => return OpenFoamLabAction::BackTo3D,
         StudioNavAction::SwitchMode(m) => return OpenFoamLabAction::SwitchMode(m),
+    }
+
+    // Auto-discover live B-Rep candidates once for a fresh document (NEVER invents phantom channels
+    // and NEVER overwrites a stale binding after subsequent geometry mutations!).
+    if has_solid && !state.synced_from_part {
+        state.infer_geometry_from_part(doc);
     }
 
     // Auto-link bolted-joint gap opening from CalculiX / 360-deg Tolerance Scan when active
@@ -174,20 +435,20 @@ pub fn ui_openfoam_lab(
 
     ui.add_space(8.0);
 
-    // Live OpenFOAM binary detection banner
+    // Live OpenFOAM binary detection banner (strictly honest — never claims solver ran or passed!)
     let foam_bin = state.openfoam_binary().map(Path::to_path_buf);
     let (ban_bg, ban_stroke, ban_col, ban_txt) = match foam_bin.as_ref() {
         Some(path) => (
             Color32::from_rgb(235, 249, 240),
             CAD_GREEN,
             CAD_GREEN,
-            format!("OK: OpenFOAM gefunden: {}", path.display()),
+            format!("OpenFOAM Binary erkannt: {}", path.display()),
         ),
         None => (
-            Color32::from_rgb(245, 247, 250),
-            SW_BORDER,
-            CAD_MUTED,
-            "OpenFOAM (simpleFoam/foamRun) nicht lokal installiert - Case-Export & Live-KSS-Physik jederzeit bereit"
+            Color32::from_rgb(255, 248, 232),
+            CAD_AMBER,
+            CAD_AMBER,
+            "OpenFOAM (simpleFoam/foamRun) nicht lokal installiert — nur 1D-Vorabschaetzung & Offline-Case-Entwurf (kein 3D-CFD-Nachweis)"
                 .to_string(),
         ),
     };
@@ -209,8 +470,26 @@ pub fn ui_openfoam_lab(
 
     ui.add_space(10.0);
 
+    // Pre-evaluate live 4-layer status (cached on (doc.name, mesh_revision, cfg) — 0 idle OCCT calls)
+    let eval_pre = if has_solid {
+        state.evaluate_for_part(doc, mesh_revision)
+    } else {
+        Err("Kein gueltiger 3D-Koerper vorhanden.".to_string())
+    };
+    let live_candidates_snapshot: Vec<CoolantPassageCandidate> = match &eval_pre {
+        Ok(q) => q.discovered_candidates.clone(),
+        Err(_) => state.cfg.discovered_candidates.clone(),
+    };
+    let pre_case_export_allowed = eval_pre.as_ref().is_ok_and(|q| {
+        q.case_suitability.case_export_allowed && q.model_validity.incompressible_model_valid
+    });
+    let pre_blocking_reasons: Vec<String> = match &eval_pre {
+        Ok(q) => q.case_suitability.blocking_reasons.clone(),
+        Err(e) => vec![e.clone()],
+    };
+
     ui.columns(2, |cols| {
-        // Left Column: Compact Inputs, Auto-Detection, and Export / Solve Actions
+        // Left Column: Part Discovery, Explicit Per-Face Passage Confirmation, Inputs & Fail-Closed Actions
         studio_card(&mut cols[0], "Geometrie, Fluid & KSS-Spuelkanaele", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -223,23 +502,152 @@ pub fn ui_openfoam_lab(
                         ),
                     )
                     .on_hover_text(
-                        "Erkennt Aussendurchmesser, Koerperlaenge und interne KSS-Spuelbohrungen direkt aus dem 3D B-Rep",
+                        "Erkennt Aussendurchmesser, Koerperlaenge und Bohrungs-Kandidaten aus dem aktuellen B-Rep (ohne Phantom-Kanaele oder automatische Schraubenloch-Freigabe)",
                     )
                     .clicked()
                 {
                     state.infer_geometry_from_part(doc);
+                    let _ = state.evaluate_for_part(doc, mesh_revision);
                     *status_toast = format!(
-                        "OpenFOAM aus '{}' erkannt: D={:.1} mm, L={:.1} mm, {}x D{:.1} mm Spuelkanaele",
+                        "OpenFOAM aus '{}' aktualisiert: {} Kandidaten, {} bestaetigte KSS-Kanaele ({:?})",
                         doc.name,
-                        state.cfg.outer_diameter_mm,
-                        state.cfg.body_length_mm,
+                        state.cfg.discovered_candidates.len(),
                         state.cfg.flush_bore_count,
-                        state.cfg.flush_bore_dia_mm
+                        state.cfg.passage_provenance
                     );
+                }
+                if !state.cfg.confirmed_passage_face_ids.is_empty()
+                    && ui
+                        .small_button("Bestaetigungen zuruecksetzen")
+                        .on_hover_text("Entfernt alle manuell bestaetigten KSS-Kanal-Bindungen")
+                        .clicked()
+                {
+                    state.clear_confirmed_passages(doc);
+                    *status_toast = "Manuelle KSS-Kanal-Bestaetigungen zurueckgesetzt (0 bestaetigt).".into();
                 }
             });
 
             ui.add_space(6.0);
+            ui.strong(
+                RichText::new(format!(
+                    "Entdeckte Bohrungs-Kandidaten ({}) — explizite Benutzer-Bestaetigung:",
+                    live_candidates_snapshot.len()
+                ))
+                .color(CAD_NAVY),
+            );
+            ui.label(
+                RichText::new(
+                    "Schrauben-/Befestigungsbohrungen (BoltOrFastenerHoleExcluded) werden niemals automatisch als KSS-Kanal gewertet; unbestaetigte Durchgangsbohrungen erfordern explizite Freigabe.",
+                )
+                .small()
+                .color(CAD_MUTED),
+            );
+
+            if live_candidates_snapshot.is_empty() {
+                Frame::NONE
+                    .fill(Color32::from_rgb(255, 248, 232))
+                    .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(
+                                "0 interne Bohrungs-Kandidaten im B-Rep erkannt — keine Phantom-Kanaele erzeugt (flush_bore_count = 0).",
+                            )
+                            .small()
+                            .strong(),
+                        );
+                    });
+            } else {
+                let mut next_confirmed_ids: Vec<u32> = if !state.cfg.confirmed_passage_face_ids.is_empty() {
+                    state.cfg.confirmed_passage_face_ids.clone()
+                } else {
+                    live_candidates_snapshot
+                        .iter()
+                        .filter(|c| c.role == CoolantPassageRole::ExplicitKssFeature)
+                        .map(|c| c.face_id)
+                        .collect()
+                };
+                let mut selection_toggled = false;
+
+                for cand in &live_candidates_snapshot {
+                    let (badge_txt, badge_col) = passage_role_badge(cand.role);
+                    let mut is_checked = next_confirmed_ids.contains(&cand.face_id);
+                    let through_lbl = if cand.is_through_bore {
+                        "Durchgang"
+                    } else {
+                        "Sackloch"
+                    };
+                    let feat_lbl = cand
+                        .feature_name
+                        .as_deref()
+                        .map(|n| format!(" | {}", sanitize_ui_text(n)))
+                        .unwrap_or_default();
+
+                    ui.push_id(("of_cand_row", cand.face_id), |ui| {
+                        Frame::NONE
+                            .fill(Color32::from_rgb(248, 250, 252))
+                            .stroke(Stroke::new(0.8_f32, SW_BORDER))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                let cb_lbl = format!(
+                                    "KSS-Kanal Face #{} (D{:.2} x L{:.2} mm, {through_lbl}{feat_lbl})",
+                                    cand.face_id, cand.diameter_mm, cand.length_mm
+                                );
+                                if ui.checkbox(&mut is_checked, cb_lbl).changed() {
+                                    selection_toggled = true;
+                                    if is_checked {
+                                        if !next_confirmed_ids.contains(&cand.face_id) {
+                                            next_confirmed_ids.push(cand.face_id);
+                                        }
+                                    } else {
+                                        next_confirmed_ids.retain(|&id| id != cand.face_id);
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        badge_col,
+                                        RichText::new(badge_txt).small().strong(),
+                                    );
+                                    if !cand.role_reason.is_empty() {
+                                        ui.label(
+                                            RichText::new(sanitize_ui_text(&cand.role_reason))
+                                                .small()
+                                                .color(CAD_MUTED),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+                }
+
+                if selection_toggled {
+                    if next_confirmed_ids.is_empty() {
+                        state.clear_confirmed_passages(doc);
+                        *status_toast = "Alle KSS-Kanal-Bestaetigungen entfernt (0 bestaetigt).".into();
+                    } else {
+                        match state.confirm_passages_for_part(
+                            doc,
+                            &next_confirmed_ids,
+                            Some("desktop_user"),
+                        ) {
+                            Ok(confirmed) => {
+                                *status_toast = format!(
+                                    "{} KSS-Kanal(e) explizit bestaetigt (B-Rep SHA-256 gebunden).",
+                                    confirmed.len()
+                                );
+                            }
+                            Err(err) => {
+                                *status_toast = format!("KSS-Bestaetigung fehlgeschlagen: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
             egui::Grid::new("of_inputs_grid")
                 .num_columns(2)
                 .spacing([12.0, 5.0])
@@ -306,31 +714,25 @@ pub fn ui_openfoam_lab(
                     );
                     ui.end_row();
 
-                    ui.label("Spuelkanaele Anzahl:");
-                    ui.add(
-                        egui::DragValue::new(&mut state.cfg.flush_bore_count)
-                            .speed(1.0)
-                            .range(0..=32),
-                    );
-                    ui.end_row();
-
-                    ui.label("Spuelkanal-Durchm.:");
-                    ui.add(
-                        egui::DragValue::new(&mut state.cfg.flush_bore_dia_mm)
-                            .speed(0.1)
-                            .range(1.0..=25.0)
-                            .fixed_decimals(1)
-                            .suffix(" mm"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Spuelkanal-Laenge:");
-                    ui.add(
-                        egui::DragValue::new(&mut state.cfg.flush_bore_length_mm)
-                            .speed(1.0)
-                            .range(5.0..=400.0)
-                            .fixed_decimals(1)
-                            .suffix(" mm"),
+                    ui.label("Bestaetigte Spuelkanaele:");
+                    ui.label(
+                        RichText::new(if state.cfg.flush_bore_count > 0 {
+                            format!(
+                                "{}x D{:.2} x L{:.2} mm ({:?})",
+                                state.cfg.flush_bore_count,
+                                state.cfg.flush_bore_dia_mm,
+                                state.cfg.flush_bore_length_mm,
+                                state.cfg.passage_provenance
+                            )
+                        } else {
+                            format!("0 bestaetigt ({:?})", state.cfg.passage_provenance)
+                        })
+                        .strong()
+                        .color(if state.cfg.flush_bore_count > 0 {
+                            CAD_BLUE
+                        } else {
+                            CAD_AMBER
+                        }),
                     );
                     ui.end_row();
 
@@ -437,51 +839,86 @@ pub fn ui_openfoam_lab(
                 "Auto-Defeaturing fuer snappyHexMesh STL",
             );
 
+            if !pre_case_export_allowed {
+                ui.add_space(6.0);
+                Frame::NONE
+                    .fill(Color32::from_rgb(254, 240, 240))
+                    .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(
+                                "Case-Export & Solver-Start GESPERRT (fail-closed, 0 Dateien):",
+                            )
+                            .small()
+                            .strong(),
+                        );
+                        for r in pre_blocking_reasons.iter().take(4) {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(format!("- {}", sanitize_ui_text(r))).small(),
+                            );
+                        }
+                    });
+            }
+
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                let exp_enabled = has_solid && pre_case_export_allowed;
                 let exp_btn = egui::Button::new(
                     RichText::new("OpenFOAM Case-Ordner exportieren...")
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(CAD_BLUE)
+                .fill(if exp_enabled { CAD_BLUE } else { CAD_MUTED })
                 .corner_radius(CornerRadius::same(4));
-                if ui.add_enabled(has_solid, exp_btn).clicked() {
+                let exp_resp = ui
+                    .add_enabled(exp_enabled, exp_btn)
+                    .on_disabled_hover_text(
+                        "Export blockiert: bestaetigte KSS-Kanaele, gueltige B-Rep-Bindung und inkompressibles Regime (Ma < 0.30) erforderlich.",
+                    );
+                if exp_resp.clicked() {
                     if let Some(folder) = rfd::FileDialog::new()
                         .set_title("OpenFOAM Case-Ordner waehlen")
                         .pick_folder()
                     {
-                        match export_openfoam_case(doc, &state.cfg, &folder) {
+                        match state.export_case_to_dir(doc, &folder) {
                             Ok(rep) => {
                                 *status_toast = format!(
-                                    "OpenFOAM Case exportiert: {} Dateien, {} STL-Dreiecke ({})",
+                                    "OpenFOAM Offline-Case-Entwurf exportiert (NOT_VERIFIED): {} Dateien, {} STL-Dreiecke ({})",
                                     rep.files_written.len(),
                                     rep.stl_triangle_count,
                                     rep.case_dir
                                 );
-                                state.last_export_report = Some(rep);
-                                state.last_error = None;
                             }
-                            Err(e) => {
-                                let msg = format!("OpenFOAM Case-Export fehlgeschlagen: {e}");
-                                *status_toast = msg.clone();
-                                state.last_error = Some(msg);
+                            Err(msg) => {
+                                *status_toast = msg;
                             }
                         }
                     }
                 }
 
-                if foam_bin.is_some() {
-                    let solve_btn = egui::Button::new(
-                        RichText::new("Live mit OpenFOAM rechnen")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(HAINBUCH_RED)
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add_enabled(has_solid, solve_btn).clicked() {
-                        run_live_openfoam(state, doc, status_toast);
-                    }
+                let solve_enabled = has_solid && pre_case_export_allowed && foam_bin.is_some();
+                let solve_btn = egui::Button::new(
+                    RichText::new("Live mit OpenFOAM rechnen")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(if solve_enabled { HAINBUCH_RED } else { CAD_MUTED })
+                .corner_radius(CornerRadius::same(4));
+                let solve_tip = if !pre_case_export_allowed {
+                    "Solver-Start blockiert (fail-closed): Case-Eignung / Modellgueltigkeit nicht erfuellt."
+                } else {
+                    "OpenFOAM (simpleFoam/foamRun) nicht lokal installiert."
+                };
+                if ui
+                    .add_enabled(solve_enabled, solve_btn)
+                    .on_disabled_hover_text(solve_tip)
+                    .clicked()
+                {
+                    run_live_openfoam(state, doc, status_toast);
                 }
             });
 
@@ -498,175 +935,456 @@ pub fn ui_openfoam_lab(
             if ui.add_enabled(has_solid, kss_btn).clicked() {
                 action = OpenFoamLabAction::OpenOptimizeForKss {
                     count: state.cfg.flush_bore_count.clamp(3, 8),
-                    dia_mm: state.cfg.flush_bore_dia_mm.clamp(2.0, 14.0),
-                    depth_mm: state.cfg.flush_bore_length_mm.clamp(10.0, 150.0),
+                    dia_mm: if state.cfg.flush_bore_dia_mm > 0.5 {
+                        state.cfg.flush_bore_dia_mm.clamp(2.0, 14.0)
+                    } else {
+                        5.0
+                    },
+                    depth_mm: if state.cfg.flush_bore_length_mm > 1.0 {
+                        state.cfg.flush_bore_length_mm.clamp(10.0, 150.0)
+                    } else {
+                        state.cfg.body_length_mm.clamp(10.0, 150.0)
+                    },
                     outer_dia_mm: state.cfg.outer_diameter_mm,
                 };
             }
         });
 
-        // Sync fluid & compute live KSS & Windage scorecard via STRICT validator (no silent clamping!)
+        // Re-evaluate live 4-layer result AFTER any Left-Column input / checkbox change on this frame
         state.sync_fluid_to_cfg();
-        let strict_res = compute_kss_windage_analysis_strict(&state.cfg);
-        let (quick, strict_err) = match strict_res {
-            Ok(q) => (q, None),
-            Err(e) => (compute_kss_windage_analysis(&state.cfg), Some(e)),
-        };
-
-        // Right Column: Live KSS & Windage Scorecard + Case/Solver Output
-        studio_card(&mut cols[1], "Live KSS- & Windage-Scorecard", |ui| {
-            if let Some(ref serr) = strict_err {
-                ui.colored_label(
-                    HAINBUCH_RED,
-                    RichText::new(format!("Eingabe-Validierung fehlgeschlagen: {}", sanitize_ui_text(serr)))
-                        .strong()
-                        .small(),
-                );
-                ui.add_space(4.0);
-            }
-            let (v_bg, v_col) = if quick.chip_ingress_risk {
-                (Color32::from_rgb(254, 240, 240), HAINBUCH_RED)
-            } else if quick.chip_evacuation_score >= 80.0 {
-                (Color32::from_rgb(235, 249, 240), CAD_GREEN)
-            } else if quick.chip_evacuation_score >= 55.0 {
-                (Color32::from_rgb(255, 248, 232), CAD_AMBER)
-            } else {
-                (Color32::from_rgb(254, 240, 240), HAINBUCH_RED)
-            };
-
-            Frame::NONE
-                .fill(v_bg)
-                .stroke(Stroke::new(1.2_f32, v_col))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.colored_label(
-                        v_col,
-                        RichText::new(sanitize_ui_text(&quick.verdict_de)).strong(),
-                    );
-                    ui.add_space(4.0);
-                    let frac = (quick.chip_evacuation_score / 100.0).clamp(0.0, 1.0) as f32;
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!(
-                                "Spaene-Ausspuel-Score: {:.0} / 100",
-                                quick.chip_evacuation_score
-                            ))
-                            .desired_height(16.0),
-                    );
-                });
-
-            ui.add_space(10.0);
-
-            egui::Grid::new("of_scorecard_grid")
-                .striped(true)
-                .spacing([14.0, 5.0])
-                .show(ui, |ui| {
-                    ui.strong("Reynoldszahl / Regime:");
-                    ui.label(format!(
-                        "{:.0} ({})",
-                        quick.reynolds_bore,
-                        sanitize_ui_text(&quick.flow_regime)
-                    ));
-                    ui.end_row();
-
-                    ui.strong("Strahlgeschwindigkeit:");
-                    let vel_col = if quick.jet_velocity_m_s >= 30.0 {
-                        CAD_GREEN
-                    } else if quick.jet_velocity_m_s >= 15.0 {
-                        CAD_BLUE
-                    } else {
-                        CAD_AMBER
-                    };
-                    ui.colored_label(
-                        vel_col,
-                        RichText::new(format!("{:.2} m/s", quick.jet_velocity_m_s)).strong(),
-                    );
-                    ui.end_row();
-
-                    ui.strong("Gesamt-Durchfluss:");
-                    ui.label(
-                        RichText::new(format!("{:.2} l/min", quick.total_flow_l_min))
-                            .strong()
-                            .color(CAD_BLUE),
-                    );
-                    ui.end_row();
-
-                    ui.strong("Druckverlust / Duese:");
-                    ui.label(format!(
-                        "{:.2} bar Verlust | {:.2} bar Austritt",
-                        quick.pressure_drop_bar, quick.outlet_pressure_bar
-                    ));
-                    ui.end_row();
-
-                    ui.strong("Spalt-Leckage (h^3-Gesetz):");
-                    let leak_col = if quick.chip_ingress_risk {
-                        HAINBUCH_RED
-                    } else {
-                        CAD_GREEN
-                    };
-                    ui.colored_label(
-                        leak_col,
-                        RichText::new(format!(
-                            "{:.2} ml/min  {}",
-                            quick.gap_leakage_ml_min,
-                            if quick.chip_ingress_risk {
-                                "[WARN: Spaene/KSS-Risiko]"
-                            } else {
-                                "[OK: Dicht]"
-                            }
-                        ))
-                        .strong(),
-                    );
-                    ui.end_row();
-
-                    ui.strong("Windage-Verlust / Moment:");
-                    ui.label(format!(
-                        "{:.1} W | {:.3} Nm (bei {:.0} 1/min)",
-                        quick.windage_power_loss_w, quick.windage_torque_nm, quick.spindle_rpm
-                    ));
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Hinweis zum h^3-Gesetz: Eine Verdreifachung des Fugenklaffens h erhoeht die Poiseuille-Spaltleckage exakt um den Faktor 27.",
-                )
-                .small()
-                .color(CAD_MUTED),
-            );
-
-            if !quick.recommendations_de.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.strong(RichText::new("Ingenieur-Empfehlungen:").color(CAD_NAVY));
-                for rec in &quick.recommendations_de {
-                    ui.label(RichText::new(format!("- {}", sanitize_ui_text(rec))).small());
+        let (quick, eval_err) = if has_solid {
+            match state.evaluate_for_part(doc, mesh_revision) {
+                Ok(q) => (q, None),
+                Err(e) => {
+                    let fallback = compute_kss_windage_analysis_strict(&state.cfg)
+                        .unwrap_or_else(|_| compute_kss_windage_analysis(&state.cfg));
+                    (fallback, Some(e))
                 }
             }
-        });
+        } else {
+            let fallback = compute_kss_windage_analysis_strict(&state.cfg)
+                .unwrap_or_else(|_| compute_kss_windage_analysis(&state.cfg));
+            (fallback, Some("Kein gueltiger 3D-Koerper vorhanden.".to_string()))
+        };
 
-        if state.last_export_report.is_some()
-            || state.last_solve_result.is_some()
-            || state.last_error.is_some()
-        {
-            cols[1].add_space(10.0);
-            studio_card(&mut cols[1], "OpenFOAM Export- & Solver-Protokoll", |ui| {
+        // Effective Layer 4 outcome & Top-Level Overall Verdict (NEVER green Pass without real 3D solve!)
+        let effective_solver_outcome = state.last_solver_outcome;
+        let effective_overall_verdict = match state.last_solve_result.as_ref() {
+            Some(solve)
+                if quick.case_suitability.case_export_allowed
+                    && quick.model_validity.incompressible_model_valid =>
+            {
+                solve.overall_verdict
+            }
+            _ => quick.overall_verdict,
+        };
+
+        // Right Column: 4 Strictly Separated Integrity Layers
+        let (ov_bg, ov_col, ov_lbl) = match effective_overall_verdict {
+            OpenFoamOverallVerdict::Pass => (
+                Color32::from_rgb(235, 249, 240),
+                CAD_GREEN,
+                "GESAMT-VERDICT: PASS (konvergierter 3D-OpenFOAM-Lauf mit Massenbilanz)",
+            ),
+            OpenFoamOverallVerdict::Fail => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                "GESAMT-VERDICT: FAIL (ungueltiges Regime, veraltete Bindung oder Solver-Fehler)",
+            ),
+            OpenFoamOverallVerdict::NotVerified => (
+                Color32::from_rgb(255, 248, 232),
+                CAD_AMBER,
+                "GESAMT-VERDICT: NOT_VERIFIED (nur 1D-Vorabschaetzung / Offline-Case-Entwurf — kein 3D-CFD-Nachweis)",
+            ),
+        };
+        Frame::NONE
+            .fill(ov_bg)
+            .stroke(Stroke::new(1.4_f32, ov_col))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
+            });
+        cols[1].add_space(8.0);
+
+        // LAYER 1: 1D Analytical Hydraulic Screening Estimation
+        studio_card(
+            &mut cols[1],
+            "Layer 1: 1D Analytische Vorabschaetzung (estimation)",
+            |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgb(236, 243, 254))
+                    .stroke(Stroke::new(1.0_f32, CAD_BLUE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let scope_txt = if quick.estimation.scope_label.is_empty() {
+                            ANALYTICAL_SCREENING_SCOPE_LABEL
+                        } else {
+                            quick.estimation.scope_label.as_str()
+                        };
+                        ui.colored_label(
+                            CAD_BLUE,
+                            RichText::new(sanitize_ui_text(scope_txt)).strong().small(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "is_3d_cfd_proof={} | grants_production_approval={} | flushing_verdict={:?} | confirmed_passages={}",
+                                quick.estimation.is_3d_cfd_proof,
+                                quick.estimation.grants_production_approval,
+                                quick.estimation.flushing_verdict,
+                                quick.estimation.confirmed_passage_count,
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    });
+                ui.add_space(6.0);
+
+                if let Some(ref err) = eval_err {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(format!("Validierungsfehler: {}", sanitize_ui_text(err)))
+                            .strong()
+                            .small(),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                let (v_bg, v_col) = match quick.flushing_verdict {
+                    FlushingVerdict::Fail => (Color32::from_rgb(254, 240, 240), HAINBUCH_RED),
+                    FlushingVerdict::NotVerified => (Color32::from_rgb(255, 248, 232), CAD_AMBER),
+                    FlushingVerdict::ScreeningMarginal => {
+                        (Color32::from_rgb(255, 248, 232), CAD_AMBER)
+                    }
+                    FlushingVerdict::ScreeningAdequate => {
+                        (Color32::from_rgb(236, 243, 254), CAD_BLUE)
+                    }
+                };
+                Frame::NONE
+                    .fill(v_bg)
+                    .stroke(Stroke::new(1.2_f32, v_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            v_col,
+                            RichText::new(sanitize_ui_text(&quick.verdict_de)).strong(),
+                        );
+                        ui.add_space(4.0);
+                        let frac = (quick.chip_evacuation_score / 100.0).clamp(0.0, 1.0) as f32;
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!(
+                                    "1D-Screening-Score: {:.0} / 100",
+                                    quick.chip_evacuation_score
+                                ))
+                                .desired_height(16.0),
+                        );
+                    });
+
+                ui.add_space(8.0);
+                egui::Grid::new("of_scorecard_grid")
+                    .striped(true)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.strong("Reynoldszahl / Regime:");
+                        ui.label(format!(
+                            "{:.0} ({})",
+                            quick.reynolds_bore,
+                            sanitize_ui_text(&quick.flow_regime)
+                        ));
+                        ui.end_row();
+
+                        ui.strong("Strahlgeschwindigkeit:");
+                        let vel_col = if !quick.model_validity.incompressible_model_valid {
+                            HAINBUCH_RED
+                        } else if quick.jet_velocity_m_s >= 15.0 {
+                            CAD_BLUE
+                        } else {
+                            CAD_AMBER
+                        };
+                        ui.colored_label(
+                            vel_col,
+                            RichText::new(format!("{:.2} m/s", quick.jet_velocity_m_s)).strong(),
+                        );
+                        ui.end_row();
+
+                        ui.strong("Gesamt-Durchfluss:");
+                        ui.label(
+                            RichText::new(format!("{:.2} l/min", quick.total_flow_l_min))
+                                .strong()
+                                .color(CAD_BLUE),
+                        );
+                        ui.end_row();
+
+                        ui.strong("Druckverlust / Duese:");
+                        ui.label(format!(
+                            "{:.2} bar Verlust | {:.2} bar Austritt",
+                            quick.pressure_drop_bar, quick.outlet_pressure_bar
+                        ));
+                        ui.end_row();
+
+                        ui.strong("Spalt-Leckage (h^3-Gesetz):");
+                        let leak_col = if quick.chip_ingress_risk {
+                            HAINBUCH_RED
+                        } else {
+                            CAD_BLUE
+                        };
+                        ui.colored_label(
+                            leak_col,
+                            RichText::new(format!(
+                                "{:.2} ml/min  {}",
+                                quick.gap_leakage_ml_min,
+                                if quick.chip_ingress_risk {
+                                    "[WARN: Spaene/KSS-Risiko]"
+                                } else {
+                                    "[Dicht (1D)]"
+                                }
+                            ))
+                            .strong(),
+                        );
+                        ui.end_row();
+
+                        ui.strong("Windage-Verlust / Moment:");
+                        ui.label(format!(
+                            "{:.1} W | {:.3} Nm (bei {:.0} 1/min)",
+                            quick.windage_power_loss_w, quick.windage_torque_nm, quick.spindle_rpm
+                        ));
+                        ui.end_row();
+                    });
+
+                if !quick.recommendations_de.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.strong(RichText::new("Ingenieur-Hinweise (1D Screening):").color(CAD_NAVY));
+                    for rec in &quick.recommendations_de {
+                        ui.label(RichText::new(format!("- {}", sanitize_ui_text(rec))).small());
+                    }
+                }
+            },
+        );
+
+        cols[1].add_space(8.0);
+
+        // LAYER 2: Physical Model Validity (Mach Number & Compressibility Gate)
+        studio_card(
+            &mut cols[1],
+            "Layer 2: Physikalische Modellgueltigkeit (model_validity)",
+            |ui| {
+                let mv = &quick.model_validity;
+                let (mv_bg, mv_col, mv_hdr) = match mv.status {
+                    OpenFoamModelValidityStatus::IncompressibleValid => (
+                        Color32::from_rgb(235, 249, 240),
+                        CAD_GREEN,
+                        format!(
+                            "IncompressibleValid — Niedrig-Mach-Regime (Ma = {:.4} < {:.2})",
+                            mv.mach_number, mv.max_incompressible_mach
+                        ),
+                    ),
+                    OpenFoamModelValidityStatus::IncompressibleModelInvalidCompressibleRegime => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        format!(
+                            "IncompressibleModelInvalidCompressibleRegime — Inkompressibles Modell UNGUELTIG (Ma = {:.2} >= {:.2}, P_abs/P_atm = {:.2})",
+                            mv.mach_number, mv.max_incompressible_mach, mv.pressure_ratio
+                        ),
+                    ),
+                    OpenFoamModelValidityStatus::InvalidInputs => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "InvalidInputs — Ungueltige physikalische Eingabeparameter".to_string(),
+                    ),
+                };
+                Frame::NONE
+                    .fill(mv_bg)
+                    .stroke(Stroke::new(1.3_f32, mv_col))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(mv_col, RichText::new(mv_hdr).strong().small());
+                        if !mv.reason.is_empty() {
+                            ui.label(
+                                RichText::new(sanitize_ui_text(&mv.reason))
+                                    .small()
+                                    .color(CAD_NAVY),
+                            );
+                        }
+                    });
+                ui.add_space(4.0);
+                egui::Grid::new("of_model_validity_grid")
+                    .striped(true)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("Mach-Zahl (Ma):");
+                        ui.label(format!(
+                            "{:.3} (Limit < {:.2}, c = {:.0} m/s, v_roh = {:.1} m/s)",
+                            mv.mach_number,
+                            mv.max_incompressible_mach,
+                            mv.speed_of_sound_m_s,
+                            mv.evaluated_jet_velocity_m_s
+                        ));
+                        ui.end_row();
+                        ui.strong("Druckverhaeltnis P_abs/P_atm:");
+                        ui.label(format!(
+                            "{:.3} (Gas-Limit <= {:.2} | Kompressibles Gas: {})",
+                            mv.pressure_ratio,
+                            mv.max_incompressible_gas_pressure_ratio,
+                            if mv.is_compressible_gas { "Ja" } else { "Nein" }
+                        ));
+                        ui.end_row();
+                    });
+            },
+        );
+
+        cols[1].add_space(8.0);
+
+        // LAYER 3: Case Suitability & Live B-Rep SHA-256 Binding
+        studio_card(
+            &mut cols[1],
+            "Layer 3: Case-Eignung & B-Rep-Bindung (case_suitability)",
+            |ui| {
+                let cs = &quick.case_suitability;
+                let is_stale_geom = cs.passage_provenance
+                    == CoolantPassageProvenance::StaleGeometryBinding
+                    || (cs.expected_geometry_brep_sha256.is_some()
+                        && cs.live_geometry_brep_sha256.is_some()
+                        && cs.expected_geometry_brep_sha256 != cs.live_geometry_brep_sha256);
+
+                let (cs_bg, cs_col, cs_hdr) = if is_stale_geom {
+                    (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "STALE GEOMETRY BINDING — Live B-Rep SHA-256 weicht von bestaetigter Bindung ab (case_export_allowed=false)",
+                    )
+                } else if cs.case_export_allowed {
+                    (
+                        Color32::from_rgb(236, 243, 254),
+                        CAD_BLUE,
+                        "CASE EXPORT BEREIT (Offline-Entwurf) — case_export_allowed=true | geometry_binding_verified=true",
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "CASE EXPORT BLOCKIERT — case_export_allowed=false (0 Dateien erlaubt)",
+                    )
+                };
+                Frame::NONE
+                    .fill(cs_bg)
+                    .stroke(Stroke::new(1.3_f32, cs_col))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(cs_col, RichText::new(cs_hdr).strong().small());
+                    });
+
+                ui.add_space(4.0);
+                egui::Grid::new("of_suitability_grid")
+                    .striped(true)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("Herkunft / Kanal-Bindung:");
+                        ui.label(format!(
+                            "{:?} ({} bestaetigt, binding_verified={})",
+                            cs.passage_provenance,
+                            cs.confirmed_passage_count,
+                            cs.geometry_binding_verified
+                        ));
+                        ui.end_row();
+                        ui.strong("Erwarteter B-Rep SHA-256:");
+                        ui.label(
+                            RichText::new(short_sha_opt(
+                                cs.expected_geometry_brep_sha256.as_deref(),
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                        ui.end_row();
+                        ui.strong("Live B-Rep SHA-256:");
+                        ui.colored_label(
+                            if is_stale_geom { HAINBUCH_RED } else { CAD_NAVY },
+                            RichText::new(format!(
+                                "{}{}",
+                                short_sha_opt(cs.live_geometry_brep_sha256.as_deref()),
+                                if is_stale_geom { " [ABWEICHUNG / STALE]" } else { "" }
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                        ui.end_row();
+                    });
+
+                if !cs.blocking_reasons.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new("Blockierungsgruende (blocking_reasons):").strong().small(),
+                    );
+                    for reason in &cs.blocking_reasons {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
+                        );
+                    }
+                }
+            },
+        );
+
+        cols[1].add_space(8.0);
+
+        // LAYER 4: 3D Solver Outcome & Export / Execution Log
+        studio_card(
+            &mut cols[1],
+            "Layer 4: 3D OpenFOAM Solver-Status (solver_outcome)",
+            |ui| {
+                let (so_col, so_lbl) = match effective_solver_outcome {
+                    OpenFoamSolverOutcome::NotRun => (
+                        CAD_MUTED,
+                        "NotRun — Kein 3D-OpenFOAM-Lauf gestartet (nur 1D-Vorabschaetzung / Offline-Entwurf)",
+                    ),
+                    OpenFoamSolverOutcome::BlockedBeforeExport => (
+                        HAINBUCH_RED,
+                        "BlockedBeforeExport — Vor Dateierzeugung & Solver-Start blockiert (0 Dateien, 0 Solver-Aufrufe)",
+                    ),
+                    OpenFoamSolverOutcome::SolverNotInstalled => (
+                        CAD_AMBER,
+                        "SolverNotInstalled — OpenFOAM nicht lokal installiert (Offline-Case-Entwurf, NOT_VERIFIED)",
+                    ),
+                    OpenFoamSolverOutcome::Completed => (
+                        if effective_overall_verdict == OpenFoamOverallVerdict::Pass {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        },
+                        "Completed — Lokaler 3D-OpenFOAM-Lauf beendet",
+                    ),
+                    OpenFoamSolverOutcome::Failed => (
+                        HAINBUCH_RED,
+                        "Failed — Lokaler 3D-OpenFOAM-Lauf fehlgeschlagen / abgebrochen",
+                    ),
+                };
+                ui.colored_label(so_col, RichText::new(so_lbl).strong().small());
+
                 if let Some(ref err) = state.last_error {
+                    ui.add_space(4.0);
                     ui.colored_label(
                         HAINBUCH_RED,
                         RichText::new(sanitize_ui_text(err)).strong().small(),
                     );
-                    ui.add_space(4.0);
                 }
+
                 if let Some(ref rep) = state.last_export_report {
+                    ui.add_space(4.0);
                     ui.colored_label(
-                        CAD_GREEN,
+                        CAD_BLUE,
                         RichText::new(format!(
-                            "OK: {} Dateien geschrieben | {} STL-Dreiecke | omega = {:.1} rad/s",
+                            "Offline-Case-Entwurf (NOT_VERIFIED): {} Dateien | {} STL-Dreiecke | omega = {:.1} rad/s",
                             rep.files_written.len(),
                             rep.stl_triangle_count,
                             rep.omega_rad_s
@@ -679,6 +1397,13 @@ pub fn ui_openfoam_lab(
                             .small()
                             .color(CAD_MUTED),
                     );
+                    if let Some(ref mf) = rep.case_manifest_path {
+                        ui.label(
+                            RichText::new(format!("Manifest: {mf}"))
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    }
                     egui::CollapsingHeader::new(
                         RichText::new(format!(
                             "Geschriebene Case-Dateien ({})",
@@ -692,6 +1417,7 @@ pub fn ui_openfoam_lab(
                         }
                     });
                 }
+
                 if let Some(ref solve) = state.last_solve_result {
                     ui.add_space(6.0);
                     let (status_lbl, col) = match solve.convergence_status {
@@ -764,14 +1490,55 @@ pub fn ui_openfoam_lab(
                         );
                     }
                 }
-            });
-        }
+            },
+        );
     });
 
     action
 }
 
 fn run_live_openfoam(state: &mut OpenFoamLabState, doc: &PartDocument, status_toast: &mut String) {
+    state.sync_fluid_to_cfg();
+    // Pre-validate strictly in memory BEFORE creating ANY temp directory or file!
+    match evaluate_openfoam_for_part(doc, None, &state.cfg) {
+        Ok(quick)
+            if quick.case_suitability.case_export_allowed
+                && quick.case_suitability.solver_launch_allowed
+                && quick.model_validity.incompressible_model_valid => {}
+        Ok(quick) => {
+            let msg = format!(
+                "OpenFOAM-Workflow blockiert vor Dateierzeugung (0 Dateien, 0 Solver-Aufrufe): {}",
+                quick.case_suitability.blocking_reasons.join("; ")
+            );
+            state.last_quick_result = Some(quick.clone());
+            state.last_solver_outcome = OpenFoamSolverOutcome::BlockedBeforeExport;
+            state.last_export_report = None;
+            state.last_solve_result = None;
+            state.last_error = Some(msg.clone());
+            state.last_workflow_report = Some(OpenFoamWorkflowReport {
+                overall_verdict: quick.overall_verdict,
+                estimation: quick.estimation.clone(),
+                model_validity: quick.model_validity.clone(),
+                case_suitability: quick.case_suitability.clone(),
+                solver_outcome: OpenFoamSolverOutcome::BlockedBeforeExport,
+                quick_analysis: Some(quick),
+                export_report: None,
+                solve_result: None,
+                files_written_count: 0,
+                summary: msg.clone(),
+            });
+            *status_toast = msg;
+            return;
+        }
+        Err(e) => {
+            let msg = format!("OpenFOAM-Vorpruefung fehlgeschlagen (0 Dateien): {e}");
+            state.last_solver_outcome = OpenFoamSolverOutcome::BlockedBeforeExport;
+            state.last_error = Some(msg.clone());
+            *status_toast = msg;
+            return;
+        }
+    }
+
     let temp_dir = match LabTempDir::new("of_live") {
         Ok(d) => Arc::new(d),
         Err(e) => {
@@ -783,35 +1550,9 @@ fn run_live_openfoam(state: &mut OpenFoamLabState, doc: &PartDocument, status_to
     };
     let case_dir = temp_dir.path().to_path_buf();
     state.live_temp_dir = Some(temp_dir);
-    match export_openfoam_case(doc, &state.cfg, &case_dir) {
-        Ok(rep) => {
-            state.last_export_report = Some(rep);
-        }
-        Err(e) => {
-            let msg = format!("OpenFOAM Vorbereitung fehlgeschlagen: {e}");
-            *status_toast = msg.clone();
-            state.last_error = Some(msg);
-            return;
-        }
-    }
 
-    match run_openfoam_case(&case_dir, state.solver_timeout_secs) {
-        Ok(res) => {
-            *status_toast = format!(
-                "OpenFOAM fertig: {} (Exit {}, {:.1} s)",
-                if res.converged { "OK" } else { "WARN" },
-                res.exit_code,
-                res.elapsed_s
-            );
-            state.last_solve_result = Some(res);
-            state.last_error = None;
-        }
-        Err(e) => {
-            let msg = format!("OpenFOAM Live-Solver Fehler: {e}");
-            *status_toast = msg.clone();
-            state.last_error = Some(msg);
-        }
-    }
+    let report = state.run_workflow_in_dir(doc, &case_dir);
+    *status_toast = report.summary;
 }
 
 #[cfg(test)]
@@ -824,15 +1565,35 @@ mod tests {
         let mut state = OpenFoamLabState::default();
         state.infer_geometry_from_part(&doc);
         assert!(state.cfg.outer_diameter_mm > 10.0);
+        // Cycle 19B4: DN110 6x M10 bolt holes MUST NEVER be auto-confirmed as KSS channels!
+        assert_eq!(state.cfg.flush_bore_count, 0);
+        assert_eq!(
+            state.cfg.passage_provenance,
+            CoolantPassageProvenance::NoneConfirmed
+        );
+        assert!(
+            state
+                .cfg
+                .discovered_candidates
+                .iter()
+                .any(|c| c.role == CoolantPassageRole::BoltOrFastenerHoleExcluded),
+            "DN110 bolt holes must appear as BoltOrFastenerHoleExcluded"
+        );
 
         let ctx = egui::Context::default();
         let mut toast = String::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let act = ui_openfoam_lab(&mut state, ui, &doc, true, Some(4.2), &mut toast);
+                let act = ui_openfoam_lab(&mut state, ui, &doc, true, 1, Some(4.2), &mut toast);
                 assert_eq!(act, OpenFoamLabAction::None);
             });
         });
         assert!((state.cfg.joint_gap_um - 4.2).abs() < 1e-6);
+        let q = state
+            .last_quick_result
+            .as_ref()
+            .expect("live quick evaluation cached");
+        assert!(!q.case_suitability.case_export_allowed);
+        assert_eq!(q.chip_evacuation_score, 0.0);
     }
 }

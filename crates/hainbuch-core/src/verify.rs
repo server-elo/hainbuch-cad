@@ -523,6 +523,12 @@ pub struct EngineeringVerificationReport {
     /// `unverified_drawing_only_gdt_count > 0`!).
     #[serde(default)]
     pub drawing_release_allowed: bool,
+    /// Authoritative provenance status of `doc.material` at verification time.
+    #[serde(default)]
+    pub material_status: crate::MaterialAssignmentStatus,
+    /// Verified solid mass in kg (`None` when `material_status == UnassignedUnknown` — NEVER fake Steel!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_mass_kg: Option<f64>,
 }
 
 impl EngineeringVerificationReport {
@@ -803,7 +809,32 @@ pub fn verify_part_engineering(
         (mp.bbox_max[1] - mp.bbox_min[1]).abs(),
         (mp.bbox_max[2] - mp.bbox_min[2]).abs(),
     ];
-    let mass_kg = mp.volume_mm3 * doc.material.density_g_cm3() * 1e-6;
+    let has_verified_material = doc.has_verified_material();
+    let verified_mass_kg = doc.verified_mass_kg(&out);
+    let mass_kg = verified_mass_kg.unwrap_or(0.0);
+
+    if !has_verified_material {
+        let prov = doc.material_provenance_effective();
+        let detail = match prov.sidecar_rejection_reason {
+            Some(ref rej) => format!("{} | sidecar_rejected: {rej}", prov.source_detail),
+            None => prov.source_detail,
+        };
+        hints.push(
+            "Material is UnassignedUnknown — explicitly assign a verified engineering material before mass, balancing, FEM, or release verification."
+                .into(),
+        );
+        checks.push(VerificationCheckResult {
+            category: "Material".into(),
+            name: "Material Provenance".into(),
+            status: CheckStatus::NotVerified,
+            actual: "UnassignedUnknown (no verified material)".into(),
+            expected:
+                "Verified native, user-assigned, ISO 10303 semantic, or sidecar-verified material"
+                    .into(),
+            margin: "NOT_VERIFIED".into(),
+            detail,
+        });
+    }
 
     let Some(solid) = out.solid.as_ref() else {
         checks.push(VerificationCheckResult {
@@ -823,6 +854,7 @@ pub fn verify_part_engineering(
             mp.volume_mm3,
             mp.surface_area_mm2,
             mass_kg,
+            verified_mass_kg,
             bbox_size,
             0,
             0,
@@ -973,10 +1005,41 @@ pub fn verify_part_engineering(
 
     // 2c. Exact Analytical Inertia Tensor & Optional ISO 1940-1 Dynamic Balancing
     let inertia_tensor = solid.inertia_tensor();
-    let inertia_kg_mm2 = inertia_tensor.mass_inertia_kg_mm2(doc.material.density_g_cm3());
+    let inertia_kg_mm2_opt = if has_verified_material {
+        let ik = inertia_tensor.mass_inertia_kg_mm2(doc.material.density_g_cm3());
+        ik.valid.then_some(ik)
+    } else {
+        None
+    };
     let mut balancing_report: Option<crate::metrology::BalancingReport> = None;
     if let Some(rpm) = spec.balancing_rpm {
-        if rpm.is_finite() && rpm > 0.0 {
+        if !has_verified_material {
+            let target_grade = spec
+                .target_balancing_grade
+                .unwrap_or(crate::metrology::Iso1940Grade::G2_5);
+            hints.push(format!(
+                "ISO 1940-1 Rotor Balance NOT_VERIFIED ({} @ {:.0} rpm): material is UnassignedUnknown (cannot evaluate rotor mass/inertia without verified material)",
+                target_grade.label(),
+                rpm
+            ));
+            checks.push(VerificationCheckResult {
+                category: "Balancing".into(),
+                name: format!(
+                    "ISO 1940-1 Rotor Balance ({} @ {:.0} rpm)",
+                    target_grade.label(),
+                    rpm
+                ),
+                status: CheckStatus::NotVerified,
+                actual: "UNKNOWN (unassigned material)".into(),
+                expected: format!(
+                    "G <= {:.2} mm/s ({}) with verified material",
+                    target_grade.max_mm_s(),
+                    target_grade.label()
+                ),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — balancing requires verified density/material provenance.".into(),
+            });
+        } else if rpm.is_finite() && rpm > 0.0 {
             let target_grade = spec
                 .target_balancing_grade
                 .unwrap_or(crate::metrology::Iso1940Grade::G2_5);
@@ -1289,46 +1352,76 @@ pub fn verify_part_engineering(
 
     // 4. Mass Checks
     if let Some(min_m) = spec.min_mass_kg {
-        let ok = mass_kg >= min_m;
-        if !ok {
+        if !has_verified_material {
             hints.push(format!(
-                "Mass {mass_kg:.4} kg is below minimum {min_m:.4} kg"
+                "Minimum mass check (>= {min_m:.4} kg) NOT_VERIFIED: material is UnassignedUnknown"
             ));
+            checks.push(VerificationCheckResult {
+                category: "Mass".into(),
+                name: "Minimum Mass".into(),
+                status: CheckStatus::NotVerified,
+                actual: "UNKNOWN (unassigned material)".into(),
+                expected: format!(">= {min_m:.4} kg"),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — mass cannot be verified (no silent Steel default).".into(),
+            });
+        } else {
+            let ok = mass_kg >= min_m;
+            if !ok {
+                hints.push(format!(
+                    "Mass {mass_kg:.4} kg is below minimum {min_m:.4} kg"
+                ));
+            }
+            checks.push(VerificationCheckResult {
+                category: "Mass".into(),
+                name: "Minimum Mass".into(),
+                status: if ok {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                actual: format!("{mass_kg:.4} kg"),
+                expected: format!(">= {min_m:.4} kg"),
+                margin: format!("{:+.4} kg", mass_kg - min_m),
+                detail: format!("Material: {}", doc.material.name()),
+            });
         }
-        checks.push(VerificationCheckResult {
-            category: "Mass".into(),
-            name: "Minimum Mass".into(),
-            status: if ok {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
-            },
-            actual: format!("{mass_kg:.4} kg"),
-            expected: format!(">= {min_m:.4} kg"),
-            margin: format!("{:+.4} kg", mass_kg - min_m),
-            detail: format!("Material: {}", doc.material.name()),
-        });
     }
     if let Some(max_m) = spec.max_mass_kg {
-        let ok = mass_kg <= max_m;
-        if !ok {
+        if !has_verified_material {
             hints.push(format!(
-                "Mass {mass_kg:.4} kg exceeds budget {max_m:.4} kg; consider pocketing or lighter alloy"
+                "Maximum mass budget check (<= {max_m:.4} kg) NOT_VERIFIED: material is UnassignedUnknown"
             ));
+            checks.push(VerificationCheckResult {
+                category: "Mass".into(),
+                name: "Maximum Mass Budget".into(),
+                status: CheckStatus::NotVerified,
+                actual: "UNKNOWN (unassigned material)".into(),
+                expected: format!("<= {max_m:.4} kg"),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — mass cannot be verified (no silent Steel default).".into(),
+            });
+        } else {
+            let ok = mass_kg <= max_m;
+            if !ok {
+                hints.push(format!(
+                    "Mass {mass_kg:.4} kg exceeds budget {max_m:.4} kg; consider pocketing or lighter alloy"
+                ));
+            }
+            checks.push(VerificationCheckResult {
+                category: "Mass".into(),
+                name: "Maximum Mass Budget".into(),
+                status: if ok {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                actual: format!("{mass_kg:.4} kg"),
+                expected: format!("<= {max_m:.4} kg"),
+                margin: format!("{:+.4} kg", max_m - mass_kg),
+                detail: format!("Material: {}", doc.material.name()),
+            });
         }
-        checks.push(VerificationCheckResult {
-            category: "Mass".into(),
-            name: "Maximum Mass Budget".into(),
-            status: if ok {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Fail
-            },
-            actual: format!("{mass_kg:.4} kg"),
-            expected: format!("<= {max_m:.4} kg"),
-            margin: format!("{:+.4} kg", max_m - mass_kg),
-            detail: format!("Material: {}", doc.material.name()),
-        });
     }
 
     // 5. Bounding Box Envelope Check
@@ -1806,51 +1899,69 @@ pub fn verify_part_engineering(
 
     // 10. Optional Linear-Static FEM Check
     if let Some(fem_req) = &spec.fem_static {
-        let effective_res = fem_req.grid_resolution.clamp(4, 24);
-        let res_clamped = effective_res != fem_req.grid_resolution;
-        let cfg = FemConfig {
-            material: doc.material,
-            grid_resolution: effective_res,
-            fixed_side: fem_req.fixed_side,
-            load_side: fem_req.load_side,
-            force_n: fem_req.force_n,
-            ..FemConfig::default()
-        };
-        let job_ctx = crate::job::JobContext::new();
-        match run_fem_analysis_for_document(doc, &out, &cfg, &job_ctx) {
-            Err(err) => {
-                hints.push(format!("Static FEM pre-solve binding blocked: {err}"));
-                checks.push(VerificationCheckResult {
-                    category: "FEM Static".into(),
-                    name: "Linear-Static Structural Safety Factor".into(),
-                    status: CheckStatus::Fail,
-                    actual: "binding_blocked".into(),
-                    expected: format!("SF >= {:.2} (model-bound v2)", fem_req.min_safety_factor),
-                    margin: "blocked".into(),
-                    detail: err,
-                });
-            }
-            Ok(fres) => {
-                let integrity_ok = fres.verify_integrity();
-                let num_ok = fres.verify_numerical_invariants().valid;
-                let phys_ok = !fres.physical_validity.yield_exceeded
-                    && !fres
-                        .physical_validity
-                        .large_deformation_invalidates_linear_theory
-                    && !fres.physical_validity.missing_or_invalid_assumptions;
-                let sf_ok = integrity_ok
-                    && num_ok
-                    && phys_ok
-                    && fres.converged
-                    && matches!(fres.status, FemStatus::Valid)
-                    && fres.min_safety_factor >= fem_req.min_safety_factor;
-                let disp_ok = fem_req
-                    .max_displacement_mm
-                    .map(|lim| fres.max_displacement_mm <= lim)
-                    .unwrap_or(true);
-                let ok = sf_ok && disp_ok;
-                if !ok {
-                    hints.push(format!(
+        if !has_verified_material {
+            hints.push(
+                "Static FEM NOT_VERIFIED: material is UnassignedUnknown (cannot run structural FEM with unverified Young's modulus / yield strength)"
+                    .into(),
+            );
+            checks.push(VerificationCheckResult {
+                category: "FEM Static".into(),
+                name: "Linear-Static Structural Safety Factor".into(),
+                status: CheckStatus::NotVerified,
+                actual: "NOT_VERIFIED (unassigned material)".into(),
+                expected: format!("SF >= {:.2} (verified material)", fem_req.min_safety_factor),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — static FEM skipped fail-closed (no silent Steel solve).".into(),
+            });
+        } else {
+            let effective_res = fem_req.grid_resolution.clamp(4, 24);
+            let res_clamped = effective_res != fem_req.grid_resolution;
+            let cfg = FemConfig {
+                material: doc.material,
+                grid_resolution: effective_res,
+                fixed_side: fem_req.fixed_side,
+                load_side: fem_req.load_side,
+                force_n: fem_req.force_n,
+                ..FemConfig::default()
+            };
+            let job_ctx = crate::job::JobContext::new();
+            match run_fem_analysis_for_document(doc, &out, &cfg, &job_ctx) {
+                Err(err) => {
+                    hints.push(format!("Static FEM pre-solve binding blocked: {err}"));
+                    checks.push(VerificationCheckResult {
+                        category: "FEM Static".into(),
+                        name: "Linear-Static Structural Safety Factor".into(),
+                        status: CheckStatus::Fail,
+                        actual: "binding_blocked".into(),
+                        expected: format!(
+                            "SF >= {:.2} (model-bound v2)",
+                            fem_req.min_safety_factor
+                        ),
+                        margin: "blocked".into(),
+                        detail: err,
+                    });
+                }
+                Ok(fres) => {
+                    let integrity_ok = fres.verify_integrity();
+                    let num_ok = fres.verify_numerical_invariants().valid;
+                    let phys_ok = !fres.physical_validity.yield_exceeded
+                        && !fres
+                            .physical_validity
+                            .large_deformation_invalidates_linear_theory
+                        && !fres.physical_validity.missing_or_invalid_assumptions;
+                    let sf_ok = integrity_ok
+                        && num_ok
+                        && phys_ok
+                        && fres.converged
+                        && matches!(fres.status, FemStatus::Valid)
+                        && fres.min_safety_factor >= fem_req.min_safety_factor;
+                    let disp_ok = fem_req
+                        .max_displacement_mm
+                        .map(|lim| fres.max_displacement_mm <= lim)
+                        .unwrap_or(true);
+                    let ok = sf_ok && disp_ok;
+                    if !ok {
+                        hints.push(format!(
                         "Static FEM failed criteria: status={:?}, physical_validity={:?}, integrity={}, num_eq={}, SF={:.2} (min {:.2}), disp={:.4} mm (disp/L_char={:.4})",
                         fres.status,
                         fres.physical_validity.verdict,
@@ -1861,20 +1972,20 @@ pub fn verify_part_engineering(
                         fres.max_displacement_mm,
                         fres.physical_validity.max_displacement_to_char_len_ratio
                     ));
-                }
-                let clamp_note = if res_clamped {
-                    hints.push(format!(
+                    }
+                    let clamp_note = if res_clamped {
+                        hints.push(format!(
                         "Static FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
                         fem_req.grid_resolution, effective_res
                     ));
-                    format!(
-                        ", grid_res={effective_res} (clamped from {})",
-                        fem_req.grid_resolution
-                    )
-                } else {
-                    format!(", grid_res={effective_res}")
-                };
-                checks.push(VerificationCheckResult {
+                        format!(
+                            ", grid_res={effective_res} (clamped from {})",
+                            fem_req.grid_resolution
+                        )
+                    } else {
+                        format!(", grid_res={effective_res}")
+                    };
+                    checks.push(VerificationCheckResult {
                     category: "FEM Static".into(),
                     name: "Linear-Static Structural Safety Factor".into(),
                     status: if !ok {
@@ -1913,80 +2024,97 @@ pub fn verify_part_engineering(
                         clamp_note
                     ),
                 });
+                }
             }
         }
     }
 
     // 11. Optional 3D Thermal Conduction FEM Check (Schema v3 pre-solve document-bound)
     if let Some(th_req) = &spec.fem_thermal {
-        let effective_res = th_req.grid_resolution.clamp(4, 24);
-        let res_clamped = effective_res != th_req.grid_resolution;
-        let cfg = FemConfig {
-            material: doc.material,
-            grid_resolution: effective_res,
-            fixed_side: th_req.cold_side,
-            load_side: th_req.hot_side,
-            ..FemConfig::default()
-        };
-        let th_cfg = ThermalFemConfig::from_fem_config(
-            cfg,
-            th_req.hot_temp_c,
-            th_req.cold_temp_c,
-            th_req.conductivity_w_mk,
-        );
-        let job_ctx = crate::job::JobContext::new();
-        match run_thermal_analysis_for_document(doc, &out, &th_cfg, &job_ctx) {
-            Ok(tres) => {
-                let integrity_ok = tres.verify_integrity();
-                let num_ok = tres.verify_numerical_invariants().is_ok();
-                let model_bound = tres
-                    .integrity
-                    .as_ref()
-                    .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
-                if !integrity_ok || !num_ok || !model_bound {
-                    hints.push(format!(
+        if !has_verified_material {
+            hints.push(
+                "Thermal FEM NOT_VERIFIED: material is UnassignedUnknown (explicit material assignment required)"
+                    .into(),
+            );
+            checks.push(VerificationCheckResult {
+                category: "FEM Thermal".into(),
+                name: "3D Steady-State Heat Conduction".into(),
+                status: CheckStatus::NotVerified,
+                actual: "NOT_VERIFIED (unassigned material)".into(),
+                expected: "converged steady-state thermal field with verified material".into(),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — thermal FEM skipped fail-closed (no silent Steel solve).".into(),
+            });
+        } else {
+            let effective_res = th_req.grid_resolution.clamp(4, 24);
+            let res_clamped = effective_res != th_req.grid_resolution;
+            let cfg = FemConfig {
+                material: doc.material,
+                grid_resolution: effective_res,
+                fixed_side: th_req.cold_side,
+                load_side: th_req.hot_side,
+                ..FemConfig::default()
+            };
+            let th_cfg = ThermalFemConfig::from_fem_config(
+                cfg,
+                th_req.hot_temp_c,
+                th_req.cold_temp_c,
+                th_req.conductivity_w_mk,
+            );
+            let job_ctx = crate::job::JobContext::new();
+            match run_thermal_analysis_for_document(doc, &out, &th_cfg, &job_ctx) {
+                Ok(tres) => {
+                    let integrity_ok = tres.verify_integrity();
+                    let num_ok = tres.verify_numerical_invariants().is_ok();
+                    let model_bound = tres
+                        .integrity
+                        .as_ref()
+                        .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
+                    if !integrity_ok || !num_ok || !model_bound {
+                        hints.push(format!(
                         "Thermal FEM Schema v3 integrity/binding failed (integrity={integrity_ok}, num={num_ok}, model_bound={model_bound})"
                     ));
-                }
-                let flux_ok = th_req
-                    .max_allowed_heat_flux_w_m2
-                    .map(|lim| tres.max_heat_flux_w_m2 <= lim)
-                    .unwrap_or(true);
-                if !flux_ok {
-                    hints.push(format!(
-                        "Thermal heat flux {:.1} W/m^2 exceeds limit {:.1} W/m^2",
-                        tres.max_heat_flux_w_m2,
-                        th_req.max_allowed_heat_flux_w_m2.unwrap_or(0.0)
-                    ));
-                }
-                let balance_ok = tres.energy_balance_passed
-                    && tres.balance_status != crate::fem_physics::ThermalBalanceStatus::Imbalanced;
-                let balance_warn =
-                    tres.balance_status == crate::fem_physics::ThermalBalanceStatus::Warning;
-                if !balance_ok {
-                    hints.push(format!(
+                    }
+                    let flux_ok = th_req
+                        .max_allowed_heat_flux_w_m2
+                        .map(|lim| tres.max_heat_flux_w_m2 <= lim)
+                        .unwrap_or(true);
+                    if !flux_ok {
+                        hints.push(format!(
+                            "Thermal heat flux {:.1} W/m^2 exceeds limit {:.1} W/m^2",
+                            tres.max_heat_flux_w_m2,
+                            th_req.max_allowed_heat_flux_w_m2.unwrap_or(0.0)
+                        ));
+                    }
+                    let balance_ok = tres.energy_balance_passed
+                        && tres.balance_status
+                            != crate::fem_physics::ThermalBalanceStatus::Imbalanced;
+                    let balance_warn =
+                        tres.balance_status == crate::fem_physics::ThermalBalanceStatus::Warning;
+                    if !balance_ok {
+                        hints.push(format!(
                         "Thermal FEM First-Law energy balance failed ({:.2}% > 5.0% acceptance limit)",
                         tres.heat_balance_error_rel * 100.0
                     ));
-                } else if balance_warn {
-                    hints.push(format!(
-                        "Thermal FEM energy balance warning ({:.2}% > 1.0% strict target)",
-                        tres.heat_balance_error_rel * 100.0
-                    ));
-                }
-                let clamp_note = if res_clamped {
-                    hints.push(format!(
+                    } else if balance_warn {
+                        hints.push(format!(
+                            "Thermal FEM energy balance warning ({:.2}% > 1.0% strict target)",
+                            tres.heat_balance_error_rel * 100.0
+                        ));
+                    }
+                    let clamp_note = if res_clamped {
+                        hints.push(format!(
                         "Thermal FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
                         th_req.grid_resolution, effective_res
                     ));
-                    format!(
-                        ", grid_res={effective_res} (clamped from {})",
-                        th_req.grid_resolution
-                    )
-                } else {
-                    format!(", grid_res={effective_res}")
-                };
-                checks.push(VerificationCheckResult {
+                        format!(
+                            ", grid_res={effective_res} (clamped from {})",
+                            th_req.grid_resolution
+                        )
+                    } else {
+                        format!(", grid_res={effective_res}")
+                    };
+                    checks.push(VerificationCheckResult {
                     category: "FEM Thermal".into(),
                     name: "3D Steady-State Heat Conduction".into(),
                     status: if !integrity_ok || !num_ok || !model_bound || !flux_ok || !balance_ok {
@@ -2018,68 +2146,87 @@ pub fn verify_part_engineering(
                         tres.dof_count, th_req.conductivity_w_mk
                     ),
                 });
-            }
-            Err(e) => {
-                hints.push(format!("Thermal FEM error: {e}"));
-                checks.push(VerificationCheckResult {
-                    category: "FEM Thermal".into(),
-                    name: "3D Steady-State Heat Conduction".into(),
-                    status: CheckStatus::Fail,
-                    actual: "error".into(),
-                    expected: "converged steady-state thermal field".into(),
-                    margin: "failed".into(),
-                    detail: e,
-                });
+                }
+                Err(e) => {
+                    hints.push(format!("Thermal FEM error: {e}"));
+                    checks.push(VerificationCheckResult {
+                        category: "FEM Thermal".into(),
+                        name: "3D Steady-State Heat Conduction".into(),
+                        status: CheckStatus::Fail,
+                        actual: "error".into(),
+                        expected: "converged steady-state thermal field".into(),
+                        margin: "failed".into(),
+                        detail: e,
+                    });
+                }
             }
         }
     }
 
     // 12. Optional Linear Buckling FEM Check (Schema v3 pre-solve document-bound)
     if let Some(bk_req) = &spec.fem_buckling {
-        let effective_res = bk_req.grid_resolution.clamp(4, 24);
-        let res_clamped = effective_res != bk_req.grid_resolution;
-        let cfg = FemConfig {
-            material: doc.material,
-            grid_resolution: effective_res,
-            fixed_side: bk_req.fixed_side,
-            load_side: bk_req.load_side,
-            force_n: bk_req.force_n,
-            ..FemConfig::default()
-        };
-        let bk_cfg = BucklingFemConfig::from_fem_config(cfg, bk_req.num_modes.max(1));
-        let job_ctx = crate::job::JobContext::new();
-        match run_buckling_analysis_for_document(doc, &out, &bk_cfg, &job_ctx) {
-            Ok(bres) => {
-                let integrity_ok = bres.verify_integrity();
-                let num_ok = bres.verify_numerical_invariants().is_ok();
-                let model_bound = bres
-                    .integrity
-                    .as_ref()
-                    .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
-                let ok = integrity_ok
-                    && num_ok
-                    && model_bound
-                    && bres.critical_load_factor.is_finite()
-                    && bres.critical_load_factor >= bk_req.min_critical_load_factor;
-                if !ok {
-                    hints.push(format!(
+        if !has_verified_material {
+            hints.push(
+                "Buckling FEM NOT_VERIFIED: material is UnassignedUnknown (explicit material assignment required)"
+                    .into(),
+            );
+            checks.push(VerificationCheckResult {
+                category: "FEM Buckling".into(),
+                name: "Linear Eigenvalue Buckling Safety".into(),
+                status: CheckStatus::NotVerified,
+                actual: "NOT_VERIFIED (unassigned material)".into(),
+                expected: format!(
+                    "lambda_cr >= {:.2} (verified material)",
+                    bk_req.min_critical_load_factor
+                ),
+                margin: "NOT_VERIFIED".into(),
+                detail: "Material is UnassignedUnknown — buckling FEM skipped fail-closed (no silent Steel solve).".into(),
+            });
+        } else {
+            let effective_res = bk_req.grid_resolution.clamp(4, 24);
+            let res_clamped = effective_res != bk_req.grid_resolution;
+            let cfg = FemConfig {
+                material: doc.material,
+                grid_resolution: effective_res,
+                fixed_side: bk_req.fixed_side,
+                load_side: bk_req.load_side,
+                force_n: bk_req.force_n,
+                ..FemConfig::default()
+            };
+            let bk_cfg = BucklingFemConfig::from_fem_config(cfg, bk_req.num_modes.max(1));
+            let job_ctx = crate::job::JobContext::new();
+            match run_buckling_analysis_for_document(doc, &out, &bk_cfg, &job_ctx) {
+                Ok(bres) => {
+                    let integrity_ok = bres.verify_integrity();
+                    let num_ok = bres.verify_numerical_invariants().is_ok();
+                    let model_bound = bres
+                        .integrity
+                        .as_ref()
+                        .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
+                    let ok = integrity_ok
+                        && num_ok
+                        && model_bound
+                        && bres.critical_load_factor.is_finite()
+                        && bres.critical_load_factor >= bk_req.min_critical_load_factor;
+                    if !ok {
+                        hints.push(format!(
                         "Buckling check failed: lambda_cr={:.2} (min {:.2}), integrity_v3={integrity_ok}, num={num_ok}, model_bound={model_bound}",
                         bres.critical_load_factor, bk_req.min_critical_load_factor
                     ));
-                }
-                let clamp_note = if res_clamped {
-                    hints.push(format!(
+                    }
+                    let clamp_note = if res_clamped {
+                        hints.push(format!(
                         "Buckling FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
                         bk_req.grid_resolution, effective_res
                     ));
-                    format!(
-                        ", grid_res={effective_res} (clamped from {})",
-                        bk_req.grid_resolution
-                    )
-                } else {
-                    format!(", grid_res={effective_res}")
-                };
-                checks.push(VerificationCheckResult {
+                        format!(
+                            ", grid_res={effective_res} (clamped from {})",
+                            bk_req.grid_resolution
+                        )
+                    } else {
+                        format!(", grid_res={effective_res}")
+                    };
+                    checks.push(VerificationCheckResult {
                     category: "FEM Buckling".into(),
                     name: "Linear Eigenvalue Buckling Safety".into(),
                     status: if !ok {
@@ -2105,18 +2252,19 @@ pub fn verify_part_engineering(
                         bres.pre_buckling_max_disp_mm
                     ),
                 });
-            }
-            Err(e) => {
-                hints.push(format!("Buckling FEM error: {e}"));
-                checks.push(VerificationCheckResult {
-                    category: "FEM Buckling".into(),
-                    name: "Linear Eigenvalue Buckling Safety".into(),
-                    status: CheckStatus::Fail,
-                    actual: "error".into(),
-                    expected: format!("lambda_cr >= {:.2}", bk_req.min_critical_load_factor),
-                    margin: "failed".into(),
-                    detail: e,
-                });
+                }
+                Err(e) => {
+                    hints.push(format!("Buckling FEM error: {e}"));
+                    checks.push(VerificationCheckResult {
+                        category: "FEM Buckling".into(),
+                        name: "Linear Eigenvalue Buckling Safety".into(),
+                        status: CheckStatus::Fail,
+                        actual: "error".into(),
+                        expected: format!("lambda_cr >= {:.2}", bk_req.min_critical_load_factor),
+                        margin: "failed".into(),
+                        detail: e,
+                    });
+                }
             }
         }
     }
@@ -2128,17 +2276,14 @@ pub fn verify_part_engineering(
         mp.volume_mm3,
         mp.surface_area_mm2,
         mass_kg,
+        verified_mass_kg,
         bbox_size,
         face_count,
         edge_count,
         checks,
         hints,
         Some(mesh_quality),
-        if inertia_kg_mm2.valid {
-            Some(inertia_kg_mm2)
-        } else {
-            None
-        },
+        inertia_kg_mm2_opt,
         balancing_report,
         Some(gdt_metrology),
     )
@@ -2152,6 +2297,7 @@ fn finalize_report(
     volume_mm3: f64,
     surface_area_mm2: f64,
     mass_kg: f64,
+    verified_mass_kg: Option<f64>,
     bbox_size_mm: [f64; 3],
     face_count: usize,
     edge_count: usize,
@@ -2193,6 +2339,7 @@ fn finalize_report(
         "hainbuch_version": env!("CARGO_PKG_VERSION"),
         "model_fingerprint_sha256": &fingerprint,
         "material": doc.material,
+        "material_status": doc.material_status,
         "spec": spec,
         "verdict": verdict,
         "overall_verdict": overall_verdict,
@@ -2231,6 +2378,8 @@ fn finalize_report(
         unverified_drawing_only_gdt_count: 0,
         total_manufacturing_gdt_count,
         drawing_release_allowed: overall_passed,
+        material_status: doc.material_status,
+        verified_mass_kg,
     }
 }
 
