@@ -1148,6 +1148,7 @@ impl HainbuchCadApp {
         self.workspaces.drawing.drawing_out = None;
         self.workspaces.drawing.drawing_only_datums.clear();
         self.workspaces.drawing.drawing_only_gdt.clear();
+        self.workspaces.drawing.engineering_verify_report = None;
         self.workspaces.drawing.last_freshness = None;
         self.workspaces.drawing.last_live_identity = None;
         self.workspaces.drawing.last_export_error = None;
@@ -2418,6 +2419,12 @@ impl HainbuchCadApp {
             self.status_toast = format!("FEM-Startfehler: {msg}");
             return Err(msg);
         }
+        if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+            self.workspaces.fem.last_validation_error = Some(err.clone());
+            self.status_toast = format!("FEM-Eingabefehler: {err}");
+            return Err(err);
+        }
+        self.workspaces.fem.last_validation_error = None;
         self.workspaces.fem.fem_cfg.material = self.ctrl.doc.material;
         let Some((_, captured_id)) = self.live_fem_identity() else {
             let msg = "Live-FEM-Identitaet konnte nicht berechnet werden".to_string();
@@ -2983,6 +2990,59 @@ impl HainbuchCadApp {
         }
     }
 
+    /// Runs independent engineering verification for the active part and reconciles separate
+    /// `DrawingOnly` GD&T annotations via `partition_model_vs_drawing_pmi` +
+    /// `apply_drawing_only_gdt_gate` WITHOUT ever mutating `self.ctrl.doc.pmi_gdt`.
+    pub(crate) fn run_desktop_engineering_verification(
+        &mut self,
+        verify_pmi_gdt: bool,
+    ) -> hainbuch_core::verify::EngineeringVerificationReport {
+        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+            &self.ctrl.doc,
+            &mut self.workspaces.drawing,
+        );
+        let drawing_only_count = hainbuch_core::drawing::partition_model_vs_drawing_pmi(
+            &self.ctrl.doc,
+            &self.workspaces.drawing.drawing_cfg,
+        )
+        .drawing_only_gdt_count;
+        let spec = hainbuch_core::verify::EngineeringSpec {
+            verify_pmi_gdt,
+            ..Default::default()
+        };
+        let mut report = hainbuch_core::verify::verify_part_engineering(
+            &self.ctrl.doc,
+            &spec,
+            self.ctrl.mesh_quality_preset.deflection_mm(),
+        );
+        report.apply_drawing_only_gdt_gate(
+            drawing_only_count,
+            self.workspaces.drawing.pmi_verification_scope,
+            verify_pmi_gdt,
+        );
+        if let Some(ref gdt_met) = report.gdt_metrology {
+            self.workspaces.metrology.brep_report = Some(gdt_met.clone());
+            self.workspaces.metrology.brep_mesh_rev = self.ctrl.mesh_revision;
+        }
+        let model_eval = report
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.evaluated_gdt_count);
+        let model_ann = report
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.annotated_model_pmi_count);
+        self.status_toast = format!(
+            "Engineering-Verifikation: {:?} | Modell-PMI {model_eval}/{model_ann} | Drawing-Only {} (ungeprueft {}) | drawing_release_allowed={}",
+            report.overall_verdict,
+            report.drawing_only_gdt_count,
+            report.unverified_drawing_only_gdt_count,
+            report.drawing_release_allowed
+        );
+        self.workspaces.drawing.engineering_verify_report = Some(report.clone());
+        report
+    }
+
     fn show_drawing_panel(&mut self, ctx: &egui::Context) {
         let pre_pmi_snap = self.ctrl.doc.clone();
         crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
@@ -3044,6 +3104,9 @@ impl HainbuchCadApp {
             DrawingUiAction::CancelAsyncWorker => {
                 self.bump_drawing_job_generation_and_cancel_if_active();
                 self.worker.cancel_current();
+            }
+            DrawingUiAction::RunEngineeringVerification => {
+                let _ = self.run_desktop_engineering_verification(true);
             }
             DrawingUiAction::Export {
                 format,
@@ -3435,6 +3498,7 @@ impl HainbuchCadApp {
                     live_binding.as_ref(),
                     self.workspaces.optimize.evidence_graph.as_ref(),
                     self.workspaces.optimize.release_decision.as_ref(),
+                    self.workspaces.metrology.campbell_report.as_ref(),
                     &self.selection,
                     self.worker.is_busy(),
                     self.worker.active_label(),
@@ -3461,7 +3525,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("FEM-Netzkonvergenz blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("FEM-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     match self.worker.submit_fem_convergence(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -3484,7 +3552,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Adaptive FEM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("FEM-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     match self.worker.submit_fem_adaptive_convergence(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -3506,22 +3578,34 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Modalanalyse blockiert (fehlerhafte Skizze): {reason}");
-                } else if let Some(ref solid) = self.ctrl.solid {
-                    match self.worker.submit_fem_modal(
-                        self.ctrl.doc.name.clone(),
-                        self.ctrl.mesh_revision,
-                        solid,
-                        self.ctrl.mesh.clone(),
-                        self.ctrl.mass_props,
-                        self.workspaces.fem.fem_cfg.clone(),
-                        4,
-                        Some(self.ctrl.tnp_registry.clone()),
-                    ) {
-                        Ok(()) => {
-                            self.status_toast =
-                                "Modalanalyse (4 Eigenmoden) im Hintergrund gestartet...".into();
+                } else {
+                    match self.workspaces.fem.validate_modal_inputs() {
+                        Err(err) => {
+                            self.workspaces.fem.last_validation_error = Some(err.clone());
+                            self.status_toast = format!("Modal-Eingabefehler: {err}");
                         }
-                        Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
+                        Ok(num_modes) => {
+                            self.workspaces.fem.last_validation_error = None;
+                            if let Some(ref solid) = self.ctrl.solid {
+                                match self.worker.submit_fem_modal(
+                                    self.ctrl.doc.name.clone(),
+                                    self.ctrl.mesh_revision,
+                                    solid,
+                                    self.ctrl.mesh.clone(),
+                                    self.ctrl.mass_props,
+                                    self.workspaces.fem.fem_cfg.clone(),
+                                    num_modes,
+                                    Some(self.ctrl.tnp_registry.clone()),
+                                ) {
+                                    Ok(()) => {
+                                        self.status_toast = format!(
+                                            "Modalanalyse ({num_modes} Eigenmoden) im Hintergrund gestartet..."
+                                        );
+                                    }
+                                    Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3529,7 +3613,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Thermik-FEM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(false) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("Thermik-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
                     match self.worker.submit_fem_thermal(
                         self.ctrl.doc.name.clone(),
@@ -3554,7 +3642,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Thermo-Mechanik blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(false) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("Thermo-Mechanik-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
                     let alpha = self.ctrl.doc.material.thermal_expansion_per_k();
                     match self.worker.submit_fem_thermomechanical(
@@ -3583,7 +3675,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Elastoplastizitaet blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("Elastoplastizitaet-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     let et_mpa = self.ctrl.doc.material.youngs_modulus_mpa()
                         * self.workspaces.fem.tangent_modulus_ratio;
                     match self.worker.submit_fem_elastoplastic(
@@ -3610,7 +3706,11 @@ impl HainbuchCadApp {
             FemAction::RunNlgeom => {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast = format!("NLGEOM blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("NLGEOM-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     match self.worker.submit_fem_nlgeom(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -3633,7 +3733,11 @@ impl HainbuchCadApp {
                 if let Some(reason) = self.active_invalid_sketch_gate_reason() {
                     self.status_toast =
                         format!("Beulanalyse blockiert (fehlerhafte Skizze): {reason}");
+                } else if let Err(err) = self.workspaces.fem.validate_fem_inputs(true) {
+                    self.workspaces.fem.last_validation_error = Some(err.clone());
+                    self.status_toast = format!("Beulanalyse-Eingabefehler: {err}");
                 } else if let Some(ref solid) = self.ctrl.solid {
+                    self.workspaces.fem.last_validation_error = None;
                     match self.worker.submit_fem_buckling(
                         self.ctrl.doc.name.clone(),
                         self.ctrl.mesh_revision,
@@ -4999,7 +5103,7 @@ impl HainbuchCadApp {
             )
         };
 
-        if let Some(ref plan) = self.workspaces.optimize.tolerance_plan {
+        if let Some(plan) = self.workspaces.optimize.tolerance_plan.clone() {
             let plan_matches_doc = plan.part_name == self.ctrl.doc.name;
             let plan_matches_id = self
                 .workspaces
@@ -5024,26 +5128,61 @@ impl HainbuchCadApp {
                     "Dokument, Toleranzen oder Lastfall geaendert".into()
                 };
                 self.workspaces.optimize.tolerance_plan_stale_reason = Some(detail);
+            } else if let Some(scan) = self.workspaces.calculix_lab.scan_report.clone() {
+                let live_build = self.build_live_rebuild_output();
+                let policy = hainbuch_core::optimizer::ToleranceOptimizationPolicy::default();
+                match hainbuch_core::optimizer::verify_tolerance_optimization_plan_with_build(
+                    &plan,
+                    &self.ctrl.doc,
+                    &live_build,
+                    &scan,
+                    &policy,
+                ) {
+                    Ok(()) => {
+                        self.workspaces.optimize.tolerance_plan_stale_reason = None;
+                    }
+                    Err(errs) => {
+                        self.workspaces.optimize.tolerance_plan_stale_reason =
+                            Some(errs.join(" | "));
+                    }
+                }
             } else {
                 self.workspaces.optimize.tolerance_plan_stale_reason = None;
             }
         }
     }
 
+    fn plan_tolerance_optimizations_for_active_doc(
+        &mut self,
+        scan: &hainbuch_core::tolerance_scan::ToleranceScanReport,
+    ) -> hainbuch_core::optimizer::ToleranceOptimizationPlan {
+        let live_build = self.build_live_rebuild_output();
+        let policy = hainbuch_core::optimizer::ToleranceOptimizationPolicy::default();
+        hainbuch_core::optimizer::plan_tolerance_optimizations_with_build(
+            &self.ctrl.doc,
+            &live_build,
+            scan,
+            &policy,
+        )
+    }
+
     fn run_fresh_tolerance_scan_for_active_doc(
         &mut self,
     ) -> hainbuch_core::tolerance_scan::ToleranceScanReport {
+        let live_build = self.build_live_rebuild_output();
         let has_asm = !self.workspaces.assembly.assembly.components.is_empty();
         if has_asm {
             let asm_out = self.workspaces.assembly.assembly_out();
-            self.workspaces.calculix_lab.run_tolerance_scan(
+            self.workspaces.calculix_lab.run_tolerance_scan_with_build(
                 &self.ctrl.doc,
+                Some(&live_build),
                 self.ctrl.solid.as_ref(),
                 Some((&self.workspaces.assembly.assembly, asm_out)),
             )
         } else {
-            self.workspaces.calculix_lab.run_tolerance_scan(
+            self.workspaces.calculix_lab.run_tolerance_scan_with_build(
                 &self.ctrl.doc,
+                Some(&live_build),
                 self.ctrl.solid.as_ref(),
                 None,
             )
@@ -5189,10 +5328,7 @@ impl HainbuchCadApp {
             OptimizeAction::PreviewTolerancePlan => {
                 match self.resolve_fresh_tolerance_scan(true, false) {
                     Ok(scan) => {
-                        let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
-                            &self.ctrl.doc,
-                            &scan,
-                        );
+                        let plan = self.plan_tolerance_optimizations_for_active_doc(&scan);
                         let proposed_n = plan.proposed_changes.len();
                         let unbound_n = plan.recommendations_without_target.len();
                         let blocked_n = plan.blocked_ambiguous_items.len();
@@ -5212,8 +5348,7 @@ impl HainbuchCadApp {
             }
             OptimizeAction::RunFreshScanAndPreviewTolerancePlan => {
                 let scan = self.run_fresh_tolerance_scan_for_active_doc();
-                let plan =
-                    hainbuch_core::optimizer::plan_tolerance_optimizations(&self.ctrl.doc, &scan);
+                let plan = self.plan_tolerance_optimizations_for_active_doc(&scan);
                 let proposed_n = plan.proposed_changes.len();
                 let unbound_n = plan.recommendations_without_target.len();
                 let blocked_n = plan.blocked_ambiguous_items.len();
@@ -5258,6 +5393,12 @@ impl HainbuchCadApp {
                                 && pid.combined_identity_sha256 == sid.combined_identity_sha256
                         })
                     });
+                let Some(staged_plan) = self.workspaces.optimize.tolerance_plan.clone() else {
+                    let msg = "Kein aktueller gepruefter Toleranz-Vorschlag vorhanden - bitte zuerst 'Vorschlag pruefen (Dry-Run)' ausfuehren.".to_string();
+                    self.workspaces.optimize.last_error = Some(msg.clone());
+                    self.status_toast = msg;
+                    return;
+                };
                 if !plan_matches_scan {
                     let msg = "Kein aktueller gepruefter Toleranz-Vorschlag fuer diesen Scan vorhanden - bitte zuerst 'Vorschlag pruefen (Dry-Run)' ausfuehren.".to_string();
                     self.workspaces.optimize.last_error = Some(msg.clone());
@@ -5266,19 +5407,51 @@ impl HainbuchCadApp {
                 }
                 let pre_snap = self.ctrl.doc.clone();
                 let cfg = self.workspaces.optimize.balance_cfg.clone();
-                match hainbuch_core::optimizer::apply_tolerance_optimizations_confirmed(
+                let policy = hainbuch_core::optimizer::ToleranceOptimizationPolicy::default();
+                let expected_fp = staged_plan.plan_fingerprint_sha256.clone();
+                match hainbuch_core::optimizer::apply_tolerance_optimization_plan_confirmed(
                     &mut self.ctrl.doc,
                     &scan,
+                    &staged_plan,
+                    &expected_fp,
                     &confirmed_spec_ids,
+                    &policy,
                     cfg.rpm,
                     cfg.axis,
                     cfg.target_grade,
                 ) {
                     Ok(res) => self.finish_optimize_mutation(pre_snap, res),
                     Err(e) => {
+                        let err_msg = e.to_string();
                         self.ctrl.doc = pre_snap;
-                        self.workspaces.optimize.last_error = Some(e.to_string());
-                        self.status_toast = format!("Toleranz-Optimierung Fehler: {e}");
+                        let snap_opt =
+                            self.workspaces
+                                .optimize
+                                .current_snapshot
+                                .clone()
+                                .or_else(|| {
+                                    hainbuch_core::optimizer::capture_engineering_snapshot(
+                                        &self.ctrl.doc,
+                                        cfg.rpm,
+                                        cfg.axis,
+                                        cfg.target_grade,
+                                    )
+                                    .ok()
+                                });
+                        if let Some(snap) = snap_opt {
+                            self.workspaces.optimize.last_result =
+                                Some(hainbuch_core::optimizer::OptimizationActionResult {
+                                    action_name: "Toleranz-Optimierung (Plan-geprueft)".into(),
+                                    applied: false,
+                                    feature_id_added: None,
+                                    summary_de: err_msg.clone(),
+                                    details_de: vec![err_msg.clone()],
+                                    before: snap.clone(),
+                                    after: snap,
+                                });
+                        }
+                        self.workspaces.optimize.last_error = Some(err_msg.clone());
+                        self.status_toast = format!("Toleranz-Optimierung Fehler: {err_msg}");
                     }
                 }
             }
@@ -12773,6 +12946,13 @@ impl eframe::App for HainbuchCadApp {
                     .iter()
                     .find(|d| d.label.eq_ignore_ascii_case("A"))
                     .and_then(|d| d.face_id);
+                let drawing_only_gdt_count =
+                    hainbuch_core::drawing::partition_model_vs_drawing_pmi(
+                        &self.ctrl.doc,
+                        &self.workspaces.drawing.drawing_cfg,
+                    )
+                    .drawing_only_gdt_count;
+                let pmi_scope = self.workspaces.drawing.pmi_verification_scope;
                 let mut met_act = MetrologyAction::None;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -12781,6 +12961,9 @@ impl eframe::App for HainbuchCadApp {
                             ui,
                             &self.ctrl,
                             datum_a_hint,
+                            self.workspaces.fem.modal_out.as_ref(),
+                            drawing_only_gdt_count,
+                            pmi_scope,
                             self.show_mesh_wireframe,
                             &mut self.status_toast,
                         );
@@ -12859,10 +13042,7 @@ impl eframe::App for HainbuchCadApp {
                         self.sync_tolerance_scan_freshness();
                         match self.resolve_fresh_tolerance_scan(false, false) {
                             Ok(scan) => {
-                                let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
-                                    &self.ctrl.doc,
-                                    &scan,
-                                );
+                                let plan = self.plan_tolerance_optimizations_for_active_doc(&scan);
                                 self.workspaces
                                     .optimize
                                     .install_tolerance_plan(plan, scan.scan_identity.clone());
@@ -13213,6 +13393,7 @@ mod tests {
             elapsed_ms: 12.0,
             warnings: Vec::new(),
             integrity: None,
+            ..Default::default()
         };
         fem_ws.apply_modal_result(modal_res);
         assert!(fem_ws.show_modal_in_3d);
@@ -13289,6 +13470,7 @@ mod tests {
             elapsed_ms: 5.0,
             warnings: Vec::new(),
             integrity: None,
+            ..Default::default()
         };
         app.workspaces.fem.apply_modal_result(modal_res);
         assert!(app.workspaces.fem.show_3d_heatmap);
@@ -14292,11 +14474,20 @@ mod tests {
                 );
                 egui::CentralPanel::default().show(ctx, |ui| match mode {
                     CenterMode::Metrology => {
+                        let drawing_only_gdt_count =
+                            hainbuch_core::drawing::partition_model_vs_drawing_pmi(
+                                &app.ctrl.doc,
+                                &app.workspaces.drawing.drawing_cfg,
+                            )
+                            .drawing_only_gdt_count;
                         let _ = crate::workspaces::metrology::ui_metrology_lab(
                             &mut app.workspaces.metrology,
                             ui,
                             &app.ctrl,
                             None,
+                            app.workspaces.fem.modal_out.as_ref(),
+                            drawing_only_gdt_count,
+                            app.workspaces.drawing.pmi_verification_scope,
                             app.show_mesh_wireframe,
                             &mut app.status_toast,
                         );
@@ -14337,13 +14528,71 @@ mod tests {
             });
         }
 
-        // 2. Closed-loop Optimize: RefreshSnapshot -> ApplyTolerances -> Material change -> UndoLast
+        // 2. Closed-loop Optimize: RefreshSnapshot -> Read-Only Preview + Explicit Confirmed Apply -> Material change -> UndoLast
         app.handle_optimize_action(&ctx, OptimizeAction::RefreshSnapshot);
         assert!(app.workspaces.optimize.current_snapshot.is_some());
 
+        // Legacy RunApplyTolerances is strictly read-only fail-closed (0 mutation, 0 Undo!)
         let pmi_before = app.ctrl.doc.pmi_gdt.len();
         app.handle_optimize_action(&ctx, OptimizeAction::RunApplyTolerances);
-        assert!(app.ctrl.doc.pmi_gdt.len() > pmi_before);
+        assert_eq!(app.ctrl.doc.pmi_gdt.len(), pmi_before);
+        assert!(!app.ctrl.undo.can_undo());
+        assert!(app
+            .workspaces
+            .optimize
+            .last_result
+            .as_ref()
+            .is_some_and(|r| !r.applied));
+
+        // Explicit bound PMI tolerance -> Read-Only Preview (0 mutation) -> Confirmed Plan Apply (1 Undo)
+        let planar_face = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar)
+            .cloned()
+            .expect("planar face");
+        let planar_tnp = app
+            .ctrl
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_face.id)
+            .cloned();
+        let feat_id = app.ctrl.doc.features.first().map(|f| f.id);
+        let pocket_gdt_idx = app.ctrl.doc.bind_pmi_gdt_tolerance(
+            "spec:v19_nonfunc_pocket",
+            Some("case:v19_smoke".into()),
+            "Freistich-Tasche",
+            hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+            hainbuch_core::drawing::GdtSymbol::ProfileSurface,
+            0.010,
+            "A",
+            Some(0.020),
+            feat_id,
+            Some(planar_face.id),
+            planar_tnp,
+            Some(hainbuch_core::FaceSignature::from(&planar_face)),
+            "Bound non-functional pocket tolerance for explicit confirmed apply",
+        );
+        app.sync_pmi_from_part_to_drawing();
+        app.workspaces.calculix_lab.clear_results();
+        app.handle_optimize_action(&ctx, OptimizeAction::PreviewTolerancePlan);
+        assert!(!app.ctrl.undo.can_undo());
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan
+            .as_ref()
+            .is_some_and(|p| p.read_only_preview && !p.plan_fingerprint_sha256.is_empty()));
+        app.handle_optimize_action(
+            &ctx,
+            OptimizeAction::ConfirmApplyTolerances(vec!["spec:v19_nonfunc_pocket".into()]),
+        );
+        assert!(
+            (app.ctrl.doc.pmi_gdt[pocket_gdt_idx].tolerance_mm - 0.020).abs() < 1e-9,
+            "Confirmed plan apply must update bound non-functional PMI GD&T tolerance 0.010 -> 0.020 mm"
+        );
         assert_eq!(app.dimxpert.annotations.len(), app.ctrl.doc.pmi_gdt.len());
         assert!(app.ctrl.undo.can_undo());
 
@@ -28038,10 +28287,7 @@ So
                         app.sync_tolerance_scan_freshness();
                         match app.resolve_fresh_tolerance_scan(false, false) {
                             Ok(scan) => {
-                                let plan = hainbuch_core::optimizer::plan_tolerance_optimizations(
-                                    &app.ctrl.doc,
-                                    &scan,
-                                );
+                                let plan = app.plan_tolerance_optimizations_for_active_doc(&scan);
                                 app.workspaces
                                     .optimize
                                     .install_tolerance_plan(plan, scan.scan_identity.clone());
@@ -28172,7 +28418,7 @@ So
             0.010,
             Some(0.020),
             Some("H7".into()),
-            Some(8),
+            Some(4),
             Some(cyl_face.id),
             cyl_tnp.clone(),
             cyl_sig.clone(),
@@ -28204,7 +28450,7 @@ So
             0.020,
             Some(0.045),
             Some("H8".into()),
-            Some(8),
+            Some(4),
             Some(cyl_face.id),
             cyl_tnp,
             cyl_sig,
@@ -28550,7 +28796,7 @@ So
             0.010,
             Some(0.020),
             Some("H7".into()),
-            Some(8),
+            Some(4),
             Some(cyl_face.id),
             cyl_tnp,
             Some(FaceSignature::from(cyl_face)),
@@ -29379,6 +29625,12 @@ So
                         .iter()
                         .find(|d| d.label.eq_ignore_ascii_case("A"))
                         .and_then(|d| d.face_id);
+                    let drawing_only_gdt_count =
+                        hainbuch_core::drawing::partition_model_vs_drawing_pmi(
+                            &app.ctrl.doc,
+                            &app.workspaces.drawing.drawing_cfg,
+                        )
+                        .drawing_only_gdt_count;
                     egui::CentralPanel::default().show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             let _ = crate::workspaces::metrology::ui_metrology_lab(
@@ -29386,6 +29638,9 @@ So
                                 ui,
                                 &app.ctrl,
                                 datum_a_hint,
+                                app.workspaces.fem.modal_out.as_ref(),
+                                drawing_only_gdt_count,
+                                app.workspaces.drawing.pmi_verification_scope,
                                 app.show_mesh_wireframe,
                                 &mut app.status_toast,
                             );
@@ -30551,6 +30806,900 @@ So
 
         eprintln!(
             "[c19b2-p7] opposed_21mm(auth=1 M12, rings=56, holes=2, step_THREAD=1) | smooth_10.5mm(auth=0, hints=2, rings=0, svg/pdf/dxf/step_M12x1.5=0)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // =========================================================================
+    // Cycle 19B3 (`v19.25.3`-candidate — Optimizer, Physics & Verdict Integrity):
+    // Purely manual Desktop UI & E2E tests (ZERO AI / MCP dependency, ZERO
+    // `std::env::set_var`/`remove_var`, real multi-frame `egui` clicks & Undo/Redo):
+    //   1. `c19b3_desktop_optimizer_readonly_plan_confirm_undo_and_invalid_face_id_e2e`
+    //   2. `c19b3_desktop_fem_physical_validity_modal_campbell_verdict_and_dfm_e2e`
+    //   3. `c19b3_desktop_drawing_only_pmi_5_vs_4_scope_and_draft_export_e2e`
+    // =========================================================================
+
+    #[test]
+    fn c19b3_desktop_optimizer_readonly_plan_confirm_undo_and_invalid_face_id_e2e() {
+        use crate::ui::theme::{CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::calculix_lab::CalculixSubTab;
+        use hainbuch_core::drawing::GdtSymbol;
+        use hainbuch_core::optimizer::{
+            DEFAULT_TOLERANCE_OPTIMIZATION_POLICY_NAME, DEFAULT_TOLERANCE_UNIT_SYSTEM,
+        };
+        use hainbuch_core::tolerance_scan::{
+            CalculixProbeTier, ToleranceBindingTarget, ToleranceCategory, ToleranceParameterSpec,
+            ToleranceSpecProvenance, ToleranceTargetValidationStatus,
+        };
+        use hainbuch_core::FaceSignature;
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+
+        // 1. Invalid Face-ID (`face_id = 999999` on live 25-face DN110 part) MUST NEVER render green/bound!
+        let mut app_inv =
+            HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let live_faces_n = app_inv.ctrl.mesh.faces.len();
+        assert!(
+            (10..999_999).contains(&live_faces_n),
+            "DN110 must have finite live faces, got {live_faces_n}"
+        );
+        app_inv.workspaces.calculix_lab.tol_specs = vec![ToleranceParameterSpec {
+            name: "Phantom Face-ID 999999 Pocket".into(),
+            category: ToleranceCategory::NonFunctionalPocket,
+            unit: "mm".into(),
+            current_tol: 0.010,
+            candidate_wider_tol: 0.025,
+            spec_id: Some("spec:invalid_face_999999".into()),
+            provenance: ToleranceSpecProvenance::BoundPmiGdt,
+            binding_target: Some(ToleranceBindingTarget {
+                spec_id: Some("spec:invalid_face_999999".into()),
+                part_id: Some(app_inv.ctrl.doc.name.clone()),
+                face_id: Some(999_999),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        app_inv
+            .workspaces
+            .calculix_lab
+            .tol_specs_manually_overridden = true;
+        app_inv.center_mode = CenterMode::CalculixLab;
+        app_inv.workspaces.calculix_lab.active_tab = CalculixSubTab::ToleranceScan360;
+        let out_inv = c19b_click_text(&ctx, &mut app_inv, "360-Grad Toleranz-Scan starten", 0);
+        let rep_inv = app_inv
+            .workspaces
+            .calculix_lab
+            .scan_report
+            .as_ref()
+            .expect("invalid face scan report");
+        assert!(
+            !rep_inv.all_tolerances_bound,
+            "face_id=999999 MUST NOT report all_tolerances_bound=true"
+        );
+        assert!(
+            rep_inv
+                .target_binding_reports
+                .iter()
+                .any(|r| r.status == ToleranceTargetValidationStatus::InvalidFaceId),
+            "target_binding_reports must classify face_id=999999 as InvalidFaceId: {:?}",
+            rep_inv.target_binding_reports
+        );
+        let inv_texts = c18_all_texts(&out_inv);
+        assert!(
+            inv_texts.iter().any(|t| t.contains("InvalidFaceId")),
+            "CalculiX Lab UI must display InvalidFaceId badge: {inv_texts:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_inv, "InvalidFaceId"),
+            Some(HAINBUCH_RED),
+            "InvalidFaceId badge MUST render RED (never green!)"
+        );
+        assert!(
+            !inv_texts.iter().any(|t| t.contains("BoundVerified")),
+            "Invalid face scan must not show green BoundVerified banner"
+        );
+
+        // 2. Honest External CCX Execution Probe: fake banner-only `ccx` ("This is Version 2.20",
+        //    exit 201 on `-v`, failing on solve) MUST NEVER show green or runnable!
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hainbuch_c19b3_ccx_fake_probe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create fake ccx dir");
+        let fake_ccx = tmp_dir.join("ccx_fake_banner_220.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_ccx,
+                "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then\n  echo \"This is Version 2.20\"\n  exit 201\nfi\necho \"*ERROR: fake banner-only ccx cannot solve\" >&2\nexit 1\n",
+            )
+            .expect("write fake ccx");
+            std::fs::set_permissions(&fake_ccx, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ccx");
+        }
+
+        app_inv.workspaces.calculix_lab.active_tab = CalculixSubTab::CalculixSolver;
+        app_inv
+            .workspaces
+            .calculix_lab
+            .set_test_ccx_probe_override(Some((fake_ccx.clone(), Duration::from_secs(3))));
+        let _ = c19b_run_workspace_frame(&ctx, &mut app_inv, c19b_raw_input_tall());
+        let _ = app_inv
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(10));
+        let out_banner_only = c19b_run_workspace_frame(&ctx, &mut app_inv, c19b_raw_input_tall());
+        let banner_texts = c18_all_texts(&out_banner_only);
+        assert_eq!(
+            c19b_text_color_matching(&out_banner_only, "Lauffaehig & versionskompatibel"),
+            Some(CAD_BLUE),
+            "Banner-only fake ccx must stay BLUE/unverified before execution probe (never green!)"
+        );
+        assert!(
+            !banner_texts
+                .iter()
+                .any(|t| t.contains("Live mit CalculiX (ccx) rechnen")),
+            "Banner-only fake ccx MUST NOT unlock Live CalculiX Solve button!"
+        );
+
+        // Explicit Refresh Execution Probe click -> ExecutionProbeFailed (RED, NEVER green/runnable!)
+        let _ = c19b_click_text(&ctx, &mut app_inv, "CCX-Ausfuehrung neu pruefen", 0);
+        let fake_exec = app_inv
+            .workspaces
+            .calculix_lab
+            .wait_ccx_exec_probe_settled(Duration::from_secs(15))
+            .expect("fake ccx execution probe report");
+        assert_eq!(fake_exec.tier, CalculixProbeTier::ExecutionProbeFailed);
+        assert!(fake_exec.version_banner_compatible);
+        assert!(!fake_exec.execution_verified);
+        assert!(!fake_exec.installed_and_verified);
+        assert!(!fake_exec.is_runnable());
+        let out_fake_fail = c19b_run_workspace_frame(&ctx, &mut app_inv, c19b_raw_input_tall());
+        let fake_fail_texts = c18_all_texts(&out_fake_fail);
+        assert_eq!(
+            c19b_text_color_matching(&out_fake_fail, "ExecutionProbeFailed"),
+            Some(HAINBUCH_RED),
+            "Fake banner-only ccx after execution probe MUST render RED ExecutionProbeFailed!"
+        );
+        assert!(
+            !fake_fail_texts
+                .iter()
+                .any(|t| t.contains("Live mit CalculiX (ccx) rechnen")),
+            "Fake ccx after ExecutionProbeFailed MUST keep Live Solve disabled!"
+        );
+
+        // Real host CalculiX Refresh Execution Probe -> VerifiedMinimalExecution (GREEN!)
+        app_inv
+            .workspaces
+            .calculix_lab
+            .set_test_ccx_probe_override(None);
+        let _ = app_inv
+            .workspaces
+            .calculix_lab
+            .wait_ccx_probe_settled(Duration::from_secs(10));
+        let _ = c19b_click_text(&ctx, &mut app_inv, "CCX-Ausfuehrung neu pruefen", 0);
+        let real_exec = app_inv
+            .workspaces
+            .calculix_lab
+            .wait_ccx_exec_probe_settled(Duration::from_secs(20))
+            .expect("real host ccx execution probe report");
+        assert_eq!(
+            real_exec.tier,
+            CalculixProbeTier::VerifiedMinimalExecution,
+            "Real host ccx must reach VerifiedMinimalExecution, got {real_exec:?}"
+        );
+        assert!(real_exec.is_execution_verified());
+        assert!(real_exec.is_runnable());
+        let out_real_ok = c19b_run_workspace_frame(&ctx, &mut app_inv, c19b_raw_input_tall());
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_real_ok,
+                "CalculiX (ccx): Minimaler Solve-Test verifiziert"
+            ),
+            Some(CAD_GREEN),
+            "Verified real host ccx must render GREEN!"
+        );
+        assert!(
+            c18_all_texts(&out_real_ok)
+                .iter()
+                .any(|t| t.contains("Live mit CalculiX (ccx) rechnen")),
+            "Verified real host ccx must unlock Live Solve button!"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 3. Read-Only Plan Preview, Immutable Fingerprint, Stale Rejection, Explicit Confirm & Undo/Redo
+        let mut doc = c19b_make_parametric_chuck_ring("Spannring_C19B3_Opt");
+        let build0 = doc.rebuild(0.25);
+        let planar_faces: Vec<_> = build0
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_planar)
+            .take(2)
+            .cloned()
+            .collect();
+        assert!(planar_faces.len() >= 2, "need >= 2 planar faces");
+        let p0_tnp = build0
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_faces[0].id)
+            .cloned();
+        let p1_tnp = build0
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_faces[1].id)
+            .cloned();
+
+        let pocket_idx = doc.bind_pmi_gdt_tolerance(
+            "spec:c19b3_nonfunc_pocket",
+            Some("case:c19b3_opt".into()),
+            "Freistich-Tasche (unkritisch)",
+            ToleranceCategory::NonFunctionalPocket,
+            GdtSymbol::ProfileSurface,
+            0.010,
+            "",
+            Some(0.020),
+            Some(2),
+            Some(planar_faces[0].id),
+            p0_tnp.clone(),
+            Some(FaceSignature::from(&planar_faces[0])),
+            "Bound non-functional pocket 0.010 -> 0.020 mm",
+        );
+        let endstop_idx = doc.bind_pmi_gdt_tolerance(
+            "spec:c19b3_endstop_func",
+            Some("case:c19b3_opt".into()),
+            "Plananschlag Ebenheit (funktional)",
+            ToleranceCategory::EndstopFlatness,
+            GdtSymbol::Flatness,
+            0.005,
+            "",
+            Some(0.015),
+            Some(2),
+            Some(planar_faces[1].id),
+            p1_tnp,
+            Some(FaceSignature::from(&planar_faces[1])),
+            "Functional endstop flatness negative control",
+        );
+        let unsafe_idx = doc.bind_pmi_gdt_tolerance(
+            "spec:c19b3_unsafe_500",
+            Some("case:c19b3_opt".into()),
+            "Uebergrosse Taschen-Aufweitung 0.50 mm",
+            ToleranceCategory::NonFunctionalPocket,
+            GdtSymbol::ProfileSurface,
+            0.050,
+            "",
+            Some(0.500),
+            Some(2),
+            Some(planar_faces[0].id),
+            p0_tnp,
+            Some(FaceSignature::from(&planar_faces[0])),
+            "Policy-violating 0.50 mm loosening candidate",
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        let doc_before = serde_json::to_string(&app.ctrl.doc).expect("doc json before");
+
+        // Legacy RunApplyTolerances stays strictly read-only (0 mutation, 0 Undo!)
+        app.handle_optimize_action(&ctx, OptimizeAction::RunApplyTolerances);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_before
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(!app.ctrl.undo.can_undo());
+
+        // Real UI click: Scan -> Open Optimizer Read-Only Plan Preview
+        app.center_mode = CenterMode::CalculixLab;
+        app.workspaces.calculix_lab.active_tab = CalculixSubTab::ToleranceScan360;
+        let _ = c19b_click_text(&ctx, &mut app, "360-Grad Toleranz-Scan starten", 0);
+        let out_plan = c19b_click_text(
+            &ctx,
+            &mut app,
+            "GRUEN/UEBERBESTIMMT im Optimierer pruefen ->",
+            0,
+        );
+        assert_eq!(app.center_mode, CenterMode::Optimize);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_before
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan_confirmed_ids
+            .is_empty());
+
+        let plan0 = app
+            .workspaces
+            .optimize
+            .tolerance_plan
+            .clone()
+            .expect("staged read-only plan");
+        assert!(plan0.read_only_preview);
+        assert!(!plan0.plan_id.is_empty());
+        assert_eq!(plan0.plan_fingerprint_sha256.len(), 64);
+        assert_eq!(
+            plan0.policy_name,
+            DEFAULT_TOLERANCE_OPTIMIZATION_POLICY_NAME
+        );
+        assert_eq!(plan0.unit_system, DEFAULT_TOLERANCE_UNIT_SYSTEM);
+        assert!(plan0
+            .proposed_changes
+            .iter()
+            .any(|c| c.spec_id == "spec:c19b3_nonfunc_pocket"));
+        assert!(
+            !plan0
+                .proposed_changes
+                .iter()
+                .any(|c| c.spec_id == "spec:c19b3_endstop_func"),
+            "Functional EndstopFlatness MUST NOT appear in proposed_changes!"
+        );
+        assert!(
+            !plan0
+                .proposed_changes
+                .iter()
+                .any(|c| c.spec_id == "spec:c19b3_unsafe_500"),
+            "Policy-violating 0.50 mm candidate MUST NOT appear in proposed_changes!"
+        );
+
+        let plan_texts = c18_all_texts(&out_plan);
+        assert!(
+            plan_texts
+                .iter()
+                .any(|t| t.contains("[READ-ONLY VORSCHAU | 0 Mutation]")),
+            "Plan preview UI must display read-only badge: {plan_texts:?}"
+        );
+        assert!(
+            plan_texts.iter().any(|t| t.contains(&plan0.plan_id)
+                && t.contains(&plan0.plan_fingerprint_sha256[..16])
+                && t.contains(DEFAULT_TOLERANCE_OPTIMIZATION_POLICY_NAME)),
+            "Plan preview UI must display plan_id, plan_fingerprint_sha256 & policy_name: {plan_texts:?}"
+        );
+
+        // Empty selection confirm -> fail closed, 0 mutation, 0 Undo!
+        let _ = c19b_click_text(&ctx, &mut app, "Bestaetigte Aenderungen uebernehmen (0)", 0);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+            doc_before
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert!(app
+            .workspaces
+            .optimize
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("EMPTY_CONFIRMATION")));
+
+        // Model parameter mutation while plan is staged -> Frame-0 STALE + fail-closed rejection!
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Ring_H".into(),
+            new_expr: "24".into(),
+        }));
+        let undo_after_param = app.ctrl.undo_labels.len();
+        let doc_after_param = serde_json::to_string(&app.ctrl.doc).expect("doc after param");
+        let out_stale_plan = c19b_run_workspace_frame(&ctx, &mut app, c19b_raw_input_tall());
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan_stale_reason
+            .is_some());
+        assert!(
+            c18_all_texts(&out_stale_plan)
+                .iter()
+                .any(|t| t.contains("PLAN VERALTET / STALE")),
+            "Stale plan banner must appear immediately after parameter edit"
+        );
+        app.handle_optimize_action(
+            &ctx,
+            OptimizeAction::ConfirmApplyTolerances(vec!["spec:c19b3_nonfunc_pocket".into()]),
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), undo_after_param);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc unchanged"),
+            doc_after_param
+        );
+
+        // Fresh rescan + explicit per-spec toggle + confirmed apply -> atomic 1 Undo + Redo!
+        let _ = c19b_click_text(
+            &ctx,
+            &mut app,
+            "Frischen Scan & Vorschlag pruefen (Dry-Run)",
+            0,
+        );
+        assert!(app
+            .workspaces
+            .optimize
+            .tolerance_plan_stale_reason
+            .is_none());
+        let _ = c19b_click_text(&ctx, &mut app, "spec:c19b3_nonfunc_pocket", 0);
+        let _ = c19b_click_text(&ctx, &mut app, "Bestaetigte Aenderungen uebernehmen (1)", 0);
+        assert_eq!(app.ctrl.undo_labels.len(), undo_after_param + 1);
+        assert!((app.ctrl.doc.pmi_gdt[pocket_idx].tolerance_mm - 0.020).abs() < 1e-9);
+        assert!((app.ctrl.doc.pmi_gdt[endstop_idx].tolerance_mm - 0.005).abs() < 1e-9);
+        assert!((app.ctrl.doc.pmi_gdt[unsafe_idx].tolerance_mm - 0.050).abs() < 1e-9);
+
+        // Undo / Redo roundtrip
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.doc.pmi_gdt[pocket_idx].tolerance_mm - 0.010).abs() < 1e-9);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.doc.pmi_gdt[pocket_idx].tolerance_mm - 0.020).abs() < 1e-9);
+
+        eprintln!(
+            "[c19b3-t1] invalid_face_999999=RED | fake_ccx=ExecutionProbeFailed(RED) | real_ccx=VerifiedMinimalExecution(GREEN) | plan_id={} fp={} | confirm+undo+redo=OK",
+            plan0.plan_id,
+            &plan0.plan_fingerprint_sha256[..12]
+        );
+    }
+
+    #[test]
+    fn c19b3_desktop_fem_physical_validity_modal_campbell_verdict_and_dfm_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::metrology::MetrologySubTab;
+        use hainbuch_core::fem::{
+            run_fem_analysis_on_snapshot, run_modal_analysis_on_snapshot, BoundarySide, FemConfig,
+            FemMesherKind, FemPhysicalValidityVerdict, FemStatus, ModalConvergenceStatus,
+            ModalFemConfig,
+        };
+        use hainbuch_core::rotordynamics::CampbellPhysicalValidityVerdict;
+        use hainbuch_core::verify::OverallEngineeringVerdict;
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        app.center_mode = CenterMode::Fem;
+
+        // 1. Strict FEM / Modal Input Validation (zero silent clamping/fallback!)
+        app.workspaces.fem.fem_cfg.grid_resolution = 1;
+        let out_bad_grid = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert!(app.submit_async_fem_analysis().is_err());
+        assert_eq!(
+            c19b_text_color_matching(&out_bad_grid, "UNGUELTIGE FEM/MODAL-EINGABE"),
+            Some(HAINBUCH_RED)
+        );
+
+        app.workspaces.fem.fem_cfg.grid_resolution = 4;
+        app.workspaces.fem.modal_num_modes = 0;
+        let out_bad_modes = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert!(app.workspaces.fem.validate_modal_inputs().is_err());
+        assert_eq!(
+            c19b_text_color_matching(&out_bad_modes, "UNGUELTIGE FEM/MODAL-EINGABE"),
+            Some(HAINBUCH_RED)
+        );
+        app.workspaces.fem.modal_num_modes = 4;
+
+        app.workspaces.fem.fem_cfg.fixed_side = BoundarySide::BottomY;
+        app.workspaces.fem.fem_cfg.load_side = BoundarySide::BottomY;
+        assert!(app.workspaces.fem.validate_fem_inputs(true).is_err());
+        assert!(app.submit_async_fem_analysis().is_err());
+        app.workspaces.fem.fem_cfg.load_side = BoundarySide::TopY;
+
+        // 2. Static FEM: Separate Numerical Solver Completion vs Physical Usability
+        //    (a) Extreme -1e9 N load -> numerical_solve_converged=true, FAIL large deformation!
+        let cfg_extreme = FemConfig {
+            grid_resolution: 4,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -1_000_000_000.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = cfg_extreme.clone();
+        app.fem_job_generation = 1;
+        let (_, id_ext) = app.live_fem_identity().expect("live id extreme");
+        let snap = app.ctrl.capture_fem_snapshot().expect("fem snapshot");
+        let res_ext = run_fem_analysis_on_snapshot(
+            &snap,
+            &cfg_extreme,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("extreme static fem");
+        assert_eq!(res_ext.status, FemStatus::Valid);
+        assert!(res_ext.numerical_solve_converged);
+        assert_eq!(
+            res_ext.physical_validity.verdict,
+            FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory
+        );
+        assert_eq!(res_ext.overall_verdict, OverallEngineeringVerdict::Fail);
+        assert!(!res_ext.safety_release_allowed);
+        assert!(app.deliver_fem_analysis_result(1, Some(id_ext), cfg_extreme, res_ext));
+
+        let out_ext = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        let ext_texts = c18_all_texts(&out_ext);
+        assert_eq!(
+            c19b_text_color_matching(&out_ext, "STATIK-FEM GESAMT-VERDICT: FAIL"),
+            Some(HAINBUCH_RED),
+            "1e9 N large-deformation breakdown MUST render RED FAIL (never green!): {ext_texts:?}"
+        );
+        assert!(ext_texts
+            .iter()
+            .any(|t| t.contains("FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY")));
+        assert!(ext_texts
+            .iter()
+            .any(|t| t.contains("Numerische Solver-Konvergenz")));
+        assert_ne!(
+            c19b_text_color_matching(&out_ext, "MODELLBINDUNG AKTUELL"),
+            Some(CAD_GREEN)
+        );
+
+        //    (b) Elastic moderate load on coarse VoxelHex8 -> NOT_VERIFIED (AMBER, NEVER green!)
+        let cfg_hex8 = FemConfig {
+            grid_resolution: 4,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -5_000.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        app.workspaces.fem.fem_cfg = cfg_hex8.clone();
+        app.fem_job_generation = 2;
+        let (_, id_h8) = app.live_fem_identity().expect("live id hex8");
+        let res_h8 =
+            run_fem_analysis_on_snapshot(&snap, &cfg_hex8, &hainbuch_core::job::JobContext::new())
+                .expect("hex8 static fem");
+        assert_eq!(
+            res_h8.physical_validity.verdict,
+            FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh
+        );
+        assert_eq!(
+            res_h8.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!res_h8.safety_release_allowed);
+        assert!(app.deliver_fem_analysis_result(2, Some(id_h8), cfg_hex8, res_h8));
+        let out_h8 = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert_eq!(
+            c19b_text_color_matching(&out_h8, "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED"),
+            Some(CAD_AMBER),
+            "Unverified coarse VoxelHex8 MUST render AMBER NOT_VERIFIED (never green!)"
+        );
+
+        // 3. 3D Modal (SingleMeshUnverified) + Campbell 91,000 rpm & 1e9 rpm + Provenance & Discrepancy
+        let modal_cfg = FemConfig {
+            grid_resolution: 4,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -1000.0, 0.0],
+            material: app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let modal_res = run_modal_analysis_on_snapshot(
+            &snap,
+            &ModalFemConfig::from_fem_config(modal_cfg, 4),
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("3D modal analysis");
+        assert_eq!(
+            modal_res.convergence.status,
+            ModalConvergenceStatus::SingleMeshUnverified
+        );
+        assert!(!modal_res.release_bindable);
+        let modal_f1 = modal_res.modes[0].frequency_hz;
+        app.workspaces
+            .fem
+            .apply_modal_result_for_revision(modal_res, Some(app.ctrl.mesh_revision));
+
+        let out_modal_only = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        let modal_only_texts = c18_all_texts(&out_modal_only);
+        assert_eq!(
+            c19b_text_color_matching(&out_modal_only, "MODAL/CAMPBELL GESAMT-VERDICT: NOT_VERIFIED"),
+            Some(CAD_AMBER),
+            "Single-mesh Hex8 modal run MUST render AMBER NOT_VERIFIED (never green!): {modal_only_texts:?}"
+        );
+        assert!(modal_only_texts
+            .iter()
+            .any(|t| t.contains("SINGLE_MESH_UNVERIFIED")));
+        assert!(modal_only_texts
+            .iter()
+            .any(|t| t.contains("3DContinuumFea") && t.contains("release_bindable=false")));
+
+        // Campbell strict negative RPM validation + 91,000 rpm ResonanceDanger + 1e9 rpm OutOfPhysicalValidity
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab = MetrologySubTab::RotordynamicsAndCmm;
+
+        app.workspaces.metrology.campbell_cfg.operating_rpm = -100.0;
+        let out_cb_neg = c19b2_click_text(&ctx, &mut app, "Campbell-Diagramm berechnen", 0, false);
+        assert!(app.workspaces.metrology.campbell_report.is_none());
+        assert_eq!(
+            c19b_text_color_matching(&out_cb_neg, "CAMPBELL-EINGABEFEHLER"),
+            Some(HAINBUCH_RED)
+        );
+
+        app.workspaces.metrology.campbell_cfg.operating_rpm = 91_000.0;
+        app.workspaces.metrology.campbell_cfg.max_rpm = 200_000.0;
+        let _ = c19b2_click_text(&ctx, &mut app, "Campbell-Diagramm berechnen", 0, false);
+        let cb_91k = app
+            .workspaces
+            .metrology
+            .campbell_report
+            .as_ref()
+            .expect("91k campbell report");
+        assert_eq!(cb_91k.overall_verdict, OverallEngineeringVerdict::Fail);
+        assert!(!cb_91k.operational_release_allowed);
+        let cb_f1 = cb_91k.static_mode1_hz;
+
+        app.center_mode = CenterMode::Fem;
+        let out_comb_91k = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        let comb_91k_texts = c18_all_texts(&out_comb_91k);
+        assert_eq!(
+            c19b_text_color_matching(&out_comb_91k, "MODAL/CAMPBELL GESAMT-VERDICT: FAIL"),
+            Some(HAINBUCH_RED),
+            "Combined Modal + Campbell 91,000 rpm MUST render RED FAIL: {comb_91k_texts:?}"
+        );
+        assert!(comb_91k_texts.iter().any(|t| {
+            t.contains("Reduced1DLumpedTimoshenkoShaftBearing")
+                && t.contains("not_equivalent_to_3d_continuum_modal=true")
+        }));
+        assert!(comb_91k_texts
+            .iter()
+            .any(|t| t.contains("FREQUENZ-DISKREPANZ (models_are_not_equivalent=true)")));
+
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.campbell_cfg.operating_rpm = 1_000_000_000.0;
+        app.workspaces.metrology.campbell_cfg.max_rpm = 1_000_000_000.0;
+        let out_cb_1e9 = c19b2_click_text(&ctx, &mut app, "Campbell-Diagramm berechnen", 0, false);
+        let cb_1e9 = app
+            .workspaces
+            .metrology
+            .campbell_report
+            .as_ref()
+            .expect("1e9 fail-closed campbell report");
+        assert_eq!(
+            cb_1e9.physical_validity.verdict,
+            CampbellPhysicalValidityVerdict::OutOfPhysicalValidity
+        );
+        assert_eq!(cb_1e9.overall_verdict, OverallEngineeringVerdict::Fail);
+        assert!(!cb_1e9.operational_release_allowed);
+        assert_eq!(
+            c19b_text_color_matching(&out_cb_1e9, "CAMPBELL GESAMT-VERDICT: FAIL"),
+            Some(HAINBUCH_RED)
+        );
+
+        app.center_mode = CenterMode::Fem;
+        let out_comb_1e9 = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert_eq!(
+            c19b_text_color_matching(&out_comb_1e9, "MODAL/CAMPBELL GESAMT-VERDICT: FAIL"),
+            Some(HAINBUCH_RED)
+        );
+        assert!(c18_all_texts(&out_comb_1e9)
+            .iter()
+            .any(|t| t.contains("OUT_OF_PHYSICAL_VALIDITY")));
+
+        // 4. DFM / Wall-Thickness Blocking Verdict vs Purely Advisory Score/Grade (DN110 min_wall=4.0)
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab = MetrologySubTab::MeshAudit;
+        app.workspaces.metrology.min_wall_mm = 4.0;
+        let out_dfm = c19b2_click_text(&ctx, &mut app, "3D-Wandstaerke pruefen", 0, false);
+        let wt = app
+            .workspaces
+            .metrology
+            .wall_report
+            .as_ref()
+            .expect("DN110 wall thickness report");
+        let dfm = app
+            .workspaces
+            .metrology
+            .dfm_verdict
+            .as_ref()
+            .expect("DN110 shared DFM verdict");
+        assert!(
+            wt.min_thickness_mm < 4.0,
+            "DN110 min wall thickness should be < 4.0 mm, got {:.3}",
+            wt.min_thickness_mm
+        );
+        assert_eq!(dfm.overall_verdict, OverallEngineeringVerdict::Fail);
+        assert!(dfm.blocking_failed);
+        assert!(!dfm.passed);
+        assert!(dfm.score_is_advisory_only);
+        assert_eq!(dfm.advisory_grade, "B");
+        let dfm_texts = c18_all_texts(&out_dfm);
+        assert_eq!(
+            c19b_text_color_matching(&out_dfm, "DFM GESAMT-VERDICT: FAIL (BLOCKIEREND | passed=false)"),
+            Some(HAINBUCH_RED),
+            "Blocking wall-thickness DFM violation MUST render RED FAIL (never green!): {dfm_texts:?}"
+        );
+        assert!(dfm_texts
+            .iter()
+            .any(|t| { t.contains("score_is_advisory_only=true") && t.contains("Note B") }));
+
+        eprintln!(
+            "[c19b3-t2] fem_1e9N=FAIL(RED) fem_hex8=NOT_VERIFIED(AMBER) | modal_f1={modal_f1:.1}Hz vs campbell_f1={cb_f1:.1}Hz (91k/1e9=RED FAIL) | dfm_dn110_4mm: t_min={:.3}mm -> FAIL(RED) advisory={}/100({})",
+            wt.min_thickness_mm, dfm.advisory_score, dfm.advisory_grade
+        );
+    }
+
+    #[test]
+    fn c19b3_desktop_drawing_only_pmi_5_vs_4_scope_and_draft_export_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN};
+        use crate::workspaces::metrology::MetrologySubTab;
+        use hainbuch_core::drawing::{
+            partition_model_vs_drawing_pmi, DrawingExportFormat, DrawingExportPolicy, GdtSymbol,
+        };
+        use hainbuch_core::verify::{OverallEngineeringVerdict, PmiVerificationScope};
+
+        let ctx = egui::Context::default();
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let dn110_doc = PartDocument::load_from_file(&dn110_path)
+            .expect("load examples/spannflansch_dn110.hcad");
+        let mut app = HainbuchCadApp::new_headless_for_test(dn110_doc);
+        assert_eq!(
+            app.ctrl.doc.pmi_gdt.len(),
+            4,
+            "DN110 baseline must start with 4 persistent Model-PMI GD&T callouts"
+        );
+
+        app.center_mode = CenterMode::Drawing;
+        // 1. Baseline 4 Model-PMI / 0 DrawingOnly -> PASS, drawing_release_allowed=true (GREEN)
+        let out_base = c19b2_click_text(&ctx, &mut app, "PMI-Freigabe pruefen", 0, false);
+        let rep_base = app
+            .workspaces
+            .drawing
+            .engineering_verify_report
+            .as_ref()
+            .expect("baseline verify report");
+        assert_eq!(rep_base.overall_verdict, OverallEngineeringVerdict::Pass);
+        assert_eq!(rep_base.drawing_only_gdt_count, 0);
+        assert_eq!(rep_base.unverified_drawing_only_gdt_count, 0);
+        assert_eq!(rep_base.total_manufacturing_gdt_count, 4);
+        assert!(rep_base.drawing_release_allowed);
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_base,
+                "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true"
+            ),
+            Some(CAD_GREEN)
+        );
+
+        // 2. Add 1 DrawingOnly GD&T callout (`flatness 0.000001 mm`) via real "+ Nur Zeichnung" button
+        //    -> doc.pmi_gdt stays 4, Drawing shows 5 total (4 Model + 1 DrawingOnly)!
+        app.workspaces.drawing.new_gdt_sym = GdtSymbol::Flatness;
+        app.workspaces.drawing.new_gdt_tol = 0.000001;
+        app.workspaces.drawing.new_gdt_datum = String::new();
+        app.workspaces.drawing.new_gdt_note = "DrawingOnly_UltraFlat_1e6".into();
+        let _ = c19b2_click_text(&ctx, &mut app, "+ Nur Zeichnung", 0, false);
+        assert_eq!(
+            app.ctrl.doc.pmi_gdt.len(),
+            4,
+            "DrawingOnly callout MUST NEVER mutate or merge into self.ctrl.doc.pmi_gdt!"
+        );
+        let part_5v4 =
+            partition_model_vs_drawing_pmi(&app.ctrl.doc, &app.workspaces.drawing.drawing_cfg);
+        assert_eq!(part_5v4.model_pmi_gdt_count, 4);
+        assert_eq!(part_5v4.drawing_only_gdt_count, 1);
+        assert_eq!(part_5v4.deduplicated_total_gdt_count, 5);
+
+        // Re-verify under default ModelAndDrawingAnnotations scope -> NOT_VERIFIED, NEVER green!
+        let out_5v4 = c19b2_click_text(&ctx, &mut app, "PMI-Freigabe pruefen", 0, false);
+        assert_eq!(app.ctrl.doc.pmi_gdt.len(), 4);
+        let rep_5v4 = app
+            .workspaces
+            .drawing
+            .engineering_verify_report
+            .as_ref()
+            .expect("5v4 verify report");
+        assert_eq!(
+            rep_5v4.pmi_verification_scope,
+            PmiVerificationScope::ModelAndDrawingAnnotations
+        );
+        assert_eq!(
+            rep_5v4.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!rep_5v4.overall_passed);
+        assert_eq!(rep_5v4.drawing_only_gdt_count, 1);
+        assert_eq!(rep_5v4.unverified_drawing_only_gdt_count, 1);
+        assert_eq!(rep_5v4.total_manufacturing_gdt_count, 5);
+        assert!(!rep_5v4.drawing_release_allowed);
+        let texts_5v4 = c18_all_texts(&out_5v4);
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_5v4,
+                "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false"
+            ),
+            Some(CAD_AMBER),
+            "5-vs-4 DrawingOnly PMI MUST render AMBER NOT_VERIFIED (never green!): {texts_5v4:?}"
+        );
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_5v4,
+                "GD&T-Pruefung: NOT_VERIFIED (DrawingOnly ungeprueft)"
+            ),
+            Some(CAD_AMBER)
+        );
+        assert!(texts_5v4.iter().any(|t| {
+            t.contains("Modell-PMI: 4/4")
+                && t.contains("Drawing-Only: 1 (ungeprueft: 1)")
+                && t.contains("Fertigungs-GD&T gesamt: 5")
+        }));
+
+        // Metrology Lab Runout & GD&T tab also NEVER shows green when DrawingOnly > 0!
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab = MetrologySubTab::RunoutAndGdt;
+        let out_met = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_met,
+                "PMI GESAMTBEWERTUNG: NOT_VERIFIED (DrawingOnly ungeprueft)"
+            ),
+            Some(CAD_AMBER),
+            "Metrology UI MUST NEVER show green PASS while DrawingOnly GD&T is unverified!"
+        );
+
+        // 3. Explicit ModelPmiOnlyConcept scope -> concept-only visible, STILL drawing_release_allowed=false (AMBER, NEVER green!)
+        app.center_mode = CenterMode::Drawing;
+        let out_concept = c19b2_click_text(&ctx, &mut app, "Nur Modell-PMI (Konzept)", 0, false);
+        let rep_concept = app
+            .workspaces
+            .drawing
+            .engineering_verify_report
+            .as_ref()
+            .expect("concept verify report");
+        assert_eq!(
+            rep_concept.pmi_verification_scope,
+            PmiVerificationScope::ModelPmiOnlyConcept
+        );
+        assert_eq!(rep_concept.unverified_drawing_only_gdt_count, 1);
+        assert!(
+            !rep_concept.drawing_release_allowed,
+            "ModelPmiOnlyConcept MUST keep drawing_release_allowed=false!"
+        );
+        assert_eq!(
+            c19b_text_color_matching(
+                &out_concept,
+                "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT"
+            ),
+            Some(CAD_AMBER),
+            "Concept scope with unverified DrawingOnly callout MUST stay AMBER (never green!)"
+        );
+
+        // 4. Legitimate Draft exports (SVG / PDF / DXF) remain preserved cleanly while doc.pmi_gdt stays 4!
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19b3_drawing_draft_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create draft export dir");
+        let svg_path = tmp.join("dn110_draft.svg");
+        let pdf_path = tmp.join("dn110_draft.pdf");
+        let dxf_path = tmp.join("dn110_draft.dxf");
+        let svg_rec = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                true,
+                &svg_path,
+            )
+            .expect("legitimate draft SVG export");
+        let pdf_rec = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &pdf_path,
+            )
+            .expect("legitimate draft PDF export");
+        let dxf_rec = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &dxf_path,
+            )
+            .expect("legitimate draft DXF export");
+        assert!(
+            svg_rec.bytes_written > 0 && pdf_rec.bytes_written > 0 && dxf_rec.bytes_written > 0
+        );
+        assert_eq!(app.ctrl.doc.pmi_gdt.len(), 4);
+
+        eprintln!(
+            "[c19b3-t3] baseline=4/4_PASS(GREEN) | 5v4_default=NOT_VERIFIED(AMBER,release=false) | concept=AMBER(release=false) | draft_exports=SVG({}B)/PDF({}B)/DXF({}B)",
+            svg_rec.bytes_written, pdf_rec.bytes_written, dxf_rec.bytes_written
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

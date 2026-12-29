@@ -2323,8 +2323,8 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         "balance G after undo must match initial G"
     );
 
-    // 5. Verify apply_tolerances, add_kss_channels, and tune_parameters actions
-    let tol_res = sess.call_tool(
+    // 5. Verify apply_tolerances (read-only unconfirmed + confirmed bound apply), add_kss_channels, and tune_parameters actions
+    let tol_unconfirmed = sess.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "apply_tolerances",
@@ -2333,18 +2333,85 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         }),
     );
     assert!(
+        !tol_unconfirmed.is_error,
+        "unconfirmed apply_tolerances preview failed: {}",
+        tol_unconfirmed.payload
+    );
+    assert_eq!(tol_unconfirmed.payload["applied"], false);
+    assert_eq!(tol_unconfirmed.payload["committed"], false);
+    assert_eq!(tol_unconfirmed.payload["read_only_preview"], true);
+
+    let bind_face = sess
+        .last_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar)
+        .expect("planar face on sample_hainbuch_flange");
+    let bind_fid = bind_face.id;
+    let bind_tnp = sess
+        .last_build
+        .tnp_registry
+        .face_id_to_key
+        .get(&bind_fid)
+        .cloned();
+    let bind_sig = Some(FaceSignature::from(bind_face));
+    let feat_id_valid = sess.doc.features.first().map(|f| f.id);
+    sess.doc.bind_pmi_dimension_tolerance(
+        "spec:v13_bound_pocket",
+        Some("case:v13_opt".into()),
+        "Freistasche Breite",
+        hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+        18.0,
+        -0.005,
+        0.005,
+        Some(0.020),
+        None,
+        feat_id_valid,
+        Some(bind_fid),
+        bind_tnp,
+        bind_sig,
+        "Bound PMI tolerance for confirmed optimize test",
+    );
+    let tol_prev = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "dry_run": true,
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 11
+        }),
+    );
+    assert!(!tol_prev.is_error, "preview failed: {}", tol_prev.payload);
+    let plan_fp = tol_prev.payload["plan_fingerprint_sha256"]
+        .as_str()
+        .expect("64-char plan fingerprint")
+        .to_string();
+    let tol_res = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 11,
+            "confirmed_spec_ids": ["spec:v13_bound_pocket"],
+            "plan_fingerprint_sha256": plan_fp
+        }),
+    );
+    assert!(
         !tol_res.is_error,
-        "apply_tolerances failed: {}",
+        "confirmed apply_tolerances failed: {}",
         tol_res.payload
     );
     assert_eq!(tol_res.payload["applied"], true);
+    assert_eq!(tol_res.payload["committed"], true);
     assert!(
-        tol_res.payload["after"]["pmi_gdt_count"]
-            .as_u64()
-            .unwrap_or(0)
-            > tol_res.payload["before"]["pmi_gdt_count"]
-                .as_u64()
-                .unwrap_or(0)
+        (sess.doc.pmi_dimensions[0].upper_tol_si.unwrap()
+            - sess.doc.pmi_dimensions[0].lower_tol_si.unwrap()
+            - 0.020)
+            .abs()
+            < 1e-9
     );
 
     let kss_res = sess.call_tool(
@@ -2534,14 +2601,148 @@ fn regression_verify_lowercase_boundary_side_pmi_drawing_sync_and_measure_mode_s
         ver.payload
     );
 
-    // 2. Native 3D PMI GD&T from optimize(apply_tolerances) propagates into cad_drawing_annotate
-    let opt = sess.call_tool(
+    // 2a. Unconfirmed apply_tolerances stays read-only; functional EndstopFlatness/Plananschlag
+    //     MUST NEVER be loosened (negative control: 0 proposed changes, confirmation rejected, 0 mutation!)
+    let opt_unconfirmed = sess.call_tool(
         "cad_optimize_part",
         &json!({ "action": "apply_tolerances", "sample_count": 32 }),
     );
-    assert!(!opt.is_error, "apply_tolerances failed: {}", opt.payload);
+    assert!(
+        !opt_unconfirmed.is_error,
+        "unconfirmed apply_tolerances preview failed: {}",
+        opt_unconfirmed.payload
+    );
+    assert_eq!(opt_unconfirmed.payload["applied"], false);
+    assert_eq!(opt_unconfirmed.payload["committed"], false);
+
+    let planar_face = sess
+        .last_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar)
+        .expect("planar face on sample_hainbuch_flange");
+    let planar_fid = planar_face.id;
+    let planar_tnp = sess
+        .last_build
+        .tnp_registry
+        .face_id_to_key
+        .get(&planar_fid)
+        .cloned();
+    let planar_sig = Some(FaceSignature::from(planar_face));
+    let feat_id_sync = sess.doc.features.first().map(|f| f.id);
+
+    // Negative control on separate session: validly CAD-bound functional EndstopFlatness (Plananschlag)
+    // must NOT be loosened even with explicit confirmation & valid live plan_fingerprint_sha256.
+    let mut functional_neg_sess = AgentSession::new_sample_flange();
+    functional_neg_sess.doc.bind_pmi_gdt_tolerance(
+        "spec:endstop_flatness_functional_guard",
+        Some("case:functional_endstop_guard".into()),
+        "Plananschlag Ebenheit",
+        hainbuch_core::tolerance_scan::ToleranceCategory::EndstopFlatness,
+        hainbuch_core::drawing::GdtSymbol::Flatness,
+        0.005,
+        "",
+        Some(0.015),
+        feat_id_sync,
+        Some(planar_fid),
+        planar_tnp.clone(),
+        planar_sig.clone(),
+        "Functional EndstopFlatness negative control (must remain tight, never loosened)",
+    );
+    let neg_prev = functional_neg_sess.call_tool(
+        "cad_optimize_part",
+        &json!({ "action": "apply_tolerances", "dry_run": true, "sample_count": 32, "halton_seed": 5 }),
+    );
+    assert!(
+        !neg_prev.is_error,
+        "functional preview failed: {}",
+        neg_prev.payload
+    );
+    assert_eq!(neg_prev.payload["all_tolerances_bound"], true);
+    assert_eq!(
+        neg_prev.payload["target_binding_reports"][0]["status"],
+        "BoundVerified"
+    );
+    assert_eq!(
+        neg_prev.payload["tolerance_plan"]["proposed_changes"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "functional EndstopFlatness/Plananschlag must produce 0 loosening proposals: {}",
+        neg_prev.payload
+    );
+    let neg_fp = neg_prev.payload["plan_fingerprint_sha256"]
+        .as_str()
+        .expect("functional plan fingerprint")
+        .to_string();
+    let neg_confirm = functional_neg_sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "sample_count": 32,
+            "halton_seed": 5,
+            "confirmed_spec_ids": ["spec:endstop_flatness_functional_guard"],
+            "plan_fingerprint_sha256": neg_fp
+        }),
+    );
+    assert!(
+        neg_confirm.is_error,
+        "explicit confirmation for functional EndstopFlatness loosening MUST fail closed: {}",
+        neg_confirm.payload
+    );
+    assert_eq!(functional_neg_sess.doc.pmi_gdt.len(), 1);
+    assert!(
+        (functional_neg_sess.doc.pmi_gdt[0].tolerance_mm - 0.005).abs() < 1e-9,
+        "functional EndstopFlatness tolerance must remain untouched (0 mutation)"
+    );
+
+    // 2b. Separate positive control: genuinely non-functional validly CAD-bound NonFunctionalPocket
+    //     within active policy (0.010 -> 0.020 mm <= 0.250 mm cap, 2x <= 6x) commits cleanly & syncs to drawing
+    sess.doc.bind_pmi_gdt_tolerance(
+        "spec:pocket_flatness_sync",
+        Some("case:drawing_sync".into()),
+        "Freistasche Ebenheit",
+        hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+        hainbuch_core::drawing::GdtSymbol::Flatness,
+        0.010,
+        "",
+        Some(0.020),
+        feat_id_sync,
+        Some(planar_fid),
+        planar_tnp,
+        planar_sig,
+        "Bound NonFunctionalPocket GD&T for drawing sync positive control",
+    );
+    let opt_prev = sess.call_tool(
+        "cad_optimize_part",
+        &json!({ "action": "apply_tolerances", "dry_run": true, "sample_count": 32, "halton_seed": 5 }),
+    );
+    assert!(!opt_prev.is_error, "preview failed: {}", opt_prev.payload);
+    let sync_fp = opt_prev.payload["plan_fingerprint_sha256"]
+        .as_str()
+        .expect("plan fingerprint")
+        .to_string();
+    let opt = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "sample_count": 32,
+            "halton_seed": 5,
+            "confirmed_spec_ids": ["spec:pocket_flatness_sync"],
+            "plan_fingerprint_sha256": sync_fp
+        }),
+    );
+    assert!(
+        !opt.is_error,
+        "confirmed apply_tolerances failed: {}",
+        opt.payload
+    );
+    assert_eq!(opt.payload["applied"], true);
+    assert_eq!(opt.payload["committed"], true);
     let pmi_cnt = sess.doc.pmi_gdt.len();
     assert!(pmi_cnt > 0);
+    assert!((sess.doc.pmi_gdt[0].tolerance_mm - 0.020).abs() < 1e-9);
     let ann = sess.call_tool("cad_drawing_annotate", &json!({}));
     assert!(!ann.is_error);
     assert_eq!(
@@ -4043,29 +4244,62 @@ fn c19b_tolerance_scan_and_optimize_consume_bound_pmi_and_separate_plan_from_con
         "dry_run must leave doc.pmi_dimensions untouched"
     );
 
-    // 4. Empty confirmation array: guaranteed applied=false, 0 mutation
+    // 4a. Unconfirmed apply_tolerances (no confirmed_spec_ids): strictly read-only, 0 mutation
+    let unconfirmed = sess_010.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "dry_run": false,
+            "rpm": 6000.0,
+            "sample_count": 64,
+            "halton_seed": 42
+        }),
+    );
+    assert!(!unconfirmed.is_error);
+    assert_eq!(unconfirmed.payload["applied"], false);
+    assert_eq!(unconfirmed.payload["committed"], false);
+    assert_eq!(unconfirmed.payload["read_only_preview"], true);
+    let plan_fp = unconfirmed.payload["plan_fingerprint_sha256"]
+        .as_str()
+        .expect("plan_fingerprint_sha256")
+        .to_string();
+    assert_eq!(plan_fp.len(), 64);
+
+    // 4b. Empty confirmation array: fail-closed error, 0 mutation
     let empty_confirm = sess_010.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "apply_tolerances",
             "dry_run": false,
             "confirmed_spec_ids": [],
+            "plan_fingerprint_sha256": plan_fp,
             "rpm": 6000.0,
             "sample_count": 64,
             "halton_seed": 42
         }),
     );
-    assert!(!empty_confirm.is_error);
-    assert_eq!(empty_confirm.payload["applied"], false);
-    assert_eq!(empty_confirm.payload["committed"], false);
+    assert!(
+        empty_confirm.is_error,
+        "empty confirmed_spec_ids must fail closed: {}",
+        empty_confirm.payload
+    );
+    assert!(
+        (sess_010.doc.pmi_dimensions[0].upper_tol_si.unwrap()
+            - sess_010.doc.pmi_dimensions[0].lower_tol_si.unwrap()
+            - 0.010)
+            .abs()
+            < 1e-9,
+        "rejected empty confirmation must leave doc.pmi_dimensions untouched"
+    );
 
-    // 5. Explicit confirmation persists 0.010 -> 0.020 mm onto doc.pmi_dimensions & survives save/reopen
+    // 5. Explicit plan-bound confirmation persists 0.010 -> 0.020 mm onto doc.pmi_dimensions & survives save/reopen
     let confirmed_opt = sess_010.call_tool(
         "cad_optimize_part",
         &json!({
             "action": "apply_tolerances",
             "dry_run": false,
             "confirmed_spec_ids": ["spec:pocket_width:c19b"],
+            "plan_fingerprint_sha256": plan_fp,
             "rpm": 6000.0,
             "sample_count": 64,
             "halton_seed": 42

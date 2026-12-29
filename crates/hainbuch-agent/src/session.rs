@@ -12,16 +12,17 @@ use hainbuch_core::cam::{
 use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
 use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
-    export_drawing_pdf, generate_drawing, render_drawing_svg, AuxiliaryViewSpec, DatumTag,
-    DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
-    SheetOrientation, SheetSize,
+    export_drawing_pdf, generate_drawing, partition_model_vs_drawing_pmi, render_drawing_svg,
+    AuxiliaryViewSpec, DatumTag, DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol,
+    ManualDimension, ManualDimensionKind, SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features;
 use hainbuch_core::fem::{
-    BoundarySide, BucklingFemConfig, ElastoplasticFemConfig, FemConfig, FemMesherKind,
-    FemSolveSnapshot, FemStatus, ModalFemConfig, MultiBodyContactFemConfig,
-    MultiBodyContactSnapshot, MultiPhysicsReleaseClassification, NlgeomFemConfig, ThermalFemConfig,
-    ThermoMechanicalFemConfig,
+    evaluate_combined_modal_campbell_verdict, validate_opt_fem_grid_resolution,
+    validate_opt_modal_num_modes, BoundarySide, BucklingFemConfig, ElastoplasticFemConfig,
+    FemConfig, FemMesherKind, FemSolveSnapshot, FemStatus, ModalFemConfig,
+    MultiBodyContactFemConfig, MultiBodyContactSnapshot, MultiPhysicsReleaseClassification,
+    NlgeomFemConfig, ThermalFemConfig, ThermoMechanicalFemConfig,
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
@@ -36,11 +37,15 @@ use hainbuch_core::openfoam::{
 };
 use hainbuch_core::optimizer::{
     apply_auto_balance_hole, apply_kss_flush_channels, apply_material_and_parameters,
-    apply_tolerance_optimizations, apply_tolerance_optimizations_confirmed,
-    capture_engineering_snapshot, plan_tolerance_optimizations, AutoBalanceConfig,
-    ToleranceOptimizationPlan,
+    apply_tolerance_optimization_plan_confirmed, apply_tolerance_optimizations,
+    capture_engineering_snapshot, plan_tolerance_optimizations_with_build, AutoBalanceConfig,
+    ToleranceOptimizationPlan, ToleranceOptimizationPolicy,
 };
 use hainbuch_core::project::ProjectPackage;
+use hainbuch_core::rotordynamics::{
+    validate_campbell_rpm_inputs, CAMPBELL_MAX_PHYSICAL_OPERATING_RPM,
+    CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
+};
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, BendDirection,
     EdgeFlangeSpec, FlangeEdge, SheetHemSpec, SheetHoleSpec, SheetJogSpec, SheetMetalParams,
@@ -48,14 +53,16 @@ use hainbuch_core::sheet_metal::{
 };
 use hainbuch_core::tolerance_scan::{
     compute_tolerance_scan_identity_assembly, compute_tolerance_scan_identity_part,
-    defeature_for_simulation, export_assembly_calculix_inp, export_calculix_inp,
-    infer_scan_params_from_assembly, infer_scan_params_from_part, probe_calculix_solver,
-    run_assembly_tolerance_scan_with_options, run_calculix_solver, validate_calculix_inp,
-    CalculixExportConfig, CalculixExportReport, DefeatureConfig, ScanLoadCase,
+    defeature_for_simulation, detect_calculix_solver_verified, export_assembly_calculix_inp,
+    export_calculix_inp, infer_scan_params_from_assembly, infer_scan_params_from_part,
+    refresh_calculix_solver_verified, run_assembly_tolerance_scan_with_options,
+    run_calculix_solver, run_tolerance_scan_with_context, validate_calculix_inp,
+    CalculixExportConfig, CalculixExportReport, CalculixProbeTier, DefeatureConfig, ScanLoadCase,
     ToleranceParameterSpec, ToleranceScanIdentity, ToleranceSpecProvenance,
+    ToleranceTargetBindingReport,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
-use hainbuch_core::verify::OverallEngineeringVerdict;
+use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVerificationScope};
 use hainbuch_core::{
     lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
     FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
@@ -1052,6 +1059,16 @@ impl AgentSession {
                 &self.last_build.mesh,
             )
         })
+    }
+
+    /// Returns the deduplicated count of `DrawingOnly` GD&T annotations present on the active
+    /// 2D [`DrawingDocument`] that are NOT backed by persistent 3D Model-PMI (`self.doc.pmi_gdt`).
+    /// Never mutates or merges `self.doc.pmi_gdt`.
+    pub fn drawing_only_gdt_count(&self) -> usize {
+        let Some(ref drw) = self.last_drawing else {
+            return 0;
+        };
+        partition_model_vs_drawing_pmi(&self.doc, drw).drawing_only_gdt_count
     }
 
     /// Computes a deterministic SHA-256 digest covering all persistent model PMI annotations
@@ -4713,6 +4730,50 @@ impl AgentSession {
     // Tool 13: cad_run_fem
     // -------------------------------------------------------------------------
     fn tool_run_fem(&mut self, args: &Value) -> ToolResult {
+        const FEM_ALLOWED_KEYS: &[&str] = &[
+            "analysis_type",
+            "adaptive_convergence",
+            "target_disp_pct",
+            "target_stress_pct",
+            "require_3grid_richardson",
+            "max_gci_disp_pct",
+            "max_gci_energy_pct",
+            "probe_points_mm",
+            "max_dofs",
+            "max_memory_mb",
+            "start_resolution",
+            "min_resolution",
+            "max_resolution",
+            "resolution_step",
+            "max_steps",
+            "fixed_refs",
+            "load_refs",
+            "timeout_secs",
+            "mesher",
+            "grid_resolution",
+            "fixed_side",
+            "load_side",
+            "fixed_face_ids",
+            "load_face_ids",
+            "force_n",
+            "hot_temp_c",
+            "cold_temp_c",
+            "ref_temp_c",
+            "conductivity_w_mk",
+            "alpha_per_k",
+            "tangent_modulus_ratio",
+            "tangent_modulus_mpa",
+            "num_load_steps",
+            "load_steps",
+            "max_newton_iters",
+            "num_modes",
+            "min_safety_factor",
+            "attach_evidence",
+        ];
+        let obj = match validate_allowed_tool_keys(args, "cad_run_fem", FEM_ALLOWED_KEYS) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for FEM analysis", json!({}));
         };
@@ -4720,29 +4781,45 @@ impl AgentSession {
             material: self.doc.material,
             ..Default::default()
         };
-        if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
-            cfg.grid_resolution = res.clamp(4, 24) as usize;
-        }
-        if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
-            cfg.mesher = match m.to_ascii_lowercase().as_str() {
-                "tet4" | "gmsh" | "conformal" | "conformal_tet4" => {
-                    FemMesherKind::ConformalTet4Gmsh
-                }
-                "tet10" | "quadratic" | "conformal_tet10" => FemMesherKind::ConformalTet10Gmsh,
-                "hex8" | "voxel" => FemMesherKind::VoxelHex8,
-                _ => FemMesherKind::AutoConformalTet4,
+        let raw_grid_res = match parse_opt_strict_usize(obj, "grid_resolution") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.grid_resolution = match validate_opt_fem_grid_resolution(raw_grid_res) {
+            Ok(res) => res,
+            Err(msg) => {
+                return ToolResult::err(msg, json!({ "field": "grid_resolution" }));
+            }
+        };
+        let raw_mesher = match parse_opt_strict_str(obj, "mesher") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.mesher = match FemMesherKind::parse_optional_strict(
+            raw_mesher,
+            FemMesherKind::AutoConformalTet4,
+        ) {
+            Ok(m) => m,
+            Err(msg) => return ToolResult::err(msg, json!({ "field": "mesher" })),
+        };
+        let raw_fixed_side = match parse_opt_strict_str(obj, "fixed_side") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.fixed_side =
+            match BoundarySide::parse_optional_strict(raw_fixed_side, BoundarySide::BottomY) {
+                Ok(side) => side,
+                Err(msg) => return ToolResult::err(msg, json!({ "field": "fixed_side" })),
             };
-        }
-        if let Some(fs) = args.get("fixed_side").and_then(|v| v.as_str()) {
-            if let Some(side) = parse_boundary_side(fs) {
-                cfg.fixed_side = side;
-            }
-        }
-        if let Some(ls) = args.get("load_side").and_then(|v| v.as_str()) {
-            if let Some(side) = parse_boundary_side(ls) {
-                cfg.load_side = side;
-            }
-        }
+        let raw_load_side = match parse_opt_strict_str(obj, "load_side") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.load_side = match BoundarySide::parse_optional_strict(raw_load_side, BoundarySide::TopY)
+        {
+            Ok(side) => side,
+            Err(msg) => return ToolResult::err(msg, json!({ "field": "load_side" })),
+        };
         let fixed_face_ids = match parse_opt_strict_u32_array(args, "fixed_face_ids", 4096) {
             Ok(v) => v,
             Err(e) => return ToolResult::err(e, json!({})),
@@ -4798,88 +4875,175 @@ impl AgentSession {
         }
         cfg.fixed_refs = fixed_refs;
         cfg.load_refs = load_refs;
-        if let Some(fvec) = parse_vec3_opt(args.get("force_n")) {
+        if let Some(fvec) = match parse_opt_strict_vec3_f64(obj, "force_n") {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
             cfg.force_n = fvec;
         }
-        let job_ctx = match args.get("timeout_secs").and_then(|v| v.as_f64()) {
-            Some(secs) if secs.is_finite() && secs > 0.0 => {
-                hainbuch_core::job::JobContext::with_deadline(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs_f64(secs.clamp(1.0, 600.0)),
-                )
-            }
-            _ => hainbuch_core::job::JobContext::new(),
+        let job_ctx = match parse_opt_strict_f64_range(obj, "timeout_secs", 0.0, 600.0, false) {
+            Ok(Some(secs)) => hainbuch_core::job::JobContext::with_deadline(
+                std::time::Instant::now() + std::time::Duration::from_secs_f64(secs),
+            ),
+            Ok(None) => hainbuch_core::job::JobContext::new(),
+            Err(e) => return e,
         };
 
-        let adaptive_convergence = args
-            .get("adaptive_convergence")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let analysis_type = args
-            .get("analysis_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or(if adaptive_convergence {
-                "adaptive_convergence"
-            } else {
-                "static"
-            })
-            .to_ascii_lowercase();
+        let adaptive_convergence = match parse_opt_strict_bool(obj, "adaptive_convergence") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
+        let analysis_type = match parse_opt_strict_str(obj, "analysis_type") {
+            Ok(Some(s)) => s.trim().to_ascii_lowercase(),
+            Ok(None) => {
+                if adaptive_convergence {
+                    "adaptive_convergence".to_string()
+                } else {
+                    "static".to_string()
+                }
+            }
+            Err(e) => return e,
+        };
         if adaptive_convergence || analysis_type == "adaptive_convergence" {
             let mut acfg = hainbuch_core::fem::AdaptiveConvergenceConfig::default();
-            if let Some(v) = args
-                .get("start_resolution")
-                .or_else(|| args.get("min_resolution"))
-                .and_then(|v| v.as_u64())
-            {
-                acfg.start_resolution = v.clamp(4, 18) as usize;
+            let start_res_opt = if obj.contains_key("start_resolution") {
+                match parse_opt_strict_usize(obj, "start_resolution") {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
+            } else {
+                match parse_opt_strict_usize(obj, "min_resolution") {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
+            };
+            if let Some(v) = start_res_opt {
+                if !(4..=18).contains(&v) {
+                    return ToolResult::err(
+                        format!(
+                            "Invalid 'start_resolution'={v}: must be in [4, 18] (silent clamping is prohibited)"
+                        ),
+                        json!({ "field": "start_resolution", "value": v }),
+                    );
+                }
+                acfg.start_resolution = v;
             }
-            if let Some(v) = args.get("max_resolution").and_then(|v| v.as_u64()) {
-                acfg.max_resolution = v.clamp(acfg.start_resolution as u64, 20) as usize;
+            if let Some(v) = match parse_opt_strict_usize(obj, "max_resolution") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
+                if v < acfg.start_resolution || v > 20 {
+                    return ToolResult::err(
+                        format!(
+                            "Invalid 'max_resolution'={v}: must be in [{}, 20] (silent clamping is prohibited)",
+                            acfg.start_resolution
+                        ),
+                        json!({ "field": "max_resolution", "value": v }),
+                    );
+                }
+                acfg.max_resolution = v;
             }
-            if let Some(v) = args.get("resolution_step").and_then(|v| v.as_u64()) {
-                acfg.resolution_step = v.clamp(1, 6) as usize;
-            } else if let Some(steps) = args.get("max_steps").and_then(|v| v.as_u64()) {
-                let s = steps.clamp(2, 6) as usize;
+            if let Some(v) = match parse_opt_strict_usize(obj, "resolution_step") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
+                if !(1..=6).contains(&v) {
+                    return ToolResult::err(
+                        format!("Invalid 'resolution_step'={v}: must be in [1, 6]"),
+                        json!({ "field": "resolution_step", "value": v }),
+                    );
+                }
+                acfg.resolution_step = v;
+            } else if let Some(steps) = match parse_opt_strict_usize(obj, "max_steps") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
+                if !(2..=6).contains(&steps) {
+                    return ToolResult::err(
+                        format!("Invalid 'max_steps'={steps}: must be in [2, 6]"),
+                        json!({ "field": "max_steps", "value": steps }),
+                    );
+                }
                 let span = acfg.max_resolution.saturating_sub(acfg.start_resolution);
-                acfg.resolution_step = (span / (s - 1).max(1)).max(1);
+                acfg.resolution_step = (span / (steps - 1).max(1)).max(1);
             }
-            if let Some(v) = args.get("target_disp_pct").and_then(|v| v.as_f64()) {
-                if v.is_finite() && v > 0.0 {
-                    acfg.target_disp_rel_pct = v.clamp(0.1, 25.0);
+            if let Some(v) =
+                match parse_opt_strict_f64_range(obj, "target_disp_pct", 0.0, 100.0, false) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 }
-            }
-            if let Some(v) = args.get("target_stress_pct").and_then(|v| v.as_f64()) {
-                if v.is_finite() && v > 0.0 {
-                    acfg.target_stress_rel_pct = v.clamp(0.2, 30.0);
-                }
-            }
-            if let Some(req3) = args
-                .get("require_3grid_richardson")
-                .and_then(|v| v.as_bool())
             {
+                acfg.target_disp_rel_pct = v;
+            }
+            if let Some(v) =
+                match parse_opt_strict_f64_range(obj, "target_stress_pct", 0.0, 100.0, false) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
+            {
+                acfg.target_stress_rel_pct = v;
+            }
+            if let Some(req3) = match parse_opt_strict_bool(obj, "require_3grid_richardson") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
                 acfg.require_3grid_richardson = req3;
             }
-            if let Some(v) = args.get("max_gci_disp_pct").and_then(|v| v.as_f64()) {
-                if v.is_finite() && v > 0.0 {
-                    acfg.max_gci_disp_pct = Some(v.clamp(0.05, 50.0));
+            if let Some(v) =
+                match parse_opt_strict_f64_range(obj, "max_gci_disp_pct", 0.0, 50.0, false) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 }
+            {
+                acfg.max_gci_disp_pct = Some(v);
             }
-            if let Some(v) = args.get("max_gci_energy_pct").and_then(|v| v.as_f64()) {
-                if v.is_finite() && v > 0.0 {
-                    acfg.max_gci_energy_pct = Some(v.clamp(0.05, 50.0));
+            if let Some(v) =
+                match parse_opt_strict_f64_range(obj, "max_gci_energy_pct", 0.0, 50.0, false) {
+                    Ok(v) => v,
+                    Err(e) => return e,
                 }
+            {
+                acfg.max_gci_energy_pct = Some(v);
             }
-            if let Some(v) = args.get("max_memory_mb").and_then(|v| v.as_u64()) {
-                acfg.max_memory_bytes = (v.clamp(1, 16_384) as usize) * 1024 * 1024;
+            if let Some(v) = match parse_opt_strict_usize(obj, "max_memory_mb") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
+                if !(1..=16_384).contains(&v) {
+                    return ToolResult::err(
+                        format!("Invalid 'max_memory_mb'={v}: must be in [1, 16384]"),
+                        json!({ "field": "max_memory_mb", "value": v }),
+                    );
+                }
+                acfg.max_memory_bytes = v * 1024 * 1024;
             }
-            if let Some(v) = args.get("max_dofs").and_then(|v| v.as_u64()) {
-                acfg.max_dofs = v.clamp(300, 1_000_000) as usize;
+            if let Some(v) = match parse_opt_strict_usize(obj, "max_dofs") {
+                Ok(v) => v,
+                Err(e) => return e,
+            } {
+                if !(300..=1_000_000).contains(&v) {
+                    return ToolResult::err(
+                        format!("Invalid 'max_dofs'={v}: must be in [300, 1000000]"),
+                        json!({ "field": "max_dofs", "value": v }),
+                    );
+                }
+                acfg.max_dofs = v;
             }
-            if let Some(arr) = args.get("probe_points_mm").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(p) = parse_vec3_opt(Some(item)) {
-                        acfg.probe_points_mm.push(p);
-                    }
+            if let Some(arr_val) = obj.get("probe_points_mm").filter(|v| !v.is_null()) {
+                let Some(arr) = arr_val.as_array() else {
+                    return ToolResult::err(
+                        "Field 'probe_points_mm' must be an array of [x, y, z] vectors",
+                        json!({ "field": "probe_points_mm" }),
+                    );
+                };
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(p) = parse_vec3_opt(Some(item)) else {
+                        return ToolResult::err(
+                            format!("Invalid 'probe_points_mm[{idx}]': expected finite [x, y, z]"),
+                            json!({ "field": "probe_points_mm", "index": idx }),
+                        );
+                    };
+                    acfg.probe_points_mm.push(p);
                 }
             }
             let report = hainbuch_core::fem::run_adaptive_mesh_convergence(
@@ -4907,18 +5071,19 @@ impl AgentSession {
         match analysis_type.as_str() {
             "static" => {}
             "thermal" => {
-                let hot_c = args
-                    .get("hot_temp_c")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(100.0);
-                let cold_c = args
-                    .get("cold_temp_c")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(20.0);
-                let k_cond = args
-                    .get("conductivity_w_mk")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
+                let hot_c = match parse_opt_strict_f64_finite(obj, "hot_temp_c") {
+                    Ok(v) => v.unwrap_or(100.0),
+                    Err(e) => return e,
+                };
+                let cold_c = match parse_opt_strict_f64_finite(obj, "cold_temp_c") {
+                    Ok(v) => v.unwrap_or(20.0),
+                    Err(e) => return e,
+                };
+                let k_cond =
+                    match parse_opt_strict_f64_range(obj, "conductivity_w_mk", 0.0, 1.0e6, false) {
+                        Ok(v) => v.unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk()),
+                        Err(e) => return e,
+                    };
                 let th_cfg = ThermalFemConfig::from_fem_config(cfg.clone(), hot_c, cold_c, k_cond);
                 let (bound_snapshot, solve_res) = if cfg.material == self.doc.material {
                     match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
@@ -4989,26 +5154,27 @@ impl AgentSession {
                 };
             }
             "thermomechanical" | "thermo_mechanical" => {
-                let hot_c = args
-                    .get("hot_temp_c")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(120.0);
-                let cold_c = args
-                    .get("cold_temp_c")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(20.0);
-                let ref_c = args
-                    .get("ref_temp_c")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(cold_c);
-                let k_cond = args
-                    .get("conductivity_w_mk")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
-                let alpha = args
-                    .get("alpha_per_k")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| self.doc.material.thermal_expansion_per_k());
+                let hot_c = match parse_opt_strict_f64_finite(obj, "hot_temp_c") {
+                    Ok(v) => v.unwrap_or(120.0),
+                    Err(e) => return e,
+                };
+                let cold_c = match parse_opt_strict_f64_finite(obj, "cold_temp_c") {
+                    Ok(v) => v.unwrap_or(20.0),
+                    Err(e) => return e,
+                };
+                let ref_c = match parse_opt_strict_f64_finite(obj, "ref_temp_c") {
+                    Ok(v) => v.unwrap_or(cold_c),
+                    Err(e) => return e,
+                };
+                let k_cond =
+                    match parse_opt_strict_f64_range(obj, "conductivity_w_mk", 0.0, 1.0e6, false) {
+                        Ok(v) => v.unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk()),
+                        Err(e) => return e,
+                    };
+                let alpha = match parse_opt_strict_f64_range(obj, "alpha_per_k", 0.0, 1.0, false) {
+                    Ok(v) => v.unwrap_or_else(|| self.doc.material.thermal_expansion_per_k()),
+                    Err(e) => return e,
+                };
                 if args.get("force_n").is_none() {
                     cfg.force_n = [0.0, 0.0, 0.0];
                 }
@@ -5096,15 +5262,24 @@ impl AgentSession {
                 };
             }
             "elastoplastic" | "nonlinear" | "plasticity" => {
-                let et_ratio = args
-                    .get("tangent_modulus_ratio")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.05)
-                    .clamp(0.001, 0.95);
-                let tangent_modulus_mpa = args
-                    .get("tangent_modulus_mpa")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or_else(|| self.doc.material.youngs_modulus_mpa() * et_ratio);
+                let et_ratio = match parse_opt_strict_f64_range(
+                    obj,
+                    "tangent_modulus_ratio",
+                    0.001,
+                    0.95,
+                    true,
+                ) {
+                    Ok(v) => v.unwrap_or(0.05),
+                    Err(e) => return e,
+                };
+                let tangent_modulus_mpa =
+                    match parse_opt_strict_f64_range(obj, "tangent_modulus_mpa", 0.0, 1.0e9, false)
+                    {
+                        Ok(v) => {
+                            v.unwrap_or_else(|| self.doc.material.youngs_modulus_mpa() * et_ratio)
+                        }
+                        Err(e) => return e,
+                    };
                 let num_load_steps = match parse_nonlinear_fem_steps(args, 6, 20) {
                     Ok(n) => n,
                     Err(msg) => {
@@ -5317,11 +5492,17 @@ impl AgentSession {
                 };
             }
             "buckling" => {
-                let num_modes = args
-                    .get("num_modes")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(2)
-                    .clamp(1, 12) as usize;
+                let num_modes = match parse_opt_strict_usize(obj, "num_modes") {
+                    Ok(Some(n)) if (1..=12).contains(&n) => n,
+                    Ok(Some(n)) => {
+                        return ToolResult::err(
+                            format!("Invalid buckling 'num_modes'={n}: must be in [1, 12]"),
+                            json!({ "field": "num_modes", "value": n }),
+                        );
+                    }
+                    Ok(None) => 2,
+                    Err(e) => return e,
+                };
                 let bk_cfg = BucklingFemConfig::from_fem_config(cfg.clone(), num_modes);
                 let (bound_snapshot, solve_res) = if cfg.material == self.doc.material {
                     match FemSolveSnapshot::capture(&self.doc, &self.last_build) {
@@ -5397,15 +5578,15 @@ impl AgentSession {
             }
         }
 
-        let min_required_sf = args
-            .get("min_safety_factor")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.5);
-        let attach_evidence = args
-            .get("attach_evidence")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let min_required_sf =
+            match parse_opt_strict_f64_range(obj, "min_safety_factor", 0.0, 1.0e6, false) {
+                Ok(v) => v.unwrap_or(1.5),
+                Err(e) => return e,
+            };
+        let attach_evidence = match parse_opt_strict_bool(obj, "attach_evidence") {
+            Ok(v) => v.unwrap_or(true),
+            Err(e) => return e,
+        };
         let bound_snapshot = if cfg.material == self.doc.material {
             hainbuch_core::fem::FemSolveSnapshot::capture(&self.doc, &self.last_build).ok()
         } else {
@@ -5501,9 +5682,16 @@ impl AgentSession {
             }
         }
 
+        let fem_ok = res.converged
+            && matches!(res.status, hainbuch_core::fem::FemStatus::Valid)
+            && res.overall_verdict != OverallEngineeringVerdict::Fail;
         ToolResult::ok(json!({
-            "ok": res.converged && matches!(res.status, hainbuch_core::fem::FemStatus::Valid),
+            "ok": fem_ok,
             "status": format!("{:?}", res.status),
+            "overall_verdict": res.overall_verdict,
+            "safety_release_allowed": res.safety_release_allowed,
+            "numerical_solve_converged": res.numerical_solve_converged,
+            "physical_validity": res.physical_validity,
             "validation_level": "NumericalSimulation",
             "mesher_used": res.mesher_used,
             "fixed_face_ids": cfg.fixed_face_ids,
@@ -6656,34 +6844,41 @@ impl AgentSession {
     // Tool 17: cad_dfm_check
     // -------------------------------------------------------------------------
     fn tool_dfm_check(&self, args: &Value) -> ToolResult {
+        const DFM_ALLOWED_KEYS: &[&str] = &[
+            "stock_allowance_mm",
+            "min_wall_mm",
+            "min_fillet_mm",
+            "max_hole_aspect_ratio",
+        ];
+        let obj = match validate_allowed_tool_keys(args, "cad_dfm_check", DFM_ALLOWED_KEYS) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
         if self.last_build.solid.is_none() {
             return ToolResult::err("No valid 3D solid available for DFM check", json!({}));
         }
         let mp = &self.last_build.mass_props;
         let mesh = &self.last_build.mesh;
-        let stock_allow = args
-            .get("stock_allowance_mm")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(2.0)
-            .clamp(0.0, 25.0);
-        let min_wall_mm = args
-            .get("min_wall_mm")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.5)
-            .clamp(0.1, 1_000.0);
-        let min_fillet_mm = args
-            .get("min_fillet_mm")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.5)
-            .clamp(0.05, 500.0);
-        let max_hole_aspect = args
-            .get("max_hole_aspect_ratio")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .unwrap_or(6.0)
-            .clamp(1.0, 100.0);
+        let stock_allow =
+            match parse_opt_strict_f64_range(obj, "stock_allowance_mm", 0.0, 25.0, true) {
+                Ok(v) => v.unwrap_or(2.0),
+                Err(e) => return e,
+            };
+        let min_wall_mm = match parse_opt_strict_f64_range(obj, "min_wall_mm", 0.0, 1_000.0, false)
+        {
+            Ok(v) => v.unwrap_or(1.5),
+            Err(e) => return e,
+        };
+        let min_fillet_mm =
+            match parse_opt_strict_f64_range(obj, "min_fillet_mm", 0.0, 500.0, false) {
+                Ok(v) => v.unwrap_or(0.5),
+                Err(e) => return e,
+            };
+        let max_hole_aspect =
+            match parse_opt_strict_f64_range(obj, "max_hole_aspect_ratio", 1.0, 100.0, true) {
+                Ok(v) => v.unwrap_or(6.0),
+                Err(e) => return e,
+            };
 
         let dx = (mp.bbox_max[0] - mp.bbox_min[0]).max(0.0);
         let dy = (mp.bbox_max[1] - mp.bbox_min[1]).max(0.0);
@@ -7173,23 +7368,43 @@ impl AgentSession {
             ));
         }
 
-        let clamped_score = score.clamp(0, 100);
-        let grade = match clamped_score {
-            90..=100 => "A",
-            75..=89 => "B",
-            60..=74 => "C",
-            _ => "D",
-        };
-        let high_risk_count = risk_flags
-            .iter()
-            .filter(|f| f.get("severity").and_then(|v| v.as_str()) == Some("high"))
-            .count();
+        let mut extra_blocking_reasons: Vec<String> = Vec::new();
+        let mut advisory_warning_count: usize = 0;
+        for f in &risk_flags {
+            let sev = f.get("severity").and_then(|v| v.as_str()).unwrap_or("");
+            let code = f.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let msg = f.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            if sev == "high" {
+                if code != "THIN_LOCAL_WALL_3D" {
+                    extra_blocking_reasons.push(format!("{code}: {msg}"));
+                }
+            } else {
+                advisory_warning_count += 1;
+            }
+        }
+        let verdict_summary = DfmVerdictSummary::evaluate_with_wall_thickness(
+            score,
+            Some(&wt_report),
+            extra_blocking_reasons,
+            Vec::new(),
+            advisory_warning_count,
+        );
 
         ToolResult::ok(json!({
             "ok": true,
-            "passed": high_risk_count == 0,
-            "dfm_score": clamped_score,
-            "grade": grade,
+            "overall_verdict": verdict_summary.overall_verdict,
+            "passed": verdict_summary.passed,
+            "blocking_failed": verdict_summary.blocking_failed,
+            "blocking_reasons": verdict_summary.blocking_reasons,
+            "not_verified_reasons": verdict_summary.not_verified_reasons,
+            "advisory_warning_count": verdict_summary.advisory_warning_count,
+            "advisory_score": verdict_summary.advisory_score,
+            "advisory_grade": verdict_summary.advisory_grade,
+            "score_is_advisory_only": verdict_summary.score_is_advisory_only,
+            "dfm_verdict_summary": verdict_summary.summary,
+            "dfm_score": verdict_summary.advisory_score,
+            "dfm_score_note": "advisory_only_non_gating",
+            "grade": verdict_summary.advisory_grade,
             "part_name": self.doc.name,
             "material": format!("{:?}", self.doc.material),
             "material_label": self.doc.material.name(),
@@ -8521,6 +8736,7 @@ impl AgentSession {
         let drawing_fp = compute_drawing_fingerprint(&drw, &model_fp);
         let invalidation_reason = drw.approval_invalidation_reason(&model_fp);
         let is_approved = invalidation_reason.is_none();
+        let pmi_partition = partition_model_vs_drawing_pmi(&self.doc, &drw);
 
         let orientation_str = match drw.orientation {
             SheetOrientation::Landscape => "landscape",
@@ -8547,6 +8763,9 @@ impl AgentSession {
             "manual_dimensions_count": drw.manual_dimensions.len(),
             "datum_tags_count": drw.datum_tags.len(),
             "gdt_callouts_count": drw.gdt_callouts.len(),
+            "model_pmi_gdt_count": pmi_partition.model_pmi_gdt_count,
+            "drawing_only_gdt_count": pmi_partition.drawing_only_gdt_count,
+            "deduplicated_total_gdt_count": pmi_partition.deduplicated_total_gdt_count,
             "detail_views_count": drw.detail_views.len(),
             "auxiliary_views_count": drw.auxiliary_views.len(),
             "manual_dimensions": drw.manual_dimensions,
@@ -8561,6 +8780,13 @@ impl AgentSession {
             "approval_invalidation_reason": invalidation_reason,
         });
         self.last_drawing = Some(drw);
+        if added_gdt > 0 && self.verification_gate_engaged {
+            self.verified_model_binding = None;
+            self.last_verification_invalidation_reason = Some(
+                "DrawingOnly GD&T annotations modified via cad_drawing_annotate after verification — re-verify before release"
+                    .to_string(),
+            );
+        }
         ToolResult::ok(payload)
     }
 
@@ -9463,36 +9689,73 @@ impl AgentSession {
     // Tool 24: cad_modal_analysis
     // -------------------------------------------------------------------------
     fn tool_modal_analysis(&self, args: &Value) -> ToolResult {
+        const MODAL_ALLOWED_KEYS: &[&str] = &[
+            "num_modes",
+            "mesher",
+            "grid_resolution",
+            "fixed_side",
+            "fixed_face_ids",
+            "include_campbell",
+            "campbell_only",
+            "operating_rpm",
+            "campbell_max_rpm",
+            "bearing_stiffness_n_mm",
+            "bearing_span_mm",
+            "overhang_mm",
+            "harmonic_order",
+            "min_separation_margin_pct",
+            "spin_axis",
+            "bearing_damping_ratio",
+            "bearing_anisotropy_ratio",
+            "residual_unbalance_g_mm",
+        ];
+        let obj = match validate_allowed_tool_keys(args, "cad_modal_analysis", MODAL_ALLOWED_KEYS) {
+            Ok(o) => o,
+            Err(e) => return e,
+        };
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for modal analysis", json!({}));
         };
-        let num_modes = args
-            .get("num_modes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(4)
-            .clamp(1, 6) as usize;
+        let raw_num_modes = match parse_opt_strict_usize(obj, "num_modes") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let num_modes = match validate_opt_modal_num_modes(raw_num_modes) {
+            Ok(n) => n,
+            Err(msg) => return ToolResult::err(msg, json!({ "field": "num_modes" })),
+        };
         let mut cfg = FemConfig {
             material: self.doc.material,
             ..Default::default()
         };
-        if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
-            cfg.grid_resolution = res.clamp(4, 20) as usize;
-        }
-        if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
-            cfg.mesher = match m.to_ascii_lowercase().as_str() {
-                "tet4" | "gmsh" | "conformal" | "conformal_tet4" => {
-                    FemMesherKind::ConformalTet4Gmsh
-                }
-                "tet10" | "quadratic" | "conformal_tet10" => FemMesherKind::ConformalTet10Gmsh,
-                "hex8" | "voxel" => FemMesherKind::VoxelHex8,
-                _ => FemMesherKind::AutoConformalTet4,
+        let raw_grid_res = match parse_opt_strict_usize(obj, "grid_resolution") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.grid_resolution = match validate_opt_fem_grid_resolution(raw_grid_res) {
+            Ok(res) => res,
+            Err(msg) => return ToolResult::err(msg, json!({ "field": "grid_resolution" })),
+        };
+        let raw_mesher = match parse_opt_strict_str(obj, "mesher") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.mesher = match FemMesherKind::parse_optional_strict(
+            raw_mesher,
+            FemMesherKind::AutoConformalTet4,
+        ) {
+            Ok(m) => m,
+            Err(msg) => return ToolResult::err(msg, json!({ "field": "mesher" })),
+        };
+        let raw_fixed_side = match parse_opt_strict_str(obj, "fixed_side") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        cfg.fixed_side =
+            match BoundarySide::parse_optional_strict(raw_fixed_side, BoundarySide::BottomY) {
+                Ok(side) => side,
+                Err(msg) => return ToolResult::err(msg, json!({ "field": "fixed_side" })),
             };
-        }
-        if let Some(fs) = args.get("fixed_side").and_then(|v| v.as_str()) {
-            if let Some(side) = parse_boundary_side(fs) {
-                cfg.fixed_side = side;
-            }
-        }
         let fixed_face_ids = match parse_opt_strict_u32_array(args, "fixed_face_ids", 4096) {
             Ok(v) => v,
             Err(e) => return ToolResult::err(e, json!({})),
@@ -9501,62 +9764,173 @@ impl AgentSession {
             cfg.fixed_face_ids = fixed_face_ids;
         }
 
-        let want_campbell = args
-            .get("include_campbell")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || args.get("campbell_max_rpm").is_some()
-            || args
-                .get("campbell_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let campbell_only = args
-            .get("campbell_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let include_campbell = match parse_opt_strict_bool(obj, "include_campbell") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
+        let campbell_only = match parse_opt_strict_bool(obj, "campbell_only") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return e,
+        };
+        let operating_rpm_opt = match parse_opt_strict_f64_finite(obj, "operating_rpm") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let campbell_max_rpm_opt = match parse_opt_strict_f64_finite(obj, "campbell_max_rpm") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let spin_axis_opt = match parse_opt_strict_str(obj, "spin_axis") {
+            Ok(Some(ax)) => match parse_balancing_axis(ax) {
+                Some(a) => Some(a),
+                None => {
+                    return ToolResult::err(
+                        format!("Invalid 'spin_axis'='{ax}' (expected X, Y, or Z)"),
+                        json!({ "field": "spin_axis", "value": ax, "valid": ["X", "Y", "Z"] }),
+                    );
+                }
+            },
+            Ok(None) => None,
+            Err(e) => return e,
+        };
+        let bearing_stiffness_opt =
+            match parse_opt_strict_f64_range(obj, "bearing_stiffness_n_mm", 0.0, 1.0e12, false) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        let bearing_span_opt =
+            match parse_opt_strict_f64_range(obj, "bearing_span_mm", 0.0, 1.0e6, false) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        let overhang_opt = match parse_opt_strict_f64_range(obj, "overhang_mm", 0.0, 1.0e6, true) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let harmonic_order_opt = match parse_opt_strict_usize(obj, "harmonic_order") {
+            Ok(Some(v)) if v <= 64 => Some(v as u32),
+            Ok(Some(v)) => {
+                return ToolResult::err(
+                    format!("Invalid 'harmonic_order'={v}: must be in [0, 64]"),
+                    json!({ "field": "harmonic_order", "value": v }),
+                );
+            }
+            Ok(None) => None,
+            Err(e) => return e,
+        };
+        let min_sep_opt =
+            match parse_opt_strict_f64_range(obj, "min_separation_margin_pct", 0.0, 100.0, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        let damping_opt =
+            match parse_opt_strict_f64_range(obj, "bearing_damping_ratio", 0.0, 0.7, true) {
+                Ok(Some(v)) if v < 0.7 => Some(v),
+                Ok(Some(v)) => {
+                    return ToolResult::err(
+                        format!("Invalid 'bearing_damping_ratio'={v}: must be in [0.0, 0.7)"),
+                        json!({ "field": "bearing_damping_ratio", "value": v }),
+                    );
+                }
+                Ok(None) => None,
+                Err(e) => return e,
+            };
+        let anisotropy_opt =
+            match parse_opt_strict_f64_range(obj, "bearing_anisotropy_ratio", 0.1, 1.0, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        let unbalance_opt =
+            match parse_opt_strict_f64_range(obj, "residual_unbalance_g_mm", 0.0, 1.0e9, true) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+
+        let want_campbell = include_campbell || campbell_max_rpm_opt.is_some() || campbell_only;
+        // Always validate explicitly supplied RPM inputs even if want_campbell is false
+        // so non-positive / inconsistent RPM inputs never fail silently.
+        if !want_campbell {
+            if let Some(op) = operating_rpm_opt {
+                if let Err(msg) = validate_campbell_rpm_inputs(op, None) {
+                    return ToolResult::err(msg, json!({ "field": "operating_rpm", "value": op }));
+                }
+            }
+        }
+
+        let mut campbell_rpm_ceiling_error: Option<String> = None;
         let campbell_report = if want_campbell {
             let mut ccfg = hainbuch_core::rotordynamics::CampbellConfig::default();
-            if let Some(ax) = args.get("spin_axis").and_then(|v| v.as_str()) {
-                ccfg.spin_axis = match ax.trim().to_ascii_uppercase().as_str() {
-                    "X" => BalancingAxis::X,
-                    "Z" => BalancingAxis::Z,
-                    _ => BalancingAxis::Y,
-                };
+            if let Some(ax) = spin_axis_opt {
+                ccfg.spin_axis = ax;
             }
-            if let Some(v) = args.get("operating_rpm").and_then(|v| v.as_f64()) {
-                ccfg.operating_rpm = v;
+            let req_op_rpm = operating_rpm_opt.unwrap_or(ccfg.operating_rpm);
+            match validate_campbell_rpm_inputs(req_op_rpm, campbell_max_rpm_opt) {
+                Ok(validated) => {
+                    ccfg.operating_rpm = validated.operating_rpm;
+                    ccfg.max_rpm = validated.max_rpm;
+                }
+                Err(msg) => {
+                    let is_domain_error = !req_op_rpm.is_finite()
+                        || req_op_rpm <= 0.0
+                        || campbell_max_rpm_opt
+                            .is_some_and(|m| !m.is_finite() || m <= 0.0 || m < req_op_rpm);
+                    if is_domain_error {
+                        return ToolResult::err(
+                            msg,
+                            json!({
+                                "field": "operating_rpm",
+                                "operating_rpm": req_op_rpm,
+                                "campbell_max_rpm": campbell_max_rpm_opt,
+                            }),
+                        );
+                    }
+                    let exceeds_ceiling = req_op_rpm > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM
+                        || campbell_max_rpm_opt
+                            .is_some_and(|m| m > CAMPBELL_MAX_PHYSICAL_SEARCH_RPM);
+                    if !exceeds_ceiling {
+                        return ToolResult::err(
+                            msg,
+                            json!({
+                                "field": "operating_rpm",
+                                "operating_rpm": req_op_rpm,
+                                "campbell_max_rpm": campbell_max_rpm_opt,
+                            }),
+                        );
+                    }
+                    // Exceeded physical operating/search RPM ceiling (e.g. 1e9 rpm):
+                    // preserve exact OutOfPhysicalValidity CampbellReport diagnostics while
+                    // failing closed (overall_verdict=FAIL, ok=false, operational_release_allowed=false)!
+                    campbell_rpm_ceiling_error = Some(msg);
+                    ccfg.operating_rpm = req_op_rpm;
+                    if let Some(m) = campbell_max_rpm_opt {
+                        ccfg.max_rpm = m;
+                    } else {
+                        ccfg.max_rpm = (req_op_rpm * 2.5).max(ccfg.max_rpm);
+                    }
+                }
             }
-            if let Some(v) = args.get("campbell_max_rpm").and_then(|v| v.as_f64()) {
-                ccfg.max_rpm = v;
-            }
-            if let Some(v) = args.get("bearing_stiffness_n_mm").and_then(|v| v.as_f64()) {
+            if let Some(v) = bearing_stiffness_opt {
                 ccfg.bearing_stiffness_n_mm = v;
             }
-            if let Some(v) = args.get("bearing_span_mm").and_then(|v| v.as_f64()) {
+            if let Some(v) = bearing_span_opt {
                 ccfg.bearing_span_mm = v;
             }
-            if let Some(v) = args.get("overhang_mm").and_then(|v| v.as_f64()) {
+            if let Some(v) = overhang_opt {
                 ccfg.overhang_mm = v;
             }
-            if let Some(v) = args.get("harmonic_order").and_then(|v| v.as_u64()) {
-                ccfg.harmonic_order = v as u32;
+            if let Some(v) = harmonic_order_opt {
+                ccfg.harmonic_order = v;
             }
-            if let Some(v) = args
-                .get("min_separation_margin_pct")
-                .and_then(|v| v.as_f64())
-            {
+            if let Some(v) = min_sep_opt {
                 ccfg.min_separation_margin_pct = v;
             }
-            if let Some(v) = args.get("bearing_damping_ratio").and_then(|v| v.as_f64()) {
+            if let Some(v) = damping_opt {
                 ccfg.bearing_damping_ratio = v;
             }
-            if let Some(v) = args
-                .get("bearing_anisotropy_ratio")
-                .and_then(|v| v.as_f64())
-            {
+            if let Some(v) = anisotropy_opt {
                 ccfg.bearing_anisotropy_ratio = v;
             }
-            if let Some(v) = args.get("residual_unbalance_g_mm").and_then(|v| v.as_f64()) {
+            if let Some(v) = unbalance_opt {
                 ccfg.residual_unbalance_g_mm = v;
             }
             let inertia = solid.inertia_tensor();
@@ -9571,11 +9945,25 @@ impl AgentSession {
         };
         if campbell_only {
             if let Some(campbell) = campbell_report {
-                return ToolResult::ok(json!({
-                    "ok": campbell.passed,
+                let campbell_ok = campbell.passed
+                    && campbell.overall_verdict.is_pass()
+                    && campbell.operational_release_allowed;
+                let mut payload = json!({
+                    "ok": campbell_ok,
                     "mode": "campbell_rotordynamics",
+                    "passed": campbell.passed,
+                    "overall_verdict": campbell.overall_verdict,
+                    "operational_release_allowed": campbell.operational_release_allowed,
+                    "physical_validity": campbell.physical_validity,
+                    "model_provenance": campbell.model_provenance,
                     "campbell_diagram": campbell,
-                }));
+                });
+                if let (Some(err_msg), Some(pobj)) =
+                    (campbell_rpm_ceiling_error, payload.as_object_mut())
+                {
+                    pobj.insert("rpm_input_validation_error".into(), json!(err_msg));
+                }
+                return ToolResult::ok(payload);
             }
         }
 
@@ -9605,6 +9993,22 @@ impl AgentSession {
                 Some(&self.last_build.tnp_registry),
             )
             .is_ok();
+        let combined = evaluate_combined_modal_campbell_verdict(&res, campbell_report.as_ref());
+        let modal_num_ok = matches!(res.status, FemStatus::Valid)
+            && !res.modes.is_empty()
+            && res.numerical_eigen_converged
+            && integrity_verified;
+        let campbell_failed_or_unverified = campbell_report.as_ref().is_some_and(|c| {
+            !c.passed || !c.overall_verdict.is_pass() || !c.operational_release_allowed
+        });
+        let modal_ok = modal_num_ok
+            && combined.overall_verdict != OverallEngineeringVerdict::Fail
+            && !campbell_failed_or_unverified;
+        let release_classification = if res.release_bindable {
+            MultiPhysicsReleaseClassification::ReleaseBindable
+        } else {
+            MultiPhysicsReleaseClassification::ExploratoryNotReleaseBound
+        };
         let modes_json: Vec<Value> = res
             .modes
             .iter()
@@ -9618,8 +10022,15 @@ impl AgentSession {
             })
             .collect();
         let mut out = json!({
-            "ok": matches!(res.status, FemStatus::Valid) && !res.modes.is_empty() && integrity_verified,
+            "ok": modal_ok,
             "status": format!("{:?}", res.status),
+            "overall_verdict": combined.overall_verdict,
+            "numerical_eigen_converged": res.numerical_eigen_converged,
+            "release_bindable": res.release_bindable,
+            "operational_release_allowed": combined.operational_release_allowed,
+            "model_provenance": res.model_provenance,
+            "convergence": res.convergence,
+            "combined_verdict": combined,
             "mesher_used": res.mesher_used,
             "num_elements": res.num_elements,
             "num_nodes": res.num_nodes,
@@ -9631,18 +10042,29 @@ impl AgentSession {
             "integrity_schema_version": res.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
             "integrity_verified": integrity_verified,
             "model_binding_verified": model_binding_verified,
-            "release_binding_supported": true,
-            "release_classification": MultiPhysicsReleaseClassification::ReleaseBindable,
+            "release_binding_supported": res.release_bindable,
+            "release_classification": release_classification,
             "externally_physically_validated": false,
             "model_hash": res.integrity.as_ref().and_then(|c| c.model_hash.clone()),
             "physics_config_sha256": res.integrity.as_ref().map(|c| c.physics_config_sha256.clone()),
             "result_payload_sha256": res.integrity.as_ref().map(|c| c.result_payload_sha256.clone()),
         });
-        if let (Some(campbell), Some(obj)) = (campbell_report, out.as_object_mut()) {
-            obj.insert(
-                "campbell_diagram".into(),
-                serde_json::to_value(campbell).unwrap_or_default(),
-            );
+        if let Some(pobj) = out.as_object_mut() {
+            if let Some(ref disc) = combined.frequency_discrepancy {
+                pobj.insert(
+                    "frequency_discrepancy".into(),
+                    serde_json::to_value(disc).unwrap_or_default(),
+                );
+            }
+            if let Some(err_msg) = campbell_rpm_ceiling_error {
+                pobj.insert("rpm_input_validation_error".into(), json!(err_msg));
+            }
+            if let Some(campbell) = campbell_report {
+                pobj.insert(
+                    "campbell_diagram".into(),
+                    serde_json::to_value(campbell).unwrap_or_default(),
+                );
+            }
         }
         ToolResult::ok(out)
     }
@@ -10664,6 +11086,12 @@ impl AgentSession {
             &parsed.spec,
             effective_deflection,
         );
+        let drawing_only_gdt_count = self.drawing_only_gdt_count();
+        let _ = report.apply_drawing_only_gdt_gate(
+            drawing_only_gdt_count,
+            parsed.pmi_verification_scope,
+            parsed.spec.verify_pmi_gdt,
+        );
         let parsed_scenario = parsed.coupled_scenario;
         let coupled_envelope = parsed_scenario.as_ref().map(|sc| {
             hainbuch_core::engineering::evaluate_coupled_engineering_envelope(
@@ -10778,6 +11206,8 @@ impl AgentSession {
             release_decision.as_ref(),
         );
         let release_allowed = overall_verdict.is_pass()
+            && report.drawing_release_allowed
+            && report.unverified_drawing_only_gdt_count == 0
             && evidence_graph.as_ref().is_none_or(|g| g.release_allowed)
             && release_decision.as_ref().is_none_or(|d| d.release_allowed);
         let passed = report.overall_passed && overall_verdict.is_pass() && release_allowed;
@@ -10812,6 +11242,14 @@ impl AgentSession {
             .as_ref()
             .map(|eg| eg.structural_fem_ledger_statuses())
             .filter(|v| !v.is_empty());
+        let annotated_model_pmi_count = report
+            .gdt_metrology
+            .as_ref()
+            .map_or(self.doc.pmi_gdt.len(), |g| g.annotated_model_pmi_count);
+        let evaluated_gdt_count = report
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.evaluated_gdt_count);
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -10822,6 +11260,11 @@ impl AgentSession {
             );
             obj.insert("overall_passed".into(), json!(passed));
             obj.insert("release_allowed".into(), json!(release_allowed));
+            obj.insert(
+                "annotated_model_pmi_count".into(),
+                json!(annotated_model_pmi_count),
+            );
+            obj.insert("evaluated_gdt_count".into(), json!(evaluated_gdt_count));
             obj.insert(
                 "criteria_digest_sha256".into(),
                 json!(parsed.criteria_digest_sha256),
@@ -11445,8 +11888,35 @@ impl AgentSession {
                 .unwrap_or(true),
         };
 
-        let calculix_probe = probe_calculix_solver();
-        let calculix_installed = calculix_probe.status.is_runnable();
+        let refresh_probe = match args.get("refresh_solver_probe") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return ToolResult::err(
+                    format!(
+                        "Field 'refresh_solver_probe' must be a boolean (got {})",
+                        json_type_label(other)
+                    ),
+                    json!({ "field": "refresh_solver_probe" }),
+                );
+            }
+        };
+        let calculix_probe = if refresh_probe {
+            refresh_calculix_solver_verified()
+        } else {
+            detect_calculix_solver_verified()
+        };
+        let calculix_installed = calculix_probe.is_execution_verified();
+        let calculix_diagnostic = calculix_probe.diagnostics.join(" | ");
+        let calculix_not_ready_msg = if calculix_probe.tier
+            == CalculixProbeTier::ExecutionProbeFailed
+        {
+            format!(
+                "CalculiX (ccx) failed minimal-solve execution probe (tier=ExecutionProbeFailed, execution_verified=false): {calculix_diagnostic}"
+            )
+        } else {
+            "CalculiX (ccx) solver binary not found or not execution-verified. Install CalculiX (e.g. `brew install calculix-ccx`) or set `HAINBUCH_CCX_BIN`.".to_string()
+        };
 
         let export_and_validate =
             |out_p: &Path| -> Result<(CalculixExportReport, Vec<String>), ToolResult> {
@@ -11531,6 +12001,23 @@ impl AgentSession {
                     obj.insert("part_name".into(), json!(target_part_doc.name));
                     obj.insert("source".into(), json!(source_label));
                     obj.insert("calculix_installed".into(), json!(calculix_installed));
+                    obj.insert(
+                        "calculix_probe_tier".into(),
+                        serde_json::to_value(calculix_probe.tier).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "version_banner_compatible".into(),
+                        json!(calculix_probe.version_banner_compatible),
+                    );
+                    obj.insert(
+                        "execution_verified".into(),
+                        json!(calculix_probe.execution_verified),
+                    );
+                    obj.insert("diagnostic".into(), json!(calculix_diagnostic));
+                    obj.insert(
+                        "calculix_probe".into(),
+                        serde_json::to_value(&calculix_probe).unwrap_or_default(),
+                    );
                 }
                 ToolResult::ok(payload)
             }
@@ -11554,6 +12041,23 @@ impl AgentSession {
                     obj.insert("source".into(), json!(source_label));
                     obj.insert("multi_body_assembly".into(), json!(use_multi_body));
                     obj.insert("calculix_installed".into(), json!(calculix_installed));
+                    obj.insert(
+                        "calculix_probe_tier".into(),
+                        serde_json::to_value(calculix_probe.tier).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "version_banner_compatible".into(),
+                        json!(calculix_probe.version_banner_compatible),
+                    );
+                    obj.insert(
+                        "execution_verified".into(),
+                        json!(calculix_probe.execution_verified),
+                    );
+                    obj.insert("diagnostic".into(), json!(calculix_diagnostic));
+                    obj.insert(
+                        "calculix_probe".into(),
+                        serde_json::to_value(&calculix_probe).unwrap_or_default(),
+                    );
                     obj.insert("deck_valid".into(), json!(deck_valid));
                     obj.insert("validation_errors".into(), json!(validation_errors));
                     obj.insert("load_case".into(), json!(load_case));
@@ -11601,11 +12105,16 @@ impl AgentSession {
                 }
                 if !calculix_installed {
                     return ToolResult::err(
-                        "CalculiX (ccx) solver binary not found. Install CalculiX (e.g. `brew install calculix-ccx`) or set `HAINBUCH_CCX_BIN`.",
+                        calculix_not_ready_msg.clone(),
                         json!({
                             "mode": "run_calculix",
                             "multi_body_assembly": use_multi_body,
                             "calculix_installed": false,
+                            "calculix_probe_tier": calculix_probe.tier,
+                            "version_banner_compatible": calculix_probe.version_banner_compatible,
+                            "execution_verified": calculix_probe.execution_verified,
+                            "diagnostic": calculix_diagnostic,
+                            "calculix_probe": calculix_probe,
                             "validation_errors": validation_errors,
                             "export_report": export_report,
                         }),
@@ -11619,7 +12128,12 @@ impl AgentSession {
                             json!({
                                 "mode": "run_calculix",
                                 "multi_body_assembly": use_multi_body,
-                                "calculix_installed": true,
+                                "calculix_installed": calculix_installed,
+                                "calculix_probe_tier": calculix_probe.tier,
+                                "version_banner_compatible": calculix_probe.version_banner_compatible,
+                                "execution_verified": calculix_probe.execution_verified,
+                                "diagnostic": calculix_diagnostic,
+                                "calculix_probe": calculix_probe,
                                 "validation_errors": validation_errors,
                                 "export_report": export_report,
                             }),
@@ -11634,6 +12148,23 @@ impl AgentSession {
                     obj.insert("part_name".into(), json!(target_part_doc.name));
                     obj.insert("multi_body_assembly".into(), json!(use_multi_body));
                     obj.insert("calculix_installed".into(), json!(true));
+                    obj.insert(
+                        "calculix_probe_tier".into(),
+                        serde_json::to_value(calculix_probe.tier).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "version_banner_compatible".into(),
+                        json!(calculix_probe.version_banner_compatible),
+                    );
+                    obj.insert(
+                        "execution_verified".into(),
+                        json!(calculix_probe.execution_verified),
+                    );
+                    obj.insert("diagnostic".into(), json!(calculix_diagnostic));
+                    obj.insert(
+                        "calculix_probe".into(),
+                        serde_json::to_value(&calculix_probe).unwrap_or_default(),
+                    );
                     obj.insert("load_case".into(), json!(load_case));
                     obj.insert("validation_errors".into(), json!(validation_errors));
                     obj.insert(
@@ -11652,14 +12183,25 @@ impl AgentSession {
                 ToolResult::ok(payload)
             }
             "scan" => {
-                let scan_report = run_assembly_tolerance_scan_with_options(
-                    &assembly_name,
-                    &load_case,
-                    &specs,
-                    sample_count,
-                    halton_seed,
-                    Some(scan_identity),
-                );
+                let scan_report = if active_asm_ref.is_none() {
+                    run_tolerance_scan_with_context(
+                        target_part_doc,
+                        &self.last_build,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    run_assembly_tolerance_scan_with_options(
+                        &assembly_name,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                        Some(scan_identity),
+                    )
+                };
                 let (calculix_export, validation_errors) =
                     if let Some(ref out_p) = validated_out_path {
                         match export_and_validate(out_p) {
@@ -11676,6 +12218,19 @@ impl AgentSession {
                     obj.insert("source".into(), json!(source_label));
                     obj.insert("multi_body_assembly".into(), json!(use_multi_body));
                     obj.insert("calculix_installed".into(), json!(calculix_installed));
+                    obj.insert(
+                        "calculix_probe_tier".into(),
+                        serde_json::to_value(calculix_probe.tier).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "version_banner_compatible".into(),
+                        json!(calculix_probe.version_banner_compatible),
+                    );
+                    obj.insert(
+                        "execution_verified".into(),
+                        json!(calculix_probe.execution_verified),
+                    );
+                    obj.insert("diagnostic".into(), json!(calculix_diagnostic));
                     obj.insert(
                         "calculix_probe".into(),
                         serde_json::to_value(&calculix_probe).unwrap_or_default(),
@@ -11696,14 +12251,25 @@ impl AgentSession {
             "full" => {
                 let (_def_doc, defeature_report) =
                     defeature_for_simulation(target_part_doc, &defeature_cfg, true);
-                let scan_report = run_assembly_tolerance_scan_with_options(
-                    &assembly_name,
-                    &load_case,
-                    &specs,
-                    sample_count,
-                    halton_seed,
-                    Some(scan_identity),
-                );
+                let scan_report = if active_asm_ref.is_none() {
+                    run_tolerance_scan_with_context(
+                        target_part_doc,
+                        &self.last_build,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                    )
+                } else {
+                    run_assembly_tolerance_scan_with_options(
+                        &assembly_name,
+                        &load_case,
+                        &specs,
+                        sample_count,
+                        halton_seed,
+                        Some(scan_identity),
+                    )
+                };
 
                 let _temp_dir: Option<PrivateTempDir>;
                 let (calculix_export, validation_errors, solve_result) = if validated_out_path
@@ -11757,17 +12323,22 @@ impl AgentSession {
                         }
                         if !calculix_installed {
                             return ToolResult::err(
-                                    "CalculiX (ccx) solver binary not found. Install CalculiX (e.g. `brew install calculix-ccx`) or set `HAINBUCH_CCX_BIN`.",
-                                    json!({
-                                        "mode": "full",
-                                        "multi_body_assembly": use_multi_body,
-                                        "calculix_installed": false,
-                                        "defeature_report": defeature_report,
-                                        "scan_report": scan_report,
-                                        "export_report": rep,
-                                        "validation_errors": errs,
-                                    }),
-                                );
+                                calculix_not_ready_msg.clone(),
+                                json!({
+                                    "mode": "full",
+                                    "multi_body_assembly": use_multi_body,
+                                    "calculix_installed": false,
+                                    "calculix_probe_tier": calculix_probe.tier,
+                                    "version_banner_compatible": calculix_probe.version_banner_compatible,
+                                    "execution_verified": calculix_probe.execution_verified,
+                                    "diagnostic": calculix_diagnostic,
+                                    "calculix_probe": calculix_probe,
+                                    "defeature_report": defeature_report,
+                                    "scan_report": scan_report,
+                                    "export_report": rep,
+                                    "validation_errors": errs,
+                                }),
+                            );
                         }
                         match run_calculix_solver(&inp_path, timeout_secs) {
                             Ok(sr) => Some(sr),
@@ -11777,7 +12348,12 @@ impl AgentSession {
                                     json!({
                                         "mode": "full",
                                         "multi_body_assembly": use_multi_body,
-                                        "calculix_installed": true,
+                                        "calculix_installed": calculix_installed,
+                                        "calculix_probe_tier": calculix_probe.tier,
+                                        "version_banner_compatible": calculix_probe.version_banner_compatible,
+                                        "execution_verified": calculix_probe.execution_verified,
+                                        "diagnostic": calculix_diagnostic,
+                                        "calculix_probe": calculix_probe,
                                         "defeature_report": defeature_report,
                                         "scan_report": scan_report,
                                         "export_report": rep,
@@ -11802,6 +12378,10 @@ impl AgentSession {
                     "part_name": target_part_doc.name,
                     "multi_body_assembly": use_multi_body,
                     "calculix_installed": calculix_installed,
+                    "calculix_probe_tier": calculix_probe.tier,
+                    "version_banner_compatible": calculix_probe.version_banner_compatible,
+                    "execution_verified": calculix_probe.execution_verified,
+                    "diagnostic": calculix_diagnostic,
                     "calculix_probe": calculix_probe,
                     "load_case": load_case,
                     "defeature_report": defeature_report,
@@ -12113,7 +12693,10 @@ impl AgentSession {
                     ),
                 }
             }
-            _ => unreachable!(),
+            other => ToolResult::err(
+                format!("Unknown cad_openfoam_cfd mode '{other}'"),
+                json!({ "mode": other }),
+            ),
         }
     }
 
@@ -12333,6 +12916,7 @@ impl AgentSession {
             all_tolerances_bound: bool,
             release_grade_tolerance_verified: bool,
             diagnostics: Vec<String>,
+            target_binding_reports: Vec<ToleranceTargetBindingReport>,
         }
         let mut working = self.doc.clone();
         let mut tolerance_opt_meta: Option<ToleranceOptMeta> = None;
@@ -12404,29 +12988,110 @@ impl AgentSession {
                     }
                 };
 
-                let confirmed_spec_ids_opt: Option<Vec<String>> =
-                    match args.get("confirmed_spec_ids") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => {
-                            let Some(arr) = v.as_array() else {
+                let confirmed_spec_ids_opt: Option<Vec<String>> = match args
+                    .get("confirmed_spec_ids")
+                {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(arr) = v.as_array() else {
+                            return ToolResult::err(
+                                "'confirmed_spec_ids' must be an array of spec_id strings",
+                                json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                            );
+                        };
+                        let mut out = Vec::with_capacity(arr.len());
+                        let mut seen = HashSet::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
                                 return ToolResult::err(
-                                    "'confirmed_spec_ids' must be an array of spec_id strings",
-                                    json!({ "action": "apply_tolerances" }),
+                                    "Each entry in 'confirmed_spec_ids' must be a string",
+                                    json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
                                 );
                             };
-                            let mut out = Vec::with_capacity(arr.len());
-                            for item in arr {
-                                let Some(s) = item.as_str() else {
-                                    return ToolResult::err(
-                                        "Each entry in 'confirmed_spec_ids' must be a string",
-                                        json!({ "action": "apply_tolerances" }),
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return ToolResult::err(
+                                        "INVALID_CONFIRMATION_ID: Each entry in 'confirmed_spec_ids' must be a non-empty string — 0 mutation",
+                                        json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
                                     );
-                                };
-                                out.push(s.to_string());
                             }
-                            Some(out)
+                            if !seen.insert(trimmed.to_string()) {
+                                return ToolResult::err(
+                                        format!("DUPLICATE_CONFIRMATION_ID: Duplicate spec_id '{trimmed}' in 'confirmed_spec_ids' — 0 mutation"),
+                                        json!({ "action": "apply_tolerances", "spec_id": trimmed, "committed": false, "applied": false }),
+                                    );
+                            }
+                            out.push(trimmed.to_string());
                         }
+                        Some(out)
+                    }
+                };
+                let plan_fingerprint_opt: Option<String> = match args.get("plan_fingerprint_sha256")
+                {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(s) = v.as_str() else {
+                            return ToolResult::err(
+                                "'plan_fingerprint_sha256' must be a 64-char hex SHA-256 string",
+                                json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                            );
+                        };
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            return ToolResult::err(
+                                "INVALID_PLAN_FINGERPRINT: 'plan_fingerprint_sha256' cannot be empty",
+                                json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                            );
+                        }
+                        Some(trimmed.to_string())
+                    }
+                };
+                if plan_fingerprint_opt.is_some() && confirmed_spec_ids_opt.is_none() && !dry_run {
+                    return ToolResult::err(
+                        "EMPTY_CONFIRMATION: 'plan_fingerprint_sha256' requires explicit non-empty 'confirmed_spec_ids' — 0 mutation",
+                        json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                    );
+                }
+
+                let mut policy = match args.get("tolerance_policy") {
+                    None | Some(Value::Null) => ToleranceOptimizationPolicy::default(),
+                    Some(v) => {
+                        match serde_json::from_value::<ToleranceOptimizationPolicy>(v.clone()) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return ToolResult::err(
+                                    format!("Invalid 'tolerance_policy': {e}"),
+                                    json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                                );
+                            }
+                        }
+                    }
+                };
+                if let Some(pn_val) = args.get("policy_name").filter(|v| !v.is_null()) {
+                    let Some(pn) = pn_val.as_str() else {
+                        return ToolResult::err(
+                            "'policy_name' must be a string",
+                            json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                        );
                     };
+                    policy.policy_name = pn.trim().to_string();
+                }
+                if let Some(us_val) = args.get("unit_system").filter(|v| !v.is_null()) {
+                    let Some(us) = us_val.as_str() else {
+                        return ToolResult::err(
+                            "'unit_system' must be a string",
+                            json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                        );
+                    };
+                    policy.unit_system = us.trim().to_string();
+                }
+                if let Err(p_err) = policy.validate() {
+                    return ToolResult::err(
+                        format!("INVALID_POLICY: {p_err}"),
+                        json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                    );
+                }
+
                 let halton_seed = args
                     .get("halton_seed")
                     .or_else(|| args.get("seed"))
@@ -12436,7 +13101,8 @@ impl AgentSession {
                 let loaded_asm_build = loaded_asm_opt
                     .as_ref()
                     .map(|asm| asm.solve_and_build(self.deflection.max(0.2)));
-                let (mut load_case, specs, asm_name) = if let Some(ref asm) = loaded_asm_opt {
+                let active_asm_for_opt = loaded_asm_opt.is_some() || self.last_assembly.is_some();
+                let (mut load_case, mut specs, asm_name) = if let Some(ref asm) = loaded_asm_opt {
                     let (lc, sp) = infer_scan_params_from_assembly(asm, loaded_asm_build.as_ref());
                     (lc, sp, asm.name.clone())
                 } else if let Some(ref asm) = self.last_assembly {
@@ -12447,6 +13113,55 @@ impl AgentSession {
                     let (lc, sp) = infer_scan_params_from_part(&working);
                     (lc, sp, working.name.clone())
                 };
+                if let Some(ct_val) = args.get("custom_tolerances").filter(|v| !v.is_null()) {
+                    match serde_json::from_value::<Vec<ToleranceParameterSpec>>(ct_val.clone()) {
+                        Ok(mut custom) if !custom.is_empty() => {
+                            if custom.len() > 64 {
+                                return ToolResult::err(
+                                    format!(
+                                        "custom_tolerances count {} exceeds safe limit (64)",
+                                        custom.len()
+                                    ),
+                                    json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                                );
+                            }
+                            let raw_arr = ct_val.as_array();
+                            for (i, sp) in custom.iter_mut().enumerate() {
+                                if !sp.current_tol.is_finite()
+                                    || !sp.candidate_wider_tol.is_finite()
+                                    || sp.current_tol <= 0.0
+                                    || sp.candidate_wider_tol <= 0.0
+                                    || sp.current_tol > 1.0e4
+                                    || sp.candidate_wider_tol > 1.0e4
+                                {
+                                    return ToolResult::err(
+                                        format!(
+                                            "custom_tolerances[{i}] tolerance values must be finite and in (0, 1e4]"
+                                        ),
+                                        json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                                    );
+                                }
+                                let has_explicit_prov = raw_arr
+                                    .and_then(|arr| arr.get(i))
+                                    .and_then(|item| item.get("provenance"))
+                                    .is_some_and(|v| !v.is_null());
+                                if !has_explicit_prov
+                                    && sp.provenance == ToleranceSpecProvenance::UnknownUnbound
+                                {
+                                    sp.provenance = ToleranceSpecProvenance::ExplicitManualOverride;
+                                }
+                            }
+                            specs = custom;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Invalid 'custom_tolerances' specification: {e}"),
+                                json!({ "action": "apply_tolerances", "committed": false, "applied": false }),
+                            );
+                        }
+                    }
+                }
 
                 load_case.spindle_rpm = rpm;
                 if let Some(v) = match parse_f64_opt("axial_draw_force_n", 0.0, 1_000_000.0) {
@@ -12502,55 +13217,86 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(128)
                     .clamp(32, 512) as usize;
-                let scan_identity = if let Some(ref asm) = loaded_asm_opt {
-                    compute_tolerance_scan_identity_assembly(
-                        asm,
-                        loaded_asm_build.as_ref(),
-                        &load_case,
-                        &specs,
-                        sample_count,
-                        halton_seed,
-                    )
-                } else if let Some(ref asm) = self.last_assembly {
-                    compute_tolerance_scan_identity_assembly(
-                        asm,
-                        self.last_assembly_build.as_ref(),
+                let scan_report = if !active_asm_for_opt {
+                    run_tolerance_scan_with_context(
+                        &working,
+                        &self.last_build,
                         &load_case,
                         &specs,
                         sample_count,
                         halton_seed,
                     )
                 } else {
-                    compute_tolerance_scan_identity_part(
-                        &working,
-                        self.last_build.solid.as_ref(),
+                    let scan_identity = if let Some(ref asm) = loaded_asm_opt {
+                        compute_tolerance_scan_identity_assembly(
+                            asm,
+                            loaded_asm_build.as_ref(),
+                            &load_case,
+                            &specs,
+                            sample_count,
+                            halton_seed,
+                        )
+                    } else if let Some(ref asm) = self.last_assembly {
+                        compute_tolerance_scan_identity_assembly(
+                            asm,
+                            self.last_assembly_build.as_ref(),
+                            &load_case,
+                            &specs,
+                            sample_count,
+                            halton_seed,
+                        )
+                    } else {
+                        compute_tolerance_scan_identity_part(
+                            &working,
+                            self.last_build.solid.as_ref(),
+                            &load_case,
+                            &specs,
+                            sample_count,
+                            halton_seed,
+                        )
+                    };
+                    run_assembly_tolerance_scan_with_options(
+                        &asm_name,
                         &load_case,
                         &specs,
                         sample_count,
                         halton_seed,
+                        Some(scan_identity),
                     )
                 };
-                let scan_report = run_assembly_tolerance_scan_with_options(
-                    &asm_name,
-                    &load_case,
-                    &specs,
-                    sample_count,
-                    halton_seed,
-                    Some(scan_identity),
+                let plan = plan_tolerance_optimizations_with_build(
+                    &working,
+                    &self.last_build,
+                    &scan_report,
+                    &policy,
                 );
-                let plan = plan_tolerance_optimizations(&working, &scan_report);
+                let live_plan_fp = plan.plan_fingerprint_sha256.clone();
                 tolerance_opt_meta = Some(ToleranceOptMeta {
-                    plan,
+                    plan: plan.clone(),
                     scan_identity: scan_report.scan_identity.clone(),
                     all_tolerances_bound: scan_report.all_tolerances_bound,
                     release_grade_tolerance_verified: scan_report.release_grade_tolerance_verified,
                     diagnostics: scan_report.tolerance_binding_diagnostics.clone(),
+                    target_binding_reports: scan_report.target_binding_reports.clone(),
                 });
-                if let Some(ref confirmed_ids) = confirmed_spec_ids_opt {
-                    apply_tolerance_optimizations_confirmed(
+                if dry_run || confirmed_spec_ids_opt.is_none() {
+                    // Strictly read-only preview: NEVER mutates document when unconfirmed or dry_run!
+                    apply_tolerance_optimizations(
                         &mut working,
                         &scan_report,
+                        rpm,
+                        axis,
+                        target_grade,
+                    )
+                } else if let Some(ref confirmed_ids) = confirmed_spec_ids_opt {
+                    let expected_fp = plan_fingerprint_opt.as_deref().unwrap_or(&live_plan_fp);
+                    apply_tolerance_optimization_plan_confirmed(
+                        &mut working,
+                        &scan_report,
+                        &plan,
+                        expected_fp,
                         confirmed_ids,
+                        &policy,
                         rpm,
                         axis,
                         target_grade,
@@ -12679,31 +13425,49 @@ impl AgentSession {
             }
         };
 
-        let attach_tolerance_meta = |payload: &mut Value, meta: Option<&ToleranceOptMeta>| {
-            if let (Some(m), Some(obj)) = (meta, payload.as_object_mut()) {
-                obj.insert(
-                    "tolerance_plan".into(),
-                    serde_json::to_value(&m.plan).unwrap_or_default(),
-                );
-                obj.insert(
-                    "tolerance_scan_identity".into(),
-                    serde_json::to_value(&m.scan_identity).unwrap_or_default(),
-                );
-                obj.insert("all_tolerances_bound".into(), json!(m.all_tolerances_bound));
-                obj.insert(
-                    "release_grade_tolerance_verified".into(),
-                    json!(m.release_grade_tolerance_verified),
-                );
-                obj.insert("tolerance_binding_diagnostics".into(), json!(m.diagnostics));
-            }
-        };
+        let attach_tolerance_meta =
+            |payload: &mut Value, meta: Option<&ToleranceOptMeta>, committed: bool| {
+                if let (Some(m), Some(obj)) = (meta, payload.as_object_mut()) {
+                    obj.insert(
+                        "tolerance_plan".into(),
+                        serde_json::to_value(&m.plan).unwrap_or_default(),
+                    );
+                    obj.insert("plan_id".into(), json!(m.plan.plan_id));
+                    obj.insert(
+                        "plan_fingerprint_sha256".into(),
+                        json!(m.plan.plan_fingerprint_sha256),
+                    );
+                    obj.insert("read_only_preview".into(), json!(!committed));
+                    obj.insert(
+                        "tolerance_scan_identity".into(),
+                        serde_json::to_value(&m.scan_identity).unwrap_or_default(),
+                    );
+                    obj.insert("all_tolerances_bound".into(), json!(m.all_tolerances_bound));
+                    obj.insert(
+                        "release_grade_tolerance_verified".into(),
+                        json!(m.release_grade_tolerance_verified),
+                    );
+                    obj.insert("tolerance_binding_diagnostics".into(), json!(m.diagnostics));
+                    obj.insert(
+                        "target_binding_reports".into(),
+                        serde_json::to_value(&m.target_binding_reports).unwrap_or_default(),
+                    );
+                }
+            };
 
         let opt_res = match opt_res {
             Ok(r) => r,
             Err(e) => {
+                let mut details = json!({
+                    "action": action,
+                    "committed": false,
+                    "applied": false,
+                    "rolled_back": true,
+                });
+                attach_tolerance_meta(&mut details, tolerance_opt_meta.as_ref(), false);
                 return ToolResult::err(
                     format!("Part optimization '{action}' failed: {e}"),
-                    json!({ "action": action, "rolled_back": true }),
+                    details,
                 );
             }
         };
@@ -12718,7 +13482,7 @@ impl AgentSession {
                 obj.insert("rolled_back".into(), json!(false));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
             }
-            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
+            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), false);
             return ToolResult::ok(payload);
         }
 
@@ -12732,7 +13496,7 @@ impl AgentSession {
                 obj.insert("rolled_back".into(), json!(false));
                 obj.insert("can_undo".into(), json!(self.history.can_undo()));
             }
-            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
+            attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), false);
             return ToolResult::ok(payload);
         }
 
@@ -12799,7 +13563,7 @@ impl AgentSession {
             obj.insert("rolled_back".into(), json!(false));
             obj.insert("can_undo".into(), json!(self.history.can_undo()));
         }
-        attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref());
+        attach_tolerance_meta(&mut payload, tolerance_opt_meta.as_ref(), true);
         ToolResult::ok(payload)
     }
 
@@ -13251,15 +14015,205 @@ fn parse_nonlinear_max_newton_iters(args: &Value) -> Result<usize, String> {
     Ok(n as usize)
 }
 
-fn parse_boundary_side(s: &str) -> Option<BoundarySide> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "bottom" | "bottom_y" | "-y" => Some(BoundarySide::BottomY),
-        "top" | "top_y" | "+y" => Some(BoundarySide::TopY),
-        "left" | "left_x" | "-x" => Some(BoundarySide::LeftX),
-        "right" | "right_x" | "+x" => Some(BoundarySide::RightX),
-        "back" | "back_z" | "-z" => Some(BoundarySide::BackZ),
-        "front" | "front_z" | "+z" => Some(BoundarySide::FrontZ),
-        _ => None,
+fn validate_allowed_tool_keys<'a>(
+    args: &'a Value,
+    tool_name: &str,
+    allowed: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, ToolResult> {
+    let Some(obj) = args.as_object() else {
+        return Err(ToolResult::err(
+            format!(
+                "{tool_name} arguments must be a JSON object (got {})",
+                json_type_label(args)
+            ),
+            json!({
+                "tool": tool_name,
+                "expected_type": "object",
+                "actual_type": json_type_label(args),
+            }),
+        ));
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolResult::err(
+                format!("Unknown parameter '{key}' in {tool_name}"),
+                json!({
+                    "tool": tool_name,
+                    "unknown_key": key,
+                    "allowed_keys": allowed,
+                }),
+            ));
+        }
+    }
+    Ok(obj)
+}
+
+fn parse_opt_strict_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<&'a str>, ToolResult> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(ToolResult::err(
+            format!(
+                "Field '{field}' must be a string (got {})",
+                json_type_label(other)
+            ),
+            json!({
+                "field": field,
+                "expected_type": "string",
+                "actual_type": json_type_label(other),
+            }),
+        )),
+    }
+}
+
+fn parse_opt_strict_bool(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<bool>, ToolResult> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(ToolResult::err(
+            format!(
+                "Field '{field}' must be a boolean (got {})",
+                json_type_label(other)
+            ),
+            json!({
+                "field": field,
+                "expected_type": "boolean",
+                "actual_type": json_type_label(other),
+            }),
+        )),
+    }
+}
+
+fn parse_opt_strict_usize(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<usize>, ToolResult> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let Some(u) = n.as_u64() else {
+                return Err(ToolResult::err(
+                    format!("Field '{field}' must be a non-negative integer (got {n})"),
+                    json!({ "field": field, "expected_type": "non_negative_integer" }),
+                ));
+            };
+            usize::try_from(u).map(Some).map_err(|_| {
+                ToolResult::err(
+                    format!("Field '{field}' value {u} exceeds platform usize range"),
+                    json!({ "field": field, "value": u }),
+                )
+            })
+        }
+        Some(other) => Err(ToolResult::err(
+            format!(
+                "Field '{field}' must be a non-negative integer (got {})",
+                json_type_label(other)
+            ),
+            json!({
+                "field": field,
+                "expected_type": "non_negative_integer",
+                "actual_type": json_type_label(other),
+            }),
+        )),
+    }
+}
+
+fn parse_opt_strict_f64_finite(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<f64>, ToolResult> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(x) if x.is_finite() => Ok(Some(x)),
+            _ => Err(ToolResult::err(
+                format!("Field '{field}' must be a finite number"),
+                json!({ "field": field, "expected_type": "finite_number" }),
+            )),
+        },
+        Some(other) => Err(ToolResult::err(
+            format!(
+                "Field '{field}' must be a finite number (got {})",
+                json_type_label(other)
+            ),
+            json!({
+                "field": field,
+                "expected_type": "finite_number",
+                "actual_type": json_type_label(other),
+            }),
+        )),
+    }
+}
+
+fn parse_opt_strict_f64_range(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    min: f64,
+    max: f64,
+    min_inclusive: bool,
+) -> Result<Option<f64>, ToolResult> {
+    let Some(x) = parse_opt_strict_f64_finite(obj, field)? else {
+        return Ok(None);
+    };
+    let lower_ok = if min_inclusive { x >= min } else { x > min };
+    if !lower_ok || x > max {
+        let lb = if min_inclusive { "[" } else { "(" };
+        return Err(ToolResult::err(
+            format!("Invalid '{field}'={x}: must be finite and in {lb}{min}, {max}]"),
+            json!({ "field": field, "value": x, "min": min, "max": max }),
+        ));
+    }
+    Ok(Some(x))
+}
+
+fn parse_opt_strict_vec3_f64(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<[f64; 3]>, ToolResult> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            if arr.len() != 3 {
+                return Err(ToolResult::err(
+                    format!(
+                        "Field '{field}' must be a 3-element numeric array [x, y, z] (got len {})",
+                        arr.len()
+                    ),
+                    json!({ "field": field, "expected_len": 3, "actual_len": arr.len() }),
+                ));
+            }
+            let mut out = [0.0_f64; 3];
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(n) = item.as_f64().filter(|v| v.is_finite()) else {
+                    return Err(ToolResult::err(
+                        format!(
+                            "Field '{field}[{idx}]' must be a finite number (got {})",
+                            json_type_label(item)
+                        ),
+                        json!({ "field": field, "index": idx }),
+                    ));
+                };
+                out[idx] = n;
+            }
+            Ok(Some(out))
+        }
+        Some(other) => Err(ToolResult::err(
+            format!(
+                "Field '{field}' must be a 3-element numeric array [x, y, z] (got {})",
+                json_type_label(other)
+            ),
+            json!({
+                "field": field,
+                "expected_type": "array[3]",
+                "actual_type": json_type_label(other),
+            }),
+        )),
     }
 }
 
@@ -14305,6 +15259,7 @@ struct StrictVerifyArgs {
     hmac_key_id: Option<String>,
     hmac_secret_env: Option<String>,
     deflection_mm: Option<f64>,
+    pmi_verification_scope: PmiVerificationScope,
 }
 
 fn json_type_label(v: &Value) -> &'static str {
@@ -15172,6 +16127,7 @@ const VERIFY_CONTROL_KEYS: &[&str] = &[
     "hmac_key_id",
     "hmac_secret_env",
     "deflection_mm",
+    "pmi_verification_scope",
 ];
 
 fn canonical_verify_criterion_key(raw: &str) -> Option<&'static str> {
@@ -15537,12 +16493,37 @@ fn parse_strict_verify_engineering_args(args: &Value) -> Result<StrictVerifyArgs
         }
     };
 
+    let pmi_verification_scope = match root.get("pmi_verification_scope") {
+        None | Some(Value::Null) => PmiVerificationScope::ModelAndDrawingAnnotations,
+        Some(v) => {
+            let scope_str =
+                strict_non_empty_string(v, "pmi_verification_scope")?.to_ascii_lowercase();
+            match scope_str.as_str() {
+                "model_and_drawing_annotations" => PmiVerificationScope::ModelAndDrawingAnnotations,
+                "model_pmi_only_concept" => PmiVerificationScope::ModelPmiOnlyConcept,
+                other => {
+                    return Err(verify_schema_err(
+                        format!(
+                            "Unknown 'pmi_verification_scope': '{other}' (expected model_and_drawing_annotations | model_pmi_only_concept)"
+                        ),
+                        json!({
+                            "field": "pmi_verification_scope",
+                            "value": other,
+                            "valid": ["model_and_drawing_annotations", "model_pmi_only_concept"],
+                        }),
+                    ));
+                }
+            }
+        }
+    };
+
     let criteria_digest_payload = json!({
         "spec": &spec,
         "coupled_scenario": &coupled_scenario,
         "validation_policy": &validation_policy_name,
         "require_verified_fem": require_verified_fem,
         "deflection_mm": deflection_mm,
+        "pmi_verification_scope": pmi_verification_scope,
     });
     let criteria_digest_sha256 =
         hainbuch_core::evidence::ContentHash::from_json(&criteria_digest_payload).0;
@@ -15558,6 +16539,7 @@ fn parse_strict_verify_engineering_args(args: &Value) -> Result<StrictVerifyArgs
         hmac_key_id,
         hmac_secret_env,
         deflection_mm,
+        pmi_verification_scope,
     })
 }
 

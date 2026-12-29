@@ -1786,6 +1786,7 @@ pub fn tool_definitions() -> Value {
                     "balancing_rpm": { "type": "number", "description": "Optional spindle speed in RPM to evaluate ISO 1940-1 dynamic rotor balancing" },
                     "target_balancing_grade": { "type": "string", "enum": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"], "default": "G2_5", "description": "Target ISO 1940-1 balance quality grade (also accepts 'G0.4', 'G1.0', 'G2.5', 'G6.3', 'G16', 'G40')" },
                     "verify_pmi_gdt": { "type": "boolean", "default": true, "description": "Audit all PMI ISO 1101 GD&T feature control frames against 3D B-Rep face metrology" },
+                    "pmi_verification_scope": { "type": "string", "enum": ["model_and_drawing_annotations", "model_pmi_only_concept"], "default": "model_and_drawing_annotations", "description": "Controls handling of unverified DrawingOnly GD&T annotations alongside persistent 3D Model-PMI ('model_and_drawing_annotations' fail-closed demotes to NOT_VERIFIED; 'model_pmi_only_concept' keeps concept-only scope while still blocking drawing_release_allowed/release_allowed)" },
                     "verify_step_roundtrip": { "type": "boolean", "default": false },
                     "step_volume_tolerance_pct": { "type": "number", "default": 0.5 },
                     "iso286_fit": { "type": "object", "description": "{ nominal_dia_mm, hole_zone, shaft_zone, expected_fit_kind? }" },
@@ -1839,6 +1840,7 @@ pub fn tool_definitions() -> Value {
                     "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters (and export multi-body CalculiX decks)" },
                     "multi_body": { "type": "boolean", "default": true, "description": "When an assembly (assembly_path or active assembly) is present, export a full multi-body surface-to-surface CalculiX .inp deck (default: true; set false to force single-part export)" },
                     "run_solver": { "type": "boolean", "default": false, "description": "In mode='full', also execute the live CalculiX (ccx) solver after exporting and validating the .inp deck" },
+                    "refresh_solver_probe": { "type": "boolean", "default": false, "description": "Force a fresh execution-verified CalculiX (ccx) minimal-solve probe instead of using cached content-fingerprinted probe status" },
                     "timeout_secs": { "type": "integer", "default": 120, "minimum": 10, "maximum": 300, "description": "Wall-clock timeout in seconds for live CalculiX (ccx) solver execution (clamped 10..300)" },
                     "axial_draw_force_n": { "type": "number", "default": 40000.0, "description": "Axial draw-tube clamping force in N" },
                     "spindle_rpm": { "type": "number", "default": 6000.0, "description": "Spindle rotation speed in RPM" },
@@ -1969,7 +1971,9 @@ pub fn tool_definitions() -> Value {
                     "cutting_overhang_mm": { "type": "number", "description": "Optional workpiece cutting overhang in mm for action='apply_tolerances'" },
                     "target_max_runout_um": { "type": "number", "description": "Optional target P99 TIR limit in um for action='apply_tolerances'" },
                     "max_allowed_gap_um": { "type": "number", "description": "Optional maximum allowed bolted-joint gap opening in um for action='apply_tolerances'" },
-                    "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton QMC sample count for action='apply_tolerances'" }
+                    "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton QMC sample count for action='apply_tolerances'" },
+                    "confirmed_spec_ids": { "type": "array", "items": { "type": "string" }, "description": "Explicit non-empty list of CAD-bound spec_ids confirmed for persistence in action='apply_tolerances' (omitting keeps apply_tolerances strictly read-only)" },
+                    "plan_fingerprint_sha256": { "type": "string", "description": "Optional 64-char SHA-256 plan_fingerprint_sha256 from a prior read-only preview plan to bind confirmation strictly against the live B-Rep/document/PMI/policy state" }
                 }
             }
         }),
@@ -4644,15 +4648,86 @@ DN140_Big,140,24,Aluminum6061
         assert_eq!(r_dry["result"]["isError"], false);
         assert_eq!(live_sync::read_from(&sync_path).unwrap().seq, seq_initial);
 
-        // 3. Committed optimization MUST publish live_sync
-        let (r_live, p_live) = call_json(
+        // 2b. Unconfirmed apply_tolerances (no confirmed_spec_ids) MUST stay read-only and NOT publish live_sync
+        let (r_unconf, p_unconf) = call_json(
             &mut srv,
             3,
             "cad_optimize_part",
             json!({ "action": "apply_tolerances", "dry_run": false, "sample_count": 48 }),
         );
-        assert_eq!(r_live["result"]["isError"], false);
+        assert_eq!(r_unconf["result"]["isError"], false);
+        assert_eq!(p_unconf["committed"], false);
+        assert_eq!(p_unconf["applied"], false);
+        assert_eq!(p_unconf["read_only_preview"], true);
+        assert_eq!(live_sync::read_from(&sync_path).unwrap().seq, seq_initial);
+
+        // 3. Explicitly confirmed plan-bound optimization MUST commit & publish live_sync
+        let target_face = srv
+            .session
+            .last_build
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar)
+            .expect("planar face on sample_hainbuch_flange");
+        let target_fid = target_face.id;
+        let target_tnp = srv
+            .session
+            .last_build
+            .tnp_registry
+            .face_id_to_key
+            .get(&target_fid)
+            .cloned();
+        let target_sig = Some(hainbuch_core::FaceSignature::from(target_face));
+        srv.session.doc.bind_pmi_dimension_tolerance(
+            "spec:mcp_live_sync_pocket",
+            Some("case:mcp_live_sync".into()),
+            "Freistasche Breite",
+            hainbuch_core::tolerance_scan::ToleranceCategory::NonFunctionalPocket,
+            18.0,
+            -0.005,
+            0.005,
+            Some(0.020),
+            None,
+            Some(2),
+            Some(target_fid),
+            target_tnp,
+            target_sig,
+            "Bound PMI tolerance for confirmed live_sync test",
+        );
+        let (r_prev, p_prev) = call_json(
+            &mut srv,
+            4,
+            "cad_optimize_part",
+            json!({ "action": "apply_tolerances", "dry_run": true, "sample_count": 48, "halton_seed": 7 }),
+        );
+        assert_eq!(r_prev["result"]["isError"], false);
+        assert_eq!(p_prev["committed"], false);
+        let plan_fp = p_prev["plan_fingerprint_sha256"]
+            .as_str()
+            .expect("64-char plan fingerprint")
+            .to_string();
+        assert_eq!(plan_fp.len(), 64);
+
+        let (r_live, p_live) = call_json(
+            &mut srv,
+            5,
+            "cad_optimize_part",
+            json!({
+                "action": "apply_tolerances",
+                "dry_run": false,
+                "sample_count": 48,
+                "halton_seed": 7,
+                "confirmed_spec_ids": ["spec:mcp_live_sync_pocket"],
+                "plan_fingerprint_sha256": plan_fp
+            }),
+        );
+        assert_eq!(
+            r_live["result"]["isError"], false,
+            "confirmed apply failed: {p_live}"
+        );
         assert_eq!(p_live["committed"], true);
+        assert_eq!(p_live["applied"], true);
         let env_after = live_sync::read_from(&sync_path).unwrap();
         assert!(env_after.seq > seq_initial);
         assert_eq!(env_after.event, "cad_optimize_part:apply_tolerances");

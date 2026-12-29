@@ -1110,26 +1110,35 @@ fn is_m_code(tok: &str, code: u32) -> bool {
 /// Official controller references enforced by this offline validator:
 /// - **ISO / Fanuc (`PostProcessor::IsoFanuc`)**:
 ///   *ISO 6983-1 (DIN 66025) & FANUC Series 0i-MF Plus / Series 31i-B5 Operator's Manual*:
-///   Safety startup block (`G90 G17 G40 G49 G80`); prior to `M06` active canned cycles (`G80`),
-///   cutter radius compensation (`G40`), spindle (`M05`), tool length compensation (`G49`),
-///   tilted working plane (`G69`), and safe retract must be established; after `Tn M06`,
-///   `G43 Hn` with matching register `H == T` plus spindle (`M03`/`M04` + `S > 0`) and feed
-///   (`F > 0`) must be active before any cutting (`G01`/`G02`/`G03`) or canned cycle; no
-///   uncancelled canned cycle before rapid/`M06`/`M30`; program end `M30`/`M02`.
+///   Safety startup block (`G90 G17 G40 G49 G80 G94 G97` — linear feed per minute `G94` [Group 05]
+///   and constant spindle speed RPM `G97` [CSS cancel], rejecting missing `G94`/`G97`, same-group
+///   modal conflicts, or active `G95`/`G93`/`G96` modes in milling); prior to `M06` active canned
+///   cycles (`G80`), cutter radius compensation (`G40`), spindle (`M05`), coolant (`M09` whenever
+///   `M07`/`M08` is active), tool length compensation (`G49`), tilted working plane (`G69`), and
+///   safe retract must be established; after `Tn M06`, `G43 Hn` with matching register `H == T`
+///   plus spindle (`M03`/`M04` + `S > 0`), feed (`F > 0`), and active `G94`/`G97` must be in effect
+///   before any cutting (`G01`/`G02`/`G03`) or canned cycle; no uncancelled canned cycle, running
+///   spindle (`M05`), active coolant (`M09`), cutter comp (`G40`), or tilted plane (`G69`) before
+///   program end `M30`/`M02`.
 /// - **Siemens SINUMERIK 840D sl (`PostProcessor::Siemens840D`)**:
 ///   *Siemens SINUMERIK 840D sl / 828D Programming Manual Fundamentals & Cycles*:
-///   Safety header (`G90 G17 G40 G54`); zero ISO-only token leakage (`G43`/`G49`/`G80`/`G83`/
-///   `G84`/`G74`/`G53.1`/`G68.2`/`G69`); prior to `T... M6`, safe retract, `M5`, `G40`, active
+///   Safety header (`G90 G17 G40 G54` + G-Group 15 linear mm/min feedrate & constant RPM via `G94`
+///   or `G971`, rejecting missing `G94`/`G971`, same-block G-Group 15 conflicts such as `G94 G97`,
+///   and unintended `G95`/`G93`/`G96`/`G961`/`G962`/`G97` CSS/revolutional-feed modes in milling);
+///   zero ISO-only token leakage (`G43`/`G49`/`G80`/`G83`/`G84`/`G74`/`G53.1`/`G68.2`/`G69`);
+///   prior to `T... M6`, safe retract, `M5`, `M9` (whenever `M7`/`M8` is active), `G40`, active
 ///   `MCALL` cycle cancellation, and `CYCLE800()` swivel reset; after `T... M6`, cutting-edge
-///   selection (`D1`+) and spindle (`S > 0` + `M3`/`M4`) active before cuts/cycles; program end `M30`.
+///   selection (`D1`+) and spindle (`S > 0` + `M3`/`M4`) active before cuts/cycles; program end
+///   `M30`/`M02` with `M5`, `M9`, `G40`, `MCALL` cancel, and `CYCLE800()` reset.
 /// - **Heidenhain TNC Klartext (`PostProcessor::HeidenhainTnc`)**:
 ///   *HEIDENHAIN TNC 640 User's Manual Conversational Programming*:
-///   `BEGIN PGM ... MM`, `BLK FORM 0.1` + `BLK FORM 0.2`, zero ISO G-code leaks (`G00`/`G01`/
-///   `G43`/`G49`/`G80`/`G83`/`G84`/`G53.1`); before any subsequent `TOOL CALL`, mandatory `M5`,
-///   `R0` radius-comp cancel, safe retract (`L Z... R0 FMAX M91` or `M140 MB MAX`), and
-///   `PLANE RESET` when tilted; `TOOL CALL n Z S...` (`S > 0`) + spindle `M3`/`M4` before any
-///   cutting `L ... F...` or `CYCL CALL`/`M99`; `CYCL CALL`/`M99` only after a valid machining
-///   `CYCL DEF`; program end `M30` + `END PGM`.
+///   `BEGIN PGM ... MM`, `BLK FORM 0.1` + `BLK FORM 0.2`, zero ISO G-code leaks (`G00`–`G03`/
+///   `G43`/`G49`/`G80`–`G84`/`G74`/`G53.1`/`G68.2`/`G69`/`G93`–`G97`); before any `TOOL CALL`,
+///   mandatory `M5`, `M9` (whenever `M7`/`M8`/`M13`/`M14` coolant is active), `R0` radius-comp
+///   cancel, safe retract (`L Z... R0 FMAX M91` or `M140 MB MAX`), and `PLANE RESET` when tilted;
+///   `TOOL CALL n Z S...` (`S > 0`) + spindle `M3`/`M4`/`M13`/`M14` before any cutting `L ... F...`
+///   or `CYCL CALL`/`M99`; `CYCL CALL`/`M99` only after a valid machining `CYCL DEF`; program end
+///   `M30` + `END PGM` with `M5`, `M9`, `R0`, and `PLANE RESET`.
 pub fn validate_controller_modal_states(gcode: &str, post: PostProcessor) -> Vec<String> {
     match post {
         PostProcessor::IsoFanuc => validate_iso_fanuc_modal_states(gcode),
@@ -1151,6 +1160,8 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
     let mut seen_g40 = false;
     let mut seen_g49 = false;
     let mut seen_g80 = false;
+    let mut feed_mode: Option<u32> = None;
+    let mut spindle_speed_mode: Option<u32> = None;
     let mut header_checked = false;
 
     let mut staged_tool: Option<u32> = None;
@@ -1160,6 +1171,7 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
     let mut canned_cycle_active: Option<String> = None;
     let mut tilted_plane_active = false;
     let mut spindle_on = false;
+    let mut coolant_on = false;
     let mut spindle_rpm = 0.0_f64;
     let mut modal_feed = 0.0_f64;
     let mut at_safe_retract = true;
@@ -1185,6 +1197,11 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
         let has_g43 = toks.iter().any(|t| is_g_code(t, 43));
         let has_g49 = toks.iter().any(|t| is_g_code(t, 49));
         let has_g80 = toks.iter().any(|t| is_g_code(t, 80));
+        let has_g93 = toks.iter().any(|t| is_g_code(t, 93));
+        let has_g94 = toks.iter().any(|t| is_g_code(t, 94));
+        let has_g95 = toks.iter().any(|t| is_g_code(t, 95));
+        let has_g96 = toks.iter().any(|t| is_g_code(t, 96));
+        let has_g97 = toks.iter().any(|t| is_g_code(t, 97));
         let has_g68_2 = toks.contains(&"G68.2");
         let has_g69 = toks.iter().any(|t| is_g_code(t, 69));
         let has_g00 = toks.iter().any(|t| is_g_code(t, 0));
@@ -1203,6 +1220,8 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
         let has_m06 = toks.iter().any(|t| is_m_code(t, 6));
         let has_m05 = toks.iter().any(|t| is_m_code(t, 5));
         let has_m03_04 = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+        let has_m07_08 = toks.iter().any(|t| is_m_code(t, 7) || is_m_code(t, 8));
+        let has_m09 = toks.iter().any(|t| is_m_code(t, 9));
         let has_m30_02 = toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2));
         let line_t = toks.iter().find_map(|t| parse_prefixed_u32(t, 'T'));
         let line_h = toks.iter().find_map(|t| parse_prefixed_u32(t, 'H'));
@@ -1228,8 +1247,57 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
             seen_g80 = true;
             canned_cycle_active = None;
         }
+        if usize::from(has_g93) + usize::from(has_g94) + usize::from(has_g95) > 1 {
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Widerspruechliche Vorschubmodi (G93/G94/G95) im selben Satz (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                ),
+            );
+        }
+        if has_g95 {
+            feed_mode = Some(95);
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Umdrehungsvorschub G95 im Fraesbetrieb unzulaessig (erwartet G94 Vorschub pro Minute, Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                ),
+            );
+        } else if has_g93 {
+            feed_mode = Some(93);
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Inverszeit-Vorschub G93 im Fraesbetrieb unzulaessig (erwartet G94 Vorschub pro Minute, Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                ),
+            );
+        } else if has_g94 {
+            feed_mode = Some(94);
+        }
+        if has_g96 && has_g97 {
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Widerspruechliche Drehzahlmodi (G96/G97) im selben Satz (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                ),
+            );
+        }
+        if has_g96 {
+            spindle_speed_mode = Some(96);
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "ISO/Fanuc Zeile {lineno}: Konstante Schnittgeschwindigkeit G96 (CSS) im Fraesbetrieb unzulaessig (erwartet G97 konstante Drehzahl 1/min, Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                ),
+            );
+        } else if has_g97 {
+            spindle_speed_mode = Some(97);
+        }
         if has_m05 {
             spindle_on = false;
+        }
+        if has_m09 {
+            coolant_on = false;
         }
         if has_g69 {
             tilted_plane_active = false;
@@ -1252,6 +1320,12 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
             }
             if !seen_g80 {
                 missing.push("G80");
+            }
+            if feed_mode != Some(94) {
+                missing.push("G94");
+            }
+            if spindle_speed_mode != Some(97) {
+                missing.push("G97");
             }
             if !missing.is_empty() {
                 push_modal_err(
@@ -1281,11 +1355,35 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
                     ),
                 );
             }
-            if spindle_on {
+            if spindle_on || has_m03_04 {
                 push_modal_err(
                     &mut errors,
                     format!(
                         "ISO/Fanuc Zeile {lineno}: Spindel laeuft noch vor M06 (fehlendes M05 vor Werkzeugwechsel)"
+                    ),
+                );
+            }
+            if coolant_on || has_m07_08 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Kuehlmittel (M07/M08) laeuft noch vor M06 (fehlendes M09 vor Werkzeugwechsel)"
+                    ),
+                );
+            }
+            if feed_mode != Some(94) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Vorschubmodus G94 (mm/min) vor M06 nicht aktiv (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                    ),
+                );
+            }
+            if spindle_speed_mode != Some(97) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Drehzahlmodus G97 (konstante Drehzahl 1/min) vor M06 nicht aktiv (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
                     ),
                 );
             }
@@ -1324,6 +1422,7 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
             staged_tool = None;
             g43_active_h = None;
             spindle_on = false;
+            coolant_on = false;
             at_safe_retract = true;
             continue;
         }
@@ -1339,6 +1438,9 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
         }
         if has_m03_04 {
             spindle_on = true;
+        }
+        if has_m07_08 {
+            coolant_on = true;
         }
         if has_g41_42 {
             cutter_comp_active = true;
@@ -1438,6 +1540,22 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
                     ),
                 );
             }
+            if feed_mode != Some(94) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Vorschubmodus G94 (mm/min) vor Schneid-/Zyklussatz nicht aktiv (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                    ),
+                );
+            }
+            if spindle_speed_mode != Some(97) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Drehzahlmodus G97 (konstante Drehzahl 1/min) vor Schneid-/Zyklussatz nicht aktiv (Ref: ISO 6983-1 / FANUC 0i-MF Plus)"
+                    ),
+                );
+            }
             if let Some(cyc) = canned_tok {
                 canned_cycle_active = Some(cyc.to_string());
             }
@@ -1468,6 +1586,14 @@ fn validate_iso_fanuc_modal_states(gcode: &str) -> Vec<String> {
                     format!("ISO/Fanuc Zeile {lineno}: Spindel vor M30 nicht mit M05 gestoppt"),
                 );
             }
+            if coolant_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "ISO/Fanuc Zeile {lineno}: Kuehlmittel (M07/M08) vor M30 nicht mit M09 abgeschaltet"
+                    ),
+                );
+            }
             if cutter_comp_active {
                 push_modal_err(
                     &mut errors,
@@ -1494,6 +1620,7 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
     let mut seen_g17 = false;
     let mut seen_g40 = false;
     let mut seen_g54 = false;
+    let mut feed_mode: Option<u32> = None;
     let mut header_checked = false;
 
     let mut staged_tool: Option<String> = None;
@@ -1503,6 +1630,7 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
     let mut mcall_active = false;
     let mut cycle800_active = false;
     let mut spindle_on = false;
+    let mut coolant_on = false;
     let mut spindle_rpm = 0.0_f64;
     let mut modal_feed = 0.0_f64;
     let mut at_safe_retract = true;
@@ -1548,6 +1676,14 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
         let has_g40 = toks.iter().any(|t| is_g_code(t, 40));
         let has_g54 = toks.iter().any(|t| is_g_code(t, 54));
         let has_g41_42 = toks.iter().any(|t| is_g_code(t, 41) || is_g_code(t, 42));
+        let has_g93 = toks.iter().any(|t| is_g_code(t, 93));
+        let has_g94 = toks.iter().any(|t| is_g_code(t, 94));
+        let has_g95 = toks.iter().any(|t| is_g_code(t, 95));
+        let has_g96 = toks.iter().any(|t| is_g_code(t, 96));
+        let has_g961_962 = toks.iter().any(|t| is_g_code(t, 961) || is_g_code(t, 962));
+        let has_g97 = toks.iter().any(|t| is_g_code(t, 97));
+        let has_g971 = toks.iter().any(|t| is_g_code(t, 971));
+        let has_g972_973 = toks.iter().any(|t| is_g_code(t, 972) || is_g_code(t, 973));
         let has_g00 = toks.iter().any(|t| is_g_code(t, 0));
         let has_g01_02_03 = toks
             .iter()
@@ -1555,6 +1691,8 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
         let has_m06 = toks.iter().any(|t| is_m_code(t, 6));
         let has_m05 = toks.iter().any(|t| is_m_code(t, 5));
         let has_m03_04 = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+        let has_m07_08 = toks.iter().any(|t| is_m_code(t, 7) || is_m_code(t, 8));
+        let has_m09 = toks.iter().any(|t| is_m_code(t, 9));
         let has_m30_02 = toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2));
         let line_t = toks.iter().find_map(|t| {
             if let Some(rest) = t.strip_prefix("T=") {
@@ -1593,8 +1731,56 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
         if has_g54 {
             seen_g54 = true;
         }
+        let g15_count = usize::from(has_g93)
+            + usize::from(has_g94)
+            + usize::from(has_g95)
+            + usize::from(has_g96)
+            + usize::from(has_g961_962)
+            + usize::from(has_g97)
+            + usize::from(has_g971)
+            + usize::from(has_g972_973);
+        if g15_count > 1 {
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "Siemens 840D Zeile {lineno}: G-Gruppe-15-Konflikt (mehrere Vorschub-/Schnittgeschwindigkeitsbefehle wie G94/G95/G96/G97/G971 im selben Satz; Ref: SINUMERIK 840D sl Programming Manual)"
+                ),
+            );
+        }
+        if has_g96 || has_g961_962 {
+            feed_mode = Some(96);
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "Siemens 840D Zeile {lineno}: Konstante Schnittgeschwindigkeit G96/G961/G962 im Fraesbetrieb unzulaessig (erwartet G94 oder G971, Ref: SINUMERIK 840D sl Programming Manual)"
+                ),
+            );
+        } else if has_g95 || has_g93 {
+            feed_mode = Some(if has_g95 { 95 } else { 93 });
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "Siemens 840D Zeile {lineno}: Vorschubmodus G95/G93 im Fraesbetrieb unzulaessig (erwartet G94 mm/min, Ref: SINUMERIK 840D sl Programming Manual)"
+                ),
+            );
+        } else if has_g97 || has_g972_973 {
+            feed_mode = Some(97);
+            push_modal_err(
+                &mut errors,
+                format!(
+                    "Siemens 840D Zeile {lineno}: G97 aktiviert in SINUMERIK G-Gruppe 15 Umdrehungsvorschub (wie G95) — im Fraesbetrieb G94 oder G971 (Linearvorschub mm/min + konstante Drehzahl) verwenden (Ref: SINUMERIK 840D sl Programming Manual)"
+                ),
+            );
+        } else if has_g94 {
+            feed_mode = Some(94);
+        } else if has_g971 {
+            feed_mode = Some(971);
+        }
         if has_m05 {
             spindle_on = false;
+        }
+        if has_m09 {
+            coolant_on = false;
         }
         if is_mcall_cancel {
             mcall_active = false;
@@ -1624,6 +1810,9 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
             if !seen_g54 {
                 missing.push("G54");
             }
+            if !matches!(feed_mode, Some(94 | 971)) {
+                missing.push("G94");
+            }
             if !missing.is_empty() {
                 push_modal_err(
                     &mut errors,
@@ -1640,11 +1829,27 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
         }
 
         if has_m06 {
-            if spindle_on {
+            if spindle_on || has_m03_04 {
                 push_modal_err(
                     &mut errors,
                     format!(
                         "Siemens 840D Zeile {lineno}: Spindel laeuft noch vor Werkzeugwechsel M6 (fehlendes M5)"
+                    ),
+                );
+            }
+            if coolant_on || has_m07_08 {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Kuehlmittel (M7/M8) laeuft noch vor Werkzeugwechsel M6 (fehlendes M9)"
+                    ),
+                );
+            }
+            if !matches!(feed_mode, Some(94 | 971)) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Linearvorschub G94/G971 (mm/min, konstante Drehzahl) vor M6 nicht aktiv (Ref: SINUMERIK 840D sl Programming Manual)"
                     ),
                 );
             }
@@ -1691,6 +1896,7 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
             staged_tool = None;
             active_d = None;
             spindle_on = false;
+            coolant_on = false;
             at_safe_retract = true;
             continue;
         }
@@ -1706,6 +1912,9 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
         }
         if has_m03_04 {
             spindle_on = true;
+        }
+        if has_m07_08 {
+            coolant_on = true;
         }
         if has_g41_42 {
             cutter_comp_active = true;
@@ -1751,6 +1960,14 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
                     ),
                 );
             }
+            if !matches!(feed_mode, Some(94 | 971)) {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Linearvorschub G94/G971 (mm/min, konstante Drehzahl) vor Schneid-/Zyklussatz nicht aktiv (Ref: SINUMERIK 840D sl Programming Manual)"
+                    ),
+                );
+            }
             at_safe_retract = false;
         }
 
@@ -1760,6 +1977,14 @@ fn validate_siemens_840d_modal_states(gcode: &str) -> Vec<String> {
                 push_modal_err(
                     &mut errors,
                     format!("Siemens 840D Zeile {lineno}: Spindel vor M30 nicht mit M5 gestoppt"),
+                );
+            }
+            if coolant_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Siemens 840D Zeile {lineno}: Kuehlmittel (M7/M8) vor M30 nicht mit M9 abgeschaltet"
+                    ),
                 );
             }
             if mcall_active {
@@ -1805,6 +2030,7 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
     let mut active_tool: Option<u32> = None;
     let mut tool_rpm = 0.0_f64;
     let mut spindle_on = false;
+    let mut coolant_on = false;
     let mut radius_comp_active = false;
     let mut plane_tilted = false;
     let mut safe_retracted = true;
@@ -1847,6 +2073,11 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
                 || *tok == "G53.1"
                 || *tok == "G68.2"
                 || is_g_code(tok, 69)
+                || is_g_code(tok, 93)
+                || is_g_code(tok, 94)
+                || is_g_code(tok, 95)
+                || is_g_code(tok, 96)
+                || is_g_code(tok, 97)
             {
                 push_modal_err(
                     &mut errors,
@@ -1876,6 +2107,14 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
                     &mut errors,
                     format!(
                         "Heidenhain TNC Zeile {lineno}: Spindel vor END PGM nicht mit M5 gestoppt"
+                    ),
+                );
+            }
+            if coolant_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: Kuehlmittel (M7/M8) vor END PGM nicht mit M9 abgeschaltet"
                     ),
                 );
             }
@@ -1920,15 +2159,23 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
                     ),
                 );
             }
+            if spindle_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: Spindel laeuft noch vor TOOL CALL (fehlendes M5)"
+                    ),
+                );
+            }
+            if coolant_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: Kuehlmittel (M7/M8) laeuft noch vor TOOL CALL (fehlendes M9)"
+                    ),
+                );
+            }
             if active_tool.is_some() {
-                if spindle_on {
-                    push_modal_err(
-                        &mut errors,
-                        format!(
-                            "Heidenhain TNC Zeile {lineno}: Spindel laeuft noch vor weiterem TOOL CALL (fehlendes M5)"
-                        ),
-                    );
-                }
                 if radius_comp_active {
                     push_modal_err(
                         &mut errors,
@@ -1972,9 +2219,11 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
                     ),
                 );
             }
+            let has_m13_14 = toks.iter().any(|t| is_m_code(t, 13) || is_m_code(t, 14));
             active_tool = tool_num;
             tool_rpm = s_val.unwrap_or(0.0);
-            spindle_on = toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+            spindle_on = has_m13_14 || toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4));
+            coolant_on = has_m13_14 || toks.iter().any(|t| is_m_code(t, 7) || is_m_code(t, 8));
             valid_machining_cycl_def = false;
             safe_retracted = true;
             continue;
@@ -1983,8 +2232,18 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
         if toks.iter().any(|t| is_m_code(t, 5)) {
             spindle_on = false;
         }
+        if toks.iter().any(|t| is_m_code(t, 9)) {
+            coolant_on = false;
+        }
+        if toks.iter().any(|t| is_m_code(t, 13) || is_m_code(t, 14)) {
+            spindle_on = true;
+            coolant_on = true;
+        }
         if toks.iter().any(|t| is_m_code(t, 3) || is_m_code(t, 4)) {
             spindle_on = true;
+        }
+        if toks.iter().any(|t| is_m_code(t, 7) || is_m_code(t, 8)) {
+            coolant_on = true;
         }
         if toks.iter().any(|t| is_m_code(t, 30) || is_m_code(t, 2)) {
             seen_m30 = true;
@@ -2000,6 +2259,14 @@ fn validate_heidenhain_tnc_modal_states(gcode: &str) -> Vec<String> {
                 push_modal_err(
                     &mut errors,
                     format!("Heidenhain TNC Zeile {lineno}: Spindel vor M30 nicht mit M5 gestoppt"),
+                );
+            }
+            if coolant_on {
+                push_modal_err(
+                    &mut errors,
+                    format!(
+                        "Heidenhain TNC Zeile {lineno}: Kuehlmittel (M7/M8) vor M30 nicht mit M9 abgeschaltet"
+                    ),
                 );
             }
             if radius_comp_active {
@@ -3615,7 +3882,7 @@ pub fn generate_cam_program(
         stock_max[2] - stock_min[2],
         stock_max[1] - stock_min[1]
     );
-    let _ = writeln!(em.gcode, "G90 G17 G40 G49 G80 G21 G54");
+    let _ = writeln!(em.gcode, "G90 G17 G40 G49 G80 G21 G94 G97 G54");
 
     // OP 1: 2.5D Planfräsen (Facing — multi-pass stepdown whenever top stock allowance > stepdown_mm)
     if config.enable_facing && mp.volume_mm3 > 1.0 {
@@ -4914,7 +5181,7 @@ fn postprocess_gcode(
             );
             let safe_pname = sanitize_nc_comment_text(part_name);
             let _ = writeln!(out, "; WERKSTUECK: {}", safe_pname);
-            let _ = writeln!(out, "G90 G17 G40 G71 G54");
+            let _ = writeln!(out, "G90 G17 G40 G71 G54 G94");
             let siemens_drill_feed = tools
                 .get(3)
                 .map(|t| (t.feed_mm_min * 0.7).round())
@@ -4942,6 +5209,8 @@ fn postprocess_gcode(
                     let _ = writeln!(out, "M9");
                 } else if t == "M08" {
                     let _ = writeln!(out, "M8");
+                } else if t == "M07" {
+                    let _ = writeln!(out, "M7");
                 } else if t.starts_with('T') && t.contains("M06") {
                     let _ = writeln!(out, "{}", t.replace("M06", "M6"));
                 } else if t.starts_with('S') && t.contains("M03") {
@@ -5076,6 +5345,7 @@ fn postprocess_gcode(
             let mut tilt_idx = 0usize;
             let mut hh_tool_loaded = false;
             let mut hh_spindle_on = false;
+            let mut hh_coolant_on = false;
             for line in iso.lines() {
                 let t = line.trim();
                 if t.is_empty()
@@ -5094,6 +5364,10 @@ fn postprocess_gcode(
                     emit(&format!("; {}", &t[1..t.len() - 1]));
                 } else if t.starts_with('T') && t.contains("M06") {
                     if hh_tool_loaded {
+                        if hh_coolant_on {
+                            emit("M9");
+                            hh_coolant_on = false;
+                        }
                         if hh_spindle_on {
                             emit("M5");
                             hh_spindle_on = false;
@@ -5130,8 +5404,13 @@ fn postprocess_gcode(
                     hh_spindle_on = true;
                 } else if t == "M08" {
                     emit("M8");
+                    hh_coolant_on = true;
+                } else if t == "M07" {
+                    emit("M7");
+                    hh_coolant_on = true;
                 } else if t == "M09" {
                     emit("M9");
+                    hh_coolant_on = false;
                 } else if t == "M05" {
                     emit("M5");
                     hh_spindle_on = false;
@@ -5233,6 +5512,14 @@ fn postprocess_gcode(
                     }
                     tap_idx += 1;
                 } else if t == "M30" {
+                    if hh_coolant_on {
+                        emit("M9");
+                        hh_coolant_on = false;
+                    }
+                    if hh_spindle_on {
+                        emit("M5");
+                        hh_spindle_on = false;
+                    }
                     emit("M30");
                 }
             }

@@ -12,13 +12,16 @@ use crate::metrology::{
 };
 use crate::openfoam::{compute_kss_windage_analysis_strict, infer_openfoam_config_from_part};
 use crate::tolerance_scan::{
+    convert_tolerance_to_category_unit, validate_binding_target_against_live_model,
     PmiToleranceBinding, ToleranceBindingTarget, ToleranceCategory, ToleranceScanIdentity,
-    ToleranceScanReport, ToleranceSensitivityItem, ToleranceSpecProvenance, TrafficLight,
+    ToleranceScanReport, ToleranceSensitivityItem, ToleranceSpecProvenance,
+    ToleranceTargetValidationStatus, TrafficLight,
 };
 use crate::{BasePlane, CoreError, FeatureKind, MaterialKind, PartDocument, PlaneRef};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::f64::consts::PI;
+use std::fmt::Write as FmtWrite;
 
 // ============================================================================
 // 1. Engineering Snapshot & Configuration Types
@@ -1807,6 +1810,130 @@ fn round_tenth(v: f64) -> f64 {
 /// tolerance-optimization summary.
 pub const TOLERANCE_OPT_DISCLAIMER_DE: &str = "Nur technische Optimierungsempfehlung — KEINE Fertigungsfreigabe, KEINE garantierte Kosteneinsparung. Jede Aenderung erfordert explizite Pruefung und Bestaetigung.";
 
+/// Canonical default engineering policy name bound cryptographically into every
+/// [`ToleranceOptimizationPlan`].
+pub const DEFAULT_TOLERANCE_OPTIMIZATION_POLICY_NAME: &str = "hainbuch_precision_workholding_v1";
+
+/// Canonical length unit system bound cryptographically into every [`ToleranceOptimizationPlan`].
+pub const DEFAULT_TOLERANCE_UNIT_SYSTEM: &str = "mm";
+
+/// Explicit engineering policy bounds governing which tolerance-widening candidates are eligible
+/// for confirmed PMI persistence. Any candidate exceeding policy ceilings, widening-ratio caps,
+/// CAD-binding requirements, or elastic scan evidence gates is blocked fail-closed (`0` mutation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToleranceOptimizationPolicy {
+    pub policy_name: String,
+    pub unit_system: String,
+    pub require_cad_bound_target: bool,
+    pub allow_unbound_exploratory_gdt_creation: bool,
+    pub max_cone_angle_arcmin: f64,
+    pub max_endstop_flatness_mm: f64,
+    pub max_piston_guide_clearance_mm: f64,
+    pub max_segment_wall_thickness_mm: f64,
+    pub max_elastomer_slot_width_mm: f64,
+    pub max_non_functional_pocket_mm: f64,
+    pub max_relative_widening_factor: f64,
+    pub max_allowed_delta_runout_um: f64,
+    pub min_allowed_cone_bearing_pct: f64,
+}
+
+impl Default for ToleranceOptimizationPolicy {
+    fn default() -> Self {
+        Self {
+            policy_name: DEFAULT_TOLERANCE_OPTIMIZATION_POLICY_NAME.to_string(),
+            unit_system: DEFAULT_TOLERANCE_UNIT_SYSTEM.to_string(),
+            require_cad_bound_target: true,
+            allow_unbound_exploratory_gdt_creation: false,
+            max_cone_angle_arcmin: 10.0,
+            max_endstop_flatness_mm: 0.050,
+            max_piston_guide_clearance_mm: 0.100,
+            max_segment_wall_thickness_mm: 0.050,
+            max_elastomer_slot_width_mm: 0.350,
+            max_non_functional_pocket_mm: 0.250,
+            max_relative_widening_factor: 6.0,
+            max_allowed_delta_runout_um: 0.6,
+            min_allowed_cone_bearing_pct: 65.0,
+        }
+    }
+}
+
+impl ToleranceOptimizationPolicy {
+    /// Validates that the policy itself carries non-empty identity, supported unit system (`mm`),
+    /// and strictly finite positive bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.policy_name.trim().is_empty() {
+            return Err("Optimierungs-Policy erfordert einen nicht-leeren policy_name.".into());
+        }
+        if !self.unit_system.trim().eq_ignore_ascii_case("mm") {
+            return Err(format!(
+                "Nicht unterstuetztes Einheitensystem '{}' in ToleranceOptimizationPolicy (erwartet 'mm').",
+                self.unit_system
+            ));
+        }
+        let bounds = [
+            ("max_cone_angle_arcmin", self.max_cone_angle_arcmin),
+            ("max_endstop_flatness_mm", self.max_endstop_flatness_mm),
+            (
+                "max_piston_guide_clearance_mm",
+                self.max_piston_guide_clearance_mm,
+            ),
+            (
+                "max_segment_wall_thickness_mm",
+                self.max_segment_wall_thickness_mm,
+            ),
+            (
+                "max_elastomer_slot_width_mm",
+                self.max_elastomer_slot_width_mm,
+            ),
+            (
+                "max_non_functional_pocket_mm",
+                self.max_non_functional_pocket_mm,
+            ),
+            (
+                "max_relative_widening_factor",
+                self.max_relative_widening_factor,
+            ),
+        ];
+        for (label, val) in bounds {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(format!(
+                    "Policy-Grenzwert '{label}' muss endlich und > 0 sein (ist {val})."
+                ));
+            }
+        }
+        if !self.max_allowed_delta_runout_um.is_finite() || self.max_allowed_delta_runout_um < 0.0 {
+            return Err(format!(
+                "Policy-Grenzwert 'max_allowed_delta_runout_um' muss endlich und >= 0 sein (ist {}).",
+                self.max_allowed_delta_runout_um
+            ));
+        }
+        if !self.min_allowed_cone_bearing_pct.is_finite()
+            || !(0.0..=100.0).contains(&self.min_allowed_cone_bearing_pct)
+        {
+            return Err(format!(
+                "Policy-Grenzwert 'min_allowed_cone_bearing_pct' muss in [0, 100] liegen (ist {}).",
+                self.min_allowed_cone_bearing_pct
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the linear ceiling in mm for non-angular categories (or equivalent chord ceiling
+    /// for `ConeAnglePairing`).
+    pub fn max_linear_tol_mm(&self, category: ToleranceCategory) -> f64 {
+        match category {
+            ToleranceCategory::ConeAnglePairing => {
+                ((self.max_cone_angle_arcmin / 60.0).to_radians().tan() * 40.0).max(0.001)
+            }
+            ToleranceCategory::EndstopFlatness => self.max_endstop_flatness_mm,
+            ToleranceCategory::PistonGuideClearance => self.max_piston_guide_clearance_mm,
+            ToleranceCategory::SegmentWallThickness => self.max_segment_wall_thickness_mm,
+            ToleranceCategory::ElastomerSlotWidth => self.max_elastomer_slot_width_mm,
+            ToleranceCategory::NonFunctionalPocket => self.max_non_functional_pocket_mm,
+        }
+    }
+}
+
 /// Concrete CAD PMI entity mutated when a [`ProposedToleranceChange`] is explicitly confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToleranceChangeTargetKind {
@@ -1866,10 +1993,32 @@ pub struct BlockedToleranceOptimization {
 }
 
 /// Complete read-only recommendation / dry-run plan computed by [`plan_tolerance_optimizations`].
-/// Strictly separates recommendations from explicitly confirmed document mutations.
+/// Strictly separates recommendations from explicitly confirmed document mutations and binds every
+/// plan cryptographically to live canonical B-Rep SHA-256, document revision, PMI state snapshot,
+/// unit system, active policy, and canonical proposed target values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToleranceOptimizationPlan {
     pub part_name: String,
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub plan_fingerprint_sha256: String,
+    #[serde(default)]
+    pub geometry_brep_sha256: String,
+    #[serde(default)]
+    pub document_revision_sha256: String,
+    #[serde(default)]
+    pub pmi_state_sha256: String,
+    #[serde(default)]
+    pub unit_system: String,
+    #[serde(default)]
+    pub policy_name: String,
+    #[serde(default)]
+    pub policy_sha256: String,
+    #[serde(default)]
+    pub proposed_specs_sha256: String,
+    #[serde(default)]
+    pub read_only_preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_identity: Option<ToleranceScanIdentity>,
     pub all_tolerances_bound: bool,
@@ -1878,6 +2027,256 @@ pub struct ToleranceOptimizationPlan {
     pub blocked_ambiguous_items: Vec<BlockedToleranceOptimization>,
     pub disclaimer_de: String,
     pub summary_de: String,
+}
+
+fn optimizer_canonical_sha256<T: Serialize>(value: &T, tag: &str) -> String {
+    let mut canonical = String::with_capacity(512);
+    match crate::cache::canonical_serde::to_canonical_value(value) {
+        Ok(v) => crate::cache::write_canonical_json(&v, &mut canonical),
+        Err(e) => {
+            let _ = write!(canonical, "__serde_err:{tag}:{e}");
+        }
+    }
+    crate::drawing::sha256_hex(canonical.as_bytes())
+}
+
+fn compute_doc_pmi_state_sha256(doc: &PartDocument) -> String {
+    optimizer_canonical_sha256(
+        &(
+            &doc.pmi_datums,
+            &doc.pmi_datum_scopes,
+            &doc.pmi_gdt,
+            &doc.pmi_gdt_scopes,
+            &doc.pmi_gdt_modifiers,
+            &doc.pmi_dimensions,
+            &doc.pmi_tolerance_bindings,
+        ),
+        "optimizer_pmi_state",
+    )
+}
+
+fn compute_live_brep_sha256(doc: &PartDocument, build: &RebuildOutput) -> String {
+    match build.solid.as_ref() {
+        Some(s) => s
+            .canonical_brep_sha256()
+            .unwrap_or_else(|_| "BREP_SHA_ERROR".to_string()),
+        None => format!(
+            "NO_LIVE_SOLID:{}",
+            optimizer_canonical_sha256(
+                &(
+                    &doc.name,
+                    &doc.features,
+                    &doc.parameters,
+                    &doc.parameter_bindings,
+                    doc.rollback_count,
+                    &doc.active_configuration,
+                ),
+                "optimizer_no_solid_fallback",
+            )
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalProposedSpecRow<'a> {
+    spec_id: &'a str,
+    case_id: Option<&'a str>,
+    category: ToleranceCategory,
+    target_kind: ToleranceChangeTargetKind,
+    unit: &'a str,
+    current_tol_bits: u64,
+    proposed_tol_bits: u64,
+    current_tol_mm_bits: u64,
+    proposed_tol_mm_bits: u64,
+    binding_target: Option<&'a ToleranceBindingTarget>,
+}
+
+fn compute_proposed_specs_sha256(changes: &[ProposedToleranceChange]) -> String {
+    let mut canonical_rows: Vec<CanonicalProposedSpecRow<'_>> = changes
+        .iter()
+        .map(|c| CanonicalProposedSpecRow {
+            spec_id: c.spec_id.as_str(),
+            case_id: c.case_id.as_deref(),
+            category: c.category,
+            target_kind: c.target_kind,
+            unit: c.unit.as_str(),
+            current_tol_bits: c.current_tol.to_bits(),
+            proposed_tol_bits: c.proposed_tol.to_bits(),
+            current_tol_mm_bits: c.current_tol_mm.to_bits(),
+            proposed_tol_mm_bits: c.proposed_tol_mm.to_bits(),
+            binding_target: c.binding_target.as_ref(),
+        })
+        .collect();
+    canonical_rows.sort_by(|a, b| a.spec_id.cmp(b.spec_id));
+    optimizer_canonical_sha256(&canonical_rows, "optimizer_proposed_specs")
+}
+
+struct PlanFingerprintInput<'a> {
+    part_name: &'a str,
+    geometry_brep_sha256: &'a str,
+    document_revision_sha256: &'a str,
+    pmi_state_sha256: &'a str,
+    unit_system: &'a str,
+    policy_name: &'a str,
+    policy_sha256: &'a str,
+    scan_identity: Option<&'a ToleranceScanIdentity>,
+    proposed_specs_sha256: &'a str,
+}
+
+fn compute_plan_fingerprint_sha256(input: &PlanFingerprintInput<'_>) -> (String, String) {
+    let scan_id_str = input
+        .scan_identity
+        .map(|i| i.combined_identity_sha256.as_str())
+        .unwrap_or("");
+    let payload = format!(
+        "tol_opt_plan_v1|part:{}|brep:{}|rev:{}|pmi:{}|unit:{}|policy:{}:{}|scan:{scan_id_str}|specs:{}",
+        input.part_name,
+        input.geometry_brep_sha256,
+        input.document_revision_sha256,
+        input.pmi_state_sha256,
+        input.unit_system,
+        input.policy_name,
+        input.policy_sha256,
+        input.proposed_specs_sha256
+    );
+    let fp = crate::drawing::sha256_hex(payload.as_bytes());
+    let prefix = fp.get(..16).unwrap_or(fp.as_str());
+    (format!("tolplan:{prefix}"), fp)
+}
+
+fn validate_candidate_against_policy(
+    item: &ToleranceSensitivityItem,
+    proposed_tol_mm: f64,
+    policy: &ToleranceOptimizationPolicy,
+) -> Result<(), (&'static str, String)> {
+    if policy.require_cad_bound_target && !item.provenance.is_cad_bound() {
+        return Err((
+            "UNVERIFIED_PROVENANCE",
+            format!(
+                "Provenance {:?} ist nicht CAD-gebunden (Policy '{}' verlangt CAD-gebundene Ziele).",
+                item.provenance, policy.policy_name
+            ),
+        ));
+    }
+
+    let ratio = item.candidate_wider_tol / item.current_tol;
+    if !ratio.is_finite() || ratio <= 1.0 {
+        return Err((
+            "INVALID_VALUE",
+            format!(
+                "Kandidaten-Toleranz ({} -> {} {}) stellt keine gueltige Aufweitung dar.",
+                item.current_tol, item.candidate_wider_tol, item.unit
+            ),
+        ));
+    }
+
+    if item.category == ToleranceCategory::ConeAnglePairing {
+        let cand_arcmin = convert_tolerance_to_category_unit(
+            item.category,
+            item.candidate_wider_tol,
+            &item.unit,
+            40.0,
+        )
+        .map_err(|e| ("INVALID_UNIT", e))?;
+        if !cand_arcmin.is_finite() || cand_arcmin > policy.max_cone_angle_arcmin + 1e-9 {
+            return Err((
+                "POLICY_CEILING_EXCEEDED",
+                format!(
+                    "Kandidat {:.4} {} ({:.3} arcmin) ueberschreitet Policy-Obergrenze {:.2} arcmin ('{}') — Mutation blockiert.",
+                    item.candidate_wider_tol,
+                    item.unit,
+                    cand_arcmin,
+                    policy.max_cone_angle_arcmin,
+                    policy.policy_name
+                ),
+            ));
+        }
+    } else {
+        let ceiling_mm = policy.max_linear_tol_mm(item.category);
+        if !proposed_tol_mm.is_finite() || proposed_tol_mm > ceiling_mm + 1e-9 {
+            return Err((
+                "POLICY_CEILING_EXCEEDED",
+                format!(
+                    "Kandidat {:.4} {} ({:.4} mm) ueberschreitet Policy-Obergrenze {:.4} mm fuer {:?} ('{}') — Mutation blockiert.",
+                    item.candidate_wider_tol,
+                    item.unit,
+                    proposed_tol_mm,
+                    ceiling_mm,
+                    item.category,
+                    policy.policy_name
+                ),
+            ));
+        }
+    }
+
+    if ratio > policy.max_relative_widening_factor + 1e-9 {
+        return Err((
+            "POLICY_WIDENING_RATIO_EXCEEDED",
+            format!(
+                "Aufweitungsfaktor {:.2}x ({:.4} -> {:.4} {}) ueberschreitet Policy-Limit {:.2}x ('{}') — Mutation blockiert.",
+                ratio,
+                item.current_tol,
+                item.candidate_wider_tol,
+                item.unit,
+                policy.max_relative_widening_factor,
+                policy.policy_name
+            ),
+        ));
+    }
+
+    match item.traffic_light {
+        TrafficLight::GreenLoosen
+            if !item.delta_runout_um.is_finite()
+                || item.delta_runout_um > policy.max_allowed_delta_runout_um + 1e-9
+                || !item.widened_cone_bearing_pct.is_finite()
+                || item.widened_cone_bearing_pct < policy.min_allowed_cone_bearing_pct - 1e-9 =>
+        {
+            return Err((
+                "POLICY_EVIDENCE_INSUFFICIENT",
+                format!(
+                    "Scan-Evidenz verletzt Policy '{}' (delta_TIR={:.3} µm > {:.3} µm oder Traganteil={:.1}% < {:.1}%) — Mutation blockiert.",
+                    policy.policy_name,
+                    item.delta_runout_um,
+                    policy.max_allowed_delta_runout_um,
+                    item.widened_cone_bearing_pct,
+                    policy.min_allowed_cone_bearing_pct
+                ),
+            ));
+        }
+        TrafficLight::RedOverconstrained
+            if !item.overconstrained_relief_um.is_finite()
+                || item.overconstrained_relief_um <= 0.0
+                || !item.widened_cone_bearing_pct.is_finite()
+                || item.widened_cone_bearing_pct < policy.min_allowed_cone_bearing_pct - 1e-9 =>
+        {
+            return Err((
+                "POLICY_EVIDENCE_INSUFFICIENT",
+                format!(
+                    "Ueberbestimmungs-Evidenz unzureichend fuer Policy '{}' (Entlastung={:.3} µm, Traganteil={:.1}%) — Mutation blockiert.",
+                    policy.policy_name,
+                    item.overconstrained_relief_um,
+                    item.widened_cone_bearing_pct
+                ),
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn live_target_status_block_code(status: ToleranceTargetValidationStatus) -> &'static str {
+    match status {
+        ToleranceTargetValidationStatus::BoundVerified => "OK",
+        ToleranceTargetValidationStatus::PartMismatch => "PART_MISMATCH",
+        ToleranceTargetValidationStatus::InvalidFaceId => "INVALID_FACE_ID",
+        ToleranceTargetValidationStatus::StaleOrUnresolvedTnp => "STALE_TNP_KEY",
+        ToleranceTargetValidationStatus::RenumberedFaceMismatch => "FACE_MISMATCH",
+        ToleranceTargetValidationStatus::InvalidFeatureId => "INVALID_FEATURE_ID",
+        ToleranceTargetValidationStatus::InvalidPmiReference => "TARGET_NOT_FOUND",
+        ToleranceTargetValidationStatus::NotVerifiedNoLiveModel => "NO_LIVE_MODEL",
+        ToleranceTargetValidationStatus::Unbound => "UNBOUND_TARGET",
+    }
 }
 
 fn canonical_item_spec_id(item: &ToleranceSensitivityItem, idx: usize) -> String {
@@ -1976,23 +2375,45 @@ fn gdt_face_consistent_with_target(
 }
 
 /// Computes a strictly read-only dry-run [`ToleranceOptimizationPlan`] from `scan` against `doc`
-/// (`0` mutation to `doc`!).
+/// (`0` mutation to `doc`!) using [`ToleranceOptimizationPolicy::default()`] and live B-Rep/TNP/PMI
+/// binding verification.
 ///
-/// - Matching against existing `doc.pmi_dimensions` and `doc.pmi_gdt` uses ONLY unambiguous
-///   typed target bindings (`part_id`, `spec_id` via `pmi_tolerance_bindings`,
-///   `pmi_dimension_entity_id`, `pmi_gdt_index`, `tnp_face_key`, `face_id`).
-/// - Fragile display-name substring matching across parts or faces is strictly eliminated!
-/// - Dimensional / ISO 286 items WITH a concrete bound `pmi_dimensions` target are planned as
-///   [`ToleranceChangeTargetKind::PmiDimension`] (updating `lower_tol_si`/`upper_tol_si`/`formatted_si`).
-/// - Dimensional / ISO 286 items WITHOUT a bound target remain in
-///   `recommendations_without_target` (`0` mutation, preserving historic `dim-only` safety!).
+/// Attaches an immutable cryptographic binding fingerprint (`plan_id`, `plan_fingerprint_sha256`)
+/// covering live canonical B-Rep SHA-256, document revision, PMI state snapshot, unit system,
+/// active policy, and canonical spec IDs + proposed target values.
 pub fn plan_tolerance_optimizations(
     doc: &PartDocument,
     scan: &ToleranceScanReport,
 ) -> ToleranceOptimizationPlan {
+    let policy = ToleranceOptimizationPolicy::default();
+    plan_tolerance_optimizations_with_policy(doc, scan, &policy)
+}
+
+/// Computes a strictly read-only dry-run [`ToleranceOptimizationPlan`] under an explicit
+/// [`ToleranceOptimizationPolicy`] (`0` mutation to `doc`!).
+pub fn plan_tolerance_optimizations_with_policy(
+    doc: &PartDocument,
+    scan: &ToleranceScanReport,
+    policy: &ToleranceOptimizationPolicy,
+) -> ToleranceOptimizationPlan {
+    let build = doc.rebuild(0.25);
+    plan_tolerance_optimizations_with_build(doc, &build, scan, policy)
+}
+
+/// Computes a strictly read-only dry-run [`ToleranceOptimizationPlan`] reusing an already-built
+/// live [`RebuildOutput`] (`0` mutation to `doc`!).
+pub fn plan_tolerance_optimizations_with_build(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+    scan: &ToleranceScanReport,
+    policy: &ToleranceOptimizationPolicy,
+) -> ToleranceOptimizationPlan {
     let mut proposed_changes: Vec<ProposedToleranceChange> = Vec::new();
     let mut recommendations_without_target: Vec<UnboundToleranceRecommendation> = Vec::new();
     let mut blocked_ambiguous_items: Vec<BlockedToleranceOptimization> = Vec::new();
+    let mut seen_proposed_spec_ids: HashSet<String> = HashSet::new();
+
+    let policy_err = policy.validate().err();
 
     for (idx, item) in scan.items.iter().enumerate() {
         if !matches!(
@@ -2002,9 +2423,21 @@ pub fn plan_tolerance_optimizations(
             continue;
         }
         let spec_id = canonical_item_spec_id(item, idx);
+        if let Some(ref p_err) = policy_err {
+            blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                spec_id,
+                name: item.name.clone(),
+                category: item.category,
+                code: "INVALID_POLICY".into(),
+                reason_de: p_err.clone(),
+            });
+            continue;
+        }
         if !item.current_tol.is_finite()
+            || item.current_tol <= 0.0
             || !item.candidate_wider_tol.is_finite()
             || item.candidate_wider_tol <= 0.0
+            || item.candidate_wider_tol <= item.current_tol
             || item.unit.trim().is_empty()
         {
             blocked_ambiguous_items.push(BlockedToleranceOptimization {
@@ -2016,6 +2449,21 @@ pub fn plan_tolerance_optimizations(
                     "Ungueltiger Toleranzwert oder fehlende Einheit ({} -> {} '{}').",
                     item.current_tol, item.candidate_wider_tol, item.unit
                 ),
+            });
+            continue;
+        }
+        if let Err(u_err) = convert_tolerance_to_category_unit(
+            item.category,
+            item.candidate_wider_tol,
+            &item.unit,
+            40.0,
+        ) {
+            blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                spec_id,
+                name: item.name.clone(),
+                category: item.category,
+                code: "INVALID_UNIT".into(),
+                reason_de: u_err,
             });
             continue;
         }
@@ -2068,6 +2516,54 @@ pub fn plan_tolerance_optimizations(
             .and_then(|t| t.pmi_gdt_index)
             .or_else(|| sidecar.and_then(|b| b.binding_target.pmi_gdt_index));
 
+        // Helper closure to enforce policy + duplicate-ID checks before admitting a change
+        let mut try_admit_change =
+            |spec_id_in: String,
+             target_kind: ToleranceChangeTargetKind,
+             effective_target: Option<ToleranceBindingTarget>| {
+                if let Err((code, reason_de)) =
+                    validate_candidate_against_policy(item, proposed_tol_mm, policy)
+                {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id: spec_id_in,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: code.to_string(),
+                        reason_de,
+                    });
+                    return;
+                }
+                if !seen_proposed_spec_ids.insert(spec_id_in.clone()) {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id: spec_id_in,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: "DUPLICATE_SPEC_ID".into(),
+                        reason_de:
+                            "Doppelte spec_id im Optimierungsplan — mehrdeutige Mutation blockiert."
+                                .into(),
+                    });
+                    return;
+                }
+                proposed_changes.push(ProposedToleranceChange {
+                    spec_id: spec_id_in,
+                    case_id: item.case_id.clone(),
+                    name: item.name.clone(),
+                    category: item.category,
+                    provenance: item.provenance,
+                    binding_target: effective_target,
+                    target_kind,
+                    unit: item.unit.clone(),
+                    current_tol: item.current_tol,
+                    proposed_tol: item.candidate_wider_tol,
+                    current_tol_mm,
+                    proposed_tol_mm,
+                    traffic_light: item.traffic_light,
+                    estimated_cost_saving_pct: saving_pct,
+                    rationale_de: item.engineering_reason_de.clone(),
+                });
+            };
+
         // Path 1: Explicit PMI Dimension entity ID binding
         if let Some(eid) = explicit_dim_eid {
             let matching_dims: Vec<_> = doc
@@ -2115,25 +2611,43 @@ pub fn plan_tolerance_optimizations(
                     continue;
                 }
             }
-            proposed_changes.push(ProposedToleranceChange {
+            let mut verify_target = item
+                .binding_target
+                .clone()
+                .or_else(|| sidecar.map(|b| b.binding_target.clone()))
+                .unwrap_or_default();
+            verify_target.pmi_dimension_entity_id = Some(eid);
+            if verify_target.face_id.is_none() {
+                verify_target.face_id = dim
+                    .target_face_id
+                    .or_else(|| dim.target_faces.iter().find_map(|fb| fb.target_face_id));
+            }
+            if verify_target.tnp_face_key.is_none() {
+                verify_target.tnp_face_key = dim.tnp_face_key.clone().or_else(|| {
+                    dim.target_faces
+                        .iter()
+                        .find_map(|fb| fb.tnp_face_key.clone())
+                });
+            }
+            let live_rep =
+                validate_binding_target_against_live_model(&verify_target, doc, build, None);
+            if !live_rep.is_bound_verified() {
+                blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                    spec_id,
+                    name: item.name.clone(),
+                    category: item.category,
+                    code: live_target_status_block_code(live_rep.status).into(),
+                    reason_de: live_rep.detail,
+                });
+                continue;
+            }
+            try_admit_change(
                 spec_id,
-                case_id: item.case_id.clone(),
-                name: item.name.clone(),
-                category: item.category,
-                provenance: item.provenance,
-                binding_target: item.binding_target.clone(),
-                target_kind: ToleranceChangeTargetKind::PmiDimension {
+                ToleranceChangeTargetKind::PmiDimension {
                     step_entity_id: eid,
                 },
-                unit: item.unit.clone(),
-                current_tol: item.current_tol,
-                proposed_tol: item.candidate_wider_tol,
-                current_tol_mm,
-                proposed_tol_mm,
-                traffic_light: item.traffic_light,
-                estimated_cost_saving_pct: saving_pct,
-                rationale_de: item.engineering_reason_de.clone(),
-            });
+                item.binding_target.clone(),
+            );
             continue;
         }
 
@@ -2165,29 +2679,52 @@ pub fn plan_tolerance_optimizations(
                     continue;
                 }
             }
-            proposed_changes.push(ProposedToleranceChange {
+            let mut verify_target = item
+                .binding_target
+                .clone()
+                .or_else(|| sidecar.map(|b| b.binding_target.clone()))
+                .unwrap_or_default();
+            verify_target.pmi_gdt_index = Some(g_idx);
+            if verify_target.face_id.is_none() {
+                verify_target.face_id = gdt.target_face_id;
+            }
+            if verify_target.tnp_face_key.is_none() {
+                verify_target.tnp_face_key = gdt.tnp_face_key.clone();
+            }
+            let live_rep =
+                validate_binding_target_against_live_model(&verify_target, doc, build, None);
+            if !live_rep.is_bound_verified() {
+                blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                    spec_id,
+                    name: item.name.clone(),
+                    category: item.category,
+                    code: live_target_status_block_code(live_rep.status).into(),
+                    reason_de: live_rep.detail,
+                });
+                continue;
+            }
+            try_admit_change(
                 spec_id,
-                case_id: item.case_id.clone(),
-                name: item.name.clone(),
-                category: item.category,
-                provenance: item.provenance,
-                binding_target: item.binding_target.clone(),
-                target_kind: ToleranceChangeTargetKind::PmiGdtExisting { gdt_index: g_idx },
-                unit: item.unit.clone(),
-                current_tol: item.current_tol,
-                proposed_tol: item.candidate_wider_tol,
-                current_tol_mm,
-                proposed_tol_mm,
-                traffic_light: item.traffic_light,
-                estimated_cost_saving_pct: saving_pct,
-                rationale_de: item.engineering_reason_de.clone(),
-            });
+                ToleranceChangeTargetKind::PmiGdtExisting { gdt_index: g_idx },
+                item.binding_target.clone(),
+            );
             continue;
         }
 
-        // Path 3: Face / TNP binding without explicit PMI entity index -> exact topological match ONLY
+        // Path 3: Face / TNP binding without explicit PMI entity index -> exact live topological match ONLY
         if let Some(ref target) = item.binding_target {
             if target.tnp_face_key.is_some() || target.face_id.is_some() {
+                let live_rep = validate_binding_target_against_live_model(target, doc, build, None);
+                if !live_rep.is_bound_verified() {
+                    blocked_ambiguous_items.push(BlockedToleranceOptimization {
+                        spec_id,
+                        name: item.name.clone(),
+                        category: item.category,
+                        code: live_target_status_block_code(live_rep.status).into(),
+                        reason_de: live_rep.detail,
+                    });
+                    continue;
+                }
                 let matched_dims: Vec<u64> = doc
                     .pmi_dimensions
                     .iter()
@@ -2211,25 +2748,13 @@ pub fn plan_tolerance_optimizations(
                     .collect();
 
                 if matched_dims.len() == 1 {
-                    proposed_changes.push(ProposedToleranceChange {
+                    try_admit_change(
                         spec_id,
-                        case_id: item.case_id.clone(),
-                        name: item.name.clone(),
-                        category: item.category,
-                        provenance: item.provenance,
-                        binding_target: item.binding_target.clone(),
-                        target_kind: ToleranceChangeTargetKind::PmiDimension {
+                        ToleranceChangeTargetKind::PmiDimension {
                             step_entity_id: matched_dims[0],
                         },
-                        unit: item.unit.clone(),
-                        current_tol: item.current_tol,
-                        proposed_tol: item.candidate_wider_tol,
-                        current_tol_mm,
-                        proposed_tol_mm,
-                        traffic_light: item.traffic_light,
-                        estimated_cost_saving_pct: saving_pct,
-                        rationale_de: item.engineering_reason_de.clone(),
-                    });
+                        item.binding_target.clone(),
+                    );
                     continue;
                 } else if matched_dims.len() > 1 {
                     blocked_ambiguous_items.push(BlockedToleranceOptimization {
@@ -2264,25 +2789,13 @@ pub fn plan_tolerance_optimizations(
                     .collect();
 
                 if matched_gdts.len() == 1 && geometric_gdt_mapping(item.category).is_some() {
-                    proposed_changes.push(ProposedToleranceChange {
+                    try_admit_change(
                         spec_id,
-                        case_id: item.case_id.clone(),
-                        name: item.name.clone(),
-                        category: item.category,
-                        provenance: item.provenance,
-                        binding_target: item.binding_target.clone(),
-                        target_kind: ToleranceChangeTargetKind::PmiGdtExisting {
+                        ToleranceChangeTargetKind::PmiGdtExisting {
                             gdt_index: matched_gdts[0],
                         },
-                        unit: item.unit.clone(),
-                        current_tol: item.current_tol,
-                        proposed_tol: item.candidate_wider_tol,
-                        current_tol_mm,
-                        proposed_tol_mm,
-                        traffic_light: item.traffic_light,
-                        estimated_cost_saving_pct: saving_pct,
-                        rationale_de: item.engineering_reason_de.clone(),
-                    });
+                        item.binding_target.clone(),
+                    );
                     continue;
                 } else if matched_gdts.len() > 1 {
                     blocked_ambiguous_items.push(BlockedToleranceOptimization {
@@ -2297,23 +2810,11 @@ pub fn plan_tolerance_optimizations(
                     });
                     continue;
                 } else if geometric_gdt_mapping(item.category).is_some() {
-                    proposed_changes.push(ProposedToleranceChange {
+                    try_admit_change(
                         spec_id,
-                        case_id: item.case_id.clone(),
-                        name: item.name.clone(),
-                        category: item.category,
-                        provenance: item.provenance,
-                        binding_target: item.binding_target.clone(),
-                        target_kind: ToleranceChangeTargetKind::PmiGdtNewBound,
-                        unit: item.unit.clone(),
-                        current_tol: item.current_tol,
-                        proposed_tol: item.candidate_wider_tol,
-                        current_tol_mm,
-                        proposed_tol_mm,
-                        traffic_light: item.traffic_light,
-                        estimated_cost_saving_pct: saving_pct,
-                        rationale_de: item.engineering_reason_de.clone(),
-                    });
+                        ToleranceChangeTargetKind::PmiGdtNewBound,
+                        item.binding_target.clone(),
+                    );
                     continue;
                 } else {
                     blocked_ambiguous_items.push(BlockedToleranceOptimization {
@@ -2331,10 +2832,12 @@ pub fn plan_tolerance_optimizations(
             }
         }
 
-        // Path 4: No concrete CAD target binding (e.g. ExploratoryTemplateDefault / dim-only)
-        if geometric_gdt_mapping(item.category).is_some() {
-            // NEVER use fragile name-substring matching to overwrite an existing face-bound GDT!
-            // Only reuse a previously created unbound GDT tracked by exact `spec_id` in sidecar.
+        // Path 4: No concrete live CAD target binding (e.g. ExploratoryTemplateDefault / UnknownUnbound)
+        // NEVER fabricate unbound PMI/GD&T frames or auto-apply exploratory template defaults!
+        if geometric_gdt_mapping(item.category).is_some()
+            && policy.allow_unbound_exploratory_gdt_creation
+            && !policy.require_cad_bound_target
+        {
             let target_kind = if let Some(gi) = sidecar
                 .and_then(|b| b.binding_target.pmi_gdt_index)
                 .filter(|&i| i < doc.pmi_gdt.len())
@@ -2343,25 +2846,8 @@ pub fn plan_tolerance_optimizations(
             } else {
                 ToleranceChangeTargetKind::PmiGdtNewBound
             };
-            proposed_changes.push(ProposedToleranceChange {
-                spec_id,
-                case_id: item.case_id.clone(),
-                name: item.name.clone(),
-                category: item.category,
-                provenance: item.provenance,
-                binding_target: item.binding_target.clone(),
-                target_kind,
-                unit: item.unit.clone(),
-                current_tol: item.current_tol,
-                proposed_tol: item.candidate_wider_tol,
-                current_tol_mm,
-                proposed_tol_mm,
-                traffic_light: item.traffic_light,
-                estimated_cost_saving_pct: saving_pct,
-                rationale_de: item.engineering_reason_de.clone(),
-            });
+            try_admit_change(spec_id, target_kind, item.binding_target.clone());
         } else {
-            // Honest dimensional / ISO 286 recommendation without bound CAD dimension target
             recommendations_without_target.push(UnboundToleranceRecommendation {
                 spec_id,
                 name: item.name.clone(),
@@ -2371,24 +2857,54 @@ pub fn plan_tolerance_optimizations(
                 current_tol: item.current_tol,
                 proposed_tol: item.candidate_wider_tol,
                 reason_de: format!(
-                    "ISO-286 / Masstoleranz ohne gebundenes pmi_dimensions-Ziel ({:.4} -> {:.4} {}) — nur Empfehlung, Dokument bleibt unveraendert.",
-                    item.current_tol, item.candidate_wider_tol, item.unit
+                    "Ungebundene / explorative Empfehlung ohne verifiziertes CAD-Ziel ({:.4} -> {:.4} {}, {:?}) — nur Vorschau, Dokument bleibt unveraendert.",
+                    item.current_tol, item.candidate_wider_tol, item.unit, item.provenance
                 ),
             });
         }
     }
 
+    let geometry_brep_sha256 = compute_live_brep_sha256(doc, build);
+    let document_revision_sha256 = optimizer_canonical_sha256(doc, "part_doc");
+    let pmi_state_sha256 = compute_doc_pmi_state_sha256(doc);
+    let policy_sha256 = optimizer_canonical_sha256(policy, "opt_policy");
+    let proposed_specs_sha256 = compute_proposed_specs_sha256(&proposed_changes);
+    let (plan_id, plan_fingerprint_sha256) =
+        compute_plan_fingerprint_sha256(&PlanFingerprintInput {
+            part_name: &doc.name,
+            geometry_brep_sha256: &geometry_brep_sha256,
+            document_revision_sha256: &document_revision_sha256,
+            pmi_state_sha256: &pmi_state_sha256,
+            unit_system: &policy.unit_system,
+            policy_name: &policy.policy_name,
+            policy_sha256: &policy_sha256,
+            scan_identity: scan.scan_identity.as_ref(),
+            proposed_specs_sha256: &proposed_specs_sha256,
+        });
+
     let summary_de = format!(
-        "Toleranz-Optimierungsplan fuer '{}': {} anwendbare Vorschlaege, {} Empfehlungen ohne gebundenes Ziel, {} blockierte/mehrdeutige Eintraege. {}",
+        "Toleranz-Optimierungsplan {plan_id} fuer '{}': {} anwendbare Vorschlaege, {} Empfehlungen ohne gebundenes Ziel, {} blockierte/mehrdeutige Eintraege (Policy: '{}', Einheit: '{}'). {}",
         doc.name,
         proposed_changes.len(),
         recommendations_without_target.len(),
         blocked_ambiguous_items.len(),
+        policy.policy_name,
+        policy.unit_system,
         TOLERANCE_OPT_DISCLAIMER_DE
     );
 
     ToleranceOptimizationPlan {
         part_name: doc.name.clone(),
+        plan_id,
+        plan_fingerprint_sha256,
+        geometry_brep_sha256,
+        document_revision_sha256,
+        pmi_state_sha256,
+        unit_system: policy.unit_system.clone(),
+        policy_name: policy.policy_name.clone(),
+        policy_sha256,
+        proposed_specs_sha256,
+        read_only_preview: true,
         scan_identity: scan.scan_identity.clone(),
         all_tolerances_bound: scan.all_tolerances_bound,
         proposed_changes,
@@ -2396,6 +2912,123 @@ pub fn plan_tolerance_optimizations(
         blocked_ambiguous_items,
         disclaimer_de: TOLERANCE_OPT_DISCLAIMER_DE.to_string(),
         summary_de,
+    }
+}
+
+/// Cryptographically verifies that a previously generated [`ToleranceOptimizationPlan`] is still
+/// 100% fresh and untampered against the CURRENT live `(doc, scan, policy)` covering:
+/// canonical B-Rep SHA-256, document revision, PMI state snapshot, unit system, active policy,
+/// scan identity (for part scans), and canonical spec IDs + proposed target values.
+pub fn verify_tolerance_optimization_plan(
+    plan: &ToleranceOptimizationPlan,
+    doc: &PartDocument,
+    scan: &ToleranceScanReport,
+    policy: &ToleranceOptimizationPolicy,
+) -> Result<(), Vec<String>> {
+    let build = doc.rebuild(0.25);
+    verify_tolerance_optimization_plan_with_build(plan, doc, &build, scan, policy)
+}
+
+/// Same as [`verify_tolerance_optimization_plan`], reusing an already-built live [`RebuildOutput`].
+pub fn verify_tolerance_optimization_plan_with_build(
+    plan: &ToleranceOptimizationPlan,
+    doc: &PartDocument,
+    build: &RebuildOutput,
+    scan: &ToleranceScanReport,
+    policy: &ToleranceOptimizationPolicy,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if let Err(e) = policy.validate() {
+        errs.push(format!("INVALID_POLICY: {e}"));
+    }
+    if plan.plan_fingerprint_sha256.len() != 64
+        || !plan
+            .plan_fingerprint_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        errs.push(
+            "INVALID_PLAN_FINGERPRINT: plan_fingerprint_sha256 fehlt oder ist kein 64-Zeichen-SHA-256."
+                .to_string(),
+        );
+    }
+    if plan.part_name != doc.name {
+        errs.push(format!(
+            "PART_MISMATCH: Plan gilt fuer '{}', aktives Dokument ist '{}'.",
+            plan.part_name, doc.name
+        ));
+    }
+
+    let live = plan_tolerance_optimizations_with_build(doc, build, scan, policy);
+
+    if plan.unit_system != live.unit_system {
+        errs.push(format!(
+            "UNIT_SYSTEM_MISMATCH: Plan-Einheit '{}' stimmt nicht mit aktiver Policy-Einheit '{}' ueberein.",
+            plan.unit_system, live.unit_system
+        ));
+    }
+    if plan.policy_name != live.policy_name || plan.policy_sha256 != live.policy_sha256 {
+        errs.push(format!(
+            "POLICY_MISMATCH: Plan-Policy '{}' stimmt nicht mit aktiver Policy '{}' ueberein.",
+            plan.policy_name, live.policy_name
+        ));
+    }
+    if plan.geometry_brep_sha256 != live.geometry_brep_sha256 {
+        errs.push(format!(
+            "STALE_BREP: B-Rep-Geometrie hat sich seit Plan-Erstellung geaendert (plan={}, live={}).",
+            plan.geometry_brep_sha256, live.geometry_brep_sha256
+        ));
+    }
+    if plan.document_revision_sha256 != live.document_revision_sha256 {
+        errs.push(format!(
+            "STALE_DOCUMENT_REVISION: Dokument-Revision hat sich seit Plan-Erstellung geaendert (plan={}, live={}).",
+            plan.document_revision_sha256, live.document_revision_sha256
+        ));
+    }
+    if plan.pmi_state_sha256 != live.pmi_state_sha256 {
+        errs.push(format!(
+            "STALE_PMI_STATE: PMI-Zustand (Datums/GD&T/Dimensionen) hat sich seit Plan-Erstellung geaendert (plan={}, live={}).",
+            plan.pmi_state_sha256, live.pmi_state_sha256
+        ));
+    }
+    if let Some(ref scan_id) = scan.scan_identity {
+        if scan_id.scope == "part" {
+            if scan_id.target_name != doc.name {
+                errs.push(format!(
+                    "STALE_SCAN_PART_MISMATCH: Scan-Identitaet gehoert zu '{}', nicht zu '{}'.",
+                    scan_id.target_name, doc.name
+                ));
+            }
+            if !scan_id.revision_sha256.is_empty()
+                && scan_id.revision_sha256 != live.document_revision_sha256
+            {
+                errs.push(format!(
+                    "STALE_SCAN_IDENTITY: Toleranz-Scan-Revision ({}) ist gegenueber aktuellem Dokument ({}) veraltet.",
+                    scan_id.revision_sha256, live.document_revision_sha256
+                ));
+            }
+        }
+    }
+    let supplied_specs_sha = compute_proposed_specs_sha256(&plan.proposed_changes);
+    if supplied_specs_sha != plan.proposed_specs_sha256
+        || plan.proposed_specs_sha256 != live.proposed_specs_sha256
+    {
+        errs.push(
+            "TAMPERED_OR_STALE_PLAN_SPECS: Vorgeschlagene Spec-IDs oder Zielwerte stimmen nicht mit dem kryptographisch gebundenen Live-Plan ueberein."
+                .to_string(),
+        );
+    }
+    if plan.plan_fingerprint_sha256 != live.plan_fingerprint_sha256 {
+        errs.push(format!(
+            "PLAN_FINGERPRINT_MISMATCH: Plan-Fingerprint {} stimmt nicht mit Live-Fingerprint {} ueberein.",
+            plan.plan_fingerprint_sha256, live.plan_fingerprint_sha256
+        ));
+    }
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
     }
 }
 
@@ -2474,13 +3107,124 @@ fn update_hydrated_dimension_tolerance(
     }
 }
 
+/// Authoritative plan-bound tolerance application requiring:
+/// 1. Explicit non-empty `confirmed_spec_ids` (no empty/duplicate entries),
+/// 2. Matching cryptographic `expected_plan_fingerprint_sha256` recomputed against the CURRENT live
+///    document, B-Rep SHA-256, PMI state snapshot, unit system, active policy, and scan identity,
+/// 3. Every confirmed `spec_id` present in `plan.proposed_changes` (unknown, blocked, or unbound
+///    IDs fail closed with ZERO document mutation!).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_tolerance_optimization_plan_confirmed(
+    doc: &mut PartDocument,
+    scan: &ToleranceScanReport,
+    plan: &ToleranceOptimizationPlan,
+    expected_plan_fingerprint_sha256: &str,
+    confirmed_spec_ids: &[String],
+    policy: &ToleranceOptimizationPolicy,
+    rpm: f64,
+    axis: BalancingAxis,
+    target_grade: Iso1940Grade,
+) -> Result<OptimizationActionResult, CoreError> {
+    if !rpm.is_finite() || rpm <= 0.0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültige Drehzahl für Toleranz-Optimierung (rpm muss endlich und > 0 sein).".into(),
+        ));
+    }
+    let expected_fp = expected_plan_fingerprint_sha256.trim();
+    if expected_fp.len() != 64 || !expected_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidDocument(
+            "INVALID_PLAN_FINGERPRINT: Expliziter 64-Zeichen SHA-256 plan_fingerprint_sha256 erforderlich."
+                .into(),
+        ));
+    }
+    if expected_fp != plan.plan_fingerprint_sha256 {
+        return Err(CoreError::InvalidDocument(format!(
+            "PLAN_FINGERPRINT_MISMATCH: Erwarteter Fingerprint '{expected_fp}' stimmt nicht mit Plan-Fingerprint '{}' ueberein — 0 Mutation.",
+            plan.plan_fingerprint_sha256
+        )));
+    }
+    if confirmed_spec_ids.is_empty() {
+        return Err(CoreError::InvalidDocument(
+            "EMPTY_CONFIRMATION: Mindestens eine explizite confirmed_spec_id ist erforderlich — 0 Mutation."
+                .into(),
+        ));
+    }
+    let mut confirmed_set: HashSet<String> = HashSet::with_capacity(confirmed_spec_ids.len());
+    for raw in confirmed_spec_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidDocument(
+                "INVALID_CONFIRMATION_ID: Leere spec_id in confirmed_spec_ids — 0 Mutation.".into(),
+            ));
+        }
+        if !confirmed_set.insert(trimmed.to_string()) {
+            return Err(CoreError::InvalidDocument(format!(
+                "DUPLICATE_CONFIRMATION_ID: Doppelte spec_id '{trimmed}' in confirmed_spec_ids — 0 Mutation."
+            )));
+        }
+    }
+
+    let build = doc.rebuild(0.25);
+    let before = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
+
+    if let Err(errs) =
+        verify_tolerance_optimization_plan_with_build(plan, doc, &build, scan, policy)
+    {
+        return Err(CoreError::InvalidDocument(format!(
+            "Plan-Verifikation fehlgeschlagen (0 Mutation): {}",
+            errs.join(" | ")
+        )));
+    }
+    if plan.proposed_changes.is_empty() {
+        return Err(CoreError::InvalidDocument(
+            "EMPTY_PLAN: Optimierungsplan enthaelt keine anwendbaren Aenderungen — 0 Mutation."
+                .into(),
+        ));
+    }
+
+    let proposed_ids: HashSet<&str> = plan
+        .proposed_changes
+        .iter()
+        .map(|c| c.spec_id.as_str())
+        .collect();
+    let mut unknown_ids: Vec<String> = confirmed_set
+        .iter()
+        .filter(|sid| !proposed_ids.contains(sid.as_str()))
+        .cloned()
+        .collect();
+    unknown_ids.sort();
+    if !unknown_ids.is_empty() {
+        return Err(CoreError::InvalidDocument(format!(
+            "UNKNOWN_OR_BLOCKED_SPEC_ID: Folgende bestaetigte spec_ids sind nicht im freigegebenen Plan enthalten ({:?}) — 0 Mutation.",
+            unknown_ids
+        )));
+    }
+
+    let selected: Vec<&ProposedToleranceChange> = plan
+        .proposed_changes
+        .iter()
+        .filter(|c| confirmed_set.contains(&c.spec_id))
+        .collect();
+    apply_selected_tolerance_changes_transactionally(
+        doc,
+        &build,
+        before,
+        plan,
+        &selected,
+        rpm,
+        axis,
+        target_grade,
+    )
+}
+
 /// Applies ONLY the explicitly confirmed `spec_id` entries from [`plan_tolerance_optimizations`]
-/// transactionally on a cloned document, persisting confirmed dimensional / ISO 286 updates
-/// directly into `doc.pmi_dimensions` + `doc.pmi_tolerance_bindings` and unambiguously bound
-/// geometric updates into `doc.pmi_gdt` + `doc.pmi_tolerance_bindings`.
+/// transactionally on a cloned document, enforcing live B-Rep/TNP/PMI verification, active
+/// [`ToleranceOptimizationPolicy::default()`] bounds, and scan-identity freshness.
 ///
 /// - Empty `confirmed_spec_ids` -> guaranteed `applied = false` and `0` mutation.
-/// - Unknown, blocked, ambiguous, or unbound IDs -> `0` mutation (documented in `details_de`).
+/// - Stale part scan identity -> guaranteed `applied = false` and `0` mutation.
+/// - Unknown, blocked, ambiguous, out-of-policy, or unbound IDs -> guaranteed `applied = false`
+///   and `0` mutation (documented in `details_de`, zero partial application).
 pub fn apply_tolerance_optimizations_confirmed(
     doc: &mut PartDocument,
     scan: &ToleranceScanReport,
@@ -2496,13 +3240,8 @@ pub fn apply_tolerance_optimizations_confirmed(
     }
     let build = doc.rebuild(0.25);
     let before = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
-    let plan = plan_tolerance_optimizations(doc, scan);
-
-    let confirmed_set: HashSet<&str> = confirmed_spec_ids
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let policy = ToleranceOptimizationPolicy::default();
+    let plan = plan_tolerance_optimizations_with_build(doc, &build, scan, &policy);
 
     let mut details_de: Vec<String> = Vec::new();
     for rec in &plan.recommendations_without_target {
@@ -2518,6 +3257,37 @@ pub fn apply_tolerance_optimizations_confirmed(
         ));
     }
 
+    if let Some(ref scan_id) = scan.scan_identity {
+        if scan_id.scope == "part"
+            && (scan_id.target_name != doc.name
+                || (!scan_id.revision_sha256.is_empty()
+                    && scan_id.revision_sha256 != plan.document_revision_sha256))
+        {
+            details_de.push(format!(
+                "STALE_SCAN_IDENTITY: Scan-Revision '{}' stimmt nicht mit aktuellem Dokument '{}' ({}) ueberein — 0 Mutation.",
+                scan_id.revision_sha256, doc.name, plan.document_revision_sha256
+            ));
+            return Ok(OptimizationActionResult {
+                action_name: "Toleranz-Optimierung (PMI)".to_string(),
+                applied: false,
+                feature_id_added: None,
+                summary_de: format!(
+                    "STALE_SCAN_IDENTITY: Toleranz-Scan fuer '{}' ist veraltet — Dokument unveraendert. {}",
+                    doc.name, TOLERANCE_OPT_DISCLAIMER_DE
+                ),
+                details_de,
+                after: before.clone(),
+                before,
+            });
+        }
+    }
+
+    let confirmed_set: HashSet<&str> = confirmed_spec_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     if confirmed_set.is_empty() {
         return Ok(OptimizationActionResult {
             action_name: "Toleranz-Optimierung (PMI)".to_string(),
@@ -2526,6 +3296,36 @@ pub fn apply_tolerance_optimizations_confirmed(
             summary_de: format!(
                 "Keine bestaetigten Toleranzaenderungen ausgewaehlt — Dokument unveraendert. {}",
                 TOLERANCE_OPT_DISCLAIMER_DE
+            ),
+            details_de,
+            after: before.clone(),
+            before,
+        });
+    }
+
+    let proposed_ids: HashSet<&str> = plan
+        .proposed_changes
+        .iter()
+        .map(|c| c.spec_id.as_str())
+        .collect();
+    let mut unknown_ids: Vec<&str> = confirmed_set
+        .iter()
+        .copied()
+        .filter(|sid| !proposed_ids.contains(sid))
+        .collect();
+    unknown_ids.sort_unstable();
+    if !unknown_ids.is_empty() {
+        details_de.push(format!(
+            "UNKNOWN_OR_BLOCKED_SPEC_ID: Bestaetigte spec_ids nicht anwendbar ({:?}) — 0 Mutation.",
+            unknown_ids
+        ));
+        return Ok(OptimizationActionResult {
+            action_name: "Toleranz-Optimierung (PMI)".to_string(),
+            applied: false,
+            feature_id_added: None,
+            summary_de: format!(
+                "UNKNOWN_OR_BLOCKED_SPEC_ID: Mindestens eine bestaetigte spec_id fuer '{}' ist unbekannt, ungebunden oder blockiert ({:?}) — Dokument unveraendert.",
+                doc.name, unknown_ids
             ),
             details_de,
             after: before.clone(),
@@ -2556,6 +3356,43 @@ pub fn apply_tolerance_optimizations_confirmed(
         });
     }
 
+    apply_selected_tolerance_changes_transactionally(
+        doc,
+        &build,
+        before,
+        &plan,
+        &selected,
+        rpm,
+        axis,
+        target_grade,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_selected_tolerance_changes_transactionally(
+    doc: &mut PartDocument,
+    build: &RebuildOutput,
+    before: PartEngineeringSnapshot,
+    plan: &ToleranceOptimizationPlan,
+    selected: &[&ProposedToleranceChange],
+    rpm: f64,
+    axis: BalancingAxis,
+    target_grade: Iso1940Grade,
+) -> Result<OptimizationActionResult, CoreError> {
+    let mut details_de: Vec<String> = Vec::new();
+    for rec in &plan.recommendations_without_target {
+        details_de.push(format!(
+            "{} [Empfehlung ohne gebundenes Ziel — keine Mutation]: {}",
+            rec.name, rec.reason_de
+        ));
+    }
+    for blk in &plan.blocked_ambiguous_items {
+        details_de.push(format!(
+            "{} [BLOCKIERT {} — keine Mutation]: {}",
+            blk.name, blk.code, blk.reason_de
+        ));
+    }
+
     let mut working = doc.clone();
     let mut updated_dim_count = 0usize;
     let mut updated_gdt_count = 0usize;
@@ -2569,11 +3406,12 @@ pub fn apply_tolerance_optimizations_confirmed(
         };
         total_saving_pct += change.estimated_cost_saving_pct.max(0.0);
         let provenance_note = format!(
-            "{} [{tag}: {:.4} -> {:.4} {}, bestaetigt via Optimizer; {}]",
+            "{} [{tag}: {:.4} -> {:.4} {}, bestaetigt via Optimizer (Plan {}); {}]",
             change.name,
             change.current_tol,
             change.proposed_tol,
             change.unit,
+            plan.plan_id,
             TOLERANCE_OPT_DISCLAIMER_DE
         );
 
@@ -2745,14 +3583,15 @@ pub fn apply_tolerance_optimizations_confirmed(
     }
 
     let applied = updated_dim_count > 0 || updated_gdt_count > 0 || added_gdt_count > 0;
+    let after = capture_engineering_snapshot_from_build(&working, build, rpm, axis, target_grade)?;
     if applied {
         *doc = working;
     }
-    let after = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
     let summary_de = if applied {
         format!(
-            "{} PMI-Toleranzen uebernommen ({updated_dim_count} Masstoleranzen aktualisiert, {added_gdt_count} GD&T neu, {updated_gdt_count} GD&T aktualisiert), {} Empfehlungen ohne Ziel, {} blockiert; geschaetztes Einsparpotenzial ~{:.0} % (unverbindlich). {}",
+            "{} PMI-Toleranzen uebernommen (Plan {}: {updated_dim_count} Masstoleranzen aktualisiert, {added_gdt_count} GD&T neu, {updated_gdt_count} GD&T aktualisiert), {} Empfehlungen ohne Ziel, {} blockiert; geschaetztes Einsparpotenzial ~{:.0} % (unverbindlich). {}",
             updated_dim_count + updated_gdt_count + added_gdt_count,
+            plan.plan_id,
             plan.recommendations_without_target.len(),
             plan.blocked_ambiguous_items.len(),
             total_saving_pct.min(60.0),
@@ -2789,12 +3628,13 @@ fn upsert_pmi_tolerance_binding(doc: &mut PartDocument, binding: PmiToleranceBin
     }
 }
 
-/// Applies all unambiguous, target-valid `GreenLoosen` and `RedOverconstrained` tolerance changes
-/// from `scan` into `doc.pmi_dimensions` and `doc.pmi_gdt` by planning first via
-/// [`plan_tolerance_optimizations`] and delegating to [`apply_tolerance_optimizations_confirmed`].
+/// Legacy compatibility entry point — **STRICTLY READ-ONLY / FAIL-CLOSED (`0` mutation)!**
 ///
-/// Dimensional / ISO 286 items without a concrete bound target remain unapplied recommendations
-/// (`applied = false`, `0` mutation); cross-part or mismatched-face items are blocked fail-closed.
+/// NEVER performs silent confirm-all or bypasses plan/model/PMI/policy validation. Computes the
+/// read-only preview plan via [`plan_tolerance_optimizations_with_build`] and returns
+/// `applied = false` with an explicit `EXPLICIT_CONFIRMATION_REQUIRED` diagnostic directing
+/// callers to [`apply_tolerance_optimization_plan_confirmed`] or
+/// [`apply_tolerance_optimizations_confirmed`] with explicit `confirmed_spec_ids`.
 pub fn apply_tolerance_optimizations(
     doc: &mut PartDocument,
     scan: &ToleranceScanReport,
@@ -2802,13 +3642,48 @@ pub fn apply_tolerance_optimizations(
     axis: BalancingAxis,
     target_grade: Iso1940Grade,
 ) -> Result<OptimizationActionResult, CoreError> {
-    let plan = plan_tolerance_optimizations(doc, scan);
-    let confirmed_ids: Vec<String> = plan
-        .proposed_changes
-        .iter()
-        .map(|c| c.spec_id.clone())
-        .collect();
-    apply_tolerance_optimizations_confirmed(doc, scan, &confirmed_ids, rpm, axis, target_grade)
+    if !rpm.is_finite() || rpm <= 0.0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültige Drehzahl für Toleranz-Optimierung (rpm muss endlich und > 0 sein).".into(),
+        ));
+    }
+    let build = doc.rebuild(0.25);
+    let before = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
+    let policy = ToleranceOptimizationPolicy::default();
+    let plan = plan_tolerance_optimizations_with_build(doc, &build, scan, &policy);
+    let mut details_de = vec![format!(
+        "EXPLICIT_CONFIRMATION_REQUIRED: Automatische Bestaetigung ist deaktiviert (Plan {}, Fingerprint {}, {} Vorschlaege) — explizite confirmed_spec_ids ueber apply_tolerance_optimization_plan_confirmed / apply_tolerance_optimizations_confirmed erforderlich.",
+        plan.plan_id,
+        plan.plan_fingerprint_sha256,
+        plan.proposed_changes.len()
+    )];
+    for blk in &plan.blocked_ambiguous_items {
+        details_de.push(format!(
+            "{} [BLOCKIERT {} — keine Mutation]: {}",
+            blk.name, blk.code, blk.reason_de
+        ));
+    }
+    for rec in &plan.recommendations_without_target {
+        details_de.push(format!(
+            "{} [Empfehlung ohne gebundenes Ziel — keine Mutation]: {}",
+            rec.name, rec.reason_de
+        ));
+    }
+    Ok(OptimizationActionResult {
+        action_name: "Toleranz-Optimierung (PMI)".to_string(),
+        applied: false,
+        feature_id_added: None,
+        summary_de: format!(
+            "EXPLICIT_CONFIRMATION_REQUIRED: Keine implizite Uebernahme ohne explizite Bestaetigung (Plan {}, {} Vorschlaege, {} blockiert) — Dokument unveraendert. {}",
+            plan.plan_id,
+            plan.proposed_changes.len(),
+            plan.blocked_ambiguous_items.len(),
+            TOLERANCE_OPT_DISCLAIMER_DE
+        ),
+        details_de,
+        after: before.clone(),
+        before,
+    })
 }
 
 fn tolerance_value_to_mm(val: f64, unit: &str) -> f64 {
@@ -3358,23 +4233,75 @@ mod tests {
         assert!(kss_res.after.volume_mm3 < kss_res.before.volume_mm3);
         assert!(kss_res.after.mesh_watertight);
 
-        // 2. Apply tolerance scan optimizations into doc.pmi_gdt
-        let scan = run_assembly_tolerance_scan(
-            "TestChuck_Scan",
-            &ScanLoadCase::default(),
-            &default_chuck_tolerance_specs(),
-            200,
+        // 2. Bind a live-face PMI GD&T tolerance, preview read-only, then apply via explicit plan confirmation
+        let live_build = doc.rebuild(0.25);
+        let planar_face = live_build
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar)
+            .expect("planar face on parametric chuck");
+        let planar_tnp = live_build
+            .tnp_registry
+            .face_id_to_key
+            .get(&planar_face.id)
+            .cloned();
+        let gdt_idx = doc.bind_pmi_gdt_tolerance(
+            "spec:chuck_pocket_profile",
+            Some("case:unit_opt".into()),
+            "Freistasche Profil",
+            ToleranceCategory::NonFunctionalPocket,
+            GdtSymbol::ProfileSurface,
+            0.05,
+            "A",
+            Some(0.10),
+            Some(boss_id),
+            Some(planar_face.id),
+            planar_tnp,
+            Some(crate::FaceSignature::from(planar_face)),
+            "Bound live-face profile tolerance 0.05 -> 0.10 mm",
         );
-        let tol_res = apply_tolerance_optimizations(
+        let (lc, specs) = crate::tolerance_scan::infer_scan_params_from_part(&doc);
+        let scan = crate::tolerance_scan::run_tolerance_scan_with_context(
+            &doc,
+            &live_build,
+            &lc,
+            &specs,
+            128,
+            0,
+        );
+        let policy = ToleranceOptimizationPolicy::default();
+        let plan = plan_tolerance_optimizations_with_policy(&doc, &scan, &policy);
+        assert_eq!(plan.proposed_changes.len(), 1);
+        assert_eq!(plan.plan_fingerprint_sha256.len(), 64);
+
+        // Unconfirmed legacy apply_tolerance_optimizations MUST NOT mutate doc!
+        let unconfirmed = apply_tolerance_optimizations(
             &mut doc,
             &scan,
             6000.0,
             BalancingAxis::Y,
             Iso1940Grade::G2_5,
         )
-        .expect("apply_tolerance_optimizations");
+        .expect("unconfirmed legacy apply");
+        assert!(!unconfirmed.applied);
+        assert!((doc.pmi_gdt[gdt_idx].tolerance_mm - 0.05).abs() < 1e-12);
+
+        // Explicit confirmed plan apply updates bound GD&T 0.05 -> 0.10 mm cleanly!
+        let tol_res = apply_tolerance_optimization_plan_confirmed(
+            &mut doc,
+            &scan,
+            &plan,
+            &plan.plan_fingerprint_sha256,
+            &["spec:chuck_pocket_profile".to_string()],
+            &policy,
+            6000.0,
+            BalancingAxis::Y,
+            Iso1940Grade::G2_5,
+        )
+        .expect("confirmed plan apply");
         assert!(tol_res.applied);
-        assert!(tol_res.after.pmi_gdt_count > tol_res.before.pmi_gdt_count);
+        assert!((doc.pmi_gdt[gdt_idx].tolerance_mm - 0.10).abs() < 1e-12);
         assert_eq!(doc.pmi_gdt.len(), tol_res.after.pmi_gdt_count);
 
         // 3. Apply lightweight Titanium material + height parameter tuning (90 -> 105 mm)

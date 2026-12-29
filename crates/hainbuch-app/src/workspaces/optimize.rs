@@ -21,7 +21,9 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::ui::CenterMode;
-use crate::workspaces::calculix_lab::tolerance_provenance_badge;
+use crate::workspaces::calculix_lab::{
+    tolerance_provenance_badge, tolerance_target_validation_badge,
+};
 use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::engineering::{
@@ -1668,8 +1670,16 @@ pub fn ui_optimize_lab(
                             )
                         })
                         .count();
-                    let bound_note = if rep.all_tolerances_bound {
-                        "CAD-gebunden"
+                    let failed_bindings: Vec<_> = rep
+                        .target_binding_reports
+                        .iter()
+                        .filter(|r| !r.is_bound_verified())
+                        .collect();
+                    let all_live_bound = rep.all_tolerances_bound && failed_bindings.is_empty();
+                    let bound_note = if all_live_bound {
+                        "CAD-gebunden (BoundVerified)"
+                    } else if !failed_bindings.is_empty() {
+                        "BINDUNGSFEHLER / UNGUELTIGES ZIEL"
                     } else {
                         "Vorlage/Override/Ungebunden"
                     };
@@ -1683,12 +1693,41 @@ pub fn ui_optimize_lab(
                             rep.total_safe_cost_saving_pct
                         ))
                         .small()
-                        .color(if rep.all_tolerances_bound {
+                        .color(if all_live_bound {
                             CAD_GREEN
+                        } else if !failed_bindings.is_empty() {
+                            HAINBUCH_RED
                         } else {
                             CAD_AMBER
                         }),
                     );
+                    if !failed_bindings.is_empty() {
+                        Frame::NONE
+                            .fill(Color32::from_rgb(254, 240, 240))
+                            .stroke(Stroke::new(1.1_f32, HAINBUCH_RED))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                for tbr in failed_bindings.iter().take(4) {
+                                    let (st_lbl, st_col) =
+                                        tolerance_target_validation_badge(tbr.status);
+                                    let name = if !tbr.spec_name.is_empty() {
+                                        tbr.spec_name.as_str()
+                                    } else {
+                                        tbr.spec_id.as_deref().unwrap_or("-")
+                                    };
+                                    ui.colored_label(
+                                        st_col,
+                                        RichText::new(format!(
+                                            "[{st_lbl}] {}: {}",
+                                            sanitize_ui_text(name),
+                                            sanitize_ui_text(&tbr.detail)
+                                        ))
+                                        .small(),
+                                    );
+                                }
+                            });
+                    }
                 } else {
                     ui.label(
                         RichText::new(
@@ -1780,6 +1819,61 @@ pub fn ui_optimize_lab(
                         .small()
                         .color(CAD_NAVY),
                     );
+                    let short_fp = if plan.plan_fingerprint_sha256.len() >= 16 {
+                        &plan.plan_fingerprint_sha256[..16]
+                    } else if plan.plan_fingerprint_sha256.is_empty() {
+                        "-"
+                    } else {
+                        plan.plan_fingerprint_sha256.as_str()
+                    };
+                    let plan_id_disp = if plan.plan_id.is_empty() {
+                        "-"
+                    } else {
+                        plan.plan_id.as_str()
+                    };
+                    let policy_disp = if plan.policy_name.is_empty() {
+                        "-"
+                    } else {
+                        plan.policy_name.as_str()
+                    };
+                    let unit_disp = if plan.unit_system.is_empty() {
+                        "mm"
+                    } else {
+                        plan.unit_system.as_str()
+                    };
+                    Frame::NONE
+                        .fill(Color32::from_rgb(245, 248, 253))
+                        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if plan.read_only_preview {
+                                    ui.colored_label(
+                                        CAD_BLUE,
+                                        RichText::new("[READ-ONLY VORSCHAU | 0 Mutation]")
+                                            .small()
+                                            .strong(),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Plan-ID: {} | Plan-SHA256: {} | Policy: {} | Einheit: {}",
+                                        sanitize_ui_text(plan_id_disp),
+                                        sanitize_ui_text(short_fp),
+                                        sanitize_ui_text(policy_disp),
+                                        sanitize_ui_text(unit_disp),
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(CAD_NAVY),
+                                )
+                                .on_hover_text(format!(
+                                    "plan_fingerprint_sha256: {}",
+                                    sanitize_ui_text(&plan.plan_fingerprint_sha256)
+                                ));
+                            });
+                        });
 
                     if !plan.proposed_changes.is_empty() {
                         ui.horizontal_wrapped(|ui| {

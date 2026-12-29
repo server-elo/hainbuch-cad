@@ -14,6 +14,73 @@ static GMSH_COUNTER: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_GMSH_TIMEOUT_SECS: u64 = 120;
 const MAX_GMSH_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Minimum supported FEM mesh grid resolution for strict CLI/MCP/Batch/Desktop validation.
+pub const FEM_GRID_RESOLUTION_MIN: usize = 4;
+
+/// Maximum supported FEM mesh grid resolution for strict CLI/MCP/Batch/Desktop validation.
+pub const FEM_GRID_RESOLUTION_MAX: usize = 24;
+
+/// Documented default grid resolution when omitted by CLI/MCP/Batch callers.
+pub const FEM_CLI_DEFAULT_GRID_RESOLUTION: usize = 4;
+
+/// Minimum supported modal eigenmode count.
+pub const MODAL_NUM_MODES_MIN: usize = 1;
+
+/// Maximum supported modal eigenmode count.
+pub const MODAL_NUM_MODES_MAX: usize = 6;
+
+/// Documented default modal eigenmode count when omitted.
+pub const MODAL_NUM_MODES_DEFAULT: usize = 4;
+
+/// Engineering screening threshold for infinitesimal linear-elastic small-deformation theory:
+/// `max_displacement_mm / characteristic_length_mm > 0.05` (`5%`) flags geometric nonlinearity
+/// where small-strain linear FEM is physically invalid (nonlinear `nlgeom` required).
+/// Note: this is a documented engineering screening criterion, NOT a universal physical law
+/// (thin shells/membranes can enter geometric nonlinearity below 5%).
+pub const LINEAR_SMALL_DEFORMATION_RATIO_LIMIT: f64 = 0.05;
+
+pub use crate::rotordynamics::{validate_campbell_rpm_inputs, ValidatedCampbellRpmInputs};
+
+/// Strictly validates an explicitly supplied FEM `grid_resolution` without silent clamping.
+pub fn validate_fem_grid_resolution(res: usize) -> Result<usize, String> {
+    if (FEM_GRID_RESOLUTION_MIN..=FEM_GRID_RESOLUTION_MAX).contains(&res) {
+        Ok(res)
+    } else {
+        Err(format!(
+            "Invalid FEM grid_resolution={res}: must be in [{FEM_GRID_RESOLUTION_MIN}, {FEM_GRID_RESOLUTION_MAX}] (silent clamping is prohibited)."
+        ))
+    }
+}
+
+/// Validates an optional FEM `grid_resolution`: omitted (`None`) uses the documented default (`4`),
+/// while any explicitly supplied out-of-range value fails closed.
+pub fn validate_opt_fem_grid_resolution(raw: Option<usize>) -> Result<usize, String> {
+    match raw {
+        None => Ok(FEM_CLI_DEFAULT_GRID_RESOLUTION),
+        Some(res) => validate_fem_grid_resolution(res),
+    }
+}
+
+/// Strictly validates an explicitly supplied modal `num_modes` without silent clamping.
+pub fn validate_modal_num_modes(n: usize) -> Result<usize, String> {
+    if (MODAL_NUM_MODES_MIN..=MODAL_NUM_MODES_MAX).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "Invalid modal num_modes={n}: must be in [{MODAL_NUM_MODES_MIN}, {MODAL_NUM_MODES_MAX}] (silent clamping is prohibited)."
+        ))
+    }
+}
+
+/// Validates an optional modal `num_modes`: omitted (`None`) uses the documented default (`4`),
+/// while any explicitly supplied out-of-range value fails closed.
+pub fn validate_opt_modal_num_modes(raw: Option<usize>) -> Result<usize, String> {
+    match raw {
+        None => Ok(MODAL_NUM_MODES_DEFAULT),
+        Some(n) => validate_modal_num_modes(n),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoundarySide {
     #[serde(alias = "bottom", alias = "bottom_y", alias = "Bottom")]
@@ -30,6 +97,40 @@ pub enum BoundarySide {
     FrontZ,
 }
 
+impl BoundarySide {
+    /// Strictly parses a boundary-side identifier without silent fallback.
+    /// Rejects empty strings, typos (`"botom"`, `"tp"`), and unknown tokens with an exact error.
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Invalid BoundarySide '': empty value (expected bottom|bottom_y|-y, top|top_y|+y, left|left_x|-x, right|right_x|+x, back|back_z|-z, front|front_z|+z)."
+                    .into(),
+            );
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "bottom" | "bottom_y" | "bottomy" | "-y" | "y_min" | "ymin" => Ok(Self::BottomY),
+            "top" | "top_y" | "topy" | "+y" | "y_max" | "ymax" => Ok(Self::TopY),
+            "left" | "left_x" | "leftx" | "-x" | "x_min" | "xmin" => Ok(Self::LeftX),
+            "right" | "right_x" | "rightx" | "+x" | "x_max" | "xmax" => Ok(Self::RightX),
+            "back" | "back_z" | "backz" | "-z" | "z_min" | "zmin" => Ok(Self::BackZ),
+            "front" | "front_z" | "frontz" | "+z" | "z_max" | "zmax" => Ok(Self::FrontZ),
+            _ => Err(format!(
+                "Invalid BoundarySide '{raw}': expected one of bottom|bottom_y|-y, top|top_y|+y, left|left_x|-x, right|right_x|+x, back|back_z|-z, front|front_z|+z."
+            )),
+        }
+    }
+
+    /// Parses an optional boundary side: omitted (`None`) uses `default`, while any explicitly
+    /// supplied invalid string fails closed via [`Self::parse_strict`].
+    pub fn parse_optional_strict(raw: Option<&str>, default: Self) -> Result<Self, String> {
+        match raw {
+            None => Ok(default),
+            Some(s) => Self::parse_strict(s),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FemMesherKind {
     /// Prefers conformal 3D tetrahedral meshing via Gmsh when available; falls back to Voxel Hex8 with warning.
@@ -44,6 +145,35 @@ pub enum FemMesherKind {
 }
 
 impl FemMesherKind {
+    /// Strictly parses a mesher identifier without silent fallback.
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Invalid FemMesherKind '': expected auto|tet4|conformal_tet4|tet10|conformal_tet10|hex8|voxel."
+                    .into(),
+            );
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" | "auto_conformal_tet4" => Ok(Self::AutoConformalTet4),
+            "tet4" | "gmsh" | "conformal" | "conformal_tet4" => Ok(Self::ConformalTet4Gmsh),
+            "tet10" | "quadratic" | "conformal_tet10" => Ok(Self::ConformalTet10Gmsh),
+            "hex8" | "voxel" | "voxel_hex8" => Ok(Self::VoxelHex8),
+            _ => Err(format!(
+                "Invalid FemMesherKind '{raw}': expected one of auto, tet4/conformal_tet4, tet10/conformal_tet10, hex8/voxel."
+            )),
+        }
+    }
+
+    /// Parses an optional mesher identifier: omitted (`None`) uses `default`, while any explicitly
+    /// supplied invalid token fails closed.
+    pub fn parse_optional_strict(raw: Option<&str>, default: Self) -> Result<Self, String> {
+        match raw {
+            None => Ok(default),
+            Some(s) => Self::parse_strict(s),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             FemMesherKind::AutoConformalTet4 => "Auto (Konformes Tet4 via Gmsh / Fallback Hex8)",
@@ -4334,6 +4464,104 @@ pub fn verify_nbody_contact_result_model_binding(
     )
 }
 
+/// Engineering physical-usability verdict for linear-static FEM, strictly separated from
+/// numerical solver convergence (`numerical_solve_converged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FemPhysicalValidityVerdict {
+    ValidSmallStrainWithinYield,
+    FailYieldExceeded,
+    FailLargeDeformationInvalidatesLinearTheory,
+    NotVerifiedCoarseOrUnconvergedMesh,
+    #[default]
+    NotVerifiedMissingAssumptions,
+    NumericalFailure,
+}
+
+/// Transparent physical-usability diagnostics computed for every [`FemResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FemPhysicalValidityAssessment {
+    pub verdict: FemPhysicalValidityVerdict,
+    pub yield_exceeded: bool,
+    pub large_deformation_invalidates_linear_theory: bool,
+    pub mesh_quality_unverified: bool,
+    pub missing_or_invalid_assumptions: bool,
+    pub characteristic_length_mm: f64,
+    pub min_bbox_span_mm: f64,
+    pub max_displacement_to_char_len_ratio: f64,
+    pub max_displacement_to_min_span_ratio: f64,
+    pub small_deformation_ratio_limit: f64,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+impl Default for FemPhysicalValidityAssessment {
+    fn default() -> Self {
+        Self {
+            verdict: FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions,
+            yield_exceeded: false,
+            large_deformation_invalidates_linear_theory: false,
+            mesh_quality_unverified: true,
+            missing_or_invalid_assumptions: true,
+            characteristic_length_mm: 0.0,
+            min_bbox_span_mm: 0.0,
+            max_displacement_to_char_len_ratio: 0.0,
+            max_displacement_to_min_span_ratio: 0.0,
+            small_deformation_ratio_limit: LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
+            reasons: vec!["Physical usability not yet evaluated.".into()],
+        }
+    }
+}
+
+impl FemPhysicalValidityAssessment {
+    fn from_solver_failure(
+        status: FemStatus,
+        detail: &str,
+    ) -> (Self, crate::verify::OverallEngineeringVerdict) {
+        let missing = matches!(
+            status,
+            FemStatus::InvalidZeroForce
+                | FemStatus::InvalidBoundaryReference
+                | FemStatus::InvalidNoFixedNodes
+                | FemStatus::InvalidInsufficientSupports
+                | FemStatus::InvalidNoLoadNodes
+                | FemStatus::Cancelled
+                | FemStatus::ResourceBudgetExceeded
+        );
+        let verdict = if missing {
+            FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions
+        } else {
+            FemPhysicalValidityVerdict::NumericalFailure
+        };
+        let overall = if status == FemStatus::Cancelled || missing {
+            crate::verify::OverallEngineeringVerdict::NotVerified
+        } else {
+            crate::verify::OverallEngineeringVerdict::Fail
+        };
+        let reason = if detail.trim().is_empty() {
+            format!("FEM solve did not complete validly (status={status:?}).")
+        } else {
+            detail.to_string()
+        };
+        (
+            Self {
+                verdict,
+                yield_exceeded: false,
+                large_deformation_invalidates_linear_theory: false,
+                mesh_quality_unverified: true,
+                missing_or_invalid_assumptions: missing,
+                characteristic_length_mm: 0.0,
+                min_bbox_span_mm: 0.0,
+                max_displacement_to_char_len_ratio: 0.0,
+                max_displacement_to_min_span_ratio: 0.0,
+                small_deformation_ratio_limit: LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
+                reasons: vec![reason],
+            },
+            overall,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FemResult {
     pub status: FemStatus,
@@ -4343,6 +4571,10 @@ pub struct FemResult {
     pub num_dofs: usize,
     pub cg_iterations: usize,
     pub converged: bool,
+    /// Strictly indicates numerical solver completion & 6-DOF equilibrium convergence,
+    /// deliberately separated from engineering physical usability (`physical_validity`).
+    #[serde(default)]
+    pub numerical_solve_converged: bool,
     pub youngs_modulus_mpa: f64,
     pub poissons_ratio: f64,
     pub yield_strength_mpa: f64,
@@ -4378,9 +4610,20 @@ pub struct FemResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::fem_direct::FemQualityReport>,
     /// Cryptographic provenance & tamper-detection seal computed automatically from pre-solve
-    /// inputs upon solve completion (Schema v2).
+    /// inputs upon solve completion (Schema v3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<FemIntegrityCertificate>,
+    /// Transparent engineering physical usability evaluation (small-deformation validity,
+    /// yield exceedance, mesh quality verification, and assumption checks).
+    #[serde(default)]
+    pub physical_validity: FemPhysicalValidityAssessment,
+    /// Authoritative typed overall engineering verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
+    #[serde(default)]
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    /// Explicit release gate (`false` unless small-strain within yield, certified conformal Tet10,
+    /// and pre-solve document-bound Schema v3 evidence all pass).
+    #[serde(default)]
+    pub safety_release_allowed: bool,
 }
 
 impl FemResult {
@@ -4468,6 +4711,7 @@ impl FemResult {
             num_dofs: usize,
             cg_iterations: usize,
             converged: bool,
+            numerical_solve_converged: bool,
             youngs_modulus_mpa: f64,
             poissons_ratio: f64,
             yield_strength_mpa: f64,
@@ -4482,6 +4726,9 @@ impl FemResult {
             fallback_vertex_count: usize,
             errors: &'a [String],
             quality: &'a Option<crate::fem_direct::FemQualityReport>,
+            physical_validity: &'a FemPhysicalValidityAssessment,
+            overall_verdict: crate::verify::OverallEngineeringVerdict,
+            safety_release_allowed: bool,
         }
         let payload = CanonicalFemSealV3 {
             schema_version,
@@ -4505,6 +4752,7 @@ impl FemResult {
             num_dofs: self.num_dofs,
             cg_iterations: self.cg_iterations,
             converged: self.converged,
+            numerical_solve_converged: self.numerical_solve_converged,
             youngs_modulus_mpa: self.youngs_modulus_mpa,
             poissons_ratio: self.poissons_ratio,
             yield_strength_mpa: self.yield_strength_mpa,
@@ -4519,6 +4767,9 @@ impl FemResult {
             fallback_vertex_count: self.fallback_vertex_count,
             errors: &self.errors,
             quality: &self.quality,
+            physical_validity: &self.physical_validity,
+            overall_verdict: self.overall_verdict,
+            safety_release_allowed: self.safety_release_allowed,
         };
         let mut out = String::with_capacity(896);
         let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
@@ -5109,6 +5360,270 @@ impl FemResult {
         }
     }
 
+    /// Computes physical-usability diagnostics and fail-closed engineering verdict strictly
+    /// separated from numerical solver completion (`numerical_solve_converged`).
+    pub fn evaluate_physical_validity(
+        &self,
+        char_len_mm: f64,
+        min_bbox_span_mm: f64,
+        document_bound: bool,
+        tet10_cert: Option<&Tet10MeshCertificationSummary>,
+    ) -> (
+        bool,
+        FemPhysicalValidityAssessment,
+        crate::verify::OverallEngineeringVerdict,
+        bool,
+    ) {
+        let num_inv = self.verify_numerical_invariants();
+        let numerical_solve_converged = num_inv.valid;
+        if !numerical_solve_converged {
+            let detail = if !self.errors.is_empty() {
+                self.errors.join("; ")
+            } else {
+                num_inv.errors.join("; ")
+            };
+            let (pv, ov) = FemPhysicalValidityAssessment::from_solver_failure(self.status, &detail);
+            return (false, pv, ov, false);
+        }
+
+        let mut reasons: Vec<String> = Vec::new();
+        let missing_or_invalid_assumptions = !self.youngs_modulus_mpa.is_finite()
+            || self.youngs_modulus_mpa <= 0.0
+            || !self.poissons_ratio.is_finite()
+            || self.poissons_ratio <= -1.0
+            || self.poissons_ratio >= 0.5
+            || !self.yield_strength_mpa.is_finite()
+            || self.yield_strength_mpa <= 0.0
+            || !self.max_displacement_mm.is_finite()
+            || self.max_displacement_mm < 0.0
+            || !self.max_von_mises_mpa.is_finite()
+            || self.max_von_mises_mpa < 0.0
+            || !self.min_safety_factor.is_finite()
+            || self.min_safety_factor < 0.0
+            || !char_len_mm.is_finite()
+            || char_len_mm <= 1e-6;
+        if missing_or_invalid_assumptions {
+            reasons.push(format!(
+                "Missing or invalid linear-elastic material/geometry assumptions (E={}, nu={}, Re={}, L_char={}).",
+                self.youngs_modulus_mpa, self.poissons_ratio, self.yield_strength_mpa, char_len_mm
+            ));
+        }
+
+        let safe_char_len = if char_len_mm.is_finite() && char_len_mm > 1e-6 {
+            char_len_mm
+        } else {
+            1.0
+        };
+        let safe_min_span = if min_bbox_span_mm.is_finite() && min_bbox_span_mm > 1e-6 {
+            min_bbox_span_mm
+        } else {
+            safe_char_len
+        };
+        let ratio_char = self.max_displacement_mm / safe_char_len;
+        let ratio_min_span = self.max_displacement_mm / safe_min_span;
+
+        let large_deformation_invalidates_linear_theory =
+            !ratio_char.is_finite() || ratio_char > LINEAR_SMALL_DEFORMATION_RATIO_LIMIT;
+        if large_deformation_invalidates_linear_theory {
+            reasons.push(format!(
+                "Infinitesimal linear-elastic small-deformation validity exceeded: max_disp={:.4} mm / L_char={:.2} mm = {:.4} ({:.2}x min_span {:.2} mm) > {:.2} screening limit — nonlinear geometry (nlgeom) required.",
+                self.max_displacement_mm,
+                safe_char_len,
+                ratio_char,
+                ratio_min_span,
+                safe_min_span,
+                LINEAR_SMALL_DEFORMATION_RATIO_LIMIT
+            ));
+        }
+
+        let yield_exceeded =
+            self.min_safety_factor < 1.0 || self.max_von_mises_mpa > self.yield_strength_mpa;
+        if yield_exceeded {
+            reasons.push(format!(
+                "Material yield strength exceeded: max_von_mises={:.2} MPa > yield={:.2} MPa (SF={:.6} < 1.0).",
+                self.max_von_mises_mpa, self.yield_strength_mpa, self.min_safety_factor
+            ));
+        }
+
+        let is_voxel_hex8 = self.mesher_used.contains("Voxel") || self.mesher_used.contains("Hex8");
+        let is_tet10 = self.mesher_used.contains("Tet10");
+        let is_tet4 = self.mesher_used.contains("Tet4");
+        let mut mesh_quality_unverified = false;
+        if is_voxel_hex8 {
+            mesh_quality_unverified = true;
+            reasons.push(format!(
+                "Non-conformal Voxel Hex8 discretization ({}, {} elems) is exploratory only and not release-verified.",
+                self.mesher_used, self.num_elements
+            ));
+        } else if !is_tet10 && !is_tet4 {
+            mesh_quality_unverified = true;
+            reasons.push(format!(
+                "Unrecognized FEM mesher '{}' cannot be release-verified.",
+                self.mesher_used
+            ));
+        }
+        let tet10_certified_ok =
+            tet10_cert.is_some_and(Tet10MeshCertificationSummary::all_certified_positive);
+        if let Some(q) = self.quality.as_ref() {
+            let deg_frac = (q.degenerate_elements as f64) / (q.num_elements.max(1) as f64);
+            if q.inverted_elements > 0 {
+                mesh_quality_unverified = true;
+                reasons.push(format!(
+                    "Inverted FEM elements detected (inverted={}, degenerate={}).",
+                    q.inverted_elements, q.degenerate_elements
+                ));
+            } else if q.degenerate_elements > 0 && (!tet10_certified_ok || deg_frac > 0.15) {
+                mesh_quality_unverified = true;
+                reasons.push(format!(
+                    "Excessive poorly-shaped/degenerate FEM elements (degenerate={}/{} = {:.1}%, tet10_bernstein_certified={}).",
+                    q.degenerate_elements,
+                    q.num_elements,
+                    deg_frac * 100.0,
+                    tet10_certified_ok
+                ));
+            }
+        } else if !is_voxel_hex8 {
+            mesh_quality_unverified = true;
+            reasons.push("Missing FemQualityReport for conformal mesh.".into());
+        }
+        if self.num_elements < 20 {
+            mesh_quality_unverified = true;
+            reasons.push(format!(
+                "Coarse mesh ({} elements < 20) is unverified for engineering release.",
+                self.num_elements
+            ));
+        }
+        if is_tet10 && !tet10_certified_ok {
+            mesh_quality_unverified = true;
+            reasons.push(
+                "Conformal Tet10 solve lacks whole-element certified positive Bernstein Jacobian certificate."
+                    .into(),
+            );
+        }
+
+        let verdict = if missing_or_invalid_assumptions {
+            FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions
+        } else if large_deformation_invalidates_linear_theory {
+            FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory
+        } else if yield_exceeded {
+            FemPhysicalValidityVerdict::FailYieldExceeded
+        } else if mesh_quality_unverified {
+            FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh
+        } else {
+            FemPhysicalValidityVerdict::ValidSmallStrainWithinYield
+        };
+
+        let overall_verdict = match verdict {
+            FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => {
+                crate::verify::OverallEngineeringVerdict::Pass
+            }
+            FemPhysicalValidityVerdict::FailYieldExceeded
+            | FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory
+            | FemPhysicalValidityVerdict::NumericalFailure => {
+                crate::verify::OverallEngineeringVerdict::Fail
+            }
+            FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh
+            | FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => {
+                crate::verify::OverallEngineeringVerdict::NotVerified
+            }
+        };
+
+        let safety_release_allowed = numerical_solve_converged
+            && verdict == FemPhysicalValidityVerdict::ValidSmallStrainWithinYield
+            && !yield_exceeded
+            && !large_deformation_invalidates_linear_theory
+            && !mesh_quality_unverified
+            && is_tet10
+            && tet10_certified_ok
+            && document_bound;
+
+        let assessment = FemPhysicalValidityAssessment {
+            verdict,
+            yield_exceeded,
+            large_deformation_invalidates_linear_theory,
+            mesh_quality_unverified,
+            missing_or_invalid_assumptions,
+            characteristic_length_mm: safe_char_len,
+            min_bbox_span_mm: safe_min_span,
+            max_displacement_to_char_len_ratio: if ratio_char.is_finite() {
+                ratio_char
+            } else {
+                f64::MAX
+            },
+            max_displacement_to_min_span_ratio: if ratio_min_span.is_finite() {
+                ratio_min_span
+            } else {
+                f64::MAX
+            },
+            small_deformation_ratio_limit: LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
+            reasons,
+        };
+        (
+            numerical_solve_converged,
+            assessment,
+            overall_verdict,
+            safety_release_allowed,
+        )
+    }
+
+    fn finalize_physical_validity_from_spans(
+        &mut self,
+        char_len_mm: f64,
+        min_bbox_span_mm: f64,
+        document_bound: bool,
+        tet10_cert: Option<&Tet10MeshCertificationSummary>,
+    ) {
+        let (num_ok, pv, ov, release_ok) = self.evaluate_physical_validity(
+            char_len_mm,
+            min_bbox_span_mm,
+            document_bound,
+            tet10_cert,
+        );
+        if matches!(
+            pv.verdict,
+            FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory
+                | FemPhysicalValidityVerdict::FailYieldExceeded
+        ) {
+            for r in &pv.reasons {
+                let w = format!("PHYSIKALISCHE NUTZBARKEIT [FAIL]: {r}");
+                if !self.warnings.contains(&w) {
+                    self.warnings.push(w);
+                }
+            }
+        }
+        self.numerical_solve_converged = num_ok;
+        self.physical_validity = pv;
+        self.overall_verdict = ov;
+        self.safety_release_allowed = release_ok;
+    }
+
+    fn finalize_physical_validity(
+        &mut self,
+        mass_props: &MassProperties,
+        document_bound: bool,
+        tet10_cert: Option<&Tet10MeshCertificationSummary>,
+    ) {
+        let dx = (mass_props.bbox_max[0] - mass_props.bbox_min[0]).abs();
+        let dy = (mass_props.bbox_max[1] - mass_props.bbox_min[1]).abs();
+        let dz = (mass_props.bbox_max[2] - mass_props.bbox_min[2]).abs();
+        let char_len_mm = dx.max(dy).max(dz);
+        let min_span_mm = [dx, dy, dz]
+            .into_iter()
+            .filter(|v| v.is_finite() && *v > 1e-6)
+            .fold(f64::INFINITY, f64::min);
+        let min_bbox_span_mm = if min_span_mm.is_finite() {
+            min_span_mm
+        } else {
+            char_len_mm
+        };
+        self.finalize_physical_validity_from_spans(
+            char_len_mm,
+            min_bbox_span_mm,
+            document_bound,
+            tet10_cert,
+        );
+    }
+
     /// Generates an honest static linear-elastic $R_{p0,2}$ Nachweis report gated on this
     /// result's live numerical invariants and mesh quality (blocking `"BESTANDEN"` if invariants
     /// failed or `inverted_elements > 0`).
@@ -5117,7 +5632,10 @@ impl FemResult {
         part_name: &str,
         material_name: &str,
     ) -> (String, Vec<u8>) {
-        let invariants_ok = self.verify_numerical_invariants().valid;
+        let invariants_ok = self.verify_numerical_invariants().valid
+            && !self
+                .physical_validity
+                .large_deformation_invalidates_linear_theory;
         crate::fem_direct::generate_fem_nachweis_report_verified(
             part_name,
             material_name,
@@ -5128,6 +5646,162 @@ impl FemResult {
             invariants_ok,
             self.quality.as_ref(),
         )
+    }
+}
+
+/// Physical formulation class of a 3D continuum modal analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ModalModelKind {
+    #[serde(rename = "3DContinuumFea")]
+    #[default]
+    Continuum3DFea,
+}
+
+/// Finite-element discretization family used by a modal solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ModalElementType {
+    Hex8,
+    Tet4,
+    Tet10,
+    #[default]
+    Unknown,
+}
+
+impl ModalElementType {
+    pub fn from_mesher_label(mesher_used: &str) -> Self {
+        if mesher_used.contains("Tet10") {
+            Self::Tet10
+        } else if mesher_used.contains("Tet4") {
+            Self::Tet4
+        } else if mesher_used.contains("Hex8") || mesher_used.contains("Voxel") {
+            Self::Hex8
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Explicit provenance & physical-assumption record for [`ModalAnalysisResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalModelProvenance {
+    pub model_kind: ModalModelKind,
+    pub element_type: ModalElementType,
+    pub mesher_used: String,
+    pub num_elements: usize,
+    pub num_nodes: usize,
+    pub grid_resolution: usize,
+    pub boundary_condition: String,
+    pub material_name: String,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub density_g_cm3: f64,
+    pub mass_source: String,
+    /// Always `true`: 3D continuum rigidly-clamped eigenmodes are NOT equivalent to reduced 1D
+    /// lumped shaft-bearing Campbell critical speeds.
+    pub not_equivalent_to_1d_campbell: bool,
+    /// Always `false`: software eigenvalue solves alone do not replace experimental modal testing.
+    pub externally_physically_validated: bool,
+}
+
+impl Default for ModalModelProvenance {
+    fn default() -> Self {
+        Self {
+            model_kind: ModalModelKind::Continuum3DFea,
+            element_type: ModalElementType::Unknown,
+            mesher_used: String::new(),
+            num_elements: 0,
+            num_nodes: 0,
+            grid_resolution: 0,
+            boundary_condition: "Unspecified".into(),
+            material_name: String::new(),
+            youngs_modulus_mpa: 0.0,
+            poissons_ratio: 0.0,
+            density_g_cm3: 0.0,
+            mass_source: "Unspecified".into(),
+            not_equivalent_to_1d_campbell: true,
+            externally_physically_validated: false,
+        }
+    }
+}
+
+/// Explicit mesh-convergence verification state for [`ModalAnalysisResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ModalConvergenceStatus {
+    /// Only a single mesh level was solved; numerical eigenvalues solved, but mesh convergence is NOT verified.
+    #[default]
+    SingleMeshUnverified,
+    /// Multi-mesh comparison detected unacceptable frequency drift, poor mode-shape correlation, or invalid refinement.
+    MultiMeshUnconverged,
+    /// Multi-mesh refinement converged within tolerance with verified mode-shape tracking (MAC).
+    MultiMeshConvergedWithModeTracking,
+}
+
+/// Single coarse-to-fine tracked mode pair in [`ModalConvergenceEvidence`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalModeTrackingPair {
+    pub fine_mode_index: usize,
+    pub matched_coarse_mode_index: usize,
+    pub coarse_frequency_hz: f64,
+    pub fine_frequency_hz: f64,
+    pub relative_frequency_change_pct: f64,
+    pub mode_shape_correlation_mac: f64,
+    pub frequency_within_tolerance: bool,
+    pub mode_shape_matched: bool,
+}
+
+/// Typed mesh-convergence & mode-tracking evidence for [`ModalAnalysisResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalConvergenceEvidence {
+    pub status: ModalConvergenceStatus,
+    /// Strictly `true` ONLY when `status == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking`.
+    /// A single-mesh solve MUST NEVER report `converged == true`.
+    pub converged: bool,
+    pub mesh_levels_evaluated: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coarse_num_elements: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_num_elements: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frequency_change_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mode_shape_correlation_mac: Option<f64>,
+    pub max_allowed_frequency_change_pct: f64,
+    pub min_required_mac: f64,
+    #[serde(default)]
+    pub tracked_modes: Vec<ModalModeTrackingPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytical_reference_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytical_relative_error_pct: Option<f64>,
+    pub summary: String,
+}
+
+impl Default for ModalConvergenceEvidence {
+    fn default() -> Self {
+        Self::single_mesh_unverified(0, ModalElementType::Unknown)
+    }
+}
+
+impl ModalConvergenceEvidence {
+    pub fn single_mesh_unverified(num_elements: usize, elem_type: ModalElementType) -> Self {
+        Self {
+            status: ModalConvergenceStatus::SingleMeshUnverified,
+            converged: false,
+            mesh_levels_evaluated: usize::from(num_elements > 0),
+            coarse_num_elements: None,
+            fine_num_elements: (num_elements > 0).then_some(num_elements),
+            max_frequency_change_pct: None,
+            min_mode_shape_correlation_mac: None,
+            max_allowed_frequency_change_pct: 5.0,
+            min_required_mac: 0.80,
+            tracked_modes: Vec::new(),
+            analytical_reference_hz: None,
+            analytical_relative_error_pct: None,
+            summary: format!(
+                "Single-mesh modal solve ({elem_type:?}, {num_elements} elements): eigenvalues numerically solved, but mesh convergence is NOT verified (release_bindable=false)."
+            ),
+        }
     }
 }
 
@@ -5153,6 +5827,41 @@ pub struct ModalAnalysisResult {
     /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<MultiPhysicsIntegrityCertificate>,
+    /// Strictly tracks numerical subspace eigensolver convergence (separate from mesh convergence!).
+    #[serde(default)]
+    pub numerical_eigen_converged: bool,
+    /// Explicit 3D continuum FEA provenance (element family, BC, material, mass matrix source).
+    #[serde(default)]
+    pub model_provenance: ModalModelProvenance,
+    /// Multi-mesh convergence & mode-tracking evidence (`SingleMeshUnverified` by default).
+    #[serde(default)]
+    pub convergence: ModalConvergenceEvidence,
+    /// Strictly `false` for ANY single-mesh solve, coarse Voxel Hex8, or unconverged multi-mesh solve.
+    #[serde(default)]
+    pub release_bindable: bool,
+    /// Authoritative typed overall engineering verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
+    #[serde(default)]
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+}
+
+impl Default for ModalAnalysisResult {
+    fn default() -> Self {
+        Self {
+            status: FemStatus::InvalidEmptyMesh,
+            mesher_used: String::new(),
+            num_elements: 0,
+            num_nodes: 0,
+            modes: Vec::new(),
+            elapsed_ms: 0.0,
+            warnings: Vec::new(),
+            integrity: None,
+            numerical_eigen_converged: false,
+            model_provenance: ModalModelProvenance::default(),
+            convergence: ModalConvergenceEvidence::default(),
+            release_bindable: false,
+            overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+        }
+    }
 }
 
 impl ModalAnalysisResult {
@@ -5256,6 +5965,647 @@ impl ModalAnalysisResult {
         } else {
             Err(errs)
         }
+    }
+
+    /// Attaches multi-mesh convergence evidence to this [`ModalAnalysisResult`], updating
+    /// `release_bindable` and `overall_verdict` strictly fail-closed.
+    ///
+    /// A single-mesh solve, a non-conformal `Hex8` voxel solve, an unbound solve (`model_hash == None`),
+    /// or an unconverged multi-mesh solve can NEVER become `release_bindable = true`.
+    pub fn apply_convergence_evidence(&mut self, evidence: ModalConvergenceEvidence) {
+        let num_ok = self.status == FemStatus::Valid
+            && self.numerical_eigen_converged
+            && self.verify_numerical_invariants().is_ok();
+        let conformal_ok = matches!(
+            self.model_provenance.element_type,
+            ModalElementType::Tet10 | ModalElementType::Tet4
+        );
+        let mesh_converged = evidence.status
+            == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+            && evidence.converged;
+        let doc_bound = self
+            .integrity
+            .as_ref()
+            .is_some_and(|c| c.model_hash.is_some() && c.release_binding_supported);
+
+        self.convergence = evidence;
+        self.release_bindable = num_ok && conformal_ok && mesh_converged && doc_bound;
+        self.overall_verdict = if !num_ok {
+            if self.status == FemStatus::Cancelled {
+                crate::verify::OverallEngineeringVerdict::NotVerified
+            } else {
+                crate::verify::OverallEngineeringVerdict::Fail
+            }
+        } else if mesh_converged && conformal_ok {
+            crate::verify::OverallEngineeringVerdict::Pass
+        } else {
+            crate::verify::OverallEngineeringVerdict::NotVerified
+        };
+    }
+}
+
+/// Computes the Modal Assurance Criterion (MAC, squared cosine similarity in `[0.0, 1.0]`)
+/// between two normalized mode-shape vertex-amplitude vectors mapped onto the same `RenderMesh`.
+/// Returns `None` on empty, mismatched-length, non-finite, or zero-norm vectors.
+pub fn compute_modal_amplitude_mac(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        let fa = f64::from(va);
+        let fb = f64::from(vb);
+        if !fa.is_finite() || !fb.is_finite() {
+            return None;
+        }
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    let denom = na * nb;
+    if !denom.is_finite() || denom <= 1e-30 {
+        return None;
+    }
+    let mac = (dot * dot) / denom;
+    if mac.is_finite() {
+        Some(mac.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+fn find_best_mode_permutation(
+    mac_mat: &[Vec<f64>],
+    rel_df_mat: &[Vec<f64>],
+    min_required_mac: f64,
+) -> Vec<usize> {
+    let n = mac_mat.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n <= 6 {
+        let mut perm: Vec<usize> = (0..n).collect();
+        let mut best_perm = perm.clone();
+        let mut best_score: Option<(usize, i64, f64)> = None;
+
+        fn score_perm(
+            perm: &[usize],
+            mac_mat: &[Vec<f64>],
+            rel_df_mat: &[Vec<f64>],
+            min_required_mac: f64,
+        ) -> (usize, i64, f64) {
+            let mut matched = 0usize;
+            let mut mac_sum = 0.0_f64;
+            let mut max_df = 0.0_f64;
+            let mut sum_df = 0.0_f64;
+            for (fi, &ci) in perm.iter().enumerate() {
+                let mac = mac_mat
+                    .get(fi)
+                    .and_then(|r| r.get(ci))
+                    .copied()
+                    .unwrap_or(0.0);
+                let df = rel_df_mat
+                    .get(fi)
+                    .and_then(|r| r.get(ci))
+                    .copied()
+                    .unwrap_or(f64::INFINITY);
+                if mac >= min_required_mac {
+                    matched += 1;
+                }
+                mac_sum += mac;
+                max_df = max_df.max(df);
+                sum_df += df;
+            }
+            // Quantize MAC sum to 1e-3 so identical-amplitude degenerate mode pairs break ties by frequency!
+            let mac_bucket = (mac_sum * 1000.0).round() as i64;
+            let freq_neg = -(max_df + 0.1 * sum_df);
+            (matched, mac_bucket, freq_neg)
+        }
+
+        // Heap's algorithm (iterative, zero recursion/panics)
+        let mut c = vec![0usize; n];
+        let mut consider = |p: &[usize]| {
+            let sc = score_perm(p, mac_mat, rel_df_mat, min_required_mac);
+            let better = match best_score {
+                None => true,
+                Some((bm, bmac, bf)) => {
+                    sc.0 > bm
+                        || (sc.0 == bm && sc.1 > bmac)
+                        || (sc.0 == bm && sc.1 == bmac && sc.2 > bf)
+                }
+            };
+            if better {
+                best_score = Some(sc);
+                best_perm = p.to_vec();
+            }
+        };
+        consider(&perm);
+        let mut i = 0usize;
+        while i < n {
+            if c[i] < i {
+                if i.is_multiple_of(2) {
+                    perm.swap(0, i);
+                } else {
+                    perm.swap(c[i], i);
+                }
+                consider(&perm);
+                c[i] += 1;
+                i = 0;
+            } else {
+                c[i] = 0;
+                i += 1;
+            }
+        }
+        return best_perm;
+    }
+
+    // Greedy fallback for > 6 modes
+    let mut used = vec![false; n];
+    let mut out = vec![0usize; n];
+    for fi in 0..n {
+        let mut best_c = 0usize;
+        let mut best_key: Option<(i64, f64)> = None;
+        for (ci, is_used) in used.iter().enumerate() {
+            if *is_used {
+                continue;
+            }
+            let mac = mac_mat
+                .get(fi)
+                .and_then(|r| r.get(ci))
+                .copied()
+                .unwrap_or(0.0);
+            let df = rel_df_mat
+                .get(fi)
+                .and_then(|r| r.get(ci))
+                .copied()
+                .unwrap_or(f64::INFINITY);
+            let key = ((mac * 1000.0).round() as i64, -df);
+            if best_key.is_none_or(|bk| key.0 > bk.0 || (key.0 == bk.0 && key.1 > bk.1)) {
+                best_key = Some(key);
+                best_c = ci;
+            }
+        }
+        if let Some(u) = used.get_mut(best_c) {
+            *u = true;
+        }
+        if let Some(slot) = out.get_mut(fi) {
+            *slot = best_c;
+        }
+    }
+    out
+}
+
+/// Evaluates real multi-mesh modal convergence and mode-shape tracking (MAC) between a coarse
+/// and a strictly refined fine [`ModalAnalysisResult`], with optional analytical reference check.
+///
+/// Fails closed to [`ModalConvergenceStatus::MultiMeshUnconverged`] if:
+/// - either solve failed numerical invariants or is not `FemStatus::Valid`,
+/// - `fine.num_elements <= coarse.num_elements`,
+/// - any tracked mode shifts by more than `max_freq_change_pct`,
+/// - any tracked mode's vertex-amplitude MAC drops below `min_required_mac` (or cannot be computed),
+/// - or `analytical_f1_hz` deviates by more than `max_freq_change_pct.max(5.0)%`.
+pub fn assess_modal_mesh_convergence(
+    coarse: &ModalAnalysisResult,
+    fine: &ModalAnalysisResult,
+    max_freq_change_pct: f64,
+    min_required_mac: f64,
+    analytical_f1_hz: Option<f64>,
+) -> ModalConvergenceEvidence {
+    let freq_tol = if max_freq_change_pct.is_finite() && max_freq_change_pct > 0.0 {
+        max_freq_change_pct
+    } else {
+        5.0
+    };
+    let mac_tol = if min_required_mac.is_finite() && (0.0..=1.0).contains(&min_required_mac) {
+        min_required_mac
+    } else {
+        0.80
+    };
+
+    let mut fail_reasons: Vec<String> = Vec::new();
+    if coarse.status != FemStatus::Valid || coarse.verify_numerical_invariants().is_err() {
+        fail_reasons.push(format!(
+            "Coarse modal solve is invalid or failed numerical invariants (status={:?}).",
+            coarse.status
+        ));
+    }
+    if fine.status != FemStatus::Valid || fine.verify_numerical_invariants().is_err() {
+        fail_reasons.push(format!(
+            "Fine modal solve is invalid or failed numerical invariants (status={:?}).",
+            fine.status
+        ));
+    }
+    if fine.num_elements <= coarse.num_elements {
+        fail_reasons.push(format!(
+            "Fine mesh ({} elements) is not strictly refined over coarse mesh ({} elements).",
+            fine.num_elements, coarse.num_elements
+        ));
+    }
+
+    let n = coarse.modes.len().min(fine.modes.len());
+    if n == 0 {
+        fail_reasons.push("No overlapping modes available for convergence comparison.".into());
+        return ModalConvergenceEvidence {
+            status: ModalConvergenceStatus::MultiMeshUnconverged,
+            converged: false,
+            mesh_levels_evaluated: 2,
+            coarse_num_elements: Some(coarse.num_elements),
+            fine_num_elements: Some(fine.num_elements),
+            max_frequency_change_pct: None,
+            min_mode_shape_correlation_mac: None,
+            max_allowed_frequency_change_pct: freq_tol,
+            min_required_mac: mac_tol,
+            tracked_modes: Vec::new(),
+            analytical_reference_hz: analytical_f1_hz,
+            analytical_relative_error_pct: None,
+            summary: format!("MultiMeshUnconverged: {}", fail_reasons.join(" | ")),
+        };
+    }
+
+    let mut mac_mat = vec![vec![0.0_f64; n]; n];
+    let mut rel_df_mat = vec![vec![f64::INFINITY; n]; n];
+    let mut mac_missing = false;
+    for fi in 0..n {
+        for ci in 0..n {
+            let f_fine = fine.modes[fi].frequency_hz;
+            let f_coarse = coarse.modes[ci].frequency_hz;
+            let rel_df = if f_fine.is_finite() && f_coarse.is_finite() && f_fine > 1e-12 {
+                ((f_fine - f_coarse).abs() / f_fine) * 100.0
+            } else {
+                f64::INFINITY
+            };
+            rel_df_mat[fi][ci] = rel_df;
+            match compute_modal_amplitude_mac(
+                &fine.modes[fi].vertex_amplitudes,
+                &coarse.modes[ci].vertex_amplitudes,
+            ) {
+                Some(m) => mac_mat[fi][ci] = m,
+                None => {
+                    mac_mat[fi][ci] = 0.0;
+                    mac_missing = true;
+                }
+            }
+        }
+    }
+    if mac_missing {
+        fail_reasons.push(
+            "Mode-shape amplitude MAC could not be evaluated (empty or mismatched vertex arrays)."
+                .into(),
+        );
+    }
+
+    let perm = find_best_mode_permutation(&mac_mat, &rel_df_mat, mac_tol);
+    let mut tracked = Vec::with_capacity(n);
+    let mut max_change = 0.0_f64;
+    let mut min_mac = 1.0_f64;
+    let mut all_freq_ok = true;
+    let mut all_mac_ok = true;
+
+    for (fi, &ci) in perm.iter().enumerate() {
+        let fm = &fine.modes[fi];
+        let cm = &coarse.modes[ci];
+        let rel_df = rel_df_mat[fi][ci];
+        let mac = mac_mat[fi][ci];
+        let freq_ok = rel_df.is_finite() && rel_df <= freq_tol;
+        let mac_ok = !mac_missing && mac.is_finite() && mac >= mac_tol;
+        if !freq_ok {
+            all_freq_ok = false;
+        }
+        if !mac_ok {
+            all_mac_ok = false;
+        }
+        if rel_df.is_finite() {
+            max_change = max_change.max(rel_df);
+        } else {
+            max_change = f64::INFINITY;
+        }
+        min_mac = min_mac.min(mac);
+        tracked.push(ModalModeTrackingPair {
+            fine_mode_index: fm.mode_index,
+            matched_coarse_mode_index: cm.mode_index,
+            coarse_frequency_hz: cm.frequency_hz,
+            fine_frequency_hz: fm.frequency_hz,
+            relative_frequency_change_pct: rel_df,
+            mode_shape_correlation_mac: mac,
+            frequency_within_tolerance: freq_ok,
+            mode_shape_matched: mac_ok,
+        });
+    }
+
+    if !all_freq_ok {
+        fail_reasons.push(format!(
+            "Modal frequency drift max={max_change:.2}% exceeds tolerance {freq_tol:.2}% across {} tracked mode(s).",
+            tracked.len()
+        ));
+    }
+    if !all_mac_ok {
+        fail_reasons.push(format!(
+            "Mode-shape correlation min MAC={min_mac:.3} below threshold {mac_tol:.2}."
+        ));
+    }
+
+    let mut analytical_err_pct: Option<f64> = None;
+    if let Some(f_ref) = analytical_f1_hz {
+        if !f_ref.is_finite() || f_ref <= 0.0 {
+            fail_reasons.push(format!(
+                "Invalid analytical reference frequency {f_ref} Hz."
+            ));
+        } else if let Some(m1) = fine.modes.first() {
+            let err_pct = ((m1.frequency_hz - f_ref).abs() / f_ref) * 100.0;
+            analytical_err_pct = Some(err_pct);
+            let anal_tol = freq_tol.max(5.0);
+            if !err_pct.is_finite() || err_pct > anal_tol {
+                fail_reasons.push(format!(
+                    "Fine Mode 1 ({:.2} Hz) deviates {err_pct:.2}% from analytical reference ({f_ref:.2} Hz) > {anal_tol:.2}%.",
+                    m1.frequency_hz
+                ));
+            }
+        }
+    }
+
+    let converged = fail_reasons.is_empty();
+    let status = if converged {
+        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+    } else {
+        ModalConvergenceStatus::MultiMeshUnconverged
+    };
+    let summary = if converged {
+        format!(
+            "MultiMeshConvergedWithModeTracking: {} -> {} elements, max_df={max_change:.2}% <= {freq_tol:.2}%, min_MAC={min_mac:.3} >= {mac_tol:.2}{}.",
+            coarse.num_elements,
+            fine.num_elements,
+            analytical_err_pct
+                .map(|e| format!(", analytical_err={e:.2}%"))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "MultiMeshUnconverged ({} -> {} elements): {}",
+            coarse.num_elements,
+            fine.num_elements,
+            fail_reasons.join(" | ")
+        )
+    };
+
+    ModalConvergenceEvidence {
+        status,
+        converged,
+        mesh_levels_evaluated: 2,
+        coarse_num_elements: Some(coarse.num_elements),
+        fine_num_elements: Some(fine.num_elements),
+        max_frequency_change_pct: max_change.is_finite().then_some(max_change),
+        min_mode_shape_correlation_mac: Some(min_mac),
+        max_allowed_frequency_change_pct: freq_tol,
+        min_required_mac: mac_tol,
+        tracked_modes: tracked,
+        analytical_reference_hz: analytical_f1_hz,
+        analytical_relative_error_pct: analytical_err_pct,
+        summary,
+    }
+}
+
+/// Evaluates modal mesh convergence across an ordered series of `>= 2` mesh levels (coarsest -> finest).
+/// Returns `SingleMeshUnverified` if fewer than 2 levels are provided.
+pub fn assess_modal_mesh_convergence_series(
+    levels: &[&ModalAnalysisResult],
+    max_freq_change_pct: f64,
+    min_required_mac: f64,
+    analytical_f1_hz: Option<f64>,
+) -> ModalConvergenceEvidence {
+    if levels.is_empty() {
+        return ModalConvergenceEvidence::single_mesh_unverified(0, ModalElementType::Unknown);
+    }
+    if levels.len() == 1 {
+        let single = levels[0];
+        return ModalConvergenceEvidence::single_mesh_unverified(
+            single.num_elements,
+            single.model_provenance.element_type,
+        );
+    }
+    let n_levels = levels.len();
+    let prev = levels[n_levels - 2];
+    let finest = levels[n_levels - 1];
+    let mut ev = assess_modal_mesh_convergence(
+        prev,
+        finest,
+        max_freq_change_pct,
+        min_required_mac,
+        analytical_f1_hz,
+    );
+    ev.mesh_levels_evaluated = n_levels;
+
+    // Verify monotonic mesh refinement across all earlier levels as well
+    for win in levels.windows(2) {
+        if win[1].num_elements <= win[0].num_elements {
+            ev.status = ModalConvergenceStatus::MultiMeshUnconverged;
+            ev.converged = false;
+            ev.summary = format!(
+                "{} | Non-monotonic element count in refinement series ({} -> {}).",
+                ev.summary, win[0].num_elements, win[1].num_elements
+            );
+            break;
+        }
+    }
+    ev
+}
+
+/// Explicit frequency-discrepancy diagnostic comparing a 3D continuum elastic modal analysis
+/// against a reduced 1D shaft-bearing Campbell rotordynamics model (explicitly NOT equivalent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalCampbellFrequencyDiscrepancy {
+    pub modal_3d_first_mode_hz: f64,
+    pub campbell_1d_static_mode1_hz: f64,
+    pub campbell_1d_operating_mode1_fwd_hz: f64,
+    pub frequency_ratio_modal_over_campbell: f64,
+    /// Always `true`: warns explicitly that the two frequencies come from different physical models.
+    pub models_are_not_equivalent: bool,
+    pub diagnostic_warning: String,
+}
+
+/// Strict fail-closed aggregated verdict combining 3D continuum Modal FEM and optional 1D reduced
+/// Campbell rotordynamics analysis, carrying full model provenance and discrepancy warnings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinedModalCampbellVerdict {
+    pub overall_verdict: crate::verify::OverallEngineeringVerdict,
+    pub overall_passed: bool,
+    pub operational_release_allowed: bool,
+    pub modal_verdict: crate::verify::OverallEngineeringVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campbell_verdict: Option<crate::verify::OverallEngineeringVerdict>,
+    pub modal_release_bindable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campbell_operational_release_allowed: Option<bool>,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_discrepancy: Option<ModalCampbellFrequencyDiscrepancy>,
+    pub modal_provenance: ModalModelProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campbell_provenance: Option<crate::rotordynamics::RotorModelProvenance>,
+    pub summary: String,
+}
+
+/// Aggregates [`ModalAnalysisResult`] and optional [`crate::rotordynamics::CampbellReport`]
+/// strictly fail-closed: if Modal fails/is unverified OR Campbell fails/is out of physical validity,
+/// `overall_verdict` is `Fail` or `NotVerified` (NEVER `Pass`) and `operational_release_allowed` is `false`.
+pub fn evaluate_combined_modal_campbell_verdict(
+    modal: &ModalAnalysisResult,
+    campbell: Option<&crate::rotordynamics::CampbellReport>,
+) -> CombinedModalCampbellVerdict {
+    use crate::rotordynamics::{CampbellPhysicalValidityVerdict, CampbellStatus};
+    use crate::verify::OverallEngineeringVerdict;
+
+    let mut blocking_reasons: Vec<String> = Vec::new();
+    let modal_num_ok = modal.status == FemStatus::Valid
+        && modal.numerical_eigen_converged
+        && modal.verify_numerical_invariants().is_ok();
+    let modal_verdict = if !modal_num_ok {
+        blocking_reasons.push(format!(
+            "3D Modal FEM failed or did not converge numerically (status={:?}).",
+            modal.status
+        ));
+        if modal.status == FemStatus::Cancelled {
+            OverallEngineeringVerdict::NotVerified
+        } else {
+            OverallEngineeringVerdict::Fail
+        }
+    } else if modal.convergence.status == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+        && modal.convergence.converged
+        && modal.model_provenance.element_type != ModalElementType::Hex8
+    {
+        modal.overall_verdict
+    } else {
+        blocking_reasons.push(format!(
+            "3D Modal FEM is not mesh-convergence verified ({:?}, release_bindable={}): {}",
+            modal.convergence.status, modal.release_bindable, modal.convergence.summary
+        ));
+        OverallEngineeringVerdict::NotVerified
+    };
+
+    let (campbell_verdict, campbell_release, campbell_prov) = match campbell {
+        None => (None, None, None),
+        Some(cb) => {
+            let cv = if cb.physical_validity.verdict
+                == CampbellPhysicalValidityVerdict::OutOfPhysicalValidity
+            {
+                let reason = cb
+                    .physical_validity
+                    .validity_limit_reason
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Campbell operating point outside physical validity envelope.".into()
+                    });
+                blocking_reasons.push(format!(
+                    "Campbell rotordynamics OUT_OF_PHYSICAL_VALIDITY: {reason}"
+                ));
+                OverallEngineeringVerdict::Fail
+            } else if cb.status == CampbellStatus::Fail
+                || !cb.passed && cb.status != CampbellStatus::NotVerified
+            {
+                blocking_reasons.push(format!("Campbell rotordynamics FAILED: {}", cb.summary_de));
+                OverallEngineeringVerdict::Fail
+            } else if cb.status == CampbellStatus::NotVerified || !cb.resonance_search_complete {
+                blocking_reasons.push(format!(
+                    "Campbell rotordynamics NOT_VERIFIED: {}",
+                    cb.summary_de
+                ));
+                OverallEngineeringVerdict::NotVerified
+            } else if !cb.operational_release_allowed {
+                blocking_reasons.push("Campbell operational_release_allowed is false.".into());
+                OverallEngineeringVerdict::ReleaseBlocked
+            } else {
+                OverallEngineeringVerdict::Pass
+            };
+            (
+                Some(cv),
+                Some(cb.operational_release_allowed),
+                Some(cb.model_provenance.clone()),
+            )
+        }
+    };
+
+    let overall_verdict = if modal_verdict == OverallEngineeringVerdict::Fail
+        || campbell_verdict == Some(OverallEngineeringVerdict::Fail)
+    {
+        OverallEngineeringVerdict::Fail
+    } else if modal_verdict == OverallEngineeringVerdict::NotVerified
+        || campbell_verdict == Some(OverallEngineeringVerdict::NotVerified)
+    {
+        OverallEngineeringVerdict::NotVerified
+    } else if modal_verdict == OverallEngineeringVerdict::ReleaseBlocked
+        || campbell_verdict == Some(OverallEngineeringVerdict::ReleaseBlocked)
+    {
+        OverallEngineeringVerdict::ReleaseBlocked
+    } else {
+        OverallEngineeringVerdict::Pass
+    };
+
+    let overall_passed = overall_verdict.is_pass();
+    let operational_release_allowed = overall_passed
+        && modal.release_bindable
+        && campbell.is_none_or(|c| c.operational_release_allowed);
+
+    let frequency_discrepancy = match (modal.modes.first(), campbell) {
+        (Some(m1), Some(cb))
+            if m1.frequency_hz.is_finite()
+                && m1.frequency_hz > 0.0
+                && cb.static_mode1_hz.is_finite()
+                && cb.static_mode1_hz > 0.0 =>
+        {
+            let ratio = m1.frequency_hz / cb.static_mode1_hz;
+            let diag = format!(
+                "Model-provenance discrepancy: 3D continuum elastic modal f1={:.2} Hz ({:?}, {}, {}) vs reduced 1D shaft-bearing Campbell f1(0)={:.2} Hz (op_fwd={:.2} Hz, k_r={:.0} N/mm, span={:.1} mm, overhang={:.1} mm) [ratio={:.2}x]. These represent DIFFERENT physical models and boundary conditions and are NOT equivalent.",
+                m1.frequency_hz,
+                modal.model_provenance.element_type,
+                modal.model_provenance.boundary_condition,
+                modal.mesher_used,
+                cb.static_mode1_hz,
+                cb.operating_point.mode1_forward_hz,
+                cb.model_provenance.bearing_stiffness_n_mm,
+                cb.model_provenance.bearing_span_mm,
+                cb.model_provenance.overhang_mm,
+                ratio
+            );
+            Some(ModalCampbellFrequencyDiscrepancy {
+                modal_3d_first_mode_hz: m1.frequency_hz,
+                campbell_1d_static_mode1_hz: cb.static_mode1_hz,
+                campbell_1d_operating_mode1_fwd_hz: cb.operating_point.mode1_forward_hz,
+                frequency_ratio_modal_over_campbell: ratio,
+                models_are_not_equivalent: true,
+                diagnostic_warning: diag,
+            })
+        }
+        _ => None,
+    };
+
+    let summary = format!(
+        "Combined Modal+Campbell Verdict: {} (modal={}, campbell={}, operational_release_allowed={}).{}",
+        overall_verdict.as_str(),
+        modal_verdict.as_str(),
+        campbell_verdict.map_or("NONE", OverallEngineeringVerdict::as_str),
+        operational_release_allowed,
+        if blocking_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" Reasons: {}", blocking_reasons.join(" | "))
+        }
+    );
+
+    CombinedModalCampbellVerdict {
+        overall_verdict,
+        overall_passed,
+        operational_release_allowed,
+        modal_verdict,
+        campbell_verdict,
+        modal_release_bindable: modal.release_bindable,
+        campbell_operational_release_allowed: campbell_release,
+        blocking_reasons,
+        frequency_discrepancy,
+        modal_provenance: modal.model_provenance.clone(),
+        campbell_provenance: campbell_prov,
+        summary,
     }
 }
 
@@ -6194,6 +7544,9 @@ fn fail_fem(
     error_msg: impl Into<String>,
     warnings: Vec<String>,
 ) -> FemResult {
+    let err_str = error_msg.into();
+    let (physical_validity, overall_verdict) =
+        FemPhysicalValidityAssessment::from_solver_failure(status, &err_str);
     FemResult {
         status,
         mesher_used: mesher_used.into(),
@@ -6202,6 +7555,7 @@ fn fail_fem(
         num_dofs: 0,
         cg_iterations: 0,
         converged: false,
+        numerical_solve_converged: false,
         youngs_modulus_mpa: e_mpa,
         poissons_ratio: nu,
         yield_strength_mpa: sy_mpa,
@@ -6219,10 +7573,13 @@ fn fail_fem(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         meshing_ms: 0.0,
         solve_ms: 0.0,
-        errors: vec![error_msg.into()],
+        errors: vec![err_str],
         warnings,
         quality: None,
         integrity: None,
+        physical_validity,
+        overall_verdict,
+        safety_release_allowed: false,
     }
 }
 
@@ -9065,7 +10422,7 @@ fn run_conformal_tet4_gmsh(
         };
 
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
-    Ok(FemResult {
+    let mut res = FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
             "Conformal Tet4 (Gmsh {}, clmax={clmax:.1} mm)",
@@ -9076,6 +10433,7 @@ fn run_conformal_tet4_gmsh(
         num_dofs: ndof,
         cg_iterations: iters,
         converged: true,
+        numerical_solve_converged: true,
         youngs_modulus_mpa: e_mpa,
         poissons_ratio: nu,
         yield_strength_mpa: sy_mpa,
@@ -9097,7 +10455,12 @@ fn run_conformal_tet4_gmsh(
         warnings,
         quality: Some(quality),
         integrity: None,
-    })
+        physical_validity: FemPhysicalValidityAssessment::default(),
+        overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+        safety_release_allowed: false,
+    };
+    res.finalize_physical_validity(mass_props, false, None);
+    Ok(res)
 }
 
 /// Computes mesh centroid pivot `r_0` and characteristic span `L_char` for 6-DOF moment checks.
@@ -12105,7 +13468,7 @@ fn solve_discrete_tet10_problem_internal(
 
     solver_stats.post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
-    let res = FemResult {
+    let mut res = FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
             "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
@@ -12116,6 +13479,7 @@ fn solve_discrete_tet10_problem_internal(
         num_dofs: ndof,
         cg_iterations: iters,
         converged: true,
+        numerical_solve_converged: true,
         youngs_modulus_mpa: e_mpa,
         poissons_ratio: nu,
         yield_strength_mpa: sy_mpa,
@@ -12137,7 +13501,31 @@ fn solve_discrete_tet10_problem_internal(
         warnings,
         quality: Some(quality),
         integrity: None,
+        physical_validity: FemPhysicalValidityAssessment::default(),
+        overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+        safety_release_allowed: false,
     };
+    let (mut nbmin, mut nbmax) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in &problem.node_coords {
+        for k in 0..3 {
+            nbmin[k] = nbmin[k].min(p[k]);
+            nbmax[k] = nbmax[k].max(p[k]);
+        }
+    }
+    let ndx = (nbmax[0] - nbmin[0]).abs();
+    let ndy = (nbmax[1] - nbmin[1]).abs();
+    let ndz = (nbmax[2] - nbmin[2]).abs();
+    let n_char = ndx.max(ndy).max(ndz);
+    let n_min = [ndx, ndy, ndz]
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 1e-6)
+        .fold(f64::INFINITY, f64::min);
+    res.finalize_physical_validity_from_spans(
+        n_char,
+        if n_min.is_finite() { n_min } else { n_char },
+        false,
+        Some(&jacobian_cert),
+    );
     (
         res,
         nodal_displacements_mm,
@@ -12570,6 +13958,13 @@ fn run_fem_analysis_internal_bound(
         ctx,
         &mut discrete_proof,
         None,
+    );
+    res.finalize_physical_validity(
+        mass_props,
+        binding.is_some(),
+        discrete_proof
+            .as_ref()
+            .and_then(|d| d.tet10_jacobian_cert.as_ref()),
     );
     res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
     res
@@ -13817,7 +15212,7 @@ fn run_fem_analysis_with_tnp_inner(
 
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     ctx.set_progress(1.0);
-    FemResult {
+    let mut res = FemResult {
         status: FemStatus::Valid,
         mesher_used: format!("Voxel Hex8 ({nx}x{ny}x{nz})"),
         num_elements: elems.len(),
@@ -13825,6 +15220,7 @@ fn run_fem_analysis_with_tnp_inner(
         num_dofs: ndof,
         cg_iterations: iters,
         converged: true,
+        numerical_solve_converged: true,
         youngs_modulus_mpa: e_mpa,
         poissons_ratio: nu,
         yield_strength_mpa: sy_mpa,
@@ -13846,7 +15242,12 @@ fn run_fem_analysis_with_tnp_inner(
         warnings,
         quality: None,
         integrity: None,
-    }
+        physical_validity: FemPhysicalValidityAssessment::default(),
+        overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
+        safety_release_allowed: false,
+    };
+    res.finalize_physical_validity(mass_props, false, None);
+    res
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15617,16 +17018,58 @@ fn fail_modal(
     mut warnings: Vec<String>,
     msg: impl Into<String>,
 ) -> ModalAnalysisResult {
-    warnings.push(msg.into());
+    let mesher_str = mesher_used.into();
+    let elem_type = ModalElementType::from_mesher_label(&mesher_str);
+    let reason = msg.into();
+    warnings.push(reason.clone());
+    let overall_verdict = if status == FemStatus::Cancelled {
+        crate::verify::OverallEngineeringVerdict::NotVerified
+    } else {
+        crate::verify::OverallEngineeringVerdict::Fail
+    };
     ModalAnalysisResult {
         status,
-        mesher_used: mesher_used.into(),
+        mesher_used: mesher_str.clone(),
         num_elements: 0,
         num_nodes: 0,
         modes: Vec::new(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         warnings,
         integrity: None,
+        numerical_eigen_converged: false,
+        model_provenance: ModalModelProvenance {
+            model_kind: ModalModelKind::Continuum3DFea,
+            element_type: elem_type,
+            mesher_used: mesher_str,
+            num_elements: 0,
+            num_nodes: 0,
+            grid_resolution: 0,
+            boundary_condition: "FailedBeforeSolve".into(),
+            material_name: String::new(),
+            youngs_modulus_mpa: 0.0,
+            poissons_ratio: 0.0,
+            density_g_cm3: 0.0,
+            mass_source: "NotAssembled".into(),
+            not_equivalent_to_1d_campbell: true,
+            externally_physically_validated: false,
+        },
+        convergence: ModalConvergenceEvidence {
+            status: ModalConvergenceStatus::SingleMeshUnverified,
+            converged: false,
+            mesh_levels_evaluated: 0,
+            coarse_num_elements: None,
+            fine_num_elements: None,
+            max_frequency_change_pct: None,
+            min_mode_shape_correlation_mac: None,
+            max_allowed_frequency_change_pct: 5.0,
+            min_required_mac: 0.80,
+            tracked_modes: Vec::new(),
+            analytical_reference_hz: None,
+            analytical_relative_error_pct: None,
+            summary: format!("Modal solve failed ({status:?}): {reason}"),
+        },
+        release_bindable: false,
+        overall_verdict,
     }
 }
 
@@ -17386,6 +18829,41 @@ fn run_modal_analysis_internal_bound(
         });
     }
 
+    let elem_type = ModalElementType::from_mesher_label(&asm.mesher_used);
+    let bc_summary = if !cfg.fixed_face_ids.is_empty() {
+        format!("RigidClamp(BRepFaces {:?})", cfg.fixed_face_ids)
+    } else {
+        format!("RigidClamp(BoundarySide::{:?})", cfg.fixed_side)
+    };
+    let mass_source = match elem_type {
+        ModalElementType::Tet10 => "HRZ diagonal lumped mass matrix (quadratic Tet10)".to_string(),
+        ModalElementType::Tet4 => "Diagonal lumped mass matrix (linear Tet4)".to_string(),
+        ModalElementType::Hex8 => "Diagonal lumped mass matrix (voxel Hex8)".to_string(),
+        ModalElementType::Unknown => "Diagonal lumped mass matrix".to_string(),
+    };
+    let model_provenance = ModalModelProvenance {
+        model_kind: ModalModelKind::Continuum3DFea,
+        element_type: elem_type,
+        mesher_used: asm.mesher_used.clone(),
+        num_elements: asm.num_elements,
+        num_nodes,
+        grid_resolution: cfg.grid_resolution,
+        boundary_condition: bc_summary,
+        material_name: cfg.material.name().to_string(),
+        youngs_modulus_mpa: cfg.material.youngs_modulus_mpa(),
+        poissons_ratio: cfg.material.poissons_ratio(),
+        density_g_cm3: cfg.material.density_g_cm3(),
+        mass_source,
+        not_equivalent_to_1d_campbell: true,
+        externally_physically_validated: false,
+    };
+    let convergence = ModalConvergenceEvidence::single_mesh_unverified(asm.num_elements, elem_type);
+    let mut warnings = warnings;
+    warnings.push(format!(
+        "Hinweis: Einzelnetz-Modalanalyse ({:?}, {} Elemente) — Eigenwerte numerisch geloest, aber Netzkonvergenz NICHT geprueft (SingleMeshUnverified, release_bindable=false).",
+        elem_type, asm.num_elements
+    ));
+
     seal_result(
         ModalAnalysisResult {
             status: FemStatus::Valid,
@@ -17396,6 +18874,11 @@ fn run_modal_analysis_internal_bound(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             warnings,
             integrity: None,
+            numerical_eigen_converged: true,
+            model_provenance,
+            convergence,
+            release_bindable: false,
+            overall_verdict: crate::verify::OverallEngineeringVerdict::NotVerified,
         },
         Some(discrete_proof),
     )

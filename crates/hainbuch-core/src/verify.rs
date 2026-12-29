@@ -107,6 +107,160 @@ impl OverallEngineeringVerdict {
     }
 }
 
+/// Authoritative shared DFM manufacturability verdict strictly decoupled from the purely
+/// advisory score/grade (`score_is_advisory_only == true`).
+///
+/// Even when `advisory_score` is high (e.g., `85` / grade `"B"`), ANY blocking defect (such as a
+/// 3D local minimum wall-thickness violation `t_min < min_wall_mm`) forces
+/// `overall_verdict = OverallEngineeringVerdict::Fail`, `blocking_failed = true`, and `passed = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfmVerdictSummary {
+    /// Authoritative fail-closed engineering verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
+    pub overall_verdict: OverallEngineeringVerdict,
+    /// Convenience mirror of `overall_verdict == OverallEngineeringVerdict::Pass`.
+    pub passed: bool,
+    /// `true` iff at least one blocking DFM rule failed (independent of advisory score/grade).
+    pub blocking_failed: bool,
+    /// Explicit list of blocking DFM failure reasons (empty iff `!blocking_failed`).
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    /// Explicit list of indeterminate/unverified DFM reasons (e.g. `WallThicknessStatus::NotVerified`).
+    #[serde(default)]
+    pub not_verified_reasons: Vec<String>,
+    /// Count of non-blocking informational/advisory DFM warnings.
+    #[serde(default)]
+    pub advisory_warning_count: usize,
+    /// Purely advisory manufacturability score in `0..=100` (NEVER overrides `overall_verdict`!).
+    pub advisory_score: u32,
+    /// Purely advisory letter grade (`"A"` | `"B"` | `"C"` | `"D"`; NEVER overrides `overall_verdict`!).
+    pub advisory_grade: String,
+    /// Always `true` — explicit contract flag stating that score/grade are advisory only.
+    pub score_is_advisory_only: bool,
+    /// Human-readable summary separating blocking engineering verdict from advisory score/grade.
+    pub summary: String,
+}
+
+impl DfmVerdictSummary {
+    /// Maps a clamped `0..=100` advisory DFM score to its purely advisory letter grade.
+    pub const fn advisory_grade_for_score(score: u32) -> &'static str {
+        match score {
+            90..=100 => "A",
+            75..=89 => "B",
+            60..=74 => "C",
+            _ => "D",
+        }
+    }
+
+    /// Evaluates the authoritative fail-closed DFM verdict strictly from blocking & unverified
+    /// reasons, completely decoupled from the advisory score/grade.
+    pub fn evaluate(
+        raw_score: i32,
+        blocking_reasons: Vec<String>,
+        not_verified_reasons: Vec<String>,
+        advisory_warning_count: usize,
+    ) -> Self {
+        let advisory_score = raw_score.clamp(0, 100) as u32;
+        let advisory_grade = Self::advisory_grade_for_score(advisory_score).to_string();
+        let blocking_failed = !blocking_reasons.is_empty();
+        let overall_verdict = if blocking_failed {
+            OverallEngineeringVerdict::Fail
+        } else if !not_verified_reasons.is_empty() {
+            OverallEngineeringVerdict::NotVerified
+        } else {
+            OverallEngineeringVerdict::Pass
+        };
+        let passed = overall_verdict.is_pass();
+        let summary = match overall_verdict {
+            OverallEngineeringVerdict::Fail => format!(
+                "FAIL [BLOCKING: {} issue(s); advisory score {advisory_score}/100 ({advisory_grade}) is non-gating]: {}",
+                blocking_reasons.len(),
+                blocking_reasons.join(" | ")
+            ),
+            OverallEngineeringVerdict::NotVerified => format!(
+                "NOT_VERIFIED [{} unverified item(s); advisory score {advisory_score}/100 ({advisory_grade}) is non-gating]: {}",
+                not_verified_reasons.len(),
+                not_verified_reasons.join(" | ")
+            ),
+            OverallEngineeringVerdict::Pass => format!(
+                "PASS [0 blocking issues, {advisory_warning_count} advisory warning(s); advisory score {advisory_score}/100 ({advisory_grade})]"
+            ),
+            OverallEngineeringVerdict::ReleaseBlocked => format!(
+                "RELEASE_BLOCKED [advisory score {advisory_score}/100 ({advisory_grade}) is non-gating]"
+            ),
+        };
+        Self {
+            overall_verdict,
+            passed,
+            blocking_failed,
+            blocking_reasons,
+            not_verified_reasons,
+            advisory_warning_count,
+            advisory_score,
+            advisory_grade,
+            score_is_advisory_only: true,
+            summary,
+        }
+    }
+
+    /// Evaluates the shared DFM verdict integrating an optional 3D [`crate::wall_thickness::WallThicknessReport`].
+    ///
+    /// - `WallThicknessStatus::Fail` ALWAYS adds a blocking failure reason -> `overall_verdict = Fail`,
+    ///   `blocking_failed = true`, `passed = false` regardless of advisory score/grade!
+    /// - `WallThicknessStatus::NotVerified` ALWAYS adds a `not_verified_reason` -> `NotVerified` (unless
+    ///   a hard blocking failure already sets `Fail`).
+    pub fn evaluate_with_wall_thickness(
+        raw_score: i32,
+        wall_thickness: Option<&crate::wall_thickness::WallThicknessReport>,
+        mut extra_blocking_reasons: Vec<String>,
+        mut extra_not_verified_reasons: Vec<String>,
+        advisory_warning_count: usize,
+    ) -> Self {
+        if let Some(wt) = wall_thickness {
+            match wt.status {
+                crate::wall_thickness::WallThicknessStatus::Fail => {
+                    extra_blocking_reasons.push(format!(
+                        "Minimum 3D wall thickness violation: t_min={:.5} mm < required {:.2} mm across {} thin region(s) ({:.1}% area).",
+                        wt.min_thickness_mm,
+                        wt.min_allowed_mm,
+                        wt.thin_region_count,
+                        wt.thin_area_pct
+                    ));
+                }
+                crate::wall_thickness::WallThicknessStatus::NotVerified => {
+                    extra_not_verified_reasons.push(format!(
+                        "3D wall-thickness audit NOT_VERIFIED: {}",
+                        wt.summary_de
+                    ));
+                }
+                crate::wall_thickness::WallThicknessStatus::Pass => {}
+            }
+        }
+        Self::evaluate(
+            raw_score,
+            extra_blocking_reasons,
+            extra_not_verified_reasons,
+            advisory_warning_count,
+        )
+    }
+}
+
+/// Controls how [`EngineeringVerificationReport::apply_drawing_only_gdt_gate`] treats unverified
+/// `DrawingOnly` GD&T annotations that exist on a 2D manufacturing drawing without being backed
+/// by persistent 3D Model-PMI (`doc.pmi_gdt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PmiVerificationScope {
+    /// Default fail-closed manufacturing scope: ANY unverified `DrawingOnly` GD&T callout demotes
+    /// `Pass` -> `CheckStatus::NotVerified` / `OverallEngineeringVerdict::NotVerified` (`overall_passed = false`)
+    /// and blocks drawing release (`drawing_release_allowed = false`).
+    #[default]
+    ModelAndDrawingAnnotations,
+    /// Explicit concept-only scope: allows the Model-PMI check result to stay visible as concept-only
+    /// while STILL keeping `drawing_release_allowed = false` and transparently reporting
+    /// `unverified_drawing_only_gdt_count > 0`.
+    ModelPmiOnlyConcept,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Iso286FitRequirement {
     pub nominal_dia_mm: f64,
@@ -353,6 +507,22 @@ pub struct EngineeringVerificationReport {
     pub balancing_report: Option<crate::metrology::BalancingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_metrology: Option<crate::metrology::BrepMetrologyReport>,
+    /// Active PMI verification scope (`model_and_drawing_annotations` by default).
+    #[serde(default)]
+    pub pmi_verification_scope: PmiVerificationScope,
+    /// Number of drawing-only GD&T callouts present on manufacturing drawings (outside `doc.pmi_gdt`).
+    #[serde(default)]
+    pub drawing_only_gdt_count: usize,
+    /// Number of `DrawingOnly` GD&T callouts that remain unverified against the 3D B-Rep model.
+    #[serde(default)]
+    pub unverified_drawing_only_gdt_count: usize,
+    /// Total manufacturing-facing GD&T callouts (`annotated_model_pmi_count + drawing_only_gdt_count`).
+    #[serde(default)]
+    pub total_manufacturing_gdt_count: usize,
+    /// Explicit drawing/manufacturing release gate (`false` whenever `overall_verdict != Pass` OR
+    /// `unverified_drawing_only_gdt_count > 0`!).
+    #[serde(default)]
+    pub drawing_release_allowed: bool,
 }
 
 impl EngineeringVerificationReport {
@@ -387,6 +557,8 @@ impl EngineeringVerificationReport {
         );
         self.overall_verdict = ov;
         self.overall_passed = ov.is_pass();
+        self.drawing_release_allowed =
+            self.overall_passed && self.unverified_drawing_only_gdt_count == 0;
         ov
     }
 
@@ -429,7 +601,140 @@ impl EngineeringVerificationReport {
                 }
             }
         }
+        self.drawing_release_allowed =
+            self.overall_passed && self.unverified_drawing_only_gdt_count == 0;
         ov
+    }
+
+    /// Reconciles persistent 3D Model-PMI GD&T counts (`doc.pmi_gdt`) against separate
+    /// `DrawingOnly` GD&T annotations without mutating or merging `doc.pmi_gdt`.
+    ///
+    /// - Always records exact Soll/Ist separation (`drawing_only_gdt_count`,
+    ///   `unverified_drawing_only_gdt_count`, `total_manufacturing_gdt_count`).
+    /// - When `drawing_only_gdt_count > 0 && verify_pmi_gdt`:
+    ///   * ALWAYS sets `drawing_release_allowed = false` and appends an explicit check + hint.
+    ///   * Under default [`PmiVerificationScope::ModelAndDrawingAnnotations`]: fail-closed demotes
+    ///     `Pass` -> `CheckStatus::NotVerified` / `OverallEngineeringVerdict::NotVerified` (`overall_passed = false`).
+    ///   * Under explicit [`PmiVerificationScope::ModelPmiOnlyConcept`]: keeps the concept-only
+    ///     Model-PMI verdict visible while STILL keeping `drawing_release_allowed = false` and
+    ///     `unverified_drawing_only_gdt_count == drawing_only_gdt_count`.
+    /// - When `drawing_only_gdt_count == 0`: sets `drawing_release_allowed = self.overall_verdict.is_pass()`
+    ///   and leaves existing report status/verdict untouched.
+    pub fn apply_drawing_only_gdt_gate(
+        &mut self,
+        drawing_only_gdt_count: usize,
+        scope: PmiVerificationScope,
+        verify_pmi_gdt: bool,
+    ) -> OverallEngineeringVerdict {
+        const DRAWING_ONLY_CHECK_NAME: &str = "ISO 1101 Drawing-Only GD&T Coverage";
+
+        let annotated_model_pmi_count = self
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.annotated_model_pmi_count);
+        let evaluated_model_pmi_count = self
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.evaluated_gdt_count);
+
+        self.pmi_verification_scope = scope;
+        self.drawing_only_gdt_count = drawing_only_gdt_count;
+        self.unverified_drawing_only_gdt_count = drawing_only_gdt_count;
+        self.total_manufacturing_gdt_count =
+            annotated_model_pmi_count.saturating_add(drawing_only_gdt_count);
+
+        // Remove any prior instance of this gate check so repeated invocations remain idempotent
+        self.checks
+            .retain(|c| !(c.category == "GD&T" && c.name == DRAWING_ONLY_CHECK_NAME));
+
+        if drawing_only_gdt_count == 0 {
+            self.recompute_check_counts_preserving_verdict_floor();
+            self.drawing_release_allowed = self.overall_verdict.is_pass();
+            return self.overall_verdict;
+        }
+
+        self.drawing_release_allowed = false;
+
+        if verify_pmi_gdt {
+            let check_status = match scope {
+                PmiVerificationScope::ModelAndDrawingAnnotations => CheckStatus::NotVerified,
+                PmiVerificationScope::ModelPmiOnlyConcept => CheckStatus::Warn,
+            };
+            let hint = match scope {
+                PmiVerificationScope::ModelAndDrawingAnnotations => format!(
+                    "GD&T NOT_VERIFIED (DrawingOnly): {drawing_only_gdt_count} zeichnungsgebundene(r) DrawingOnly-GD&T-Eintrag/-Eintraege sind nicht gegen den 3D-B-Rep geprueft (Model-PMI geprueft: {evaluated_model_pmi_count}/{annotated_model_pmi_count}, fertigungsrelevant gesamt: {}) — Zeichnungsfreigabe blockiert; als persistente 3D-Model-PMI mit TNP-Bindung anlegen.",
+                    self.total_manufacturing_gdt_count
+                ),
+                PmiVerificationScope::ModelPmiOnlyConcept => format!(
+                    "GD&T Konzept-Modus (ModelPmiOnlyConcept): Model-PMI geprueft ({evaluated_model_pmi_count}/{annotated_model_pmi_count}), aber {drawing_only_gdt_count} DrawingOnly-GD&T-Eintrag/-Eintraege (gesamt {}) sind ungeprueft — Zeichnungs-/Fertigungsfreigabe bleibt blockiert (drawing_release_allowed=false).",
+                    self.total_manufacturing_gdt_count
+                ),
+            };
+            if !self.remediation_hints.iter().any(|h| h == &hint) {
+                self.remediation_hints.push(hint);
+            }
+            self.checks.push(VerificationCheckResult {
+                category: "GD&T".into(),
+                name: DRAWING_ONLY_CHECK_NAME.into(),
+                status: check_status,
+                actual: format!(
+                    "Model-PMI={evaluated_model_pmi_count}/{annotated_model_pmi_count} geprueft, DrawingOnly={drawing_only_gdt_count} ungeprueft (gesamt={})",
+                    self.total_manufacturing_gdt_count
+                ),
+                expected: format!(
+                    "0 ungepruefte DrawingOnly-GD&T (alle {} fertigungsrelevanten GD&T-Eintraege 3D-B-Rep-geprueft)",
+                    self.total_manufacturing_gdt_count
+                ),
+                margin: match scope {
+                    PmiVerificationScope::ModelAndDrawingAnnotations => "NOT_VERIFIED".into(),
+                    PmiVerificationScope::ModelPmiOnlyConcept => "CONCEPT_ONLY_NO_RELEASE".into(),
+                },
+                detail: match scope {
+                    PmiVerificationScope::ModelAndDrawingAnnotations => format!(
+                        "Scope=model_and_drawing_annotations: {drawing_only_gdt_count} DrawingOnly-GD&T nicht B-Rep-geprueft (doc.pmi_gdt unveraendert bei {annotated_model_pmi_count}); Zeichnungsfreigabe blockiert."
+                    ),
+                    PmiVerificationScope::ModelPmiOnlyConcept => format!(
+                        "Scope=model_pmi_only_concept: Konzeptpruefung umfasst nur {annotated_model_pmi_count} Model-PMI; {drawing_only_gdt_count} DrawingOnly-GD&T bleiben ungeprueft (drawing_release_allowed=false)."
+                    ),
+                },
+            });
+
+            self.recompute_check_counts_preserving_verdict_floor();
+            if scope == PmiVerificationScope::ModelAndDrawingAnnotations {
+                if self.verdict != CheckStatus::Fail {
+                    self.verdict = CheckStatus::NotVerified;
+                }
+                if self.overall_verdict == OverallEngineeringVerdict::Pass {
+                    self.overall_verdict = OverallEngineeringVerdict::NotVerified;
+                }
+                self.overall_passed = self.overall_verdict.is_pass();
+            }
+        }
+
+        self.overall_verdict
+    }
+
+    fn recompute_check_counts_preserving_verdict_floor(&mut self) {
+        self.passed_count = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Pass)
+            .count();
+        self.warn_count = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Warn)
+            .count();
+        self.not_verified_count = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::NotVerified)
+            .count();
+        self.failed_count = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Fail)
+            .count();
     }
 }
 
@@ -1528,8 +1833,14 @@ pub fn verify_part_engineering(
             Ok(fres) => {
                 let integrity_ok = fres.verify_integrity();
                 let num_ok = fres.verify_numerical_invariants().valid;
+                let phys_ok = !fres.physical_validity.yield_exceeded
+                    && !fres
+                        .physical_validity
+                        .large_deformation_invalidates_linear_theory
+                    && !fres.physical_validity.missing_or_invalid_assumptions;
                 let sf_ok = integrity_ok
                     && num_ok
+                    && phys_ok
                     && fres.converged
                     && matches!(fres.status, FemStatus::Valid)
                     && fres.min_safety_factor >= fem_req.min_safety_factor;
@@ -1540,13 +1851,15 @@ pub fn verify_part_engineering(
                 let ok = sf_ok && disp_ok;
                 if !ok {
                     hints.push(format!(
-                        "Static FEM failed criteria: status={:?}, integrity={}, num_eq={}, SF={:.2} (min {:.2}), disp={:.4} mm",
+                        "Static FEM failed criteria: status={:?}, physical_validity={:?}, integrity={}, num_eq={}, SF={:.2} (min {:.2}), disp={:.4} mm (disp/L_char={:.4})",
                         fres.status,
+                        fres.physical_validity.verdict,
                         integrity_ok,
                         num_ok,
                         fres.min_safety_factor,
                         fem_req.min_safety_factor,
-                        fres.max_displacement_mm
+                        fres.max_displacement_mm,
+                        fres.physical_validity.max_displacement_to_char_len_ratio
                     ));
                 }
                 let clamp_note = if res_clamped {
@@ -1887,6 +2200,9 @@ fn finalize_report(
     });
     let verification_certificate_sha256 =
         crate::drawing::sha256_hex(cert_payload.to_string().as_bytes());
+    let total_manufacturing_gdt_count = gdt_metrology
+        .as_ref()
+        .map_or(doc.pmi_gdt.len(), |g| g.annotated_model_pmi_count);
     EngineeringVerificationReport {
         part_name: doc.name.clone(),
         verdict,
@@ -1910,6 +2226,11 @@ fn finalize_report(
         inertia_kg_mm2,
         balancing_report,
         gdt_metrology,
+        pmi_verification_scope: PmiVerificationScope::ModelAndDrawingAnnotations,
+        drawing_only_gdt_count: 0,
+        unverified_drawing_only_gdt_count: 0,
+        total_manufacturing_gdt_count,
+        drawing_release_allowed: overall_passed,
     }
 }
 
@@ -2852,5 +3173,188 @@ mod tests {
             serde_json::to_value(nv_rep.verdict).unwrap(),
             serde_json::json!("NOT_VERIFIED")
         );
+    }
+
+    #[test]
+    fn dfm_verdict_summary_decouples_blocking_fail_from_advisory_score_and_grade() {
+        // Reproduces DN110 with min_wall=4.0 mm & t_min=3.12606 mm and advisory score 85 / grade B:
+        // blocking wall-thickness failure MUST yield FAIL regardless of advisory score 85/B!
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.2);
+        let solid = out.solid.as_ref().expect("dn110 solid");
+        let wt = crate::wall_thickness::analyze_wall_thickness_with_brep(solid, &out.mesh, 4.0);
+        assert_eq!(wt.status, crate::wall_thickness::WallThicknessStatus::Fail);
+        assert!(wt.min_thickness_mm < 4.0);
+
+        let dfm_fail = DfmVerdictSummary::evaluate_with_wall_thickness(
+            85,
+            Some(&wt),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        assert_eq!(dfm_fail.overall_verdict, OverallEngineeringVerdict::Fail);
+        assert!(!dfm_fail.passed);
+        assert!(dfm_fail.blocking_failed);
+        assert_eq!(dfm_fail.blocking_reasons.len(), 1);
+        assert_eq!(dfm_fail.advisory_score, 85);
+        assert_eq!(dfm_fail.advisory_grade, "B");
+        assert!(dfm_fail.score_is_advisory_only);
+        assert!(dfm_fail.summary.contains("FAIL"));
+        assert!(dfm_fail.summary.contains("non-gating"));
+
+        // Unverified wall thickness without hard fail -> NotVerified
+        let mut wt_nv = wt.clone();
+        wt_nv.status = crate::wall_thickness::WallThicknessStatus::NotVerified;
+        wt_nv.passed = false;
+        let dfm_nv = DfmVerdictSummary::evaluate_with_wall_thickness(
+            92,
+            Some(&wt_nv),
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        assert_eq!(
+            dfm_nv.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!dfm_nv.passed);
+        assert!(!dfm_nv.blocking_failed);
+        assert_eq!(dfm_nv.not_verified_reasons.len(), 1);
+        assert!(dfm_nv.score_is_advisory_only);
+
+        // Passing wall thickness (min_wall = 1.0 mm) with 0 blocking issues -> Pass
+        let wt_ok = crate::wall_thickness::analyze_wall_thickness_with_brep(solid, &out.mesh, 1.0);
+        assert_eq!(
+            wt_ok.status,
+            crate::wall_thickness::WallThicknessStatus::Pass
+        );
+        let dfm_pass = DfmVerdictSummary::evaluate_with_wall_thickness(
+            96,
+            Some(&wt_ok),
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        assert_eq!(dfm_pass.overall_verdict, OverallEngineeringVerdict::Pass);
+        assert!(dfm_pass.passed);
+        assert!(!dfm_pass.blocking_failed);
+        assert!(dfm_pass.score_is_advisory_only);
+    }
+
+    #[test]
+    fn drawing_only_gdt_gate_enforces_scope_without_mutating_model_pmi() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        // Author 4 persistent Model-PMI callouts matching the DN110 4-PMI + 1-DrawingOnly audit scenario
+        doc.pmi_datums.push(crate::drawing::DatumTag {
+            letter: "A".into(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            ..Default::default()
+        });
+        for (sym, tol, datum, note) in [
+            (
+                crate::drawing::GdtSymbol::Runout,
+                0.05,
+                "A",
+                "Zentralbohrung",
+            ),
+            (
+                crate::drawing::GdtSymbol::Flatness,
+                0.02,
+                "",
+                "Anlageflaeche",
+            ),
+            (
+                crate::drawing::GdtSymbol::Circularity,
+                0.03,
+                "",
+                "Aussendurchmesser",
+            ),
+            (
+                crate::drawing::GdtSymbol::Concentricity,
+                0.05,
+                "A",
+                "Spannnabe",
+            ),
+        ] {
+            doc.pmi_gdt.push(crate::drawing::GdtCallout {
+                symbol: sym,
+                tolerance_mm: tol,
+                datum: datum.into(),
+                note: note.into(),
+                ..Default::default()
+            });
+        }
+        let initial_model_pmi_count = doc.pmi_gdt.len();
+        assert_eq!(
+            initial_model_pmi_count, 4,
+            "Test DN110 document carries 4 persistent Model-PMI callouts"
+        );
+        let spec = EngineeringSpec {
+            verify_pmi_gdt: true,
+            ..EngineeringSpec::default()
+        };
+
+        // 1. Zero DrawingOnly callouts -> existing PASS behavior & drawing_release_allowed == true
+        let mut rep_zero = verify_part_engineering(&doc, &spec, 0.2);
+        assert_eq!(rep_zero.overall_verdict, OverallEngineeringVerdict::Pass);
+        let ov0 = rep_zero.apply_drawing_only_gdt_gate(
+            0,
+            PmiVerificationScope::ModelAndDrawingAnnotations,
+            true,
+        );
+        assert_eq!(ov0, OverallEngineeringVerdict::Pass);
+        assert!(rep_zero.overall_passed);
+        assert!(rep_zero.drawing_release_allowed);
+        assert_eq!(rep_zero.drawing_only_gdt_count, 0);
+        assert_eq!(rep_zero.unverified_drawing_only_gdt_count, 0);
+        assert_eq!(rep_zero.total_manufacturing_gdt_count, 4);
+
+        // 2. 4 Model-PMI + 1 DrawingOnly under default ModelAndDrawingAnnotations -> NOT_VERIFIED
+        let mut rep_default = verify_part_engineering(&doc, &spec, 0.2);
+        let ov_def = rep_default.apply_drawing_only_gdt_gate(
+            1,
+            PmiVerificationScope::ModelAndDrawingAnnotations,
+            true,
+        );
+        assert_eq!(ov_def, OverallEngineeringVerdict::NotVerified);
+        assert_eq!(rep_default.verdict, CheckStatus::NotVerified);
+        assert_eq!(
+            rep_default.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!rep_default.overall_passed);
+        assert!(!rep_default.drawing_release_allowed);
+        assert_eq!(rep_default.drawing_only_gdt_count, 1);
+        assert_eq!(rep_default.unverified_drawing_only_gdt_count, 1);
+        assert_eq!(rep_default.total_manufacturing_gdt_count, 5);
+        assert!(rep_default.not_verified_count >= 1);
+        assert_eq!(
+            doc.pmi_gdt.len(),
+            4,
+            "DrawingOnly gate must NEVER mutate doc.pmi_gdt"
+        );
+
+        // 3. 4 Model-PMI + 1 DrawingOnly under explicit ModelPmiOnlyConcept:
+        //    Model-PMI concept verdict stays visible while drawing_release_allowed stays false!
+        let mut rep_concept = verify_part_engineering(&doc, &spec, 0.2);
+        let ov_concept = rep_concept.apply_drawing_only_gdt_gate(
+            1,
+            PmiVerificationScope::ModelPmiOnlyConcept,
+            true,
+        );
+        assert_eq!(ov_concept, OverallEngineeringVerdict::Pass);
+        assert!(!rep_concept.drawing_release_allowed);
+        assert_eq!(rep_concept.drawing_only_gdt_count, 1);
+        assert_eq!(rep_concept.unverified_drawing_only_gdt_count, 1);
+        assert_eq!(rep_concept.total_manufacturing_gdt_count, 5);
+        assert_eq!(
+            rep_concept.pmi_verification_scope,
+            PmiVerificationScope::ModelPmiOnlyConcept
+        );
+        // Verify apply_release_gates cannot overwrite drawing_release_allowed back to true
+        let _ = rep_concept.apply_release_gates(Some(true), Some(true), Some(true));
+        assert!(!rep_concept.drawing_release_allowed);
     }
 }

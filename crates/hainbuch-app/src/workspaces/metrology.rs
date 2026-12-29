@@ -18,6 +18,7 @@ use crate::workspaces::{
     draw_studio_header, draw_subtab_pill, sanitize_ui_text, studio_card, StudioNavAction,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use hainbuch_core::fem::{evaluate_combined_modal_campbell_verdict, ModalAnalysisResult};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive_with_tnp,
     inspect_cmm_point_cloud_on_brep_with_budget, inspect_cmm_point_cloud_with_options,
@@ -30,12 +31,16 @@ use hainbuch_core::metrology::{
     ToleranceChainLink,
 };
 use hainbuch_core::rotordynamics::{
-    compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
+    compute_campbell_diagram, validate_campbell_rpm_inputs, CampbellConfig,
+    CampbellPhysicalValidityVerdict, CampbellReport, CampbellStatus, WhirlDirection,
+    CAMPBELL_MAX_PHYSICAL_OPERATING_RPM, CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
 };
+use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVerificationScope};
 use hainbuch_core::wall_thickness::{
     analyze_wall_thickness, analyze_wall_thickness_with_brep, WallThicknessReport,
     WallThicknessStatus,
 };
+use hainbuch_core::FeatureKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MetrologySubTab {
@@ -59,9 +64,10 @@ pub struct MetrologyLabState {
     // 2. 3D B-Rep TIR & GD&T
     pub brep_report: Option<BrepMetrologyReport>,
     pub brep_mesh_rev: u64,
-    // 3. 3D Wall-Thickness Audit
+    // 3. 3D Wall-Thickness & Shared DFM Blocking Audit
     pub min_wall_mm: f64,
     pub wall_report: Option<WallThicknessReport>,
+    pub dfm_verdict: Option<DfmVerdictSummary>,
     // 4. ISO 2768 & 1D Tolerance Stackup
     pub iso2768_nominal_mm: f64,
     pub iso2768_linear_class: Iso2768LinearClass,
@@ -74,6 +80,7 @@ pub struct MetrologyLabState {
     // 5. Rotordynamics (Campbell), 3D Monte-Carlo & CMM Soll-Ist
     pub campbell_cfg: CampbellConfig,
     pub campbell_report: Option<CampbellReport>,
+    pub campbell_validation_error: Option<String>,
     pub mc3d_cfg: MonteCarlo3DConfig,
     pub mc3d_report: Option<MonteCarlo3DReport>,
     pub cmm_csv_input: String,
@@ -97,6 +104,7 @@ impl Default for MetrologyLabState {
             brep_mesh_rev: 0,
             min_wall_mm: 2.0,
             wall_report: None,
+            dfm_verdict: None,
             iso2768_nominal_mm: 65.0,
             iso2768_linear_class: Iso2768LinearClass::Medium,
             iso2768_geom_class: Iso2768GeomClass::K,
@@ -107,6 +115,7 @@ impl Default for MetrologyLabState {
             stackup_target_max_mm: 2.10,
             campbell_cfg: CampbellConfig::default(),
             campbell_report: None,
+            campbell_validation_error: None,
             mc3d_cfg: MonteCarlo3DConfig::default(),
             mc3d_report: None,
             cmm_csv_input: "X_mm,Y_mm,Z_mm\n0.0,20.0,30.0\n30.0,20.0,0.0\n-30.0,20.0,0.0\n".into(),
@@ -130,11 +139,87 @@ impl MetrologyLabState {
         self.brep_report = None;
         self.brep_mesh_rev = 0;
         self.wall_report = None;
+        self.dfm_verdict = None;
         self.campbell_report = None;
+        self.campbell_validation_error = None;
         self.mc3d_report = None;
         self.cmm_report = None;
         self.cmm_error = None;
     }
+}
+
+/// Evaluates the shared authoritative [`DfmVerdictSummary`] for the active part and 3D
+/// wall-thickness audit, strictly decoupling blocking engineering failures (`t_min < min_wall_mm`)
+/// from the purely advisory manufacturability score/grade (`score_is_advisory_only == true`).
+pub fn evaluate_desktop_dfm_verdict(
+    ctrl: &DocumentController,
+    min_wall_mm: f64,
+    wall_report: &WallThicknessReport,
+) -> DfmVerdictSummary {
+    let min_fillet_mm = 1.0_f64;
+    let mp = ctrl.mass_props;
+    let dx = (mp.bbox_max[0] - mp.bbox_min[0]).abs();
+    let dy = (mp.bbox_max[1] - mp.bbox_min[1]).abs();
+    let dz = (mp.bbox_max[2] - mp.bbox_min[2]).abs();
+    let min_bbox_dim = dx.min(dy).min(dz);
+
+    let mut score: i32 = 100;
+    let mut extra_blocking: Vec<String> = Vec::new();
+    let mut advisory_warnings: usize = 0;
+
+    if min_bbox_dim > 0.0 && min_bbox_dim < min_wall_mm {
+        score -= 15;
+        extra_blocking.push(format!(
+            "THIN_OVERALL_SECTION: Minimum part bounding dimension ({min_bbox_dim:.2} mm) < {min_wall_mm:.2} mm"
+        ));
+    }
+
+    let mut has_edge_relief = false;
+    for f in &ctrl.doc.features {
+        if f.suppressed {
+            continue;
+        }
+        match &f.kind {
+            FeatureKind::Shell { thickness_mm, .. } if *thickness_mm < min_wall_mm => {
+                score -= 15;
+                extra_blocking.push(format!(
+                    "THIN_SHELL_WALL: Shell '{}' (#{}) thickness {:.2} mm < {:.2} mm",
+                    f.name, f.id, thickness_mm, min_wall_mm
+                ));
+            }
+            FeatureKind::Rib { thickness_mm, .. } if *thickness_mm < min_wall_mm => {
+                score -= 10;
+                advisory_warnings += 1;
+            }
+            FeatureKind::Fillet { radius_mm, .. } => {
+                has_edge_relief = true;
+                if *radius_mm < min_fillet_mm {
+                    score -= 10;
+                    advisory_warnings += 1;
+                }
+            }
+            FeatureKind::Chamfer { .. } | FeatureKind::AsymmetricChamfer { .. } => {
+                has_edge_relief = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_edge_relief && !ctrl.mesh.edges.is_empty() {
+        score -= 4;
+        advisory_warnings += 1;
+    }
+    if wall_report.status == WallThicknessStatus::Fail {
+        score -= 15;
+    }
+
+    DfmVerdictSummary::evaluate_with_wall_thickness(
+        score,
+        Some(wall_report),
+        extra_blocking,
+        Vec::new(),
+        advisory_warnings,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,11 +237,15 @@ pub enum MetrologyAction {
     ToggleMeshWireframe,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ui_metrology_lab(
     state: &mut MetrologyLabState,
     ui: &mut egui::Ui,
     ctrl: &DocumentController,
     datum_a_face_hint: Option<u32>,
+    modal_out: Option<&ModalAnalysisResult>,
+    drawing_only_gdt_count: usize,
+    pmi_verification_scope: PmiVerificationScope,
     show_mesh_wireframe: bool,
     status_toast: &mut String,
 ) -> MetrologyAction {
@@ -223,6 +312,8 @@ pub fn ui_metrology_lab(
                 ui,
                 ctrl,
                 datum_a_face_hint,
+                drawing_only_gdt_count,
+                pmi_verification_scope,
                 status_toast,
                 &mut action,
             );
@@ -241,7 +332,7 @@ pub fn ui_metrology_lab(
             draw_iso2768_and_stackup_tab(state, ui);
         }
         MetrologySubTab::RotordynamicsAndCmm => {
-            draw_rotordynamics_and_cmm_tab(state, ui, ctrl, status_toast);
+            draw_rotordynamics_and_cmm_tab(state, ui, ctrl, modal_out, status_toast);
         }
     }
 
@@ -590,11 +681,14 @@ fn draw_balancing_and_inertia_tab(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_runout_and_gdt_tab(
     state: &mut MetrologyLabState,
     ui: &mut egui::Ui,
     ctrl: &DocumentController,
     datum_a_face_hint: Option<u32>,
+    drawing_only_gdt_count: usize,
+    pmi_verification_scope: PmiVerificationScope,
     status_toast: &mut String,
     action: &mut MetrologyAction,
 ) {
@@ -791,11 +885,23 @@ fn draw_runout_and_gdt_tab(
                 ui.add_space(4.0);
 
                 let (ov_txt, ov_col) = match rep.overall_status {
-                    MetrologyStatus::Pass => ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN),
                     MetrologyStatus::Fail => ("PMI GESAMTBEWERTUNG: FAIL", HAINBUCH_RED),
                     MetrologyStatus::NotVerified => {
                         ("PMI GESAMTBEWERTUNG: NOT_VERIFIED", CAD_AMBER)
                     }
+                    MetrologyStatus::Pass if drawing_only_gdt_count > 0 => {
+                        match pmi_verification_scope {
+                            PmiVerificationScope::ModelAndDrawingAnnotations => (
+                                "PMI GESAMTBEWERTUNG: NOT_VERIFIED (DrawingOnly ungeprueft)",
+                                CAD_AMBER,
+                            ),
+                            PmiVerificationScope::ModelPmiOnlyConcept => (
+                                "PMI GESAMTBEWERTUNG (KONZEPT / NUR MODELL-PMI): drawing_release_allowed=false",
+                                CAD_AMBER,
+                            ),
+                        }
+                    }
+                    MetrologyStatus::Pass => ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN),
                 };
                 ui.colored_label(ov_col, RichText::new(ov_txt).strong());
                 ui.label(
@@ -807,6 +913,31 @@ fn draw_runout_and_gdt_tab(
                     .strong()
                     .color(CAD_NAVY),
                 );
+                if drawing_only_gdt_count > 0 {
+                    let total_mfg = rep
+                        .annotated_model_pmi_count
+                        .saturating_add(drawing_only_gdt_count);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(255, 248, 232))
+                        .stroke(Stroke::new(1.2_f32, CAD_AMBER))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!(
+                                    "Drawing-Only GD&T (ungeprueft): {} | Modell-PMI geprueft: {}/{} | Fertigungs-GD&T gesamt: {} | drawing_release_allowed=false (Scope: {:?})",
+                                    drawing_only_gdt_count,
+                                    rep.evaluated_gdt_count,
+                                    rep.annotated_model_pmi_count,
+                                    total_mfg,
+                                    pmi_verification_scope
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                        });
+                }
                 ui.add_space(4.0);
 
                 if rep.gdt_checks.is_empty() {
@@ -1156,10 +1287,76 @@ fn draw_mesh_audit_tab(
                     } else {
                         analyze_wall_thickness(&ctrl.mesh, state.min_wall_mm)
                     };
-                    *status_toast = sanitize_ui_text(&rep.summary_de);
+                    let dfm = evaluate_desktop_dfm_verdict(ctrl, state.min_wall_mm, &rep);
+                    *status_toast = format!(
+                        "{} | {}",
+                        sanitize_ui_text(&dfm.summary),
+                        sanitize_ui_text(&rep.summary_de)
+                    );
                     state.wall_report = Some(rep);
+                    state.dfm_verdict = Some(dfm);
                 }
             });
+            if let Some(ref dfm) = state.dfm_verdict {
+                ui.add_space(6.0);
+                let (dfm_bg, dfm_col, dfm_title) = match dfm.overall_verdict {
+                    OverallEngineeringVerdict::Pass if dfm.passed && !dfm.blocking_failed => (
+                        Color32::from_rgb(235, 249, 240),
+                        CAD_GREEN,
+                        "DFM GESAMT-VERDICT: PASS (0 blockierende Maengel)",
+                    ),
+                    OverallEngineeringVerdict::Fail => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "DFM GESAMT-VERDICT: FAIL (BLOCKIEREND | passed=false)",
+                    ),
+                    OverallEngineeringVerdict::ReleaseBlocked => (
+                        Color32::from_rgb(254, 240, 240),
+                        HAINBUCH_RED,
+                        "DFM GESAMT-VERDICT: RELEASE_BLOCKED (passed=false)",
+                    ),
+                    _ => (
+                        Color32::from_rgb(255, 248, 232),
+                        CAD_AMBER,
+                        "DFM GESAMT-VERDICT: NOT_VERIFIED (passed=false)",
+                    ),
+                };
+                Frame::NONE
+                    .fill(dfm_bg)
+                    .stroke(Stroke::new(1.3_f32, dfm_col))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.colored_label(dfm_col, RichText::new(dfm_title).strong());
+                        // Advisory score/grade strictly decoupled from blocking verdict (NEVER green on fail!)
+                        ui.label(
+                            RichText::new(format!(
+                                "Advisory-Score (score_is_advisory_only={}, NICHT freigaberelevant): {}/100 (Note {}) | {} Hinweis(e)",
+                                dfm.score_is_advisory_only,
+                                dfm.advisory_score,
+                                sanitize_ui_text(&dfm.advisory_grade),
+                                dfm.advisory_warning_count
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                        for br in &dfm.blocking_reasons {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(format!("- [BLOCKING] {}", sanitize_ui_text(br)))
+                                    .small()
+                                    .strong(),
+                            );
+                        }
+                        for nv in &dfm.not_verified_reasons {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!("- [NOT_VERIFIED] {}", sanitize_ui_text(nv)))
+                                    .small(),
+                            );
+                        }
+                    });
+            }
             if let Some(ref wr) = state.wall_report {
                 ui.add_space(6.0);
                 let col = match wr.status {
@@ -1525,6 +1722,7 @@ fn draw_rotordynamics_and_cmm_tab(
     state: &mut MetrologyLabState,
     ui: &mut egui::Ui,
     ctrl: &DocumentController,
+    modal_out: Option<&ModalAnalysisResult>,
     status_toast: &mut String,
 ) {
     ui.columns(2, |cols| {
@@ -1541,18 +1739,22 @@ fn draw_rotordynamics_and_cmm_tab(
                         ui.add(
                             egui::DragValue::new(&mut state.campbell_cfg.operating_rpm)
                                 .speed(100.0)
-                                .range(500.0..=60_000.0)
                                 .suffix(" rpm"),
-                        );
+                        )
+                        .on_hover_text(format!(
+                            "Strikte physikalische Obergrenze: <= {CAMPBELL_MAX_PHYSICAL_OPERATING_RPM:.0} rpm (kein stilles Klemmen)"
+                        ));
                         ui.end_row();
 
                         ui.label("Max. Sweep-Drehzahl:");
                         ui.add(
                             egui::DragValue::new(&mut state.campbell_cfg.max_rpm)
                                 .speed(250.0)
-                                .range(1_000.0..=100_000.0)
                                 .suffix(" rpm"),
-                        );
+                        )
+                        .on_hover_text(format!(
+                            "Strikte Such-Obergrenze: <= {CAMPBELL_MAX_PHYSICAL_SEARCH_RPM:.0} rpm (muss >= Betriebsdrehzahl sein)"
+                        ));
                         ui.end_row();
 
                         ui.label("Spindel-Lagersteifigkeit:");
@@ -1610,26 +1812,200 @@ fn draw_rotordynamics_and_cmm_tab(
                     )
                     .clicked()
                 {
-                    if let Some(ref inertia) = ctrl.inertia_tensor {
-                        let rep = compute_campbell_diagram(
-                            &ctrl.mass_props,
-                            inertia,
-                            ctrl.doc.material.density_g_cm3(),
-                            &state.campbell_cfg,
-                        );
-                        *status_toast = sanitize_ui_text(&rep.summary_de);
-                        state.campbell_report = Some(rep);
-                    } else {
-                        *status_toast = "Kein gueltiger 3D-Koerper fuer Rotordynamik.".into();
+                    let rpm_validation = validate_campbell_rpm_inputs(
+                        state.campbell_cfg.operating_rpm,
+                        Some(state.campbell_cfg.max_rpm),
+                    );
+                    match rpm_validation {
+                        Ok(_validated) => {
+                            state.campbell_validation_error = None;
+                            if let Some(ref inertia) = ctrl.inertia_tensor {
+                                let rep = compute_campbell_diagram(
+                                    &ctrl.mass_props,
+                                    inertia,
+                                    ctrl.doc.material.density_g_cm3(),
+                                    &state.campbell_cfg,
+                                );
+                                *status_toast = sanitize_ui_text(&rep.summary_de);
+                                state.campbell_report = Some(rep);
+                            } else {
+                                *status_toast =
+                                    "Kein gueltiger 3D-Koerper fuer Rotordynamik.".into();
+                            }
+                        }
+                        Err(val_err) => {
+                            state.campbell_validation_error = Some(val_err.clone());
+                            *status_toast = format!("Campbell-Eingabefehler: {val_err}");
+                            // If operating_rpm exceeds physical envelope (e.g. 1e9 rpm), also record
+                            // the immediate O(1) fail-closed OutOfPhysicalValidity report (NEVER PASS!);
+                            // for invalid <= 0 / NaN / max_rpm < operating_rpm, clear stale report.
+                            if state.campbell_cfg.operating_rpm.is_finite()
+                                && state.campbell_cfg.operating_rpm
+                                    > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM
+                            {
+                                if let Some(ref inertia) = ctrl.inertia_tensor {
+                                    state.campbell_report = Some(compute_campbell_diagram(
+                                        &ctrl.mass_props,
+                                        inertia,
+                                        ctrl.doc.material.density_g_cm3(),
+                                        &state.campbell_cfg,
+                                    ));
+                                }
+                            } else {
+                                state.campbell_report = None;
+                            }
+                        }
                     }
+                }
+
+                if let Some(ref val_err) = state.campbell_validation_error {
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(format!(
+                                    "CAMPBELL-EINGABEFEHLER (strikte Pruefung): {}",
+                                    sanitize_ui_text(val_err)
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                        });
                 }
 
                 if let Some(ref rep) = state.campbell_report {
                     ui.add_space(6.0);
-                    let col = match rep.status {
-                        CampbellStatus::Pass => CAD_GREEN,
-                        CampbellStatus::Fail => HAINBUCH_RED,
-                        CampbellStatus::NotVerified => CAD_AMBER,
+                    let (ov_bg, ov_col, ov_lbl) = match rep.overall_verdict {
+                        OverallEngineeringVerdict::Pass
+                            if rep.operational_release_allowed
+                                && rep.physical_validity.verdict
+                                    == CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope =>
+                        {
+                            (
+                                Color32::from_rgb(235, 249, 240),
+                                CAD_GREEN,
+                                "CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
+                            )
+                        }
+                        OverallEngineeringVerdict::Fail => (
+                            Color32::from_rgb(254, 240, 240),
+                            HAINBUCH_RED,
+                            "CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
+                        ),
+                        OverallEngineeringVerdict::ReleaseBlocked => (
+                            Color32::from_rgb(254, 240, 240),
+                            HAINBUCH_RED,
+                            "CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
+                        ),
+                        _ => (
+                            Color32::from_rgb(255, 248, 232),
+                            CAD_AMBER,
+                            "CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
+                        ),
+                    };
+                    Frame::NONE
+                        .fill(ov_bg)
+                        .stroke(Stroke::new(1.3_f32, ov_col))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
+                            let pv_col = match rep.physical_validity.verdict {
+                                CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope => {
+                                    CAD_GREEN
+                                }
+                                CampbellPhysicalValidityVerdict::OutOfPhysicalValidity
+                                | CampbellPhysicalValidityVerdict::InvalidInput => HAINBUCH_RED,
+                                CampbellPhysicalValidityVerdict::NotVerified => CAD_AMBER,
+                            };
+                            ui.colored_label(
+                                pv_col,
+                                RichText::new(format!(
+                                    "Physikalische Gueltigkeit: {:?} | v_tip={:.1} m/s (Max {:.0}) | sigma_hoop={:.1} MPa (Max {:.0}) | operational_release_allowed={}",
+                                    rep.physical_validity.verdict,
+                                    rep.physical_validity.v_tip_m_s,
+                                    rep.physical_validity.max_allowed_tip_speed_m_s,
+                                    rep.physical_validity.centrifugal_hoop_stress_mpa,
+                                    rep.physical_validity.max_allowed_hoop_stress_mpa,
+                                    rep.operational_release_allowed
+                                ))
+                                .small(),
+                            );
+                            if let Some(ref limit_reason) =
+                                rep.physical_validity.validity_limit_reason
+                            {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!(
+                                        "Grenzwert-Verletzung: {}",
+                                        sanitize_ui_text(limit_reason)
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Modell-Provenienz: {:?} | not_equivalent_to_3d_continuum_modal={}",
+                                    rep.model_provenance.model_kind,
+                                    rep.model_provenance.not_equivalent_to_3d_continuum_modal
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                        });
+                    if let Some(mres) = modal_out {
+                        let combined = evaluate_combined_modal_campbell_verdict(mres, Some(rep));
+                        let comb_col = match combined.overall_verdict {
+                            OverallEngineeringVerdict::Pass
+                                if combined.overall_passed
+                                    && combined.operational_release_allowed =>
+                            {
+                                CAD_GREEN
+                            }
+                            OverallEngineeringVerdict::Fail
+                            | OverallEngineeringVerdict::ReleaseBlocked => HAINBUCH_RED,
+                            _ => CAD_AMBER,
+                        };
+                        ui.colored_label(
+                            comb_col,
+                            RichText::new(format!(
+                                "Kombiniertes 3D-Modal + 1D-Campbell Verdict: {:?} (operational_release_allowed={})",
+                                combined.overall_verdict, combined.operational_release_allowed
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        if let Some(ref disc) = combined.frequency_discrepancy {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!(
+                                    "Modell-Diskrepanz (models_are_not_equivalent={}): 3D-Modal f1={:.1} Hz vs. 1D-Campbell f1={:.1} Hz ({:.2}x)",
+                                    disc.models_are_not_equivalent,
+                                    disc.modal_3d_first_mode_hz,
+                                    disc.campbell_1d_static_mode1_hz,
+                                    disc.frequency_ratio_modal_over_campbell
+                                ))
+                                .small(),
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let col = if rep.overall_verdict == OverallEngineeringVerdict::Fail
+                        || rep.status == CampbellStatus::Fail
+                    {
+                        HAINBUCH_RED
+                    } else if rep.overall_verdict == OverallEngineeringVerdict::Pass
+                        && rep.operational_release_allowed
+                    {
+                        CAD_GREEN
+                    } else {
+                        CAD_AMBER
                     };
                     ui.colored_label(
                         col,
@@ -2003,7 +2379,17 @@ mod tests {
             state.active_tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let act = ui_metrology_lab(&mut state, ui, &ctrl, None, false, &mut toast);
+                    let act = ui_metrology_lab(
+                        &mut state,
+                        ui,
+                        &ctrl,
+                        None,
+                        None,
+                        0,
+                        PmiVerificationScope::default(),
+                        false,
+                        &mut toast,
+                    );
                     assert_eq!(act, MetrologyAction::None);
                 });
             });

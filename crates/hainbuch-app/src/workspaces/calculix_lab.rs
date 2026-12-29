@@ -18,18 +18,21 @@ use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
 use hainbuch_core::clamping::{
     analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
 };
+use hainbuch_core::eval::RebuildOutput;
 #[cfg(test)]
 use hainbuch_core::tolerance_scan::probe_calculix_binary_at;
 use hainbuch_core::tolerance_scan::{
     compute_tolerance_scan_identity_assembly, compute_tolerance_scan_identity_part,
-    default_chuck_tolerance_specs, defeature_for_simulation, export_assembly_calculix_inp,
-    export_calculix_inp, infer_scan_params_from_assembly, infer_scan_params_from_part,
-    is_scan_fresh_for_identity, probe_calculix_solver, refresh_calculix_probe,
+    default_chuck_tolerance_specs, defeature_for_simulation, detect_calculix_solver_verified,
+    export_assembly_calculix_inp, export_calculix_inp, infer_scan_params_from_assembly,
+    infer_scan_params_from_part, is_scan_fresh_for_identity, probe_calculix_binary_verified_at,
+    probe_calculix_solver, refresh_calculix_probe, refresh_calculix_solver_verified,
     run_assembly_tolerance_scan_bound, run_calculix_solver, run_part_tolerance_scan,
-    validate_calculix_inp, verify_calculix_minimal_solve, CalculixExportConfig,
-    CalculixExportReport, CalculixSolveResult, DefeatureConfig, DefeatureReport, ScanLoadCase,
-    SolverProbeReport, SolverProbeStatus, ToleranceParameterSpec, ToleranceScanIdentity,
-    ToleranceScanReport, ToleranceSpecProvenance, TrafficLight,
+    run_tolerance_scan_with_context, validate_calculix_inp, CalculixExecutionProbeReport,
+    CalculixExportConfig, CalculixExportReport, CalculixProbeTier, CalculixSolveResult,
+    DefeatureConfig, DefeatureReport, ScanLoadCase, SolverProbeReport, SolverProbeStatus,
+    ToleranceParameterSpec, ToleranceScanIdentity, ToleranceScanReport, ToleranceSpecProvenance,
+    ToleranceTargetBindingReport, ToleranceTargetValidationStatus, TrafficLight,
 };
 use hainbuch_core::{MaterialKind, PartDocument};
 use hainbuch_kernel::BrepSolid;
@@ -99,6 +102,7 @@ struct AsyncCcxProbeSlot {
     in_flight: bool,
     verifying_minimal: bool,
     latest_report: Option<SolverProbeReport>,
+    latest_exec_report: Option<CalculixExecutionProbeReport>,
     latest_env: Option<CcxEnvSnapshot>,
 }
 
@@ -191,6 +195,7 @@ pub struct CalculixLabState {
     pub clamping_error: Option<String>,
     live_temp_dir: Option<Arc<LabTempDir>>,
     ccx_probe_report: Option<SolverProbeReport>,
+    ccx_exec_probe_report: Option<CalculixExecutionProbeReport>,
     ccx_probe_env: Option<CcxEnvSnapshot>,
     ccx_probe_slot: Arc<(Mutex<AsyncCcxProbeSlot>, Condvar)>,
     #[cfg(test)]
@@ -224,6 +229,7 @@ impl Default for CalculixLabState {
             clamping_error: None,
             live_temp_dir: None,
             ccx_probe_report: None,
+            ccx_exec_probe_report: None,
             ccx_probe_env: None,
             ccx_probe_slot: Arc::new((Mutex::new(AsyncCcxProbeSlot::default()), Condvar::new())),
             #[cfg(test)]
@@ -248,16 +254,22 @@ impl CalculixLabState {
         self.ccx_probe_report.as_ref()
     }
 
+    pub fn ccx_execution_probe_report(&self) -> Option<&CalculixExecutionProbeReport> {
+        self.ccx_exec_probe_report.as_ref()
+    }
+
     /// Configures an instance-local CalculiX binary + timeout override for parallel-safe tests
     /// without mutating process-global `HAINBUCH_CCX_BIN`. Passing `None` restores normal discovery.
     #[cfg(test)]
     pub fn set_test_ccx_probe_override(&mut self, override_spec: Option<(PathBuf, Duration)>) {
         self.test_probe_override = override_spec;
         self.ccx_probe_report = None;
+        self.ccx_exec_probe_report = None;
         self.ccx_probe_env = None;
         let mut slot = lock_ccx_slot(&self.ccx_probe_slot.0);
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.latest_report = None;
+        slot.latest_exec_report = None;
         slot.latest_env = None;
         slot.in_flight = false;
         slot.verifying_minimal = false;
@@ -306,6 +318,9 @@ impl CalculixLabState {
                 self.ccx_probe_report = Some(rep);
                 self.ccx_probe_env = slot.latest_env.take();
             }
+            if let Some(exec_rep) = slot.latest_exec_report.take() {
+                self.ccx_exec_probe_report = Some(exec_rep);
+            }
             if !slot.in_flight {
                 if self.ccx_probe_report.is_none() {
                     need_initial_probe = true;
@@ -317,6 +332,7 @@ impl CalculixLabState {
                     let live_env = capture_ccx_env_snapshot(current_path, override_path.as_deref());
                     if self.ccx_probe_env.as_ref() != Some(&live_env) {
                         self.ccx_probe_report = None;
+                        self.ccx_exec_probe_report = None;
                         self.ccx_probe_env = None;
                         need_refresh_probe = true;
                     }
@@ -339,23 +355,25 @@ impl CalculixLabState {
     /// Explicitly clears cached CalculiX probe state and spawns a fresh bounded background probe.
     pub fn refresh_ccx_probe_async(&mut self) {
         self.ccx_probe_report = None;
+        self.ccx_exec_probe_report = None;
         self.ccx_probe_env = None;
         self.spawn_ccx_probe(true);
     }
 
-    /// Spawns a bounded background minimal CalculiX 1-element `C3D4` verification run on the
-    /// currently located runnable binary so `VerifiedMinimalExecution` (green) is backed by proof.
-    pub fn verify_ccx_minimal_solve_async(&mut self) {
-        let Some(path) = self
-            .ccx_probe_report
-            .as_ref()
-            .and_then(|r| r.executable_path().map(Path::to_path_buf))
-        else {
-            self.refresh_ccx_probe_async();
-            return;
-        };
+    /// Runs the authoritative execution-verified CalculiX probe in the background using
+    /// `detect_calculix_solver_verified()` (or `refresh_calculix_solver_verified()` when
+    /// `force_refresh == true`, or `probe_calculix_binary_verified_at()` when a test override is set).
+    /// NEVER treats a banner-only fake `ccx` binary as runnable or green!
+    pub fn spawn_ccx_verified_probe_async(&mut self, force_refresh: bool) {
+        self.ccx_exec_probe_report = None;
         let slot_arc = Arc::clone(&self.ccx_probe_slot);
         let override_path = self.current_test_override_path().map(Path::to_path_buf);
+        #[cfg(test)]
+        let test_override = self.test_probe_override.clone();
+        let explicit_path = self
+            .ccx_probe_report
+            .as_ref()
+            .and_then(|r| r.executable_path().map(Path::to_path_buf));
         let gen = {
             let mut slot = lock_ccx_slot(&slot_arc.0);
             slot.generation = slot.generation.wrapping_add(1).max(1);
@@ -363,40 +381,62 @@ impl CalculixLabState {
             slot.verifying_minimal = true;
             slot.generation
         };
-        let base_candidates = self
-            .ccx_probe_report
-            .as_ref()
-            .map(|r| r.candidate_paths_checked.clone())
-            .unwrap_or_else(|| vec![path.clone()]);
         let _ = std::thread::Builder::new()
             .name("hainbuch-ccx-verify".into())
             .spawn(move || {
-                let status = verify_calculix_minimal_solve(&path, Duration::from_secs(15));
-                let env_snap =
-                    capture_ccx_env_snapshot(probe_status_path(&status), override_path.as_deref());
-                let diag = match &status {
-                    SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
-                    | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
-                        vec![diagnostic.clone()]
-                    }
-                    SolverProbeStatus::LocatedNotRunnable { reason, .. } => vec![reason.clone()],
-                    SolverProbeStatus::NotFound => vec!["ccx nicht gefunden".into()],
+                #[cfg(test)]
+                let exec_report = if let Some((ov_path, timeout)) = test_override {
+                    probe_calculix_binary_verified_at(&ov_path, timeout.max(Duration::from_secs(2)))
+                } else if force_refresh {
+                    refresh_calculix_solver_verified()
+                } else {
+                    detect_calculix_solver_verified()
                 };
-                let report = SolverProbeReport {
-                    solver_name: "calculix".into(),
-                    status,
-                    candidate_paths_checked: base_candidates,
-                    diagnostics: diag,
+                #[cfg(not(test))]
+                let exec_report = if force_refresh {
+                    refresh_calculix_solver_verified()
+                } else if let Some(ref p) = explicit_path {
+                    probe_calculix_binary_verified_at(p, Duration::from_secs(15))
+                } else {
+                    detect_calculix_solver_verified()
                 };
+                let _ = explicit_path;
+                let report = exec_report.to_solver_probe_report();
+                let env_snap = capture_ccx_env_snapshot(
+                    probe_status_path(&report.status),
+                    override_path.as_deref(),
+                );
                 let mut slot = lock_ccx_slot(&slot_arc.0);
                 if slot.generation == gen {
                     slot.latest_report = Some(report);
+                    slot.latest_exec_report = Some(exec_report);
                     slot.latest_env = Some(env_snap);
                     slot.in_flight = false;
                     slot.verifying_minimal = false;
                 }
                 slot_arc.1.notify_all();
             });
+    }
+
+    /// Explicitly refreshes the execution-verified CalculiX solver probe (`refresh_calculix_solver_verified`).
+    pub fn refresh_ccx_verified_async(&mut self) {
+        self.spawn_ccx_verified_probe_async(true);
+    }
+
+    /// Spawns a bounded background minimal CalculiX 1-element `C3D4` verification run on the
+    /// currently located runnable binary so `VerifiedMinimalExecution` (green) is backed by proof.
+    pub fn verify_ccx_minimal_solve_async(&mut self) {
+        if self
+            .ccx_probe_report
+            .as_ref()
+            .and_then(|r| r.executable_path())
+            .is_none()
+            && self.current_test_override_path().is_none()
+        {
+            self.refresh_ccx_verified_async();
+            return;
+        }
+        self.spawn_ccx_verified_probe_async(true);
     }
 
     fn spawn_ccx_probe(&mut self, force_refresh: bool) {
@@ -487,6 +527,15 @@ impl CalculixLabState {
         }
         let _ = self.poll_ccx_probe();
         self.ccx_probe_report.clone()
+    }
+
+    #[cfg(test)]
+    pub fn wait_ccx_exec_probe_settled(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<CalculixExecutionProbeReport> {
+        let _ = self.wait_ccx_probe_settled(timeout);
+        self.ccx_exec_probe_report.clone()
     }
 
     /// Synchronizes `self.tol_specs` from real CAD-bound PMI/ISO-286/GD&T or assembly tolerances
@@ -647,10 +696,24 @@ impl CalculixLabState {
     }
 
     /// Executes a deterministic 360-degree tolerance scan bound directly to the live part or
-    /// assembly, capturing and storing its exact [`ToleranceScanIdentity`].
+    /// assembly, capturing and storing its exact [`ToleranceScanIdentity`] and live
+    /// `target_binding_reports`.
     pub fn run_tolerance_scan(
         &mut self,
         doc: &PartDocument,
+        solid: Option<&BrepSolid>,
+        assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
+    ) -> ToleranceScanReport {
+        self.run_tolerance_scan_with_build(doc, None, solid, assembly_ctx)
+    }
+
+    /// Executes a deterministic 360-degree tolerance scan using an optional already-built
+    /// [`RebuildOutput`] (avoiding extra OCCT rebuilds while running full live B-Rep/TNP/feature/PMI
+    /// target verification via [`run_tolerance_scan_with_context`]).
+    pub fn run_tolerance_scan_with_build(
+        &mut self,
+        doc: &PartDocument,
+        build: Option<&RebuildOutput>,
         solid: Option<&BrepSolid>,
         assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     ) -> ToleranceScanReport {
@@ -670,6 +733,15 @@ impl CalculixLabState {
                     self.sample_count,
                     self.halton_seed,
                 )
+            } else if let Some(live_build) = build {
+                run_tolerance_scan_with_context(
+                    doc,
+                    live_build,
+                    &self.load_case,
+                    &self.tol_specs,
+                    self.sample_count,
+                    self.halton_seed,
+                )
             } else {
                 run_part_tolerance_scan(
                     doc,
@@ -680,6 +752,15 @@ impl CalculixLabState {
                     self.halton_seed,
                 )
             }
+        } else if let Some(live_build) = build {
+            run_tolerance_scan_with_context(
+                doc,
+                live_build,
+                &self.load_case,
+                &self.tol_specs,
+                self.sample_count,
+                self.halton_seed,
+            )
         } else {
             run_part_tolerance_scan(
                 doc,
@@ -738,6 +819,32 @@ impl CalculixLabState {
         self.tol_specs_manually_overridden = false;
         self.auto_infer_from_assembly = false;
         self.export_mode = CalculixExportMode::SinglePart;
+    }
+}
+
+/// Maps a live [`ToleranceTargetValidationStatus`] to a strictly fail-closed ASCII badge & color.
+/// ONLY `BoundVerified` renders green; invalid Face-IDs, stale TNP keys, and unbound specs NEVER render green.
+pub fn tolerance_target_validation_badge(
+    status: ToleranceTargetValidationStatus,
+) -> (&'static str, Color32) {
+    match status {
+        ToleranceTargetValidationStatus::BoundVerified => ("BoundVerified", CAD_GREEN),
+        ToleranceTargetValidationStatus::Unbound => ("Unbound", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::PartMismatch => ("PartMismatch", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::InvalidFaceId => ("InvalidFaceId", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::StaleOrUnresolvedTnp => {
+            ("StaleOrUnresolvedTnp", HAINBUCH_RED)
+        }
+        ToleranceTargetValidationStatus::RenumberedFaceMismatch => {
+            ("RenumberedFaceMismatch", HAINBUCH_RED)
+        }
+        ToleranceTargetValidationStatus::InvalidFeatureId => ("InvalidFeatureId", HAINBUCH_RED),
+        ToleranceTargetValidationStatus::InvalidPmiReference => {
+            ("InvalidPmiReference", HAINBUCH_RED)
+        }
+        ToleranceTargetValidationStatus::NotVerifiedNoLiveModel => {
+            ("NotVerifiedNoLiveModel", CAD_AMBER)
+        }
     }
 }
 
@@ -1112,9 +1219,30 @@ fn draw_tolerance_scan_tab(
                     .tol_specs
                     .iter()
                     .any(|s| s.provenance == ToleranceSpecProvenance::UnknownUnbound);
+                let live_failed_binding_count = state
+                    .scan_report
+                    .as_ref()
+                    .filter(|_| state.scan_freshness.is_current())
+                    .map(|rep| {
+                        rep.target_binding_reports
+                            .iter()
+                            .filter(|r| !r.is_bound_verified())
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let all_cad_bound = !state.tol_specs.is_empty()
+                    && live_failed_binding_count == 0
                     && state.tol_specs.iter().all(|s| s.provenance.is_cad_bound());
-                if all_cad_bound {
+                if live_failed_binding_count > 0 {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(format!(
+                            "BINDUNGSFEHLER: {live_failed_binding_count} Toleranzziel(e) gegen Live-B-Rep/TNP ungueltig - NICHT gebunden!"
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                } else if all_cad_bound {
                     ui.colored_label(
                         CAD_GREEN,
                         RichText::new(format!(
@@ -1280,15 +1408,40 @@ fn draw_tolerance_scan_tab(
             }
 
             if let Some(ref rep) = state.scan_report {
+                let failed_bindings: Vec<&ToleranceTargetBindingReport> = rep
+                    .target_binding_reports
+                    .iter()
+                    .filter(|r| !r.is_bound_verified())
+                    .collect();
+                let all_live_targets_verified =
+                    rep.all_tolerances_bound && failed_bindings.is_empty();
                 if scan_is_fresh {
-                    let (id_bg, id_stroke, id_col, id_txt) = if rep.all_tolerances_bound {
+                    let (id_bg, id_stroke, id_col, id_txt) = if all_live_targets_verified {
                         (
                             Color32::from_rgb(235, 249, 240),
                             CAD_GREEN,
                             CAD_GREEN,
                             format!(
-                                "AKTUELL: Alle {} Toleranz(en) CAD-gebunden | Seed {} | ID {}",
+                                "AKTUELL: Alle {} Toleranz(en) CAD-gebunden (BoundVerified) | Seed {} | ID {}",
                                 rep.items.len(),
+                                rep.halton_seed,
+                                rep.scan_identity
+                                    .as_ref()
+                                    .map(|i| {
+                                        let s = i.combined_identity_sha256.as_str();
+                                        &s[..s.len().min(12)]
+                                    })
+                                    .unwrap_or("-")
+                            ),
+                        )
+                    } else if !failed_bindings.is_empty() {
+                        (
+                            Color32::from_rgb(254, 240, 240),
+                            HAINBUCH_RED,
+                            HAINBUCH_RED,
+                            format!(
+                                "AKTUELL (NICHT GEBUNDEN: {} ungueltige Zielbindung(en)!) | Seed {} | ID {}",
+                                failed_bindings.len(),
                                 rep.halton_seed,
                                 rep.scan_identity
                                     .as_ref()
@@ -1324,6 +1477,45 @@ fn draw_tolerance_scan_tab(
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.colored_label(id_col, RichText::new(id_txt).small().strong());
+                        });
+                    ui.add_space(5.0);
+                }
+
+                if !failed_bindings.is_empty() {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(format!(
+                                    "Live-Bindungspruefung: {} ungueltiges / ungebundenes Ziel (NIEMALS gruen):",
+                                    failed_bindings.len()
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                            for tbr in failed_bindings.iter().take(6) {
+                                let (st_lbl, st_col) =
+                                    tolerance_target_validation_badge(tbr.status);
+                                let spec_lbl = if !tbr.spec_name.is_empty() {
+                                    tbr.spec_name.as_str()
+                                } else {
+                                    tbr.spec_id.as_deref().unwrap_or("-")
+                                };
+                                ui.colored_label(
+                                    st_col,
+                                    RichText::new(format!(
+                                        "- [{st_lbl}] {} (Live-Flaechen: {}): {}",
+                                        sanitize_ui_text(spec_lbl),
+                                        tbr.live_face_count,
+                                        sanitize_ui_text(&tbr.detail)
+                                    ))
+                                    .small(),
+                                );
+                            }
                         });
                     ui.add_space(5.0);
                 }
@@ -1466,21 +1658,42 @@ fn draw_tolerance_scan_tab(
                                         RichText::new(sanitize_ui_text(&item.name)).small().strong(),
                                     )
                                     .on_hover_text(sanitize_ui_text(&item.engineering_reason_de));
-                                    let (prov_lbl, prov_col) =
-                                        tolerance_provenance_badge(item.provenance);
+                                    let matching_tbr = rep.target_binding_reports.iter().find(|r| {
+                                        (item.spec_id.is_some() && r.spec_id == item.spec_id)
+                                            || (!r.spec_name.is_empty() && r.spec_name == item.name)
+                                    });
                                     let target_sum = item
                                         .binding_target
                                         .as_ref()
                                         .map(|t| t.canonical_summary())
                                         .unwrap_or_else(|| "-".into());
-                                    ui.colored_label(
-                                        prov_col,
-                                        RichText::new(format!(
-                                            "{prov_lbl} ({})",
-                                            sanitize_ui_text(&target_sum)
-                                        ))
-                                        .small(),
-                                    );
+                                    if let Some(tbr) =
+                                        matching_tbr.filter(|r| !r.is_bound_verified())
+                                    {
+                                        let (st_lbl, st_col) =
+                                            tolerance_target_validation_badge(tbr.status);
+                                        ui.colored_label(
+                                            st_col,
+                                            RichText::new(format!(
+                                                "[{st_lbl}] ({})",
+                                                sanitize_ui_text(&target_sum)
+                                            ))
+                                            .small()
+                                            .strong(),
+                                        )
+                                        .on_hover_text(sanitize_ui_text(&tbr.detail));
+                                    } else {
+                                        let (prov_lbl, prov_col) =
+                                            tolerance_provenance_badge(item.provenance);
+                                        ui.colored_label(
+                                            prov_col,
+                                            RichText::new(format!(
+                                                "{prov_lbl} ({})",
+                                                sanitize_ui_text(&target_sum)
+                                            ))
+                                            .small(),
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(format!(
                                             "{:.4} -> {:.4} {}",
@@ -1553,12 +1766,16 @@ fn draw_calculix_solver_tab(
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
     let ccx_status = state.ccx_probe_report.as_ref().map(|r| r.status.clone());
+    let ccx_exec = state.ccx_execution_probe_report();
+    // Strict execution-verified gate: banner-only RunnableVersionCompatible is NEVER treated as
+    // runnable or green! Live CalculiX solve requires VerifiedMinimalExecution proof.
     let ccx_runnable = ccx_status
         .as_ref()
-        .is_some_and(SolverProbeStatus::is_runnable);
+        .is_some_and(SolverProbeStatus::is_verified_execution)
+        && ccx_exec.is_none_or(CalculixExecutionProbeReport::is_execution_verified);
     let has_asm = assembly_ctx.is_some_and(|(a, _)| !a.components.is_empty());
 
-    // Honest 4-tier CalculiX solver probe banner (NEVER green for LocatedNotRunnable or unverified!)
+    // Honest 4-tier CalculiX solver probe banner (NEVER green or runnable from banner-only fake ccx!)
     let (ban_bg, ban_stroke, ban_col, ban_txt, ban_detail) = if verifying_minimal {
         (
             Color32::from_rgb(236, 243, 254),
@@ -1566,6 +1783,32 @@ fn draw_calculix_solver_tab(
             CAD_BLUE,
             "CalculiX (ccx): Minimaler Solve-Test laeuft im Hintergrund...".to_string(),
             None,
+        )
+    } else if let Some(exec_rep) =
+        ccx_exec.filter(|r| r.tier == CalculixProbeTier::ExecutionProbeFailed)
+    {
+        let reason = exec_rep
+            .diagnostics
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Minimal-Solve-Ausfuehrung fehlgeschlagen".into());
+        (
+            Color32::from_rgb(254, 240, 240),
+            HAINBUCH_RED,
+            HAINBUCH_RED,
+            format!(
+                "CalculiX (ccx): ExecutionProbeFailed - Ausfuehrung NICHT verifiziert ({})",
+                exec_rep
+                    .binary_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".into())
+            ),
+            Some(format!(
+                "Banner kompatibel: {} | Ausfuehrung verifiziert: false | Ursache: {}",
+                exec_rep.version_banner_compatible,
+                sanitize_ui_text(&reason)
+            )),
         )
     } else {
         match ccx_status.as_ref() {
@@ -1603,10 +1846,13 @@ fn draw_calculix_solver_tab(
                 CAD_BLUE,
                 CAD_BLUE,
                 format!(
-                    "CalculiX (ccx): Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Solve verifiziert",
+                    "CalculiX (ccx): Lauffaehig & versionskompatibel (Version {}) - noch kein Minimal-Solve verifiziert (Live-Solve gesperrt)",
                     sanitize_ui_text(version_string)
                 ),
-                Some(format!("Pfad: {}", path.display())),
+                Some(format!(
+                    "Pfad: {} | Version-Banner allein genuegt NICHT fuer Ausfuehrungsfreigabe",
+                    path.display()
+                )),
             ),
             Some(SolverProbeStatus::VerifiedMinimalExecution {
                 path,
@@ -1622,7 +1868,10 @@ fn draw_calculix_solver_tab(
                     sanitize_ui_text(version_string),
                     minimal_check_ms
                 ),
-                Some(format!("Pfad: {}", path.display())),
+                Some(format!(
+                    "Pfad: {} | Ausfuehrung verifiziert (VerifiedMinimalExecution)",
+                    path.display()
+                )),
             ),
         }
     };
@@ -1638,8 +1887,37 @@ fn draw_calculix_solver_tab(
                     if let Some(detail) = ban_detail {
                         ui.label(RichText::new(detail).small().color(CAD_NAVY));
                     }
+                    if let Some(exec_rep) = state.ccx_exec_probe_report.as_ref() {
+                        ui.label(
+                            RichText::new(format!(
+                                "CCX-Probe-Tier: {:?} | Banner: {} | Ausfuehrung verifiziert: {} | Live-Solve: {}",
+                                exec_rep.tier,
+                                exec_rep.version_banner_compatible,
+                                exec_rep.execution_verified,
+                                exec_rep.is_runnable()
+                            ))
+                            .small()
+                            .color(if exec_rep.is_execution_verified() {
+                                CAD_GREEN
+                            } else {
+                                HAINBUCH_RED
+                            }),
+                        );
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !probe_busy,
+                            egui::Button::new("CCX-Ausfuehrung neu pruefen").small(),
+                        )
+                        .clicked()
+                    {
+                        state.refresh_ccx_verified_async();
+                        *status_toast =
+                            "CalculiX (ccx) Ausfuehrungs-Verifizierung (Refresh) gestartet..."
+                                .into();
+                    }
                     if ui
                         .add_enabled(!probe_busy, egui::Button::new("Solver neu pruefen").small())
                         .clicked()
@@ -1781,6 +2059,14 @@ fn draw_calculix_solver_tab(
                     if ui.add_enabled(can_run, solve_btn).clicked() {
                         run_live_calculix_solve(state, doc, assembly_ctx, status_toast);
                     }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Live-Solve gesperrt bis CalculiX-Minimal-Solve verifiziert ist.",
+                        )
+                        .small()
+                        .color(CAD_MUTED),
+                    );
                 }
             });
         });

@@ -12,16 +12,22 @@ use hainbuch_core::evidence::{ContentHash, EngineeringEvidenceGraph, ReleaseDeci
 #[cfg(test)]
 use hainbuch_core::fem::probe_gmsh_binary_at;
 use hainbuch_core::fem::{
-    compute_fem_bc_provenance_fingerprint_v2, probe_gmsh_solver, refresh_gmsh_probe,
+    compute_fem_bc_provenance_fingerprint_v2, evaluate_combined_modal_campbell_verdict,
+    probe_gmsh_solver, refresh_gmsh_probe, validate_fem_grid_resolution, validate_modal_num_modes,
     verify_gmsh_minimal_mesh, AdaptiveConvergenceReport, BoundaryReference, BoundarySide,
-    ConvergenceVerdict, FemConfig, FemMesherKind, FemModelBindingContext, FemResult, FemStatus,
-    MeshConvergenceReport, ModalAnalysisResult, SolverProbeReport, SolverProbeStatus,
+    ConvergenceVerdict, FemConfig, FemMesherKind, FemModelBindingContext,
+    FemPhysicalValidityVerdict, FemResult, FemStatus, MeshConvergenceReport, ModalAnalysisResult,
+    ModalConvergenceStatus, ModalModelKind, SolverProbeReport, SolverProbeStatus,
+    FEM_GRID_RESOLUTION_MAX, FEM_GRID_RESOLUTION_MIN, MODAL_NUM_MODES_DEFAULT, MODAL_NUM_MODES_MAX,
+    MODAL_NUM_MODES_MIN,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
     ThermoMechanicalResult,
 };
+use hainbuch_core::rotordynamics::CampbellReport;
 use hainbuch_core::tnp::TnpRegistry;
+use hainbuch_core::verify::OverallEngineeringVerdict;
 use hainbuch_core::{MaterialKind, PartDocument};
 use hainbuch_kernel::RenderMesh;
 use serde::Serialize;
@@ -360,6 +366,8 @@ pub struct FemWorkspaceState {
     pub tangent_modulus_ratio: f64,
     pub num_load_steps: usize,
     pub buckling_modes: usize,
+    pub modal_num_modes: usize,
+    pub last_validation_error: Option<String>,
     pub selected_modal_mode: usize,
     pub show_modal_in_3d: bool,
     pub show_3d_heatmap: bool,
@@ -399,6 +407,8 @@ impl Default for FemWorkspaceState {
             tangent_modulus_ratio: 0.05,
             num_load_steps: 6,
             buckling_modes: 3,
+            modal_num_modes: MODAL_NUM_MODES_DEFAULT,
+            last_validation_error: None,
             selected_modal_mode: 0,
             show_modal_in_3d: false,
             show_3d_heatmap: false,
@@ -909,6 +919,7 @@ impl FemWorkspaceState {
         self.freshness = FemFreshnessStatus::None;
         self.last_job_cancelled = false;
         self.last_discarded_stale_job_notice = None;
+        self.last_validation_error = None;
         self.modal_mesh_revision = None;
         self.fem_conv = None;
         self.adaptive_conv = None;
@@ -924,6 +935,44 @@ impl FemWorkspaceState {
         self.cached_vertex_stress = None;
         self.cached_overlay_max = 1.0;
         self.overlay_revision = self.overlay_revision.wrapping_add(1);
+    }
+
+    /// Strictly validates FEM grid resolution, finite loads, and boundary selection without
+    /// silent clamping or fallback.
+    pub fn validate_fem_inputs(&self, require_distinct_load_bc: bool) -> Result<(), String> {
+        let _ = validate_fem_grid_resolution(self.fem_cfg.grid_resolution)?;
+        if !self.fem_cfg.force_n.iter().all(|v| v.is_finite()) {
+            return Err("Ungueltige FEM-Last: Kraftkomponenten muessen endlich sein.".into());
+        }
+        if self.fem_cfg.fixed_face_ids.contains(&0) || self.fem_cfg.load_face_ids.contains(&0) {
+            return Err(
+                "Ungueltige B-Rep Randbedingung: Face-ID 0 ist ungueltig (1-basierte Face-IDs erforderlich)."
+                    .into(),
+            );
+        }
+        let no_explicit_faces = self.fem_cfg.fixed_face_ids.is_empty()
+            && self.fem_cfg.fixed_refs.is_empty()
+            && self.fem_cfg.load_face_ids.is_empty()
+            && self.fem_cfg.load_refs.is_empty();
+        if require_distinct_load_bc
+            && no_explicit_faces
+            && self.fem_cfg.fixed_side == self.fem_cfg.load_side
+        {
+            return Err(format!(
+                "Ungueltige Randbedingung: Lagerseite ({:?}) und Lastseite ({:?}) duerfen ohne getrennte B-Rep-Flaechen nicht identisch sein.",
+                self.fem_cfg.fixed_side, self.fem_cfg.load_side
+            ));
+        }
+        Ok(())
+    }
+
+    /// Strictly validates 3D Modal FEM grid resolution and requested eigenmode count (`1..=6`).
+    pub fn validate_modal_inputs(&self) -> Result<usize, String> {
+        let _ = validate_fem_grid_resolution(self.fem_cfg.grid_resolution)?;
+        if self.fem_cfg.fixed_face_ids.contains(&0) {
+            return Err("Ungueltige B-Rep Lager-Randbedingung: Face-ID 0 ist ungueltig.".into());
+        }
+        validate_modal_num_modes(self.modal_num_modes)
     }
 
     pub fn select_modal_mode_overlay(&mut self, idx: usize) {
@@ -978,6 +1027,7 @@ pub fn ui_fem(
     live_binding: Option<&FemModelBindingContext>,
     evidence_graph: Option<&EngineeringEvidenceGraph>,
     release_decision: Option<&ReleaseDecision>,
+    campbell_report: Option<&CampbellReport>,
     selection: &SelectionEngine,
     worker_busy: bool,
     worker_label: Option<&str>,
@@ -1251,10 +1301,21 @@ pub fn ui_fem(
             });
         ui.separator();
         ui.label("Netzfeinheit:");
-        ui.add(egui::Slider::new(
-            &mut state.fem_cfg.grid_resolution,
-            4..=18,
+        ui.add(
+            egui::Slider::new(
+                &mut state.fem_cfg.grid_resolution,
+                FEM_GRID_RESOLUTION_MIN..=FEM_GRID_RESOLUTION_MAX,
+            )
+            .clamping(egui::SliderClamping::Never),
+        )
+        .on_hover_text(format!(
+            "Strikter Bereich: {FEM_GRID_RESOLUTION_MIN}..={FEM_GRID_RESOLUTION_MAX} (ungueltige Werte werden ohne stilles Klemmen abgewiesen)"
         ));
+        ui.label("Modal-Moden:");
+        ui.add(egui::DragValue::new(&mut state.modal_num_modes).speed(1.0))
+            .on_hover_text(format!(
+                "Strikter Bereich: {MODAL_NUM_MODES_MIN}..={MODAL_NUM_MODES_MAX} Moden"
+            ));
         ui.label("Lager:");
         egui::ComboBox::from_id_salt("fem_fix_v3")
             .selected_text(format!("{:?}", state.fem_cfg.fixed_side))
@@ -1405,6 +1466,38 @@ pub fn ui_fem(
         mesh_revision,
     );
 
+    let require_distinct_bc = matches!(
+        state.physics_mode,
+        FemPhysicsMode::Static
+            | FemPhysicsMode::Elastoplastic
+            | FemPhysicsMode::Nlgeom
+            | FemPhysicsMode::Buckling
+    );
+    let live_fem_input_err = state.validate_fem_inputs(require_distinct_bc).err();
+    let live_modal_input_err = state.validate_modal_inputs().err();
+    if let Some(err) = live_fem_input_err
+        .as_deref()
+        .or(live_modal_input_err.as_deref())
+        .or(state.last_validation_error.as_deref())
+    {
+        Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(format!(
+                        "UNGUELTIGE FEM/MODAL-EINGABE (Start blockiert): {}",
+                        sanitize_ui_text(err)
+                    ))
+                    .small()
+                    .strong(),
+                );
+            });
+    }
+
     ui.horizontal_wrapped(|ui| {
         let primary_label = match state.physics_mode {
             FemPhysicsMode::Static => t("Statik-FEM starten", "Run Static FEM"),
@@ -1420,7 +1513,7 @@ pub fn ui_fem(
         };
         if ui
             .add_enabled(
-                has_solid && !worker_busy,
+                has_solid && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new(RichText::new(primary_label).strong()),
             )
             .clicked()
@@ -1443,7 +1536,7 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy,
+                has_solid && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new("3-Stufen Netzkonvergenz (6 / 9 / 12)"),
             )
             .clicked()
@@ -1452,7 +1545,7 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy,
+                has_solid && !worker_busy && live_fem_input_err.is_none(),
                 egui::Button::new("Adaptive Konvergenz (Auto)"),
             )
             .on_hover_text(
@@ -1464,14 +1557,14 @@ pub fn ui_fem(
         }
         if ui
             .add_enabled(
-                has_solid && !worker_busy,
+                has_solid && !worker_busy && live_modal_input_err.is_none(),
                 egui::Button::new(
-                    RichText::new("Modalanalyse (4 Moden)")
+                    RichText::new(format!("Modalanalyse ({} Moden)", state.modal_num_modes))
                         .strong()
                         .color(CAD_BLUE),
                 ),
             )
-            .on_hover_text("Berechnet die 4 niedrigsten Eigenfrequenzen (Hz) und Schwingungsformen")
+            .on_hover_text("Berechnet die niedrigsten Eigenfrequenzen (Hz) und Schwingungsformen")
             .clicked()
         {
             action = FemAction::RunModal;
@@ -1550,17 +1643,41 @@ pub fn ui_fem(
             brep_solid_sha256,
             bc_and_mesh_config_sha256,
         } => {
+            let (ban_bg, ban_col, ban_title) = match state.fem_out.as_ref() {
+                Some(r)
+                    if r.status == FemStatus::Valid
+                        && r.overall_verdict == OverallEngineeringVerdict::Pass
+                        && r.safety_release_allowed =>
+                {
+                    (
+                        Color32::from_rgb(235, 249, 240),
+                        CAD_GREEN,
+                        "AKTUELL & VERIFIZIERT (Schema v3 Pre-Solve modellgebunden) - PHYSIKALISCH GUELTIG (PASS)",
+                    )
+                }
+                Some(r)
+                    if r.status == FemStatus::Valid
+                        && r.overall_verdict == OverallEngineeringVerdict::NotVerified =>
+                {
+                    (
+                        Color32::from_rgb(255, 248, 232),
+                        CAD_AMBER,
+                        "MODELLBINDUNG AKTUELL & VERIFIZIERT (Schema v3) - PHYSIKALISCHE EIGNUNG: NOT_VERIFIED (safety_release_allowed=false)",
+                    )
+                }
+                _ => (
+                    Color32::from_rgb(254, 240, 240),
+                    HAINBUCH_RED,
+                    "MODELLBINDUNG AKTUELL - PHYSIKALISCH UNGUELTIG / FAIL (safety_release_allowed=false)",
+                ),
+            };
             Frame::NONE
-                .fill(Color32::from_rgb(235, 249, 240))
-                .stroke(Stroke::new(1.2_f32, CAD_GREEN))
+                .fill(ban_bg)
+                .stroke(Stroke::new(1.3_f32, ban_col))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.colored_label(
-                        CAD_GREEN,
-                        RichText::new("AKTUELL & VERIFIZIERT (Schema v3 Pre-Solve modellgebunden)")
-                            .strong(),
-                    );
+                    ui.colored_label(ban_col, RichText::new(ban_title).strong());
                     ui.label(
                         RichText::new(format!(
                             "Modell: {} | B-Rep: {} | BC/Netz: {}",
@@ -1593,6 +1710,109 @@ pub fn ui_fem(
             let unit = active_unit_system();
             let displayed_cfg = state.solved_cfg.as_ref().unwrap_or(&state.fem_cfg);
             let mass_kg = mass_grams / 1000.0;
+
+            // Strict visual separation: Numerical solver completion vs Physical engineering usability!
+            let (ov_bg, ov_col, ov_lbl) = match r.overall_verdict {
+                OverallEngineeringVerdict::Pass if is_current && r.safety_release_allowed => (
+                    Color32::from_rgb(235, 249, 240),
+                    CAD_GREEN,
+                    "STATIK-FEM GESAMT-VERDICT: PASS (safety_release_allowed=true)",
+                ),
+                OverallEngineeringVerdict::Fail => (
+                    Color32::from_rgb(254, 240, 240),
+                    HAINBUCH_RED,
+                    "STATIK-FEM GESAMT-VERDICT: FAIL (safety_release_allowed=false)",
+                ),
+                OverallEngineeringVerdict::ReleaseBlocked => (
+                    Color32::from_rgb(254, 240, 240),
+                    HAINBUCH_RED,
+                    "STATIK-FEM GESAMT-VERDICT: RELEASE_BLOCKED (safety_release_allowed=false)",
+                ),
+                _ => (
+                    Color32::from_rgb(255, 248, 232),
+                    CAD_AMBER,
+                    "STATIK-FEM GESAMT-VERDICT: NOT_VERIFIED (safety_release_allowed=false)",
+                ),
+            };
+            let (pv_col, pv_lbl) = match r.physical_validity.verdict {
+                FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => (
+                    if is_current && r.safety_release_allowed {
+                        CAD_GREEN
+                    } else {
+                        CAD_AMBER
+                    },
+                    "VALID_SMALL_STRAIN_WITHIN_YIELD",
+                ),
+                FemPhysicalValidityVerdict::FailYieldExceeded => (
+                    HAINBUCH_RED,
+                    "FAIL_YIELD_EXCEEDED (Streckgrenze ueberschritten, SF < 1.0)",
+                ),
+                FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory => (
+                    HAINBUCH_RED,
+                    "FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY (lineare Theorie ungueltig!)",
+                ),
+                FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh => (
+                    CAD_AMBER,
+                    "NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH (grobes / unkonvergiertes Netz)",
+                ),
+                FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => {
+                    (CAD_AMBER, "NOT_VERIFIED_MISSING_ASSUMPTIONS")
+                }
+                FemPhysicalValidityVerdict::NumericalFailure => (HAINBUCH_RED, "NUMERICAL_FAILURE"),
+            };
+            Frame::NONE
+                .fill(ov_bg)
+                .stroke(Stroke::new(1.3_f32, ov_col))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(ov_col, RichText::new(ov_lbl).strong());
+                    ui.colored_label(
+                        if r.numerical_solve_converged {
+                            CAD_BLUE
+                        } else {
+                            HAINBUCH_RED
+                        },
+                        RichText::new(format!(
+                            "Numerische Solver-Konvergenz (getrennt von Eignung): {} | safety_release_allowed={}",
+                            if r.numerical_solve_converged {
+                                "KONVERGIERT (rein numerisch, KEIN physikalischer Eignungsnachweis)"
+                            } else {
+                                "NICHT KONVERGIERT"
+                            },
+                            r.safety_release_allowed
+                        ))
+                        .small(),
+                    );
+                    ui.colored_label(
+                        pv_col,
+                        RichText::new(format!("Physikalische Eignung: {pv_lbl}"))
+                            .small()
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Verformungsverhaeltnis: u_max/L_char={:.4} | u_max/min_span={:.4} (Kleinverformungs-Limit: {:.3})",
+                            r.physical_validity.max_displacement_to_char_len_ratio,
+                            r.physical_validity.max_displacement_to_min_span_ratio,
+                            r.physical_validity.small_deformation_ratio_limit
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+                    for reason in &r.physical_validity.reasons {
+                        ui.colored_label(
+                            if r.overall_verdict == OverallEngineeringVerdict::Fail {
+                                HAINBUCH_RED
+                            } else {
+                                CAD_AMBER
+                            },
+                            RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
+                        );
+                    }
+                });
+            ui.add_space(4.0);
+
             egui::Grid::new("fem_res_grid_v3")
                 .striped(true)
                 .show(ui, |ui| {
@@ -1627,7 +1847,14 @@ pub fn ui_fem(
                     ));
                     ui.end_row();
                     ui.strong("Min. Sicherheitsfaktor:");
-                    let col = if !is_current {
+                    let col = if r.overall_verdict == OverallEngineeringVerdict::Fail
+                        || r.min_safety_factor < 1.0
+                    {
+                        HAINBUCH_RED
+                    } else if !is_current
+                        || !r.safety_release_allowed
+                        || r.overall_verdict != OverallEngineeringVerdict::Pass
+                    {
                         CAD_AMBER
                     } else if r.min_safety_factor >= 2.0 {
                         CAD_GREEN
@@ -1876,9 +2103,125 @@ pub fn ui_fem(
         ui.add_space(8.0);
         ui.separator();
         ui.strong(
-            RichText::new("Modalanalyse - Eigenfrequenzen (K * u = omega² * M * u)")
+            RichText::new("Modalanalyse - Eigenfrequenzen (K * u = omega^2 * M * u)")
                 .color(CAD_BLUE),
         );
+        let combined = evaluate_combined_modal_campbell_verdict(mres, campbell_report);
+        let (comb_bg, comb_col, comb_lbl) = match combined.overall_verdict {
+            OverallEngineeringVerdict::Pass
+                if combined.overall_passed && combined.operational_release_allowed =>
+            {
+                (
+                    Color32::from_rgb(235, 249, 240),
+                    CAD_GREEN,
+                    "MODAL/CAMPBELL GESAMT-VERDICT: PASS (operational_release_allowed=true)",
+                )
+            }
+            OverallEngineeringVerdict::Fail => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                "MODAL/CAMPBELL GESAMT-VERDICT: FAIL (operational_release_allowed=false)",
+            ),
+            OverallEngineeringVerdict::ReleaseBlocked => (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                "MODAL/CAMPBELL GESAMT-VERDICT: RELEASE_BLOCKED (operational_release_allowed=false)",
+            ),
+            _ => (
+                Color32::from_rgb(255, 248, 232),
+                CAD_AMBER,
+                "MODAL/CAMPBELL GESAMT-VERDICT: NOT_VERIFIED (operational_release_allowed=false)",
+            ),
+        };
+        Frame::NONE
+            .fill(comb_bg)
+            .stroke(Stroke::new(1.3_f32, comb_col))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.colored_label(comb_col, RichText::new(comb_lbl).strong());
+                let modal_kind_str = match mres.model_provenance.model_kind {
+                    ModalModelKind::Continuum3DFea => "3DContinuumFea",
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Modal-Provenienz: {} ({:?}) | Lager: {} | not_equivalent_to_1d_campbell={} | release_bindable={}",
+                        modal_kind_str,
+                        mres.model_provenance.element_type,
+                        sanitize_ui_text(&mres.model_provenance.boundary_condition),
+                        mres.model_provenance.not_equivalent_to_1d_campbell,
+                        mres.release_bindable
+                    ))
+                    .small()
+                    .color(CAD_NAVY),
+                );
+                let (conv_col, conv_lbl) = match mres.convergence.status {
+                    ModalConvergenceStatus::SingleMeshUnverified => (
+                        CAD_AMBER,
+                        "SINGLE_MESH_UNVERIFIED (Netzkonvergenz NICHT verifiziert, release_bindable=false)",
+                    ),
+                    ModalConvergenceStatus::MultiMeshUnconverged => (
+                        HAINBUCH_RED,
+                        "MULTI_MESH_UNCONVERGED (nicht konvergiert, release_bindable=false)",
+                    ),
+                    ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => (
+                        if mres.release_bindable {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        },
+                        "MULTI_MESH_CONVERGED_WITH_MODE_TRACKING",
+                    ),
+                };
+                ui.colored_label(
+                    conv_col,
+                    RichText::new(format!(
+                        "Modal-Konvergenz: {conv_lbl} | {}",
+                        sanitize_ui_text(&mres.convergence.summary)
+                    ))
+                    .small()
+                    .strong(),
+                );
+                if let Some(ref cprov) = combined.campbell_provenance {
+                    ui.label(
+                        RichText::new(format!(
+                            "Campbell-Provenienz: {:?} | not_equivalent_to_3d_continuum_modal={} | campbell_operational_release_allowed={}",
+                            cprov.model_kind,
+                            cprov.not_equivalent_to_3d_continuum_modal,
+                            combined.campbell_operational_release_allowed.unwrap_or(false)
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+                }
+                if let Some(ref disc) = combined.frequency_discrepancy {
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new(format!(
+                            "FREQUENZ-DISKREPANZ (models_are_not_equivalent={}): 3D-Modal f1={:.2} Hz vs. 1D-Campbell f1={:.2} Hz (Faktor {:.2}x) | {}",
+                            disc.models_are_not_equivalent,
+                            disc.modal_3d_first_mode_hz,
+                            disc.campbell_1d_static_mode1_hz,
+                            disc.frequency_ratio_modal_over_campbell,
+                            sanitize_ui_text(&disc.diagnostic_warning)
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                }
+                for reason in &combined.blocking_reasons {
+                    ui.colored_label(
+                        if combined.overall_verdict == OverallEngineeringVerdict::Fail {
+                            HAINBUCH_RED
+                        } else {
+                            CAD_AMBER
+                        },
+                        RichText::new(format!("- {}", sanitize_ui_text(reason))).small(),
+                    );
+                }
+            });
+        ui.add_space(4.0);
+
         if mres.status != FemStatus::Valid {
             ui.colored_label(
                 HAINBUCH_RED,
@@ -1891,12 +2234,23 @@ pub fn ui_fem(
         } else {
             ui.label(
                 RichText::new(format!(
-                    "Vernetzer: {} | {} Elemente, {} Knoten ({:.1} ms)",
-                    mres.mesher_used, mres.num_elements, mres.num_nodes, mres.elapsed_ms
+                    "Vernetzer: {} | {} Elemente, {} Knoten ({:.1} ms) | Numerik-Eigenloeser konvergiert: {}",
+                    mres.mesher_used,
+                    mres.num_elements,
+                    mres.num_nodes,
+                    mres.elapsed_ms,
+                    mres.numerical_eigen_converged
                 ))
                 .small(),
             );
             let mut pick_mode: Option<usize> = None;
+            let freq_col = if combined.overall_verdict == OverallEngineeringVerdict::Fail {
+                HAINBUCH_RED
+            } else if mres.release_bindable && combined.overall_passed {
+                CAD_GREEN
+            } else {
+                CAD_AMBER
+            };
             egui::Grid::new("fem_modal_grid_v42")
                 .striped(true)
                 .show(ui, |ui| {
@@ -1907,7 +2261,7 @@ pub fn ui_fem(
                     ui.end_row();
                     for (idx, m) in mres.modes.iter().enumerate() {
                         ui.label(format!("Mode {}", m.mode_index));
-                        ui.colored_label(CAD_GREEN, format!("{:.2} Hz", m.frequency_hz));
+                        ui.colored_label(freq_col, format!("{:.2} Hz", m.frequency_hz));
                         ui.label(format!("{:.1} rad/s", m.omega_rad_s));
                         let active = state.show_modal_in_3d && state.selected_modal_mode == idx;
                         if ui.selectable_label(active, "3D-Amplitude zeigen").clicked() {
@@ -2285,8 +2639,8 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let act = ui_fem(
-                    &mut state, ui, &doc, true, 0.0, &mesh, 0, &tnp, None, None, None, &sel, false,
-                    None, 0.0, &mut toast,
+                    &mut state, ui, &doc, true, 0.0, &mesh, 0, &tnp, None, None, None, None, &sel,
+                    false, None, 0.0, &mut toast,
                 );
                 assert_eq!(act, FemAction::None);
             });

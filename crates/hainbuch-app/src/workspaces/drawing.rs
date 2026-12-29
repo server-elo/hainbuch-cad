@@ -18,6 +18,9 @@ use hainbuch_core::drawing::{
 };
 use hainbuch_core::metrology::{BrepMetrologyReport, MetrologyStatus};
 use hainbuch_core::tnp::TnpRegistry;
+use hainbuch_core::verify::{
+    EngineeringVerificationReport, OverallEngineeringVerdict, PmiVerificationScope,
+};
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 
@@ -27,6 +30,7 @@ pub enum DrawingUiAction {
     None,
     TriggerAsyncHlr,
     CancelAsyncWorker,
+    RunEngineeringVerification,
     Export {
         format: DrawingExportFormat,
         policy: DrawingExportPolicy,
@@ -107,6 +111,10 @@ pub struct DrawingWorkspaceState {
     /// Strictly drawing-only GD&T annotations (separate from persistent `PartDocument::pmi_gdt`,
     /// merged into `drawing_cfg.gdt_callouts` with zero double-counting via `stable_pmi_id()`).
     pub drawing_only_gdt: Vec<GdtCallout>,
+    /// PMI verification scope controlling DrawingOnly GD&T gate (`ModelAndDrawingAnnotations` default).
+    pub pmi_verification_scope: PmiVerificationScope,
+    /// Latest engineering verification report with Addendum #522 `apply_drawing_only_gdt_gate` applied.
+    pub engineering_verify_report: Option<EngineeringVerificationReport>,
 }
 
 impl Default for DrawingWorkspaceState {
@@ -144,6 +152,8 @@ impl Default for DrawingWorkspaceState {
             last_discarded_stale_job_notice: None,
             drawing_only_datums: Vec::new(),
             drawing_only_gdt: Vec::new(),
+            pmi_verification_scope: PmiVerificationScope::default(),
+            engineering_verify_report: None,
         }
     }
 }
@@ -1015,7 +1025,7 @@ pub fn ui_drawing(
             }
             cfg_mutated = true;
         }
-        let pmi_part = state
+        let pmi_part_row3 = state
             .drawing_out
             .as_ref()
             .filter(|_| !cfg_mutated)
@@ -1024,11 +1034,11 @@ pub fn ui_drawing(
         ui.label(
             RichText::new(format!(
                 "Modell-PMI: {} GD&T / {} Bezuege | Drawing-Only: {} GD&T / {} Bezuege | Gesamt (dedupliziert): {} GD&T | {} manuelle Masse",
-                pmi_part.model_pmi_gdt_count,
-                pmi_part.model_pmi_datum_ids.len(),
-                pmi_part.drawing_only_gdt_count,
-                pmi_part.drawing_only_datum_ids.len(),
-                pmi_part.deduplicated_total_gdt_count,
+                pmi_part_row3.model_pmi_gdt_count,
+                pmi_part_row3.model_pmi_datum_ids.len(),
+                pmi_part_row3.drawing_only_gdt_count,
+                pmi_part_row3.drawing_only_datum_ids.len(),
+                pmi_part_row3.deduplicated_total_gdt_count,
                 state.drawing_cfg.manual_dimensions.len()
             ))
             .small()
@@ -1036,32 +1046,176 @@ pub fn ui_drawing(
         );
     });
 
-    // Row 3A: Live GD&T Soll-Ist Audit Status strip (explicit NOT_VERIFIED on 0 checks / missing bindings)
+    let pmi_part = state
+        .drawing_out
+        .as_ref()
+        .filter(|_| !cfg_mutated)
+        .map(|d| d.pmi_partition.clone())
+        .unwrap_or_else(|| partition_model_vs_drawing_pmi(doc, &state.drawing_cfg));
+
+    // Row 3A: Live GD&T Soll-Ist Audit Status strip + Addendum #522 DrawingOnly PMI Scope Gate
+    // (NEVER displays green / drawing_release_allowed=true when unverified DrawingOnly GD&T > 0!)
+    let mut scope_changed = false;
     ui.horizontal_wrapped(|ui| {
+        let do_cnt = pmi_part.drawing_only_gdt_count;
+        let model_cnt = pmi_part.model_pmi_gdt_count;
+        let total_mfg_cnt = model_cnt.saturating_add(do_cnt);
         if let Some(met) = metrology_report {
-            let (badge, col) = match met.overall_status {
-                MetrologyStatus::Pass => ("GD&T-Pruefung: PASS", CAD_GREEN),
-                MetrologyStatus::Fail => ("GD&T-Pruefung: FAIL", HAINBUCH_RED),
-                MetrologyStatus::NotVerified => ("GD&T-Pruefung: NOT_VERIFIED", CAD_AMBER),
+            let (badge, col, release_ok) = match met.overall_status {
+                MetrologyStatus::Fail => ("GD&T-Pruefung: FAIL", HAINBUCH_RED, false),
+                MetrologyStatus::NotVerified => ("GD&T-Pruefung: NOT_VERIFIED", CAD_AMBER, false),
+                MetrologyStatus::Pass if do_cnt > 0 => match state.pmi_verification_scope {
+                    PmiVerificationScope::ModelAndDrawingAnnotations => (
+                        "GD&T-Pruefung: NOT_VERIFIED (DrawingOnly ungeprueft)",
+                        CAD_AMBER,
+                        false,
+                    ),
+                    PmiVerificationScope::ModelPmiOnlyConcept => (
+                        "GD&T-Pruefung: KONZEPT (ModelPmiOnlyConcept - Zeichnungsfreigabe BLOCKIERT)",
+                        CAD_AMBER,
+                        false,
+                    ),
+                },
+                MetrologyStatus::Pass => ("GD&T-Pruefung: PASS", CAD_GREEN, true),
             };
             ui.colored_label(col, RichText::new(badge).small().strong());
             ui.label(
                 RichText::new(format!(
-                    "Soll-Ist (Modell-PMI): {}",
-                    sanitize_ui_text(&met.soll_ist_summary())
+                    "Soll-Ist (Modell-PMI): {} | Drawing-Only (ungeprueft): {} | Gesamt: {} | Zeichnungsfreigabe: {}",
+                    sanitize_ui_text(&met.soll_ist_summary()),
+                    do_cnt,
+                    total_mfg_cnt,
+                    if release_ok {
+                        "ERLAUBT"
+                    } else {
+                        "BLOCKIERT (drawing_release_allowed=false)"
+                    }
                 ))
                 .small()
-                .color(CAD_NAVY),
+                .color(if release_ok { CAD_NAVY } else { col }),
             );
         } else {
             ui.colored_label(
                 CAD_AMBER,
-                RichText::new("GD&T-Pruefung: NOT_VERIFIED (noch keine 3D-Metrologie ausgefuehrt)")
-                    .small()
-                    .strong(),
+                RichText::new(format!(
+                    "GD&T-Pruefung: NOT_VERIFIED (noch keine 3D-Metrologie ausgefuehrt | Modell-PMI: {model_cnt}, Drawing-Only: {do_cnt})"
+                ))
+                .small()
+                .strong(),
             );
         }
+        ui.separator();
+        ui.label(RichText::new("PMI-Scope:").small().strong());
+        if ui
+            .selectable_label(
+                state.pmi_verification_scope == PmiVerificationScope::ModelAndDrawingAnnotations,
+                "Modell + Zeichnung",
+            )
+            .clicked()
+            && state.pmi_verification_scope != PmiVerificationScope::ModelAndDrawingAnnotations
+        {
+            state.pmi_verification_scope = PmiVerificationScope::ModelAndDrawingAnnotations;
+            scope_changed = true;
+        }
+        if ui
+            .selectable_label(
+                state.pmi_verification_scope == PmiVerificationScope::ModelPmiOnlyConcept,
+                "Nur Modell-PMI (Konzept)",
+            )
+            .clicked()
+            && state.pmi_verification_scope != PmiVerificationScope::ModelPmiOnlyConcept
+        {
+            state.pmi_verification_scope = PmiVerificationScope::ModelPmiOnlyConcept;
+            scope_changed = true;
+        }
+        if ui
+            .add_enabled(
+                solid.is_some() && !geometry_stale,
+                egui::Button::new("PMI-Freigabe pruefen").small(),
+            )
+            .clicked()
+        {
+            outcome.action = DrawingUiAction::RunEngineeringVerification;
+        }
     });
+
+    if let Some(ref mut ver_rep) = state.engineering_verify_report {
+        if scope_changed || cfg_mutated || outcome.pmi_mutated {
+            ver_rep.apply_drawing_only_gdt_gate(
+                pmi_part.drawing_only_gdt_count,
+                state.pmi_verification_scope,
+                true,
+            );
+        }
+        let release_ok = ver_rep.overall_verdict.is_pass()
+            && ver_rep.drawing_release_allowed
+            && ver_rep.unverified_drawing_only_gdt_count == 0;
+        let (v_bg, v_col, v_title) = if release_ok {
+            (
+                Color32::from_rgb(235, 249, 240),
+                CAD_GREEN,
+                "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
+            )
+        } else if matches!(
+            ver_rep.overall_verdict,
+            OverallEngineeringVerdict::Fail | OverallEngineeringVerdict::ReleaseBlocked
+        ) {
+            (
+                Color32::from_rgb(254, 240, 240),
+                HAINBUCH_RED,
+                "ENGINEERING-VERIFIKATION: FAIL | drawing_release_allowed=false",
+            )
+        } else if ver_rep.pmi_verification_scope == PmiVerificationScope::ModelPmiOnlyConcept
+            && ver_rep.unverified_drawing_only_gdt_count > 0
+        {
+            (
+                Color32::from_rgb(255, 248, 232),
+                CAD_AMBER,
+                "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT (drawing_release_allowed=false)",
+            )
+        } else {
+            (
+                Color32::from_rgb(255, 248, 232),
+                CAD_AMBER,
+                "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false",
+            )
+        };
+        let model_eval = ver_rep
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.evaluated_gdt_count);
+        let model_ann = ver_rep
+            .gdt_metrology
+            .as_ref()
+            .map_or(0, |g| g.annotated_model_pmi_count);
+        egui::Frame::NONE
+            .fill(v_bg)
+            .stroke(Stroke::new(1.2_f32, v_col))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.colored_label(v_col, RichText::new(v_title).small().strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Verdict: {:?} | Modell-PMI: {model_eval}/{model_ann} | Drawing-Only: {} (ungeprueft: {}) | Fertigungs-GD&T gesamt: {} | Scope: {:?} | drawing_release_allowed={}",
+                        ver_rep.overall_verdict,
+                        ver_rep.drawing_only_gdt_count,
+                        ver_rep.unverified_drawing_only_gdt_count,
+                        ver_rep.total_manufacturing_gdt_count,
+                        ver_rep.pmi_verification_scope,
+                        ver_rep.drawing_release_allowed
+                    ))
+                    .small()
+                    .color(CAD_NAVY),
+                );
+                for hint in ver_rep.remediation_hints.iter().take(2) {
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new(format!("- {}", sanitize_ui_text(hint))).small(),
+                    );
+                }
+            });
+    }
 
     // Row 3b: ISO 2553 Welds, 3D-Associative Dimensions, Offset Section & Broken View
     ui.horizontal_wrapped(|ui| {

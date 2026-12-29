@@ -1686,6 +1686,33 @@ pub const TOLERANCE_SPEC_UNIT_INVALID_CODE: &str = "TOLERANCE_SPEC_UNIT_INVALID"
 /// during scans, but distinct from CAD-bound PMI/ISO 286/assembly provenance).
 pub const TOLERANCE_SPEC_MANUAL_OVERRIDE_CODE: &str = "TOLERANCE_SPEC_MANUAL_OVERRIDE";
 
+/// Diagnostic code emitted when a claimed `face_id` is 0 or does not exist in live `build.mesh.faces`
+/// (e.g. `face_id = 999999` on a 25-face part).
+pub const TOLERANCE_TARGET_INVALID_FACE_ID_CODE: &str = "TOLERANCE_TARGET_INVALID_FACE_ID";
+
+/// Diagnostic code emitted when a claimed `tnp_face_key` is missing, deleted, ambiguously split,
+/// or resolves to a face absent from live `build.mesh.faces`.
+pub const TOLERANCE_TARGET_STALE_TNP_CODE: &str = "TOLERANCE_TARGET_STALE_TNP";
+
+/// Diagnostic code emitted when `tnp_face_key` resolves to a different live face ID than an
+/// explicitly supplied `face_id` or PMI entity face reference (renumbered face mismatch).
+pub const TOLERANCE_TARGET_FACE_MISMATCH_CODE: &str = "TOLERANCE_TARGET_FACE_MISMATCH";
+
+/// Diagnostic code emitted when a claimed `feature_id` does not exist or is suppressed in live
+/// `doc.features`.
+pub const TOLERANCE_TARGET_INVALID_FEATURE_ID_CODE: &str = "TOLERANCE_TARGET_INVALID_FEATURE_ID";
+
+/// Diagnostic code emitted when a claimed `pmi_gdt_index` or `pmi_dimension_entity_id` does not
+/// exist uniquely in live `doc.pmi_gdt` / `doc.pmi_dimensions` or has partial member loss.
+pub const TOLERANCE_TARGET_INVALID_PMI_REF_CODE: &str = "TOLERANCE_TARGET_INVALID_PMI_REF";
+
+/// Diagnostic code emitted when a target `part_id` does not match the active live `PartDocument`.
+pub const TOLERANCE_TARGET_PART_MISMATCH_CODE: &str = "TOLERANCE_TARGET_PART_MISMATCH";
+
+/// Diagnostic code emitted when a live B-Rep solid/mesh is unavailable so a CAD target binding
+/// cannot be verified against live geometry.
+pub const TOLERANCE_TARGET_NO_LIVE_MODEL_CODE: &str = "TOLERANCE_TARGET_NO_LIVE_MODEL";
+
 /// Stable, unambiguous CAD target binding for a manufacturing tolerance specification.
 /// Replaces fragile display-name substring heuristics across parts, assemblies, and optimizer runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1715,14 +1742,19 @@ pub struct ToleranceBindingTarget {
 }
 
 impl ToleranceBindingTarget {
-    /// Returns `true` ONLY when at least one concrete CAD geometry/PMI/assembly entity reference
-    /// is populated (never relying on display names alone).
+    /// Syntactic presence check ONLY: returns `true` when at least one non-zero CAD geometry/mate
+    /// reference is populated (never relying on display names alone).
+    ///
+    /// NOTE: This does NOT verify that the referenced face/TNP/feature/PMI actually exists in the
+    /// live B-Rep model! Authoritative live validation MUST call
+    /// [`validate_binding_target_against_live_model`].
     pub fn has_concrete_cad_target(&self) -> bool {
-        let has_geom =
-            self.face_id.is_some() || self.tnp_face_key.is_some() || self.feature_id.is_some();
+        let has_valid_face_id = self.face_id.is_some_and(|id| id > 0);
+        let has_valid_feature_id = self.feature_id.is_some_and(|id| id > 0);
+        let has_geom = has_valid_face_id || self.tnp_face_key.is_some() || has_valid_feature_id;
         let has_pmi_with_geom =
             (self.pmi_dimension_entity_id.is_some() || self.pmi_gdt_index.is_some()) && has_geom;
-        has_pmi_with_geom || self.assembly_mate_id.is_some() || has_geom
+        has_pmi_with_geom || self.assembly_mate_id.is_some_and(|id| id > 0) || has_geom
     }
 
     /// Deterministic human-readable target summary for diagnostics and audit trails.
@@ -1761,6 +1793,434 @@ impl ToleranceBindingTarget {
             parts.join(",")
         }
     }
+}
+
+/// Authoritative live-model validation status for a [`ToleranceBindingTarget`] verified against
+/// the rebuilt B-Rep faces, [`crate::tnp::TnpRegistry`], feature tree, and PMI tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToleranceTargetValidationStatus {
+    /// Target resolved unambiguously and verified against live B-Rep faces, TNP, features, and PMI.
+    BoundVerified,
+    /// Target lacks any concrete CAD entity reference.
+    Unbound,
+    /// Target `part_id` does not match the active live `PartDocument`.
+    PartMismatch,
+    /// Target `face_id` is 0 or does not exist in live `build.mesh.faces` (e.g. `999999` on 25-face part).
+    InvalidFaceId,
+    /// Target `tnp_face_key` is deleted/missing/ambiguously split in live `TnpRegistry` or resolves
+    /// to a face missing from live `build.mesh.faces`.
+    StaleOrUnresolvedTnp,
+    /// `tnp_face_key` resolved to a different live face ID than `face_id` or the referenced PMI entity.
+    RenumberedFaceMismatch,
+    /// Target `feature_id` does not exist or is suppressed in live `doc.features`.
+    InvalidFeatureId,
+    /// Target `pmi_gdt_index` or `pmi_dimension_entity_id` is missing, ambiguous, or has partial loss.
+    InvalidPmiReference,
+    /// Live B-Rep solid/mesh is unavailable so target binding cannot be verified.
+    NotVerifiedNoLiveModel,
+}
+
+impl ToleranceTargetValidationStatus {
+    /// Returns `true` ONLY when every supplied reference verified cleanly against the live model.
+    pub fn is_bound_verified(self) -> bool {
+        matches!(self, Self::BoundVerified)
+    }
+
+    /// Returns the standardized fail-closed diagnostic code for any non-verified status.
+    pub fn diagnostic_code(self) -> Option<&'static str> {
+        match self {
+            Self::BoundVerified => None,
+            Self::Unbound => Some(TOLERANCE_SPEC_UNBOUND_CODE),
+            Self::PartMismatch => Some(TOLERANCE_TARGET_PART_MISMATCH_CODE),
+            Self::InvalidFaceId => Some(TOLERANCE_TARGET_INVALID_FACE_ID_CODE),
+            Self::StaleOrUnresolvedTnp => Some(TOLERANCE_TARGET_STALE_TNP_CODE),
+            Self::RenumberedFaceMismatch => Some(TOLERANCE_TARGET_FACE_MISMATCH_CODE),
+            Self::InvalidFeatureId => Some(TOLERANCE_TARGET_INVALID_FEATURE_ID_CODE),
+            Self::InvalidPmiReference => Some(TOLERANCE_TARGET_INVALID_PMI_REF_CODE),
+            Self::NotVerifiedNoLiveModel => Some(TOLERANCE_TARGET_NO_LIVE_MODEL_CODE),
+        }
+    }
+}
+
+/// Detailed live-model verification report for a single [`ToleranceBindingTarget`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToleranceTargetBindingReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(default)]
+    pub spec_name: String,
+    pub status: ToleranceTargetValidationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_face_id: Option<u32>,
+    #[serde(default)]
+    pub live_face_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+    pub detail: String,
+}
+
+impl ToleranceTargetBindingReport {
+    pub fn is_bound_verified(&self) -> bool {
+        self.status.is_bound_verified()
+    }
+}
+
+/// Authoritatively validates a [`ToleranceBindingTarget`] against a live rebuilt [`PartDocument`],
+/// its live [`crate::eval::RebuildOutput`] (`mesh.faces`), and its live [`crate::tnp::TnpRegistry`].
+///
+/// Reuses C19B2 `TnpRegistry::resolve_face_with_policy(..., TnpResolutionPolicy::ExactOne)` fail-closed
+/// semantics (ZERO silent fallback on deleted/split TNP keys, ZERO acceptance of out-of-range
+/// `face_id` such as `999999` on a 25-face part, and strict verification of `feature_id`,
+/// `pmi_gdt_index`, and `pmi_dimension_entity_id`).
+pub fn validate_binding_target_against_live_model(
+    target: &ToleranceBindingTarget,
+    doc: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> ToleranceTargetBindingReport {
+    let reg = tnp_registry.unwrap_or(&build.tnp_registry);
+    let live_face_count = build.mesh.faces.len();
+    let live_has_face =
+        |fid: u32| -> bool { fid > 0 && build.mesh.faces.iter().any(|f| f.id == fid) };
+    let make_report = |status: ToleranceTargetValidationStatus,
+                       resolved_face_id: Option<u32>,
+                       detail: String| ToleranceTargetBindingReport {
+        spec_id: target.spec_id.clone(),
+        spec_name: String::new(),
+        status,
+        resolved_face_id,
+        live_face_count,
+        diagnostic_code: status.diagnostic_code().map(str::to_string),
+        detail,
+    };
+
+    if build.solid.is_none() || live_face_count == 0 {
+        return make_report(
+            ToleranceTargetValidationStatus::NotVerifiedNoLiveModel,
+            None,
+            format!(
+                "Kein lebender B-Rep-Festkoerper/Mesh fuer '{}' vorhanden (live_face_count={live_face_count}) — Ziel {} nicht verifizierbar.",
+                doc.name,
+                target.canonical_summary()
+            ),
+        );
+    }
+
+    if !target.has_concrete_cad_target() {
+        return make_report(
+            ToleranceTargetValidationStatus::Unbound,
+            None,
+            format!(
+                "Keine konkrete CAD-Zielreferenz (Face/TNP/Feature/Mate) vorhanden: {}.",
+                target.canonical_summary()
+            ),
+        );
+    }
+
+    if let Some(ref pid) = target.part_id {
+        let p_trim = pid.trim();
+        if !p_trim.is_empty() && p_trim != doc.name {
+            return make_report(
+                ToleranceTargetValidationStatus::PartMismatch,
+                None,
+                format!(
+                    "Ziel-Part '{p_trim}' stimmt nicht mit aktivem Bauteil '{}' ueberein.",
+                    doc.name
+                ),
+            );
+        }
+    }
+
+    let mut resolved_face_id: Option<u32> = None;
+
+    // 1. TNP face key takes strict priority (Cycle 19B2 ExactOne fail-closed law)
+    if let Some(ref tk) = target.tnp_face_key {
+        match reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne) {
+            crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                let tnp_fid = hits[0];
+                if !live_has_face(tnp_fid) {
+                    return make_report(
+                        ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                        None,
+                        format!(
+                            "TNP-Schluessel {tk} loest auf Flaeche F#{tnp_fid} auf, die im lebenden B-Rep ({live_face_count} Flaechen) nicht existiert."
+                        ),
+                    );
+                }
+                if let Some(req_fid) = target.face_id {
+                    if !live_has_face(req_fid) {
+                        return make_report(
+                            ToleranceTargetValidationStatus::InvalidFaceId,
+                            None,
+                            format!(
+                                "Angegebene face_id=#{req_fid} existiert nicht im lebenden B-Rep '{}' ({live_face_count} Flaechen; TNP {tk} -> F#{tnp_fid}).",
+                                doc.name
+                            ),
+                        );
+                    }
+                    if req_fid != tnp_fid {
+                        return make_report(
+                            ToleranceTargetValidationStatus::RenumberedFaceMismatch,
+                            None,
+                            format!(
+                                "Umnummerierte Flaechen-Diskrepanz: TNP {tk} loest auf F#{tnp_fid} auf, aber target.face_id=#{req_fid}."
+                            ),
+                        );
+                    }
+                }
+                resolved_face_id = Some(tnp_fid);
+            }
+            crate::tnp::TnpResolutionOutcome::AmbiguousSplit(hits) => {
+                return make_report(
+                    ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                    None,
+                    format!(
+                        "TNP-Schluessel {tk} ist im lebenden Modell mehrdeutig aufgespalten ({hits:?}) — Fail-Closed (kein stiller Fallback)."
+                    ),
+                );
+            }
+            crate::tnp::TnpResolutionOutcome::Missing
+            | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                return make_report(
+                    ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                    None,
+                    format!(
+                        "TNP-Schluessel {tk} fehlt oder wurde im lebenden Modell '{}' geloescht — Fail-Closed (kein stiller Fallback).",
+                        doc.name
+                    ),
+                );
+            }
+        }
+    } else if let Some(req_fid) = target.face_id {
+        if !live_has_face(req_fid) {
+            return make_report(
+                ToleranceTargetValidationStatus::InvalidFaceId,
+                None,
+                format!(
+                    "Angegebene face_id=#{req_fid} existiert nicht im lebenden B-Rep '{}' ({live_face_count} Flaechen).",
+                    doc.name
+                ),
+            );
+        }
+        resolved_face_id = Some(req_fid);
+    }
+
+    // 2. Live feature_id verification (must exist and not be suppressed)
+    if let Some(feat_id) = target.feature_id {
+        match doc.features.iter().find(|f| f.id == feat_id) {
+            None => {
+                return make_report(
+                    ToleranceTargetValidationStatus::InvalidFeatureId,
+                    None,
+                    format!(
+                        "Angegebene feature_id=F{feat_id} existiert nicht in doc.features von '{}' ({} Features).",
+                        doc.name,
+                        doc.features.len()
+                    ),
+                );
+            }
+            Some(feat) if feat.suppressed => {
+                return make_report(
+                    ToleranceTargetValidationStatus::InvalidFeatureId,
+                    None,
+                    format!(
+                        "Angegebene feature_id=F{feat_id} ('{}') ist in '{}' unterdrueckt.",
+                        feat.name, doc.name
+                    ),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 3. Live PMI GD&T index verification
+    if let Some(g_idx) = target.pmi_gdt_index {
+        let Some(gdt) = doc.pmi_gdt.get(g_idx) else {
+            return make_report(
+                ToleranceTargetValidationStatus::InvalidPmiReference,
+                None,
+                format!(
+                    "PMI-GD&T Index [{g_idx}] existiert nicht in '{}' (doc.pmi_gdt.len()={}).",
+                    doc.name,
+                    doc.pmi_gdt.len()
+                ),
+            );
+        };
+        if let Some(ref gdt_tnp) = gdt.tnp_face_key {
+            match reg.resolve_face_with_policy(gdt_tnp, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                    let gf = hits[0];
+                    if !live_has_face(gf) {
+                        return make_report(
+                            ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                            None,
+                            format!(
+                                "PMI-GD&T [{g_idx}] TNP {gdt_tnp} verweist auf fehlende lebende Flaeche F#{gf}."
+                            ),
+                        );
+                    }
+                    if let Some(rf) = resolved_face_id {
+                        if rf != gf {
+                            return make_report(
+                                ToleranceTargetValidationStatus::RenumberedFaceMismatch,
+                                None,
+                                format!(
+                                    "PMI-GD&T [{g_idx}] TNP {gdt_tnp} -> F#{gf} widerspricht Ziel-Flaeche F#{rf}."
+                                ),
+                            );
+                        }
+                    } else {
+                        resolved_face_id = Some(gf);
+                    }
+                }
+                _ => {
+                    return make_report(
+                        ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                        None,
+                        format!(
+                            "PMI-GD&T [{g_idx}] TNP-Schluessel {gdt_tnp} im lebenden Modell nicht eindeutig aufloesbar."
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(gdt_fid) = gdt.target_face_id {
+            if !live_has_face(gdt_fid) {
+                return make_report(
+                    ToleranceTargetValidationStatus::InvalidFaceId,
+                    None,
+                    format!(
+                        "PMI-GD&T [{g_idx}] target_face_id=#{gdt_fid} existiert nicht im lebenden B-Rep ({live_face_count} Flaechen)."
+                    ),
+                );
+            }
+            if let Some(rf) = resolved_face_id {
+                if rf != gdt_fid {
+                    return make_report(
+                        ToleranceTargetValidationStatus::RenumberedFaceMismatch,
+                        None,
+                        format!(
+                            "PMI-GD&T [{g_idx}] target_face_id=#{gdt_fid} widerspricht aufgeloester Flaeche F#{rf}."
+                        ),
+                    );
+                }
+            } else {
+                resolved_face_id = Some(gdt_fid);
+            }
+        }
+    }
+
+    // 4. Live PMI Dimension entity verification
+    if let Some(eid) = target.pmi_dimension_entity_id {
+        let matching: Vec<&crate::step_validation::HydratedStepDimension> = doc
+            .pmi_dimensions
+            .iter()
+            .filter(|d| d.step_entity_id == eid)
+            .collect();
+        if matching.is_empty() {
+            return make_report(
+                ToleranceTargetValidationStatus::InvalidPmiReference,
+                None,
+                format!(
+                    "PMI-Dimension #{eid} existiert nicht in '{}' (doc.pmi_dimensions.len()={}).",
+                    doc.name,
+                    doc.pmi_dimensions.len()
+                ),
+            );
+        }
+        if matching.len() > 1 {
+            return make_report(
+                ToleranceTargetValidationStatus::InvalidPmiReference,
+                None,
+                format!(
+                    "PMI-Dimension #{eid} ist mehrdeutig ({} Eintraege) in '{}'.",
+                    matching.len(),
+                    doc.name
+                ),
+            );
+        }
+        let dim = matching[0];
+        if dim.has_partial_member_loss() {
+            return make_report(
+                ToleranceTargetValidationStatus::InvalidPmiReference,
+                None,
+                format!(
+                    "PMI-Dimension #{eid} hat unvollstaendige Flaechenbindung (partial member loss)."
+                ),
+            );
+        }
+        if let Some(ref dim_tnp) = dim.tnp_face_key {
+            match reg.resolve_face_with_policy(dim_tnp, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                    let df = hits[0];
+                    if !live_has_face(df) {
+                        return make_report(
+                            ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                            None,
+                            format!(
+                                "PMI-Dimension #{eid} TNP {dim_tnp} verweist auf fehlende lebende Flaeche F#{df}."
+                            ),
+                        );
+                    }
+                    if let Some(rf) = resolved_face_id {
+                        if rf != df {
+                            return make_report(
+                                ToleranceTargetValidationStatus::RenumberedFaceMismatch,
+                                None,
+                                format!(
+                                    "PMI-Dimension #{eid} TNP {dim_tnp} -> F#{df} widerspricht Ziel-Flaeche F#{rf}."
+                                ),
+                            );
+                        }
+                    } else {
+                        resolved_face_id = Some(df);
+                    }
+                }
+                _ => {
+                    return make_report(
+                        ToleranceTargetValidationStatus::StaleOrUnresolvedTnp,
+                        None,
+                        format!(
+                            "PMI-Dimension #{eid} TNP-Schluessel {dim_tnp} im lebenden Modell nicht eindeutig aufloesbar."
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(dim_fid) = dim.target_face_id {
+            if !live_has_face(dim_fid) {
+                return make_report(
+                    ToleranceTargetValidationStatus::InvalidFaceId,
+                    None,
+                    format!(
+                        "PMI-Dimension #{eid} target_face_id=#{dim_fid} existiert nicht im lebenden B-Rep ({live_face_count} Flaechen)."
+                    ),
+                );
+            }
+            if let Some(rf) = resolved_face_id {
+                if rf != dim_fid {
+                    return make_report(
+                        ToleranceTargetValidationStatus::RenumberedFaceMismatch,
+                        None,
+                        format!(
+                            "PMI-Dimension #{eid} target_face_id=#{dim_fid} widerspricht aufgeloester Flaeche F#{rf}."
+                        ),
+                    );
+                }
+            } else {
+                resolved_face_id = Some(dim_fid);
+            }
+        }
+    }
+
+    make_report(
+        ToleranceTargetValidationStatus::BoundVerified,
+        resolved_face_id,
+        format!(
+            "Live-CAD-Bindung verifiziert ({}, live_faces={live_face_count}, resolved_face={resolved_face_id:?}).",
+            target.canonical_summary()
+        ),
+    )
 }
 
 /// Explicit provenance distinguishing CAD-bound tolerances from manual overrides, exploratory
@@ -1980,6 +2440,10 @@ pub struct ToleranceScanReport {
     /// Structured provenance & target-binding diagnostics for all evaluated tolerance specs.
     #[serde(default)]
     pub tolerance_binding_diagnostics: Vec<String>,
+    /// Authoritative live B-Rep / TNP / Feature / PMI target-binding verification reports
+    /// populated whenever a live CAD model context is evaluated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_binding_reports: Vec<ToleranceTargetBindingReport>,
 }
 
 /// Returns the 6 industrial clamping-chuck exploratory template tolerance parameters audited by the
@@ -3434,11 +3898,41 @@ fn extract_pmi_dimension_band_si(
 }
 
 /// Extracts real CAD-bound PMI dimensional tolerances (`part.pmi_dimensions`), PMI GD&T
+/// callouts (`part.pmi_gdt`), and typed `part.pmi_tolerance_bindings` from a [`PartDocument`]
+/// and verifies every claimed binding target against the live rebuilt B-Rep / TNP / feature / PMI
+/// state (`build`). Invalid, stale, deleted, or out-of-range targets (e.g. `face_id = 999999` on a
+/// 25-face part) are downgraded fail-closed to [`ToleranceSpecProvenance::UnknownUnbound`].
+pub fn extract_bound_tolerances_from_part_live(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    component_id: Option<u32>,
+) -> (
+    Vec<ToleranceParameterSpec>,
+    Vec<ToleranceTargetBindingReport>,
+) {
+    let raw = extract_bound_tolerances_from_part_raw(part, component_id);
+    resolve_bound_tolerance_specs(&raw, part, build)
+}
+
+/// Extracts real CAD-bound PMI dimensional tolerances (`part.pmi_dimensions`), PMI GD&T
 /// callouts (`part.pmi_gdt`), and typed `part.pmi_tolerance_bindings` from a [`PartDocument`].
 ///
-/// Unbound PMI entries (missing face/TNP/feature binding) are emitted explicitly as
-/// [`ToleranceSpecProvenance::UnknownUnbound`] rather than silently promoted to bound specs.
+/// Whenever PMI entries exist, verifies every claimed target against the live rebuilt B-Rep /
+/// TNP / feature / PMI state so invalid or stale references (e.g. `face_id = 999999`) are emitted
+/// fail-closed as [`ToleranceSpecProvenance::UnknownUnbound`] rather than falsely marked bound.
 pub fn extract_bound_tolerances_from_part(
+    part: &PartDocument,
+    component_id: Option<u32>,
+) -> Vec<ToleranceParameterSpec> {
+    let raw = extract_bound_tolerances_from_part_raw(part, component_id);
+    if raw.is_empty() {
+        return raw;
+    }
+    let live_build = part.rebuild(0.3);
+    resolve_bound_tolerance_specs(&raw, part, &live_build).0
+}
+
+fn extract_bound_tolerances_from_part_raw(
     part: &PartDocument,
     component_id: Option<u32>,
 ) -> Vec<ToleranceParameterSpec> {
@@ -4110,6 +4604,238 @@ pub fn validate_tolerance_specs_binding(
     }
 }
 
+/// Resolves and verifies every spec's [`ToleranceBindingTarget`] against the live rebuilt
+/// [`PartDocument`] (`build.mesh.faces`, `build.tnp_registry`, `doc.features`, `doc.pmi_gdt`,
+/// `doc.pmi_dimensions`).
+///
+/// Any spec claiming CAD-bound provenance (`BoundPmiDimension`, `BoundPmiGdt`, `BoundIso286Fit`,
+/// `BoundAssemblyConstraint`) whose target fails live verification (e.g. `face_id = 999999` on a
+/// 25-face part, deleted/stale TNP key, renumbered face mismatch, missing feature/PMI entity) is
+/// downgraded fail-closed to [`ToleranceSpecProvenance::UnknownUnbound`] so it NEVER reports as
+/// `bound`!
+pub fn resolve_bound_tolerance_specs(
+    specs: &[ToleranceParameterSpec],
+    doc: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+) -> (
+    Vec<ToleranceParameterSpec>,
+    Vec<ToleranceTargetBindingReport>,
+) {
+    let mut resolved_specs = Vec::with_capacity(specs.len());
+    let mut reports = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        let mut out_spec = spec.clone();
+        let mut rep = match spec.binding_target.as_ref() {
+            Some(target) => validate_binding_target_against_live_model(target, doc, build, None),
+            None => ToleranceTargetBindingReport {
+                spec_id: spec.spec_id.clone(),
+                spec_name: spec.name.clone(),
+                status: ToleranceTargetValidationStatus::Unbound,
+                resolved_face_id: None,
+                live_face_count: build.mesh.faces.len(),
+                diagnostic_code: Some(TOLERANCE_SPEC_UNBOUND_CODE.to_string()),
+                detail: format!(
+                    "Toleranz '{}' besitzt kein binding_target (ungebunden).",
+                    spec.name
+                ),
+            },
+        };
+        if rep.spec_id.is_none() {
+            rep.spec_id = spec.spec_id.clone();
+        }
+        rep.spec_name = spec.name.clone();
+
+        if out_spec.provenance.is_cad_bound() && !rep.is_bound_verified() {
+            out_spec.provenance = ToleranceSpecProvenance::UnknownUnbound;
+        }
+        resolved_specs.push(out_spec);
+        reports.push(rep);
+    }
+
+    (resolved_specs, reports)
+}
+
+/// Authoritative live-model binding audit combining syntactic/unit/duplicate checks with real
+/// B-Rep / TNP / feature / PMI target verification against `(doc, build)`.
+pub fn audit_tolerance_specs_binding_against_live_part(
+    specs: &[ToleranceParameterSpec],
+    doc: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    cone_contact_length_mm: f64,
+) -> (bool, Vec<String>, Vec<ToleranceTargetBindingReport>) {
+    if specs.is_empty() {
+        let (all_b, diags) = audit_tolerance_specs_binding(specs, cone_contact_length_mm);
+        return (all_b, diags, Vec::new());
+    }
+
+    let (resolved_specs, reports) = resolve_bound_tolerance_specs(specs, doc, build);
+    let (mut all_bound, mut diags) =
+        audit_tolerance_specs_binding(&resolved_specs, cone_contact_length_mm);
+
+    for (idx, (orig_spec, rep)) in specs.iter().zip(reports.iter()).enumerate() {
+        let needs_live_diag = !rep.is_bound_verified()
+            && (orig_spec.provenance.is_cad_bound() || orig_spec.binding_target.is_some());
+        if needs_live_diag {
+            all_bound = false;
+            let code = rep
+                .diagnostic_code
+                .as_deref()
+                .unwrap_or(TOLERANCE_SPEC_UNBOUND_CODE);
+            diags.push(format!(
+                "{code}: Toleranz #{idx} ('{}') Live-Modell-Pruefung fehlgeschlagen ({:?}): {}",
+                orig_spec.name, rep.status, rep.detail
+            ));
+        }
+    }
+
+    (all_bound, diags, reports)
+}
+
+fn find_embedded_component_part(
+    asm: &AssemblyDocument,
+    component_id: u32,
+) -> Option<&PartDocument> {
+    for comp in &asm.components {
+        if comp.suppressed {
+            continue;
+        }
+        if comp.id == component_id {
+            if let ComponentSource::EmbeddedPart(ref p) = comp.source {
+                return Some(p);
+            }
+            return None;
+        }
+        if let ComponentSource::SubAssembly(ref sub) = comp.source {
+            if let Some(found) = find_embedded_component_part(sub, component_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn validate_assembly_specs_against_live_assembly(
+    asm: &AssemblyDocument,
+    specs: &[ToleranceParameterSpec],
+) -> (
+    Vec<ToleranceParameterSpec>,
+    Vec<String>,
+    Vec<ToleranceTargetBindingReport>,
+) {
+    let mut resolved = Vec::with_capacity(specs.len());
+    let mut extra_diags = Vec::new();
+    let mut reports = Vec::with_capacity(specs.len());
+    let mut part_build_cache: HashMap<u32, crate::eval::RebuildOutput> = HashMap::new();
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut out_spec = spec.clone();
+        if let Some(ref target) = spec.binding_target {
+            if let Some(mid) = target.assembly_mate_id {
+                let mate_ok = asm.mates.iter().any(|m| m.id == mid && !m.suppressed);
+                let comp_ok = target
+                    .component_id
+                    .is_none_or(|cid| asm.components.iter().any(|c| c.id == cid && !c.suppressed));
+                let (status, detail) = if !mate_ok {
+                    (
+                        ToleranceTargetValidationStatus::InvalidFeatureId,
+                        format!(
+                            "Assembly-Mate #{mid} existiert nicht oder ist in '{}' unterdrueckt.",
+                            asm.name
+                        ),
+                    )
+                } else if !comp_ok {
+                    (
+                        ToleranceTargetValidationStatus::InvalidFeatureId,
+                        format!(
+                            "Komponente #{:?} fuer Mate #{mid} existiert nicht oder ist in '{}' unterdrueckt.",
+                            target.component_id, asm.name
+                        ),
+                    )
+                } else {
+                    (
+                        ToleranceTargetValidationStatus::BoundVerified,
+                        format!("Assembly-Mate #{mid} in '{}' live verifiziert.", asm.name),
+                    )
+                };
+                let rep = ToleranceTargetBindingReport {
+                    spec_id: spec.spec_id.clone(),
+                    spec_name: spec.name.clone(),
+                    status,
+                    resolved_face_id: None,
+                    live_face_count: 0,
+                    diagnostic_code: status.diagnostic_code().map(str::to_string),
+                    detail,
+                };
+                if out_spec.provenance.is_cad_bound() && !rep.is_bound_verified() {
+                    out_spec.provenance = ToleranceSpecProvenance::UnknownUnbound;
+                    if let Some(ref code) = rep.diagnostic_code {
+                        extra_diags.push(format!(
+                            "{code}: Toleranz #{idx} ('{}') Assembly-Live-Pruefung fehlgeschlagen: {}",
+                            spec.name, rep.detail
+                        ));
+                    }
+                }
+                resolved.push(out_spec);
+                reports.push(rep);
+                continue;
+            }
+
+            if let Some(cid) = target.component_id {
+                if let Some(part) = find_embedded_component_part(asm, cid) {
+                    let live_build = part_build_cache
+                        .entry(cid)
+                        .or_insert_with(|| part.rebuild(0.3));
+                    let mut rep =
+                        validate_binding_target_against_live_model(target, part, live_build, None);
+                    if rep.spec_id.is_none() {
+                        rep.spec_id = spec.spec_id.clone();
+                    }
+                    rep.spec_name = spec.name.clone();
+                    if out_spec.provenance.is_cad_bound() && !rep.is_bound_verified() {
+                        out_spec.provenance = ToleranceSpecProvenance::UnknownUnbound;
+                        let code = rep
+                            .diagnostic_code
+                            .as_deref()
+                            .unwrap_or(TOLERANCE_SPEC_UNBOUND_CODE);
+                        extra_diags.push(format!(
+                            "{code}: Toleranz #{idx} ('{}') Komponenten-Live-Pruefung fehlgeschlagen ({:?}): {}",
+                            spec.name, rep.status, rep.detail
+                        ));
+                    }
+                    resolved.push(out_spec);
+                    reports.push(rep);
+                    continue;
+                } else if out_spec.provenance.is_cad_bound() {
+                    let rep = ToleranceTargetBindingReport {
+                        spec_id: spec.spec_id.clone(),
+                        spec_name: spec.name.clone(),
+                        status: ToleranceTargetValidationStatus::InvalidFeatureId,
+                        resolved_face_id: None,
+                        live_face_count: 0,
+                        diagnostic_code: Some(TOLERANCE_TARGET_INVALID_FEATURE_ID_CODE.to_string()),
+                        detail: format!(
+                            "Eingebettete Komponente #{cid} existiert nicht oder ist in '{}' unterdrueckt.",
+                            asm.name
+                        ),
+                    };
+                    out_spec.provenance = ToleranceSpecProvenance::UnknownUnbound;
+                    extra_diags.push(format!(
+                        "{TOLERANCE_TARGET_INVALID_FEATURE_ID_CODE}: Toleranz #{idx} ('{}'): {}",
+                        spec.name, rep.detail
+                    ));
+                    resolved.push(out_spec);
+                    reports.push(rep);
+                    continue;
+                }
+            }
+        }
+        resolved.push(out_spec);
+    }
+
+    (resolved, extra_diags, reports)
+}
+
 fn canonical_sha256_of_serializable<T: Serialize>(value: &T, tag: &str) -> String {
     let mut canonical = String::with_capacity(512);
     match crate::cache::canonical_serde::to_canonical_value(value) {
@@ -4309,8 +5035,131 @@ pub fn run_release_grade_bound_tolerance_scan(
     ))
 }
 
-/// Runs a tolerance scan bound directly to a [`PartDocument`] (computing and attaching its
-/// [`ToleranceScanIdentity`] automatically).
+/// Runs a tolerance scan bound directly to a [`PartDocument`] AND its live rebuilt
+/// [`crate::eval::RebuildOutput`], verifying every claimed face/TNP/feature/PMI binding target
+/// against the live B-Rep solid before classifying specs or marking `all_tolerances_bound`.
+pub fn run_tolerance_scan_with_context(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanReport {
+    run_tolerance_scan_with_context_and_solid(
+        part,
+        build,
+        build.solid.as_ref(),
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    )
+}
+
+fn run_tolerance_scan_with_context_and_solid(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    solid_for_identity: Option<&BrepSolid>,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> ToleranceScanReport {
+    let cone_len_safe =
+        if load_case.cone_contact_length_mm.is_finite() && load_case.cone_contact_length_mm > 1.0 {
+            load_case.cone_contact_length_mm
+        } else {
+            42.0
+        };
+    let id = compute_tolerance_scan_identity_part(
+        part,
+        solid_for_identity,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    );
+    if specs.is_empty() {
+        return run_assembly_tolerance_scan_with_options(
+            &part.name,
+            load_case,
+            specs,
+            sample_count,
+            halton_seed,
+            Some(id),
+        );
+    }
+
+    let (resolved_specs, binding_reports) = resolve_bound_tolerance_specs(specs, part, build);
+    let (live_all_bound, live_diags, _) =
+        audit_tolerance_specs_binding_against_live_part(specs, part, build, cone_len_safe);
+
+    let mut report = run_assembly_tolerance_scan_with_options(
+        &part.name,
+        load_case,
+        &resolved_specs,
+        sample_count,
+        halton_seed,
+        Some(id),
+    );
+    if !live_all_bound {
+        report.all_tolerances_bound = false;
+        report.release_grade_tolerance_verified = false;
+    }
+    for d in live_diags {
+        if !report.tolerance_binding_diagnostics.contains(&d) {
+            report.tolerance_binding_diagnostics.push(d);
+        }
+    }
+    if !report.tolerance_binding_diagnostics.is_empty() {
+        report.release_grade_tolerance_verified = false;
+    }
+    report.target_binding_reports = binding_reports;
+    report
+}
+
+/// Strict release-grade 360° tolerance scan bound to a live rebuilt [`PartDocument`], failing
+/// closed unless BOTH fastener/load-contract validation AND live B-Rep/TNP/feature/PMI target
+/// verification pass cleanly.
+pub fn run_release_grade_bound_tolerance_scan_with_context(
+    part: &PartDocument,
+    build: &crate::eval::RebuildOutput,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+    halton_seed: u64,
+) -> Result<ToleranceScanReport, Vec<String>> {
+    let mut errs = Vec::new();
+    if let Err(lc_errs) = validate_tolerance_scan_release_readiness(load_case) {
+        errs.extend(lc_errs);
+    }
+    let cone_len_safe =
+        if load_case.cone_contact_length_mm.is_finite() && load_case.cone_contact_length_mm > 1.0 {
+            load_case.cone_contact_length_mm
+        } else {
+            42.0
+        };
+    let (all_bound, tol_diags, _) =
+        audit_tolerance_specs_binding_against_live_part(specs, part, build, cone_len_safe);
+    if !all_bound || !tol_diags.is_empty() {
+        errs.extend(tol_diags);
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    Ok(run_tolerance_scan_with_context(
+        part,
+        build,
+        load_case,
+        specs,
+        sample_count,
+        halton_seed,
+    ))
+}
+
+/// Runs a tolerance scan bound directly to a [`PartDocument`] (rebuilding the live model to verify
+/// every claimed face/TNP/feature/PMI target binding and attaching [`ToleranceScanIdentity`]).
 pub fn run_part_tolerance_scan(
     part: &PartDocument,
     solid: Option<&BrepSolid>,
@@ -4319,26 +5168,21 @@ pub fn run_part_tolerance_scan(
     sample_count: usize,
     halton_seed: u64,
 ) -> ToleranceScanReport {
-    let id = compute_tolerance_scan_identity_part(
+    let live_build = part.rebuild(0.3);
+    let solid_for_id = solid.or(live_build.solid.as_ref());
+    run_tolerance_scan_with_context_and_solid(
         part,
-        solid,
+        &live_build,
+        solid_for_id,
         load_case,
         specs,
         sample_count,
         halton_seed,
-    );
-    run_assembly_tolerance_scan_with_options(
-        &part.name,
-        load_case,
-        specs,
-        sample_count,
-        halton_seed,
-        Some(id),
     )
 }
 
-/// Runs a tolerance scan bound directly to an [`AssemblyDocument`] (computing and attaching its
-/// [`ToleranceScanIdentity`] automatically).
+/// Runs a tolerance scan bound directly to an [`AssemblyDocument`] (verifying embedded component
+/// B-Rep/TNP/PMI targets & assembly mates and attaching [`ToleranceScanIdentity`] automatically).
 pub fn run_assembly_tolerance_scan_bound(
     asm: &AssemblyDocument,
     build: Option<&AssemblyBuildOutput>,
@@ -4355,14 +5199,37 @@ pub fn run_assembly_tolerance_scan_bound(
         sample_count,
         halton_seed,
     );
-    run_assembly_tolerance_scan_with_options(
+    if specs.is_empty() {
+        return run_assembly_tolerance_scan_with_options(
+            &asm.name,
+            load_case,
+            specs,
+            sample_count,
+            halton_seed,
+            Some(id),
+        );
+    }
+    let (resolved_specs, extra_diags, binding_reports) =
+        validate_assembly_specs_against_live_assembly(asm, specs);
+    let mut report = run_assembly_tolerance_scan_with_options(
         &asm.name,
         load_case,
-        specs,
+        &resolved_specs,
         sample_count,
         halton_seed,
         Some(id),
-    )
+    );
+    if !extra_diags.is_empty() {
+        report.all_tolerances_bound = false;
+        report.release_grade_tolerance_verified = false;
+        for d in extra_diags {
+            if !report.tolerance_binding_diagnostics.contains(&d) {
+                report.tolerance_binding_diagnostics.push(d);
+            }
+        }
+    }
+    report.target_binding_reports = binding_reports;
+    report
 }
 
 /// Runs a deterministic Halton quasi-Monte-Carlo 360° elastic vs. rigid tolerance sensitivity scan,
@@ -4705,6 +5572,7 @@ pub fn run_assembly_tolerance_scan_with_options(
         all_tolerances_bound,
         release_grade_tolerance_verified,
         tolerance_binding_diagnostics,
+        target_binding_reports: Vec::new(),
     }
 }
 
@@ -11007,7 +11875,7 @@ fn probe_calculix_binary_at_with_env(
             SolverProbeStatus::RunnableVersionCompatible {
                 path: path.to_path_buf(),
                 diagnostic: format!(
-                    "CalculiX {version_string} ({}, `ccx -v` exit={exit_code}) ausfuehrbar und kompatibel (>= {}.{})",
+                    "CalculiX-Versionsbanner {version_string} erkannt ({}, `ccx -v` exit={exit_code}, >= {}.{}) — Minimal-Solve-Ausfuehrung NICHT verifiziert",
                     fp.canonical_path,
                     MIN_SUPPORTED_CALCULIX_VERSION.0,
                     MIN_SUPPORTED_CALCULIX_VERSION.1
@@ -11022,6 +11890,135 @@ fn probe_calculix_binary_at_with_env(
             path: path.to_path_buf(),
             reason,
         },
+    }
+}
+
+/// Cryptographic + filesystem fingerprint for a CalculiX (`ccx`) executable path covering
+/// canonical path, byte length, mtime, SHA-256 content digest, and `HAINBUCH_CCX_BIN` override so
+/// swapping a fake script for real `ccx` (or vice versa, even in-place with identical length/mtime)
+/// immediately invalidates cached probe verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalculixBinaryContentFingerprint {
+    pub canonical_path: String,
+    pub file_len: u64,
+    pub mtime_ns: u128,
+    pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_override: Option<String>,
+}
+
+/// Maximum binary size (128 MiB) hashed for CalculiX binary content fingerprinting to stay bounded.
+const MAX_CCX_FINGERPRINT_READ_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Computes a bounded content-addressed fingerprint (canonical path + size + mtime + SHA-256)
+/// for `path`, returning `None` if `path` is not a readable regular file.
+pub fn compute_calculix_content_fingerprint(
+    path: &Path,
+    env_override: Option<String>,
+) -> Option<CalculixBinaryContentFingerprint> {
+    let base = crate::fem::compute_solver_binary_fingerprint(path, env_override.clone())?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((base.file_len.min(1024 * 1024)) as usize);
+    let mut reader = file.take(MAX_CCX_FINGERPRINT_READ_BYTES);
+    reader.read_to_end(&mut buf).ok()?;
+    let content_sha256 = crate::drawing::sha256_hex(&buf);
+    Some(CalculixBinaryContentFingerprint {
+        canonical_path: base.canonical_path,
+        file_len: base.file_len,
+        mtime_ns: base.mtime_ns,
+        content_sha256,
+        env_override,
+    })
+}
+
+/// Explicit honesty tier separating mere `-v` banner detection from true bounded C3D4 solve
+/// execution verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CalculixProbeTier {
+    /// No CalculiX candidate binary located.
+    NotFound,
+    /// `ccx -v` returned a compatible version banner (`>= 2.15`), but minimal solve execution has
+    /// NOT been verified (NEVER treated as execution-verified or runnable by verified APIs!).
+    VersionBannerCompatibleUnverified,
+    /// A candidate file was located on disk, but failed executable permissions, `-v` version
+    /// checks, OR the bounded minimal 1-element `C3D4` solve probe (e.g. fake `ccx` script printing
+    /// `"This is Version 2.20"` + exit `201` on `-v` while failing on solve!).
+    ExecutionProbeFailed,
+    /// Binary passed BOTH version compatibility AND bounded 1-element `C3D4` minimal solve with
+    /// exit `0`, zero `*ERROR`, `Job finished`, and finite physical `.frd` nodal displacement.
+    VerifiedMinimalExecution,
+}
+
+impl CalculixProbeTier {
+    /// Returns `true` ONLY when full minimal solve execution was verified end-to-end.
+    pub fn is_execution_verified(self) -> bool {
+        matches!(self, Self::VerifiedMinimalExecution)
+    }
+}
+
+/// Honest, execution-verified CalculiX (`ccx`) solver probe report clearly separating version
+/// banner detection from real bounded minimal-solve verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalculixExecutionProbeReport {
+    pub solver_name: String,
+    pub tier: CalculixProbeTier,
+    pub status: SolverProbeStatus,
+    /// `true` ONLY when `tier == CalculixProbeTier::VerifiedMinimalExecution` (NEVER `true` for a
+    /// fake `ccx` binary that only spoofs `-v`!).
+    pub installed_and_verified: bool,
+    /// `true` when `ccx -v` returned an authentic compatible version banner (`>= 2.15`), even if
+    /// minimal execution subsequently failed (allows diagnostics to distinguish banner spoofing).
+    pub version_banner_compatible: bool,
+    /// `true` ONLY when the bounded minimal `C3D4` solve passed with valid `.frd` displacement.
+    pub execution_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_string: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<CalculixBinaryContentFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_solve_ms: Option<u64>,
+    #[serde(default)]
+    pub candidate_paths_checked: Vec<PathBuf>,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
+}
+
+impl CalculixExecutionProbeReport {
+    /// Returns `true` ONLY when CalculiX passed full bounded minimal-solve execution verification.
+    pub fn is_execution_verified(&self) -> bool {
+        self.execution_verified
+            && self.installed_and_verified
+            && self.tier.is_execution_verified()
+            && self.status.is_verified_execution()
+    }
+
+    /// Honest runnability predicate: `true` ONLY when execution-verified (NEVER `true` for a fake
+    /// `ccx` script that only echoes a version banner).
+    pub fn is_runnable(&self) -> bool {
+        self.is_execution_verified()
+    }
+
+    /// Returns the verified executable path ONLY when `is_execution_verified()` holds.
+    pub fn executable_path(&self) -> Option<&Path> {
+        if self.is_execution_verified() {
+            self.binary_path.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Projects this execution-verified report into a standard [`SolverProbeReport`] (`status` is
+    /// `VerifiedMinimalExecution` ONLY for genuinely verified binaries and `LocatedNotRunnable`
+    /// for fake binaries that failed execution!).
+    pub fn to_solver_probe_report(&self) -> SolverProbeReport {
+        SolverProbeReport {
+            solver_name: self.solver_name.clone(),
+            status: self.status.clone(),
+            candidate_paths_checked: self.candidate_paths_checked.clone(),
+            diagnostics: self.diagnostics.clone(),
+        }
     }
 }
 
@@ -11131,16 +12128,16 @@ U
         .current_dir(&tmp_dir.path)
         .env("OMP_NUM_THREADS", "1")
         .env("CCX_NPROC_EQUATION_SOLVER", "1");
-    let output = match run_ccx_probe_command_with_timeout(cmd, timeout.max(Duration::from_secs(3)))
-    {
-        Ok(out) => out,
-        Err(reason) => {
-            return SolverProbeStatus::LocatedNotRunnable {
-                path: path.to_path_buf(),
-                reason: format!("CalculiX Minimal-Solve fehlgeschlagen: {reason}"),
-            };
-        }
-    };
+    let output =
+        match run_ccx_probe_command_with_timeout(cmd, timeout.max(Duration::from_millis(200))) {
+            Ok(out) => out,
+            Err(reason) => {
+                return SolverProbeStatus::LocatedNotRunnable {
+                    path: path.to_path_buf(),
+                    reason: format!("CalculiX Minimal-Solve fehlgeschlagen: {reason}"),
+                };
+            }
+        };
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let stdout_s = String::from_utf8_lossy(&output.stdout);
     let stderr_s = String::from_utf8_lossy(&output.stderr);
@@ -11182,12 +12179,17 @@ U
         }
     };
     let summary = parse_calculix_frd(&frd_txt);
-    if !summary.max_displacement_mm.is_finite() || summary.max_displacement_mm <= 0.0 {
+    if summary.node_count < 4
+        || summary.element_count < 1
+        || !summary.max_displacement_mm.is_finite()
+        || summary.max_displacement_mm <= 1.0e-9
+        || summary.max_displacement_mm >= 10.0
+    {
         return SolverProbeStatus::LocatedNotRunnable {
             path: path.to_path_buf(),
             reason: format!(
-                "CalculiX Minimal-Solve lieferte ungueltige Verschiebung ({} mm)",
-                summary.max_displacement_mm
+                "CalculiX Minimal-Solve lieferte ungueltige .frd-Ergebnisse (nodes={}, elems={}, u_max={} mm)",
+                summary.node_count, summary.element_count, summary.max_displacement_mm
             ),
         };
     }
@@ -11195,8 +12197,8 @@ U
     SolverProbeStatus::VerifiedMinimalExecution {
         path: path.to_path_buf(),
         diagnostic: format!(
-            "CalculiX {version_string} Minimal-Solve bestanden (u_max={:.6} mm in {elapsed_ms} ms)",
-            summary.max_displacement_mm
+            "CalculiX {version_string} Minimal-Solve bestanden (nodes={}, elems={}, u_max={:.6} mm in {elapsed_ms} ms)",
+            summary.node_count, summary.element_count, summary.max_displacement_mm
         ),
         version_string,
         fingerprint,
@@ -11204,14 +12206,204 @@ U
     }
 }
 
+/// Probes a specific CalculiX (`ccx`) executable path end-to-end: first checks `-v` version
+/// compatibility, then runs a bounded safe 1-element `C3D4` minimal solve with temp-dir cleanup.
+///
+/// A fake `ccx` binary that prints `"This is Version 2.20"` and exits `201` on `-v` while failing
+/// on solve input reports `version_banner_compatible = true`, `execution_verified = false`,
+/// `installed_and_verified = false`, `tier = CalculixProbeTier::ExecutionProbeFailed`, and
+/// `status = SolverProbeStatus::LocatedNotRunnable { .. }` (`is_execution_verified() == false`,
+/// `is_runnable() == false`)!
+pub fn probe_calculix_binary_verified_at(
+    path: &Path,
+    timeout: Duration,
+) -> CalculixExecutionProbeReport {
+    probe_calculix_binary_verified_at_with_env(path, timeout, None)
+}
+
+fn probe_calculix_binary_verified_at_with_env(
+    path: &Path,
+    timeout: Duration,
+    env_override: Option<String>,
+) -> CalculixExecutionProbeReport {
+    let checked = vec![path.to_path_buf()];
+    if !path.exists() {
+        return CalculixExecutionProbeReport {
+            solver_name: "calculix".into(),
+            tier: CalculixProbeTier::NotFound,
+            status: SolverProbeStatus::NotFound,
+            installed_and_verified: false,
+            version_banner_compatible: false,
+            execution_verified: false,
+            binary_path: None,
+            version_string: None,
+            binary_fingerprint: None,
+            minimal_solve_ms: None,
+            candidate_paths_checked: checked,
+            diagnostics: vec![format!("{}: Datei nicht gefunden", path.display())],
+        };
+    }
+
+    let content_fp = compute_calculix_content_fingerprint(path, env_override.clone());
+    let banner_status = probe_calculix_binary_at_with_env(path, timeout, env_override);
+    let (version_string, banner_diag) = match banner_status {
+        SolverProbeStatus::RunnableVersionCompatible {
+            version_string,
+            diagnostic,
+            ..
+        } => (version_string, diagnostic),
+        SolverProbeStatus::VerifiedMinimalExecution {
+            ref version_string,
+            minimal_check_ms,
+            ref diagnostic,
+            ..
+        } => {
+            let ver = version_string.clone();
+            let diag = diagnostic.clone();
+            return CalculixExecutionProbeReport {
+                solver_name: "calculix".into(),
+                tier: CalculixProbeTier::VerifiedMinimalExecution,
+                status: banner_status,
+                installed_and_verified: true,
+                version_banner_compatible: true,
+                execution_verified: true,
+                binary_path: Some(path.to_path_buf()),
+                version_string: Some(ver),
+                binary_fingerprint: content_fp,
+                minimal_solve_ms: Some(minimal_check_ms),
+                candidate_paths_checked: checked,
+                diagnostics: vec![diag],
+            };
+        }
+        SolverProbeStatus::LocatedNotRunnable { path: p, reason } => {
+            return CalculixExecutionProbeReport {
+                solver_name: "calculix".into(),
+                tier: CalculixProbeTier::ExecutionProbeFailed,
+                status: SolverProbeStatus::LocatedNotRunnable {
+                    path: p.clone(),
+                    reason: reason.clone(),
+                },
+                installed_and_verified: false,
+                version_banner_compatible: false,
+                execution_verified: false,
+                binary_path: None,
+                version_string: None,
+                binary_fingerprint: content_fp,
+                minimal_solve_ms: None,
+                candidate_paths_checked: checked,
+                diagnostics: vec![format!("{}: {reason}", p.display())],
+            };
+        }
+        SolverProbeStatus::NotFound => {
+            return CalculixExecutionProbeReport {
+                solver_name: "calculix".into(),
+                tier: CalculixProbeTier::NotFound,
+                status: SolverProbeStatus::NotFound,
+                installed_and_verified: false,
+                version_banner_compatible: false,
+                execution_verified: false,
+                binary_path: None,
+                version_string: None,
+                binary_fingerprint: None,
+                minimal_solve_ms: None,
+                candidate_paths_checked: checked,
+                diagnostics: vec![format!("{}: Datei nicht gefunden", path.display())],
+            };
+        }
+    };
+
+    let exec_status = verify_calculix_minimal_solve(path, timeout);
+    match exec_status {
+        SolverProbeStatus::VerifiedMinimalExecution {
+            path: verified_path,
+            version_string: verified_ver,
+            fingerprint,
+            minimal_check_ms,
+            diagnostic,
+        } => CalculixExecutionProbeReport {
+            solver_name: "calculix".into(),
+            tier: CalculixProbeTier::VerifiedMinimalExecution,
+            status: SolverProbeStatus::VerifiedMinimalExecution {
+                path: verified_path.clone(),
+                version_string: verified_ver.clone(),
+                fingerprint,
+                minimal_check_ms,
+                diagnostic: diagnostic.clone(),
+            },
+            installed_and_verified: true,
+            version_banner_compatible: true,
+            execution_verified: true,
+            binary_path: Some(verified_path),
+            version_string: Some(verified_ver),
+            binary_fingerprint: content_fp,
+            minimal_solve_ms: Some(minimal_check_ms),
+            candidate_paths_checked: checked,
+            diagnostics: vec![banner_diag, diagnostic],
+        },
+        SolverProbeStatus::LocatedNotRunnable { path: fail_path, reason } => {
+            CalculixExecutionProbeReport {
+                solver_name: "calculix".into(),
+                tier: CalculixProbeTier::ExecutionProbeFailed,
+                status: SolverProbeStatus::LocatedNotRunnable {
+                    path: fail_path.clone(),
+                    reason: format!(
+                        "Versionsbanner '{version_string}' erkannt, aber Minimal-Solve-Ausfuehrungsprobe fehlgeschlagen: {reason}"
+                    ),
+                },
+                installed_and_verified: false,
+                version_banner_compatible: true,
+                execution_verified: false,
+                binary_path: None,
+                version_string: Some(version_string),
+                binary_fingerprint: content_fp,
+                minimal_solve_ms: None,
+                candidate_paths_checked: checked,
+                diagnostics: vec![banner_diag, format!("{}: {reason}", fail_path.display())],
+            }
+        }
+        other => CalculixExecutionProbeReport {
+            solver_name: "calculix".into(),
+            tier: CalculixProbeTier::ExecutionProbeFailed,
+            status: SolverProbeStatus::LocatedNotRunnable {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "Minimal-Solve-Ausfuehrungsprobe erreichte keinen verifizierten Status: {other:?}"
+                ),
+            },
+            installed_and_verified: false,
+            version_banner_compatible: true,
+            execution_verified: false,
+            binary_path: None,
+            version_string: Some(version_string),
+            binary_fingerprint: content_fp,
+            minimal_solve_ms: None,
+            candidate_paths_checked: checked,
+            diagnostics: vec![banner_diag],
+        },
+    }
+}
+
 struct CachedCalculixProbe {
     env_override: Option<String>,
-    candidate_fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)>,
+    candidate_fingerprints: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)>,
     report: SolverProbeReport,
 }
 
 fn calculix_probe_cache() -> &'static std::sync::Mutex<Option<CachedCalculixProbe>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedCalculixProbe>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+struct CachedVerifiedCalculixProbe {
+    env_override: Option<String>,
+    candidate_fingerprints: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)>,
+    report: CalculixExecutionProbeReport,
+}
+
+fn calculix_verified_probe_cache() -> &'static std::sync::Mutex<Option<CachedVerifiedCalculixProbe>>
+{
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedVerifiedCalculixProbe>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -11306,12 +12498,12 @@ fn probe_calculix_solver_uncached() -> (CachedCalculixProbe, SolverProbeReport) 
     let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS);
     let mut checked: Vec<PathBuf> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
-    let mut fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = Vec::new();
+    let mut fingerprints: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)> = Vec::new();
     let mut first_located_err: Option<(PathBuf, String)> = None;
 
     for cand in &candidates {
         checked.push(cand.clone());
-        let fp = crate::fem::compute_solver_binary_fingerprint(cand, env_override.clone());
+        let fp = compute_calculix_content_fingerprint(cand, env_override.clone());
         fingerprints.push((cand.clone(), fp));
         let status = probe_calculix_binary_at_with_env(cand, timeout, env_override.clone());
         match status {
@@ -11368,16 +12560,21 @@ fn probe_calculix_solver_uncached() -> (CachedCalculixProbe, SolverProbeReport) 
     (cache_entry, report)
 }
 
-/// Probes the active CalculiX (`ccx`) solver binary with automatic fingerprint-based cache
-/// invalidation (`HAINBUCH_CCX_BIN`, canonical path, file length, mtime).
+/// Probes the active CalculiX (`ccx`) solver binary version banner (`-v`) with automatic
+/// SHA-256 content-fingerprint cache invalidation (`HAINBUCH_CCX_BIN`, canonical path, file
+/// length, mtime, SHA-256).
+///
+/// NOTE: Version-banner checks alone do NOT prove solve execution! For authoritative
+/// execution-verified solver availability (`installed_and_verified`), use
+/// [`detect_calculix_solver_verified`] / [`probe_calculix_solver_verified`].
 pub fn probe_calculix_solver() -> SolverProbeReport {
     let (env_override, candidates) = collect_calculix_candidates();
-    let live_fps: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = candidates
+    let live_fps: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)> = candidates
         .iter()
         .map(|c| {
             (
                 c.clone(),
-                crate::fem::compute_solver_binary_fingerprint(c, env_override.clone()),
+                compute_calculix_content_fingerprint(c, env_override.clone()),
             )
         })
         .collect();
@@ -11407,7 +12604,7 @@ pub fn probe_calculix_solver() -> SolverProbeReport {
     report
 }
 
-/// Explicitly clears the CalculiX probe cache and performs a fresh bounded subprocess probe.
+/// Explicitly clears the CalculiX banner probe cache and performs a fresh bounded `-v` probe.
 pub fn refresh_calculix_probe() -> SolverProbeReport {
     if let Ok(mut guard) = calculix_probe_cache().lock() {
         *guard = None;
@@ -11419,20 +12616,155 @@ pub fn refresh_calculix_probe() -> SolverProbeReport {
     report
 }
 
-/// Locates a genuinely runnable, version-compatible (`>= 2.15`) CalculiX (`ccx`) solver binary
-/// via [`probe_calculix_solver`] with automatic fingerprint-based cache invalidation.
-/// Fails closed (`None`) for non-executable files, stubs, impostors, corrupt binaries, or timeouts.
-pub fn find_calculix_binary() -> Option<PathBuf> {
-    probe_calculix_solver()
-        .status
+fn detect_calculix_solver_verified_uncached(
+) -> (CachedVerifiedCalculixProbe, CalculixExecutionProbeReport) {
+    let (env_override, candidates) = collect_calculix_candidates();
+    let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS.max(15));
+    let mut checked: Vec<PathBuf> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut fingerprints: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)> = Vec::new();
+    let mut first_failed: Option<CalculixExecutionProbeReport> = None;
+
+    for cand in &candidates {
+        checked.push(cand.clone());
+        let fp = compute_calculix_content_fingerprint(cand, env_override.clone());
+        fingerprints.push((cand.clone(), fp));
+        let mut rep =
+            probe_calculix_binary_verified_at_with_env(cand, timeout, env_override.clone());
+        diagnostics.extend(rep.diagnostics.iter().cloned());
+        if rep.is_execution_verified() {
+            rep.candidate_paths_checked = checked;
+            rep.diagnostics = diagnostics;
+            let cache_entry = CachedVerifiedCalculixProbe {
+                env_override,
+                candidate_fingerprints: fingerprints,
+                report: rep.clone(),
+            };
+            return (cache_entry, rep);
+        }
+        if first_failed.is_none() && rep.tier != CalculixProbeTier::NotFound {
+            first_failed = Some(rep);
+        }
+    }
+
+    let report = if let Some(mut failed) = first_failed {
+        failed.candidate_paths_checked = checked;
+        failed.diagnostics = diagnostics;
+        failed
+    } else {
+        if let Some(ref ov) = env_override {
+            diagnostics.push(format!(
+                "HAINBUCH_CCX_BIN='{ov}' existiert nicht (Fail-Closed: kein stilles Ausweichen auf PATH)"
+            ));
+        }
+        CalculixExecutionProbeReport {
+            solver_name: "calculix".into(),
+            tier: CalculixProbeTier::NotFound,
+            status: SolverProbeStatus::NotFound,
+            installed_and_verified: false,
+            version_banner_compatible: false,
+            execution_verified: false,
+            binary_path: None,
+            version_string: None,
+            binary_fingerprint: None,
+            minimal_solve_ms: None,
+            candidate_paths_checked: checked,
+            diagnostics,
+        }
+    };
+    let cache_entry = CachedVerifiedCalculixProbe {
+        env_override,
+        candidate_fingerprints: fingerprints,
+        report: report.clone(),
+    };
+    (cache_entry, report)
+}
+
+/// Authoritative, execution-verified CalculiX (`ccx`) detector with bounded minimal `C3D4` solve
+/// verification and automatic SHA-256 content-fingerprint cache invalidation (canonical path +
+/// size + mtime + SHA-256 + `HAINBUCH_CCX_BIN`).
+///
+/// NEVER reports `installed_and_verified = true`, `is_execution_verified() = true`, or
+/// `is_runnable() = true` for a fake `ccx` binary that only prints `"This is Version 2.20"` on `-v`!
+pub fn detect_calculix_solver_verified() -> CalculixExecutionProbeReport {
+    let (env_override, candidates) = collect_calculix_candidates();
+    let live_fps: Vec<(PathBuf, Option<CalculixBinaryContentFingerprint>)> = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.clone(),
+                compute_calculix_content_fingerprint(c, env_override.clone()),
+            )
+        })
+        .collect();
+
+    if let Ok(guard) = calculix_verified_probe_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.env_override == env_override {
+                let prefix_matches = cached.candidate_fingerprints.len() <= live_fps.len()
+                    && cached
+                        .candidate_fingerprints
+                        .iter()
+                        .zip(live_fps.iter())
+                        .all(|(a, b)| a == b)
+                    && (cached.report.is_execution_verified()
+                        || cached.candidate_fingerprints.len() == live_fps.len());
+                if prefix_matches {
+                    return cached.report.clone();
+                }
+            }
+        }
+    }
+
+    let (cache_entry, report) = detect_calculix_solver_verified_uncached();
+    if let Ok(mut guard) = calculix_verified_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Explicitly clears ALL CalculiX probe caches (verified + banner) and executes a fresh bounded
+/// minimal-solve verification probe.
+pub fn refresh_calculix_solver_verified() -> CalculixExecutionProbeReport {
+    if let Ok(mut guard) = calculix_verified_probe_cache().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = calculix_probe_cache().lock() {
+        *guard = None;
+    }
+    let (cache_entry, report) = detect_calculix_solver_verified_uncached();
+    if let Ok(mut guard) = calculix_verified_probe_cache().lock() {
+        *guard = Some(cache_entry);
+    }
+    report
+}
+
+/// Returns a [`SolverProbeReport`] backed by [`detect_calculix_solver_verified`] (`status` is
+/// [`SolverProbeStatus::VerifiedMinimalExecution`] ONLY when minimal `C3D4` execution succeeded,
+/// and [`SolverProbeStatus::LocatedNotRunnable`] for fake binaries that fail solve execution).
+pub fn probe_calculix_solver_verified() -> SolverProbeReport {
+    detect_calculix_solver_verified().to_solver_probe_report()
+}
+
+/// Locates an execution-verified CalculiX (`ccx`) solver binary via
+/// [`detect_calculix_solver_verified`]. Fails closed (`None`) for missing binaries, non-executable
+/// files, version-only fake scripts, impostors, corrupt binaries, or timeouts.
+pub fn find_verified_calculix_binary() -> Option<PathBuf> {
+    detect_calculix_solver_verified()
         .executable_path()
         .map(Path::to_path_buf)
 }
 
+/// Locates a genuinely execution-verified (`>= 2.15` + minimal `C3D4` solve verified) CalculiX
+/// (`ccx`) solver binary with automatic SHA-256 content-fingerprint cache invalidation.
+/// Fails closed (`None`) for non-executable files, version-only fake scripts, stubs, impostors,
+/// corrupt binaries, or timeouts.
+pub fn find_calculix_binary() -> Option<PathBuf> {
+    find_verified_calculix_binary()
+}
+
 /// Executes CalculiX (`ccx -i <job_stem>`) on `inp_path` with a wall-clock timeout and parses
 /// displacements, radial TIR, Von Mises stress, contact pressure, and gap opening from `.frd`/`.dat`.
-/// Executes CalculiX (`ccx`) on an exported `.inp` deck with a wall-clock timeout and full
-/// `.frd` / `.dat` parsing.
 pub fn run_calculix_solver(
     inp_path: &Path,
     timeout_secs: u64,
@@ -11456,12 +12788,17 @@ pub fn run_calculix_solver_with_context(
             inp_path.display()
         )));
     }
-    let ccx_bin = match probe_calculix_solver().status {
-        SolverProbeStatus::RunnableVersionCompatible { path, .. }
-        | SolverProbeStatus::VerifiedMinimalExecution { path, .. } => path,
+    let ccx_bin = match detect_calculix_solver_verified().status {
+        SolverProbeStatus::VerifiedMinimalExecution { path, .. } => path,
+        SolverProbeStatus::RunnableVersionCompatible { path, .. } => {
+            return Err(CoreError::InvalidDocument(format!(
+                "CalculiX (ccx) unter '{}' wurde nur per Versionsbanner erkannt, aber nicht per Minimal-Solve verifiziert.",
+                path.display()
+            )));
+        }
         SolverProbeStatus::LocatedNotRunnable { path, reason } => {
             return Err(CoreError::InvalidDocument(format!(
-                "CalculiX (ccx) gefunden unter '{}', aber nicht ausfuehrbar/kompatibel: {reason}",
+                "CalculiX (ccx) gefunden unter '{}', aber Ausfuehrungsprobe fehlgeschlagen/inkompatibel: {reason}",
                 path.display()
             )));
         }

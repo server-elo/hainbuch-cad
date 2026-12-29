@@ -8604,6 +8604,7 @@ mod tests {
             num_dofs: 4800,
             cg_iterations: 42,
             converged: true,
+            numerical_solve_converged: true,
             youngs_modulus_mpa: 210_000.0,
             poissons_ratio: 0.3,
             yield_strength_mpa: 750.0,
@@ -8635,6 +8636,21 @@ mod tests {
                 warnings: Vec::new(),
             }),
             integrity: None,
+            physical_validity: crate::fem::FemPhysicalValidityAssessment {
+                verdict: crate::fem::FemPhysicalValidityVerdict::ValidSmallStrainWithinYield,
+                yield_exceeded: false,
+                large_deformation_invalidates_linear_theory: false,
+                mesh_quality_unverified: false,
+                missing_or_invalid_assumptions: false,
+                characteristic_length_mm: 100.0,
+                min_bbox_span_mm: 50.0,
+                max_displacement_to_char_len_ratio: 0.0005,
+                max_displacement_to_min_span_ratio: 0.001,
+                small_deformation_ratio_limit: crate::fem::LINEAR_SMALL_DEFORMATION_RATIO_LIMIT,
+                reasons: Vec::new(),
+            },
+            overall_verdict: crate::verify::OverallEngineeringVerdict::Pass,
+            safety_release_allowed: false,
         };
 
         // 1. Marginal SF=1.51 vs 1.50 on single-mesh Tet10 (unverified GCI):

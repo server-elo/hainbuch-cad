@@ -12,9 +12,97 @@
 //! - API 610 / ISO 21940 separation margin audit at `operating_rpm`.
 
 use crate::metrology::BalancingAxis;
+use crate::verify::OverallEngineeringVerdict;
 use hainbuch_kernel::{InertiaTensor, MassProperties};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+
+pub use crate::fem::{
+    evaluate_combined_modal_campbell_verdict, CombinedModalCampbellVerdict,
+    ModalCampbellFrequencyDiscrepancy,
+};
+
+/// Maximum physically credible rotor rim tangential velocity (m/s) for linear rigid-rotor
+/// metallic shaft-bearing Campbell analysis (Mach ~1.3 in air; steel thin-ring hoop stress
+/// already reaches ~1,590 MPa at 450 m/s, exceeding structural steel yield/UTS).
+pub const CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S: f64 = 450.0;
+
+/// Maximum physically credible thin-ring centrifugal hoop stress reference `rho * v_tip^2` (MPa)
+/// before a linear shaft-bearing model is unequivocally outside metallic rotor burst validity.
+pub const CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA: f64 = 1_500.0;
+
+/// Upper physical operating-speed envelope (RPM) for mechanical spindle/rotor Campbell screening.
+pub const CAMPBELL_MAX_PHYSICAL_OPERATING_RPM: f64 = 500_000.0;
+
+/// Upper physical resonance search window ceiling (RPM) preventing unphysical sweep overflow
+/// (e.g. `1e9 rpm` -> `2.5e9 rpm` search window).
+pub const CAMPBELL_MAX_PHYSICAL_SEARCH_RPM: f64 = 1_250_000.0;
+
+/// Strict validated Campbell RPM inputs returned by [`validate_campbell_rpm_inputs`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedCampbellRpmInputs {
+    pub operating_rpm: f64,
+    pub max_rpm: f64,
+    pub max_rpm_was_defaulted: bool,
+}
+
+/// Strictly validates Campbell diagram RPM inputs without silent clamping or fallback.
+///
+/// - Rejects non-finite, zero, or negative `operating_rpm`.
+/// - Rejects `operating_rpm > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM` (e.g. `1e9 rpm`).
+/// - When `max_rpm` is `Some(m)`, rejects non-finite, `<= 0`, `< operating_rpm`, or
+///   `> CAMPBELL_MAX_PHYSICAL_SEARCH_RPM`.
+/// - When `max_rpm` is `None`, derives a documented default window `(2.5 * operating_rpm).max(24_000)`
+///   capped cleanly at `CAMPBELL_MAX_PHYSICAL_SEARCH_RPM`.
+pub fn validate_campbell_rpm_inputs(
+    operating_rpm: f64,
+    max_rpm: Option<f64>,
+) -> Result<ValidatedCampbellRpmInputs, String> {
+    if !operating_rpm.is_finite() || operating_rpm <= 0.0 {
+        return Err(format!(
+            "Invalid Campbell operating_rpm={operating_rpm}: must be finite and > 0 rpm."
+        ));
+    }
+    if operating_rpm > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM {
+        return Err(format!(
+            "Invalid Campbell operating_rpm={operating_rpm:.3e} rpm: exceeds physical spindle/rotor operating-speed validity ceiling ({CAMPBELL_MAX_PHYSICAL_OPERATING_RPM:.0} rpm)."
+        ));
+    }
+    match max_rpm {
+        Some(m) => {
+            if !m.is_finite() || m <= 0.0 {
+                return Err(format!(
+                    "Invalid Campbell max_rpm={m}: must be finite and > 0 rpm."
+                ));
+            }
+            if m < operating_rpm {
+                return Err(format!(
+                    "Invalid Campbell max_rpm={m:.2} rpm: must be >= operating_rpm ({operating_rpm:.2} rpm)."
+                ));
+            }
+            if m > CAMPBELL_MAX_PHYSICAL_SEARCH_RPM {
+                return Err(format!(
+                    "Invalid Campbell max_rpm={m:.3e} rpm: exceeds physical resonance search ceiling ({CAMPBELL_MAX_PHYSICAL_SEARCH_RPM:.0} rpm)."
+                ));
+            }
+            Ok(ValidatedCampbellRpmInputs {
+                operating_rpm,
+                max_rpm: m,
+                max_rpm_was_defaulted: false,
+            })
+        }
+        None => {
+            let derived = (operating_rpm * 2.5)
+                .max(default_max_rpm())
+                .min(CAMPBELL_MAX_PHYSICAL_SEARCH_RPM);
+            Ok(ValidatedCampbellRpmInputs {
+                operating_rpm,
+                max_rpm: derived,
+                max_rpm_was_defaulted: true,
+            })
+        }
+    }
+}
 
 fn default_operating_rpm() -> f64 {
     8_000.0
@@ -109,6 +197,102 @@ pub enum CampbellStatus {
     Pass,
     Fail,
     NotVerified,
+}
+
+/// Physical operating-envelope validity classification for a Campbell rotordynamics evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CampbellPhysicalValidityVerdict {
+    ValidWithinPhysicalEnvelope,
+    OutOfPhysicalValidity,
+    InvalidInput,
+    #[default]
+    NotVerified,
+}
+
+/// Transparent physical-envelope diagnostics (rim velocity, thin-ring centrifugal hoop stress,
+/// and speed/search-window validity ceilings) preventing unphysical `PASS` claims (e.g. `1e9 rpm`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampbellPhysicalValidity {
+    pub verdict: CampbellPhysicalValidityVerdict,
+    pub bounding_outer_radius_mm: f64,
+    pub v_tip_m_s: f64,
+    pub centrifugal_hoop_stress_mpa: f64,
+    pub max_allowed_tip_speed_m_s: f64,
+    pub max_allowed_hoop_stress_mpa: f64,
+    pub max_allowed_operating_rpm: f64,
+    pub max_allowed_search_rpm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity_limit_reason: Option<String>,
+}
+
+impl Default for CampbellPhysicalValidity {
+    fn default() -> Self {
+        Self {
+            verdict: CampbellPhysicalValidityVerdict::NotVerified,
+            bounding_outer_radius_mm: 0.0,
+            v_tip_m_s: 0.0,
+            centrifugal_hoop_stress_mpa: 0.0,
+            max_allowed_tip_speed_m_s: CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S,
+            max_allowed_hoop_stress_mpa: CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA,
+            max_allowed_operating_rpm: CAMPBELL_MAX_PHYSICAL_OPERATING_RPM,
+            max_allowed_search_rpm: CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
+            validity_limit_reason: Some("Physical validity envelope not yet evaluated.".into()),
+        }
+    }
+}
+
+/// Explicit physical model formulation class for [`CampbellReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RotorModelKind {
+    /// Reduced 4-DOF rigid-rotor lumped-inertia gyroscopic shaft-bearing model (overhung
+    /// Jeffcott / Stodola-Green with discrete spindle bearing stiffness `k_r`, span `S`, overhang `L`).
+    #[default]
+    Reduced1DLumpedTimoshenkoShaftBearing,
+}
+
+/// Explicit provenance & modeling-assumption record attached to every [`CampbellReport`],
+/// preventing false equivalence with 3D continuum elastic modal FEM frequencies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotorModelProvenance {
+    pub model_kind: RotorModelKind,
+    pub geometry_source: String,
+    pub spin_axis: BalancingAxis,
+    pub mass_kg: f64,
+    pub polar_inertia_ip_kg_m2: f64,
+    pub transverse_inertia_it_kg_m2: f64,
+    pub bearing_stiffness_n_mm: f64,
+    pub bearing_span_mm: f64,
+    pub overhang_mm: f64,
+    pub bearing_damping_ratio: f64,
+    pub bearing_anisotropy_ratio: f64,
+    /// Always `true`: reduced 1D shaft-bearing critical speeds are NOT equivalent to 3D continuum
+    /// rigidly-clamped elastic body eigenfrequencies.
+    pub not_equivalent_to_3d_continuum_modal: bool,
+    /// Always `false`: analytical shaft-bearing model alone is not an experimental spin test.
+    pub externally_physically_validated: bool,
+    pub explanation: String,
+}
+
+impl Default for RotorModelProvenance {
+    fn default() -> Self {
+        Self {
+            model_kind: RotorModelKind::Reduced1DLumpedTimoshenkoShaftBearing,
+            geometry_source: "OCCT B-Rep MassProperties + InertiaTensor".into(),
+            spin_axis: BalancingAxis::Y,
+            mass_kg: 0.0,
+            polar_inertia_ip_kg_m2: 0.0,
+            transverse_inertia_it_kg_m2: 0.0,
+            bearing_stiffness_n_mm: 0.0,
+            bearing_span_mm: 0.0,
+            overhang_mm: 0.0,
+            bearing_damping_ratio: 0.0,
+            bearing_anisotropy_ratio: 1.0,
+            not_equivalent_to_3d_continuum_modal: true,
+            externally_physically_validated: false,
+            explanation: "Reduced 4-DOF overhung lumped-inertia gyroscopic shaft-bearing model (rigid rotor mass/inertia on elastic spindle bearings); NOT equivalent to 3D continuum elastic modal FEM with rigid clamping.".into(),
+        }
+    }
 }
 
 /// Whirl direction of a gyroscopic rotor mode.
@@ -210,6 +394,19 @@ pub struct CampbellReport {
     pub speed_points: Vec<CampbellSpeedPoint>,
     pub warnings: Vec<String>,
     pub summary_de: String,
+    /// Authoritative fail-closed physical operating-envelope audit (tip speed, hoop stress, RPM bounds).
+    #[serde(default)]
+    pub physical_validity: CampbellPhysicalValidity,
+    /// Explicit operational-release gate (`false` whenever out of physical validity, resonance failed,
+    /// singular orbit, or incomplete Sturm search — NEVER `true` at `1e9 rpm`!).
+    #[serde(default)]
+    pub operational_release_allowed: bool,
+    /// Explicit reduced-model provenance & boundary-assumption record (never conflated with 3D modal FEM).
+    #[serde(default)]
+    pub model_provenance: RotorModelProvenance,
+    /// Authoritative typed overall verdict (`PASS` | `FAIL` | `NOT_VERIFIED`).
+    #[serde(default)]
+    pub overall_verdict: OverallEngineeringVerdict,
 }
 
 /// Evaluates a real polynomial given in descending powers `[c_d, ..., c_0]` and its magnitude bound.
@@ -1234,6 +1431,160 @@ where
     roots
 }
 
+fn compute_bounding_outer_radius_mm(mp: &MassProperties, spin_axis: BalancingAxis) -> f64 {
+    let valid_vec = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
+    if !valid_vec(mp.bbox_min) || !valid_vec(mp.bbox_max) || !valid_vec(mp.center_of_mass) {
+        return 0.0;
+    }
+    let axis_ext = |idx: usize| -> f64 {
+        let d_max = (mp.bbox_max[idx] - mp.center_of_mass[idx]).abs();
+        let d_min = (mp.bbox_min[idx] - mp.center_of_mass[idx]).abs();
+        let half_span = 0.5 * (mp.bbox_max[idx] - mp.bbox_min[idx]).abs();
+        d_max.max(d_min).max(half_span)
+    };
+    let (a, b) = match spin_axis {
+        BalancingAxis::X => (1usize, 2usize),
+        BalancingAxis::Y => (0usize, 2usize),
+        BalancingAxis::Z => (0usize, 1usize),
+    };
+    axis_ext(a).max(axis_ext(b))
+}
+
+fn assess_campbell_physical_validity(
+    mp: &MassProperties,
+    density_g_cm3: f64,
+    cfg: &CampbellConfig,
+    search_max_rpm: f64,
+) -> CampbellPhysicalValidity {
+    let r_outer_mm = compute_bounding_outer_radius_mm(mp, cfg.spin_axis);
+    if !cfg.operating_rpm.is_finite()
+        || cfg.operating_rpm <= 0.0
+        || !cfg.max_rpm.is_finite()
+        || cfg.max_rpm <= 0.0
+        || !density_g_cm3.is_finite()
+        || density_g_cm3 <= 0.0
+        || !r_outer_mm.is_finite()
+        || r_outer_mm <= 0.0
+    {
+        return CampbellPhysicalValidity {
+            verdict: CampbellPhysicalValidityVerdict::InvalidInput,
+            bounding_outer_radius_mm: if r_outer_mm.is_finite() {
+                r_outer_mm
+            } else {
+                0.0
+            },
+            v_tip_m_s: 0.0,
+            centrifugal_hoop_stress_mpa: 0.0,
+            max_allowed_tip_speed_m_s: CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S,
+            max_allowed_hoop_stress_mpa: CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA,
+            max_allowed_operating_rpm: CAMPBELL_MAX_PHYSICAL_OPERATING_RPM,
+            max_allowed_search_rpm: CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
+            validity_limit_reason: Some(
+                "Invalid or non-finite rotor geometry/density/RPM input for physical validity check."
+                    .into(),
+            ),
+        };
+    }
+
+    let omega_rad_s = 2.0 * PI * cfg.operating_rpm / 60.0;
+    let r_outer_m = r_outer_mm * 1.0e-3;
+    let v_tip_m_s = omega_rad_s * r_outer_m;
+    let rho_kg_m3 = density_g_cm3 * 1_000.0;
+    let centrifugal_hoop_stress_mpa = rho_kg_m3 * v_tip_m_s * v_tip_m_s * 1.0e-6;
+
+    let mut violations: Vec<String> = Vec::new();
+    if cfg.operating_rpm > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM {
+        violations.push(format!(
+            "operating_rpm={:.3e} rpm > physical spindle ceiling {:.0} rpm",
+            cfg.operating_rpm, CAMPBELL_MAX_PHYSICAL_OPERATING_RPM
+        ));
+    }
+    if !search_max_rpm.is_finite() || search_max_rpm > CAMPBELL_MAX_PHYSICAL_SEARCH_RPM {
+        violations.push(format!(
+            "search_max_rpm={:.3e} rpm > physical resonance search ceiling {:.0} rpm",
+            search_max_rpm, CAMPBELL_MAX_PHYSICAL_SEARCH_RPM
+        ));
+    }
+    if !v_tip_m_s.is_finite() || v_tip_m_s > CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S {
+        violations.push(format!(
+            "rim tip velocity v_tip={:.2} m/s (R_outer={:.2} mm) > physical limit {:.1} m/s",
+            v_tip_m_s, r_outer_mm, CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S
+        ));
+    }
+    if !centrifugal_hoop_stress_mpa.is_finite()
+        || centrifugal_hoop_stress_mpa > CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA
+    {
+        violations.push(format!(
+            "thin-ring centrifugal hoop stress sigma_hoop={:.2} MPa > metallic burst validity limit {:.1} MPa",
+            centrifugal_hoop_stress_mpa, CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA
+        ));
+    }
+
+    if violations.is_empty() {
+        CampbellPhysicalValidity {
+            verdict: CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope,
+            bounding_outer_radius_mm: r_outer_mm,
+            v_tip_m_s,
+            centrifugal_hoop_stress_mpa,
+            max_allowed_tip_speed_m_s: CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S,
+            max_allowed_hoop_stress_mpa: CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA,
+            max_allowed_operating_rpm: CAMPBELL_MAX_PHYSICAL_OPERATING_RPM,
+            max_allowed_search_rpm: CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
+            validity_limit_reason: None,
+        }
+    } else {
+        CampbellPhysicalValidity {
+            verdict: CampbellPhysicalValidityVerdict::OutOfPhysicalValidity,
+            bounding_outer_radius_mm: r_outer_mm,
+            v_tip_m_s: if v_tip_m_s.is_finite() {
+                v_tip_m_s
+            } else {
+                f64::MAX
+            },
+            centrifugal_hoop_stress_mpa: if centrifugal_hoop_stress_mpa.is_finite() {
+                centrifugal_hoop_stress_mpa
+            } else {
+                f64::MAX
+            },
+            max_allowed_tip_speed_m_s: CAMPBELL_MAX_PHYSICAL_TIP_SPEED_M_S,
+            max_allowed_hoop_stress_mpa: CAMPBELL_MAX_PHYSICAL_HOOP_STRESS_MPA,
+            max_allowed_operating_rpm: CAMPBELL_MAX_PHYSICAL_OPERATING_RPM,
+            max_allowed_search_rpm: CAMPBELL_MAX_PHYSICAL_SEARCH_RPM,
+            validity_limit_reason: Some(format!(
+                "Out of physical validity envelope: {}",
+                violations.join("; ")
+            )),
+        }
+    }
+}
+
+fn build_rotor_model_provenance(
+    cfg: &CampbellConfig,
+    mass_kg: f64,
+    ip_kg_m2: f64,
+    it_kg_m2: f64,
+) -> RotorModelProvenance {
+    RotorModelProvenance {
+        model_kind: RotorModelKind::Reduced1DLumpedTimoshenkoShaftBearing,
+        geometry_source: "OCCT B-Rep MassProperties + InertiaTensor".into(),
+        spin_axis: cfg.spin_axis,
+        mass_kg,
+        polar_inertia_ip_kg_m2: ip_kg_m2,
+        transverse_inertia_it_kg_m2: it_kg_m2,
+        bearing_stiffness_n_mm: cfg.bearing_stiffness_n_mm,
+        bearing_span_mm: cfg.bearing_span_mm,
+        overhang_mm: cfg.overhang_mm,
+        bearing_damping_ratio: cfg.bearing_damping_ratio,
+        bearing_anisotropy_ratio: cfg.bearing_anisotropy_ratio,
+        not_equivalent_to_3d_continuum_modal: true,
+        externally_physically_validated: false,
+        explanation: format!(
+            "Reduced 4-DOF overhung lumped-inertia gyroscopic shaft-bearing model (m={mass_kg:.4} kg, Ip={ip_kg_m2:.4e} kg*m^2, It={it_kg_m2:.4e} kg*m^2, k_r={:.0} N/mm, span={:.1} mm, overhang={:.1} mm); rigid rotor on elastic spindle bearings — NOT equivalent to 3D continuum elastic modal FEM with rigid base clamping.",
+            cfg.bearing_stiffness_n_mm, cfg.bearing_span_mm, cfg.overhang_mm
+        ),
+    }
+}
+
 /// Computes a full speed-dependent gyroscopic Campbell diagram from B-Rep mass & inertia properties.
 pub fn compute_campbell_diagram(
     mp: &MassProperties,
@@ -1241,51 +1592,60 @@ pub fn compute_campbell_diagram(
     density_g_cm3: f64,
     cfg: &CampbellConfig,
 ) -> CampbellReport {
-    let invalid = |msg: String| CampbellReport {
-        status: CampbellStatus::NotVerified,
-        passed: false,
-        rotor_mass_kg: 0.0,
-        polar_inertia_kg_m2: 0.0,
-        transverse_inertia_kg_m2: 0.0,
-        gyroscopic_ratio_ip_over_it: 0.0,
-        static_mode1_hz: 0.0,
-        static_mode2_hz: 0.0,
-        operating_rpm: if cfg.operating_rpm.is_finite() {
-            cfg.operating_rpm
-        } else {
-            0.0
-        },
-        operating_point: CampbellSpeedPoint {
-            rpm: 0.0,
-            sync_1x_hz: 0.0,
-            sync_2x_hz: 0.0,
-            mode1_backward_hz: 0.0,
-            mode1_forward_hz: 0.0,
-            mode2_backward_hz: 0.0,
-            mode2_forward_hz: 0.0,
-        },
-        first_1x_forward_critical_rpm: None,
-        nearest_critical_rpm: None,
-        separation_margin_pct: None,
-        search_max_rpm: 0.0,
-        verified_clearance_above_op_pct: 0.0,
-        min_separation_margin_pct: cfg.min_separation_margin_pct,
-        bearing_damping_ratio: 0.0,
-        logarithmic_decrement: 0.0,
-        amplification_factor_q: None,
-        damped_mode1_forward_hz: 0.0,
-        anisotropic_minor_static_mode1_hz: None,
-        orbit_singular_resonance: false,
-        synchronous_orbit_amplitude_um: None,
-        synchronous_orbit_minor_um: None,
-        synchronous_orbit_backward_whirl: false,
-        resonance_search_complete: false,
-        resonance_search_method: "Unverified".into(),
-        resonance_residual_max_hz: 0.0,
-        critical_speeds: Vec::new(),
-        speed_points: Vec::new(),
-        warnings: vec![msg.clone()],
-        summary_de: format!("NOT_VERIFIED: {msg}"),
+    let invalid = |msg: String| {
+        let mut pv = assess_campbell_physical_validity(mp, density_g_cm3, cfg, 0.0);
+        pv.verdict = CampbellPhysicalValidityVerdict::InvalidInput;
+        pv.validity_limit_reason = Some(msg.clone());
+        CampbellReport {
+            status: CampbellStatus::NotVerified,
+            passed: false,
+            rotor_mass_kg: 0.0,
+            polar_inertia_kg_m2: 0.0,
+            transverse_inertia_kg_m2: 0.0,
+            gyroscopic_ratio_ip_over_it: 0.0,
+            static_mode1_hz: 0.0,
+            static_mode2_hz: 0.0,
+            operating_rpm: if cfg.operating_rpm.is_finite() {
+                cfg.operating_rpm
+            } else {
+                0.0
+            },
+            operating_point: CampbellSpeedPoint {
+                rpm: 0.0,
+                sync_1x_hz: 0.0,
+                sync_2x_hz: 0.0,
+                mode1_backward_hz: 0.0,
+                mode1_forward_hz: 0.0,
+                mode2_backward_hz: 0.0,
+                mode2_forward_hz: 0.0,
+            },
+            first_1x_forward_critical_rpm: None,
+            nearest_critical_rpm: None,
+            separation_margin_pct: None,
+            search_max_rpm: 0.0,
+            verified_clearance_above_op_pct: 0.0,
+            min_separation_margin_pct: cfg.min_separation_margin_pct,
+            bearing_damping_ratio: 0.0,
+            logarithmic_decrement: 0.0,
+            amplification_factor_q: None,
+            damped_mode1_forward_hz: 0.0,
+            anisotropic_minor_static_mode1_hz: None,
+            orbit_singular_resonance: false,
+            synchronous_orbit_amplitude_um: None,
+            synchronous_orbit_minor_um: None,
+            synchronous_orbit_backward_whirl: false,
+            resonance_search_complete: false,
+            resonance_search_method: "Unverified".into(),
+            resonance_residual_max_hz: 0.0,
+            critical_speeds: Vec::new(),
+            speed_points: Vec::new(),
+            warnings: vec![msg.clone()],
+            summary_de: format!("NOT_VERIFIED: {msg}"),
+            physical_validity: pv,
+            operational_release_allowed: false,
+            model_provenance: build_rotor_model_provenance(cfg, 0.0, 0.0, 0.0),
+            overall_verdict: OverallEngineeringVerdict::NotVerified,
+        }
     };
 
     if !density_g_cm3.is_finite()
@@ -1373,6 +1733,97 @@ pub fn compute_campbell_diagram(
     };
 
     let sweep_max = cfg.max_rpm.max(cfg.operating_rpm * 1.25);
+    let search_max_rpm = sweep_max.max(cfg.operating_rpm * 2.5);
+    let physical_validity =
+        assess_campbell_physical_validity(mp, density_g_cm3, cfg, search_max_rpm);
+    let model_provenance = build_rotor_model_provenance(cfg, rotor_mass_kg, ip_kg_m2, it_kg_m2);
+
+    // Hard fail-closed block for unphysical/overflow RPM regimes (e.g. 1e9 rpm -> 2.5e9 search window):
+    // NEVER sweep bogus 1e9+ RPM ranges and NEVER return PASS or claim operational release!
+    if !sweep_max.is_finite()
+        || !search_max_rpm.is_finite()
+        || cfg.operating_rpm > CAMPBELL_MAX_PHYSICAL_OPERATING_RPM
+        || search_max_rpm > CAMPBELL_MAX_PHYSICAL_SEARCH_RPM
+    {
+        let reason = physical_validity
+            .validity_limit_reason
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "Unphysical operating/search RPM envelope (operating_rpm={:.3e}, search_max_rpm={:.3e}).",
+                    cfg.operating_rpm, search_max_rpm
+                )
+            });
+        let static_pt = rotor.eval_point(0.0).unwrap_or(CampbellSpeedPoint {
+            rpm: 0.0,
+            sync_1x_hz: 0.0,
+            sync_2x_hz: 0.0,
+            mode1_backward_hz: 0.0,
+            mode1_forward_hz: 0.0,
+            mode2_backward_hz: 0.0,
+            mode2_forward_hz: 0.0,
+        });
+        let gyro_ratio = ip_kg_m2 / it_kg_m2;
+        return CampbellReport {
+            status: CampbellStatus::Fail,
+            passed: false,
+            rotor_mass_kg,
+            polar_inertia_kg_m2: ip_kg_m2,
+            transverse_inertia_kg_m2: it_kg_m2,
+            gyroscopic_ratio_ip_over_it: gyro_ratio,
+            static_mode1_hz: static_pt.mode1_forward_hz,
+            static_mode2_hz: static_pt.mode2_forward_hz,
+            operating_rpm: cfg.operating_rpm,
+            operating_point: CampbellSpeedPoint {
+                rpm: cfg.operating_rpm,
+                sync_1x_hz: cfg.operating_rpm / 60.0,
+                sync_2x_hz: 2.0 * cfg.operating_rpm / 60.0,
+                mode1_backward_hz: 0.0,
+                mode1_forward_hz: 0.0,
+                mode2_backward_hz: 0.0,
+                mode2_forward_hz: 0.0,
+            },
+            first_1x_forward_critical_rpm: None,
+            nearest_critical_rpm: None,
+            separation_margin_pct: None,
+            search_max_rpm: if search_max_rpm.is_finite() {
+                search_max_rpm
+            } else {
+                0.0
+            },
+            verified_clearance_above_op_pct: 0.0,
+            min_separation_margin_pct: cfg.min_separation_margin_pct,
+            bearing_damping_ratio: cfg.bearing_damping_ratio,
+            logarithmic_decrement: 0.0,
+            amplification_factor_q: (cfg.bearing_damping_ratio > 1e-9)
+                .then_some(1.0 / (2.0 * cfg.bearing_damping_ratio)),
+            damped_mode1_forward_hz: 0.0,
+            anisotropic_minor_static_mode1_hz: if !rotor.is_isotropic() {
+                Some(static_pt.mode1_backward_hz)
+            } else {
+                None
+            },
+            orbit_singular_resonance: false,
+            synchronous_orbit_amplitude_um: None,
+            synchronous_orbit_minor_um: None,
+            synchronous_orbit_backward_whirl: false,
+            resonance_search_complete: false,
+            resonance_search_method: "BlockedOutOfPhysicalValidity".into(),
+            resonance_residual_max_hz: 0.0,
+            critical_speeds: Vec::new(),
+            speed_points: Vec::new(),
+            warnings: vec![reason.clone()],
+            summary_de: format!(
+                "FAIL [OUT_OF_PHYSICAL_VALIDITY]: {reason} (v_tip={:.2} m/s, sigma_hoop={:.2} MPa; Freigabe blockiert).",
+                physical_validity.v_tip_m_s, physical_validity.centrifugal_hoop_stress_mpa
+            ),
+            physical_validity,
+            operational_release_allowed: false,
+            model_provenance,
+            overall_verdict: OverallEngineeringVerdict::Fail,
+        };
+    }
+
     let steps = cfg.rpm_steps.clamp(9, 241);
     let mut speed_points = Vec::with_capacity(steps);
     for i in 0..steps {
@@ -1403,8 +1854,6 @@ pub fn compute_campbell_diagram(
         None
     };
 
-    // Search exact coupled 4-DOF critical speed crossings up to max(sweep_max, 2.5 * operating_rpm)
-    let search_max_rpm = sweep_max.max(cfg.operating_rpm * 2.5);
     let mut orders = vec![1u32, 2u32];
     if cfg.harmonic_order >= 3 && !orders.contains(&cfg.harmonic_order) {
         orders.push(cfg.harmonic_order);
@@ -1565,17 +2014,41 @@ pub fn compute_campbell_diagram(
     let verified_clearance_above_op_pct =
         ((search_max_rpm - cfg.operating_rpm) / cfg.operating_rpm * 100.0).max(0.0);
 
+    let physical_ok =
+        physical_validity.verdict == CampbellPhysicalValidityVerdict::ValidWithinPhysicalEnvelope;
     let margin_ok = !orbit_singular_resonance
         && match separation_margin_pct {
             Some(sm) => sm >= cfg.min_separation_margin_pct,
             None => verified_clearance_above_op_pct >= cfg.min_separation_margin_pct,
         };
-    let (status, passed) = if !resonance_search_complete {
-        (CampbellStatus::NotVerified, false)
+    let (status, passed, operational_release_allowed, overall_verdict) = if !physical_ok {
+        (
+            CampbellStatus::Fail,
+            false,
+            false,
+            OverallEngineeringVerdict::Fail,
+        )
+    } else if !resonance_search_complete {
+        (
+            CampbellStatus::NotVerified,
+            false,
+            false,
+            OverallEngineeringVerdict::NotVerified,
+        )
     } else if margin_ok {
-        (CampbellStatus::Pass, true)
+        (
+            CampbellStatus::Pass,
+            true,
+            true,
+            OverallEngineeringVerdict::Pass,
+        )
     } else {
-        (CampbellStatus::Fail, false)
+        (
+            CampbellStatus::Fail,
+            false,
+            false,
+            OverallEngineeringVerdict::Fail,
+        )
     };
     let resonance_search_method = if rotor.is_isotropic() {
         "ClosedFormQuadratic+ResidualVerified+BidirectionalScan".to_string()
@@ -1584,6 +2057,11 @@ pub fn compute_campbell_diagram(
     };
 
     let mut warnings = search_warnings;
+    if !physical_ok {
+        if let Some(ref reason) = physical_validity.validity_limit_reason {
+            warnings.push(format!("PHYSIKALISCHE GUELTIGKEITSGRENZE: {reason}"));
+        }
+    }
     if orbit_singular_resonance {
         warnings.push(format!(
             "SINGULAERE RESONANZ bei {:.0} rpm (ungedaempft, zeta={:.4}): Stationaeres lineares Modell ist mathematisch singulaer — keine endliche Orbit-Amplitude berechenbar.",
@@ -1620,13 +2098,22 @@ pub fn compute_campbell_diagram(
         Some(sm) => format!("{sm:.1}%"),
         None => format!("keine Kreuzung <= {search_max_rpm:.0} rpm"),
     };
+    let validity_tag = if !physical_ok {
+        format!(
+            " [OUT_OF_PHYSICAL_VALIDITY: v_tip={:.1} m/s, sigma_hoop={:.1} MPa]",
+            physical_validity.v_tip_m_s, physical_validity.centrifugal_hoop_stress_mpa
+        )
+    } else {
+        String::new()
+    };
     let summary_de = format!(
-        "{}: m={:.2} kg, I_p/I_t={:.2}, f_1(0)={:.1} Hz -> [{:.1} BWD / {:.1} FWD Hz bei {:.0} rpm], {} kritische Kreuzung(en), Sicherheitsabstand={} (Soll >= {:.0}%).",
+        "{}{}: m={:.2} kg, I_p/I_t={:.2}, f_1(0)={:.1} Hz -> [{:.1} BWD / {:.1} FWD Hz bei {:.0} rpm], {} kritische Kreuzung(en), Sicherheitsabstand={} (Soll >= {:.0}%).",
         match status {
             CampbellStatus::Pass => "PASS",
             CampbellStatus::Fail => "FAIL",
             CampbellStatus::NotVerified => "NOT_VERIFIED",
         },
+        validity_tag,
         rotor_mass_kg,
         gyro_ratio,
         static_pt.mode1_forward_hz,
@@ -1671,6 +2158,10 @@ pub fn compute_campbell_diagram(
         speed_points,
         warnings,
         summary_de,
+        physical_validity,
+        operational_release_allowed,
+        model_provenance,
+        overall_verdict,
     }
 }
 

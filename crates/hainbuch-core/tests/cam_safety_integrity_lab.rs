@@ -603,13 +603,15 @@ fn p6_controller_modal_states_and_tool_change_transitions_all_three_controllers(
         );
         match post {
             PostProcessor::IsoFanuc => {
-                assert!(cam_tilted.gcode.contains("G90 G17 G40 G49 G80"));
+                assert!(cam_tilted
+                    .gcode
+                    .contains("G90 G17 G40 G49 G80 G21 G94 G97 G54"));
                 assert!(cam_tilted.gcode.contains("G80 G40 G49"));
                 assert!(cam_tilted.gcode.contains("G68.2 "));
                 assert!(cam_tilted.gcode.contains("G69"));
             }
             PostProcessor::Siemens840D => {
-                assert!(cam_tilted.gcode.contains("G90 G17 G40 G71 G54"));
+                assert!(cam_tilted.gcode.contains("G90 G17 G40 G71 G54 G94"));
                 assert!(cam_tilted.gcode.contains("G40 D0"));
                 assert!(cam_tilted.gcode.contains("CYCLE800(1,"));
                 assert!(cam_tilted.gcode.contains("CYCLE800()"));
@@ -627,7 +629,7 @@ fn p6_controller_modal_states_and_tool_change_transitions_all_three_controllers(
 
     // === 2. NEGATIVE REGRESSIONS: ISO / Fanuc (Ref: ISO 6983-1 / FANUC 0i-MF Plus & 31i-B5) ===
     let fanuc_missing_g49 = "\
-%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G54\n\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
 T01 M06\nG43 H01 Z50.000\nS1200 M03\nG01 X10.000 Y0.000 Z0.000 F300\n\
 G00 Z50.000\nM05\nT02 M06\nG43 H02 Z50.000\nS1500 M03\nG01 X20.000 Y0.000 Z0.000 F300\n\
 G00 Z50.000\nM05\nG49\nM30\n%\n";
@@ -638,7 +640,7 @@ G00 Z50.000\nM05\nG49\nM30\n%\n";
     );
 
     let fanuc_missing_m05 = "\
-%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G54\n\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
 T01 M06\nG43 H01 Z50.000\nS1200 M03\nG01 X10.000 Y0.000 Z0.000 F300\n\
 G00 Z50.000\nG49\nT02 M06\nG43 H02 Z50.000\nS1500 M03\nG01 X20.000 Y0.000 Z0.000 F300\n\
 G00 Z50.000\nM05\nG49\nM30\n%\n";
@@ -649,7 +651,7 @@ G00 Z50.000\nM05\nG49\nM30\n%\n";
     );
 
     let fanuc_missing_g80 = "\
-%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G54\n\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
 T04 M06\nG43 H04 Z50.000\nS1500 M03\nG83 X0.000 Y0.000 Z-10.000 R2.000 Q4.0 F200\n\
 G00 X20.000 Y0.000 Z50.000\nM05\nG49\nM30\n%\n";
     let errs = validate_controller_modal_states(fanuc_missing_g80, PostProcessor::IsoFanuc);
@@ -659,7 +661,7 @@ G00 X20.000 Y0.000 Z50.000\nM05\nG49\nM30\n%\n";
     );
 
     let fanuc_h_mismatch = "\
-%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G54\n\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
 T02 M06\nG43 H05 Z50.000\nS1500 M03\nG01 X10.000 Y0.000 Z0.000 F300\n\
 G00 Z50.000\nM05\nG49\nM30\n%\n";
     let errs = validate_controller_modal_states(fanuc_h_mismatch, PostProcessor::IsoFanuc);
@@ -679,7 +681,7 @@ G00 Z50.000\nM05\nG49\nM30\n%\n";
 
     // === 3. NEGATIVE REGRESSIONS: Siemens SINUMERIK 840D sl (Ref: SINUMERIK 840D sl Programming Manual) ===
     let siemens_missing_d1 = "\
-; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54\n\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
 T01 M6\nS2000 M3\nG01 X10.000 Y0.000 Z0.000 F400\nG00 Z50.000\nM5\nM30\n";
     let errs = validate_controller_modal_states(siemens_missing_d1, PostProcessor::Siemens840D);
     assert!(
@@ -688,7 +690,7 @@ T01 M6\nS2000 M3\nG01 X10.000 Y0.000 Z0.000 F400\nG00 Z50.000\nM5\nM30\n";
     );
 
     let siemens_open_cycle800 = "\
-; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54\n\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
 T05 M6\nD1\nG00 Z50.000\nS2000 M3\n\
 CYCLE800(1,\"DMU50\",100000,57,0,0,0,0,45,0,0,0,0,1)\n\
 G01 X10.000 Y0.000 Z0.000 F400\nG00 Z50.000\nM5\nG40 D0\nT02 M6\nD1\nS2000 M3\nM5\nM30\n";
@@ -699,7 +701,7 @@ G01 X10.000 Y0.000 Z0.000 F400\nG00 Z50.000\nM5\nG40 D0\nT02 M6\nD1\nS2000 M3\nM
     );
 
     let siemens_open_mcall = "\
-; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54\n\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
 T04 M6\nD1\nG00 Z50.000\nS1500 M3\nF200\n\
 MCALL CYCLE83(50,0,2,-10,,,4,0.2,1,0,1,0)\n\
 G00 X10.000 Y10.000\nG00 Z50.000\nM5\nG40 D0\nT02 M6\nD1\nS2000 M3\nM5\nM30\n";
@@ -710,7 +712,7 @@ G00 X10.000 Y10.000\nG00 Z50.000\nM5\nG40 D0\nT02 M6\nD1\nS2000 M3\nM5\nM30\n";
     );
 
     let siemens_iso_leak = "\
-; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54\n\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
 T01 M6\nG43 H01 Z50.000\nD1\nS2000 M3\nG01 X10.000 Z0.000 F400\nG00 Z50.000\nM5\nM30\n";
     let errs = validate_controller_modal_states(siemens_iso_leak, PostProcessor::Siemens840D);
     assert!(
@@ -931,4 +933,286 @@ fn p7_cam_tap_eligibility_smooth_d10_5_no_tap_vs_explicit_thread_tapped() {
             cam.export_safety
         );
     }
+}
+
+#[test]
+fn p6b_c19b3_g94_g97_and_m05_m09_modal_audit_fail_closed_all_controllers() {
+    let tmp = TempDirGuard::new("p6b_c19b3_modal");
+    let sentinel = tmp.path.join("modal_sentinel.nc");
+    let sentinel_bytes = b"SENTINEL_C19B3_G94_G97_M05_M09_UNTOUCHED\n";
+    std::fs::write(&sentinel, sentinel_bytes).expect("write sentinel");
+
+    let flange = PartDocument::sample_hainbuch_flange();
+    let flange_out = flange.rebuild(0.25);
+    let (tilted_doc, tilted_out) = build_chamfered_tilted_and_threaded_part();
+
+    // === 1. POSITIVE CONTROLS: Generated programs on all 3 controllers (incl. adaptive + 3+2 + tapping) ===
+    for post in [
+        PostProcessor::IsoFanuc,
+        PostProcessor::Siemens840D,
+        PostProcessor::HeidenhainTnc,
+    ] {
+        let cfg = CamConfig {
+            post_processor: post,
+            enable_adaptive_trochoidal: true,
+            ..CamConfig::default()
+        };
+        let cam_flange = generate_cam_program_with_identity(
+            &flange,
+            flange_out.solid.as_ref(),
+            &flange_out.mesh,
+            &flange_out.mass_props,
+            &cfg,
+            10,
+        );
+        assert!(
+            cam_flange.controller_modal_errors.is_empty(),
+            "{post:?} adaptive flange must have 0 modal errors, got: {:?}",
+            cam_flange.controller_modal_errors
+        );
+        assert!(
+            cam_flange.export_safety.is_safe_to_export(),
+            "{post:?} adaptive flange must be SafeDraftExportable, got: {:?}",
+            cam_flange.export_safety
+        );
+
+        let cam_tilted = generate_cam_program_with_identity(
+            &tilted_doc,
+            tilted_out.solid.as_ref(),
+            &tilted_out.mesh,
+            &tilted_out.mass_props,
+            &CamConfig {
+                post_processor: post,
+                ..CamConfig::default()
+            },
+            11,
+        );
+        assert!(
+            cam_tilted.controller_modal_errors.is_empty(),
+            "{post:?} tilted/threaded must have 0 modal errors, got: {:?}",
+            cam_tilted.controller_modal_errors
+        );
+        match post {
+            PostProcessor::IsoFanuc => {
+                assert!(
+                    cam_flange
+                        .gcode
+                        .contains("G90 G17 G40 G49 G80 G21 G94 G97 G54"),
+                    "ISO/Fanuc safe start must explicitly emit G94 G97"
+                );
+                assert!(cam_flange.gcode.contains("\nM09\nM05\n"));
+            }
+            PostProcessor::Siemens840D => {
+                assert!(
+                    cam_flange.gcode.contains("G90 G17 G40 G71 G54 G94"),
+                    "Siemens 840D sl safe start must emit G-Group 15 G94"
+                );
+                assert!(cam_flange.gcode.contains("\nM9\nM5\n"));
+            }
+            PostProcessor::HeidenhainTnc => {
+                assert!(cam_flange.gcode.lines().any(|l| l.ends_with(" M9")));
+                assert!(cam_flange.gcode.lines().any(|l| l.ends_with(" M5")));
+            }
+        }
+    }
+
+    // Helper: verify tampered G-code is blocked fail-closed with 0 bytes written & sentinel untouched
+    let base_fanuc = generate_cam_program(
+        &flange,
+        &flange_out.mesh,
+        &flange_out.mass_props,
+        &CamConfig::default(),
+    );
+    assert!(base_fanuc.export_safety.is_safe_to_export());
+    let assert_fanuc_blocked = |tag: &str, bad_gcode: &str, expected_token: &str| {
+        let errs = validate_controller_modal_states(bad_gcode, PostProcessor::IsoFanuc);
+        assert!(
+            errs.iter().any(|e| e.contains(expected_token)),
+            "{tag}: expected modal error mentioning '{expected_token}', got: {errs:?}"
+        );
+        let mut tampered = base_fanuc.clone();
+        tampered.gcode = bad_gcode.to_string();
+        let verdict = validate_cam_export_safety(&tampered, None);
+        assert!(
+            !verdict.export_allowed && verdict.status == CamExportStatus::BlockedControllerModal,
+            "{tag}: export gate must block with BlockedControllerModal, got: {verdict:?}"
+        );
+        let new_target = tmp.path.join(format!("blocked_{tag}.nc"));
+        assert!(write_verified_cam_gcode_file(&sentinel, &tampered, None).is_err());
+        assert!(write_verified_cam_gcode_file(&new_target, &tampered, None).is_err());
+        assert!(
+            !new_target.exists(),
+            "{tag}: blocked export must write 0 bytes (never create target file)"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("read sentinel"),
+            sentinel_bytes,
+            "{tag}: existing sentinel must stay 100 % untouched"
+        );
+    };
+
+    // === 2. ISO / Fanuc negative regressions (G94/G97, G95/G96, M05/M09) ===
+    let fanuc_missing_g94 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nM08\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM09\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked("fanuc_missing_g94", fanuc_missing_g94, "G94");
+
+    let fanuc_missing_g97 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nM08\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM09\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked("fanuc_missing_g97", fanuc_missing_g97, "G97");
+
+    let fanuc_active_g95 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nG95\nG01 X10.000 Y0.000 Z0.000 F0.2\n\
+G00 Z50.000\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked("fanuc_active_g95", fanuc_active_g95, "G95");
+
+    let fanuc_active_g96 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nG96 S180 M03\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked("fanuc_active_g96", fanuc_active_g96, "G96");
+
+    let fanuc_m08_no_m09_before_m06 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nM08\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM05\nG49\nT02 M06\nG43 H02 Z50.000\nS1500 M03\nG01 X20.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM09\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked(
+        "fanuc_m08_no_m09_before_m06",
+        fanuc_m08_no_m09_before_m06,
+        "M09",
+    );
+
+    let fanuc_m08_no_m09_before_m30 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nM08\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM05\nG49\nM30\n%\n";
+    assert_fanuc_blocked(
+        "fanuc_m08_no_m09_before_m30",
+        fanuc_m08_no_m09_before_m30,
+        "M09",
+    );
+
+    let fanuc_m03_no_m05_before_m30 = "\
+%\nO1001 (TEST)\n(NICHT MASCHINENGEPRUEFT)\nG90 G17 G40 G49 G80 G21 G94 G97 G54\n\
+T01 M06\nG43 H01 Z50.000\nS1200 M03\nM08\nG01 X10.000 Y0.000 Z0.000 F300\n\
+G00 Z50.000\nM09\nG49\nM30\n%\n";
+    assert_fanuc_blocked(
+        "fanuc_m03_no_m05_before_m30",
+        fanuc_m03_no_m05_before_m30,
+        "M05",
+    );
+
+    // === 3. Siemens SINUMERIK 840D sl negative & G971 positive regressions ===
+    let siemens_valid_g971 = "\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G971\n\
+T01 M6\nD1\nG00 Z50.000\nS2000 M3\nM8\nG01 X10.000 Y0.000 Z0.000 F400\n\
+G00 Z50.000\nM9\nM5\nG40 D0\nM30\n";
+    let errs = validate_controller_modal_states(siemens_valid_g971, PostProcessor::Siemens840D);
+    assert!(
+        errs.is_empty(),
+        "Siemens 840D sl G971 (CSS OFF + G94 linear mm/min) must pass cleanly, got: {errs:?}"
+    );
+
+    let siemens_missing_g94 = "\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54\n\
+T01 M6\nD1\nG00 Z50.000\nS2000 M3\nG01 X10.000 Y0.000 Z0.000 F400\n\
+G00 Z50.000\nM5\nG40 D0\nM30\n";
+    let errs = validate_controller_modal_states(siemens_missing_g94, PostProcessor::Siemens840D);
+    assert!(
+        errs.iter().any(|e| e.contains("G94")),
+        "Siemens 840D must reject missing G94/G971, got: {errs:?}"
+    );
+
+    let siemens_g94_g97_group15_conflict = "\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94 G97\n\
+T01 M6\nD1\nG00 Z50.000\nS2000 M3\nG01 X10.000 Y0.000 Z0.000 F400\n\
+G00 Z50.000\nM5\nG40 D0\nM30\n";
+    let errs = validate_controller_modal_states(
+        siemens_g94_g97_group15_conflict,
+        PostProcessor::Siemens840D,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("G-Gruppe-15") || e.contains("G97")),
+        "Siemens 840D must reject same-block G94 G97 (G-Group 15 conflict / revolutional feed), got: {errs:?}"
+    );
+
+    let siemens_active_g96 = "\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
+T01 M6\nD1\nG00 Z50.000\nG96 S180 M3\nG01 X10.000 Y0.000 Z0.000 F400\n\
+G00 Z50.000\nM5\nG40 D0\nM30\n";
+    let errs = validate_controller_modal_states(siemens_active_g96, PostProcessor::Siemens840D);
+    assert!(
+        errs.iter().any(|e| e.contains("G96")),
+        "Siemens 840D must reject active G96 CSS in milling, got: {errs:?}"
+    );
+
+    let siemens_m8_no_m9_before_m6_and_m30 = "\
+; NICHT MASCHINENGEPRUEFT\nG90 G17 G40 G71 G54 G94\n\
+T01 M6\nD1\nG00 Z50.000\nS2000 M3\nM8\nG01 X10.000 Y0.000 Z0.000 F400\n\
+G00 Z50.000\nM5\nG40 D0\nT02 M6\nD1\nG00 Z50.000\nS2000 M3\nM8\n\
+G01 X20.000 Y0.000 Z0.000 F400\nG00 Z50.000\nM5\nG40 D0\nM30\n";
+    let errs = validate_controller_modal_states(
+        siemens_m8_no_m9_before_m6_and_m30,
+        PostProcessor::Siemens840D,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("M6") && e.contains("M9"))
+            && errs.iter().any(|e| e.contains("M30") && e.contains("M9")),
+        "Siemens 840D must reject active M8 without M9 before both M6 and M30, got: {errs:?}"
+    );
+
+    // === 4. Heidenhain TNC 640 Klartext negative regressions (M9/M5 & ISO G94-G97 leak) ===
+    let hh_m8_no_m9_before_tool_call_and_m30 = "\
+0 BEGIN PGM TEST MM\n\
+1 ; NICHT MASCHINENGEPRUEFT\n\
+2 BLK FORM 0.1 Z X-30 Y-30 Z0\n\
+3 BLK FORM 0.2 X+30 Y+30 Z+30\n\
+4 TOOL CALL 1 Z S3000\n\
+5 M3\n\
+6 M8\n\
+7 L X+10 Y+0 Z+0 R0 F400\n\
+8 M5\n\
+9 L Z+0 R0 FMAX M91\n\
+10 TOOL CALL 2 Z S2500\n\
+11 M3\n\
+12 M8\n\
+13 L X+20 Y+0 Z+0 R0 F400\n\
+14 M5\n\
+15 M30\n\
+16 END PGM TEST MM\n";
+    let errs = validate_controller_modal_states(
+        hh_m8_no_m9_before_tool_call_and_m30,
+        PostProcessor::HeidenhainTnc,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("TOOL CALL") && e.contains("M9"))
+            && errs.iter().any(|e| e.contains("M30") && e.contains("M9")),
+        "Heidenhain TNC must reject active M8 without M9 before both TOOL CALL and M30, got: {errs:?}"
+    );
+
+    let hh_m3_no_m5_before_m30_and_iso_g94_leak = "\
+0 BEGIN PGM TEST MM\n\
+1 ; NICHT MASCHINENGEPRUEFT\n\
+2 BLK FORM 0.1 Z X-30 Y-30 Z0\n\
+3 BLK FORM 0.2 X+30 Y+30 Z+30\n\
+4 G94\n\
+5 TOOL CALL 1 Z S3000\n\
+6 M3\n\
+7 L X+10 Y+0 Z+0 R0 F400\n\
+8 M30\n\
+9 END PGM TEST MM\n";
+    let errs = validate_controller_modal_states(
+        hh_m3_no_m5_before_m30_and_iso_g94_leak,
+        PostProcessor::HeidenhainTnc,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("G94"))
+            && errs.iter().any(|e| e.contains("M30") && e.contains("M5")),
+        "Heidenhain TNC must reject leaked ISO G94 and running M3 spindle at M30, got: {errs:?}"
+    );
 }
