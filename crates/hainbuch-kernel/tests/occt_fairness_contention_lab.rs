@@ -2,12 +2,13 @@
 //! lock-free history read, and 16-thread deterministic parity lab.
 
 use hainbuch_kernel::{
-    drain_retired_occt_resources, occt_global_mutex_profile, occt_mutex_profile,
-    occt_retirement_telemetry, occt_thread_mutex_profile, reset_occt_mutex_profile,
-    reset_occt_retirement_telemetry, reset_occt_thread_mutex_profile,
-    set_occt_retirement_caps_for_test, with_occt_cancellation, AssemblyStepPart, BrepSolid,
-    KernelCancelFlag, KernelErrorCode, PlaneFrame, DEFAULT_OCCT_RETIRE_MAX_BYTES,
-    DEFAULT_OCCT_RETIRE_MAX_SLOTS,
+    acquire_occt_kernel_lock_for_test, drain_retired_occt_resources, occt_global_mutex_profile,
+    occt_kernel_mutex_queued_waiters_for_test, occt_memory_ledger, occt_mutex_profile,
+    occt_retirement_telemetry, occt_thread_mutex_profile, reset_occt_memory_ledger_high_water,
+    reset_occt_mutex_profile, reset_occt_retirement_telemetry, reset_occt_thread_mutex_profile,
+    set_occt_retirement_caps_for_test, try_unlock_occt_kernel_mutex_for_test,
+    with_occt_cancellation, AssemblyStepPart, BrepSolid, KernelCancelFlag, KernelErrorCode,
+    OcctUnlockStatus, PlaneFrame, DEFAULT_OCCT_RETIRE_MAX_BYTES, DEFAULT_OCCT_RETIRE_MAX_SLOTS,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -1166,4 +1167,466 @@ fn stress_16_threads_mixed_ops_cancel_and_exact_sha256_parity() {
     assert_eq!(rt.pending_count, 0);
     assert_eq!(rt.pending_bytes, 0);
     assert!(total_worker_acq > 0);
+}
+
+#[test]
+fn idle_reclamation_25_and_256_and_late_enqueue_race_barrier() {
+    let _lab_guard = lock_lab_global_state();
+    let _ = drain_retired_occt_resources();
+
+    // 1. Deterministic 25-entry and 256-entry barrier tests with real `BrepSolid` drops:
+    //    After holder's final unlock to idle (WITHOUT calling `drain_retired_occt_resources()`),
+    //    pending_count and pending_bytes MUST immediately be 0!
+    for entry_count in [25usize, 256usize] {
+        let solids: Vec<BrepSolid> = (0..entry_count)
+            .map(|i| {
+                BrepSolid::make_box([12.0 + (i as f64) * 0.1, 10.0, 8.0], [0.0, 0.0, 0.0])
+                    .expect("idle reclaim box")
+            })
+            .collect();
+        let expected_retired_bytes: u64 = solids.iter().map(|s| s.accounted_memory_bytes()).sum();
+        assert!(
+            expected_retired_bytes > (entry_count as u64) * 4096,
+            "untessellated solids must account realistic > 4096 bytes each (got {expected_retired_bytes} for {entry_count})"
+        );
+
+        let _ = drain_retired_occt_resources();
+        reset_occt_retirement_telemetry();
+
+        let lock_acquired = Arc::new(Barrier::new(2));
+        let ready_to_release = Arc::new(Barrier::new(2));
+        let h_acq = Arc::clone(&lock_acquired);
+        let h_rel = Arc::clone(&ready_to_release);
+
+        let holder = thread::spawn(move || {
+            let guard = acquire_occt_kernel_lock_for_test();
+            h_acq.wait();
+            h_rel.wait();
+            // Final unlock to idle (zero waiters, zero manual drain_retired_occt_resources)!
+            drop(guard);
+        });
+
+        lock_acquired.wait();
+        drop(solids);
+        let during_hold = occt_retirement_telemetry();
+        assert_eq!(during_hold.pending_count, entry_count as u64);
+        assert_eq!(during_hold.pending_bytes, expected_retired_bytes);
+        assert_eq!(during_hold.backpressure_sync_total, 0);
+
+        ready_to_release.wait();
+        holder.join().expect("idle holder join");
+
+        // NO drain_retired_occt_resources() call! Idle transition MUST reclaim 100%!
+        let after_idle = occt_retirement_telemetry();
+        println!(
+            "IDLE_RECLAIM_{entry_count}: deferred={} drained={} pending={} pending_bytes={} expected_bytes={}",
+            after_idle.deferred_total,
+            after_idle.drained_total,
+            after_idle.pending_count,
+            after_idle.pending_bytes,
+            expected_retired_bytes
+        );
+        assert_eq!(after_idle.pending_count, 0);
+        assert_eq!(after_idle.pending_bytes, 0);
+        assert_eq!(after_idle.deferred_total, entry_count as u64);
+        assert_eq!(after_idle.drained_total, entry_count as u64);
+    }
+
+    // 2. Active-waiter bounded handoff proof: with 60 retired `BrepSolid`s AND an actively queued
+    //    waiter, holder drains only ONE bounded batch (24) before handing off to waiter; then
+    //    waiter's final unlock to idle reclaims the remaining 36 with ZERO stranded entries!
+    {
+        let solids: Vec<BrepSolid> = (0..60usize)
+            .map(|i| {
+                BrepSolid::make_box([14.0 + (i as f64) * 0.1, 10.0, 8.0], [0.0, 0.0, 0.0])
+                    .expect("waiter handoff box")
+            })
+            .collect();
+        let _ = drain_retired_occt_resources();
+        reset_occt_retirement_telemetry();
+
+        let lock_acquired = Arc::new(Barrier::new(2));
+        let ready_to_release = Arc::new(Barrier::new(2));
+        let h_acq = Arc::clone(&lock_acquired);
+        let h_rel = Arc::clone(&ready_to_release);
+
+        let holder = thread::spawn(move || {
+            let guard = acquire_occt_kernel_lock_for_test();
+            h_acq.wait();
+            h_rel.wait();
+            drop(guard);
+        });
+
+        lock_acquired.wait();
+        drop(solids);
+        assert_eq!(occt_retirement_telemetry().pending_count, 60);
+
+        let waiter = thread::spawn(move || {
+            let guard = acquire_occt_kernel_lock_for_test();
+            let pending_on_handoff = occt_retirement_telemetry().pending_count;
+            drop(guard);
+            pending_on_handoff
+        });
+
+        while occt_kernel_mutex_queued_waiters_for_test() < 1 {
+            thread::yield_now();
+        }
+        ready_to_release.wait();
+        holder.join().expect("handoff holder join");
+        let pending_on_handoff = waiter.join().expect("handoff waiter join");
+
+        let after_idle = occt_retirement_telemetry();
+        println!(
+            "WAITER_BOUNDED_HANDOFF: pending_on_handoff={} after_idle_pending={} after_idle_bytes={}",
+            pending_on_handoff, after_idle.pending_count, after_idle.pending_bytes
+        );
+        assert_eq!(
+            pending_on_handoff,
+            60 - 24,
+            "active waiter must receive handoff after bounded 24-item batch, not starve behind all 60"
+        );
+        assert_eq!(after_idle.pending_count, 0);
+        assert_eq!(after_idle.pending_bytes, 0);
+    }
+
+    // 3. Deterministic concurrent late-enqueue race barrier test (48 rounds):
+    //    Thread B drops `BrepSolid`s right as Thread A releases final ownership to idle.
+    //    ZERO manual `drain_retired_occt_resources()` calls — MUST leave 0 stranded entries every round!
+    for round in 0..48usize {
+        let batch: Vec<BrepSolid> = (0..4usize)
+            .map(|k| {
+                BrepSolid::make_box([10.0 + ((round + k) as f64) * 0.05, 10.0, 10.0], [0.0; 3])
+                    .expect("race box")
+            })
+            .collect();
+        let locked_bar = Arc::new(Barrier::new(2));
+        let race_bar = Arc::new(Barrier::new(2));
+        let h_locked = Arc::clone(&locked_bar);
+        let h_race = Arc::clone(&race_bar);
+
+        let holder = thread::spawn(move || {
+            let guard = acquire_occt_kernel_lock_for_test();
+            h_locked.wait();
+            h_race.wait();
+            drop(guard);
+        });
+
+        locked_bar.wait();
+        race_bar.wait();
+        drop(batch);
+        holder.join().expect("race holder join");
+
+        let rt = occt_retirement_telemetry();
+        assert_eq!(
+            rt.pending_count, 0,
+            "late-enqueue race round {round} left {} entries stranded in idle",
+            rt.pending_count
+        );
+        assert_eq!(
+            rt.pending_bytes, 0,
+            "late-enqueue race round {round} left {} bytes stranded in idle",
+            rt.pending_bytes
+        );
+    }
+}
+
+#[test]
+fn honest_128mib_memory_ledger_no_4096_placeholder_and_tessellation_deltas() {
+    let _lab_guard = lock_lab_global_state();
+    let _ = drain_retired_occt_resources();
+    reset_occt_retirement_telemetry();
+    reset_occt_memory_ledger_high_water();
+
+    let base_ledger = occt_memory_ledger();
+    assert_eq!(base_ledger.cap_bytes, DEFAULT_OCCT_RETIRE_MAX_BYTES);
+    assert_eq!(base_ledger.cap_slots, DEFAULT_OCCT_RETIRE_MAX_SLOTS);
+    assert_eq!(base_ledger.retired_count, 0);
+    assert_eq!(base_ledger.retired_bytes, 0);
+    assert_eq!(base_ledger.live_underflow_guards, 0);
+    assert!(
+        base_ledger.real_rss_bytes > 1_000_000,
+        "honest ledger must report real OS RSS > 1 MiB (got {})",
+        base_ledger.real_rss_bytes
+    );
+
+    // (a) Newly built untessellated solids IMMEDIATELY report realistic topological/geometric bytes
+    //     proportional to real complexity (NOT static placeholder 4096!) without calling tessellate()!
+    let simple_box = BrepSolid::make_box([25.0, 20.0, 15.0], [0.0, 0.0, 0.0]).expect("box");
+    let box_accounted = simple_box.accounted_memory_bytes();
+    let after_box = occt_memory_ledger();
+    assert!(
+        box_accounted > 4096,
+        "untessellated box must measure realistic topological bytes > 4096 (got {box_accounted})"
+    );
+    assert_eq!(
+        after_box.live_handle_count,
+        base_ledger.live_handle_count + 1
+    );
+    assert_eq!(
+        after_box.live_measured_bytes,
+        base_ledger.live_measured_bytes + box_accounted
+    );
+    assert_eq!(box_accounted, simple_box.native_memory_bytes() as u64);
+
+    let complex_plate = build_long_holder_solid();
+    let complex_untess = complex_plate.accounted_memory_bytes();
+    let after_complex = occt_memory_ledger();
+    assert!(
+        complex_untess > box_accounted * 2,
+        "untessellated 16-hole plate ({complex_untess} B) must measure far more than 6-face box ({box_accounted} B)"
+    );
+    assert_eq!(
+        after_complex.live_handle_count,
+        base_ledger.live_handle_count + 2
+    );
+    assert_eq!(
+        after_complex.live_measured_bytes,
+        base_ledger.live_measured_bytes + box_accounted + complex_untess
+    );
+
+    // (b) Tessellation updates the live ledger delta accurately (no double-counting, shrinks on
+    //     coarser re-tessellation after BRepTools::Clean, and zero underflow on drop!).
+    let _fine_mesh = complex_plate.tessellate(0.04, 0.08);
+    let complex_fine = complex_plate.accounted_memory_bytes();
+    let after_fine = occt_memory_ledger();
+    assert!(
+        complex_fine > complex_untess,
+        "fine tessellation ({complex_fine} B) must increase measured bytes above untessellated ({complex_untess} B)"
+    );
+    assert_eq!(
+        after_fine.live_handle_count,
+        base_ledger.live_handle_count + 2,
+        "tessellation must not double-count live handles"
+    );
+    assert_eq!(
+        after_fine.live_measured_bytes,
+        base_ledger.live_measured_bytes + box_accounted + complex_fine,
+        "fine tessellation must apply exact delta to live ledger"
+    );
+
+    let _coarse_mesh = complex_plate.tessellate(0.5, 0.5);
+    let complex_coarse = complex_plate.accounted_memory_bytes();
+    let after_coarse = occt_memory_ledger();
+    assert!(
+        complex_coarse < complex_fine,
+        "coarser re-tessellation ({complex_coarse} B) must shrink measured bytes below fine ({complex_fine} B)"
+    );
+    assert_eq!(
+        after_coarse.live_measured_bytes,
+        base_ledger.live_measured_bytes + box_accounted + complex_coarse,
+        "coarser re-tessellation must apply exact negative delta to live ledger"
+    );
+
+    println!(
+        "HONEST_LEDGER_MEASUREMENTS: box_untess={}B plate_untess={}B plate_fine={}B plate_coarse={}B real_rss={}B cap={}B",
+        box_accounted,
+        complex_untess,
+        complex_fine,
+        complex_coarse,
+        after_coarse.real_rss_bytes,
+        after_coarse.cap_bytes
+    );
+
+    drop(complex_plate);
+    drop(simple_box);
+    let after_drop = occt_memory_ledger();
+    assert_eq!(after_drop.live_handle_count, base_ledger.live_handle_count);
+    assert_eq!(
+        after_drop.live_measured_bytes,
+        base_ledger.live_measured_bytes
+    );
+    assert_eq!(after_drop.retired_count, 0);
+    assert_eq!(after_drop.retired_bytes, 0);
+    assert_eq!(
+        after_drop.measured_estimated_bytes,
+        after_drop.live_measured_bytes
+    );
+    assert_eq!(after_drop.live_underflow_guards, 0);
+
+    // (c) Deterministic byte-cap backpressure on UNTESSSELLATED complex solids:
+    //     With honest topological bytes (~60+ KiB each, NOT 4096 B!), dropping 6 untessellated
+    //     drilled plates against a cap of `2 * one_plate + 1024` MUST trigger deterministic
+    //     backpressure (`backpressure_sync_total >= 1`) and preserve live+retired byte conservation!
+    reset_occt_retirement_telemetry();
+    let untess_plates: Vec<BrepSolid> = (0..6).map(|_| build_long_holder_solid()).collect();
+    let one_plate_bytes = untess_plates[0].accounted_memory_bytes();
+    assert!(
+        one_plate_bytes > 20_000,
+        "untessellated plate must measure > 20 KiB (got {one_plate_bytes})"
+    );
+    let byte_cap = one_plate_bytes.saturating_mul(2) + 1024;
+    let _cap_guard = set_occt_retirement_caps_for_test(256, byte_cap);
+
+    let lock_acquired = Arc::new(Barrier::new(2));
+    let h_acq = Arc::clone(&lock_acquired);
+    let release_flag = Arc::new(AtomicBool::new(false));
+    let h_rel = Arc::clone(&release_flag);
+
+    let holder = thread::spawn(move || {
+        let guard = acquire_occt_kernel_lock_for_test();
+        h_acq.wait();
+        while !h_rel.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(guard);
+    });
+
+    lock_acquired.wait();
+    let dropper = thread::spawn(move || {
+        drop(untess_plates);
+    });
+
+    // Wait until dropper hits byte-cap backpressure and queues on the kernel mutex!
+    let t_wait = Instant::now();
+    while occt_kernel_mutex_queued_waiters_for_test() < 1 {
+        assert!(
+            t_wait.elapsed() < Duration::from_secs(5),
+            "untessellated plates must engage deterministic byte-cap backpressure"
+        );
+        thread::yield_now();
+    }
+    let mid_ledger = occt_memory_ledger();
+    assert!(mid_ledger.retired_count >= 2);
+    assert!(mid_ledger.retired_bytes >= one_plate_bytes * 2);
+    assert!(mid_ledger.retired_bytes <= byte_cap);
+    assert_eq!(
+        mid_ledger.measured_estimated_bytes,
+        mid_ledger.live_measured_bytes + mid_ledger.retired_bytes
+    );
+
+    release_flag.store(true, Ordering::Release);
+    holder.join().expect("untess bp holder join");
+    dropper.join().expect("untess bp dropper join");
+
+    let rt = occt_retirement_telemetry();
+    let final_ledger = occt_memory_ledger();
+    println!(
+        "UNTESSELLATED_BACKPRESSURE: one_plate={}B cap={}B deferred={} drained={} inline={} bp_sync={} hw_bytes={} final_pending={} final_live={}B underflows={}",
+        one_plate_bytes,
+        byte_cap,
+        rt.deferred_total,
+        rt.drained_total,
+        rt.inline_destroyed_total,
+        rt.backpressure_sync_total,
+        rt.high_water_bytes,
+        rt.pending_count,
+        final_ledger.live_measured_bytes,
+        final_ledger.live_underflow_guards
+    );
+    assert!(rt.backpressure_sync_total >= 1);
+    assert!(rt.high_water_bytes >= one_plate_bytes * 2);
+    assert!(rt.high_water_bytes <= byte_cap);
+    assert_eq!(rt.pending_count, 0);
+    assert_eq!(rt.pending_bytes, 0);
+    assert_eq!(
+        final_ledger.live_handle_count,
+        base_ledger.live_handle_count
+    );
+    assert_eq!(
+        final_ledger.live_measured_bytes,
+        base_ledger.live_measured_bytes
+    );
+    assert_eq!(final_ledger.live_underflow_guards, 0);
+}
+
+#[test]
+fn wrong_owner_and_double_unlock_observably_rejected() {
+    let _lab_guard = lock_lab_global_state();
+    let _ = drain_retired_occt_resources();
+    reset_occt_mutex_profile();
+    reset_occt_thread_mutex_profile();
+
+    // 1. Idle double unlock -> observably rejected fail-closed!
+    assert_eq!(
+        try_unlock_occt_kernel_mutex_for_test(),
+        OcctUnlockStatus::DoubleUnlock
+    );
+    let gp1 = occt_global_mutex_profile();
+    let tp1 = occt_thread_mutex_profile();
+    assert_eq!(gp1.double_unlock_rejections, 1);
+    assert_eq!(gp1.wrong_owner_unlock_rejections, 0);
+    assert_eq!(tp1.double_unlock_rejections, 1);
+    assert_eq!(tp1.wrong_owner_unlock_rejections, 0);
+
+    // 2. Holder holds lock -> non-owner thread calls unlock -> rejected as WrongOwner without
+    //    corrupting ownership or waking a queued waiter prematurely!
+    let locked_bar = Arc::new(Barrier::new(2));
+    let release_flag = Arc::new(AtomicBool::new(false));
+    let h_bar = Arc::clone(&locked_bar);
+    let h_rel = Arc::clone(&release_flag);
+
+    let holder = thread::spawn(move || {
+        let guard = acquire_occt_kernel_lock_for_test();
+        h_bar.wait();
+        while !h_rel.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        drop(guard);
+    });
+
+    locked_bar.wait();
+
+    // First wrong-owner unlock from a separate thread.
+    let intruder = thread::spawn(|| {
+        reset_occt_thread_mutex_profile();
+        let status = try_unlock_occt_kernel_mutex_for_test();
+        let tp = occt_thread_mutex_profile();
+        (status, tp)
+    });
+    let (intruder_status, intruder_tp) = intruder.join().expect("intruder join");
+    assert_eq!(intruder_status, OcctUnlockStatus::WrongOwner);
+    assert_eq!(intruder_tp.wrong_owner_unlock_rejections, 1);
+    assert_eq!(intruder_tp.double_unlock_rejections, 0);
+
+    // Queue a real OCCT operation behind the holder and confirm a second wrong-owner unlock
+    // leaves ownership intact and does NOT prematurely release the waiter!
+    let waiter_done = Arc::new(AtomicBool::new(false));
+    let w_done = Arc::clone(&waiter_done);
+    let waiter = thread::spawn(move || {
+        let s = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("waiter box");
+        let vol = s.mass_properties().volume_mm3;
+        w_done.store(true, Ordering::Release);
+        vol
+    });
+
+    while occt_kernel_mutex_queued_waiters_for_test() < 1 {
+        thread::yield_now();
+    }
+    assert_eq!(
+        try_unlock_occt_kernel_mutex_for_test(),
+        OcctUnlockStatus::WrongOwner
+    );
+    assert!(
+        !waiter_done.load(Ordering::Acquire),
+        "wrong-owner unlock must never prematurely wake a queued waiter"
+    );
+
+    // Release true owner -> waiter acquires cleanly and produces exact geometry!
+    release_flag.store(true, Ordering::Release);
+    holder.join().expect("unlock test holder join");
+    let waiter_vol = waiter.join().expect("unlock test waiter join");
+    assert!((waiter_vol - 1000.0).abs() < 1e-6);
+
+    // 3. Second idle double unlock -> observably rejected, lock remains healthy!
+    assert_eq!(
+        try_unlock_occt_kernel_mutex_for_test(),
+        OcctUnlockStatus::DoubleUnlock
+    );
+    let gp_final = occt_global_mutex_profile();
+    let tp_final = occt_thread_mutex_profile();
+    println!(
+        "UNLOCK_REJECTIONS_PASS: global(wrong_owner={} double={}) main_thread(wrong_owner={} double={})",
+        gp_final.wrong_owner_unlock_rejections,
+        gp_final.double_unlock_rejections,
+        tp_final.wrong_owner_unlock_rejections,
+        tp_final.double_unlock_rejections
+    );
+    assert_eq!(gp_final.wrong_owner_unlock_rejections, 2);
+    assert_eq!(gp_final.double_unlock_rejections, 2);
+    assert_eq!(tp_final.wrong_owner_unlock_rejections, 1);
+    assert_eq!(tp_final.double_unlock_rejections, 2);
+
+    // Verify subsequent OCCT modeling operation works cleanly.
+    let probe = BrepSolid::make_box([5.0, 5.0, 5.0], [0.0, 0.0, 0.0]).expect("post-rejection box");
+    assert!((probe.mass_properties().volume_mm3 - 125.0).abs() < 1e-6);
 }

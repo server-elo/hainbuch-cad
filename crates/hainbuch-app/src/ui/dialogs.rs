@@ -254,7 +254,8 @@ pub fn draw_dialogs(
             .resizable(true)
             .show(ctx, |ui| {
                 let mp = ctrl.mass_props;
-                let mat_verified = ctrl.doc.has_verified_material();
+                let linked_drift = ctrl.linked_source_drift_info();
+                let mat_verified = ctrl.doc.has_verified_material() && linked_drift.is_none();
                 let verified_mass_kg = ctrl.verified_mass_kg();
                 let prov = ctrl.doc.material_provenance_effective();
                 egui::ScrollArea::vertical()
@@ -284,6 +285,45 @@ pub fn draw_dialogs(
                                 .corner_radius(egui::CornerRadius::same(4))
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
+                                    if let Some(ref drift) = linked_drift {
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            RichText::new(
+                                                "DRIFT: Verknuepfte CAD-Quelle geaendert (NOT_VERIFIED)",
+                                            )
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("Ursache: {}", drift.reason))
+                                                .small()
+                                                .color(CAD_NAVY),
+                                        );
+                                        if let Some(ref live_sha) = drift.live_source_sha256 {
+                                            let old_sha = drift
+                                                .recorded_source_sha256
+                                                .as_deref()
+                                                .map(|s| &s[..s.len().min(12)])
+                                                .unwrap_or("ungebunden");
+                                            let live_short = &live_sha[..live_sha.len().min(12)];
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "SHA-256: alt {old_sha} -> live {live_short}"
+                                                ))
+                                                .small()
+                                                .color(CAD_MUTED),
+                                            );
+                                        }
+                                        if let Some(live_mat) = drift.detected_live_material {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Erkanntes Live-Material: {}",
+                                                    live_mat.name()
+                                                ))
+                                                .small()
+                                                .color(CAD_NAVY),
+                                            );
+                                        }
+                                    }
                                     ui.colored_label(
                                         HAINBUCH_RED,
                                         RichText::new(
@@ -1427,7 +1467,14 @@ pub fn draw_dialogs(
                     });
                 });
                 ui.separator();
-                ui.label(RichText::new("Kernel: OpenCASCADE Technology (OCCT) + wgpu 3D").small().color(CAD_MUTED));
+                ui.label(
+                    RichText::new(format!(
+                        "Kernel: OpenCASCADE Technology (OCCT {}) + wgpu 3D",
+                        hainbuch_kernel::occt_version()
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
                 ui.label(
                     RichText::new(format!(
                         "{}: {} (MMGS / IPS)",

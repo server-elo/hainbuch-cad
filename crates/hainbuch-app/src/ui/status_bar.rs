@@ -309,7 +309,8 @@ pub fn draw_status_bar(
                             .color(mem_col),
                     )
                     .on_hover_text(format!(
-                        "Prozess-RSS: {rss_mb}\nCache-Eintraege: {} ({:.1} MB / {:.0} MB Budget)\nOCCT Native B-Rep: {occt_mb:.2} MB\nPinned Evicted: {} ({:.1} MB)\nCache Hits/Misses: {}/{}",
+                        "Prozess-RSS: {rss_mb}\nKernel: OpenCASCADE Technology (OCCT {})\nCache-Eintraege: {} ({:.1} MB / {:.0} MB Budget)\nOCCT Native B-Rep: {occt_mb:.2} MB\nPinned Evicted: {} ({:.1} MB)\nCache Hits/Misses: {}/{}",
+                        hainbuch_kernel::occt_version(),
                         cstats.entries,
                         cstats.memory_bytes as f64 / (1024.0 * 1024.0),
                         cstats.memory_budget_bytes as f64 / (1024.0 * 1024.0),
@@ -331,7 +332,48 @@ pub fn draw_status_bar(
                     );
                     ui.separator();
 
-                    if ctrl.doc.has_verified_material() {
+                    if let Some(drift) = ctrl.linked_source_drift_info() {
+                        let old_sha = drift
+                            .recorded_source_sha256
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(12)])
+                            .unwrap_or("ungebunden");
+                        let live_sha = drift
+                            .live_source_sha256
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(12)])
+                            .unwrap_or("nicht lesbar");
+                        let live_mat = drift
+                            .detected_live_material
+                            .map(|m| m.name())
+                            .unwrap_or("UNBEKANNT");
+                        ui.label(
+                            RichText::new(
+                                "DRIFT: Verknuepfte Quelle geaendert | Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                            )
+                            .small()
+                            .strong()
+                            .color(HAINBUCH_RED),
+                        )
+                        .on_hover_text(format!(
+                            "Verknuepfte CAD-Quelle abgewichen (NOT_VERIFIED):\n{}\nSHA-256: alt={old_sha} -> live={live_sha}\nErkanntes Live-Material: {live_mat}",
+                            drift.reason
+                        ));
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} | {}F/{}E | {:.1} ms",
+                                panels
+                                    .unit_system
+                                    .format_volume_mm3(ctrl.mass_props.volume_mm3),
+                                ctrl.mass_props.num_faces,
+                                ctrl.mass_props.num_edges,
+                                ctrl.rebuild_ms,
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    } else if ctrl.doc.has_verified_material() {
                         ui.label(
                             RichText::new(format!(
                                 "{} | {} | {}F/{}E | {:.1} ms",

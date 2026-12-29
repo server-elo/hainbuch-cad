@@ -92,6 +92,15 @@ pub enum AutosaveStatus {
     Failed(String),
 }
 
+/// Structured UI readout for linked external CAD source drift banners across Desktop surfaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedSourceDriftBannerInfo {
+    pub reason: String,
+    pub recorded_source_sha256: Option<String>,
+    pub live_source_sha256: Option<String>,
+    pub detected_live_material: Option<hainbuch_core::MaterialKind>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveTransaction {
     pub label: String,
@@ -131,6 +140,7 @@ pub struct DocumentController {
     pub tnp_registry: hainbuch_core::tnp::TnpRegistry,
     pub geometry_stale: bool,
     pub blocked_feature_ids: Vec<FeatureId>,
+    pub linked_source_audit: Option<hainbuch_core::LinkedCadSourceAuditReport>,
     pub rebuild_ms: f64,
     pub autosave_status: AutosaveStatus,
     autosave_dirty_since: Option<std::time::Instant>,
@@ -169,6 +179,7 @@ impl DocumentController {
             tnp_registry: hainbuch_core::tnp::TnpRegistry::new(),
             geometry_stale: false,
             blocked_feature_ids: Vec::new(),
+            linked_source_audit: None,
             rebuild_ms: 0.0,
             autosave_status: AutosaveStatus::Idle,
             autosave_dirty_since: None,
@@ -223,16 +234,56 @@ impl DocumentController {
     }
 
     /// Commits the active transaction as ONE atomic Undo step (or discards silently if unmodified).
+    /// Direct-Edit (`DeleteFace`/`MoveFace`) transactions that produced a rebuild error fail closed
+    /// and roll back atomically with **0** Undo entries.
     pub fn commit_transaction(&mut self) -> Option<String> {
-        let tx = self.active_tx.take()?;
-        if tx.modified {
-            self.record_undo_entry(tx.snapshot, tx.label.clone());
-            self.dirty = true;
-            self.rebuild();
-            Some(tx.label)
-        } else {
-            None
+        self.commit_transaction_checked().ok().flatten()
+    }
+
+    /// Checked variant of [`Self::commit_transaction`] returning an explicit diagnostic when a
+    /// failing Direct-Edit (`DeleteFace`/`MoveFace`) transaction is atomically rolled back.
+    pub fn commit_transaction_checked(&mut self) -> Result<Option<String>, String> {
+        let Some(tx) = self.active_tx.take() else {
+            return Ok(None);
+        };
+        if !tx.modified {
+            return Ok(None);
         }
+        if let Some(fid) = tx.feature_id {
+            let is_direct_edit = self.doc.feature(fid).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::DeleteFace { .. } | FeatureKind::MoveFace { .. }
+                )
+            });
+            if is_direct_edit {
+                let err_msgs: Vec<String> = self
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.feature_id == fid && d.severity == hainbuch_core::eval::Severity::Error
+                    })
+                    .map(|d| format!("[{:?}] {}", d.code, d.message))
+                    .collect();
+                if !err_msgs.is_empty() || self.geometry_stale || self.solid.is_none() {
+                    let detail = if err_msgs.is_empty() {
+                        "Kein gueltiger 3D-Koerper nach Direct-Edit-Bearbeitung".to_string()
+                    } else {
+                        err_msgs.join("; ")
+                    };
+                    self.doc = tx.snapshot;
+                    self.rebuild_no_autosave();
+                    return Err(format!(
+                        "Direct-Edit-Aenderung '{}' konnte nicht uebernommen werden (atomarer Rollback, 0 Undo-Eintraege): {detail}",
+                        tx.label
+                    ));
+                }
+            }
+        }
+        self.record_undo_entry(tx.snapshot, tx.label.clone());
+        self.dirty = true;
+        self.rebuild();
+        Ok(Some(tx.label))
     }
 
     /// Cancels the active transaction and restores the exact pre-edit document with ZERO undo pollution.
@@ -291,7 +342,7 @@ impl DocumentController {
     pub fn commit_staged_document_with_undo(
         &mut self,
         new_doc: PartDocument,
-        out: hainbuch_core::eval::RebuildOutput,
+        mut out: hainbuch_core::eval::RebuildOutput,
         new_cache: RebuildCache,
         label: impl Into<String>,
     ) {
@@ -304,6 +355,11 @@ impl DocumentController {
         self.record_undo_entry(pre_snapshot, label.into());
         self.dirty = true;
         self.doc = new_doc;
+        let audit = self.doc.reconcile_linked_cad_sources(Some(&out));
+        if !audit.effective_material_verified {
+            out.mass_grams = 0.0;
+        }
+        self.linked_source_audit = audit.has_linked_sources.then_some(audit);
         self.rebuild_cache = new_cache;
         self.apply_rebuild_output(out);
         self.mark_autosave_dirty();
@@ -925,10 +981,146 @@ impl DocumentController {
 
     pub fn rebuild_no_autosave(&mut self) {
         let deflection = self.mesh_quality_preset.deflection_mm();
-        let out = self
+        let (out, audit) = self
             .doc
-            .rebuild_incremental(&mut self.rebuild_cache, deflection);
+            .rebuild_incremental_and_reconcile(&mut self.rebuild_cache, deflection);
+        self.linked_source_audit = audit.has_linked_sources.then_some(audit);
         self.apply_rebuild_output(out);
+    }
+
+    /// Returns `true` iff any linked external CAD source in this document drifted, went missing,
+    /// had a changed/tampered sidecar, changed geometry, or is an unbound legacy neutral import.
+    /// Pure cached read (0 disk I/O, 0 OCCT locks — safe on every idle egui frame!).
+    pub fn is_linked_source_drifted(&self) -> bool {
+        self.linked_source_audit
+            .as_ref()
+            .is_some_and(|a| a.drift_detected)
+            || self
+                .doc
+                .material_provenance
+                .as_ref()
+                .is_some_and(|p| p.source_drift_detected)
+            || self.doc.is_legacy_unbound_neutral_import()
+    }
+
+    /// Returns structured drift details for Desktop RED banners across StatusBar, FeatureManager,
+    /// Metrology, FEM, Optimize, Drawing, and Mass Properties modals (0 disk I/O, 0 OCCT locks).
+    pub fn linked_source_drift_info(&self) -> Option<LinkedSourceDriftBannerInfo> {
+        if !self.is_linked_source_drifted() {
+            return None;
+        }
+        let prov = self.doc.material_provenance.as_ref();
+        let audit = self.linked_source_audit.as_ref();
+        let first_entry = audit.and_then(|a| a.entries.first());
+        let reason = audit
+            .and_then(|a| a.drift_reason.clone())
+            .or_else(|| prov.and_then(|p| p.source_drift_reason.clone()))
+            .unwrap_or_else(|| {
+                if self.doc.is_legacy_unbound_neutral_import() {
+                    "Legacy neutral CAD import without verified material/source SHA-256 binding; explicit user confirmation required."
+                        .to_string()
+                } else {
+                    "Verknuepfte externe CAD-Quelle hat sich auf der Festplatte geaendert; explizite Benutzerbestaetigung erforderlich."
+                        .to_string()
+                }
+            });
+        let recorded_source_sha256 = first_entry
+            .and_then(|e| e.recorded_source_sha256.clone())
+            .or_else(|| prov.and_then(|p| p.linked_source_sha256.clone()));
+        let live_source_sha256 = audit
+            .and_then(|a| a.detected_live_source_sha256.clone())
+            .or_else(|| prov.and_then(|p| p.detected_live_source_sha256.clone()));
+        let detected_live_material = audit
+            .and_then(|a| a.detected_live_material)
+            .or_else(|| prov.and_then(|p| p.detected_live_material));
+        Some(LinkedSourceDriftBannerInfo {
+            reason,
+            recorded_source_sha256,
+            live_source_sha256,
+            detected_live_material,
+        })
+    }
+
+    /// Reconciles live external linked CAD sources against disk + live B-Rep rebuild.
+    /// Used on explicit save, verify, and analysis entry points (NEVER on idle frames).
+    pub fn reconcile_linked_sources_live(
+        &mut self,
+    ) -> Option<hainbuch_core::LinkedCadSourceAuditReport> {
+        if !self.doc.has_external_linked_cad_sources() {
+            self.linked_source_audit = None;
+            return None;
+        }
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let (out, audit) = self
+            .doc
+            .rebuild_incremental_and_reconcile(&mut self.rebuild_cache, deflection);
+        self.linked_source_audit = Some(audit.clone());
+        self.apply_rebuild_output(out);
+        Some(audit)
+    }
+
+    /// Fast on-disk byte-check before analysis/verify: runs a full rebuild + reconcile ONLY when
+    /// live disk bytes/sidecar drifted or no cached audit exists yet.
+    pub fn reconcile_linked_sources_if_changed_on_disk(
+        &mut self,
+    ) -> Option<hainbuch_core::LinkedCadSourceAuditReport> {
+        if !self.doc.has_external_linked_cad_sources() {
+            self.linked_source_audit = None;
+            return None;
+        }
+        let pre_audit = self.doc.audit_linked_cad_sources(None);
+        if pre_audit.drift_detected || self.linked_source_audit.is_none() {
+            self.reconcile_linked_sources_live()
+        } else {
+            self.linked_source_audit = Some(pre_audit.clone());
+            Some(pre_audit)
+        }
+    }
+
+    /// Explicitly confirms and refreshes drifted linked external CAD source(s) via
+    /// [`PartDocument::confirm_linked_cad_source_refresh`], recomputing verified `mass_grams`
+    /// and pushing **exactly 1** atomic Undo step on success (**0** Undo steps on failure).
+    pub fn confirm_linked_source_refresh_with_undo(
+        &mut self,
+        explicit_material_override: Option<hainbuch_core::MaterialKind>,
+    ) -> Result<hainbuch_core::LinkedCadSourceAuditReport, String> {
+        let mut candidate = self.doc.clone();
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let mut out = candidate.rebuild_incremental(&mut self.rebuild_cache, deflection);
+        match candidate.confirm_linked_cad_source_refresh(&out, explicit_material_override) {
+            Ok(report) => {
+                out.mass_grams = candidate
+                    .verified_mass_kg(&out)
+                    .map(|kg| kg * 1000.0)
+                    .unwrap_or(0.0);
+                if let Some(tx) = self.active_tx.take() {
+                    if tx.modified {
+                        self.record_undo_entry(tx.snapshot, tx.label);
+                    }
+                }
+                let pre_snapshot = self.doc.clone();
+                self.record_undo_entry(
+                    pre_snapshot,
+                    "Verknuepfte Quelle bestaetigen / aktualisieren".to_string(),
+                );
+                self.dirty = true;
+                self.doc = candidate;
+                self.linked_source_audit = report.has_linked_sources.then_some(report.clone());
+                self.apply_rebuild_output(out);
+                self.mark_autosave_dirty();
+                Ok(report)
+            }
+            Err(err) => {
+                // Keep live document honestly demoted/drifted with ZERO Undo stack pollution.
+                let audit = self.doc.reconcile_linked_cad_sources(Some(&out));
+                if !audit.effective_material_verified {
+                    out.mass_grams = 0.0;
+                }
+                self.linked_source_audit = audit.has_linked_sources.then_some(audit);
+                self.apply_rebuild_output(out);
+                Err(err)
+            }
+        }
     }
 
     /// Rebuilds the active document once, applies authoritative neutral-CAD import provenance
@@ -941,6 +1133,8 @@ impl DocumentController {
             .doc
             .rebuild_incremental(&mut self.rebuild_cache, deflection);
         self.doc.apply_cad_import_provenance(path, &out);
+        let audit = self.doc.audit_linked_cad_sources(Some(&out));
+        self.linked_source_audit = audit.has_linked_sources.then_some(audit);
         out.mass_grams = self
             .doc
             .verified_mass_kg(&out)
@@ -977,6 +1171,8 @@ impl DocumentController {
             .doc
             .rebuild_incremental(&mut self.rebuild_cache, deflection);
         self.doc.apply_cad_import_provenance(path, &out);
+        let audit = self.doc.audit_linked_cad_sources(Some(&out));
+        self.linked_source_audit = audit.has_linked_sources.then_some(audit);
         out.mass_grams = self
             .doc
             .verified_mass_kg(&out)
@@ -991,10 +1187,13 @@ impl DocumentController {
         self.mass_grams = self.verified_mass_kg().map(|kg| kg * 1000.0).unwrap_or(0.0);
     }
 
-    /// Authoritative solid mass in kilograms ONLY when `doc.has_verified_material()` and a valid
-    /// positive-volume solid exists; `None` when `UnassignedUnknown`.
+    /// Authoritative solid mass in kilograms ONLY when `doc.has_verified_material()`, no linked
+    /// source drift is present, and a valid positive-volume solid exists; `None` otherwise.
     pub fn verified_mass_kg(&self) -> Option<f64> {
-        if !self.doc.has_verified_material() || self.solid.is_none() {
+        if !self.doc.has_verified_material()
+            || self.is_linked_source_drifted()
+            || self.solid.is_none()
+        {
             return None;
         }
         let vol = self.mass_props.volume_mm3;
@@ -1007,17 +1206,39 @@ impl DocumentController {
 
     /// Explicitly assigns a material as an authoritative manual user choice with atomic Undo/Redo,
     /// transitioning `UnassignedUnknown` cleanly to `ExplicitUserAssigned`.
+    /// When external linked CAD sources are present, binds via
+    /// [`PartDocument::assign_material_explicit_with_build`] against the live rebuilt solid.
     pub fn assign_material_explicit_with_undo(
         &mut self,
         mat: hainbuch_core::MaterialKind,
         label: impl Into<String>,
     ) -> bool {
-        if self.doc.has_verified_material() && self.doc.material == mat {
+        if self.doc.has_verified_material()
+            && !self.is_linked_source_drifted()
+            && self.doc.material == mat
+        {
             return false;
         }
         self.push_undo_labeled(label.into());
-        self.doc.assign_material_explicit(mat);
-        self.sync_mass_grams_from_doc();
+        if self.doc.has_external_linked_cad_sources() {
+            let deflection = self.mesh_quality_preset.deflection_mm();
+            let mut out = self
+                .doc
+                .rebuild_incremental(&mut self.rebuild_cache, deflection);
+            self.doc.assign_material_explicit_with_build(mat, &out);
+            let audit = self.doc.audit_linked_cad_sources(Some(&out));
+            self.linked_source_audit = audit.has_linked_sources.then_some(audit);
+            out.mass_grams = self
+                .doc
+                .verified_mass_kg(&out)
+                .map(|kg| kg * 1000.0)
+                .unwrap_or(0.0);
+            self.apply_rebuild_output(out);
+        } else {
+            self.doc.assign_material_explicit(mat);
+            self.linked_source_audit = None;
+            self.sync_mass_grams_from_doc();
+        }
         self.refresh_provenance_hashes_after_visual_edit();
         self.dirty = true;
         true

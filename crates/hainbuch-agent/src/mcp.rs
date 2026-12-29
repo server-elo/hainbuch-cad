@@ -841,12 +841,14 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_open",
-            "description": "Open an existing Hainbuch CAD file (.hcad JSON, .hcproj portable ZIP package, .hcasm assembly, or .step/.stp/.iges/.igs/.brep/.stl CAD geometry) and rebuild its OpenCASCADE B-Rep solid.",
+            "description": "Open an existing Hainbuch CAD file (.hcad JSON, .hcproj portable ZIP package, .hcasm assembly, or .step/.stp/.iges/.igs/.brep/.stl CAD geometry), rebuild its OpenCASCADE B-Rep solid, and reconcile external linked CAD source provenance.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute or relative file path (.hcad, .hcproj, .hcasm, .step, .iges, .brep, or .stl)" }
+                    "path": { "type": "string", "description": "Absolute or relative file path (.hcad, .hcproj, .hcasm, .step, .iges, .brep, or .stl)" },
+                    "confirm_linked_source_refresh": { "type": "boolean", "default": false, "description": "Explicitly confirm and re-bind refreshed external linked CAD source(s) on open (fails closed if source is missing, lacks verified material without explicit 'material', or has a tampered sidecar)" },
+                    "material": { "type": "string", "description": "Optional explicit engineering material assignment or override (e.g. '6061', '42CrMo4', 'Ti6Al4V') bound to live linked source bytes & geometry" }
                 }
             }
         }),
@@ -1004,7 +1006,8 @@ pub fn tool_definitions() -> Value {
                     "expr": { "type": "string" },
                     "unit": { "type": "string", "default": "mm" },
                     "comment": { "type": "string" },
-                    "material": { "type": "string", "description": "Optional explicit engineering material assignment (e.g. '6061', '42CrMo4', 'Ti6Al4V') transitioning UnassignedUnknown -> ExplicitUserAssigned" },
+                    "material": { "type": "string", "description": "Optional explicit engineering material assignment (e.g. '6061', '42CrMo4', 'Ti6Al4V') transitioning UnassignedUnknown -> ExplicitUserAssigned (bound to current live linked source bytes & geometry when linked CAD sources exist)" },
+                    "confirm_linked_source_refresh": { "type": "boolean", "default": false, "description": "Explicitly confirm and re-bind refreshed external linked CAD source(s) against live disk bytes (adopts verified STEP/sidecar material or optional explicit 'material' override; fails closed if missing/unverified/tampered sidecar)" },
                     "bindings": {
                         "type": "array",
                         "items": {
@@ -1548,7 +1551,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_direct_edit",
-            "description": "Perform parametric direct editing and B-Rep geometry healing on the active Hainbuch CAD part: delete_face (remove holes/fillets/pockets and close surrounding surfaces), move_face (offset a planar or cylindrical face), split_face (split a face along a plane while preserving a single watertight solid), or deep_heal (multi-stage B-Rep healing pipeline returning a DeepHealReport).",
+            "description": "Perform atomic fail-closed parametric direct editing and B-Rep geometry healing on the active Hainbuch CAD part: delete_face (per-face verified removal of holes/fillets/pockets with zero partial commit on unremovable faces), move_face (offset planar, coaxial conical/tapered, or cylindrical faces with exact frustum continuation and zero stepped cylinders), split_face (split a face along a plane while preserving a single watertight solid), or deep_heal (multi-stage B-Rep healing pipeline returning a DeepHealReport).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],

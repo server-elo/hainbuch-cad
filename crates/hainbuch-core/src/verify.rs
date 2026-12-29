@@ -529,6 +529,9 @@ pub struct EngineeringVerificationReport {
     /// Verified solid mass in kg (`None` when `material_status == UnassignedUnknown` — NEVER fake Steel!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_mass_kg: Option<f64>,
+    /// Live external linked-CAD source provenance audit (`Some` when document has active linked CAD features).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_source_audit: Option<crate::LinkedCadSourceAuditReport>,
 }
 
 impl EngineeringVerificationReport {
@@ -809,32 +812,65 @@ pub fn verify_part_engineering(
         (mp.bbox_max[1] - mp.bbox_min[1]).abs(),
         (mp.bbox_max[2] - mp.bbox_min[2]).abs(),
     ];
-    let has_verified_material = doc.has_verified_material();
-    let verified_mass_kg = doc.verified_mass_kg(&out);
+    let link_audit = doc.audit_linked_cad_sources(Some(&out));
+    let has_verified_material =
+        doc.has_verified_material() && link_audit.effective_material_verified;
+    let effective_material_status = if has_verified_material {
+        link_audit.effective_material_status
+    } else {
+        crate::MaterialAssignmentStatus::UnassignedUnknown
+    };
+    let verified_mass_kg = if has_verified_material {
+        doc.verified_mass_kg(&out)
+    } else {
+        None
+    };
     let mass_kg = verified_mass_kg.unwrap_or(0.0);
 
     if !has_verified_material {
-        let prov = doc.material_provenance_effective();
-        let detail = match prov.sidecar_rejection_reason {
-            Some(ref rej) => format!("{} | sidecar_rejected: {rej}", prov.source_detail),
-            None => prov.source_detail,
+        let (actual, detail, hint) = if link_audit.drift_detected {
+            let reason = link_audit.drift_reason.clone().unwrap_or_else(|| {
+                "Linked external CAD source drifted from its recorded cryptographic binding.".into()
+            });
+            let actual_str = match link_audit.detected_live_material {
+                Some(live_mat) => format!(
+                    "UnassignedUnknown (linked CAD source drift; live source declares {} — explicit re-confirmation required)",
+                    live_mat.name()
+                ),
+                None => "UnassignedUnknown (linked CAD source drift / unverified provenance)".into(),
+            };
+            let hint_str = format!(
+                "Linked CAD source drift detected: {reason} — explicitly re-confirm refreshed source or assign material before mass, balancing, FEM, or release verification."
+            );
+            (actual_str, reason, hint_str)
+        } else {
+            let prov = doc.material_provenance_effective();
+            let detail = match prov.sidecar_rejection_reason {
+                Some(ref rej) => format!("{} | sidecar_rejected: {rej}", prov.source_detail),
+                None => prov.source_detail,
+            };
+            (
+                "UnassignedUnknown (no verified material)".into(),
+                detail,
+                "Material is UnassignedUnknown — explicitly assign a verified engineering material before mass, balancing, FEM, or release verification."
+                    .into(),
+            )
         };
-        hints.push(
-            "Material is UnassignedUnknown — explicitly assign a verified engineering material before mass, balancing, FEM, or release verification."
-                .into(),
-        );
+        hints.push(hint);
         checks.push(VerificationCheckResult {
             category: "Material".into(),
             name: "Material Provenance".into(),
             status: CheckStatus::NotVerified,
-            actual: "UnassignedUnknown (no verified material)".into(),
+            actual,
             expected:
-                "Verified native, user-assigned, ISO 10303 semantic, or sidecar-verified material"
+                "Verified native, user-assigned, ISO 10303 semantic, or sidecar-verified material (with unchanged linked CAD source)"
                     .into(),
             margin: "NOT_VERIFIED".into(),
             detail,
         });
     }
+
+    let linked_source_audit_opt = link_audit.has_linked_sources.then_some(link_audit);
 
     let Some(solid) = out.solid.as_ref() else {
         checks.push(VerificationCheckResult {
@@ -855,6 +891,8 @@ pub fn verify_part_engineering(
             mp.surface_area_mm2,
             mass_kg,
             verified_mass_kg,
+            effective_material_status,
+            linked_source_audit_opt,
             bbox_size,
             0,
             0,
@@ -2277,6 +2315,8 @@ pub fn verify_part_engineering(
         mp.surface_area_mm2,
         mass_kg,
         verified_mass_kg,
+        effective_material_status,
+        linked_source_audit_opt,
         bbox_size,
         face_count,
         edge_count,
@@ -2298,6 +2338,8 @@ fn finalize_report(
     surface_area_mm2: f64,
     mass_kg: f64,
     verified_mass_kg: Option<f64>,
+    effective_material_status: crate::MaterialAssignmentStatus,
+    linked_source_audit: Option<crate::LinkedCadSourceAuditReport>,
     bbox_size_mm: [f64; 3],
     face_count: usize,
     edge_count: usize,
@@ -2339,7 +2381,9 @@ fn finalize_report(
         "hainbuch_version": env!("CARGO_PKG_VERSION"),
         "model_fingerprint_sha256": &fingerprint,
         "material": doc.material,
-        "material_status": doc.material_status,
+        "material_status": effective_material_status,
+        "linked_source_drift_detected": linked_source_audit.as_ref().is_some_and(|a| a.drift_detected),
+        "linked_source_live_sha256": linked_source_audit.as_ref().and_then(|a| a.detected_live_source_sha256.as_deref()),
         "spec": spec,
         "verdict": verdict,
         "overall_verdict": overall_verdict,
@@ -2378,8 +2422,9 @@ fn finalize_report(
         unverified_drawing_only_gdt_count: 0,
         total_manufacturing_gdt_count,
         drawing_release_allowed: overall_passed,
-        material_status: doc.material_status,
+        material_status: effective_material_status,
         verified_mass_kg,
+        linked_source_audit,
     }
 }
 

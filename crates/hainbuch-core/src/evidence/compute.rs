@@ -882,6 +882,60 @@ pub(super) struct FemStressAssessment {
     pub sources: Vec<String>,
 }
 
+pub(super) fn structural_fem_physical_validity_hard_failed(
+    fem_res: &crate::fem::FemResult,
+) -> bool {
+    let pv = &fem_res.physical_validity;
+    matches!(
+        pv.verdict,
+        crate::fem::FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory
+            | crate::fem::FemPhysicalValidityVerdict::FailYieldExceeded
+            | crate::fem::FemPhysicalValidityVerdict::NumericalFailure
+    ) || pv.large_deformation_invalidates_linear_theory
+        || pv.yield_exceeded
+        || (fem_res.status == crate::fem::FemStatus::Valid && !fem_res.numerical_solve_converged)
+        || fem_res.overall_verdict == crate::verify::OverallEngineeringVerdict::Fail
+}
+
+pub(super) fn is_pure_exploratory_voxel_structural_screening(
+    fem_res: &crate::fem::FemResult,
+) -> bool {
+    let pv = &fem_res.physical_validity;
+    classify_fem_mesher(&fem_res.mesher_used) == FemMesherFidelity::VoxelHex8
+        && fem_res.status == crate::fem::FemStatus::Valid
+        && fem_res.numerical_solve_converged
+        && fem_res.num_elements >= 20
+        && pv.verdict == crate::fem::FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh
+        && !pv.yield_exceeded
+        && !pv.large_deformation_invalidates_linear_theory
+        && !pv.missing_or_invalid_assumptions
+        && fem_res
+            .quality
+            .as_ref()
+            .is_none_or(|q| q.inverted_elements == 0)
+}
+
+pub(super) fn structural_fem_physical_validity_non_voxel_unverified(
+    fem_res: &crate::fem::FemResult,
+) -> bool {
+    if structural_fem_physical_validity_hard_failed(fem_res) {
+        return false;
+    }
+    let pv = &fem_res.physical_validity;
+    let is_unverified = matches!(
+        pv.verdict,
+        crate::fem::FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions
+            | crate::fem::FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh
+    ) || pv.missing_or_invalid_assumptions
+        || pv.mesh_quality_unverified
+        || matches!(
+            fem_res.overall_verdict,
+            crate::verify::OverallEngineeringVerdict::NotVerified
+                | crate::verify::OverallEngineeringVerdict::ReleaseBlocked
+        );
+    is_unverified && !is_pure_exploratory_voxel_structural_screening(fem_res)
+}
+
 /// Evaluates physically honest expanded stress uncertainty ($k=2$), guard-banded safety factor
 /// (`sigma_upper = max_von_mises_mpa + stress_u_mpa`), and fail-closed mesh quality & equilibrium
 /// gates for a structural [`crate::fem::FemResult`].
@@ -1074,9 +1128,13 @@ pub(super) fn assess_fem_stress_uncertainty_and_verdict(
         0.0
     };
 
+    let pv_hard_fail = structural_fem_physical_validity_hard_failed(fem_res);
+    let pv_non_voxel_unverified = structural_fem_physical_validity_non_voxel_unverified(fem_res);
     let verdict = match fem_res.status {
         crate::fem::FemStatus::Valid => {
-            if gci_failed {
+            if pv_hard_fail {
+                VerificationVerdict::Fail
+            } else if pv_non_voxel_unverified || gci_failed {
                 VerificationVerdict::NotVerified
             } else if guard_banded_sf.is_finite() && guard_banded_sf >= min_required_sf {
                 VerificationVerdict::Pass
@@ -1280,10 +1338,84 @@ pub(super) fn build_structural_fem_evidence(
             conservative: false,
         });
     }
+    let pv = &fem_res.physical_validity;
+    let pv_verdict_code = match pv.verdict {
+        crate::fem::FemPhysicalValidityVerdict::ValidSmallStrainWithinYield => 1.0,
+        crate::fem::FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh => 0.0,
+        crate::fem::FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => -0.5,
+        crate::fem::FemPhysicalValidityVerdict::FailYieldExceeded => -1.0,
+        crate::fem::FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory => -2.0,
+        crate::fem::FemPhysicalValidityVerdict::NumericalFailure => -3.0,
+    };
+    let overall_verdict_code = match fem_res.overall_verdict {
+        crate::verify::OverallEngineeringVerdict::Pass => 1.0,
+        crate::verify::OverallEngineeringVerdict::NotVerified => 0.0,
+        crate::verify::OverallEngineeringVerdict::ReleaseBlocked => -0.5,
+        crate::verify::OverallEngineeringVerdict::Fail => -1.0,
+    };
+    if pv.verdict != crate::fem::FemPhysicalValidityVerdict::ValidSmallStrainWithinYield
+        || !fem_res.safety_release_allowed
+    {
+        assumptions.push(ModelAssumption {
+            id: "ASM-FEM-PHYSICAL-VALIDITY".into(),
+            description: format!(
+                "Physikalische Nutzbarkeit={:?}, overall_verdict={:?}, safety_release_allowed={} (u_max/L_char={:.4} vs Limit {:.2}; Gruende: {}).",
+                pv.verdict,
+                fem_res.overall_verdict,
+                fem_res.safety_release_allowed,
+                pv.max_displacement_to_char_len_ratio,
+                pv.small_deformation_ratio_limit,
+                if pv.reasons.is_empty() {
+                    "keine".to_string()
+                } else {
+                    pv.reasons.join("; ")
+                }
+            ),
+            conservative: false,
+        });
+    }
     let mut metrics = BTreeMap::from([
         (
             "integrity_schema_version".into(),
             cert.schema_version as f64,
+        ),
+        ("physical_validity_verdict_code".into(), pv_verdict_code),
+        (
+            "physical_validity_passed".into(),
+            if pv.verdict == crate::fem::FemPhysicalValidityVerdict::ValidSmallStrainWithinYield {
+                1.0
+            } else {
+                0.0
+            },
+        ),
+        (
+            "large_deformation_invalidates_linear_theory".into(),
+            if pv.large_deformation_invalidates_linear_theory {
+                1.0
+            } else {
+                0.0
+            },
+        ),
+        (
+            "yield_exceeded".into(),
+            if pv.yield_exceeded { 1.0 } else { 0.0 },
+        ),
+        (
+            "mesh_quality_unverified".into(),
+            if pv.mesh_quality_unverified { 1.0 } else { 0.0 },
+        ),
+        (
+            "max_displacement_to_char_len_ratio".into(),
+            pv.max_displacement_to_char_len_ratio,
+        ),
+        ("fem_overall_verdict_code".into(), overall_verdict_code),
+        (
+            "safety_release_allowed".into(),
+            if fem_res.safety_release_allowed {
+                1.0
+            } else {
+                0.0
+            },
         ),
         ("max_displacement_mm".into(), fem_res.max_displacement_mm),
         ("max_von_mises_mpa".into(), fem_res.max_von_mises_mpa),
@@ -1361,10 +1493,12 @@ pub(super) fn build_structural_fem_evidence(
         );
     }
     let summary_de = format!(
-        "{:?}: FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (max_vm={:.2} +/- {:.2} MPa [{:.1}%], SF_nom={:.2}, SF_guard={:.2} vs. >= {:.2}, u_max={:.4} mm, eq={:.2}%/{:.2}%)",
+        "{:?}: FEM {} [v{} modellgebunden, numerisch geprueft, physical_validity={:?}, release_gate={}, nicht physisch validiert] (max_vm={:.2} +/- {:.2} MPa [{:.1}%], SF_nom={:.2}, SF_guard={:.2} vs. >= {:.2}, u_max={:.4} mm, eq={:.2}%/{:.2}%)",
         verdict,
         fem_res.mesher_used,
         cert.schema_version,
+        pv.verdict,
+        fem_res.safety_release_allowed,
         fem_res.max_von_mises_mpa,
         assessment.stress_u_mpa,
         assessment.total_stress_uncertainty_rel * 100.0,
@@ -1942,15 +2076,20 @@ pub(super) fn build_modal_fem_evidence(
     let f1_hz = res.modes.first().map_or(0.0, |m| m.frequency_hz);
     let freq_u_hz = f1_hz * total_rel;
     let f1_lower_hz = (f1_hz - freq_u_hz).max(0.0);
-    let verdict = match min_first_natural_freq_hz {
-        Some(min_f) => {
-            if f1_lower_hz >= min_f {
-                VerificationVerdict::Pass
-            } else {
-                VerificationVerdict::Fail
-            }
-        }
-        None => VerificationVerdict::Pass,
+    let freq_threshold_failed = min_first_natural_freq_hz.is_some_and(|min_f| f1_lower_hz < min_f);
+    let verdict = if !res.numerical_eigen_converged
+        || res.overall_verdict == crate::verify::OverallEngineeringVerdict::Fail
+        || freq_threshold_failed
+    {
+        VerificationVerdict::Fail
+    } else if res.overall_verdict == crate::verify::OverallEngineeringVerdict::ReleaseBlocked
+        || res.convergence.status == crate::fem::ModalConvergenceStatus::MultiMeshUnconverged
+        || (res.convergence.status == crate::fem::ModalConvergenceStatus::SingleMeshUnverified
+            && fidelity.is_voxel_or_unverified_fallback())
+    {
+        VerificationVerdict::NotVerified
+    } else {
+        VerificationVerdict::Pass
     };
     let status = verdict_to_status(verdict);
 
@@ -1982,11 +2121,33 @@ pub(super) fn build_modal_fem_evidence(
             format!("Coarse-mesh penalty ({:.2}%)", coarse_rel * 100.0),
         ],
     );
+    let conv_status_code = match res.convergence.status {
+        crate::fem::ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => 1.0,
+        crate::fem::ModalConvergenceStatus::SingleMeshUnverified => 0.0,
+        crate::fem::ModalConvergenceStatus::MultiMeshUnconverged => -1.0,
+    };
+    let modal_verdict_code = match res.overall_verdict {
+        crate::verify::OverallEngineeringVerdict::Pass => 1.0,
+        crate::verify::OverallEngineeringVerdict::NotVerified => 0.0,
+        crate::verify::OverallEngineeringVerdict::ReleaseBlocked => -0.5,
+        crate::verify::OverallEngineeringVerdict::Fail => -1.0,
+    };
     let assumptions = vec![
         ModelAssumption {
             id: "ASM-MODAL-UNDAMPED".into(),
             description: "Ungedaempfte lineare 3D-Modalanalyse (HRZ/konsistente Massenmatrix, starre Einspannung) mit Schema-v3 Pre-Solve-Bindung.".into(),
             conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-MODAL-MESH-CONVERGENCE".into(),
+            description: format!(
+                "Modal-Netzkonvergenz={:?} (converged={}, release_bindable={}, overall_verdict={:?}) — Einzelnetz- oder nicht-konvergierte Modalloesungen sind fuer freigaberelevante Richtlinien fail-closed gesperrt.",
+                res.convergence.status,
+                res.convergence.converged,
+                res.release_bindable,
+                res.overall_verdict
+            ),
+            conservative: res.release_bindable,
         },
         ModelAssumption {
             id: "ASM-MODAL-THREE-PILLARS".into(),
@@ -1999,6 +2160,24 @@ pub(super) fn build_modal_fem_evidence(
             "integrity_schema_version".into(),
             cert.schema_version as f64,
         ),
+        (
+            "numerical_eigen_converged".into(),
+            if res.numerical_eigen_converged {
+                1.0
+            } else {
+                0.0
+            },
+        ),
+        (
+            "modal_release_bindable".into(),
+            if res.release_bindable { 1.0 } else { 0.0 },
+        ),
+        (
+            "modal_mesh_converged".into(),
+            if res.convergence.converged { 1.0 } else { 0.0 },
+        ),
+        ("modal_convergence_status_code".into(), conv_status_code),
+        ("modal_overall_verdict_code".into(), modal_verdict_code),
         ("first_natural_freq_hz".into(), f1_hz),
         ("freq_uncertainty_hz".into(), freq_u_hz),
         ("first_natural_freq_lower_bound_hz".into(), f1_lower_hz),
@@ -2011,10 +2190,12 @@ pub(super) fn build_modal_fem_evidence(
         metrics.insert("min_first_natural_freq_hz".into(), min_f);
     }
     let summary_de = format!(
-        "{:?}: Modal-FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (f1={:.2} +/- {:.2} Hz, f1_lower={:.2} Hz, modes={})",
+        "{:?}: Modal-FEM {} [v{} modellgebunden, {:?}, release_bindable={}, numerisch geprueft, nicht physisch validiert] (f1={:.2} +/- {:.2} Hz, f1_lower={:.2} Hz, modes={})",
         verdict,
         res.mesher_used,
         cert.schema_version,
+        res.convergence.status,
+        res.release_bindable,
         f1_hz,
         freq_u_hz,
         f1_lower_hz,

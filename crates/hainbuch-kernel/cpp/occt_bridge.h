@@ -40,6 +40,8 @@ struct OcctGlobalMutexProfileFfi;
 struct OcctThreadMutexProfileFfi;
 struct OcctRetirementTelemetryFfi;
 struct OcctRetireCapsFfi;
+struct OcctMemoryLedgerFfi;
+struct OcctTestLockGuard;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
 struct MeshFaceCheckFfi;
@@ -81,16 +83,14 @@ struct ShapeHandle {
     std::vector<uint32_t> deleted_a_faces;
     std::vector<uint32_t> deleted_b_faces;
     BooleanRecoveryRecordCpp boolean_recovery;
-    // Conservative byte-budget hint for bounded deferred retirement (read in ~ShapeHandle
-    // with zero OCCT calls and zero allocations).
-    mutable std::atomic<uint64_t> retire_bytes_hint{4096};
+    // Authoritative measured native OCCT footprint (topology, NURBS/Bezier geometry,
+    // PCurves, and embedded Poly_Triangulation/Polygon buffers) currently registered in
+    // the process-wide live ledger. Read in `~ShapeHandle` with zero OCCT calls and
+    // zero heap allocations.
+    mutable std::atomic<uint64_t> accounted_live_bytes_{0};
 
-    ShapeHandle()
-        : owned_shape(std::make_unique<OwnedShapeBox>()),
-          shape(owned_shape->shape) {}
-    explicit ShapeHandle(const TopoDS_Shape& s)
-        : owned_shape(std::make_unique<OwnedShapeBox>(s)),
-          shape(owned_shape->shape) {}
+    ShapeHandle();
+    explicit ShapeHandle(const TopoDS_Shape& s);
     ~ShapeHandle();
     ShapeHandle(const ShapeHandle&) = delete;
     ShapeHandle& operator=(const ShapeHandle&) = delete;
@@ -98,21 +98,12 @@ struct ShapeHandle {
     ShapeHandle& operator=(ShapeHandle&&) = delete;
 
     uint64_t estimated_retire_bytes() const noexcept {
-        const uint64_t hint = retire_bytes_hint.load(std::memory_order_relaxed);
-        const uint64_t hist_bytes =
-            static_cast<uint64_t>(face_history.size()) * 2048ULL +
-            static_cast<uint64_t>(deleted_a_faces.size() + deleted_b_faces.size()) * 64ULL;
-        const uint64_t base = 4096ULL + hist_bytes;
-        return (hint > base) ? hint : base;
+        return accounted_live_bytes_.load(std::memory_order_acquire);
     }
 
-    void note_retire_bytes_hint(uint64_t bytes) const noexcept {
-        uint64_t prev = retire_bytes_hint.load(std::memory_order_relaxed);
-        while (bytes > prev &&
-               !retire_bytes_hint.compare_exchange_weak(
-                   prev, bytes, std::memory_order_relaxed)) {
-        }
-    }
+    // Re-measures `shape` while `g_occt_kernel_mutex` is held and applies the exact signed
+    // delta to the process-wide live memory ledger (zero double-counting, zero drift).
+    uint64_t refresh_measured_memory_locked() const noexcept;
 };
 
 struct OwnedShapeBatchBox {
@@ -122,15 +113,19 @@ struct OwnedShapeBatchBox {
 struct ShapeBatchBuilder {
     std::unique_ptr<OwnedShapeBatchBox> owned_shapes;
     TopTools_ListOfShape& shapes;
-    uint64_t estimated_bytes = 4096;
-    ShapeBatchBuilder()
-        : owned_shapes(std::make_unique<OwnedShapeBatchBox>()),
-          shapes(owned_shapes->shapes) {}
+    std::atomic<uint64_t> accounted_live_bytes_{0};
+    ShapeBatchBuilder();
     ~ShapeBatchBuilder();
     ShapeBatchBuilder(const ShapeBatchBuilder&) = delete;
     ShapeBatchBuilder& operator=(const ShapeBatchBuilder&) = delete;
     ShapeBatchBuilder(ShapeBatchBuilder&&) = delete;
     ShapeBatchBuilder& operator=(ShapeBatchBuilder&&) = delete;
+
+    uint64_t estimated_retire_bytes() const noexcept {
+        return accounted_live_bytes_.load(std::memory_order_acquire);
+    }
+
+    void add_accounted_bytes(uint64_t delta) noexcept;
 };
 
 std::unique_ptr<ShapeHandle> make_box(
@@ -558,6 +553,7 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
     double coord_tol_f64_mm,
     double legacy_coord_tol_mm);
 uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape);
+uint64_t get_shape_accounted_memory_bytes(const ShapeHandle& shape);
 BooleanRecoveryFfi get_boolean_recovery_report(const ShapeHandle& shape);
 HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const ShapeHandle& healed);
 BipartiteAssignmentAuditFfi solve_bipartite_face_assignment_ffi(
@@ -600,6 +596,21 @@ OcctRetirementTelemetryFfi get_occt_retirement_telemetry();
 void reset_occt_retirement_telemetry();
 uint64_t drain_retired_occt_resources();
 OcctRetireCapsFfi set_occt_retirement_caps_for_test(uint64_t max_slots, uint64_t max_bytes);
+OcctMemoryLedgerFfi get_occt_memory_ledger();
+void reset_occt_memory_ledger_high_water();
+uint8_t try_unlock_occt_kernel_mutex_for_test();
+size_t occt_kernel_mutex_queued_waiters_for_test();
+
+struct OcctTestLockGuard {
+    OcctTestLockGuard();
+    ~OcctTestLockGuard();
+    OcctTestLockGuard(const OcctTestLockGuard&) = delete;
+    OcctTestLockGuard& operator=(const OcctTestLockGuard&) = delete;
+    OcctTestLockGuard(OcctTestLockGuard&&) = delete;
+    OcctTestLockGuard& operator=(OcctTestLockGuard&&) = delete;
+};
+
+std::unique_ptr<OcctTestLockGuard> acquire_occt_kernel_lock_for_test();
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;
@@ -618,15 +629,19 @@ struct AssemblyStepBuilder {
     std::string assembly_name;
     std::unique_ptr<OwnedAssemblyPartsBox> owned_parts;
     std::vector<AssemblyStepPartEntry>& parts;
-    uint64_t estimated_bytes = 4096;
-    AssemblyStepBuilder()
-        : owned_parts(std::make_unique<OwnedAssemblyPartsBox>()),
-          parts(owned_parts->parts) {}
+    std::atomic<uint64_t> accounted_live_bytes_{0};
+    AssemblyStepBuilder();
     ~AssemblyStepBuilder();
     AssemblyStepBuilder(const AssemblyStepBuilder&) = delete;
     AssemblyStepBuilder& operator=(const AssemblyStepBuilder&) = delete;
     AssemblyStepBuilder(AssemblyStepBuilder&&) = delete;
     AssemblyStepBuilder& operator=(AssemblyStepBuilder&&) = delete;
+
+    uint64_t estimated_retire_bytes() const noexcept {
+        return accounted_live_bytes_.load(std::memory_order_acquire);
+    }
+
+    void add_accounted_bytes(uint64_t delta) noexcept;
 };
 
 void export_step_file(const ShapeHandle& shape, rust::Str path);

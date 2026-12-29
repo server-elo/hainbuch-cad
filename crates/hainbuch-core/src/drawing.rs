@@ -2691,19 +2691,67 @@ pub fn compute_part_model_fingerprint(
         write_canonical_json_value(&val, &mut payload);
     }
 
-    // Hash exact raw contents of every imported external STEP file referenced in the feature tree!
+    // Hash exact raw contents of every imported external CAD file AND companion .pmi.json sidecar,
+    // plus live verified material & linked-source drift audit state!
+    let empty_reports = std::collections::HashMap::new();
+    let link_audit = part_doc.audit_linked_cad_sources_from_parts(Some((
+        solid.is_some(),
+        *mass_props,
+        &empty_reports,
+    )));
+    let effective_material_verified =
+        part_doc.has_verified_material() && link_audit.effective_material_verified;
+    let effective_material_status = if effective_material_verified {
+        link_audit.effective_material_status
+    } else {
+        crate::MaterialAssignmentStatus::UnassignedUnknown
+    };
+    let _ = write!(
+        payload,
+        "|MAT_PROV:status={}:verified={}:drift={}",
+        effective_material_status.as_str(),
+        effective_material_verified,
+        link_audit.drift_detected
+    );
+    if let Some(ref live_sha) = link_audit.detected_live_source_sha256 {
+        payload.push_str(":live_sha=");
+        payload.push_str(live_sha);
+    }
     for feat in &part_doc.features {
         if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
             payload.push_str("|STEP_FILE:");
             payload.push_str(&feat.id.to_string());
             payload.push(':');
-            match std::fs::read(path) {
+            match crate::document::read_regular_file_bytes_bounded(path, 256 * 1024 * 1024) {
                 Ok(bytes) => {
                     payload.push_str(&sha256_hex(&bytes));
                 }
                 Err(_) => {
                     payload.push_str("MISSING:");
                     payload.push_str(&path.to_string_lossy());
+                }
+            }
+            if crate::document::is_step_cad_path(path) {
+                let sc_path = path.with_extension("pmi.json");
+                payload.push_str("|STEP_SIDECAR:");
+                payload.push_str(&feat.id.to_string());
+                payload.push(':');
+                match std::fs::symlink_metadata(&sc_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        payload.push_str("NONE");
+                    }
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        match crate::document::read_regular_file_bytes_bounded(
+                            &sc_path,
+                            16 * 1024 * 1024,
+                        ) {
+                            Ok(sc_bytes) => payload.push_str(&sha256_hex(&sc_bytes)),
+                            Err(_) => payload.push_str("UNREADABLE"),
+                        }
+                    }
+                    _ => {
+                        payload.push_str("REJECTED_NON_REGULAR");
+                    }
                 }
             }
         }
@@ -2886,6 +2934,18 @@ pub struct DrawingStateIdentity {
     pub pmi_sha256: String,
     pub bom_sha256: String,
     pub combined_identity_sha256: String,
+    /// Effective authoritative material provenance status at identity capture time.
+    #[serde(default)]
+    pub material_status: crate::MaterialAssignmentStatus,
+    /// `true` iff material provenance is verified and free of linked external CAD source drift.
+    #[serde(default = "default_ref_true")]
+    pub material_verified: bool,
+    /// `true` iff any active linked external CAD source drifted from its cryptographic binding.
+    #[serde(default)]
+    pub linked_source_drift_detected: bool,
+    /// Optional drift diagnostic when `linked_source_drift_detected` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_source_drift_reason: Option<String>,
 }
 
 impl DrawingStateIdentity {
@@ -2911,6 +2971,13 @@ impl DrawingStateIdentity {
         is_valid_sha256_hex(&self.brep_solid_sha256)
     }
 
+    /// Returns `true` iff material provenance is verified and free of linked external CAD drift.
+    pub const fn is_material_verified(&self) -> bool {
+        self.material_verified
+            && self.material_status.is_verified()
+            && !self.linked_source_drift_detected
+    }
+
     fn recompute_combined_sha256(&self) -> String {
         canonical_json_sha256(&(
             &self.doc_name,
@@ -2920,6 +2987,9 @@ impl DrawingStateIdentity {
             &self.drawing_config_sha256,
             &self.pmi_sha256,
             &self.bom_sha256,
+            self.material_status,
+            self.material_verified,
+            self.linked_source_drift_detected,
         ))
     }
 }
@@ -2959,18 +3029,58 @@ pub fn compute_drawing_state_identity(
         &cfg_norm.datum_tags,
         &cfg_norm.gdt_callouts,
     ));
-    let mass_str = format!(
-        "{:.6}",
-        if mass_grams.is_finite() {
-            mass_grams
-        } else {
-            0.0
-        }
-    );
+    let empty_reports = std::collections::HashMap::new();
+    let link_audit = part_doc.audit_linked_cad_sources_from_parts(Some((
+        solid.is_some(),
+        *mass_props,
+        &empty_reports,
+    )));
+    let material_verified =
+        part_doc.has_verified_material() && link_audit.effective_material_verified;
+    let material_status = if material_verified {
+        link_audit.effective_material_status
+    } else {
+        crate::MaterialAssignmentStatus::UnassignedUnknown
+    };
+    let linked_source_drift_detected = link_audit.drift_detected;
+    let linked_source_drift_reason = link_audit.drift_reason.clone();
+    let linked_sidecar_shas: Vec<(u32, bool, Option<String>)> = link_audit
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.feature_id,
+                e.live_sidecar_present,
+                e.live_sidecar_sha256.clone(),
+            )
+        })
+        .collect();
+    let mass_str = if material_verified {
+        format!(
+            "{:.6}",
+            if mass_grams.is_finite() {
+                mass_grams
+            } else {
+                0.0
+            }
+        )
+    } else {
+        "UNVERIFIED".to_string()
+    };
+    let effective_mat_label = if material_verified {
+        part_doc.material_display_name()
+    } else {
+        "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)"
+    };
     let bom_sha256 = canonical_json_sha256(&(
         &cfg_norm.bom_items,
         part_doc.material,
-        part_doc.material_display_name(),
+        effective_mat_label,
+        material_status,
+        material_verified,
+        linked_source_drift_detected,
+        &link_audit.detected_live_source_sha256,
+        &linked_sidecar_shas,
         &mass_str,
         &cfg_norm.part_number,
     ));
@@ -2983,6 +3093,10 @@ pub fn compute_drawing_state_identity(
         pmi_sha256,
         bom_sha256,
         combined_identity_sha256: String::new(),
+        material_status,
+        material_verified,
+        linked_source_drift_detected,
+        linked_source_drift_reason,
     };
     id.combined_identity_sha256 = id.recompute_combined_sha256();
     id
@@ -3106,6 +3220,10 @@ pub fn compute_assembly_drawing_state_identity(
         pmi_sha256,
         bom_sha256,
         combined_identity_sha256: String::new(),
+        material_status: crate::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+        material_verified: true,
+        linked_source_drift_detected: false,
+        linked_source_drift_reason: None,
     };
     id.combined_identity_sha256 = id.recompute_combined_sha256();
     id
@@ -3937,13 +4055,29 @@ impl DrawingDocument {
     }
 
     /// Evaluates approval validity directly against the full composite [`DrawingStateIdentity`],
-    /// binding B-Rep, document revision, model fingerprint, drawing config, PMI, and BOM.
+    /// binding B-Rep, document revision, model fingerprint, drawing config, PMI, BOM, verified
+    /// material provenance, and linked external CAD source integrity.
     pub fn approval_invalidation_reason_for_identity(
         &self,
         live_identity: &DrawingStateIdentity,
     ) -> Option<String> {
         if !live_identity.is_valid_brep() {
             return Some("Kein gueltiger 3D-B-Rep-Koerper fuer Freigabepruefung vorhanden".into());
+        }
+        if live_identity.linked_source_drift_detected {
+            let detail = live_identity
+                .linked_source_drift_reason
+                .as_deref()
+                .unwrap_or("Verknuepfte externe CAD-Quelle weicht von der Werkstoffprovenienz ab");
+            return Some(format!(
+                "Fertigungsfreigabe ungueltig: Verknuepfte externe CAD-Werkstoffprovenienz veraltet/abgewichen ({detail}) - explizite Neukonfirmation erforderlich"
+            ));
+        }
+        if !live_identity.is_material_verified() {
+            return Some(
+                "Fertigungsfreigabe ungueltig: Werkstoff nicht verifiziert (MaterialAssignmentStatus::UnassignedUnknown) - explizite Werkstoffzuweisung erforderlich"
+                    .into(),
+            );
         }
         if let Some(reason) =
             self.approval_invalidation_reason(&live_identity.part_model_fingerprint)
@@ -4094,7 +4228,9 @@ impl DrawingDocument {
     }
 
     /// Records a manufacturing sign-off bound to the full composite [`DrawingStateIdentity`]
-    /// (document revision, canonical B-Rep SHA-256, model fingerprint, drawing config, PMI, and BOM).
+    /// (document revision, canonical B-Rep SHA-256, model fingerprint, drawing config, PMI, BOM,
+    /// and verified material / linked external CAD source provenance). Fails closed whenever
+    /// material is unverified (`UnassignedUnknown`) or any linked external CAD source drifted!
     pub fn approve_for_manufacturing_with_identity(
         &mut self,
         approver: &str,
@@ -4103,10 +4239,28 @@ impl DrawingDocument {
         checklist: DrawingApprovalChecklist,
         live_identity: &DrawingStateIdentity,
     ) -> Result<(), Vec<String>> {
+        let mut pre_errs = Vec::new();
         if !live_identity.is_valid_brep() {
-            return Err(vec![
+            pre_errs.push(
                 "Kein gueltiger 3D-B-Rep-Koerper vorhanden (Zeichnung zuerst ableiten)".into(),
-            ]);
+            );
+        }
+        if live_identity.linked_source_drift_detected {
+            let detail = live_identity
+                .linked_source_drift_reason
+                .as_deref()
+                .unwrap_or("Verknuepfte externe CAD-Quelle weicht von der Werkstoffprovenienz ab");
+            pre_errs.push(format!(
+                "Fertigungsfreigabe abgelehnt (fail-closed): Verknuepfte externe CAD-Quelle abgewichen/unbestaetigt ({detail}) - explizite Neukonfirmation erforderlich"
+            ));
+        } else if !live_identity.is_material_verified() {
+            pre_errs.push(
+                "Fertigungsfreigabe abgelehnt (fail-closed): Werkstoff nicht verifiziert (MaterialAssignmentStatus::UnassignedUnknown) - explizite Werkstoffzuweisung erforderlich"
+                    .into(),
+            );
+        }
+        if !pre_errs.is_empty() {
+            return Err(pre_errs);
         }
         self.approve_for_manufacturing(
             approver,
@@ -4222,6 +4376,20 @@ pub struct DrawingOutput {
     pub scale_label: String,
     pub material_name: String,
     pub mass_grams: f64,
+    /// `true` iff `self.mass_grams` originates from verified material provenance with zero
+    /// linked external CAD source drift. When `false`, title blocks MUST display
+    /// `"UNBEKANNT / N/A"` (NEVER literal `"0.0 g"`!).
+    #[serde(default)]
+    pub mass_verified: bool,
+    /// Effective authoritative material provenance status captured at drawing generation time.
+    #[serde(default)]
+    pub material_status: crate::MaterialAssignmentStatus,
+    /// `true` iff any active linked external CAD source drifted from its cryptographic binding.
+    #[serde(default)]
+    pub linked_source_drift_detected: bool,
+    /// Optional human-readable drift diagnostic when `linked_source_drift_detected` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_source_drift_reason: Option<String>,
     pub volume_cm3: f64,
     pub views: Vec<DrawingViewSheet>,
     #[serde(default)]
@@ -4267,6 +4435,35 @@ pub struct DrawingOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub association_issues: Vec<String>,
     pub svg: String,
+}
+
+impl DrawingOutput {
+    /// Canonical title-block mass string shared across SVG, PDF, DXF, CLI, and Desktop UI:
+    /// - Returns `"{:.1} g"` ONLY when `self.mass_verified && !self.linked_source_drift_detected`
+    ///   and `self.mass_grams.is_finite() && self.mass_grams > 0.0` (e.g. `"559.1 g"`).
+    /// - Returns `"UNBEKANNT / N/A"` whenever material is unverified (`UnassignedUnknown`) or
+    ///   linked external CAD source drift is detected (NEVER literal `"0.0 g"`!).
+    pub fn title_block_mass_display(&self) -> String {
+        if self.mass_verified
+            && !self.linked_source_drift_detected
+            && self.mass_grams.is_finite()
+            && self.mass_grams > 0.0
+        {
+            format!("{:.1} g", self.mass_grams)
+        } else {
+            "UNBEKANNT / N/A".to_string()
+        }
+    }
+
+    /// Canonical title-block material label honoring `UnassignedUnknown` and live linked-source
+    /// drift fail-closed semantics.
+    pub fn title_block_material_display(&self) -> &str {
+        if self.mass_verified && !self.linked_source_drift_detected {
+            &self.material_name
+        } else {
+            "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)"
+        }
+    }
 }
 
 fn apply_broken_view_to_hlr(hlr: &mut HlrView2D, spec: &BrokenViewSpec) -> bool {
@@ -4858,18 +5055,39 @@ pub fn generate_drawing_with_tnp(
         tnp_registry,
     );
 
+    let mass_verified = source_identity.is_material_verified();
+    let material_status = source_identity.material_status;
+    let linked_source_drift_detected = source_identity.linked_source_drift_detected;
+    let linked_source_drift_reason = source_identity.linked_source_drift_reason.clone();
+    let effective_material_name = if mass_verified {
+        part_doc.material_display_name().to_string()
+    } else {
+        "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)".to_string()
+    };
+    let effective_mass_grams = if mass_verified {
+        if mass_grams.is_finite() && mass_grams > 0.0 {
+            mass_grams
+        } else if mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 0.0 {
+            (mass_props.volume_mm3 / 1000.0) * part_doc.material.density_g_cm3()
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
     let mut out = DrawingOutput {
         config: cfg,
         sheet_width_mm: sw,
         sheet_height_mm: sh,
         scale,
         scale_label,
-        material_name: part_doc.material_display_name().to_string(),
-        mass_grams: if part_doc.has_verified_material() {
-            mass_grams
-        } else {
-            0.0
-        },
+        material_name: effective_material_name,
+        mass_grams: effective_mass_grams,
+        mass_verified,
+        material_status,
+        linked_source_drift_detected,
+        linked_source_drift_reason,
         volume_cm3: mass_props.volume_mm3 / 1000.0,
         views,
         section_contours,
@@ -6899,12 +7117,13 @@ fn render_drawing_svg_with_stale_banner(
         drw.config.active_sheet_number(),
         drw.config.sheet_count()
     );
+    let mat_disp = drw.title_block_material_display();
     let mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {}  |  {}", drw.material_name, sheet_page_lbl)
+        format!("Werkstoff: {}  |  {}", mat_disp, sheet_page_lbl)
     } else {
         format!(
             "Werkstoff: {}  |  Norm: {}  |  {}",
-            drw.material_name, tb_standard, sheet_page_lbl
+            mat_disp, tb_standard, sheet_page_lbl
         )
     };
     let _ = writeln!(
@@ -6914,15 +7133,16 @@ fn render_drawing_svg_with_stale_banner(
         tb_y + 16.0,
         escape_xml(&mat_line)
     );
+    let mass_disp = drw.title_block_mass_display();
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">Zeichn.-Nr.: {}  |  Rev.: {}  |  Maßstab: {} (mm)  |  Masse: {:.1} g  |  {}  |  {}  |  {}</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">Zeichn.-Nr.: {}  |  Rev.: {}  |  Maßstab: {} (mm)  |  Masse: {}  |  {}  |  {}  |  {}</text>"##,
         tb_x + 3.0,
         tb_y + 25.5,
         escape_xml(&drw.config.part_number),
         escape_xml(&drw.config.revision),
         escape_xml(&drw.scale_label),
-        drw.mass_grams,
+        escape_xml(&mass_disp),
         escape_xml(&drw.config.general_tolerance),
         escape_xml(&drw.config.surface_finish),
         escape_xml(&sheet_lbl)
@@ -7970,12 +8190,13 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         drw.config.active_sheet_number(),
         drw.config.sheet_count()
     );
+    let pdf_mat_disp = drw.title_block_material_display();
     let pdf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {} | {}", drw.material_name, pdf_sheet_page)
+        format!("Werkstoff: {} | {}", pdf_mat_disp, pdf_sheet_page)
     } else {
         format!(
             "Werkstoff: {} | Norm: {} | {}",
-            drw.material_name, tb_standard, pdf_sheet_page
+            pdf_mat_disp, tb_standard, pdf_sheet_page
         )
     };
     let _ = writeln!(
@@ -7985,15 +8206,16 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
         y_pdf(tb_y + 16.0),
         pdf_escape(&pdf_mat_line)
     );
+    let pdf_mass_disp = drw.title_block_mass_display();
     let _ = writeln!(
         content,
-        "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Rev: {} | Massstab: {} (mm) | Masse: {:.1} g | {} | {} | {}) Tj ET",
+        "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Rev: {} | Massstab: {} (mm) | Masse: {} | {} | {} | {}) Tj ET",
         x_pdf(tb_x + 3.0),
         y_pdf(tb_y + 24.5),
         pdf_escape(&drw.config.part_number),
         pdf_escape(&drw.config.revision),
         pdf_escape(&drw.scale_label),
-        drw.mass_grams,
+        pdf_escape(&pdf_mass_disp),
         pdf_escape(&drw.config.general_tolerance),
         pdf_escape(&drw.config.surface_finish),
         pdf_escape(&pdf_sheet_lbl)
@@ -8546,12 +8768,13 @@ fn export_drawing_dxf_with_stale_banner(
         drw.config.active_sheet_number(),
         drw.config.sheet_count()
     );
+    let dxf_mat_disp = drw.title_block_material_display();
     let dxf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {} | {}", drw.material_name, dxf_sheet_page)
+        format!("Werkstoff: {} | {}", dxf_mat_disp, dxf_sheet_page)
     } else {
         format!(
             "Werkstoff: {} | Norm: {} | {}",
-            drw.material_name, tb_standard, dxf_sheet_page
+            dxf_mat_disp, tb_standard, dxf_sheet_page
         )
     };
     emit_text(
@@ -8563,6 +8786,7 @@ fn export_drawing_dxf_with_stale_banner(
         2.5,
         &dxf_mat_line,
     );
+    let dxf_mass_disp = drw.title_block_mass_display();
     emit_text(
         &mut dxf,
         "BORDER",
@@ -8571,11 +8795,11 @@ fn export_drawing_dxf_with_stale_banner(
         tb_y + 25.0,
         2.3,
         &format!(
-            "Nr: {} | Rev: {} | {} (mm) | {:.1} g | {} | {} | {}",
+            "Nr: {} | Rev: {} | {} (mm) | {} | {} | {} | {}",
             drw.config.part_number,
             drw.config.revision,
             drw.scale_label,
-            drw.mass_grams,
+            dxf_mass_disp,
             drw.config.general_tolerance,
             drw.config.surface_finish,
             dxf_sheet_lbl

@@ -1578,7 +1578,7 @@
 
   <!-- 4. Technical Status Bar -->
   <footer id="status">
-    <span id="st-left">HAINBUCH CAD · OpenCASCADE 7.9.3</span>
+    <span id="st-left">HAINBUCH CAD · OpenCASCADE</span>
     <span id="st-right" class="tnum">MMGS · Bereit</span>
   </footer>
 
@@ -4182,6 +4182,28 @@ async function redoDoc() {
   }
 }
 
+let runtimeOcctVersion = '';
+let statusDocLabel = '';
+function renderStatusLeft() {
+  const stLeft = document.getElementById('st-left');
+  if (!stLeft) return;
+  const engineLabel = runtimeOcctVersion
+    ? `HAINBUCH CAD · OpenCASCADE ${runtimeOcctVersion}`
+    : 'HAINBUCH CAD · OpenCASCADE';
+  stLeft.textContent = statusDocLabel ? `${engineLabel} · ${statusDocLabel}` : engineLabel;
+}
+async function fetchHealth() {
+  try {
+    const r = await fetch('/api/health');
+    if (!r.ok) return;
+    const data = await r.json();
+    if (data && typeof data.occt_version === 'string' && data.occt_version.trim()) {
+      runtimeOcctVersion = data.occt_version.trim();
+      renderStatusLeft();
+    }
+  } catch {}
+}
+
 async function fetchState(fit = false) {
   const r = await fetch('/api/state');
   if (!r.ok) return false;
@@ -4624,7 +4646,8 @@ function renderUI() {
   const mp = currentState.mass_props;
   const volCm3 = fmtDe(mp.volume_mm3 / 1000, 1);
   const areaCm2 = fmtDe(mp.surface_area_mm2 / 100, 1);
-  document.getElementById('st-left').textContent = `${doc.name}`;
+  statusDocLabel = `${doc.name}`;
+  renderStatusLeft();
   document.getElementById('st-right').textContent = `MMGS | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | Cache ${currentState.reused_features ?? 0}/${doc.features.length} | ${Math.round(currentState.rebuild_ms)} ms`;
   document.getElementById('eval-mass-summary').innerHTML =
     `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${escapeHtmlGlobal(volCm3)} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${escapeHtmlGlobal(areaCm2)} cm²</b> &nbsp;·&nbsp; ${escapeHtmlGlobal(mp.num_faces)} Flächen / ${escapeHtmlGlobal(mp.num_edges)} Kanten</span>`;
@@ -6352,7 +6375,8 @@ function renderAssemblyDrawer(asm) {
   const expPct = Math.round((asm.doc.exploded_factor || 0) * 100);
   document.getElementById('asm-explode').value = String(expPct);
   document.getElementById('asm-explode-val').textContent = `${expPct}%`;
-  document.getElementById('st-left').textContent = `Baugruppe: ${asm.doc.name}`;
+  statusDocLabel = `Baugruppe: ${asm.doc.name}`;
+  renderStatusLeft();
   document.getElementById('st-right').textContent = `${asm.components.length} Teile | ${fmtDe(asm.total_mass_grams / 1000, 2)} kg | ${hits.length} Kollisionen | ${Math.round(asm.elapsed_ms)} ms`;
 
   const body = document.getElementById('asm-drawer-body');
@@ -6879,6 +6903,7 @@ document.getElementById('btn-cmd-palette')?.addEventListener('click', openWebCom
 document.getElementById('btn-theme-toggle')?.addEventListener('click', cycleWebTheme);
 applyWebTheme(activeWebTheme);
 
+fetchHealth();
 fetchState(true);
 </script>
 </body>

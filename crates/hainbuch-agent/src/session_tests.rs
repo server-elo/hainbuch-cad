@@ -4887,3 +4887,403 @@ fn c19b2_verified_model_binding_invalidates_on_edits_open_undo_config_and_pmi_dr
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn c19c_pkga_direct_edit_delete_face_atomic_rollback_and_undo_len_parity() {
+    let dn110 =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/spannflansch_dn110.hcad");
+    let mut sess = AgentSession::new_empty("C19C_DeleteFace");
+    let open_res = sess.call_tool("cad_open", &json!({ "path": dn110.to_string_lossy() }));
+    assert!(
+        !open_res.is_error,
+        "open dn110 failed: {}",
+        open_res.payload
+    );
+    assert_eq!(sess.last_build.mass_props.num_faces, 25);
+
+    let base_feat_count = sess.doc.features.len();
+    let base_undo_len = sess.undo_len();
+    let base_rev = sess.doc_revision;
+    let base_brep = sess
+        .last_build
+        .solid
+        .as_ref()
+        .expect("dn110 solid")
+        .brep_ascii()
+        .expect("dn110 brep");
+
+    // Unremovable single faces [1], [15], [16] and mixed [15,4], [4,15], [16,4], [4,16]
+    // MUST fail closed atomically even if caller passes auto_rollback_on_error: false!
+    for (ids, must_name) in [
+        (vec![1u32], "1"),
+        (vec![15], "15"),
+        (vec![16], "16"),
+        (vec![15, 4], "15"),
+        (vec![4, 15], "15"),
+        (vec![16, 4], "16"),
+        (vec![4, 16], "16"),
+    ] {
+        let res = sess.call_tool(
+            "cad_direct_edit",
+            &json!({
+                "action": "delete_face",
+                "face_ids": ids,
+                "auto_rollback_on_error": false
+            }),
+        );
+        assert!(
+            res.is_error,
+            "delete_face({ids:?}) must fail closed, got: {}",
+            res.payload
+        );
+        assert_eq!(res.payload["ok"], false);
+        let err_str = res.payload["error"].as_str().unwrap_or("");
+        assert!(
+            err_str.contains(must_name),
+            "delete_face({ids:?}) error must name un-deleted face {must_name}: {err_str}"
+        );
+        assert_eq!(res.payload["details"]["rolled_back"], true);
+        assert_eq!(
+            sess.doc.features.len(),
+            base_feat_count,
+            "failed delete_face({ids:?}) must commit 0 features"
+        );
+        assert_eq!(
+            sess.undo_len(),
+            base_undo_len,
+            "failed delete_face({ids:?}) must push 0 undo snapshots"
+        );
+        assert_eq!(sess.doc_revision, base_rev);
+        assert_eq!(sess.last_build.mass_props.num_faces, 25);
+        assert_eq!(
+            sess.last_build
+                .solid
+                .as_ref()
+                .expect("solid intact")
+                .brep_ascii()
+                .expect("brep intact"),
+            base_brep
+        );
+    }
+
+    // Positive control: delete_face([4]) removes bore cleanly (25 -> 24 faces) with clean Undo/Redo
+    let del4 = sess.call_tool(
+        "cad_direct_edit",
+        &json!({ "action": "delete_face", "face_ids": [4] }),
+    );
+    assert!(!del4.is_error, "delete_face([4]) failed: {}", del4.payload);
+    assert_eq!(del4.payload["ok"], true);
+    assert_eq!(del4.payload["faces_before"], 25);
+    assert_eq!(del4.payload["faces_after"], 24);
+    assert_eq!(sess.last_build.mass_props.num_faces, 24);
+    assert_eq!(sess.undo_len(), base_undo_len + 1);
+
+    let undo = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    assert!(!undo.is_error);
+    assert_eq!(sess.last_build.mass_props.num_faces, 25);
+    assert_eq!(sess.undo_len(), base_undo_len);
+    assert_eq!(
+        sess.last_build
+            .solid
+            .as_ref()
+            .expect("undone solid")
+            .brep_ascii()
+            .expect("undone brep"),
+        base_brep
+    );
+
+    let redo = sess.call_tool("cad_undo_redo", &json!({ "action": "redo" }));
+    assert!(!redo.is_error);
+    assert_eq!(sess.last_build.mass_props.num_faces, 24);
+    assert_eq!(sess.undo_len(), base_undo_len + 1);
+}
+
+#[test]
+fn c19c_pkga_direct_edit_conical_move_face_exact_frustum_and_fail_closed() {
+    let mut sess = AgentSession::new_empty("C19C_ConeMoveFace");
+    // Build lofted truncated cone matching loft_circles(PlaneFrame::top(), [0, 30], [20, 10], true)
+    let mut sk = hainbuch_sketch::Sketch2D::new();
+    let p0 = sk.add_point(0.0, 0.0, true);
+    let p1 = sk.add_point(20.0, 0.0, false);
+    let p2 = sk.add_point(10.0, 30.0, false);
+    let p3 = sk.add_point(0.0, 30.0, false);
+    sk.add_line(p0, p1, false);
+    sk.add_line(p1, p2, false);
+    sk.add_line(p2, p3, false);
+    sk.add_line(p3, p0, false);
+    let f_sk = sess.doc.push_feature(
+        "ConeSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Front, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    sess.doc.push_feature(
+        "ConeRevolve",
+        FeatureKind::RevolveBoss {
+            sketch_id: f_sk,
+            angle_deg: 360.0,
+        },
+    );
+    sess.rebuild();
+    assert!(!sess.last_build.has_errors());
+    assert_eq!(sess.last_build.mass_props.num_faces, 3);
+    assert!(
+        (sess.last_build.mass_props.volume_mm3 - 21_991.148_575_129).abs() < 1e-2,
+        "base cone vol={}",
+        sess.last_build.mass_props.volume_mm3
+    );
+
+    let top_fid = sess
+        .last_build
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.9)
+        .expect("cone top planar face")
+        .id;
+
+    // 1. Outward +3 mm -> 22842.520184251 mm³, R_top = 9.0, 3 faces, 0 cylinders, [9.6,32,0] outside
+    let base_undo = sess.undo_len();
+    let mv_plus = sess.call_tool(
+        "cad_direct_edit",
+        &json!({ "action": "move_face", "face_id": top_fid, "offset_mm": 3.0 }),
+    );
+    assert!(
+        !mv_plus.is_error,
+        "move_face +3 failed: {}",
+        mv_plus.payload
+    );
+    assert_eq!(mv_plus.payload["faces_after"], 3);
+    let vol_plus = mv_plus.payload["volume_mm3"].as_f64().unwrap_or(0.0);
+    assert!(
+        (vol_plus - 22_842.520_184_251).abs() < 1e-2,
+        "expected 22842.520184251 mm³, got {vol_plus}"
+    );
+    assert_eq!(
+        sess.last_build
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_cylindrical)
+            .count(),
+        0,
+        "zero stepped cylinders allowed on conical move_face +3"
+    );
+    let solid_p = sess.last_build.solid.as_ref().expect("moved +3 solid");
+    let p_cls = solid_p.classify_points_in_solid(&[[9.6, 32.0, 0.0], [9.0, 32.0, 0.0]]);
+    assert!(
+        !p_cls[0],
+        "[9.6, 32, 0] must be OUTSIDE tapered frustum (R_top=9.0)"
+    );
+    assert!(p_cls[1], "[9.0, 32, 0] must be INSIDE tapered frustum");
+    assert!(
+        !sess
+            .call_tool("cad_undo_redo", &json!({ "action": "undo" }))
+            .is_error
+    );
+    assert_eq!(sess.undo_len(), base_undo);
+
+    // 2. Inward -3 mm -> 20951.281406790 mm³, R_top = 11.0, 3 faces, [10.5,28,0] outside
+    let mv_minus = sess.call_tool(
+        "cad_direct_edit",
+        &json!({ "action": "move_face", "face_id": top_fid, "offset_mm": -3.0 }),
+    );
+    assert!(
+        !mv_minus.is_error,
+        "move_face -3 failed: {}",
+        mv_minus.payload
+    );
+    assert_eq!(mv_minus.payload["faces_after"], 3);
+    let vol_minus = mv_minus.payload["volume_mm3"].as_f64().unwrap_or(0.0);
+    assert!(
+        (vol_minus - 20_951.281_406_790).abs() < 1e-2,
+        "expected 20951.281406790 mm³, got {vol_minus}"
+    );
+    let solid_m = sess.last_build.solid.as_ref().expect("moved -3 solid");
+    let m_cls = solid_m.classify_points_in_solid(&[[10.5, 28.0, 0.0], [10.5, 26.0, 0.0]]);
+    assert!(!m_cls[0], "[10.5, 28, 0] must be OUTSIDE trimmed frustum");
+    assert!(m_cls[1], "[10.5, 26, 0] must be INSIDE trimmed frustum");
+    assert!(
+        !sess
+            .call_tool("cad_undo_redo", &json!({ "action": "undo" }))
+            .is_error
+    );
+
+    // 3. Apex-crossing +35 mm MUST fail closed atomically with 0 mutation & 0 undo push!
+    let pre_feats = sess.doc.features.len();
+    let pre_undo = sess.undo_len();
+    let apex_res = sess.call_tool(
+        "cad_direct_edit",
+        &json!({
+            "action": "move_face",
+            "face_id": top_fid,
+            "offset_mm": 35.0,
+            "auto_rollback_on_error": false
+        }),
+    );
+    assert!(
+        apex_res.is_error,
+        "apex-crossing move_face(+35) must fail closed"
+    );
+    assert_eq!(apex_res.payload["ok"], false);
+    assert_eq!(apex_res.payload["details"]["rolled_back"], true);
+    assert_eq!(sess.doc.features.len(), pre_feats);
+    assert_eq!(sess.undo_len(), pre_undo);
+    assert!((sess.last_build.mass_props.volume_mm3 - 21_991.148_575_129).abs() < 1e-2);
+}
+
+#[test]
+fn c19c_pkgf_session_linked_step_drift_provenance_refresh_and_save_hygiene() {
+    let ws = std::env::temp_dir().join(format!(
+        "hainbuch_c19c_pkgf_sess_{}_{}",
+        std::process::id(),
+        SESSION_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("create temp ws");
+
+    let dn110_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/spannflansch_dn110.hcad");
+    let alu_doc = PartDocument::load_from_file(&dn110_path).expect("load dn110");
+    let alu_out = alu_doc.rebuild(0.25);
+    let alu_solid = alu_out.solid.as_ref().expect("dn110 solid");
+
+    let linked_step = ws.join("linked.step");
+    let exp_alu =
+        export_step_with_semantic_material(&alu_doc, alu_solid, &linked_step).expect("export alu");
+    let mut steel_doc = alu_doc.clone();
+    steel_doc.material = MaterialKind::AlloySteel42CrMo4;
+    let steel_step = ws.join("steel.step");
+    let exp_steel = export_step_with_semantic_material(&steel_doc, alu_solid, &steel_step)
+        .expect("export steel");
+
+    let mut sess = AgentSession::new_empty("C19C_PkgF").with_workspace_root(Some(ws.clone()));
+    let open_step = sess.call_tool("cad_open", &json!({ "path": "linked.step" }));
+    assert!(
+        !open_step.is_error,
+        "open linked.step: {}",
+        open_step.payload
+    );
+    assert_eq!(open_step.payload["source_drift_detected"], false);
+    assert!(open_step.payload["linked_source_audit"].is_object());
+    let save_hcad = sess.call_tool("cad_save", &json!({ "path": "linked.hcad" }));
+    assert!(!save_hcad.is_error);
+
+    // Swap linked.step on disk while session is ALREADY open!
+    std::fs::copy(&steel_step, &linked_step).expect("swap with steel");
+
+    // 1. Live cad_get_state & cad_measure MUST immediately report drift!
+    let st = sess.call_tool("cad_get_state", &json!({}));
+    assert!(!st.is_error);
+    assert_eq!(st.payload["source_drift_detected"], true);
+    assert_eq!(st.payload["material_status"], "unassigned_unknown");
+    assert!(st.payload["verified_mass_kg"].is_null());
+    assert_eq!(
+        st.payload["detected_live_source_sha256"].as_str(),
+        Some(exp_steel.step_sha256.as_str())
+    );
+    assert_eq!(st.payload["detected_live_material"], "AlloySteel42CrMo4");
+    assert!(st.payload["source_drift_reason"].as_str().is_some());
+
+    let meas = sess.call_tool("cad_measure", &json!({ "mode": "mesh_quality" }));
+    assert!(!meas.is_error);
+    assert_eq!(meas.payload["source_drift_detected"], true);
+    assert_eq!(meas.payload["material_status"], "unassigned_unknown");
+    assert!(meas.payload["verified_mass_kg"].is_null());
+
+    // 2. FEM & Modal & Balancing MUST fail closed immediately on live drift!
+    let fem_err = sess.call_tool(
+        "cad_run_fem",
+        &json!({ "mesher": "hex8", "grid_resolution": 4 }),
+    );
+    assert!(fem_err.is_error, "FEM must fail closed on linked drift");
+    assert_eq!(fem_err.payload["details"]["source_drift_detected"], true);
+
+    let modal_err = sess.call_tool(
+        "cad_modal_analysis",
+        &json!({ "num_modes": 2, "mesher": "hex8", "grid_resolution": 4 }),
+    );
+    assert!(modal_err.is_error, "Modal must fail closed on linked drift");
+    assert_eq!(modal_err.payload["details"]["source_drift_detected"], true);
+
+    let bal_err = sess.call_tool(
+        "cad_measure",
+        &json!({ "mode": "mass_inertia_balancing", "rpm": 6000.0 }),
+    );
+    assert!(
+        bal_err.is_error,
+        "Balancing must fail closed on linked drift"
+    );
+    assert_eq!(bal_err.payload["details"]["source_drift_detected"], true);
+
+    // 3. cad_verify_engineering MUST return NOT_VERIFIED and expose all 5 linked-source fields!
+    let ver = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({ "max_mass_kg": 1.0, "verify_pmi_gdt": false, "build_evidence_graph": true }),
+    );
+    assert!(!ver.is_error);
+    assert_eq!(ver.payload["overall_verdict"], "NOT_VERIFIED");
+    assert_eq!(ver.payload["ok"], false);
+    assert_eq!(ver.payload["source_drift_detected"], true);
+    assert!(ver.payload["linked_source_audit"].is_object());
+    assert_eq!(
+        ver.payload["detected_live_source_sha256"].as_str(),
+        Some(exp_steel.step_sha256.as_str())
+    );
+    assert_eq!(ver.payload["detected_live_material"], "AlloySteel42CrMo4");
+    assert_eq!(ver.payload["evidence_graph"]["release_allowed"], false);
+
+    // 4. Fresh session: cad_open linked.hcad -> cad_save reopened.hcad NEVER carries old Alu SHA or Verified!
+    let mut sess2 = AgentSession::new_empty("C19C_Reopen").with_workspace_root(Some(ws.clone()));
+    let open2 = sess2.call_tool("cad_open", &json!({ "path": "linked.hcad" }));
+    assert!(!open2.is_error);
+    assert_eq!(open2.payload["source_drift_detected"], true);
+    assert_eq!(open2.payload["material_status"], "unassigned_unknown");
+    let save2 = sess2.call_tool("cad_save", &json!({ "path": "reopened.hcad" }));
+    assert!(!save2.is_error);
+    let raw_reopened: Value =
+        serde_json::from_str(&std::fs::read_to_string(ws.join("reopened.hcad")).expect("read"))
+            .expect("json");
+    assert_eq!(raw_reopened["material_status"], "unassigned_unknown");
+    assert_eq!(
+        raw_reopened["material_provenance"]["linked_source_sha256"].as_str(),
+        Some(exp_steel.step_sha256.as_str())
+    );
+    assert_ne!(
+        raw_reopened["material_provenance"]["linked_source_sha256"].as_str(),
+        Some(exp_alu.step_sha256.as_str())
+    );
+
+    // 5. Explicit user-confirmed refresh via cad_set_parameter adopts Steel & bumps doc_revision!
+    let rev_before = sess2.doc_revision;
+    let ref_res = sess2.call_tool(
+        "cad_set_parameter",
+        &json!({ "confirm_linked_source_refresh": true }),
+    );
+    assert!(
+        !ref_res.is_error,
+        "confirm refresh failed: {}",
+        ref_res.payload
+    );
+    assert_eq!(ref_res.payload["linked_source_refresh_confirmed"], true);
+    assert_eq!(ref_res.payload["material"], "AlloySteel42CrMo4");
+    assert_eq!(
+        ref_res.payload["material_status"],
+        "imported_step_semantic_verified"
+    );
+    assert_eq!(ref_res.payload["source_drift_detected"], false);
+    assert!(sess2.doc_revision > rev_before);
+    let ver_after = sess2.call_tool(
+        "cad_verify_engineering",
+        &json!({ "max_mass_kg": 1.0, "verify_pmi_gdt": false }),
+    );
+    assert_eq!(ver_after.payload["overall_verdict"], "FAIL");
+    let steel_mass = ver_after.payload["verified_mass_kg"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!((steel_mass - 1.625_500_36).abs() < 1e-3, "got {steel_mass}");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -57,8 +57,9 @@ pub mod workholding;
 pub use document::{
     export_part_cad_checked, export_step_with_semantic_material, import_cad_file, BooleanOp,
     BoundaryPatchMode, FeatureKind, FeatureNode, GeometrySourceProvenance,
-    MaterialAssignmentStatus, MaterialProvenanceRecord, NeutralCadFormat, PartConfiguration,
-    PartDocument, StepExportMaterialReport, SurfaceGuideRef, SurfaceProfileRef,
+    LinkedCadSourceAuditEntry, LinkedCadSourceAuditReport, LinkedCadSourceBinding,
+    LinkedCadSourceStatus, MaterialAssignmentStatus, MaterialProvenanceRecord, NeutralCadFormat,
+    PartConfiguration, PartDocument, StepExportMaterialReport, SurfaceGuideRef, SurfaceProfileRef,
 };
 pub use eval::{
     collect_resolved_explicit_threads_and_knurls, DiagCode, FeatureDiagnostic, FeatureTiming,

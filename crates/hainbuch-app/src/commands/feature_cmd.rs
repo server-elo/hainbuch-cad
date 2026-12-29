@@ -5,6 +5,7 @@
 use crate::commands::preview_worker::AsyncPreviewWorker;
 pub use crate::commands::preview_worker::PreviewRequestIdentity;
 use crate::document::DocumentController;
+use hainbuch_core::job::CancellationToken;
 use hainbuch_core::threads::{
     cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
 };
@@ -2912,6 +2913,11 @@ impl PendingFeatureCmd {
                         Err(e) => {
                             self.preview_error = Some(e.to_string());
                             self.preview_mesh = None;
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = None;
+                                self.preview_brep_sha256 = None;
+                            }
                         }
                     }
                     self.mesh_identity = Some(live_id);
@@ -2940,6 +2946,11 @@ impl PendingFeatureCmd {
                         Err(e) => {
                             self.preview_error = Some(e.to_string());
                             self.preview_mesh = None;
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = None;
+                                self.preview_brep_sha256 = None;
+                            }
                         }
                     }
                     self.mesh_identity = Some(live_id);
@@ -2987,6 +2998,11 @@ impl PendingFeatureCmd {
                         Err(e) => {
                             self.preview_error = Some(e.to_string());
                             self.preview_mesh = None;
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = None;
+                                self.preview_brep_sha256 = None;
+                            }
                         }
                     }
                     self.mesh_identity = Some(live_id);
@@ -3014,6 +3030,11 @@ impl PendingFeatureCmd {
                         Err(e) => {
                             self.preview_error = Some(e.to_string());
                             self.preview_mesh = None;
+                            #[cfg(test)]
+                            {
+                                self.preview_mass_props = None;
+                                self.preview_brep_sha256 = None;
+                            }
                         }
                     }
                     self.mesh_identity = Some(live_id);
@@ -3104,6 +3125,9 @@ impl PendingFeatureCmd {
                 "Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen auswaehlen (kein automatischer Fallback)"
                     .into(),
             ),
+            FeatureKind::DeleteFace { face_ids, .. } if face_ids.contains(&0) => Some(
+                "Ungueltige Flaechen-ID #0 in Flaeche loeschen (IDs sind 1-basiert)".into(),
+            ),
             FeatureKind::MoveFace {
                 face_id, offset_mm, ..
             } => {
@@ -3112,8 +3136,14 @@ impl PendingFeatureCmd {
                         "Bitte eine planare oder zylindrische Flaeche im 3D-Viewport auswaehlen (kein automatischer Fallback)"
                             .into(),
                     )
-                } else if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
-                    Some("Versatz muss ungleich 0 mm sein".into())
+                } else if !offset_mm.is_finite()
+                    || offset_mm.abs() < 1e-4
+                    || offset_mm.abs() > 1e5
+                {
+                    Some(
+                        "Versatz muss endlich sein und betragsmaessig zwischen 0,0001 mm und 100000 mm liegen"
+                            .into(),
+                    )
                 } else {
                     None
                 }
@@ -3409,6 +3439,9 @@ impl PendingFeatureCmd {
                 "Flaeche loeschen erfordert mindestens 1 ausgewaehlte Flaeche im 3D-Viewport."
                     .into(),
             ),
+            FeatureKind::DeleteFace { face_ids, .. } if face_ids.contains(&0) => Err(
+                "Flaeche loeschen: Flaechen-IDs muessen 1-basiert sein (ID #0 ungueltig).".into(),
+            ),
             FeatureKind::MoveFace {
                 face_id, offset_mm, ..
             } => {
@@ -3418,8 +3451,11 @@ impl PendingFeatureCmd {
                             .into(),
                     );
                 }
-                if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
-                    return Err("Flaeche verschieben: Versatz darf nicht 0 mm sein.".into());
+                if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 || offset_mm.abs() > 1e5 {
+                    return Err(
+                        "Flaeche verschieben: Versatz muss endlich sein und betragsmaessig zwischen 0,0001 mm und 100000 mm liegen."
+                            .into(),
+                    );
                 }
                 Ok(())
             }
@@ -3484,7 +3520,19 @@ impl PendingFeatureCmd {
     /// on a cloned candidate document first so any rebuild failure rolls back with ZERO mutation
     /// to `ctrl.doc`, `ctrl.undo`, `ctrl.redo_labels`, `ctrl.active_tx`, `ctrl.rebuild_cache`,
     /// or `ctrl.mesh`.
-    pub fn commit(mut self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
+    #[cfg(test)]
+    pub fn commit(self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
+        self.commit_cancellable(ctrl, None)
+    }
+
+    /// Cooperative-cancellation-aware atomic commit matching [`Self::commit`]: if `cancel` is
+    /// triggered before or during OCCT rebuild (e.g. direct-edit defeaturing cancellation),
+    /// aborts atomically with **0** commit, **0** Undo push, and **0** mutation to `ctrl`.
+    pub fn commit_cancellable(
+        mut self,
+        ctrl: &mut DocumentController,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<FeatureId, String> {
         fn error_diag_identity(
             d: &hainbuch_core::FeatureDiagnostic,
         ) -> (FeatureId, String, Option<String>, String) {
@@ -3496,11 +3544,23 @@ impl PendingFeatureCmd {
             )
         }
 
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            self.cancel_preview();
+            return Err(format!(
+                "Feature '{}' abgebrochen (kooperative Stornierung, atomarer Rollback — 0 Aenderungen).",
+                self.name
+            ));
+        }
+
         Self::normalize_edit_recognized_hole_kind(&mut self.kind);
         self.validate_before_commit()?;
         // Stop any active background preview worker BEFORE touching OCCT on commit so the worker
         // never contends for `g_occt_kernel_mutex` during staged rebuild.
         self.cancel_preview();
+        let is_direct_edit = matches!(
+            self.kind,
+            FeatureKind::DeleteFace { .. } | FeatureKind::MoveFace { .. }
+        );
 
         let prev_error_identities: std::collections::HashSet<_> = ctrl
             .diagnostics
@@ -3867,7 +3927,17 @@ impl PendingFeatureCmd {
 
         let deflection = ctrl.mesh_quality_preset.deflection_mm();
         let mut staged_cache = std::mem::take(&mut self.rebuild_cache);
-        let out = candidate.rebuild_incremental(&mut staged_cache, deflection);
+        let mut out =
+            candidate.rebuild_incremental_cancellable(&mut staged_cache, deflection, cancel);
+        if out.cancelled || cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(format!(
+                "Feature '{feature_name_for_err}' abgebrochen (kooperative Stornierung, atomarer Rollback — 0 Aenderungen)."
+            ));
+        }
+        let linked_audit = candidate.reconcile_linked_cad_sources(Some(&out));
+        if !linked_audit.effective_material_verified {
+            out.mass_grams = 0.0;
+        }
         let new_errors: Vec<String> = out
             .diagnostics
             .iter()
@@ -3882,6 +3952,11 @@ impl PendingFeatureCmd {
             return Err(format!(
                 "Feature '{feature_name_for_err}' konnte nicht uebernommen werden (atomarer Rollback): {}",
                 new_errors.join("; ")
+            ));
+        }
+        if is_direct_edit && ctrl.solid.is_some() && out.solid.is_none() {
+            return Err(format!(
+                "Feature '{feature_name_for_err}' konnte nicht uebernommen werden (atomarer Rollback): Kein gueltiger 3D-Koerper nach Direct-Edit-Operation."
             ));
         }
 

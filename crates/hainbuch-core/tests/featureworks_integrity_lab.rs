@@ -1657,3 +1657,118 @@ fn gate_b_adversarial_oblique_3d_250m_axial_split_param_binding_and_lying_classi
         lie_err.message
     );
 }
+
+#[test]
+fn package_b_far_oblique_250m_blind_hole_deeper_four_case_diagnostic_matrix() {
+    // Controlled 4-case matrix comparing near/far, direct B-Rep vs STEP roundtrip order on the
+    // exact oblique Ø10 x 10 -> 10.5 mm blind hole (expected ΔV = -39.269908 mm³).
+    let t_far = [250_000.123, -180_000.456, 420_000.789];
+    let r_far = [37.0, 23.0, 51.0];
+    let expected_dv = -std::f64::consts::PI * 25.0 * 0.5; // -39.269908169872416 mm³
+
+    let case1_near_direct = build_a1_block_21mm();
+    let case2_near_step_then_xf = step_roundtrip(&build_a1_block_21mm(), "pkg_b_m2_near")
+        .transformed(t_far, r_far)
+        .expect("case2 transformed");
+    let case4_far_direct = build_a1_block_21mm()
+        .transformed(t_far, r_far)
+        .expect("case4 transformed");
+    let case3_xf_then_far_step = step_roundtrip(&case4_far_direct, "pkg_b_m3_far");
+
+    for (label, solid) in [
+        ("1_near_direct", &case1_near_direct),
+        ("2_near_step_then_xf", &case2_near_step_then_xf),
+        ("3_xf_then_far_step", &case3_xf_then_far_step),
+        ("4_far_direct", &case4_far_direct),
+    ] {
+        let pre_audit = solid.validate_geometry_report();
+        assert!(
+            pre_audit.is_valid && pre_audit.solid_count == 1 && pre_audit.open_shell_count == 0,
+            "{label}: invalid pre-op B-Rep: {:?}",
+            pre_audit.issues
+        );
+        assert_eq!(pre_audit.face_count, 10, "{label}: pre-op face count");
+
+        let pre_rep = recognize(solid);
+        assert_eq!(pre_rep.holes.len(), 2, "{label}: expected 2 blind holes");
+        assert!(pre_rep.uncertain_holes.is_empty());
+        let h0 = &pre_rep.holes[0];
+        let h1 = &pre_rep.holes[1];
+        assert_eq!(h0.classification, HoleClassification::BlindFlat);
+        assert!((h0.diameter_mm - 10.0).abs() < 1e-4, "{label}: pre D0");
+        assert!((h0.depth_mm - 10.0).abs() < 1e-4, "{label}: pre depth0");
+        assert!(
+            (h0.remaining_wall_mm.expect("pre rem wall") - 1.0).abs() < 1e-4,
+            "{label}: pre rem_wall"
+        );
+
+        let (post_solid, edit_res) = solid
+            .edit_recognized_hole(&RecognizedHoleEditSpec {
+                expected_classification: HoleClassification::BlindFlat,
+                wall_face_ids: h0.wall_face_ids.clone(),
+                bottom_face_ids: h0.bottom_face_ids.clone(),
+                expected_entry_point: h0.entry_point_f64,
+                expected_axis_dir: h0.axis_dir,
+                expected_diameter_mm: h0.diameter_mm,
+                expected_depth_mm: h0.depth_mm,
+                edit_kind: RecognizedHoleEditKind::DepthOnly,
+                target_diameter_mm: None,
+                target_depth_mm: Some(10.5),
+            })
+            .unwrap_or_else(|e| panic!("{label}: EditBlindHoleDeeper 10 -> 10.5 failed: {e}"));
+
+        let post_audit = post_solid.validate_geometry_report();
+        assert!(
+            post_audit.is_valid && post_audit.solid_count == 1 && post_audit.open_shell_count == 0,
+            "{label}: invalid post-op B-Rep: {:?}",
+            post_audit.issues
+        );
+        assert_eq!(
+            post_audit.face_count, 10,
+            "{label}: post-op must preserve clean 10-face topology (no coaxial split faces)"
+        );
+        assert!(
+            (edit_res.actual_delta_volume_mm3 - expected_dv).abs() < 1e-3,
+            "{label}: actual DeltaV={} vs analytical {expected_dv}",
+            edit_res.actual_delta_volume_mm3
+        );
+        assert!(
+            (post_audit.volume_mm3 - (pre_audit.volume_mm3 + expected_dv)).abs() < 1e-3,
+            "{label}: post volume mismatch"
+        );
+
+        let post_rep = recognize(&post_solid);
+        assert_eq!(post_rep.holes.len(), 2, "{label}: post hole count");
+        assert!(post_rep.uncertain_holes.is_empty());
+
+        let post_deep = post_rep
+            .holes
+            .iter()
+            .find(|h| (h.depth_mm - 10.5).abs() < 1e-4)
+            .unwrap_or_else(|| panic!("{label}: deepened 10.5 mm hole not re-recognized"));
+        let post_other = post_rep
+            .holes
+            .iter()
+            .find(|h| (h.depth_mm - 10.0).abs() < 1e-4)
+            .unwrap_or_else(|| panic!("{label}: opposing 10.0 mm hole corrupted"));
+
+        assert!((post_deep.diameter_mm - 10.0).abs() < 1e-4);
+        assert!(
+            (post_deep.remaining_wall_mm.expect("post rem wall") - 0.5).abs() < 1e-4,
+            "{label}: remaining web must drop 1.0 -> 0.5 mm, got {:?}",
+            post_deep.remaining_wall_mm
+        );
+        assert!(
+            dist3(post_deep.entry_point_f64, h0.entry_point_f64) < 1e-4,
+            "{label}: entry point drifted"
+        );
+        let ax_dot = post_deep.axis_dir[0] * h0.axis_dir[0]
+            + post_deep.axis_dir[1] * h0.axis_dir[1]
+            + post_deep.axis_dir[2] * h0.axis_dir[2];
+        assert!(ax_dot > 1.0 - 1e-7, "{label}: axis direction drifted");
+        assert!(
+            dist3(post_other.entry_point_f64, h1.entry_point_f64) < 1e-4,
+            "{label}: opposing hole moved"
+        );
+    }
+}

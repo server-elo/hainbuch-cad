@@ -1,6 +1,36 @@
 //! Feature-tree rebuild, incremental/staged caching, and parameter-binding evaluation.
 
 use super::*;
+use std::hash::{Hash, Hasher};
+
+/// Computes the feature chain hash while mixing in the live cryptographic SHA-256 of any external
+/// linked CAD file (`FeatureKind::ImportedStep`), ensuring `RebuildCache` invalidates
+/// deterministically even when an external STEP file is overwritten in-place with identical byte
+/// length and filesystem mtime.
+fn compute_feature_chain_hash_live(
+    prev_hash: u64,
+    feat: &FeatureNode,
+    tnp_faces: Option<&[crate::tnp::TnpFaceKey]>,
+    tnp_edges: Option<&[crate::tnp::TnpEdgeKey]>,
+    is_blocked: bool,
+) -> Option<u64> {
+    let base = compute_feature_chain_hash(prev_hash, feat, tnp_faces, tnp_edges, is_blocked)?;
+    if let FeatureKind::ImportedStep { path } = &feat.kind {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut hasher);
+        match read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES) {
+            Ok(bytes) => {
+                1u8.hash(&mut hasher);
+                crate::drawing::sha256_hex(&bytes).hash(&mut hasher);
+            }
+            Err(_) => {
+                0u8.hash(&mut hasher);
+            }
+        }
+        return Some(hasher.finish());
+    }
+    Some(base)
+}
 
 struct PreparedEvalPlan {
     resolved_parameters: HashMap<String, f64>,
@@ -174,7 +204,7 @@ impl PartDocument {
                     let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
                     for feat in &prep.eval_features[..limit] {
                         prev_hash = prev_hash.and_then(|ph| {
-                            compute_feature_chain_hash(
+                            compute_feature_chain_hash_live(
                                 ph,
                                 feat,
                                 self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -229,7 +259,7 @@ impl PartDocument {
             let mut all_match = true;
             for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
                 prev_hash = prev_hash.and_then(|ph| {
-                    compute_feature_chain_hash(
+                    compute_feature_chain_hash_live(
                         ph,
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -298,7 +328,7 @@ impl PartDocument {
             let mut all_match = true;
             for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
                 prev_hash = prev_hash.and_then(|ph| {
-                    compute_feature_chain_hash(
+                    compute_feature_chain_hash_live(
                         ph,
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -374,7 +404,7 @@ impl PartDocument {
             let mut all_match = true;
             for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
                 prev_hash = prev_hash.and_then(|ph| {
-                    compute_feature_chain_hash(
+                    compute_feature_chain_hash_live(
                         ph,
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -486,7 +516,7 @@ impl PartDocument {
                 let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
                 for feat in &eval_features {
                     let h = prev_hash.and_then(|ph| {
-                        compute_feature_chain_hash(
+                        compute_feature_chain_hash_live(
                             ph,
                             feat,
                             self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -954,7 +984,12 @@ impl PartDocument {
         }
 
         // 1 cm³ = 1000 mm³
-        let mass_grams = if self.has_verified_material() {
+        let link_audit = self.audit_linked_cad_sources_from_parts(Some((
+            state.current_solid.is_some(),
+            mass_props,
+            &state.step_import_reports,
+        )));
+        let mass_grams = if self.has_verified_material() && link_audit.effective_material_verified {
             (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3()
         } else {
             0.0
@@ -1143,7 +1178,7 @@ impl PartDocument {
         let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
         for feat in &eval_features {
             let h = prev_hash.and_then(|ph| {
-                compute_feature_chain_hash(
+                compute_feature_chain_hash_live(
                     ph,
                     feat,
                     self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
@@ -1544,7 +1579,12 @@ impl PartDocument {
             }
         }
 
-        let mass_grams = if self.has_verified_material() {
+        let link_audit = self.audit_linked_cad_sources_from_parts(Some((
+            state.current_solid.is_some(),
+            mass_props,
+            &state.step_import_reports,
+        )));
+        let mass_grams = if self.has_verified_material() && link_audit.effective_material_verified {
             (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3()
         } else {
             0.0

@@ -67,9 +67,9 @@ use hainbuch_core::verify::{DfmVerdictSummary, OverallEngineeringVerdict, PmiVer
 use hainbuch_core::{
     export_step_with_semantic_material, lookup_thread_spec, validate_export_format_extension,
     BasePlane, BooleanOp, CanonicalExportFormat, DependencyGraph, EdgeSignature, FaceSignature,
-    FeatureId, FeatureKind, KnurlPattern, MaterialAssignmentStatus, MaterialKind, PartDocument,
-    PlaneRef, ProjectedCurve2D, RebuildCache, RebuildOutput, RefPlaneDef, Severity, Sketch3D,
-    SurfaceKind, UndoHistory,
+    FeatureId, FeatureKind, KnurlPattern, LinkedCadSourceAuditReport, MaterialAssignmentStatus,
+    MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D, RebuildCache, RebuildOutput,
+    RefPlaneDef, Severity, Sketch3D, SurfaceKind, UndoHistory,
 };
 use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
@@ -457,6 +457,10 @@ pub struct AgentSession {
     lightweight_cache_dir: Option<PrivateTempDir>,
     /// Optional explicit OpenFOAM solver binary override (used by hermetic tests without `env::set_var`).
     openfoam_solver_bin_override: Option<PathBuf>,
+    /// Exact committed Undo stack depth tracked in lockstep with `self.history` (capped at 50).
+    undo_depth: usize,
+    /// Exact committed Redo stack depth tracked in lockstep with `self.history`.
+    redo_depth: usize,
 }
 
 impl Default for AgentSession {
@@ -491,6 +495,8 @@ impl AgentSession {
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
             openfoam_solver_bin_override: None,
+            undo_depth: 0,
+            redo_depth: 0,
         }
     }
 
@@ -519,7 +525,33 @@ impl AgentSession {
             hcproj_temp_dir: None,
             lightweight_cache_dir: None,
             openfoam_solver_bin_override: None,
+            undo_depth: 0,
+            redo_depth: 0,
         }
+    }
+
+    /// Returns the number of committed snapshots currently stored on the Undo stack.
+    pub fn undo_len(&self) -> usize {
+        if self.history.can_undo() {
+            self.undo_depth
+        } else {
+            0
+        }
+    }
+
+    /// Returns the number of snapshots currently stored on the Redo stack.
+    pub fn redo_len(&self) -> usize {
+        if self.history.can_redo() {
+            self.redo_depth
+        } else {
+            0
+        }
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: PartDocument) {
+        self.history.push(snapshot);
+        self.undo_depth = self.undo_depth.saturating_add(1).min(50);
+        self.redo_depth = 0;
     }
 
     /// Configures an optional explicit OpenFOAM solver binary override (hermetic, zero `env::set_var`).
@@ -534,22 +566,60 @@ impl AgentSession {
     }
 
     /// Explicitly assigns a verified engineering material on the active document, transitioning
-    /// `UnassignedUnknown` -> `ExplicitUserAssigned`, updating mass properties, and invalidating
-    /// any stale verification binding.
+    /// `UnassignedUnknown` -> `ExplicitUserAssigned` (binding to current live linked STEP bytes &
+    /// rebuilt geometry when external linked CAD sources exist), updating mass properties, and
+    /// invalidating any stale verification binding.
     pub fn set_material(&mut self, mat: MaterialKind) {
-        self.history.push(self.doc.clone());
-        self.doc.assign_material_explicit(mat);
-        self.last_build.mass_grams = if self.doc.has_verified_material()
-            && self.last_build.solid.is_some()
-            && self.last_build.mass_props.volume_mm3.is_finite()
-            && self.last_build.mass_props.volume_mm3 > 0.0
-        {
-            (self.last_build.mass_props.volume_mm3 / 1000.0) * self.doc.material.density_g_cm3()
-        } else {
-            0.0
-        };
+        self.push_undo_snapshot(self.doc.clone());
+        self.doc
+            .assign_material_explicit_with_build(mat, &self.last_build);
+        if self.doc.has_external_linked_cad_sources() {
+            let _ = self
+                .doc
+                .reconcile_linked_cad_sources(Some(&self.last_build));
+        }
+        self.last_build.mass_grams = Self::compute_verified_mass_grams(&self.doc, &self.last_build);
         self.bump_doc_revision_and_invalidate_verification("set_material");
         self.sync_session_evidence_if_present();
+    }
+
+    /// Explicit user-confirmed refresh of external linked CAD source(s) against live bytes on disk.
+    /// Routes strictly through [`PartDocument::confirm_linked_cad_source_refresh`], failing closed
+    /// with zero mutation if any linked file is missing/unreadable or has no verified material
+    /// (or a tampered/conflicting sidecar) without an explicit material override.
+    pub fn confirm_linked_source_refresh(
+        &mut self,
+        explicit_material: Option<MaterialKind>,
+    ) -> Result<LinkedCadSourceAuditReport, String> {
+        let prev_doc = self.doc.clone();
+        let mut working = self.doc.clone();
+        self.canonicalize_part_paths_in_place(
+            &mut working,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        )?;
+        let mut next_cache = RebuildCache::default();
+        let mut next_build = working.rebuild_incremental(&mut next_cache, self.deflection);
+        let audit = working.confirm_linked_cad_source_refresh(&next_build, explicit_material)?;
+        next_build.mass_grams = Self::compute_verified_mass_grams(&working, &next_build);
+        self.push_undo_snapshot(prev_doc);
+        self.doc = working;
+        self.cache = next_cache;
+        self.last_build = next_build;
+        self.bump_doc_revision_and_invalidate_verification("confirm_linked_source_refresh");
+        self.sync_session_evidence_if_present();
+        Ok(audit)
+    }
+
+    fn compute_verified_mass_grams(doc: &PartDocument, build: &RebuildOutput) -> f64 {
+        if doc.has_verified_material()
+            && build.solid.is_some()
+            && build.mass_props.volume_mm3.is_finite()
+            && build.mass_props.volume_mm3 > 0.0
+        {
+            (build.mass_props.volume_mm3 / 1000.0) * doc.material.density_g_cm3()
+        } else {
+            0.0
+        }
     }
 
     /// Enables or disables fail-closed release-artifact gating inside `call_tool` once a
@@ -595,6 +665,14 @@ impl AgentSession {
         let Some(ref binding) = self.verified_model_binding else {
             return false;
         };
+        if self.doc.has_external_linked_cad_sources()
+            && self
+                .doc
+                .audit_linked_cad_sources(Some(&self.last_build))
+                .drift_detected
+        {
+            return false;
+        }
         binding.overall_verdict.is_pass()
             && binding.release_allowed
             && binding.identity == self.current_model_verification_identity()
@@ -622,6 +700,17 @@ impl AgentSession {
                 binding.overall_verdict.as_str(),
                 binding.release_allowed
             ));
+        }
+        if self.doc.has_external_linked_cad_sources() {
+            let audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+            if audit.drift_detected {
+                let reason = audit.drift_reason.as_deref().unwrap_or(
+                    "linked external CAD source drifted on disk since last verification",
+                );
+                return Err(format!(
+                    "Blocked '{tool_name}': linked external CAD source drifted since last PASS ({reason}) — confirm refresh and re-run cad_verify_engineering"
+                ));
+            }
         }
         let live = self.current_model_verification_identity();
         if binding.identity != live {
@@ -1025,9 +1114,31 @@ impl AgentSession {
     }
 
     pub fn rebuild(&mut self) {
-        self.last_build = self
+        let (out, _audit) = self
             .doc
-            .rebuild_incremental(&mut self.cache, self.deflection);
+            .rebuild_incremental_and_reconcile(&mut self.cache, self.deflection);
+        self.last_build = out;
+    }
+
+    /// Reconciles live external linked CAD sources on `self.doc` against `self.last_build`.
+    /// When drift is detected, immediately demotes material status, zeroes `mass_grams`,
+    /// bumps doc revision, invalidates any stale verification binding, and syncs session evidence.
+    fn reconcile_linked_sources_live(&mut self, trigger: &str) -> LinkedCadSourceAuditReport {
+        if !self.doc.has_external_linked_cad_sources() {
+            return self.doc.audit_linked_cad_sources(Some(&self.last_build));
+        }
+        let was_verified = self.doc.has_verified_material();
+        let report = self
+            .doc
+            .reconcile_linked_cad_sources(Some(&self.last_build));
+        if report.drift_detected || !report.effective_material_verified {
+            self.last_build.mass_grams = 0.0;
+            if was_verified || self.verified_model_binding.is_some() {
+                self.bump_doc_revision_and_invalidate_verification(trigger);
+            }
+            self.sync_session_evidence_if_present();
+        }
+        report
     }
 
     /// Dispatches any of the 36 official Hainbuch CAD agent tools by name.
@@ -1161,27 +1272,88 @@ impl AgentSession {
         val
     }
 
-    fn attach_document_provenance_fields(&self, obj: &mut serde_json::Map<String, Value>) {
+    fn attach_document_provenance_fields_with_audit(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        audit: &LinkedCadSourceAuditReport,
+    ) {
+        let mut prov = self.doc.material_provenance_effective();
+        let effective_verified = self.doc.has_verified_material()
+            && (!audit.has_linked_sources
+                || (!audit.drift_detected && audit.effective_material_verified));
+        let effective_status = if audit.has_linked_sources {
+            audit.effective_material_status
+        } else {
+            self.doc.material_status
+        };
+        if audit.has_linked_sources && audit.drift_detected {
+            prov.status = MaterialAssignmentStatus::UnassignedUnknown;
+            prov.source_drift_detected = true;
+            if prov.source_drift_reason.is_none() {
+                prov.source_drift_reason = audit.drift_reason.clone();
+            }
+            if audit.detected_live_source_sha256.is_some() {
+                prov.detected_live_source_sha256 = audit.detected_live_source_sha256.clone();
+            }
+            if audit.detected_live_material.is_some() {
+                prov.detected_live_material = audit.detected_live_material;
+            }
+        }
+        let drift_detected = audit.drift_detected || prov.source_drift_detected;
+        let drift_reason = audit
+            .drift_reason
+            .clone()
+            .or_else(|| prov.source_drift_reason.clone());
+        let detected_live_sha = audit
+            .detected_live_source_sha256
+            .clone()
+            .or_else(|| prov.detected_live_source_sha256.clone());
+        let detected_live_mat = audit.detected_live_material.or(prov.detected_live_material);
+        let verified_mass_kg = if effective_verified {
+            self.doc.verified_mass_kg(&self.last_build)
+        } else {
+            None
+        };
+        let display_name = if effective_verified {
+            self.doc.material_display_name()
+        } else {
+            "Unassigned / Unknown"
+        };
+
         obj.insert(
             "material_status".into(),
-            serde_json::to_value(self.doc.material_status).unwrap_or_default(),
+            serde_json::to_value(effective_status).unwrap_or_default(),
         );
         obj.insert(
             "material_provenance".into(),
-            serde_json::to_value(self.doc.material_provenance_effective()).unwrap_or_default(),
+            serde_json::to_value(&prov).unwrap_or_default(),
         );
-        obj.insert(
-            "verified_mass_kg".into(),
-            json!(self.doc.verified_mass_kg(&self.last_build)),
-        );
-        obj.insert(
-            "material_display_name".into(),
-            json!(self.doc.material_display_name()),
-        );
+        obj.insert("verified_mass_kg".into(), json!(verified_mass_kg));
+        obj.insert("material_display_name".into(), json!(display_name));
         obj.insert(
             "geometry_provenance".into(),
             self.geometry_provenance_json(),
         );
+        obj.insert(
+            "linked_source_audit".into(),
+            if audit.has_linked_sources {
+                serde_json::to_value(audit).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+        );
+        obj.insert("source_drift_detected".into(), json!(drift_detected));
+        obj.insert("source_drift_reason".into(), json!(drift_reason));
+        obj.insert(
+            "detected_live_source_sha256".into(),
+            json!(detected_live_sha),
+        );
+        obj.insert("detected_live_material".into(), json!(detected_live_mat));
+    }
+
+    fn attach_document_provenance_fields(&self, obj: &mut serde_json::Map<String, Value>) {
+        let audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+        self.attach_document_provenance_fields_with_audit(obj, &audit);
     }
 
     fn bump_doc_revision_and_invalidate_verification(&mut self, trigger: &str) {
@@ -1331,6 +1503,53 @@ impl AgentSession {
             serde_json::to_value(&self.last_build.feature_timings).unwrap_or_else(|_| json!([]));
         let geometry_audit =
             serde_json::to_value(&self.last_build.geometry_audit).unwrap_or(Value::Null);
+        let linked_audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+        let effective_verified = self.doc.has_verified_material()
+            && (!linked_audit.has_linked_sources
+                || (!linked_audit.drift_detected && linked_audit.effective_material_verified));
+        let effective_status = if linked_audit.has_linked_sources {
+            linked_audit.effective_material_status
+        } else {
+            self.doc.material_status
+        };
+        let effective_verified_mass = if effective_verified {
+            self.doc.verified_mass_kg(&self.last_build)
+        } else {
+            None
+        };
+        let effective_display_name = if effective_verified {
+            self.doc.material_display_name()
+        } else {
+            "Unassigned / Unknown"
+        };
+        let mut effective_prov = self.doc.material_provenance_effective();
+        if linked_audit.has_linked_sources && linked_audit.drift_detected {
+            effective_prov.status = MaterialAssignmentStatus::UnassignedUnknown;
+            effective_prov.source_drift_detected = true;
+            if effective_prov.source_drift_reason.is_none() {
+                effective_prov.source_drift_reason = linked_audit.drift_reason.clone();
+            }
+            if linked_audit.detected_live_source_sha256.is_some() {
+                effective_prov.detected_live_source_sha256 =
+                    linked_audit.detected_live_source_sha256.clone();
+            }
+            if linked_audit.detected_live_material.is_some() {
+                effective_prov.detected_live_material = linked_audit.detected_live_material;
+            }
+        }
+        let drift_detected = linked_audit.drift_detected || effective_prov.source_drift_detected;
+        let drift_reason = linked_audit
+            .drift_reason
+            .clone()
+            .or_else(|| effective_prov.source_drift_reason.clone());
+        let detected_live_sha = linked_audit
+            .detected_live_source_sha256
+            .clone()
+            .or_else(|| effective_prov.detected_live_source_sha256.clone());
+        let detected_live_mat = linked_audit
+            .detected_live_material
+            .or(effective_prov.detected_live_material);
+
         let (mesh_quality, inertia_kg_mm2) = if let Some(ref solid) = self.last_build.solid {
             let mp = &self.last_build.mass_props;
             let mq = self.last_build.mesh.audit_mesh_quality(Some(mp.volume_mm3));
@@ -1344,7 +1563,7 @@ impl AgentSession {
                 "brep_volume_error_pct": mq.brep_volume_error_pct,
                 "grade": mq.grade,
             });
-            let inertia_json = if self.doc.has_verified_material() {
+            let inertia_json = if effective_verified {
                 let inertia = solid.inertia_tensor();
                 let mi = inertia.mass_inertia_kg_mm2(self.doc.material.density_g_cm3());
                 let rog = inertia.radii_of_gyration_mm(mp.volume_mm3);
@@ -1395,13 +1614,13 @@ impl AgentSession {
 
         let mut mass_props = Self::mass_props_json(&self.last_build);
         if let Some(mp_obj) = mass_props.as_object_mut() {
-            mp_obj.insert(
-                "verified_mass_kg".into(),
-                json!(self.doc.verified_mass_kg(&self.last_build)),
-            );
+            if !effective_verified {
+                mp_obj.insert("mass_grams".into(), json!(0.0));
+            }
+            mp_obj.insert("verified_mass_kg".into(), json!(effective_verified_mass));
             mp_obj.insert(
                 "material_status".into(),
-                serde_json::to_value(self.doc.material_status).unwrap_or_default(),
+                serde_json::to_value(effective_status).unwrap_or_default(),
             );
         }
         let mut summary = json!({
@@ -1410,17 +1629,26 @@ impl AgentSession {
             "blocked_feature_ids": self.last_build.blocked_feature_ids,
             "selective_cache_hits": self.last_build.selective_cache_hits,
             "part_name": self.doc.name,
-            "material": if self.doc.has_verified_material() {
+            "material": if effective_verified {
                 json!(format!("{:?}", self.doc.material))
             } else {
                 Value::Null
             },
-            "material_label": self.doc.material_display_name(),
-            "material_display_name": self.doc.material_display_name(),
-            "material_status": self.doc.material_status,
-            "material_provenance": self.doc.material_provenance_effective(),
-            "verified_mass_kg": self.doc.verified_mass_kg(&self.last_build),
+            "material_label": effective_display_name,
+            "material_display_name": effective_display_name,
+            "material_status": effective_status,
+            "material_provenance": effective_prov,
+            "verified_mass_kg": effective_verified_mass,
             "geometry_provenance": self.geometry_provenance_json(),
+            "linked_source_audit": if linked_audit.has_linked_sources {
+                serde_json::to_value(&linked_audit).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+            "source_drift_detected": drift_detected,
+            "source_drift_reason": drift_reason,
+            "detected_live_source_sha256": detected_live_sha,
+            "detected_live_material": detected_live_mat,
             "model_fingerprint_sha256": self.model_fingerprint(),
             "mass_properties": mass_props,
             "mesh_quality": mesh_quality,
@@ -1440,6 +1668,8 @@ impl AgentSession {
             "diagnostics": Self::diagnostics_json(&self.last_build),
             "can_undo": self.history.can_undo(),
             "can_redo": self.history.can_redo(),
+            "undo_len": self.undo_len(),
+            "redo_len": self.redo_len(),
             "doc_revision": self.doc_revision,
             "verification_gate_engaged": self.verification_gate_engaged,
             "verification_valid_for_current_model": self.is_verification_valid_for_current_model(),
@@ -1545,11 +1775,11 @@ impl AgentSession {
             return Err(ToolResult::err(msg, json!({ "rolled_back": true })));
         }
 
-        let test_out = if dry_run {
+        let (test_out, _linked_audit) = if dry_run {
             let mut dry_cache = RebuildCache::default();
-            working.rebuild_incremental(&mut dry_cache, self.deflection)
+            working.rebuild_incremental_and_reconcile(&mut dry_cache, self.deflection)
         } else {
-            working.rebuild_incremental(&mut self.cache, self.deflection)
+            working.rebuild_incremental_and_reconcile(&mut self.cache, self.deflection)
         };
         let new_err_count = test_out
             .diagnostics
@@ -1624,7 +1854,7 @@ impl AgentSession {
             return Err(hook_err);
         }
 
-        self.history.push(prev_doc);
+        self.push_undo_snapshot(prev_doc);
         self.doc = working;
         self.last_build = test_out;
         self.bump_doc_revision_and_invalidate_verification("document_edit");
@@ -1689,7 +1919,7 @@ impl AgentSession {
             next_doc.assign_material_explicit(m);
         }
 
-        self.history.push(self.doc.clone());
+        self.push_undo_snapshot(self.doc.clone());
         self.doc = next_doc;
         self.cache = RebuildCache::default();
         self.clear_auxiliary_session_caches();
@@ -1704,6 +1934,38 @@ impl AgentSession {
     fn tool_open(&mut self, args: &Value) -> ToolResult {
         let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'path' string", json!({}));
+        };
+        let confirm_linked_refresh = match args.get("confirm_linked_source_refresh") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return ToolResult::err(
+                        "'confirm_linked_source_refresh' must be a boolean",
+                        json!({ "path": path_str }),
+                    );
+                }
+            },
+        };
+        let explicit_material: Option<MaterialKind> = match args.get("material") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(mat_str) = v.as_str() else {
+                    return ToolResult::err(
+                        "'material' must be a string",
+                        json!({ "path": path_str }),
+                    );
+                };
+                match parse_material(mat_str) {
+                    Some(mat) => Some(mat),
+                    None => {
+                        return ToolResult::err(
+                            format!("Unknown material '{mat_str}'"),
+                            json!({ "path": path_str, "material": mat_str }),
+                        );
+                    }
+                }
+            }
         };
         let path = match self.resolve_sandboxed_path(path_str) {
             Ok(p) => p,
@@ -1768,14 +2030,12 @@ impl AgentSession {
                 .record_step_import_provenance(&self.last_build.step_import_reports);
             self.doc
                 .apply_cad_import_provenance(&path, &self.last_build);
-            self.last_build.mass_grams = if self.doc.has_verified_material()
-                && self.last_build.mass_props.volume_mm3.is_finite()
-                && self.last_build.mass_props.volume_mm3 > 0.0
-            {
-                (self.last_build.mass_props.volume_mm3 / 1000.0) * self.doc.material.density_g_cm3()
-            } else {
-                0.0
-            };
+            if let Some(mat) = explicit_material {
+                self.doc
+                    .assign_material_explicit_with_build(mat, &self.last_build);
+            }
+            self.last_build.mass_grams =
+                Self::compute_verified_mass_grams(&self.doc, &self.last_build);
             if matches!(ext.as_str(), "step" | "stp") {
                 let _ = self.doc.hydrate_step_semantic_pmi(
                     &path,
@@ -1783,13 +2043,13 @@ impl AgentSession {
                     &self.last_build.tnp_registry,
                 );
             }
-            self.history.push(prev_doc);
+            self.push_undo_snapshot(prev_doc);
             self.clear_auxiliary_session_caches();
             self.bump_doc_revision_and_invalidate_verification("cad_open:cad_import");
             return ToolResult::ok(self.state_summary_json());
         }
 
-        let (loaded, loaded_drawing, loaded_assembly, next_hcproj_dir, loaded_evidence) = if ext
+        let (mut loaded, loaded_drawing, loaded_assembly, next_hcproj_dir, loaded_evidence) = if ext
             == "hcproj"
         {
             let extract_dir = match PrivateTempDir::new("hcproj") {
@@ -1867,9 +2127,44 @@ impl AgentSession {
             }
         };
 
-        self.history.push(self.doc.clone());
+        let mut next_cache = RebuildCache::default();
+        let (mut next_build, _open_audit) =
+            loaded.rebuild_incremental_and_reconcile(&mut next_cache, self.deflection);
+        if confirm_linked_refresh {
+            if let Err(e) = loaded.confirm_linked_cad_source_refresh(&next_build, explicit_material)
+            {
+                let audit = loaded.audit_linked_cad_sources(Some(&next_build));
+                return ToolResult::err(
+                    e,
+                    json!({
+                        "path": path_str,
+                        "confirm_linked_source_refresh": true,
+                        "rolled_back": true,
+                        "material_status": loaded.material_status,
+                        "material_provenance": loaded.material_provenance_effective(),
+                        "linked_source_audit": if audit.has_linked_sources {
+                            serde_json::to_value(&audit).unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        },
+                        "source_drift_detected": audit.drift_detected,
+                        "source_drift_reason": audit.drift_reason,
+                        "detected_live_source_sha256": audit.detected_live_source_sha256,
+                        "detected_live_material": audit.detected_live_material,
+                    }),
+                );
+            }
+            next_build.mass_grams = Self::compute_verified_mass_grams(&loaded, &next_build);
+        } else if let Some(mat) = explicit_material {
+            loaded.assign_material_explicit_with_build(mat, &next_build);
+            let _ = loaded.reconcile_linked_cad_sources(Some(&next_build));
+            next_build.mass_grams = Self::compute_verified_mass_grams(&loaded, &next_build);
+        }
+
+        self.push_undo_snapshot(self.doc.clone());
         self.doc = loaded;
-        self.cache = RebuildCache::default();
+        self.cache = next_cache;
+        self.last_build = next_build;
         self.last_drawing = loaded_drawing;
         self.last_assembly = loaded_assembly;
         self.last_assembly_build = None;
@@ -1879,10 +2174,19 @@ impl AgentSession {
             .evidence_graph
             .as_ref()
             .and_then(|g| g.expected_fem_config.clone());
-        self.rebuild();
-        self.bump_doc_revision_and_invalidate_verification("cad_open");
+        self.bump_doc_revision_and_invalidate_verification(if confirm_linked_refresh {
+            "cad_open:confirm_linked_source_refresh"
+        } else {
+            "cad_open"
+        });
         self.sync_session_evidence_if_present();
-        ToolResult::ok(self.state_summary_json())
+        let mut summary = self.state_summary_json();
+        if confirm_linked_refresh {
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("linked_source_refresh_confirmed".into(), json!(true));
+            }
+        }
+        ToolResult::ok(summary)
     }
 
     // -------------------------------------------------------------------------
@@ -1901,13 +2205,24 @@ impl AgentSession {
             Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
         };
         let mut doc_to_save = self.doc.clone();
-        let extra_root = self.hcproj_temp_dir.as_ref().map(|d| d.path());
-        if let Err(e) = self.canonicalize_part_paths_in_place(&mut doc_to_save, extra_root) {
+        let extra_root = self
+            .hcproj_temp_dir
+            .as_ref()
+            .map(|d| d.path().to_path_buf());
+        if let Err(e) =
+            self.canonicalize_part_paths_in_place(&mut doc_to_save, extra_root.as_deref())
+        {
             return ToolResult::err(e, json!({ "path": path_str }));
+        }
+        // Fail-closed reconciliation before save (for BOTH .hcad and .hcproj): never persist stale
+        // linked_source_sha256 or stale Verified/Explicit material status when a linked STEP drifted!
+        let save_audit = doc_to_save.reconcile_linked_cad_sources(Some(&self.last_build));
+        if save_audit.has_linked_sources && save_audit.drift_detected {
+            let _ = self.reconcile_linked_sources_live("linked_source_drift_on_save");
         }
         let mut asm_to_save = self.last_assembly.clone();
         if let Some(ref mut asm) = asm_to_save {
-            if let Err(e) = self.canonicalize_assembly_paths_in_place(asm, extra_root) {
+            if let Err(e) = self.canonicalize_assembly_paths_in_place(asm, extra_root.as_deref()) {
                 return ToolResult::err(e, json!({ "path": path_str }));
             }
         }
@@ -1938,14 +2253,18 @@ impl AgentSession {
                 Ok(manifest) => {
                     self.doc = doc_to_save;
                     self.last_assembly = asm_to_save;
-                    ToolResult::ok(json!({
+                    let mut payload = json!({
                         "ok": true,
                         "format": "hcproj",
                         "path": path.to_string_lossy(),
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "manifest_entries": manifest.sha256_inventory.len(),
                         "evidence_persisted": self.evidence_graph.is_some(),
-                    }))
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        self.attach_document_provenance_fields_with_audit(obj, &save_audit);
+                    }
+                    ToolResult::ok(payload)
                 }
                 Err(e) => ToolResult::err(format!("Failed to save .hcproj: {e}"), json!({})),
             }
@@ -1954,13 +2273,17 @@ impl AgentSession {
                 Ok(()) => {
                     self.doc = doc_to_save;
                     self.last_assembly = asm_to_save;
-                    ToolResult::ok(json!({
+                    let mut payload = json!({
                         "ok": true,
                         "format": "hcad",
                         "path": path.to_string_lossy(),
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "evidence_persisted": self.evidence_graph.is_some(),
-                    }))
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        self.attach_document_provenance_fields_with_audit(obj, &save_audit);
+                    }
+                    ToolResult::ok(payload)
                 }
                 Err(e) => ToolResult::err(format!("Failed to save .hcad: {e}"), json!({})),
             }
@@ -3018,6 +3341,9 @@ impl AgentSession {
             _ => None,
         };
         let had_no_prior_features = self.doc.features.is_empty();
+        let prior_explicit_mat = (had_no_prior_features
+            && self.doc.material_status == MaterialAssignmentStatus::ExplicitUserAssigned)
+            .then_some(self.doc.material);
 
         match self.run_transactional(dry_run, auto_rollback, |doc| {
             let fid = doc.push_feature(name, kind);
@@ -3033,22 +3359,15 @@ impl AgentSession {
                         });
                     self.doc
                         .record_step_import_provenance(&self.last_build.step_import_reports);
-                    if had_no_prior_features
-                        && self.doc.material_status
-                            != MaterialAssignmentStatus::ExplicitUserAssigned
-                    {
+                    if had_no_prior_features {
                         self.doc
                             .apply_cad_import_provenance(&cad_path, &self.last_build);
-                        self.last_build.mass_grams = if self.doc.has_verified_material()
-                            && self.last_build.solid.is_some()
-                            && self.last_build.mass_props.volume_mm3.is_finite()
-                            && self.last_build.mass_props.volume_mm3 > 0.0
-                        {
-                            (self.last_build.mass_props.volume_mm3 / 1000.0)
-                                * self.doc.material.density_g_cm3()
-                        } else {
-                            0.0
-                        };
+                        if let Some(prev_mat) = prior_explicit_mat {
+                            self.doc
+                                .assign_material_explicit_with_build(prev_mat, &self.last_build);
+                        }
+                        self.last_build.mass_grams =
+                            Self::compute_verified_mass_grams(&self.doc, &self.last_build);
                     }
                     if is_step
                         && self.last_build.solid.is_some()
@@ -4571,7 +4890,7 @@ impl AgentSession {
                         };
                     if receipt.committed {
                         if receipt.before_doc_hash != receipt.after_doc_hash {
-                            self.history.push(prev_doc);
+                            self.push_undo_snapshot(prev_doc);
                         }
                         self.last_build = build_out;
                         self.bump_doc_revision_and_invalidate_verification("cad_edit_feature");
@@ -4663,6 +4982,18 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let confirm_linked_refresh = match args.get("confirm_linked_source_refresh") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return ToolResult::err(
+                        "'confirm_linked_source_refresh' must be a boolean",
+                        json!({}),
+                    );
+                }
+            },
+        };
         let explicit_material: Option<MaterialKind> = match args.get("material") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -4681,6 +5012,175 @@ impl AgentSession {
             }
         };
         let args_cloned = args.clone();
+
+        if confirm_linked_refresh {
+            let prev_doc = self.doc.clone();
+            let mut working = self.doc.clone();
+            if let (Some(name), Some(expr)) = (
+                args_cloned.get("name").and_then(|v| v.as_str()),
+                args_cloned.get("expr").and_then(|v| v.as_str()),
+            ) {
+                let unit = args_cloned
+                    .get("unit")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mm");
+                let comment = args_cloned
+                    .get("comment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                working.set_parameter(name, expr, unit, comment);
+            }
+            if let Some(binds) = args_cloned.get("bindings").and_then(|v| v.as_array()) {
+                if binds.len() > 1024 {
+                    return ToolResult::err(
+                        format!("bindings count {} exceeds safe limit (1024)", binds.len()),
+                        json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                    );
+                }
+                for b in binds {
+                    let fid = match b.get("feature_id") {
+                        Some(v) => match parse_strict_u32(v, "binding.feature_id") {
+                            Ok(id) => id,
+                            Err(msg) => {
+                                return ToolResult::err(
+                                    msg,
+                                    json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                                );
+                            }
+                        },
+                        None => {
+                            return ToolResult::err(
+                                "binding requires 'feature_id'",
+                                json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                            );
+                        }
+                    };
+                    let Some(field) = b.get("field").and_then(|v| v.as_str()) else {
+                        return ToolResult::err(
+                            "binding requires 'field'",
+                            json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                        );
+                    };
+                    let Some(expr) = b.get("expr").and_then(|v| v.as_str()) else {
+                        return ToolResult::err(
+                            "binding requires 'expr'",
+                            json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                        );
+                    };
+                    working.bind_parameter(fid, field, expr);
+                }
+            }
+            if let Err(msg) = self.canonicalize_part_paths_in_place(
+                &mut working,
+                self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+            ) {
+                return ToolResult::err(
+                    msg,
+                    json!({ "confirm_linked_source_refresh": true, "rolled_back": true }),
+                );
+            }
+            let mut next_cache = RebuildCache::default();
+            let mut test_out = working.rebuild_incremental(&mut next_cache, self.deflection);
+            match working.confirm_linked_cad_source_refresh(&test_out, explicit_material) {
+                Ok(refresh_audit) => {
+                    test_out.mass_grams = Self::compute_verified_mass_grams(&working, &test_out);
+                    if dry_run {
+                        let mut payload = json!({
+                            "ok": !test_out.has_errors(),
+                            "dry_run": true,
+                            "committed": false,
+                            "rolled_back": false,
+                            "linked_source_refresh_confirmed": true,
+                            "parameter_count": working.parameters.len(),
+                            "evaluated_parameters": test_out.resolved_parameters,
+                            "material": if working.has_verified_material() {
+                                json!(format!("{:?}", working.material))
+                            } else {
+                                Value::Null
+                            },
+                            "material_status": working.material_status,
+                            "material_provenance": working.material_provenance_effective(),
+                            "verified_mass_kg": working.verified_mass_kg(&test_out),
+                            "linked_source_audit": if refresh_audit.has_linked_sources {
+                                serde_json::to_value(&refresh_audit).unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            },
+                            "source_drift_detected": refresh_audit.drift_detected,
+                            "source_drift_reason": refresh_audit.drift_reason,
+                            "detected_live_source_sha256": refresh_audit.detected_live_source_sha256,
+                            "detected_live_material": refresh_audit.detected_live_material,
+                            "mass_properties": Self::mass_props_json(&test_out),
+                            "diagnostics": Self::diagnostics_json(&test_out),
+                        });
+                        if let Some(mp_obj) = payload["mass_properties"].as_object_mut() {
+                            mp_obj.insert(
+                                "verified_mass_kg".into(),
+                                json!(working.verified_mass_kg(&test_out)),
+                            );
+                            mp_obj.insert(
+                                "material_status".into(),
+                                serde_json::to_value(working.material_status).unwrap_or_default(),
+                            );
+                        }
+                        return ToolResult::ok(payload);
+                    }
+                    self.push_undo_snapshot(prev_doc);
+                    self.doc = working;
+                    self.cache = next_cache;
+                    self.last_build = test_out;
+                    self.bump_doc_revision_and_invalidate_verification(
+                        "cad_set_parameter:confirm_linked_source_refresh",
+                    );
+                    self.sync_session_evidence_if_present();
+                    let mut payload = json!({
+                        "ok": !self.last_build.has_errors(),
+                        "dry_run": false,
+                        "committed": true,
+                        "rolled_back": false,
+                        "linked_source_refresh_confirmed": true,
+                        "parameter_count": self.doc.parameters.len(),
+                        "evaluated_parameters": self.last_build.resolved_parameters,
+                        "material": if self.doc.has_verified_material() {
+                            json!(format!("{:?}", self.doc.material))
+                        } else {
+                            Value::Null
+                        },
+                        "mass_properties": Self::mass_props_json(&self.last_build),
+                        "diagnostics": Self::diagnostics_json(&self.last_build),
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        self.attach_document_provenance_fields_with_audit(obj, &refresh_audit);
+                        if let Some(ref eg) = self.evidence_graph {
+                            obj.insert("model_hash".into(), json!(eg.model_hash.as_str()));
+                            obj.insert(
+                                "evidence_release_allowed".into(),
+                                json!(eg.release_allowed),
+                            );
+                            obj.insert(
+                                "structural_fem_status".into(),
+                                json!(eg
+                                    .nodes
+                                    .get(hainbuch_core::evidence::NODE_STRUCTURAL_FEM)
+                                    .map(|n| n.status)),
+                            );
+                        }
+                    }
+                    return ToolResult::ok(payload);
+                }
+                Err(msg) => {
+                    let live_audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+                    let mut details = json!({
+                        "confirm_linked_source_refresh": true,
+                        "rolled_back": true,
+                    });
+                    if let Some(obj) = details.as_object_mut() {
+                        self.attach_document_provenance_fields_with_audit(obj, &live_audit);
+                    }
+                    return ToolResult::err(msg, details);
+                }
+            }
+        }
 
         match self.run_transactional(dry_run, auto_rollback, move |doc| {
             if let Some(mat) = explicit_material {
@@ -4727,6 +5227,22 @@ impl AgentSession {
         }) {
             Ok((_, mut payload)) => {
                 if !dry_run {
+                    if let Some(mat) = explicit_material {
+                        if self.doc.has_external_linked_cad_sources()
+                            && self.last_build.solid.is_some()
+                            && !self
+                                .doc
+                                .audit_linked_cad_sources(Some(&self.last_build))
+                                .drift_detected
+                        {
+                            self.doc
+                                .assign_material_explicit_with_build(mat, &self.last_build);
+                            self.last_build.mass_grams =
+                                Self::compute_verified_mass_grams(&self.doc, &self.last_build);
+                            self.sync_session_evidence_if_present();
+                            payload["mass_properties"] = Self::mass_props_json(&self.last_build);
+                        }
+                    }
                     payload["evaluated_parameters"] = json!(self.last_build.resolved_parameters);
                     if let Some(obj) = payload.as_object_mut() {
                         self.attach_document_provenance_fields(obj);
@@ -4770,6 +5286,8 @@ impl AgentSession {
                 json!({
                     "can_undo": self.history.can_undo(),
                     "can_redo": self.history.can_redo(),
+                    "undo_len": self.undo_len(),
+                    "redo_len": self.redo_len(),
                 }),
             );
         };
@@ -4788,6 +5306,17 @@ impl AgentSession {
                 _ => {}
             }
             return ToolResult::err(e, json!({ "action": action }));
+        }
+        match action {
+            "undo" => {
+                self.undo_depth = self.undo_depth.saturating_sub(1);
+                self.redo_depth = self.redo_depth.saturating_add(1);
+            }
+            "redo" => {
+                self.redo_depth = self.redo_depth.saturating_sub(1);
+                self.undo_depth = self.undo_depth.saturating_add(1).min(50);
+            }
+            _ => {}
         }
         let prev_pmi_gdt = self.doc.pmi_gdt.clone();
         let prev_pmi_datums = self.doc.pmi_datums.clone();
@@ -4932,22 +5461,21 @@ impl AgentSession {
             Ok(o) => o,
             Err(e) => return e,
         };
+        let linked_audit = self.reconcile_linked_sources_live("cad_run_fem:linked_source_drift");
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for FEM analysis", json!({}));
         };
-        if !self.doc.has_verified_material() {
+        if !self.doc.has_verified_material() || linked_audit.drift_detected {
+            let mut details = json!({});
+            if let Some(obj) = details.as_object_mut() {
+                self.attach_document_provenance_fields_with_audit(obj, &linked_audit);
+            }
             return ToolResult::err(
                 format!(
-                    "FEM analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material first.",
+                    "FEM analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material or confirm linked-source refresh first.",
                     self.doc.material_display_name()
                 ),
-                json!({
-                    "material_status": self.doc.material_status,
-                    "material_provenance": self.doc.material_provenance_effective(),
-                    "verified_mass_kg": Value::Null,
-                    "material_display_name": self.doc.material_display_name(),
-                    "geometry_provenance": self.geometry_provenance_json(),
-                }),
+                details,
             );
         }
         let mut cfg = FemConfig {
@@ -5930,6 +6458,8 @@ impl AgentSession {
     // Tool 14: cad_generate_drawing
     // -------------------------------------------------------------------------
     fn tool_generate_drawing(&mut self, args: &Value) -> ToolResult {
+        let linked_audit =
+            self.reconcile_linked_sources_live("cad_generate_drawing:linked_source_drift");
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err(
                 "No valid 3D solid available for technical drawing",
@@ -6010,7 +6540,13 @@ impl AgentSession {
         );
         let model_fp = self.model_fingerprint().unwrap_or_default();
         let drawing_fp = compute_drawing_fingerprint(&drw_cfg, &model_fp);
-        let is_approved = drw_cfg.is_approved_for_state(&model_fp);
+        let approval_invalidation_reason = match drw_out.source_identity.as_ref() {
+            Some(id) => drw_cfg.approval_invalidation_reason_for_identity(id),
+            None => drw_cfg.approval_invalidation_reason(&model_fp),
+        };
+        let is_approved = approval_invalidation_reason.is_none();
+        let title_block_mass_display = drw_out.title_block_mass_display();
+        let title_block_material_display = drw_out.title_block_material_display().to_string();
         let manual_dims_count = drw_cfg.manual_dimensions.len();
         let datum_tags_count = drw_cfg.datum_tags.len();
         let gdt_callouts_count = drw_cfg.gdt_callouts.len();
@@ -6048,7 +6584,7 @@ impl AgentSession {
         let bytes_written = rendered_bytes.len();
         self.last_drawing = Some(drw_cfg);
 
-        ToolResult::ok(json!({
+        let mut payload = json!({
             "ok": true,
             "format": format,
             "output_path": p.to_string_lossy(),
@@ -6068,11 +6604,32 @@ impl AgentSession {
             "manual_dimensions_count": manual_dims_count,
             "datum_tags_count": datum_tags_count,
             "gdt_callouts_count": gdt_callouts_count,
+            "mass_verified": drw_out.mass_verified,
+            "title_block_mass_display": title_block_mass_display,
+            "title_block_material_display": title_block_material_display,
+            "material_status": drw_out.material_status,
+            "linked_source_drift_detected": drw_out.linked_source_drift_detected,
+            "linked_source_drift_reason": drw_out.linked_source_drift_reason,
             "model_fingerprint_sha256": model_fp,
             "drawing_fingerprint_sha256": drawing_fp,
             "is_approved": is_approved,
             "is_draft_unapproved": !is_approved,
-        }))
+            "approval_invalidation_reason": approval_invalidation_reason,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            self.attach_document_provenance_fields_with_audit(obj, &linked_audit);
+            // Preserve exact drawing-level provenance fields from DrawingOutput
+            obj.insert("mass_verified".into(), json!(drw_out.mass_verified));
+            obj.insert(
+                "linked_source_drift_detected".into(),
+                json!(drw_out.linked_source_drift_detected),
+            );
+            obj.insert(
+                "linked_source_drift_reason".into(),
+                json!(drw_out.linked_source_drift_reason),
+            );
+        }
+        ToolResult::ok(payload)
     }
 
     // -------------------------------------------------------------------------
@@ -6397,23 +6954,23 @@ impl AgentSession {
                     },
                 };
                 let mp = &self.last_build.mass_props;
-                if !self.doc.has_verified_material() {
+                let linked_audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+                if !self.doc.has_verified_material() || linked_audit.drift_detected {
+                    let mut details = json!({
+                        "mode": "mass_inertia_balancing",
+                        "material": Value::Null,
+                        "volume_mm3": mp.volume_mm3,
+                        "center_of_mass_mm": mp.center_of_mass,
+                    });
+                    if let Some(obj) = details.as_object_mut() {
+                        self.attach_document_provenance_fields_with_audit(obj, &linked_audit);
+                    }
                     return ToolResult::err(
                         format!(
-                            "Mass, inertia, and ISO 1940-1 balancing require a verified material (current status: {}). Explicitly assign a verified engineering material first.",
+                            "Mass, inertia, and ISO 1940-1 balancing require a verified material (current status: {}). Explicitly assign a verified engineering material or confirm linked-source refresh first.",
                             self.doc.material_display_name()
                         ),
-                        json!({
-                            "mode": "mass_inertia_balancing",
-                            "material": Value::Null,
-                            "material_status": self.doc.material_status,
-                            "material_provenance": self.doc.material_provenance_effective(),
-                            "material_display_name": self.doc.material_display_name(),
-                            "verified_mass_kg": Value::Null,
-                            "geometry_provenance": self.geometry_provenance_json(),
-                            "volume_mm3": mp.volume_mm3,
-                            "center_of_mass_mm": mp.center_of_mass,
-                        }),
+                        details,
                     );
                 }
                 let density = self.doc.material.density_g_cm3();
@@ -9021,7 +9578,8 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     // Tool 15: cad_export
     // -------------------------------------------------------------------------
-    fn tool_export(&self, args: &Value) -> ToolResult {
+    fn tool_export(&mut self, args: &Value) -> ToolResult {
+        let _ = self.reconcile_linked_sources_live("cad_export:linked_source_drift");
         let Some(out_path) = args
             .get("output_path")
             .or_else(|| args.get("path"))
@@ -9869,7 +10427,7 @@ impl AgentSession {
                 let mut working = self.doc.clone();
                 match import_configurations_csv(&mut working, csv_str) {
                     Ok(report) => {
-                        self.history.push(self.doc.clone());
+                        self.push_undo_snapshot(self.doc.clone());
                         self.doc = working;
                         self.bump_doc_revision_and_invalidate_verification(
                             "cad_design_table:import_csv",
@@ -9928,13 +10486,13 @@ impl AgentSession {
                         json!({ "available": available }),
                     );
                 }
-                if let Some(mat_override) = working
+                let mat_override = working
                     .configurations
                     .iter()
                     .find(|c| c.name == cfg_name)
-                    .and_then(|c| c.material_override)
-                {
-                    working.assign_material_explicit(mat_override);
+                    .and_then(|c| c.material_override);
+                if let Some(m) = mat_override {
+                    working.assign_material_explicit(m);
                 }
                 if let Err(msg) = self.canonicalize_part_paths_in_place(
                     &mut working,
@@ -9947,7 +10505,21 @@ impl AgentSession {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let mut test_cache = RebuildCache::default();
-                let test_build = working.rebuild_incremental(&mut test_cache, self.deflection);
+                let (mut test_build, _audit) =
+                    working.rebuild_incremental_and_reconcile(&mut test_cache, self.deflection);
+                if let Some(m) = mat_override {
+                    if !test_build.has_errors()
+                        && test_build.solid.is_some()
+                        && working.has_external_linked_cad_sources()
+                        && !working
+                            .audit_linked_cad_sources(Some(&test_build))
+                            .drift_detected
+                    {
+                        working.assign_material_explicit_with_build(m, &test_build);
+                        test_build.mass_grams =
+                            Self::compute_verified_mass_grams(&working, &test_build);
+                    }
+                }
                 if test_build.has_errors() && auto_rollback {
                     return ToolResult::err(
                         format!(
@@ -9961,7 +10533,7 @@ impl AgentSession {
                     );
                 }
                 let prev = std::mem::replace(&mut self.doc, working);
-                self.history.push(prev);
+                self.push_undo_snapshot(prev);
                 self.cache = test_cache;
                 self.last_build = test_build;
                 self.bump_doc_revision_and_invalidate_verification("cad_design_table:activate");
@@ -9986,7 +10558,7 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     // Tool 24: cad_modal_analysis
     // -------------------------------------------------------------------------
-    fn tool_modal_analysis(&self, args: &Value) -> ToolResult {
+    fn tool_modal_analysis(&mut self, args: &Value) -> ToolResult {
         const MODAL_ALLOWED_KEYS: &[&str] = &[
             "num_modes",
             "mesher",
@@ -10011,22 +10583,22 @@ impl AgentSession {
             Ok(o) => o,
             Err(e) => return e,
         };
+        let linked_audit =
+            self.reconcile_linked_sources_live("cad_modal_analysis:linked_source_drift");
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for modal analysis", json!({}));
         };
-        if !self.doc.has_verified_material() {
+        if !self.doc.has_verified_material() || linked_audit.drift_detected {
+            let mut details = json!({});
+            if let Some(dobj) = details.as_object_mut() {
+                self.attach_document_provenance_fields_with_audit(dobj, &linked_audit);
+            }
             return ToolResult::err(
                 format!(
-                    "Modal analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material first.",
+                    "Modal analysis rejected: active part material is unassigned/unknown ({}). Explicitly assign a verified engineering material or confirm linked-source refresh first.",
                     self.doc.material_display_name()
                 ),
-                json!({
-                    "material_status": self.doc.material_status,
-                    "material_provenance": self.doc.material_provenance_effective(),
-                    "verified_mass_kg": Value::Null,
-                    "material_display_name": self.doc.material_display_name(),
-                    "geometry_provenance": self.geometry_provenance_json(),
-                }),
+                details,
             );
         }
         let raw_num_modes = match parse_opt_strict_usize(obj, "num_modes") {
@@ -10563,10 +11135,9 @@ impl AgentSession {
             .get("dry_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let auto_rollback = args
-            .get("auto_rollback_on_error")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        // Cycle 19C Package A: cad_direct_edit ALWAYS enforces atomic fail-closed rollback on any
+        // kernel/rebuild error (never committing a broken DeleteFace/MoveFace or pushing Undo).
+        let auto_rollback = true;
         let faces_before = self.last_build.mass_props.num_faces;
         let mesh = &self.last_build.mesh;
 
@@ -10644,6 +11215,12 @@ impl AgentSession {
                         json!({ "action": action }),
                     );
                 };
+                if !offset_mm.is_finite() {
+                    return ToolResult::err(
+                        "move_face requires finite numeric 'offset_mm'",
+                        json!({ "action": action }),
+                    );
+                }
                 let Some(fi) = mesh.faces.iter().find(|f| f.id == face_id) else {
                     return ToolResult::err(
                         format!(
@@ -10777,7 +11354,58 @@ impl AgentSession {
                 }
                 ToolResult::ok(payload)
             }
-            Err(err_res) => err_res,
+            Err(mut err_res) => {
+                let attempted_fid = err_res
+                    .payload
+                    .get("details")
+                    .and_then(|d| d.get("attempted_feature_id"))
+                    .and_then(Value::as_u64);
+                let mut err_msgs: Vec<String> = Vec::new();
+                if let Some(diags) = err_res
+                    .payload
+                    .get("details")
+                    .and_then(|d| d.get("diagnostics"))
+                    .and_then(Value::as_array)
+                {
+                    for d in diags {
+                        let is_err = d.get("severity").and_then(Value::as_str) == Some("Error");
+                        let matches_feat = attempted_fid.is_none_or(|afid| {
+                            d.get("feature_id").and_then(Value::as_u64) == Some(afid)
+                        });
+                        if is_err && matches_feat {
+                            if let Some(msg) = d.get("message").and_then(Value::as_str) {
+                                err_msgs.push(msg.to_string());
+                            }
+                        }
+                    }
+                    if err_msgs.is_empty() {
+                        for d in diags {
+                            if d.get("severity").and_then(Value::as_str) == Some("Error") {
+                                if let Some(msg) = d.get("message").and_then(Value::as_str) {
+                                    err_msgs.push(msg.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(obj) = err_res.payload.as_object_mut() {
+                    if !err_msgs.is_empty() {
+                        obj.insert(
+                            "error".into(),
+                            json!(format!(
+                                "cad_direct_edit '{action}' failed and was rolled back atomically: {}",
+                                err_msgs.join("; ")
+                            )),
+                        );
+                    }
+                    if let Some(det) = obj.get_mut("details").and_then(Value::as_object_mut) {
+                        det.insert("action".into(), json!(action));
+                        det.insert("faces_before".into(), json!(faces_before));
+                        det.insert("undo_len".into(), json!(self.undo_len()));
+                    }
+                }
+                err_res
+            }
         }
     }
 
@@ -11394,6 +12022,14 @@ impl AgentSession {
             }
         };
         let effective_deflection = parsed.deflection_mm.unwrap_or(self.deflection);
+        if self.doc.has_external_linked_cad_sources() {
+            let pre_audit = self.doc.audit_linked_cad_sources(Some(&self.last_build));
+            if pre_audit.drift_detected {
+                self.rebuild();
+                self.bump_doc_revision_and_invalidate_verification("linked_source_drift");
+                self.sync_session_evidence_if_present();
+            }
+        }
         let mut report = hainbuch_core::verify::verify_part_engineering(
             &self.doc,
             &parsed.spec,
@@ -11573,7 +12209,11 @@ impl AgentSession {
             );
             obj.insert("overall_passed".into(), json!(passed));
             obj.insert("release_allowed".into(), json!(release_allowed));
-            self.attach_document_provenance_fields(obj);
+            if let Some(ref rep_audit) = report.linked_source_audit {
+                self.attach_document_provenance_fields_with_audit(obj, rep_audit);
+            } else {
+                self.attach_document_provenance_fields(obj);
+            }
             obj.insert(
                 "annotated_model_pmi_count".into(),
                 json!(annotated_model_pmi_count),
@@ -13420,7 +14060,7 @@ impl AgentSession {
                     );
                     let new_build = new_doc.rebuild(self.deflection);
                     if new_build.solid.is_some() {
-                        self.history.push(prev_doc);
+                        self.push_undo_snapshot(prev_doc);
                         self.cache.clear();
                         self.doc = new_doc;
                         self.last_build = new_build;
@@ -14080,7 +14720,23 @@ impl AgentSession {
             return ToolResult::err(msg, json!({ "action": action, "rolled_back": true }));
         }
 
-        let test_out = working.rebuild_incremental(&mut self.cache, self.deflection);
+        let (mut test_out, _opt_audit) =
+            working.rebuild_incremental_and_reconcile(&mut self.cache, self.deflection);
+        if action == "tune" && !test_out.has_errors() && test_out.solid.is_some() {
+            if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
+                if let Some(mat) = parse_material(mat_str) {
+                    if working.has_external_linked_cad_sources()
+                        && !working
+                            .audit_linked_cad_sources(Some(&test_out))
+                            .drift_detected
+                    {
+                        working.assign_material_explicit_with_build(mat, &test_out);
+                        test_out.mass_grams =
+                            Self::compute_verified_mass_grams(&working, &test_out);
+                    }
+                }
+            }
+        }
         let new_err_count = test_out
             .diagnostics
             .iter()
@@ -14111,7 +14767,7 @@ impl AgentSession {
             );
         }
 
-        self.history.push(prev_doc);
+        self.push_undo_snapshot(prev_doc);
         self.doc = working;
         self.last_build = test_out;
         self.bump_doc_revision_and_invalidate_verification("cad_optimize_part");
@@ -14203,7 +14859,7 @@ impl AgentSession {
                             }),
                         );
                     }
-                    self.history.push(self.doc.clone());
+                    self.push_undo_snapshot(self.doc.clone());
                     self.doc = part_doc;
                     self.cache = next_cache;
                     self.last_build = next_build;

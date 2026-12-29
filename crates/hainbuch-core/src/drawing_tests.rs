@@ -209,6 +209,7 @@ fn imported_step_silent_file_swap_same_volume_invalidates_approval() {
         },
     );
     let out_a = doc.rebuild(0.25);
+    doc.assign_material_explicit_with_build(crate::MaterialKind::AlloySteel42CrMo4, &out_a);
     let solid_a = out_a.solid.as_ref().unwrap();
     let mut cfg = DrawingDocument::for_part(&doc);
     let drw_a = generate_drawing(

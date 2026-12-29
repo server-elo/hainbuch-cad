@@ -235,6 +235,7 @@ pub enum MetrologyAction {
     HighlightFace(u32),
     SetMeshQuality(MeshQualityPreset),
     ToggleMeshWireframe,
+    ConfirmLinkedSourceRefresh,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,11 +333,74 @@ pub fn ui_metrology_lab(
             draw_iso2768_and_stackup_tab(state, ui);
         }
         MetrologySubTab::RotordynamicsAndCmm => {
-            draw_rotordynamics_and_cmm_tab(state, ui, ctrl, modal_out, status_toast);
+            draw_rotordynamics_and_cmm_tab(state, ui, ctrl, modal_out, status_toast, &mut action);
         }
     }
 
     action
+}
+
+fn draw_linked_source_drift_banner(
+    ui: &mut egui::Ui,
+    ctrl: &DocumentController,
+    action: &mut MetrologyAction,
+) {
+    let Some(drift) = ctrl.linked_source_drift_info() else {
+        return;
+    };
+    let old_sha = drift
+        .recorded_source_sha256
+        .as_deref()
+        .map(|s| &s[..s.len().min(12)])
+        .unwrap_or("ungebunden");
+    let live_sha = drift
+        .live_source_sha256
+        .as_deref()
+        .map(|s| &s[..s.len().min(12)])
+        .unwrap_or("nicht lesbar");
+    Frame::NONE
+        .fill(Color32::from_rgb(254, 240, 240))
+        .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.colored_label(
+                HAINBUCH_RED,
+                RichText::new("DRIFT: Verknuepfte CAD-Quelle geaendert — NOT_VERIFIED (Masse/Wuchten/Campbell gesperrt)")
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!("Ursache: {}", sanitize_ui_text(&drift.reason)))
+                    .small()
+                    .color(CAD_NAVY),
+            );
+            let live_mat = drift
+                .detected_live_material
+                .map(|m| m.name())
+                .unwrap_or("UNBEKANNT");
+            ui.label(
+                RichText::new(format!(
+                    "SHA-256: alt {old_sha} -> live {live_sha} | Erkanntes Live-Material: {live_mat}"
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(HAINBUCH_RED),
+                )
+                .clicked()
+            {
+                *action = MetrologyAction::ConfirmLinkedSourceRefresh;
+            }
+        });
+    ui.add_space(6.0);
 }
 
 fn draw_balancing_and_inertia_tab(
@@ -346,8 +410,10 @@ fn draw_balancing_and_inertia_tab(
     action: &mut MetrologyAction,
 ) {
     let mp = ctrl.mass_props;
-    let mat_verified = ctrl.doc.has_verified_material();
+    let mat_verified = ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted();
     let unit = active_unit_system();
+
+    draw_linked_source_drift_banner(ui, ctrl, action);
 
     ui.columns(2, |cols| {
         // Left Column: Compact Balancing Inputs + OCCT 3x3 Inertia Tensor
@@ -1782,7 +1848,9 @@ fn draw_rotordynamics_and_cmm_tab(
     ctrl: &DocumentController,
     modal_out: Option<&ModalAnalysisResult>,
     status_toast: &mut String,
+    action: &mut MetrologyAction,
 ) {
+    draw_linked_source_drift_banner(ui, ctrl, action);
     ui.columns(2, |cols| {
         // Left: Speed-Dependent Gyroscopic Rotordynamics & Campbell Diagram
         studio_card(
@@ -1862,7 +1930,8 @@ fn draw_rotordynamics_and_cmm_tab(
                     });
 
                 ui.add_space(6.0);
-                let campbell_mat_verified = ctrl.doc.has_verified_material();
+                let campbell_mat_verified =
+                    ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted();
                 if !campbell_mat_verified {
                     Frame::NONE
                         .fill(Color32::from_rgb(254, 240, 240))

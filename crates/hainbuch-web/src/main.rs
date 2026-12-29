@@ -25,8 +25,8 @@ use hainbuch_core::{
     },
     fem::{run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, FemConfig, FemSolveSnapshot},
     import_cad_file, BasePlane, CoreError, CurveKind, DependencyGraph, EdgeSignature,
-    FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache,
-    RebuildOutput, RefGeometry, RefPlaneDef,
+    FeatureDiagnostic, FeatureId, FeatureKind, MaterialAssignmentStatus, MaterialKind,
+    PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry, RefPlaneDef,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh, SurfaceKind};
 use hainbuch_sketch::{Sketch2D, SolveReport};
@@ -2100,8 +2100,16 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         doc: &st.doc,
         section: st.section,
         material_color: st.doc.material.base_color(),
-        material_name: st.doc.material.name(),
-        mass_grams: st.last_build.mass_grams,
+        material_name: if st.doc.has_verified_material() {
+            st.doc.material.name()
+        } else {
+            "Unassigned / Unknown"
+        },
+        mass_grams: if st.doc.has_verified_material() {
+            st.last_build.mass_grams
+        } else {
+            0.0
+        },
         mass_props: st.last_build.mass_props,
         rebuild_ms: st.last_build.elapsed_ms,
         reused_features: st.last_build.reused_features,
@@ -2829,11 +2837,14 @@ fn handle_import(
     let (base_rev, sec, sec_seq, _) = snapshot_build_context(state);
     let mut cache = RebuildCache::default();
     let mut doc = PartDocument::empty(&safe_stem);
+    doc.material_status = MaterialAssignmentStatus::UnassignedUnknown;
     doc.push_feature(
         format!("CAD_Import_{safe_stem}"),
-        FeatureKind::ImportedStep { path: tmp_file },
+        FeatureKind::ImportedStep {
+            path: tmp_file.clone(),
+        },
     );
-    let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
+    let mut rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
     if rebuilt.solid.is_none() {
         json_error(
             stream,
@@ -2844,6 +2855,12 @@ fn handle_import(
         );
         return;
     }
+    doc.apply_cad_import_provenance(&tmp_file, &rebuilt);
+    rebuilt.mass_grams = if doc.has_verified_material() {
+        rebuilt.mass_props.volume_mm3 * doc.material.density_g_cm3() * 1e-3
+    } else {
+        0.0
+    };
     let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
     apply_build(
         stream,
@@ -3425,10 +3442,12 @@ fn handle_client_with_timeout_and_token(
         ("GET", "/api/health") => {
             let cstats = hainbuch_core::cache::cache_stats();
             let occt_mtx = hainbuch_kernel::occt_mutex_profile();
+            let occt_ver = hainbuch_kernel::occt_version();
             let payload = serde_json::json!({
                 "status": "ok",
                 "version": VERSION,
-                "engine": "Hainbuch CAD + OpenCASCADE 7.9",
+                "occt_version": occt_ver,
+                "engine": format!("Hainbuch CAD + OpenCASCADE {occt_ver}"),
                 "offline": true,
                 "memory_telemetry": {
                     "cache_entries": cstats.entries,
@@ -3787,6 +3806,20 @@ fn handle_client_with_timeout_and_token(
             fn default_true_bool() -> bool {
                 true
             }
+            fn extract_explicit_set_material(
+                cmd: &hainbuch_core::command_engine::DomainCommand,
+            ) -> Option<MaterialKind> {
+                match cmd {
+                    hainbuch_core::command_engine::DomainCommand::SetMaterial { material } => {
+                        Some(*material)
+                    }
+                    hainbuch_core::command_engine::DomainCommand::Batch { commands } => commands
+                        .iter()
+                        .rev()
+                        .find_map(extract_explicit_set_material),
+                    _ => None,
+                }
+            }
             match serde_json::from_slice::<ApiCommandRequest>(&body) {
                 Ok(req) => {
                     let opts = hainbuch_core::command_engine::CommandExecutionOptions {
@@ -3803,7 +3836,14 @@ fn handle_client_with_timeout_and_token(
                             &req.command,
                             &opts,
                         ) {
-                            Ok((receipt, _)) => {
+                            Ok((mut receipt, _)) => {
+                                if let Some(explicit_mat) =
+                                    extract_explicit_set_material(&req.command)
+                                {
+                                    doc_copy.assign_material_explicit(explicit_mat);
+                                    receipt.after_doc_hash =
+                                        hainbuch_core::evidence::ContentHash::from_json(&doc_copy);
+                                }
                                 let payload = serde_json::json!({
                                     "ok": true,
                                     "stale": false,
@@ -3850,7 +3890,21 @@ fn handle_client_with_timeout_and_token(
                             &req.command,
                             &opts,
                         ) {
-                            Ok((mut receipt, rebuilt)) => {
+                            Ok((mut receipt, mut rebuilt)) => {
+                                if let Some(explicit_mat) =
+                                    extract_explicit_set_material(&req.command)
+                                {
+                                    doc_copy.assign_material_explicit(explicit_mat);
+                                    receipt.after_doc_hash =
+                                        hainbuch_core::evidence::ContentHash::from_json(&doc_copy);
+                                }
+                                rebuilt.mass_grams = if doc_copy.has_verified_material() {
+                                    rebuilt.mass_props.volume_mm3
+                                        * doc_copy.material.density_g_cm3()
+                                        * 1e-3
+                                } else {
+                                    0.0
+                                };
                                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
                                 let (stale, state_val): (bool, serde_json::Value) = {
                                     let mut guard = lock_state(&state);
@@ -3943,10 +3997,17 @@ fn handle_client_with_timeout_and_token(
                     if validate_part_external_paths(&new_doc, &guard).is_err() {
                         None
                     } else {
-                        Some((guard.doc_revision, guard.section, guard.section_seq))
+                        Some((
+                            guard.doc_revision,
+                            guard.section,
+                            guard.section_seq,
+                            guard.doc.material,
+                            guard.doc.material_status,
+                        ))
                     }
                 };
-                let Some((base_rev, sec, sec_seq)) = slot else {
+                let Some((base_rev, sec, sec_seq, prev_material, prev_material_status)) = slot
+                else {
                     send_forbidden_step_path(&mut stream, co);
                     return;
                 };
@@ -3954,9 +4015,17 @@ fn handle_client_with_timeout_and_token(
                     json_error(&mut stream, co, "400 Bad Request", code, &msg);
                     return;
                 }
+                if new_doc.material != prev_material
+                    && new_doc.material_status == prev_material_status
+                {
+                    new_doc.assign_material_explicit(new_doc.material);
+                }
                 clamp_rollback_count(&mut new_doc);
                 let mut cache = RebuildCache::default();
-                let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
+                let mut rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
+                if !new_doc.has_verified_material() {
+                    rebuilt.mass_grams = 0.0;
+                }
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
                 apply_build(
                     &mut stream,
@@ -4575,52 +4644,74 @@ fn handle_client_with_timeout_and_token(
                     mp: hainbuch_kernel::MassProperties,
                     tnp_reg: hainbuch_core::tnp::TnpRegistry,
                 },
+                EmptySolid,
+                UnverifiedMaterial(String),
+                SnapshotRejected(String),
             }
-            let input_opt = {
+            let fem_input = {
                 let guard = lock_state(&state);
-                if cfg.material == guard.doc.material {
-                    if let Ok(snap) = FemSolveSnapshot::capture(&guard.doc, &guard.last_build) {
-                        Some(WebFemInput::Bound(snap))
-                    } else {
-                        guard
-                            .last_build
-                            .solid
-                            .as_ref()
-                            .and_then(|s| s.deep_copy().ok())
-                            .map(|solid| WebFemInput::Exploratory {
-                                solid,
-                                mesh: guard.last_build.mesh.clone(),
-                                mp: guard.last_build.mass_props,
-                                tnp_reg: guard.last_build.tnp_registry.clone(),
-                            })
+                if guard.last_build.solid.is_none() {
+                    WebFemInput::EmptySolid
+                } else if !guard.doc.has_verified_material() {
+                    WebFemInput::UnverifiedMaterial(format!(
+                        "FEM blockiert (MaterialAssignmentStatus::{:?}): Bitte weisen Sie dem Bauteil zuerst explizit einen Werkstoff zu (POST /api/command set_material oder POST /api/doc).",
+                        guard.doc.material_status
+                    ))
+                } else if cfg.material == guard.doc.material {
+                    match FemSolveSnapshot::capture(&guard.doc, &guard.last_build) {
+                        Ok(snap) => WebFemInput::Bound(snap),
+                        Err(reason) => WebFemInput::SnapshotRejected(reason),
                     }
                 } else {
-                    guard
+                    match guard
                         .last_build
                         .solid
                         .as_ref()
                         .and_then(|s| s.deep_copy().ok())
-                        .map(|solid| WebFemInput::Exploratory {
+                    {
+                        Some(solid) => WebFemInput::Exploratory {
                             solid,
                             mesh: guard.last_build.mesh.clone(),
                             mp: guard.last_build.mass_props,
                             tnp_reg: guard.last_build.tnp_registry.clone(),
-                        })
+                        },
+                        None => WebFemInput::EmptySolid,
+                    }
                 }
             };
-            let Some(fem_input) = input_opt else {
-                json_error(
-                    &mut stream,
-                    co,
-                    "400 Bad Request",
-                    "empty_solid",
-                    "Kein 3D-Bauteil für FEM-Analyse vorhanden",
-                );
-                return;
-            };
-            let job_ctx = hainbuch_core::job::JobContext::new();
             let res = match fem_input {
+                WebFemInput::EmptySolid => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "400 Bad Request",
+                        "empty_solid",
+                        "Kein 3D-Bauteil für FEM-Analyse vorhanden",
+                    );
+                    return;
+                }
+                WebFemInput::UnverifiedMaterial(msg) => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "422 Unprocessable Entity",
+                        "unverified_material",
+                        &msg,
+                    );
+                    return;
+                }
+                WebFemInput::SnapshotRejected(msg) => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "422 Unprocessable Entity",
+                        "fem_snapshot_rejected",
+                        &msg,
+                    );
+                    return;
+                }
                 WebFemInput::Bound(snap) => {
+                    let job_ctx = hainbuch_core::job::JobContext::new();
                     match run_fem_analysis_on_snapshot(&snap, &cfg, &job_ctx) {
                         Ok(r) => r,
                         Err(msg) => {
@@ -4640,7 +4731,10 @@ fn handle_client_with_timeout_and_token(
                     mesh,
                     mp,
                     tnp_reg,
-                } => run_fem_analysis_with_tnp(&solid, &mesh, &mp, &cfg, Some(&tnp_reg), &job_ctx),
+                } => {
+                    let job_ctx = hainbuch_core::job::JobContext::new();
+                    run_fem_analysis_with_tnp(&solid, &mesh, &mp, &cfg, Some(&tnp_reg), &job_ctx)
+                }
             };
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
@@ -5278,14 +5372,48 @@ mod tests {
             Some("application/json")
         );
         let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+        let expected_occt = hainbuch_kernel::occt_version();
+        assert!(
+            !expected_occt.trim().is_empty(),
+            "linked OCCT runtime version must be non-empty"
+        );
         assert_eq!(v["status"], "ok");
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["occt_version"], expected_occt);
+        assert_eq!(
+            v["engine"],
+            format!("Hainbuch CAD + OpenCASCADE {expected_occt}")
+        );
+        assert_ne!(
+            v["engine"], "Hainbuch CAD + OpenCASCADE 7.9",
+            "engine string must report exact live linked OCCT version, not hardcoded 7.9"
+        );
         assert_eq!(v["offline"], true);
+    }
+
+    #[test]
+    fn http_get_api_health_and_web_ui_report_dynamic_occt_version_without_hardcoded_7_9() {
+        let expected_occt = hainbuch_kernel::occt_version();
+        let expected_engine = format!("Hainbuch CAD + OpenCASCADE {expected_occt}");
+
+        let resp = http_get("/api/health");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid health json");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["occt_version"], expected_occt);
+        assert_eq!(v["engine"], expected_engine);
+
         assert!(
-            v["engine"]
-                .as_str()
-                .is_some_and(|e| e.contains("Hainbuch CAD")),
-            "expected Hainbuch CAD in engine field"
+            INDEX_HTML.contains(r#"<span id="st-left">HAINBUCH CAD · OpenCASCADE</span>"#),
+            "Web UI status bar must start with neutral OpenCASCADE label before /api/health loads"
+        );
+        assert!(
+            INDEX_HTML.contains("fetch('/api/health')") && INDEX_HTML.contains("data.occt_version"),
+            "Web UI must populate runtime OCCT version dynamically from /api/health"
+        );
+        assert!(
+            !INDEX_HTML.contains("OpenCASCADE 7.9"),
+            "Web UI must not hardcode OpenCASCADE 7.9*"
         );
     }
 
@@ -8401,5 +8529,150 @@ console.log(JSON.stringify(report));
             "GET /api/cam/export/gcode after model mutation MUST return 409 Conflict"
         );
         assert!(!resp_after_mut.headers.contains_key("content-disposition"));
+    }
+
+    #[test]
+    fn http_post_api_import_without_material_blocks_fem_422_until_explicit_material_assigned() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // 1. Create a plain neutral STEP file (no ISO 10303 semantic material entities)
+        let box_solid =
+            BrepSolid::make_box([40.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("valid test box");
+        let tmp_dir = PrivateTempDir::new("e1c_step").expect("temp dir");
+        let step_path = tmp_dir.path().join("plain_bracket.step");
+        box_solid
+            .export_step(&step_path)
+            .expect("export plain STEP");
+        let step_bytes = std::fs::read(&step_path).expect("read plain STEP bytes");
+
+        // 2. Import via POST /api/import -> MUST set UnassignedUnknown (NEVER fake Steel!)
+        let imp = send_http(
+            &isolated,
+            "POST",
+            "/api/import",
+            |_| {
+                "Content-Type: application/octet-stream\r\nX-Filename: plain_bracket.step\r\n"
+                    .to_string()
+            },
+            &step_bytes,
+        );
+        assert_eq!(imp.status_line, "HTTP/1.1 200 OK");
+        let st_imp: serde_json::Value =
+            serde_json::from_slice(&imp.body).expect("valid import state json");
+        assert_eq!(st_imp["doc"]["material_status"], "unassigned_unknown");
+        assert_eq!(st_imp["material_name"], "Unassigned / Unknown");
+        assert_eq!(st_imp["mass_grams"], 0.0);
+        {
+            let guard = lock_state(&isolated);
+            assert_eq!(
+                guard.doc.material_status,
+                MaterialAssignmentStatus::UnassignedUnknown
+            );
+            assert!(!guard.doc.has_verified_material());
+        }
+
+        // 3a. POST /api/fem/run with default config -> MUST fail closed with 422 Unprocessable Entity
+        let fem_blocked_default = send_http(
+            &isolated,
+            "POST",
+            "/api/fem/run",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"",
+        );
+        assert_eq!(
+            fem_blocked_default.status_line,
+            "HTTP/1.1 422 Unprocessable Entity",
+            "unverified imported material MUST fail closed with 422, got: {} ({})",
+            fem_blocked_default.status_line,
+            String::from_utf8_lossy(&fem_blocked_default.body)
+        );
+        let err_def: serde_json::Value =
+            serde_json::from_slice(&fem_blocked_default.body).expect("valid 422 error json");
+        assert_eq!(err_def["code"], "unverified_material");
+
+        // 3b. POST /api/fem/run with explicit alternate material -> STILL 422 (no exploratory bypass!)
+        let alt_cfg = FemConfig {
+            material: MaterialKind::Aluminum6061,
+            grid_resolution: 4,
+            ..Default::default()
+        };
+        let alt_cfg_bytes = serde_json::to_vec(&alt_cfg).expect("serialize alt FemConfig");
+        let fem_blocked_alt = send_http(
+            &isolated,
+            "POST",
+            "/api/fem/run",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &alt_cfg_bytes,
+        );
+        assert_eq!(
+            fem_blocked_alt.status_line, "HTTP/1.1 422 Unprocessable Entity",
+            "exploratory material override MUST NOT bypass UnassignedUnknown 422 gate"
+        );
+        let err_alt: serde_json::Value =
+            serde_json::from_slice(&fem_blocked_alt.body).expect("valid 422 alt error json");
+        assert_eq!(err_alt["code"], "unverified_material");
+
+        // 4. Explicitly assign material via POST /api/command (even same enum variant as placeholder!)
+        let assign_body = br#"{"command":{"type":"set_material","material":"AlloySteel42CrMo4"}}"#;
+        let assign_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            assign_body,
+        );
+        assert_eq!(assign_resp.status_line, "HTTP/1.1 200 OK");
+        let assign_json: serde_json::Value =
+            serde_json::from_slice(&assign_resp.body).expect("valid command json");
+        assert_eq!(assign_json["ok"], true);
+        assert_eq!(assign_json["receipt"]["committed"], true);
+        assert_eq!(
+            assign_json["state"]["doc"]["material_status"],
+            "explicit_user_assigned"
+        );
+        assert!(
+            assign_json["state"]["mass_grams"].as_f64().unwrap_or(0.0) > 100.0,
+            "verified material must report real non-zero mass_grams"
+        );
+        {
+            let guard = lock_state(&isolated);
+            assert_eq!(
+                guard.doc.material_status,
+                MaterialAssignmentStatus::ExplicitUserAssigned
+            );
+            assert!(guard.doc.has_verified_material());
+        }
+
+        // 5. POST /api/fem/run now succeeds cleanly (200 OK, model-bound FemResult)
+        let ok_cfg = FemConfig {
+            material: MaterialKind::AlloySteel42CrMo4,
+            grid_resolution: 4,
+            ..Default::default()
+        };
+        let ok_cfg_bytes = serde_json::to_vec(&ok_cfg).expect("serialize ok FemConfig");
+        let fem_ok = send_http(
+            &isolated,
+            "POST",
+            "/api/fem/run",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &ok_cfg_bytes,
+        );
+        assert_eq!(
+            fem_ok.status_line,
+            "HTTP/1.1 200 OK",
+            "FEM after explicit material assignment must succeed, got: {} ({})",
+            fem_ok.status_line,
+            String::from_utf8_lossy(&fem_ok.body)
+        );
+        let fem_json: serde_json::Value =
+            serde_json::from_slice(&fem_ok.body).expect("valid fem result json");
+        assert!(
+            fem_json["max_von_mises_mpa"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected positive von Mises stress from valid FEM run, got: {fem_json}"
+        );
+        assert!(
+            fem_json["integrity"].is_object(),
+            "model-bound FEM run must emit Schema v3 integrity record"
+        );
     }
 }

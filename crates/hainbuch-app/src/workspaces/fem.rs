@@ -260,6 +260,7 @@ pub enum FemAction {
     CancelWorker,
     OpenHeatmapIn3D,
     OpenCalculixLab,
+    ConfirmLinkedSourceRefresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1489,7 +1490,12 @@ pub fn ui_fem(
         mesh_revision,
     );
 
-    let material_verified = doc.has_verified_material();
+    let linked_drift_prov = doc
+        .material_provenance
+        .as_ref()
+        .filter(|p| p.source_drift_detected || doc.is_legacy_unbound_neutral_import());
+    let linked_drift_active = linked_drift_prov.is_some() || doc.is_legacy_unbound_neutral_import();
+    let material_verified = doc.has_verified_material() && !linked_drift_active;
     if !material_verified {
         Frame::NONE
             .fill(Color32::from_rgb(254, 240, 240))
@@ -1497,6 +1503,38 @@ pub fn ui_fem(
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
+                if linked_drift_active {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(
+                            "DRIFT: Verknuepfte CAD-Quelle geaendert — NOT_VERIFIED / MATERIAL_UNASSIGNED_UNKNOWN",
+                        )
+                        .strong(),
+                    );
+                    if let Some(prov) = linked_drift_prov {
+                        if let Some(ref reason) = prov.source_drift_reason {
+                            ui.label(
+                                RichText::new(format!("Ursache: {}", sanitize_ui_text(reason)))
+                                    .small()
+                                    .color(CAD_NAVY),
+                            );
+                        }
+                        if let Some(ref live_sha) = prov.detected_live_source_sha256 {
+                            let short_live = &live_sha[..live_sha.len().min(12)];
+                            let live_mat = prov
+                                .detected_live_material
+                                .map(|m| m.name())
+                                .unwrap_or("UNBEKANNT");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Live-SHA-256: {short_live} | Erkanntes Live-Material: {live_mat}"
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        }
+                    }
+                }
                 ui.colored_label(
                     HAINBUCH_RED,
                     RichText::new(
@@ -1511,6 +1549,20 @@ pub fn ui_fem(
                     .small()
                     .color(CAD_NAVY),
                 );
+                if linked_drift_active
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(HAINBUCH_RED),
+                        )
+                        .clicked()
+                {
+                    action = FemAction::ConfirmLinkedSourceRefresh;
+                }
             });
         ui.add_space(4.0);
     }
@@ -1802,20 +1854,23 @@ pub fn ui_fem(
                 ),
                 FemPhysicalValidityVerdict::FailYieldExceeded => (
                     HAINBUCH_RED,
-                    "FAIL_YIELD_EXCEEDED (Streckgrenze ueberschritten, SF < 1.0)",
+                    "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_YIELD_EXCEEDED (Streckgrenze ueberschritten, SF < 1.0)",
                 ),
                 FemPhysicalValidityVerdict::FailLargeDeformationInvalidatesLinearTheory => (
                     HAINBUCH_RED,
-                    "FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY (lineare Theorie ungueltig!)",
+                    "FEM_PHYSICAL_VALIDITY_FAILED / FAIL_LARGE_DEFORMATION_INVALIDATES_LINEAR_THEORY (lineare Theorie ungueltig!)",
                 ),
                 FemPhysicalValidityVerdict::NotVerifiedCoarseOrUnconvergedMesh => (
                     CAD_AMBER,
-                    "NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH (grobes / unkonvergiertes Netz)",
+                    "NOT_VERIFIED / NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH (grobes / unkonvergiertes Netz)",
                 ),
                 FemPhysicalValidityVerdict::NotVerifiedMissingAssumptions => {
-                    (CAD_AMBER, "NOT_VERIFIED_MISSING_ASSUMPTIONS")
+                    (CAD_AMBER, "NOT_VERIFIED / NOT_VERIFIED_MISSING_ASSUMPTIONS")
                 }
-                FemPhysicalValidityVerdict::NumericalFailure => (HAINBUCH_RED, "NUMERICAL_FAILURE"),
+                FemPhysicalValidityVerdict::NumericalFailure => (
+                    HAINBUCH_RED,
+                    "FEM_PHYSICAL_VALIDITY_FAILED / NUMERICAL_FAILURE",
+                ),
             };
             Frame::NONE
                 .fill(ov_bg)
@@ -2074,9 +2129,14 @@ pub fn ui_fem(
             ),
             None => String::new(),
         };
-        let gate_col = if eg.release_allowed
+        let gate_col = if material_verified
+            && eg.release_allowed
             && release_decision.is_none_or(|rd| rd.release_allowed)
             && state.freshness.is_current_verified()
+            && state
+                .fem_out
+                .as_ref()
+                .is_none_or(|r| r.safety_release_allowed)
         {
             CAD_GREEN
         } else {
@@ -2091,6 +2151,30 @@ pub fn ui_fem(
             .small()
             .strong(),
         );
+        if let Some(rd) = release_decision {
+            for v in rd.policy_report.violations.iter().filter(|v| {
+                matches!(
+                    v.code.as_str(),
+                    "MATERIAL_UNASSIGNED_UNKNOWN"
+                        | "FEM_PHYSICAL_VALIDITY_FAILED"
+                        | "FEM_PHYSICAL_VALIDITY_NOT_VERIFIED"
+                        | "MODAL_CONVERGENCE_UNVERIFIED"
+                        | "MODAL_EIGEN_NOT_CONVERGED"
+                )
+            }) {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(format!(
+                        "  [{}] {}: {}",
+                        v.code,
+                        v.node_id,
+                        sanitize_ui_text(&v.message_de)
+                    ))
+                    .small()
+                    .strong(),
+                );
+            }
+        }
     }
 
     if let Some(ref arep) = state.adaptive_conv {
@@ -2212,23 +2296,30 @@ pub fn ui_fem(
                     .small()
                     .color(CAD_NAVY),
                 );
-                let (conv_col, conv_lbl) = match mres.convergence.status {
-                    ModalConvergenceStatus::SingleMeshUnverified => (
-                        CAD_AMBER,
-                        "SINGLE_MESH_UNVERIFIED (Netzkonvergenz NICHT verifiziert, release_bindable=false)",
-                    ),
-                    ModalConvergenceStatus::MultiMeshUnconverged => (
+                let (conv_col, conv_lbl) = if !mres.numerical_eigen_converged {
+                    (
                         HAINBUCH_RED,
-                        "MULTI_MESH_UNCONVERGED (nicht konvergiert, release_bindable=false)",
-                    ),
-                    ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => (
-                        if mres.release_bindable {
-                            CAD_GREEN
-                        } else {
-                            CAD_AMBER
-                        },
-                        "MULTI_MESH_CONVERGED_WITH_MODE_TRACKING",
-                    ),
+                        "MODAL_EIGEN_NOT_CONVERGED (Eigenloeser nicht konvergiert, release_bindable=false)",
+                    )
+                } else {
+                    match mres.convergence.status {
+                        ModalConvergenceStatus::SingleMeshUnverified => (
+                            CAD_AMBER,
+                            "MODAL_CONVERGENCE_UNVERIFIED / SINGLE_MESH_UNVERIFIED (Netzkonvergenz NICHT verifiziert, release_bindable=false)",
+                        ),
+                        ModalConvergenceStatus::MultiMeshUnconverged => (
+                            HAINBUCH_RED,
+                            "MODAL_CONVERGENCE_UNVERIFIED / MULTI_MESH_UNCONVERGED (nicht konvergiert, release_bindable=false)",
+                        ),
+                        ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => (
+                            if mres.release_bindable && material_verified {
+                                CAD_GREEN
+                            } else {
+                                CAD_AMBER
+                            },
+                            "MULTI_MESH_CONVERGED_WITH_MODE_TRACKING",
+                        ),
+                    }
                 };
                 ui.colored_label(
                     conv_col,

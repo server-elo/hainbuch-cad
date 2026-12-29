@@ -1345,8 +1345,9 @@ impl BackgroundWorker {
                         let _ = g.entered_tx.send(());
                     }
                 }
+                let mut doc = doc;
                 let mut rebuild_cache = hainbuch_core::RebuildCache::default();
-                let build = doc.rebuild_incremental_cancellable(
+                let mut build = doc.rebuild_incremental_cancellable(
                     &mut rebuild_cache,
                     deflection_mm,
                     Some(&job_ctx.cancellation),
@@ -1359,6 +1360,12 @@ impl BackgroundWorker {
                 }
                 if build.cancelled || job_ctx.is_cancelled() {
                     return None;
+                }
+                if doc.has_external_linked_cad_sources() {
+                    let audit = doc.reconcile_linked_cad_sources(Some(&build));
+                    if !audit.effective_material_verified {
+                        build.mass_grams = 0.0;
+                    }
                 }
                 job_ctx.set_progress(0.35);
                 let (mut graph, mut refresh_note) = match existing_graph {

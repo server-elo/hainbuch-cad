@@ -2413,15 +2413,74 @@ impl HainbuchCadApp {
         &mut self,
         analysis_label: &str,
     ) -> Result<(), String> {
-        if self.ctrl.doc.has_verified_material() {
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
+        if self.ctrl.doc.has_verified_material() && !self.ctrl.is_linked_source_drifted() {
             return Ok(());
         }
-        let msg = format!(
-            "NOT_VERIFIED: {analysis_label} blockiert — Material: UNBEKANNT / nicht zugeordnet (Masse nicht verifiziert). Bitte zuerst Werkstoff manuell zuweisen."
-        );
+        let msg = if let Some(drift) = self.ctrl.linked_source_drift_info() {
+            format!(
+                "NOT_VERIFIED: {analysis_label} blockiert — Verknuepfte CAD-Quelle abgewichen ({}). Bitte Quelle explizit bestaetigen/aktualisieren oder Werkstoff manuell zuweisen.",
+                drift.reason
+            )
+        } else {
+            format!(
+                "NOT_VERIFIED: {analysis_label} blockiert — Material: UNBEKANNT / nicht zugeordnet (Masse nicht verifiziert). Bitte zuerst Werkstoff manuell zuweisen."
+            )
+        };
         self.workspaces.fem.last_validation_error = Some(msg.clone());
         self.status_toast = msg.clone();
         Err(msg)
+    }
+
+    /// Explicitly confirms/refreshes drifted linked external CAD source(s) via
+    /// [`PartDocument::confirm_linked_cad_source_refresh`] with 1 atomic Undo step and full
+    /// workspace/evidence/FEM/drawing freshness invalidation.
+    pub(crate) fn confirm_linked_source_refresh_manual(
+        &mut self,
+        explicit_material_override: Option<hainbuch_core::MaterialKind>,
+    ) -> Result<hainbuch_core::LinkedCadSourceAuditReport, String> {
+        match self
+            .ctrl
+            .confirm_linked_source_refresh_with_undo(explicit_material_override)
+        {
+            Ok(report) => {
+                self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
+                self.workspaces.fem.last_validation_error = None;
+                self.workspaces.drawing.engineering_verify_report = None;
+                self.workspaces.metrology.campbell_report = None;
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.sync_featureworks_freshness();
+                self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
+                self.sync_drawing_freshness();
+                self.bump_design_table_generation_and_cancel_if_active(
+                    "Hintergrund-Design-Table-Validierung wegen Quellen-Aktualisierung abgebrochen.",
+                );
+                let mass_kg = self.ctrl.verified_mass_kg().unwrap_or(0.0);
+                self.status_toast = format!(
+                    "Verknuepfte Quelle bestaetigt & aktualisiert: {} ({mass_kg:.4} kg)",
+                    self.ctrl.doc.material_display_name()
+                );
+                Ok(report)
+            }
+            Err(err) => {
+                self.workspaces.fem.last_validation_error = Some(err.clone());
+                self.workspaces.optimize.force_resync();
+                self.sync_fem_and_evidence_freshness();
+                self.sync_drawing_freshness();
+                self.status_toast =
+                    format!("Verknuepfte Quelle nicht bestaetigt (fail-closed): {err}");
+                Err(err)
+            }
+        }
     }
 
     /// Explicitly assigns a material as a manual Desktop user action with Undo/Redo and full
@@ -2745,6 +2804,14 @@ impl HainbuchCadApp {
     /// Submits a background OCCT HLR drawing generation job stamped with a monotonic
     /// `drawing_job_generation` token and the exact captured composite `DrawingStateIdentity`.
     pub(crate) fn submit_async_drawing_hlr(&mut self) -> Result<u64, String> {
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
         if let Some(reason) = self.active_invalid_sketch_gate_reason() {
             let msg = format!("2D-Zeichnung (HLR) blockiert (fehlerhafte Skizze): {reason}");
             self.status_toast = format!("Async-HLR Fehler: {msg}");
@@ -2907,6 +2974,15 @@ impl HainbuchCadApp {
             evaluate_drawing_freshness, export_drawing_file_atomic, DrawingExportPolicy,
         };
 
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
+
         if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
             self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
         }
@@ -3059,6 +3135,14 @@ impl HainbuchCadApp {
         &mut self,
         spec: &hainbuch_core::verify::EngineeringSpec,
     ) -> hainbuch_core::verify::EngineeringVerificationReport {
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
         crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
             &self.ctrl.doc,
             &mut self.workspaces.drawing,
@@ -3166,6 +3250,9 @@ impl HainbuchCadApp {
             }
             DrawingUiAction::RunEngineeringVerification => {
                 let _ = self.run_desktop_engineering_verification(true);
+            }
+            DrawingUiAction::ConfirmLinkedSourceRefresh => {
+                let _ = self.confirm_linked_source_refresh_manual(None);
             }
             DrawingUiAction::Export {
                 format,
@@ -3407,6 +3494,14 @@ impl HainbuchCadApp {
     }
 
     fn save_hcad_to_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_live() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
         let envelope = self.active_evidence_envelope();
         match self
             .ctrl
@@ -3444,6 +3539,14 @@ impl HainbuchCadApp {
         &mut self,
         path: &std::path::Path,
     ) -> Result<hainbuch_core::project::ProjectManifest, String> {
+        if self.ctrl.doc.has_external_linked_cad_sources() {
+            if let Some(audit) = self.ctrl.reconcile_linked_sources_live() {
+                if audit.drift_detected {
+                    self.sync_fem_and_evidence_freshness();
+                    self.sync_drawing_freshness();
+                }
+            }
+        }
         let mut drawing_cfg = self.workspaces.drawing.drawing_cfg.clone();
         let (datums, gdts) = crate::workspaces::drawing::merge_model_and_drawing_only_pmi(
             &self.ctrl.doc,
@@ -3891,6 +3994,9 @@ impl HainbuchCadApp {
                 self.center_mode = CenterMode::CalculixLab;
                 self.ribbon_tab = RibbonTab::Engineering;
                 self.status_toast = "CalculiX & 360-Grad Toleranz-Lab geoeffnet".into();
+            }
+            FemAction::ConfirmLinkedSourceRefresh => {
+                let _ = self.confirm_linked_source_refresh_manual(None);
             }
         }
     }
@@ -5636,7 +5742,14 @@ impl HainbuchCadApp {
                     Ok(res) => {
                         if res.applied {
                             if let Some(mat) = mat_opt {
-                                self.ctrl.doc.assign_material_explicit(mat);
+                                if self.ctrl.doc.has_external_linked_cad_sources() {
+                                    let build_live = self.build_live_rebuild_output();
+                                    self.ctrl
+                                        .doc
+                                        .assign_material_explicit_with_build(mat, &build_live);
+                                } else {
+                                    self.ctrl.doc.assign_material_explicit(mat);
+                                }
                                 self.workspaces.fem.last_validation_error = None;
                             }
                         }
@@ -5713,6 +5826,9 @@ impl HainbuchCadApp {
             }
             OptimizeAction::LoadWorkholdingCandidate(candidate_id) => {
                 let _ = self.load_workholding_candidate(&candidate_id);
+            }
+            OptimizeAction::ConfirmLinkedSourceRefresh => {
+                let _ = self.confirm_linked_source_refresh_manual(None);
             }
         }
     }
@@ -7082,18 +7198,25 @@ impl HainbuchCadApp {
     }
 
     fn commit_pending_feature(&mut self) {
+        let _ = self.commit_pending_feature_cancellable(None);
+    }
+
+    pub(crate) fn commit_pending_feature_cancellable(
+        &mut self,
+        cancel: Option<&hainbuch_core::job::CancellationToken>,
+    ) -> Result<FeatureId, String> {
         if let Some(ref cmd) = self.pending_cmd {
             if let Err(err_msg) = cmd.validate_before_commit() {
-                self.status_toast = err_msg;
-                return;
+                self.status_toast = err_msg.clone();
+                return Err(err_msg);
             }
         }
         let Some(cmd) = self.pending_cmd.take() else {
-            return;
+            return Err("Kein aktiver Feature-Befehl vorhanden.".into());
         };
         let cmd_name = cmd.name.clone();
         let is_deep_heal = matches!(cmd.kind, FeatureKind::DeepHeal);
-        match cmd.commit(&mut self.ctrl) {
+        match cmd.commit_cancellable(&mut self.ctrl, cancel) {
             Ok(fid) => {
                 self.tree_state.selected_feature = Some(fid);
                 self.sync_featureworks_freshness();
@@ -7121,9 +7244,11 @@ impl HainbuchCadApp {
                         self.ctrl.rebuild_ms
                     );
                 }
+                Ok(fid)
             }
             Err(err_msg) => {
-                self.status_toast = err_msg;
+                self.status_toast = err_msg.clone();
+                Err(err_msg)
             }
         }
     }
@@ -7357,10 +7482,20 @@ impl HainbuchCadApp {
                             }
                             ProjectRecoverySource::Primary => {
                                 self.project_open_notice = None;
-                                self.status_toast = format!(
-                                    "Projektpaket '{}' (SHA-256 geprueft{temp_clause}) geladen",
-                                    path.display()
-                                );
+                                self.status_toast = if let Some(drift) =
+                                    self.ctrl.linked_source_drift_info()
+                                {
+                                    format!(
+                                        "WARNUNG (NOT_VERIFIED / DRIFT): Projektpaket '{}' geladen — verknuepfte CAD-Quelle abgewichen ({})",
+                                        path.display(),
+                                        drift.reason
+                                    )
+                                } else {
+                                    format!(
+                                        "Projektpaket '{}' (SHA-256 geprueft{temp_clause}) geladen",
+                                        path.display()
+                                    )
+                                };
                             }
                         }
                     }
@@ -7396,7 +7531,15 @@ impl HainbuchCadApp {
                     self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast = format!("Geoeffnet: {}", path.display());
+                    self.status_toast = if let Some(drift) = self.ctrl.linked_source_drift_info() {
+                        format!(
+                            "WARNUNG (NOT_VERIFIED / DRIFT): '{}' geladen — verknuepfte CAD-Quelle abgewichen ({})",
+                            path.display(),
+                            drift.reason
+                        )
+                    } else {
+                        format!("Geoeffnet: {}", path.display())
+                    };
                     if let Some(env) = evidence_env {
                         self.restore_persisted_evidence_envelope(env);
                     }
@@ -7922,6 +8065,9 @@ impl HainbuchCadApp {
             }
             FeatureTreeAction::ImportConfigCsv => {
                 self.prompt_import_config_csv();
+            }
+            FeatureTreeAction::ConfirmLinkedSourceRefresh => {
+                let _ = self.confirm_linked_source_refresh_manual(None);
             }
             FeatureTreeAction::Toast(msg) => self.status_toast = msg,
         }
@@ -13180,6 +13326,9 @@ impl eframe::App for HainbuchCadApp {
                     }
                     MetrologyAction::ToggleMeshWireframe => {
                         self.handle_ribbon_action(ctx, RibbonAction::ToggleMeshWireframe);
+                    }
+                    MetrologyAction::ConfirmLinkedSourceRefresh => {
+                        let _ = self.confirm_linked_source_refresh_manual(None);
                     }
                 }
             }
@@ -32893,6 +33042,1354 @@ So
 
         eprintln!(
             "[c19b4-t2] sem_step={sem_mass:.4}kg | plain_step=UnassignedUnknown(RED) | assign_alu={assigned_mass:.4}kg+undo/redo | format_conflict=0B | stl=FacetedMeshNotAnalyticBRep(0_chamfers) | iges=ImportedNeutralBRep(AMBER)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C Desktop Direct Edit (`delete_face` & `move_face`) + Runtime OCCT Version E2E:
+    /// - DN110 (`examples/spannflansch_dn110.hcad`, 25 faces):
+    ///   * Atomic fail-closed rejection on `[15]`, `[15, 4]`, `[4, 15]` in BOTH preview (RED
+    ///     PropertyManager banner naming face `15`) and commit (`0` commit, `0` Undo push, byte-
+    ///     identical B-Rep & doc JSON).
+    ///   * Cooperative cancellation (`CancelPendingFeature` + pre-cancelled `CancellationToken` on
+    ///     `commit_pending_feature_cancellable`) produces `0` commit, `0` Undo push, and ZERO late
+    ///     commit across subsequent frames.
+    ///   * Valid `delete_face([4])` has exact Preview == Commit B-Rep SHA-256, removes M10 bore
+    ///     (`25 -> 24` faces, `+1558.62 mm³`), and pushes 1 atomic Undo/Redo step.
+    ///   * Unsupported Torus/filleted cap `move_face` on DN110 `#1` fails closed atomically (`0`
+    ///     commit, `0` Undo push).
+    /// - Truncated cone (`R_bot=20`, `R_top=10`, `H=30`, 3 faces, `21991.15 mm³`):
+    ///   * Conical `move_face(+3.0 mm)` and `move_face(-3.0 mm)` match Preview == Commit SHA-256,
+    ///     preserve 3 faces (0 stepped cylinders!), exact volume (`22842.52` / `20951.28 mm³`),
+    ///     and clean 1-step Undo/Redo.
+    ///   * Apex-crossing `move_face(+35.0 mm)` fails closed atomically in both new-command commit
+    ///     AND existing-feature transactional editing (`commit_transaction_checked`, 0 Undo push).
+    /// - Package D About modal displays live runtime `hainbuch_kernel::occt_version()`.
+    #[test]
+    fn c19c_desktop_direct_edit_delete_face_atomic_cancel_and_conical_move_face_e2e() {
+        use crate::ui::property_manager::PropertyAction;
+        use crate::ui::theme::HAINBUCH_RED;
+        use hainbuch_core::job::CancellationToken;
+        use hainbuch_core::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let ctx = egui::Context::default();
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let dn110_doc = PartDocument::load_from_file(&dn110_path)
+            .expect("load examples/spannflansch_dn110.hcad");
+        let mut app = HainbuchCadApp::new_headless_for_test(dn110_doc);
+        assert_eq!(app.ctrl.mass_props.num_faces, 25);
+        let base_dn110_json = serde_json::to_string(&app.ctrl.doc).expect("dn110 baseline json");
+        let base_dn110_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("dn110 solid")
+            .canonical_brep_sha256()
+            .expect("dn110 brep sha");
+        let base_dn110_vol = app.ctrl.mass_props.volume_mm3;
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+
+        // Helper: render PropertyManager panel for 2 frames so any RED Direct-Edit error frame is painted.
+        let render_pm = |app: &mut HainbuchCadApp| {
+            let run_once = |app: &mut HainbuchCadApp| {
+                ctx.run(c19b_raw_input_tall(), |ctx| {
+                    let _ = crate::ui::property_manager::draw_property_manager_panel(
+                        ctx,
+                        &mut app.ctrl,
+                        &mut app.pending_cmd,
+                        app.tree_state.selected_feature,
+                        &app.selection,
+                        &mut app.section,
+                        &mut true,
+                    );
+                })
+            };
+            let _ = run_once(app);
+            run_once(app)
+        };
+
+        // 1. DN110 atomic delete_face rejection on [15], [15, 4], [4, 15]:
+        //    preview fails closed (RED banner naming 15) + commit rolls back atomically (0 commit, 0 Undo)!
+        let future_now = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        for bad_sel in [&[15u32][..], &[15, 4][..], &[4, 15][..]] {
+            app.selection.clear();
+            app.selection.selected_faces = bad_sel.to_vec();
+            app.start_feature_command(PendingFeatureType::DeleteFace);
+            {
+                let cmd = app.pending_cmd.as_mut().expect("pending DeleteFace");
+                cmd.mark_dirty();
+                let _ = cmd.update_preview_if_needed_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    future_now,
+                );
+                let _ = cmd.update_preview_if_needed_at(
+                    &app.ctrl.doc,
+                    &app.ctrl.resolved_planes,
+                    app.ctrl.solid.as_ref(),
+                    Some(&app.ctrl.mesh),
+                    future_now + std::time::Duration::from_millis(200),
+                );
+                let perr = cmd
+                    .preview_error
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("DeleteFace({bad_sel:?}) preview must fail closed"));
+                assert!(
+                    perr.contains("15"),
+                    "DeleteFace({bad_sel:?}) preview error must name face 15: {perr}"
+                );
+                assert!(cmd.preview_mesh.is_none());
+            }
+            let out_pm = render_pm(&mut app);
+            assert!(
+                c19b4_has_text_with_color(
+                    &out_pm,
+                    "Direct-Edit fehlgeschlagen (atomar blockiert)",
+                    HAINBUCH_RED
+                ),
+                "PropertyManager must render RED Direct-Edit failure banner for {bad_sel:?}: {:?}",
+                c18_all_texts(&out_pm)
+            );
+            app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+            assert!(app.pending_cmd.is_none());
+            assert!(
+                app.status_toast.contains("15"),
+                "atomic rollback toast for {bad_sel:?} must name face 15: {}",
+                app.status_toast
+            );
+            assert_eq!(
+                app.ctrl.undo_labels.len(),
+                0,
+                "0 Undo push on failed {bad_sel:?}"
+            );
+            assert_eq!(app.ctrl.mass_props.num_faces, 25);
+            assert_eq!(
+                serde_json::to_string(&app.ctrl.doc).expect("doc json"),
+                base_dn110_json
+            );
+            assert_eq!(
+                app.ctrl
+                    .solid
+                    .as_ref()
+                    .expect("solid")
+                    .canonical_brep_sha256()
+                    .expect("sha"),
+                base_dn110_sha
+            );
+        }
+
+        // 2. Cooperative cancellation on valid delete_face([4]) (both UI Cancel + pre-cancelled commit):
+        //    0 commit, 0 Undo push, and ZERO late commit after follow-up frames!
+        app.selection.clear();
+        app.selection.selected_faces = vec![4];
+        app.start_feature_command(PendingFeatureType::DeleteFace);
+        app.handle_property_action(&ctx, PropertyAction::CancelPendingFeature);
+        assert!(app.pending_cmd.is_none());
+        let _ = render_pm(&mut app);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert_eq!(app.ctrl.mass_props.num_faces, 25);
+
+        app.selection.clear();
+        app.selection.selected_faces = vec![4];
+        app.start_feature_command(PendingFeatureType::DeleteFace);
+        let cancel_tok = CancellationToken::new();
+        cancel_tok.cancel();
+        let cancel_err = app
+            .commit_pending_feature_cancellable(Some(&cancel_tok))
+            .expect_err("pre-cancelled DeleteFace commit must fail closed");
+        assert!(
+            cancel_err.contains("abgebrochen") || cancel_err.contains("Rollback"),
+            "cancelled commit diagnostic: {cancel_err}"
+        );
+        assert!(app.pending_cmd.is_none());
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert_eq!(app.ctrl.mass_props.num_faces, 25);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("solid")
+                .canonical_brep_sha256()
+                .expect("sha"),
+            base_dn110_sha
+        );
+
+        // 3. Unsupported Torus/filleted cap move_face on DN110 #1 -> fail closed atomically (0 commit, 0 Undo)!
+        app.selection.clear();
+        app.selection.selected_faces = vec![1];
+        app.start_feature_command(PendingFeatureType::MoveFace);
+        {
+            let cmd = app.pending_cmd.as_mut().expect("pending MoveFace #1");
+            if let FeatureKind::MoveFace {
+                face_id, offset_mm, ..
+            } = &mut cmd.kind
+            {
+                *face_id = 1;
+                *offset_mm = -0.5;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                future_now,
+            );
+            let _ = cmd.update_preview_if_needed_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                future_now + std::time::Duration::from_millis(200),
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "DN110 filleted/Torus-bordered face #1 MoveFace preview must fail closed"
+            );
+            assert!(cmd.preview_mesh.is_none());
+        }
+        let out_torus_pm = render_pm(&mut app);
+        assert!(c19b4_has_text_with_color(
+            &out_torus_pm,
+            "Direct-Edit fehlgeschlagen (atomar blockiert)",
+            HAINBUCH_RED
+        ));
+        app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+        assert_eq!(
+            serde_json::to_string(&app.ctrl.doc).expect("doc after torus move_face"),
+            base_dn110_json
+        );
+
+        // 4. Valid DN110 delete_face([4]) -> Preview == Commit SHA-256, 25 -> 24 faces, 1 Undo/Redo!
+        app.selection.clear();
+        app.selection.selected_faces = vec![4];
+        app.start_feature_command(PendingFeatureType::DeleteFace);
+        let preview_del4_sha = {
+            let cmd = app.pending_cmd.as_mut().expect("pending DeleteFace [4]");
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                future_now,
+            );
+            let _ = cmd.update_preview_if_needed_at(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+                future_now + std::time::Duration::from_millis(200),
+            );
+            assert!(
+                cmd.preview_error.is_none(),
+                "DN110 [4] preview error: {:?}",
+                cmd.preview_error
+            );
+            cmd.preview_brep_sha256
+                .clone()
+                .expect("preview del4 brep sha")
+        };
+        app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+        assert_eq!(app.ctrl.mass_props.num_faces, 24);
+        let committed_del4_sha = app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("committed del4 solid")
+            .canonical_brep_sha256()
+            .expect("committed del4 sha");
+        assert_eq!(
+            preview_del4_sha, committed_del4_sha,
+            "DeleteFace([4]) Preview MUST match Commit B-Rep SHA-256!"
+        );
+        assert!(
+            app.ctrl.mass_props.volume_mm3 > base_dn110_vol + 1500.0,
+            "removing M10 bore #4 must increase solid volume (~+1558.6 mm³)"
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.ctrl.mass_props.num_faces, 25);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("undone solid")
+                .canonical_brep_sha256()
+                .expect("undone sha"),
+            base_dn110_sha
+        );
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(app.ctrl.mass_props.num_faces, 24);
+        assert_eq!(
+            app.ctrl
+                .solid
+                .as_ref()
+                .expect("redone solid")
+                .canonical_brep_sha256()
+                .expect("redone sha"),
+            committed_del4_sha
+        );
+
+        // 5. Truncated cone (`R_bot=20`, `R_top=10`, `H=30`, 3 faces):
+        //    conical move_face(+3.0 mm) & (-3.0 mm) exact Preview==Commit, 0 stepped cylinders,
+        //    apex-crossing +35 mm rejected in both new commit AND existing-feature transaction!
+        let mut cone_doc = PartDocument::empty("Cycle19C_Desktop_Cone");
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(20.0, 0.0, false);
+        let p2 = sk.add_point(10.0, 30.0, false);
+        let p3 = sk.add_point(0.0, 30.0, false);
+        sk.add_line(p0, p1, false);
+        sk.add_line(p1, p2, false);
+        sk.add_line(p2, p3, false);
+        sk.add_line(p3, p0, false);
+        let f_sk = cone_doc.push_feature(
+            "Skizze_Kegel",
+            FeatureKind::Sketch {
+                plane: PlaneRef {
+                    base: BasePlane::Front,
+                    offset_mm: 0.0,
+                    angle_deg: 0.0,
+                },
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        cone_doc.push_feature(
+            "Kegel_Revolve",
+            FeatureKind::RevolveBoss {
+                sketch_id: f_sk,
+                angle_deg: 360.0,
+            },
+        );
+        let mut cone_app = HainbuchCadApp::new_headless_for_test(cone_doc);
+        assert_eq!(cone_app.ctrl.mass_props.num_faces, 3);
+        let cone_base_vol = cone_app.ctrl.mass_props.volume_mm3;
+        assert!((cone_base_vol - 21_991.148_575).abs() < 0.05);
+        let top_cap_id = cone_app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.95)
+            .expect("cone top planar cap")
+            .id;
+
+        // (a) Apex-crossing +35 mm -> fail closed atomically (0 commit, 0 Undo)!
+        cone_app.selection.clear();
+        cone_app.selection.selected_faces = vec![top_cap_id];
+        cone_app.start_feature_command(PendingFeatureType::MoveFace);
+        {
+            let cmd = cone_app.pending_cmd.as_mut().expect("cone apex cmd");
+            if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
+                *offset_mm = 35.0;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now,
+            );
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now + std::time::Duration::from_millis(200),
+            );
+            assert!(
+                cmd.preview_error.is_some(),
+                "apex-crossing +35 mm preview must fail closed"
+            );
+        }
+        cone_app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+        assert_eq!(cone_app.ctrl.undo_labels.len(), 0);
+        assert!((cone_app.ctrl.mass_props.volume_mm3 - cone_base_vol).abs() < 1e-3);
+
+        // (b) Conical +3.0 mm -> Preview == Commit SHA-256, 3 faces (0 cylinders!), exact volume!
+        cone_app.selection.clear();
+        cone_app.selection.selected_faces = vec![top_cap_id];
+        cone_app.start_feature_command(PendingFeatureType::MoveFace);
+        let preview_plus3_sha = {
+            let cmd = cone_app.pending_cmd.as_mut().expect("cone +3 cmd");
+            if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
+                *offset_mm = 3.0;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now,
+            );
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now + std::time::Duration::from_millis(200),
+            );
+            assert!(
+                cmd.preview_error.is_none(),
+                "conical +3 mm preview error: {:?}",
+                cmd.preview_error
+            );
+            cmd.preview_brep_sha256
+                .clone()
+                .expect("preview +3 brep sha")
+        };
+        cone_app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+        assert_eq!(cone_app.ctrl.undo_labels.len(), 1);
+        assert_eq!(cone_app.ctrl.mass_props.num_faces, 3);
+        assert!(
+            !cone_app.ctrl.mesh.faces.iter().any(|f| f.is_cylindrical),
+            "conical +3 mm must have ZERO stepped cylinder faces!"
+        );
+        assert!(
+            (cone_app.ctrl.mass_props.volume_mm3 - 22_842.520_184).abs() < 0.05,
+            "conical +3 mm volume expected ~22842.520 mm³, got {:.6}",
+            cone_app.ctrl.mass_props.volume_mm3
+        );
+        let committed_plus3_sha = cone_app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("committed +3 solid")
+            .canonical_brep_sha256()
+            .expect("committed +3 sha");
+        assert_eq!(
+            preview_plus3_sha, committed_plus3_sha,
+            "Conical MoveFace(+3 mm) Preview MUST match Commit B-Rep SHA-256!"
+        );
+
+        // Existing-feature edit transaction on MoveFace -> changing to +35 mm rolls back atomically!
+        let move_fid = cone_app
+            .tree_state
+            .selected_feature
+            .expect("committed MoveFace id");
+        cone_app
+            .ctrl
+            .begin_transaction("Bearbeiten: MoveFace", Some(move_fid));
+        if let Some(node) = cone_app.ctrl.doc.feature_mut(move_fid) {
+            if let FeatureKind::MoveFace { offset_mm, .. } = &mut node.kind {
+                *offset_mm = 35.0;
+            }
+        }
+        cone_app.ctrl.mark_tx_modified_and_rebuild();
+        assert!(
+            cone_app.ctrl.commit_transaction_checked().is_err(),
+            "failing MoveFace edit transaction (+35 mm) MUST roll back atomically!"
+        );
+        assert_eq!(
+            cone_app.ctrl.undo_labels.len(),
+            1,
+            "rolled-back MoveFace transaction must push 0 extra Undo steps"
+        );
+        assert!(
+            (cone_app.ctrl.mass_props.volume_mm3 - 22_842.520_184).abs() < 0.05,
+            "rolled-back transaction must restore exact +3 mm cone solid"
+        );
+
+        // Undo +3 mm back to base cone, then conical -3.0 mm -> Preview == Commit, 3 faces, exact volume!
+        cone_app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((cone_app.ctrl.mass_props.volume_mm3 - cone_base_vol).abs() < 0.05);
+
+        cone_app.selection.clear();
+        cone_app.selection.selected_faces = vec![top_cap_id];
+        cone_app.start_feature_command(PendingFeatureType::MoveFace);
+        let preview_minus3_sha = {
+            let cmd = cone_app.pending_cmd.as_mut().expect("cone -3 cmd");
+            if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
+                *offset_mm = -3.0;
+            }
+            cmd.mark_dirty();
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now,
+            );
+            let _ = cmd.update_preview_if_needed_at(
+                &cone_app.ctrl.doc,
+                &cone_app.ctrl.resolved_planes,
+                cone_app.ctrl.solid.as_ref(),
+                Some(&cone_app.ctrl.mesh),
+                future_now + std::time::Duration::from_millis(200),
+            );
+            assert!(
+                cmd.preview_error.is_none(),
+                "conical -3 mm preview error: {:?}",
+                cmd.preview_error
+            );
+            cmd.preview_brep_sha256
+                .clone()
+                .expect("preview -3 brep sha")
+        };
+        cone_app.handle_property_action(&ctx, PropertyAction::CommitPendingFeature);
+        assert_eq!(cone_app.ctrl.mass_props.num_faces, 3);
+        assert!(
+            !cone_app.ctrl.mesh.faces.iter().any(|f| f.is_cylindrical),
+            "conical -3 mm must have ZERO stepped cylinder faces!"
+        );
+        assert!(
+            (cone_app.ctrl.mass_props.volume_mm3 - 20_951.281_407).abs() < 0.05,
+            "conical -3 mm volume expected ~20951.281 mm³, got {:.6}",
+            cone_app.ctrl.mass_props.volume_mm3
+        );
+        let committed_minus3_sha = cone_app
+            .ctrl
+            .solid
+            .as_ref()
+            .expect("committed -3 solid")
+            .canonical_brep_sha256()
+            .expect("committed -3 sha");
+        assert_eq!(preview_minus3_sha, committed_minus3_sha);
+        cone_app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((cone_app.ctrl.mass_props.volume_mm3 - cone_base_vol).abs() < 0.05);
+        cone_app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((cone_app.ctrl.mass_props.volume_mm3 - 20_951.281_407).abs() < 0.05);
+
+        // 6. Package D runtime OCCT version in About modal (`hainbuch_kernel::occt_version()`):
+        let runtime_occt = hainbuch_kernel::occt_version();
+        assert!(!runtime_occt.trim().is_empty());
+        let mut show_about = true;
+        let run_about = |app: &mut HainbuchCadApp, show_about: &mut bool| {
+            ctx.run(c19b_raw_input_tall(), |ctx| {
+                let _ = crate::ui::dialogs::draw_dialogs(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.camera,
+                    &mut app.new_view_name,
+                    app.tool,
+                    &mut app.measure_picks,
+                    &mut false,
+                    &mut app.mass_dialog_state,
+                    &mut false,
+                    &mut false,
+                    None,
+                    crate::ui::dialogs::FeatureWorksDialogStatus::default(),
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    show_about,
+                    &mut false,
+                    &mut false,
+                );
+            })
+        };
+        let _ = run_about(&mut app, &mut show_about);
+        let out_about = run_about(&mut app, &mut show_about);
+        let about_texts = c18_all_texts(&out_about);
+        assert!(
+            about_texts
+                .iter()
+                .any(|t| t.contains(&format!("OCCT {runtime_occt}"))),
+            "About modal must display dynamic runtime OCCT version ({runtime_occt}): {about_texts:?}"
+        );
+
+        eprintln!(
+            "[c19c-t1] dn110_bad([15],[15,4],[4,15])=0_commit+0_undo | cancel=0_commit | dn110_torus(#1)=blocked | dn110_[4]=25->24(prev==commit+undo/redo) | cone(+3/-3)=3faces(0_cyl,prev==commit) | apex(+35)=atomic_rollback | about_occt={runtime_occt}"
+        );
+    }
+
+    /// Cycle 19C Desktop Linked-STEP Reload / Rebuild / Save / Reopen / Verify / FEM / Drawing
+    /// Title-Block Mass Integrity + Explicit Refresh + Package E (E1/E3) Desktop Parity E2E:
+    /// 1. Import verified semantic Alu STEP (~0.559 kg), save `linked.hcad`, approve & export
+    ///    regular SVG/PDF/DXF -> title blocks contain `"559.1 g"`.
+    /// 2. Swap linked STEP on disk with same-geometry semantic Steel STEP -> reopen `linked.hcad`:
+    ///    - Demotes fail-closed to `UnassignedUnknown` (`source_drift_detected == true`,
+    ///      `mass_grams == 0.0`, `verified_mass_kg == None`), exposes old vs live SHA + Steel hint.
+    ///    - `open linked.hcad -> save reopened.hcad` NEVER persists stale `linked_source_sha256`
+    ///      or stale `ImportedStepSemanticVerified` / `ExplicitUserAssigned`!
+    ///    - Unmistakable RED drift banner + `"Verknüpfte Quelle bestätigen / aktualisieren"` across
+    ///      StatusBar, FeatureManager, Metrology (Balancing & Campbell), FEM, Optimize/Evidence,
+    ///      Mass Modal, and Drawing workspace — with **`0` idle-frame OCCT mutex acquisitions**!
+    ///    - Verify (`NOT_VERIFIED`), FEM (`Err`), Evidence (`NODE_MATERIAL=NotVerified`,
+    ///      `MATERIAL_UNASSIGNED_UNKNOWN` RED), and Drawing manufacturing approval ALL fail closed!
+    ///    - Regular Drawing preview + draft SVG/PDF/DXF exports print `"UNBEKANNT / N/A"` (NEVER
+    ///      literal `"0.0 g"` and NEVER stale `"559.1 g"`!).
+    /// 3. Explicit UI button click (**„Verknüpfte Quelle bestätigen / aktualisieren“**) in
+    ///    FeatureManager adopts Steel (~1.6255 kg), pushes exactly 1 atomic Undo step, invalidates
+    ///    stale freshness, verify max 1 kg -> `FAIL`, and Undo/Redo roundtrips cleanly!
+    /// 4. Changed-geometry Steel swap (`sample_flange`, ~208,317 mm³) updates rebuilt geometry while
+    ///    staying `NOT_VERIFIED` until explicit refresh; plain STEP swap -> explicit refresh without
+    ///    override FAILS CLOSED (`0` Undo push), while plain STEP SVG/PDF/DXF print `"UNBEKANNT / N/A"`
+    ///    (zero `"0.0 g"`), and manual `assign_material_explicit_manual` binds via
+    ///    `assign_material_explicit_with_build`!
+    /// 5. Package E3 Desktop parity: large-deformation linear FEM attaches with RED
+    ///    `FEM_PHYSICAL_VALIDITY_FAILED` (`release_allowed == false`, never green!) and single-mesh
+    ///    Modal displays `MODAL_CONVERGENCE_UNVERIFIED` (never green!).
+    #[test]
+    fn c19c_desktop_linked_step_reopen_drift_block_save_and_explicit_refresh_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::metrology::MetrologySubTab;
+        use hainbuch_core::drawing::{
+            DrawingApprovalChecklist, DrawingExportFormat, DrawingExportPolicy,
+        };
+        use hainbuch_core::engineering::{EngineeringScenario, VerificationVerdict};
+        use hainbuch_core::evidence::{
+            EngineeringEvidenceGraph, ValidationPolicy, NODE_MATERIAL, NODE_STRUCTURAL_FEM,
+        };
+        use hainbuch_core::fem::{
+            run_fem_analysis_on_snapshot, run_modal_analysis_on_snapshot, BoundarySide, FemConfig,
+            FemMesherKind, ModalFemConfig,
+        };
+        use hainbuch_core::verify::{EngineeringSpec, OverallEngineeringVerdict};
+        use hainbuch_core::{MaterialAssignmentStatus, MaterialKind};
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19c_desktop_linked_step_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19c linked_step temp dir");
+
+        // Prepare semantic Alu STEP, same-geom semantic Steel STEP, changed-geom Steel STEP, and plain STEP
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let mut dn110_alu = PartDocument::load_from_file(&dn110_path)
+            .expect("load examples/spannflansch_dn110.hcad");
+        dn110_alu.assign_material_explicit(MaterialKind::Aluminum6061);
+        let alu_out = dn110_alu.rebuild(0.2);
+        let alu_solid = alu_out.solid.as_ref().expect("dn110 alu solid");
+
+        let linked_step = tmp.join("linked_dn110.step");
+        hainbuch_core::export_step_with_semantic_material(&dn110_alu, alu_solid, &linked_step)
+            .expect("export semantic Alu STEP");
+        let alu_sha = hainbuch_core::drawing::sha256_hex(
+            &std::fs::read(&linked_step).expect("read alu step bytes"),
+        );
+
+        let mut dn110_steel = dn110_alu.clone();
+        dn110_steel.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+        let steel_same_step = tmp.join("dn110_steel_same_geom.step");
+        hainbuch_core::export_step_with_semantic_material(
+            &dn110_steel,
+            alu_solid,
+            &steel_same_step,
+        )
+        .expect("export semantic Steel STEP");
+        let steel_sha = hainbuch_core::drawing::sha256_hex(
+            &std::fs::read(&steel_same_step).expect("read steel step bytes"),
+        );
+        assert_ne!(alu_sha, steel_sha);
+
+        let mut flange_steel = PartDocument::sample_hainbuch_flange();
+        flange_steel.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+        let flange_out = flange_steel.rebuild(0.2);
+        let flange_solid = flange_out.solid.as_ref().expect("flange steel solid");
+        let flange_steel_step = tmp.join("sample_flange_steel.step");
+        hainbuch_core::export_step_with_semantic_material(
+            &flange_steel,
+            flange_solid,
+            &flange_steel_step,
+        )
+        .expect("export changed-geom flange steel STEP");
+
+        let plain_step = tmp.join("dn110_plain_no_mat.step");
+        alu_solid
+            .export_step(&plain_step)
+            .expect("export plain STEP without material");
+
+        // 1. Open verified semantic Alu STEP -> save linked.hcad -> export verified Alu SVG/PDF/DXF ("559.1 g")
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Scratch"));
+        app.open_part_or_project_path(&linked_step);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ImportedStepSemanticVerified
+        );
+        assert_eq!(app.ctrl.doc.material, MaterialKind::Aluminum6061);
+        assert!(!app.ctrl.is_linked_source_drifted());
+        let alu_mass_kg = app.ctrl.verified_mass_kg().expect("verified Alu mass");
+        assert!((alu_mass_kg - 0.5591).abs() < 0.01);
+
+        let linked_hcad = tmp.join("linked.hcad");
+        app.save_hcad_to_path(&linked_hcad)
+            .expect("save linked.hcad");
+        let rep_alu_ok = app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+            max_mass_kg: Some(1.0),
+            verify_pmi_gdt: false,
+            ..Default::default()
+        });
+        assert_eq!(rep_alu_ok.overall_verdict, OverallEngineeringVerdict::Pass);
+
+        // Verified Alu control drawing: approve + regular SVG/PDF/DXF MUST print "559.1 g"
+        app.workspaces.drawing.drawing_cfg.title = "DN110 Alu Kontrolle".into();
+        app.workspaces.drawing.drawing_cfg.part_number = "DN110-ALU".into();
+        app.workspaces.drawing.drawing_cfg.revision = "A".into();
+        let alu_live_id = app.live_drawing_identity().expect("alu live drawing id");
+        app.workspaces
+            .drawing
+            .drawing_cfg
+            .approve_for_manufacturing_with_identity(
+                "QA-Ingenieur",
+                "2026-12-29",
+                "Alu Kontrolle",
+                DrawingApprovalChecklist {
+                    dimensions_verified: true,
+                    tolerances_verified: true,
+                    material_verified: true,
+                },
+                &alu_live_id,
+            )
+            .expect("verified Alu drawing approval must succeed");
+        let alu_svg = tmp.join("alu_ctrl.svg");
+        let alu_pdf = tmp.join("alu_ctrl.pdf");
+        let alu_dxf = tmp.join("alu_ctrl.dxf");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Svg,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &alu_svg,
+        )
+        .expect("export Alu SVG");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Pdf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &alu_pdf,
+        )
+        .expect("export Alu PDF");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Dxf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &alu_dxf,
+        )
+        .expect("export Alu DXF");
+        for (lbl, p) in [("SVG", &alu_svg), ("PDF", &alu_pdf), ("DXF", &alu_dxf)] {
+            let txt =
+                String::from_utf8_lossy(&std::fs::read(p).expect("read alu drawing")).into_owned();
+            assert!(
+                txt.contains("559.1 g"),
+                "Verified Alu {lbl} title block must contain '559.1 g'"
+            );
+        }
+
+        // 2. Swap linked STEP on disk with same-geometry Steel STEP -> Reopen linked.hcad!
+        std::fs::copy(&steel_same_step, &linked_step).expect("swap linked STEP with Steel");
+        app.open_part_or_project_path(&linked_hcad);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(!app.ctrl.doc.has_verified_material());
+        assert!(app.ctrl.is_linked_source_drifted());
+        assert!(app.ctrl.verified_mass_kg().is_none());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+        let drift_info = app
+            .ctrl
+            .linked_source_drift_info()
+            .expect("linked source drift info");
+        assert_eq!(
+            drift_info.live_source_sha256.as_deref(),
+            Some(steel_sha.as_str())
+        );
+        assert_eq!(
+            drift_info.detected_live_material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+        assert!(
+            app.status_toast.contains("DRIFT") || app.status_toast.contains("NOT_VERIFIED"),
+            "open drift toast must warn visibly: {}",
+            app.status_toast
+        );
+
+        // 2a. Save reopened.hcad -> MUST NEVER persist stale Alu SHA or stale Verified/Explicit status!
+        let reopened_hcad = tmp.join("reopened.hcad");
+        app.save_hcad_to_path(&reopened_hcad)
+            .expect("save reopened.hcad");
+        let reopened_raw = std::fs::read_to_string(&reopened_hcad).expect("read reopened.hcad");
+        let reopened_val: serde_json::Value =
+            serde_json::from_str(&reopened_raw).expect("parse reopened.hcad json");
+        let doc_val = reopened_val.get("document").unwrap_or(&reopened_val);
+        assert_eq!(
+            doc_val.get("material_status").and_then(|v| v.as_str()),
+            Some("unassigned_unknown"),
+            "reopened.hcad must persist unassigned_unknown: {reopened_raw}"
+        );
+        let prov_val = doc_val
+            .get("material_provenance")
+            .expect("reopened material_provenance");
+        assert_eq!(
+            prov_val.get("status").and_then(|v| v.as_str()),
+            Some("unassigned_unknown"),
+            "reopened.hcad material_provenance.status must be unassigned_unknown: {reopened_raw}"
+        );
+        assert_eq!(
+            prov_val
+                .get("linked_source_sha256")
+                .and_then(|v| v.as_str()),
+            Some(steel_sha.as_str()),
+            "reopened.hcad MUST update linked_source_sha256 to live Steel SHA (never stale Alu SHA!)"
+        );
+        assert_ne!(
+            prov_val
+                .get("linked_source_sha256")
+                .and_then(|v| v.as_str()),
+            Some(alu_sha.as_str()),
+            "reopened.hcad MUST NOT persist stale pre-swap Alu linked_source_sha256!"
+        );
+        assert_eq!(
+            prov_val
+                .get("source_drift_detected")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        if let Some(step_provs) = doc_val
+            .get("step_import_provenance")
+            .and_then(|v| v.as_array())
+        {
+            for sp in step_provs {
+                assert_ne!(
+                    sp.get("source_sha256").and_then(|v| v.as_str()),
+                    Some(alu_sha.as_str()),
+                    "reopened.hcad step_import_provenance MUST NOT persist stale Alu source_sha256"
+                );
+            }
+        }
+        assert!(
+            !matches!(
+                doc_val.get("material_status").and_then(|v| v.as_str()),
+                Some(
+                    "imported_step_semantic_verified"
+                        | "explicit_user_assigned"
+                        | "ImportedStepSemanticVerified"
+                        | "ExplicitUserAssigned"
+                )
+            ) && !matches!(
+                prov_val.get("status").and_then(|v| v.as_str()),
+                Some(
+                    "imported_step_semantic_verified"
+                        | "explicit_user_assigned"
+                        | "ImportedStepSemanticVerified"
+                        | "ExplicitUserAssigned"
+                )
+            ),
+            "reopened.hcad MUST NOT persist stale verified/explicit material_status!"
+        );
+
+        // Reopen reopened.hcad -> still drifted & UnassignedUnknown!
+        app.open_part_or_project_path(&reopened_hcad);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(app.ctrl.is_linked_source_drifted());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+
+        // 2b. Verify, FEM, Evidence Graph, and Drawing Approval ALL fail closed while drifted!
+        let rep_drifted = app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+            max_mass_kg: Some(1.0),
+            verify_pmi_gdt: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            rep_drifted.overall_verdict,
+            OverallEngineeringVerdict::NotVerified
+        );
+        assert!(!rep_drifted.overall_passed);
+        assert!(rep_drifted.verified_mass_kg.is_none());
+        assert!(app.live_fem_binding().is_none());
+        assert!(app.submit_async_fem_analysis().is_err());
+
+        // E1-B Evidence Graph on drifted/UnassignedUnknown doc -> NODE_MATERIAL=NotVerified,
+        // MATERIAL_UNASSIGNED_UNKNOWN, release_allowed=false!
+        let drift_build = app.build_live_rebuild_output();
+        let drift_scen = app
+            .workspaces
+            .optimize
+            .build_engineering_scenario()
+            .expect("scenario");
+        let drift_graph = EngineeringEvidenceGraph::build(&app.ctrl.doc, &drift_build, &drift_scen);
+        assert!(!drift_graph.release_allowed);
+        let mat_node = drift_graph.nodes.get(NODE_MATERIAL).expect("NODE_MATERIAL");
+        assert_eq!(
+            mat_node.status,
+            hainbuch_core::evidence::EvidenceStatus::NotVerified
+        );
+        let drift_dec = drift_graph.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!drift_dec.release_allowed);
+        assert!(drift_dec
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "MATERIAL_UNASSIGNED_UNKNOWN"));
+        let ev_id_drift = app
+            .workspaces
+            .optimize
+            .compute_live_evidence_identity(&app.ctrl, None);
+        app.workspaces.optimize.install_evidence_graph(
+            drift_graph,
+            drift_dec,
+            ev_id_drift,
+            "Drifted linked STEP",
+        );
+
+        // 2c. Multi-frame egui UI checks across StatusBar, FeatureManager, Mass Modal, Metrology,
+        //     FEM, Optimize/Evidence, and Drawing + 0 idle-frame OCCT lock check!
+        app.show_mass_modal = true;
+        let run_chrome = |app: &mut HainbuchCadApp| {
+            ctx.run(c19b_raw_input_tall(), |ctx| {
+                crate::ui::status_bar::draw_status_bar(
+                    ctx,
+                    &app.ctrl,
+                    &mut app.panels,
+                    app.pending_cmd.as_ref(),
+                    app.awaiting_sketch_plane,
+                    app.worker.active_label(),
+                    app.tool,
+                    &app.selection,
+                    app.selected_plane,
+                    None,
+                    app.cursor_world_pos,
+                    &app.bvh,
+                    &app.status_toast,
+                    app.gpu_backend_name.as_str(),
+                    0,
+                );
+                let _ = crate::ui::feature_manager::draw_feature_manager(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.tree_state,
+                    &mut true,
+                    app.selection.body_selected,
+                    &app.selection.selected_faces,
+                );
+                let _ = crate::ui::dialogs::draw_dialogs(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.camera,
+                    &mut app.new_view_name,
+                    app.tool,
+                    &mut app.measure_picks,
+                    &mut app.show_mass_modal,
+                    &mut app.mass_dialog_state,
+                    &mut false,
+                    &mut false,
+                    None,
+                    crate::ui::dialogs::FeatureWorksDialogStatus::default(),
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                    &mut false,
+                );
+            })
+        };
+        let _ = run_chrome(&mut app);
+        let occt_before_idle = hainbuch_kernel::occt_mutex_profile().acquisitions;
+        let out_chrome = run_chrome(&mut app);
+        let occt_after_idle = hainbuch_kernel::occt_mutex_profile().acquisitions;
+        assert_eq!(
+            occt_after_idle - occt_before_idle,
+            0,
+            "Idle Desktop chrome frames with drifted linked STEP MUST acquire 0 OCCT mutex locks!"
+        );
+        let chrome_texts = c18_all_texts(&out_chrome);
+        assert!(
+            c19b4_has_text_with_color(&out_chrome, "DRIFT: Verknuepfte", HAINBUCH_RED),
+            "StatusBar/FeatureManager/MassModal must render RED drift banner: {chrome_texts:?}"
+        );
+        assert!(
+            chrome_texts
+                .iter()
+                .any(|t| t.contains("Verknüpfte Quelle bestätigen / aktualisieren")),
+            "FeatureManager must render explicit refresh button: {chrome_texts:?}"
+        );
+        assert!(
+            !chrome_texts
+                .iter()
+                .any(|t| t.contains("0.559") || t.contains("1.625")),
+            "Drifted chrome UI must NEVER display stale Alu or unconfirmed Steel mass: {chrome_texts:?}"
+        );
+        app.show_mass_modal = false;
+
+        // Metrology Balancing & Campbell -> RED drift banner + NOT_VERIFIED
+        app.center_mode = CenterMode::Metrology;
+        app.workspaces.metrology.active_tab = MetrologySubTab::BalancingAndInertia;
+        let out_met = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert!(c19b4_has_text_with_color(
+            &out_met,
+            "DRIFT: Verknuepfte CAD-Quelle geaendert",
+            HAINBUCH_RED
+        ));
+        assert_eq!(
+            c19b_text_color_matching(&out_met, "NOT_VERIFIED — ISO 1940-1 Wuchtguete gesperrt"),
+            Some(HAINBUCH_RED)
+        );
+        app.workspaces.metrology.active_tab = MetrologySubTab::RotordynamicsAndCmm;
+        let out_cb = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        assert_eq!(
+            c19b_text_color_matching(&out_cb, "NOT_VERIFIED — Campbell-Rotordynamik gesperrt"),
+            Some(HAINBUCH_RED)
+        );
+
+        // FEM panel -> RED drift + MATERIAL_UNASSIGNED_UNKNOWN + refresh button
+        app.center_mode = CenterMode::Fem;
+        let out_fem_drift = ctx.run(c19b_raw_input_tall(), |ctx| app.show_fem_panel(ctx));
+        assert!(c19b4_has_text_with_color(
+            &out_fem_drift,
+            "DRIFT: Verknuepfte CAD-Quelle geaendert",
+            HAINBUCH_RED
+        ));
+
+        // Optimize / Evidence panel -> RED MATERIAL_UNASSIGNED_UNKNOWN (never green!)
+        app.center_mode = CenterMode::Optimize;
+        let out_opt_drift = ctx.run(c19b_raw_input_tall(), |ctx| app.show_optimize_panel(ctx));
+        assert!(
+            c19b4_has_text_with_color(&out_opt_drift, "MATERIAL_UNASSIGNED_UNKNOWN", HAINBUCH_RED),
+            "Optimize Evidence panel must surface RED MATERIAL_UNASSIGNED_UNKNOWN: {:?}",
+            c18_all_texts(&out_opt_drift)
+        );
+
+        // 2d. Drawing workspace on drifted linked STEP:
+        //     - Manufacturing approval MUST fail closed!
+        //     - Draft SVG/PDF/DXF title blocks & 2D sheet canvas MUST print "UNBEKANNT / N/A",
+        //       NEVER literal "0.0 g" and NEVER stale "559.1 g"!
+        let drift_live_id = app.live_drawing_identity().expect("drift drawing id");
+        assert!(!drift_live_id.is_material_verified());
+        assert!(drift_live_id.linked_source_drift_detected);
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .approve_for_manufacturing_with_identity(
+                "QA-Ingenieur",
+                "2026-12-29",
+                "Darf nicht durchgehen",
+                DrawingApprovalChecklist {
+                    dimensions_verified: true,
+                    tolerances_verified: true,
+                    material_verified: true,
+                },
+                &drift_live_id,
+            )
+            .is_err());
+        let drift_svg = tmp.join("drifted_draft.svg");
+        let drift_pdf = tmp.join("drifted_draft.pdf");
+        let drift_dxf = tmp.join("drifted_draft.dxf");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Svg,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &drift_svg,
+        )
+        .expect("honest geometry-only drifted SVG draft allowed");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Pdf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &drift_pdf,
+        )
+        .expect("honest geometry-only drifted PDF draft allowed");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Dxf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &drift_dxf,
+        )
+        .expect("honest geometry-only drifted DXF draft allowed");
+        for (lbl, p) in [
+            ("SVG", &drift_svg),
+            ("PDF", &drift_pdf),
+            ("DXF", &drift_dxf),
+        ] {
+            let txt = String::from_utf8_lossy(&std::fs::read(p).expect("read drifted drawing"))
+                .into_owned();
+            assert!(
+                txt.contains("UNBEKANNT / N/A"),
+                "Drifted linked STEP {lbl} title block must label mass 'UNBEKANNT / N/A'"
+            );
+            assert!(
+                !txt.contains("0.0 g") && !txt.contains("559.1 g"),
+                "Drifted linked STEP {lbl} title block must NEVER print literal '0.0 g' or stale '559.1 g'!"
+            );
+        }
+        app.center_mode = CenterMode::Drawing;
+        let out_drw_drift = c19b2_run_frame(&ctx, &mut app, c19b_raw_input_tall(), false);
+        let drw_drift_texts = c18_all_texts(&out_drw_drift);
+        assert!(
+            c19b4_has_text_with_color(&out_drw_drift, "Masse: UNBEKANNT / N/A", HAINBUCH_RED),
+            "2D Drawing sheet canvas title block must render RED 'Masse: UNBEKANNT / N/A': {drw_drift_texts:?}"
+        );
+        assert!(
+            !drw_drift_texts
+                .iter()
+                .any(|t| t.contains("0.0 g") || t.contains("559.1 g")),
+            "2D Drawing canvas must NEVER render '0.0 g' or stale '559.1 g' on drifted STEP: {drw_drift_texts:?}"
+        );
+
+        // 3. Click explicit manual refresh button ("Verknüpfte Quelle bestätigen / aktualisieren")!
+        let undo_before_refresh = app.ctrl.undo_labels.len();
+        let _ = c19b2_click_text(
+            &ctx,
+            &mut app,
+            "Verknüpfte Quelle bestätigen / aktualisieren",
+            0,
+            false,
+        );
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ImportedStepSemanticVerified
+        );
+        assert_eq!(app.ctrl.doc.material, MaterialKind::AlloySteel42CrMo4);
+        assert!(!app.ctrl.is_linked_source_drifted());
+        let steel_mass_kg = app
+            .ctrl
+            .verified_mass_kg()
+            .expect("verified refreshed Steel mass");
+        assert!(
+            (steel_mass_kg - 1.6255).abs() < 0.02,
+            "refreshed Steel mass expected ~1.6255 kg, got {steel_mass_kg:.4} kg"
+        );
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before_refresh + 1,
+            "explicit linked-source refresh must push exactly 1 atomic Undo step"
+        );
+        assert!(
+            app.workspaces.drawing.engineering_verify_report.is_none(),
+            "explicit refresh must invalidate stale verification report"
+        );
+        let rep_steel_fail = app.run_desktop_engineering_verification_with_spec(&EngineeringSpec {
+            max_mass_kg: Some(1.0),
+            verify_pmi_gdt: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            rep_steel_fail.overall_verdict,
+            OverallEngineeringVerdict::Fail
+        );
+
+        // Undo returns cleanly to drifted UnassignedUnknown; Redo restores verified Steel!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(app.ctrl.is_linked_source_drifted());
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ImportedStepSemanticVerified
+        );
+        assert_eq!(app.ctrl.doc.material, MaterialKind::AlloySteel42CrMo4);
+        assert!((app.ctrl.verified_mass_kg().expect("redone steel") - 1.6255).abs() < 0.02);
+
+        // 4. Changed-geometry Steel swap (`sample_flange`) -> geometry updates while staying
+        //    NOT_VERIFIED until explicit refresh; then plain STEP -> refresh without override FAILS
+        //    CLOSED (0 Undo push), plain STEP drawings print "UNBEKANNT / N/A" (zero "0.0 g"),
+        //    and explicit manual material assignment binds via assign_material_explicit_with_build!
+        std::fs::copy(&flange_steel_step, &linked_step).expect("swap with changed-geom Steel");
+        let _ = app.ctrl.reconcile_linked_sources_live();
+        assert!(app.ctrl.is_linked_source_drifted());
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(
+            (app.ctrl.mass_props.volume_mm3 - 208_317.35).abs() < 15.0,
+            "rebuilt geometry must reflect swapped flange (~208317 mm³), got {:.2}",
+            app.ctrl.mass_props.volume_mm3
+        );
+        assert_eq!(app.ctrl.mass_grams, 0.0);
+        app.confirm_linked_source_refresh_manual(None)
+            .expect("explicit refresh adopts changed-geom Steel");
+        assert_eq!(app.ctrl.doc.material, MaterialKind::AlloySteel42CrMo4);
+        assert!((app.ctrl.verified_mass_kg().expect("flange steel mass") - 1.6353).abs() < 0.02);
+
+        // Swap with plain STEP (no material) -> refresh with override=None MUST fail closed (0 Undo push)!
+        std::fs::copy(&plain_step, &linked_step).expect("swap with plain STEP");
+        let _ = app.ctrl.reconcile_linked_sources_live();
+        let undo_before_plain_err = app.ctrl.undo_labels.len();
+        assert!(
+            app.confirm_linked_source_refresh_manual(None).is_err(),
+            "plain STEP refresh without explicit material override MUST fail closed!"
+        );
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before_plain_err,
+            "failed plain STEP refresh must push 0 Undo steps"
+        );
+        let plain_svg = tmp.join("plain_step.svg");
+        let plain_pdf = tmp.join("plain_step.pdf");
+        let plain_dxf = tmp.join("plain_step.dxf");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Svg,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &plain_svg,
+        )
+        .expect("plain STEP SVG draft");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Pdf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &plain_pdf,
+        )
+        .expect("plain STEP PDF draft");
+        app.export_drawing_to_path(
+            DrawingExportFormat::Dxf,
+            DrawingExportPolicy::CurrentOnly,
+            true,
+            &plain_dxf,
+        )
+        .expect("plain STEP DXF draft");
+        for (lbl, p) in [
+            ("SVG", &plain_svg),
+            ("PDF", &plain_pdf),
+            ("DXF", &plain_dxf),
+        ] {
+            let txt = String::from_utf8_lossy(&std::fs::read(p).expect("read plain drawing"))
+                .into_owned();
+            assert!(
+                txt.contains("UNBEKANNT / N/A") && !txt.contains("0.0 g"),
+                "Plain STEP {lbl} must print 'UNBEKANNT / N/A' and zero '0.0 g'"
+            );
+        }
+        // Manual explicit assignment binds live SHA + geometry via assign_material_explicit_with_build!
+        assert!(app.assign_material_explicit_manual(
+            MaterialKind::Aluminum6061,
+            "Werkstoff: Aluminium 6061",
+            true
+        ));
+        assert_eq!(
+            app.ctrl.doc.material_status,
+            MaterialAssignmentStatus::ExplicitUserAssigned
+        );
+        assert!(!app.ctrl.is_linked_source_drifted());
+        let plain_prov = app.ctrl.doc.material_provenance_effective();
+        assert!(plain_prov.linked_source_sha256.is_some());
+        assert!(plain_prov.linked_expected_volume_mm3.is_some());
+        assert!((app.ctrl.verified_mass_kg().expect("explicit Alu mass") - 0.5591).abs() < 0.01);
+
+        // 5. Package E3 Desktop Evidence Parity:
+        //    - Large-deformation linear FEM (-1e9 N) attached to Evidence Graph -> RED
+        //      FEM_PHYSICAL_VALIDITY_FAILED (never green, release_allowed=false)!
+        //    - Single-mesh Modal -> MODAL_CONVERGENCE_UNVERIFIED (AMBER/RED, never green)!
+        let mut e3_app =
+            HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let cfg_extreme = FemConfig {
+            grid_resolution: 4,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -1_000_000_000.0, 0.0],
+            material: e3_app.ctrl.doc.material,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let snap = e3_app.ctrl.capture_fem_snapshot().expect("e3 fem snap");
+        let res_ext = run_fem_analysis_on_snapshot(
+            &snap,
+            &cfg_extreme,
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("extreme static fem");
+        e3_app.workspaces.fem.fem_cfg = cfg_extreme.clone();
+        e3_app.fem_job_generation = 1;
+        let (_, id_ext) = e3_app.live_fem_identity().expect("live id extreme");
+        assert!(e3_app.deliver_fem_analysis_result(
+            1,
+            Some(id_ext),
+            cfg_extreme.clone(),
+            res_ext.clone()
+        ));
+        let build_e3 = e3_app.build_live_rebuild_output();
+        let mut eg_e3 = EngineeringEvidenceGraph::build(
+            &e3_app.ctrl.doc,
+            &build_e3,
+            &EngineeringScenario::default(),
+        );
+        eg_e3
+            .attach_fem_evidence(&e3_app.ctrl.doc, &build_e3, &res_ext, &cfg_extreme, 1.5)
+            .expect("attach large-deform fem");
+        assert!(!eg_e3.release_allowed);
+        let fem_node_e3 = eg_e3.nodes.get(NODE_STRUCTURAL_FEM).expect("fem node");
+        assert_eq!(fem_node_e3.verdict, VerificationVerdict::Fail);
+        let dec_e3 = eg_e3.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_e3.release_allowed);
+        assert!(dec_e3
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "FEM_PHYSICAL_VALIDITY_FAILED"));
+        let ev_id_e3 = e3_app.workspaces.optimize.compute_live_evidence_identity(
+            &e3_app.ctrl,
+            res_ext
+                .integrity
+                .as_ref()
+                .map(|c| c.certificate_sha256.as_str()),
+        );
+        e3_app.workspaces.optimize.install_evidence_graph(
+            eg_e3,
+            dec_e3,
+            ev_id_e3,
+            "E3 large deformation check",
+        );
+
+        let modal_res = run_modal_analysis_on_snapshot(
+            &snap,
+            &ModalFemConfig::from_fem_config(
+                FemConfig {
+                    grid_resolution: 4,
+                    fixed_side: BoundarySide::BottomY,
+                    load_side: BoundarySide::TopY,
+                    force_n: [0.0, -1000.0, 0.0],
+                    material: e3_app.ctrl.doc.material,
+                    mesher: FemMesherKind::VoxelHex8,
+                    ..Default::default()
+                },
+                4,
+            ),
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("e3 single-mesh modal");
+        e3_app
+            .workspaces
+            .fem
+            .apply_modal_result_for_revision(modal_res, Some(e3_app.ctrl.mesh_revision));
+
+        e3_app.center_mode = CenterMode::Fem;
+        let out_e3_fem = ctx.run(c19b_raw_input_tall(), |ctx| e3_app.show_fem_panel(ctx));
+        assert!(
+            c19b4_has_text_with_color(&out_e3_fem, "FEM_PHYSICAL_VALIDITY_FAILED", HAINBUCH_RED),
+            "FEM panel must surface RED FEM_PHYSICAL_VALIDITY_FAILED: {:?}",
+            c18_all_texts(&out_e3_fem)
+        );
+        assert_eq!(
+            c19b_text_color_matching(&out_e3_fem, "MODAL_CONVERGENCE_UNVERIFIED"),
+            Some(CAD_AMBER),
+            "FEM Modal panel must surface AMBER MODAL_CONVERGENCE_UNVERIFIED (never green!)"
+        );
+        assert_ne!(
+            c19b_text_color_matching(&out_e3_fem, "Evidence Graph ("),
+            Some(CAD_GREEN)
+        );
+
+        e3_app.center_mode = CenterMode::Optimize;
+        let out_e3_opt = ctx.run(c19b_raw_input_tall(), |ctx| e3_app.show_optimize_panel(ctx));
+        assert!(
+            c19b4_has_text_with_color(&out_e3_opt, "FEM_PHYSICAL_VALIDITY_FAILED", HAINBUCH_RED),
+            "Optimize Evidence panel must surface RED FEM_PHYSICAL_VALIDITY_FAILED: {:?}",
+            c18_all_texts(&out_e3_opt)
+        );
+
+        eprintln!(
+            "[c19c-t2] alu={alu_mass_kg:.4}kg(559.1g) | swap_steel=DRIFT(RED,0_idle_occt,reopened_clean,UNBEKANNT_NA,approval_blocked) | click_refresh={steel_mass_kg:.4}kg(1_undo/redo) | changed_geom=208317mm3 | plain_refresh=Err+explicit_bind | e3=FEM_PHYSICAL_VALIDITY_FAILED(RED)+MODAL_CONVERGENCE_UNVERIFIED(AMBER)"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

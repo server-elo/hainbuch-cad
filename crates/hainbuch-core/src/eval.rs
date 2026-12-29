@@ -4867,6 +4867,38 @@ impl EvalState {
                         .get(&feat.id)
                         .is_some_and(|v| !v.is_empty());
                     let target_ids = if has_tnp || !face_signatures.is_empty() {
+                        if !has_tnp
+                            && !face_ids.is_empty()
+                            && face_signatures.len() != face_ids.len()
+                        {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!(
+                                    "Unvollstaendige Flaechen-Signaturen ({}/{}) fuer Flaeche loeschen (fail-closed)",
+                                    face_signatures.len(),
+                                    face_ids.len()
+                                ),
+                            ));
+                            return;
+                        }
+                        if has_tnp && !face_ids.is_empty() {
+                            let tnp_len = self
+                                .tnp_face_refs
+                                .get(&feat.id)
+                                .map_or(0, std::vec::Vec::len);
+                            if tnp_len != face_ids.len() {
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    format!(
+                                        "Unvollstaendige TNP-Flaechenreferenzen ({tnp_len}/{}) fuer Flaeche loeschen (fail-closed)",
+                                        face_ids.len()
+                                    ),
+                                ));
+                                return;
+                            }
+                        }
                         let res =
                             self.resolve_faces_for_feature(feat.id, face_ids, face_signatures);
                         if let Some(&idx) = res.ambiguous.first() {

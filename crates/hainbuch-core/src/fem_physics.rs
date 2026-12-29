@@ -1585,24 +1585,93 @@ impl ThermoMechanicalResult {
                 self.relative_residual
             ));
         }
-        if self
-            .displacements_mm
-            .iter()
-            .any(|u| u.iter().any(|c| !c.is_finite()))
+        let mut live_max_disp = 0.0_f64;
+        let mut disp_finite = true;
+        for u in &self.displacements_mm {
+            if u.iter().any(|c| !c.is_finite()) {
+                errs.push("Nicht-endliche thermo-mechanische Verschiebungskomponente.".into());
+                disp_finite = false;
+                break;
+            }
+            let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            live_max_disp = live_max_disp.max(mag);
+        }
+        if disp_finite
+            && self.max_displacement_mm.is_finite()
+            && (self.max_displacement_mm - live_max_disp).abs() > 1e-6 * live_max_disp.max(1.0)
         {
-            errs.push("Nicht-endliche thermo-mechanische Verschiebungskomponente.".into());
+            errs.push(format!(
+                "max_displacement_mm ({:.6}) stimmt nicht mit displacements_mm-Maximum ({:.6}) ueberein.",
+                self.max_displacement_mm, live_max_disp
+            ));
         }
         if self.element_stress_voigt_mpa.len() != self.element_von_mises_mpa.len()
             || self.element_von_mises_mpa.is_empty()
         {
             errs.push("Inkonsistente oder leere Element-Spannungsfelder.".into());
         }
-        if self
-            .element_von_mises_mpa
-            .iter()
-            .any(|s| !s.is_finite() || *s < 0.0)
+        if !self.thermal.element_flux_w_m2.is_empty()
+            && self.thermal.element_flux_w_m2.len() != self.element_von_mises_mpa.len()
         {
-            errs.push("Nicht-endliche oder negative Element-Von-Mises-Spannung.".into());
+            errs.push(format!(
+                "Elementanzahl im thermischen Flussfeld ({}) weicht von mechanischem Spannungsfeld ({}) ab.",
+                self.thermal.element_flux_w_m2.len(),
+                self.element_von_mises_mpa.len()
+            ));
+        }
+        let mut live_max_vm = 0.0_f64;
+        let mut vm_all_valid = true;
+        for &vm in &self.element_von_mises_mpa {
+            if !vm.is_finite() || vm < 0.0 {
+                errs.push("Nicht-endliche oder negative Element-Von-Mises-Spannung.".into());
+                vm_all_valid = false;
+                break;
+            }
+            live_max_vm = live_max_vm.max(vm);
+        }
+        let mut voigt_all_finite = true;
+        let mut voigt_mismatch = false;
+        for (idx, sig) in self.element_stress_voigt_mpa.iter().enumerate() {
+            if sig.iter().any(|c| !c.is_finite()) {
+                errs.push(format!(
+                    "Nicht-endliche Voigt-Spannungskomponente in Element #{idx}."
+                ));
+                voigt_all_finite = false;
+                break;
+            }
+            if let Some(&vm) = self.element_von_mises_mpa.get(idx) {
+                if vm.is_finite() && vm >= 0.0 {
+                    let d01 = sig[0] - sig[1];
+                    let d12 = sig[1] - sig[2];
+                    let d20 = sig[2] - sig[0];
+                    let expected_vm = (0.5
+                        * (d01 * d01
+                            + d12 * d12
+                            + d20 * d20
+                            + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
+                        .sqrt();
+                    if !expected_vm.is_finite()
+                        || (expected_vm - vm).abs() > 1e-4 * expected_vm.max(vm).max(1.0)
+                    {
+                        errs.push(format!(
+                            "Element #{idx} Voigt-Von-Mises-Spannung ({expected_vm:.6} MPa) weicht von element_von_mises_mpa ({vm:.6} MPa) ab."
+                        ));
+                        voigt_mismatch = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if voigt_all_finite
+            && !voigt_mismatch
+            && vm_all_valid
+            && self.max_von_mises_mpa.is_finite()
+            && (self.max_von_mises_mpa - live_max_vm).abs() > 1e-6 * live_max_vm.max(1.0)
+        {
+            errs.push(format!(
+                "max_von_mises_mpa ({:.6}) stimmt nicht mit element_von_mises_mpa-Maximum ({:.6}) ueberein.",
+                self.max_von_mises_mpa, live_max_vm
+            ));
         }
         if let Some(ref q) = self.quality {
             if q.inverted_elements > 0

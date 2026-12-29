@@ -1178,6 +1178,7 @@ fn capture_fem_model_binding_from_parts_with_provenance(
     tnp_registry: &crate::tnp::TnpRegistry,
     explicit_provenance: Option<&hainbuch_kernel::TessellationProvenance>,
 ) -> Result<FemModelBindingContext, String> {
+    ensure_verified_document_material(doc, "FEM-Modellbindung")?;
     if geometry_stale {
         return Err(
             "Parametrische Geometrie ist veraltet (geometry_stale=true) — keine gueltige FEM-Modellbindung moeglich."
@@ -1239,6 +1240,15 @@ fn ensure_verified_document_material(
     if !doc.has_verified_material() {
         return Err(format!(
             "{analysis_kind} abgelehnt (fail-closed): PartDocument.material_status ist UnassignedUnknown — kein verifizierter Werkstoff vorhanden (bitte Werkstoff explizit zuweisen; kein stillschweigender Stahl-Fallback)."
+        ));
+    }
+    let link_audit = doc.audit_linked_cad_sources(None);
+    if !link_audit.effective_material_verified {
+        let reason = link_audit.drift_reason.unwrap_or_else(|| {
+            "Verknuepfte externe CAD-Quelle weicht von der Werkstoffprovenienz ab.".into()
+        });
+        return Err(format!(
+            "{analysis_kind} abgelehnt (fail-closed): Verknuepfte externe CAD-Werkstoffprovenienz ungueltig/veraltet — {reason} (explizite Neukonfirmation/Werkstoffzuweisung erforderlich)."
         ));
     }
     Ok(())
@@ -1357,6 +1367,7 @@ impl FemSolveSnapshot {
         mass_props: MassProperties,
         tnp_registry: crate::tnp::TnpRegistry,
     ) -> Result<Self, String> {
+        ensure_verified_document_material(doc, "FEM-Snapshot")?;
         provenance.verify_against(solid, &mesh)?;
         let binding = capture_fem_model_binding_from_parts_with_provenance(
             doc,
@@ -1401,6 +1412,7 @@ impl FemSolveSnapshot {
         angular_deflection: f64,
         tnp_registry: crate::tnp::TnpRegistry,
     ) -> Result<Self, String> {
+        ensure_verified_document_material(doc, "FEM-Snapshot")?;
         let auth = solid
             .tessellate_authoritative(linear_deflection, angular_deflection)
             .map_err(|e| format!("Autoritative B-Rep-Tessellierung fehlgeschlagen: {e}"))?;
@@ -2216,6 +2228,7 @@ impl MultiBodyContactSnapshot {
         anchor_world_transform_4x4: [[f64; 4]; 4],
         mates: &[ContactBodyInput<'_>],
     ) -> Result<Self, String> {
+        ensure_verified_document_material(doc, "MultiBody-Contact-Snapshot")?;
         if mates.is_empty() {
             return Err(
                 "MultiBodyContactSnapshot::capture_for_document_and_mates erfordert mindestens 1 Gegenkoerper."
@@ -2267,6 +2280,19 @@ impl MultiBodyContactSnapshot {
                     .into(),
             );
         }
+        if !assembly_out.material_warnings.is_empty() {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Baugruppe enthaelt Komponenten ohne verifizierten Werkstoff ({}).",
+                assembly_out.material_warnings.join(" | ")
+            ));
+        }
+        if materials.len() != assembly_out.component_parts.len() {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Anzahl uebergebener Werkstoffe ({}) stimmt nicht mit Anzahl Baugruppen-Koerper ({}) ueberein — kein stillschweigender Stahl-Fallback zulaessig.",
+                materials.len(),
+                assembly_out.component_parts.len()
+            ));
+        }
         let mut entries = Vec::with_capacity(assembly_out.component_parts.len());
         for (idx, part) in assembly_out.component_parts.iter().enumerate() {
             let mp = part.solid.mass_properties();
@@ -2279,10 +2305,12 @@ impl MultiBodyContactSnapshot {
                         part.name
                     )
                 })?;
-            let mat = materials
-                .get(idx)
-                .copied()
-                .unwrap_or(MaterialKind::AlloySteel42CrMo4);
+            let Some(&mat) = materials.get(idx) else {
+                return Err(format!(
+                    "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Werkstoff fuer Komponente '{}' (Index {idx}) fehlt.",
+                    part.name
+                ));
+            };
             entries.push(Self::capture_single_body(&ContactBodyInput {
                 name: &part.name,
                 solid: &part.solid,
@@ -3014,6 +3042,105 @@ pub fn compute_modal_result_payload_sha256(res: &ModalAnalysisResult) -> Result<
     } else {
         buf.push(0);
     }
+    buf.push(u8::from(res.numerical_eigen_converged));
+    buf.push(u8::from(res.release_bindable));
+    let verdict_json = serde_json::to_vec(&res.overall_verdict)
+        .map_err(|e| format!("Modal-OverallVerdict-Serialisierung fehlgeschlagen: {e}"))?;
+    push_len_prefixed_bytes(&mut buf, &verdict_json);
+    let conv = &res.convergence;
+    let conv_status_json = serde_json::to_vec(&conv.status)
+        .map_err(|e| format!("Modal-ConvergenceStatus-Serialisierung fehlgeschlagen: {e}"))?;
+    push_len_prefixed_bytes(&mut buf, &conv_status_json);
+    buf.push(u8::from(conv.converged));
+    buf.extend_from_slice(&(conv.mesh_levels_evaluated as u64).to_le_bytes());
+    match conv.coarse_num_elements {
+        Some(n) => {
+            buf.push(1);
+            buf.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    match conv.fine_num_elements {
+        Some(n) => {
+            buf.push(1);
+            buf.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    match conv.max_frequency_change_pct {
+        Some(v) => {
+            buf.push(1);
+            push_f64_canonical(&mut buf, v, "modal.convergence.max_frequency_change_pct")?;
+        }
+        None => buf.push(0),
+    }
+    match conv.min_mode_shape_correlation_mac {
+        Some(v) => {
+            buf.push(1);
+            push_f64_canonical(
+                &mut buf,
+                v,
+                "modal.convergence.min_mode_shape_correlation_mac",
+            )?;
+        }
+        None => buf.push(0),
+    }
+    push_f64_canonical(
+        &mut buf,
+        conv.max_allowed_frequency_change_pct,
+        "modal.convergence.max_allowed_frequency_change_pct",
+    )?;
+    push_f64_canonical(
+        &mut buf,
+        conv.min_required_mac,
+        "modal.convergence.min_required_mac",
+    )?;
+    buf.extend_from_slice(&(conv.tracked_modes.len() as u64).to_le_bytes());
+    for tm in &conv.tracked_modes {
+        buf.extend_from_slice(&(tm.fine_mode_index as u64).to_le_bytes());
+        buf.extend_from_slice(&(tm.matched_coarse_mode_index as u64).to_le_bytes());
+        push_f64_canonical(
+            &mut buf,
+            tm.coarse_frequency_hz,
+            "modal.convergence.tracked.coarse_hz",
+        )?;
+        push_f64_canonical(
+            &mut buf,
+            tm.fine_frequency_hz,
+            "modal.convergence.tracked.fine_hz",
+        )?;
+        push_f64_canonical(
+            &mut buf,
+            tm.relative_frequency_change_pct,
+            "modal.convergence.tracked.rel_df_pct",
+        )?;
+        push_f64_canonical(
+            &mut buf,
+            tm.mode_shape_correlation_mac,
+            "modal.convergence.tracked.mac",
+        )?;
+        buf.push(u8::from(tm.frequency_within_tolerance));
+        buf.push(u8::from(tm.mode_shape_matched));
+    }
+    match conv.analytical_reference_hz {
+        Some(v) => {
+            buf.push(1);
+            push_f64_canonical(&mut buf, v, "modal.convergence.analytical_reference_hz")?;
+        }
+        None => buf.push(0),
+    }
+    match conv.analytical_relative_error_pct {
+        Some(v) => {
+            buf.push(1);
+            push_f64_canonical(
+                &mut buf,
+                v,
+                "modal.convergence.analytical_relative_error_pct",
+            )?;
+        }
+        None => buf.push(0),
+    }
+    push_len_prefixed_bytes(&mut buf, conv.summary.as_bytes());
     Ok(crate::drawing::sha256_hex(&buf))
 }
 
@@ -3694,12 +3821,7 @@ pub fn compute_nlgeom_result_payload_sha256(
     buf.extend_from_slice(&(res.total_newton_iterations as u64).to_le_bytes());
     push_f64_canonical(&mut buf, res.max_displacement_mm, "nlgeom.max_u")?;
     push_f64_canonical(&mut buf, res.linear_max_displacement_mm, "nlgeom.lin_max_u")?;
-    if res.geometric_stiffening_ratio.is_nan() {
-        buf.push(0);
-    } else {
-        buf.push(1);
-        push_f64_canonical(&mut buf, res.geometric_stiffening_ratio, "nlgeom.stiff")?;
-    }
+    push_f64_canonical(&mut buf, res.geometric_stiffening_ratio, "nlgeom.stiff")?;
     push_f64_canonical(&mut buf, res.max_cauchy_von_mises_mpa, "nlgeom.max_vm")?;
     push_f64_canonical(&mut buf, res.equilibrium_error_rel, "nlgeom.eq_err")?;
     push_f64_canonical(&mut buf, res.strain_energy_mj, "nlgeom.strain_e")?;
@@ -4694,6 +4816,16 @@ impl FemResult {
                 self.vertex_displacements.len()
             ));
         }
+        if self.status == FemStatus::Valid
+            && (self.vertex_von_mises_mpa.is_empty() || self.vertex_displacements.is_empty())
+        {
+            return Err(format!(
+                "Leere Knotenergebnisfelder bei FemStatus::Valid (vertex_von_mises_mpa={}, vertex_displacements={}, num_nodes={}).",
+                self.vertex_von_mises_mpa.len(),
+                self.vertex_displacements.len(),
+                self.num_nodes
+            ));
+        }
         let mut bytes = Vec::with_capacity(
             32 + self.vertex_von_mises_mpa.len() * 4 + self.vertex_displacements.len() * 12,
         );
@@ -5184,6 +5316,46 @@ impl FemResult {
         if !self.converged {
             errors.push("Linearer FEM-Solver ist nicht konvergiert.".into());
         }
+        if status_valid {
+            if self.num_elements == 0 || self.num_nodes == 0 || self.num_dofs == 0 {
+                errors.push(format!(
+                    "Ungueltiges/leeres FEM-Volumennetz bei FemStatus::Valid (num_elements={}, num_nodes={}, num_dofs={}).",
+                    self.num_elements, self.num_nodes, self.num_dofs
+                ));
+            }
+            if self.vertex_von_mises_mpa.is_empty() || self.vertex_displacements.is_empty() {
+                errors.push(format!(
+                    "Leere Knotenergebnisfelder bei FemStatus::Valid (vertex_von_mises_mpa={}, vertex_displacements={}).",
+                    self.vertex_von_mises_mpa.len(),
+                    self.vertex_displacements.len()
+                ));
+            } else if self.vertex_von_mises_mpa.len() != self.vertex_displacements.len() {
+                errors.push(format!(
+                    "Inkonsistente Knotenergebnisfeldlaengen (vertex_von_mises_mpa={} vs vertex_displacements={}).",
+                    self.vertex_von_mises_mpa.len(),
+                    self.vertex_displacements.len()
+                ));
+            }
+            if self
+                .vertex_von_mises_mpa
+                .iter()
+                .any(|vm| !vm.is_finite() || *vm < 0.0)
+            {
+                errors.push(
+                    "Nicht-endliche oder negative Von-Mises-Knotenspannung in vertex_von_mises_mpa."
+                        .into(),
+                );
+            }
+            if self
+                .vertex_displacements
+                .iter()
+                .any(|d| d.iter().any(|c| !c.is_finite()))
+            {
+                errors.push(
+                    "Nicht-endliche Knotenverschiebungskomponente in vertex_displacements.".into(),
+                );
+            }
+        }
         let force_equilibrium_ok = self.equilibrium_error_rel.is_finite()
             && self.equilibrium_error_rel >= 0.0
             && self.equilibrium_error_rel <= 0.05;
@@ -5322,6 +5494,18 @@ impl FemResult {
             if !errs.contains(&msg) {
                 errs.push(msg);
             }
+        }
+        if self.status == FemStatus::Valid
+            && (self.vertex_von_mises_mpa.is_empty()
+                || self.vertex_von_mises_mpa.len() != expected_mesh.positions.len()
+                || self.vertex_displacements.len() != expected_mesh.positions.len())
+        {
+            errs.push(format!(
+                "Knotenergebnisfeldlaenge stimmt nicht mit RenderMesh ueberein (vertex_von_mises_mpa={}, vertex_displacements={}, expected_mesh.positions={}).",
+                self.vertex_von_mises_mpa.len(),
+                self.vertex_displacements.len(),
+                expected_mesh.positions.len()
+            ));
         }
         if errs.is_empty() {
             Ok(())
@@ -6008,6 +6192,12 @@ impl ModalAnalysisResult {
                 self.status
             ));
         }
+        if !self.numerical_eigen_converged {
+            errs.push(
+                "Numerische Subspace-Eigenwertiteration ist nicht konvergiert (numerical_eigen_converged=false)."
+                    .into(),
+            );
+        }
         if self.num_elements == 0 || self.num_nodes == 0 {
             errs.push(format!(
                 "Ungueltiges Modalnetz (num_elements={}, num_nodes={}).",
@@ -6103,6 +6293,110 @@ impl ModalAnalysisResult {
                 }
             }
         }
+        let conv = &self.convergence;
+        if !conv.max_allowed_frequency_change_pct.is_finite()
+            || conv.max_allowed_frequency_change_pct <= 0.0
+            || !conv.min_required_mac.is_finite()
+            || conv.min_required_mac < 0.0
+            || conv.min_required_mac > 1.0
+        {
+            errs.push(format!(
+                "Ungueltige Modal-Konvergenztoleranzen (max_df_pct={}, min_mac={}).",
+                conv.max_allowed_frequency_change_pct, conv.min_required_mac
+            ));
+        }
+        if let Some(df) = conv.max_frequency_change_pct {
+            if !df.is_finite() || df < 0.0 {
+                errs.push(format!(
+                    "Ungueltiger Modal-Frequenzdrift max_frequency_change_pct={df}."
+                ));
+            }
+        }
+        if let Some(mac) = conv.min_mode_shape_correlation_mac {
+            if !mac.is_finite() || mac < 0.0 || mac > 1.0 + 1e-9 {
+                errs.push(format!(
+                    "Ungueltiger Modal-MAC min_mode_shape_correlation_mac={mac}."
+                ));
+            }
+        }
+        if let Some(ref_hz) = conv.analytical_reference_hz {
+            if !ref_hz.is_finite() || ref_hz <= 0.0 {
+                errs.push(format!(
+                    "Ungueltige analytische Referenzfrequenz analytical_reference_hz={ref_hz}."
+                ));
+            }
+        }
+        if let Some(ref_err) = conv.analytical_relative_error_pct {
+            if !ref_err.is_finite() || ref_err < 0.0 {
+                errs.push(format!(
+                    "Ungueltiger analytischer Referenzfehler analytical_relative_error_pct={ref_err}."
+                ));
+            }
+        }
+        for (idx, tm) in conv.tracked_modes.iter().enumerate() {
+            if !tm.coarse_frequency_hz.is_finite()
+                || tm.coarse_frequency_hz <= 0.0
+                || !tm.fine_frequency_hz.is_finite()
+                || tm.fine_frequency_hz <= 0.0
+                || !tm.relative_frequency_change_pct.is_finite()
+                || tm.relative_frequency_change_pct < 0.0
+                || !tm.mode_shape_correlation_mac.is_finite()
+                || tm.mode_shape_correlation_mac < 0.0
+                || tm.mode_shape_correlation_mac > 1.0 + 1e-9
+            {
+                errs.push(format!(
+                    "Modal-Mode-Tracking-Eintrag #{} enthaelt nicht-endliche oder physikalisch ungueltige Werte.",
+                    idx + 1
+                ));
+            }
+        }
+        let multi_mesh_converged_ok =
+            Self::is_convergence_evidence_consistent(conv, self.num_elements);
+        match conv.status {
+            ModalConvergenceStatus::SingleMeshUnverified
+            | ModalConvergenceStatus::MultiMeshUnconverged => {
+                if conv.converged {
+                    errs.push(format!(
+                        "Inkonsistente Modal-Konvergenz: status={:?} darf niemals converged=true setzen.",
+                        conv.status
+                    ));
+                }
+            }
+            ModalConvergenceStatus::MultiMeshConvergedWithModeTracking => {
+                if !multi_mesh_converged_ok {
+                    errs.push(
+                        "Inkonsistente MultiMeshConvergedWithModeTracking-Evidenz (converged=false, zu wenige Netzstufen, fehlende/ungueltige Mode-Tracking-Daten oder ueberschrittene Toleranz)."
+                            .into(),
+                    );
+                }
+            }
+        }
+        let conformal_ok = matches!(
+            self.model_provenance.element_type,
+            ModalElementType::Tet10 | ModalElementType::Tet4
+        );
+        if self.release_bindable
+            && (!self.numerical_eigen_converged
+                || !conformal_ok
+                || !multi_mesh_converged_ok
+                || self.overall_verdict != crate::verify::OverallEngineeringVerdict::Pass)
+        {
+            errs.push(format!(
+                "Inkonsistentes ModalAnalysisResult.release_bindable=true (eigen_conv={}, elem={:?}, conv_status={:?}, overall_verdict={:?}).",
+                self.numerical_eigen_converged,
+                self.model_provenance.element_type,
+                conv.status,
+                self.overall_verdict
+            ));
+        }
+        if self.overall_verdict == crate::verify::OverallEngineeringVerdict::Pass
+            && (!self.numerical_eigen_converged || !conformal_ok || !multi_mesh_converged_ok)
+        {
+            errs.push(format!(
+                "Inkonsistentes ModalAnalysisResult.overall_verdict=Pass ohne konvergierte konforme Multi-Mesh-Evidenz (elem={:?}, conv_status={:?}).",
+                self.model_provenance.element_type, conv.status
+            ));
+        }
         if errs.is_empty() {
             Ok(())
         } else {
@@ -6110,12 +6404,52 @@ impl ModalAnalysisResult {
         }
     }
 
+    fn is_convergence_evidence_consistent(
+        evidence: &ModalConvergenceEvidence,
+        fine_num_elements: usize,
+    ) -> bool {
+        evidence.status == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+            && evidence.converged
+            && evidence.mesh_levels_evaluated >= 2
+            && evidence.coarse_num_elements.is_some_and(|c| c > 0)
+            && evidence.fine_num_elements.is_some_and(|f| {
+                f == fine_num_elements && evidence.coarse_num_elements.is_some_and(|c| f > c)
+            })
+            && evidence.max_allowed_frequency_change_pct.is_finite()
+            && evidence.max_allowed_frequency_change_pct > 0.0
+            && evidence.min_required_mac.is_finite()
+            && evidence.min_required_mac > 0.0
+            && evidence.min_required_mac <= 1.0
+            && evidence.max_frequency_change_pct.is_some_and(|d| {
+                d.is_finite() && d >= 0.0 && d <= evidence.max_allowed_frequency_change_pct
+            })
+            && evidence
+                .min_mode_shape_correlation_mac
+                .is_some_and(|m| m.is_finite() && m >= evidence.min_required_mac && m <= 1.0 + 1e-9)
+            && !evidence.tracked_modes.is_empty()
+            && evidence.tracked_modes.iter().all(|tm| {
+                tm.coarse_frequency_hz.is_finite()
+                    && tm.coarse_frequency_hz > 0.0
+                    && tm.fine_frequency_hz.is_finite()
+                    && tm.fine_frequency_hz > 0.0
+                    && tm.relative_frequency_change_pct.is_finite()
+                    && tm.relative_frequency_change_pct >= 0.0
+                    && tm.mode_shape_correlation_mac.is_finite()
+                    && tm.mode_shape_correlation_mac >= 0.0
+                    && tm.mode_shape_correlation_mac <= 1.0 + 1e-9
+                    && tm.frequency_within_tolerance
+                    && tm.mode_shape_matched
+            })
+    }
+
     /// Attaches multi-mesh convergence evidence to this [`ModalAnalysisResult`], updating
-    /// `release_bindable` and `overall_verdict` strictly fail-closed.
+    /// `release_bindable` and `overall_verdict` strictly fail-closed and re-sealing an intact
+    /// Schema v3 integrity certificate so post-convergence tampering remains detectable.
     ///
     /// A single-mesh solve, a non-conformal `Hex8` voxel solve, an unbound solve (`model_hash == None`),
     /// or an unconverged multi-mesh solve can NEVER become `release_bindable = true`.
-    pub fn apply_convergence_evidence(&mut self, evidence: ModalConvergenceEvidence) {
+    pub fn apply_convergence_evidence(&mut self, mut evidence: ModalConvergenceEvidence) {
+        let had_intact_integrity = self.integrity.is_some() && self.verify_integrity();
         let num_ok = self.status == FemStatus::Valid
             && self.numerical_eigen_converged
             && self.verify_numerical_invariants().is_ok();
@@ -6123,9 +6457,13 @@ impl ModalAnalysisResult {
             self.model_provenance.element_type,
             ModalElementType::Tet10 | ModalElementType::Tet4
         );
-        let mesh_converged = evidence.status
-            == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
-            && evidence.converged;
+        let mesh_converged = Self::is_convergence_evidence_consistent(&evidence, self.num_elements);
+        if evidence.status == ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+            && !mesh_converged
+        {
+            evidence.status = ModalConvergenceStatus::MultiMeshUnconverged;
+            evidence.converged = false;
+        }
         let doc_bound = self
             .integrity
             .as_ref()
@@ -6144,6 +6482,43 @@ impl ModalAnalysisResult {
         } else {
             crate::verify::OverallEngineeringVerdict::NotVerified
         };
+
+        if had_intact_integrity {
+            if let Some(mut cert) = self.integrity.take() {
+                match compute_modal_result_payload_sha256(self).and_then(|payload_sha| {
+                    let cert_sha = compute_multiphysics_certificate_digest_v3(
+                        cert.schema_version,
+                        cert.solver_kind,
+                        cert.release_binding_supported,
+                        cert.release_classification,
+                        &cert.engine_version,
+                        &cert.occt_version,
+                        &cert.mesher_used,
+                        cert.model_hash.as_deref(),
+                        &cert.brep_solid_sha256,
+                        &cert.geometry_mesh_sha256,
+                        &cert.material_fingerprint_sha256,
+                        &cert.tnp_registry_sha256,
+                        &cert.physics_config_sha256,
+                        cert.discrete_volume_mesh_sha256.as_deref(),
+                        cert.discrete_bc_sha256.as_deref(),
+                        &payload_sha,
+                        cert.validation_level,
+                        cert.provenance_trust,
+                    )?;
+                    cert.result_payload_sha256 = payload_sha;
+                    cert.certificate_sha256 = cert_sha;
+                    Ok(cert)
+                }) {
+                    Ok(updated) => self.integrity = Some(updated),
+                    Err(err) => {
+                        self.warnings.push(format!(
+                            "Modal-Integritaets-Neuversiegelung nach Konvergenznachweis abgelehnt: {err}"
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 

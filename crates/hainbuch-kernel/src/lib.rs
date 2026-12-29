@@ -361,6 +361,8 @@ mod ffi {
         cancelled_wait_ns: u64,
         max_wait_ns: u64,
         total_hold_ns: u64,
+        wrong_owner_unlock_rejections: u64,
+        double_unlock_rejections: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -372,6 +374,8 @@ mod ffi {
         cancelled_wait_ns: u64,
         max_wait_ns: u64,
         total_hold_ns: u64,
+        wrong_owner_unlock_rejections: u64,
+        double_unlock_rejections: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -392,6 +396,19 @@ mod ffi {
     struct OcctRetireCapsFfi {
         max_slots: u64,
         max_bytes: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OcctMemoryLedgerFfi {
+        live_handle_count: u64,
+        live_measured_bytes: u64,
+        high_water_live_bytes: u64,
+        retired_count: u64,
+        retired_bytes: u64,
+        measured_estimated_bytes: u64,
+        cap_bytes: u64,
+        cap_slots: u64,
+        live_underflow_guards: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -1212,6 +1229,7 @@ mod ffi {
             legacy_coord_tol_mm: f64,
         ) -> MeshBrepAuditFfi;
         fn estimate_shape_native_memory_bytes(shape: &ShapeHandle) -> u64;
+        fn get_shape_accounted_memory_bytes(shape: &ShapeHandle) -> u64;
         fn get_boolean_recovery_report(shape: &ShapeHandle) -> BooleanRecoveryFfi;
         fn audit_healing_face_match(
             orig: &ShapeHandle,
@@ -1238,6 +1256,12 @@ mod ffi {
         fn reset_occt_retirement_telemetry();
         fn drain_retired_occt_resources() -> u64;
         fn set_occt_retirement_caps_for_test(max_slots: u64, max_bytes: u64) -> OcctRetireCapsFfi;
+        fn get_occt_memory_ledger() -> OcctMemoryLedgerFfi;
+        fn reset_occt_memory_ledger_high_water();
+        fn try_unlock_occt_kernel_mutex_for_test() -> u8;
+        fn occt_kernel_mutex_queued_waiters_for_test() -> usize;
+        type OcctTestLockGuard;
+        fn acquire_occt_kernel_lock_for_test() -> UniquePtr<OcctTestLockGuard>;
         fn occt_version_string() -> String;
         fn new_occt_cancel_flag() -> UniquePtr<OcctCancelFlag>;
         fn set_occt_cancel_flag(flag: &OcctCancelFlag);
@@ -2475,8 +2499,8 @@ pub struct OcctMutexProfile {
     pub max_wait_ns: u64,
 }
 
-/// Detailed process-wide contention, cancellation-wait, and outermost hold profile of the
-/// global OCCT kernel mutex.
+/// Detailed process-wide contention, cancellation-wait, outermost hold, and unlock-rejection
+/// profile of the global OCCT kernel mutex.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcctGlobalMutexProfile {
     pub acquisitions: u64,
@@ -2486,9 +2510,14 @@ pub struct OcctGlobalMutexProfile {
     pub cancelled_wait_ns: u64,
     pub max_wait_ns: u64,
     pub total_hold_ns: u64,
+    #[serde(default)]
+    pub wrong_owner_unlock_rejections: u64,
+    #[serde(default)]
+    pub double_unlock_rejections: u64,
 }
 
-/// Per-thread contention, cancellation-wait, and outermost hold profile of the OCCT kernel mutex.
+/// Per-thread contention, cancellation-wait, outermost hold, and unlock-rejection profile of
+/// the OCCT kernel mutex.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcctThreadMutexProfile {
     pub acquisitions: u64,
@@ -2498,6 +2527,57 @@ pub struct OcctThreadMutexProfile {
     pub cancelled_wait_ns: u64,
     pub max_wait_ns: u64,
     pub total_hold_ns: u64,
+    #[serde(default)]
+    pub wrong_owner_unlock_rejections: u64,
+    #[serde(default)]
+    pub double_unlock_rejections: u64,
+}
+
+/// Explicit observable result of an unlock attempt on the OCCT fair kernel mutex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OcctUnlockStatus {
+    Unlocked = 0,
+    WrongOwner = 1,
+    DoubleUnlock = 2,
+}
+
+impl OcctUnlockStatus {
+    fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::Unlocked,
+            1 => Self::WrongOwner,
+            _ => Self::DoubleUnlock,
+        }
+    }
+}
+
+/// Honest native OCCT memory ledger combining live topological/triangulation measurements,
+/// deferred retirement queue bytes, configured retirement cap, and live OS process RSS.
+///
+/// `measured_estimated_bytes` (`live_measured_bytes + retired_bytes`) reflects measured OCCT
+/// B-Rep topology, NURBS/Bezier poles/knots, PCurves, and embedded `Poly_Triangulation` /
+/// `Poly_Polygon*` buffers — never a static `4096`-byte placeholder — while `real_rss_bytes`
+/// reports true OS process resident memory so callers can inspect estimated vs real memory
+/// transparently without false hard-realtime guarantees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcctMemoryLedger {
+    pub live_handle_count: u64,
+    pub live_measured_bytes: u64,
+    pub high_water_live_bytes: u64,
+    pub retired_count: u64,
+    pub retired_bytes: u64,
+    pub measured_estimated_bytes: u64,
+    pub cap_bytes: u64,
+    pub cap_slots: u64,
+    pub real_rss_bytes: u64,
+    pub live_underflow_guards: u64,
+}
+
+/// Non-`Send` RAII lock guard holding the global OCCT kernel mutex for deterministic
+/// barrier-based concurrency and unlock-rejection tests.
+pub struct ScopedOcctKernelLockForTest {
+    _guard: cxx::UniquePtr<ffi::OcctTestLockGuard>,
 }
 
 /// Bounded deferred OCCT handle retirement telemetry (`ShapeHandle`, `ShapeBatchBuilder`,
@@ -2553,8 +2633,8 @@ pub fn reset_occt_mutex_profile() {
     ffi::reset_occt_mutex_profile();
 }
 
-/// Returns the detailed process-wide OCCT kernel mutex profile including cancelled waits and
-/// outermost hold time.
+/// Returns the detailed process-wide OCCT kernel mutex profile including cancelled waits,
+/// outermost hold time, and observable wrong-owner/double-unlock rejection counters.
 pub fn occt_global_mutex_profile() -> OcctGlobalMutexProfile {
     let p = ffi::get_occt_global_mutex_profile();
     OcctGlobalMutexProfile {
@@ -2565,11 +2645,13 @@ pub fn occt_global_mutex_profile() -> OcctGlobalMutexProfile {
         cancelled_wait_ns: p.cancelled_wait_ns,
         max_wait_ns: p.max_wait_ns,
         total_hold_ns: p.total_hold_ns,
+        wrong_owner_unlock_rejections: p.wrong_owner_unlock_rejections,
+        double_unlock_rejections: p.double_unlock_rejections,
     }
 }
 
-/// Returns the current OS thread's OCCT kernel mutex contention, cancelled-wait, and outermost
-/// hold profile since thread start (or since [`reset_occt_thread_mutex_profile`]).
+/// Returns the current OS thread's OCCT kernel mutex contention, cancelled-wait, outermost
+/// hold, and unlock-rejection profile since thread start (or since [`reset_occt_thread_mutex_profile`]).
 pub fn occt_thread_mutex_profile() -> OcctThreadMutexProfile {
     let p = ffi::get_occt_thread_mutex_profile();
     OcctThreadMutexProfile {
@@ -2580,6 +2662,8 @@ pub fn occt_thread_mutex_profile() -> OcctThreadMutexProfile {
         cancelled_wait_ns: p.cancelled_wait_ns,
         max_wait_ns: p.max_wait_ns,
         total_hold_ns: p.total_hold_ns,
+        wrong_owner_unlock_rejections: p.wrong_owner_unlock_rejections,
+        double_unlock_rejections: p.double_unlock_rejections,
     }
 }
 
@@ -2629,6 +2713,159 @@ pub fn set_occt_retirement_caps_for_test(
     ScopedOcctRetireCapsGuard {
         prev_slots: prev.max_slots,
         prev_bytes: prev.max_bytes,
+    }
+}
+
+/// Reads the live OS process resident set size (RSS) in bytes (`0` if unsupported/unavailable).
+fn kernel_process_rss_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [u32; 2],
+            system_time: [u32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: [0, 0],
+            system_time: [0, 0],
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count =
+            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `info` is initialized and `count` matches `MACH_TASK_BASIC_INFO_COUNT`.
+        let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+        if kr == 0 {
+            info.resident_size
+        } else {
+            0
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        return kb.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: `counters.cb` is exact struct size and `GetCurrentProcess()` returns the pseudo-handle.
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 {
+            counters.working_set_size as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        0
+    }
+}
+
+/// Returns a consistent snapshot of the honest native OCCT memory ledger (`live_measured_bytes`,
+/// `retired_bytes`, `measured_estimated_bytes`, `cap_bytes`, and live OS `real_rss_bytes`).
+pub fn occt_memory_ledger() -> OcctMemoryLedger {
+    let l = ffi::get_occt_memory_ledger();
+    OcctMemoryLedger {
+        live_handle_count: l.live_handle_count,
+        live_measured_bytes: l.live_measured_bytes,
+        high_water_live_bytes: l.high_water_live_bytes,
+        retired_count: l.retired_count,
+        retired_bytes: l.retired_bytes,
+        measured_estimated_bytes: l.measured_estimated_bytes,
+        cap_bytes: l.cap_bytes,
+        cap_slots: l.cap_slots,
+        real_rss_bytes: kernel_process_rss_bytes(),
+        live_underflow_guards: l.live_underflow_guards,
+    }
+}
+
+/// Resets the live-memory high-water mark to the current `live_measured_bytes`.
+pub fn reset_occt_memory_ledger_high_water() {
+    ffi::reset_occt_memory_ledger_high_water();
+}
+
+/// Attempts an unlock directly on the global OCCT kernel mutex for negative unlock-rejection tests
+/// (fail-closed: rejects wrong-owner and double unlock without corrupting lock ownership).
+pub fn try_unlock_occt_kernel_mutex_for_test() -> OcctUnlockStatus {
+    OcctUnlockStatus::from_u8(ffi::try_unlock_occt_kernel_mutex_for_test())
+}
+
+/// Returns the number of waiters currently queued on the global OCCT kernel mutex (for deterministic
+/// barrier-synchronized concurrency tests).
+pub fn occt_kernel_mutex_queued_waiters_for_test() -> usize {
+    ffi::occt_kernel_mutex_queued_waiters_for_test()
+}
+
+/// Acquires the global OCCT kernel mutex in blocking FIFO order and returns an RAII guard that
+/// releases it on drop (for deterministic barrier tests).
+pub fn acquire_occt_kernel_lock_for_test() -> ScopedOcctKernelLockForTest {
+    ScopedOcctKernelLockForTest {
+        _guard: ffi::acquire_occt_kernel_lock_for_test(),
     }
 }
 
@@ -6653,6 +6890,13 @@ impl BrepSolid {
     /// native OCCT memory allocation (bytes) rather than flat per-face/per-edge heuristics.
     pub fn native_memory_bytes(&self) -> usize {
         ffi::estimate_shape_native_memory_bytes(&self.inner) as usize
+    }
+
+    /// Lock-free inspection of the exact measured byte count currently registered for this
+    /// solid in the live OCCT memory ledger (populated immediately on shape construction and
+    /// updated on mutation/tessellation — never a static `4096`-byte placeholder).
+    pub fn accounted_memory_bytes(&self) -> u64 {
+        ffi::get_shape_accounted_memory_bytes(&self.inner)
     }
 
     pub fn export_iges(&self, path: &Path) -> Result<(), KernelError> {
@@ -14558,5 +14802,201 @@ END-ISO-10303-21;
         assert!((p1.depth_mm - 9.0).abs() < 1e-4);
         assert!((p2.depth_mm - 10.0).abs() < 1e-4);
         assert!((p1.remaining_wall_mm.expect("web2") - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn c19c_direct_edit_delete_faces_atomic_cancel_and_conical_move_face() {
+        // 1. Atomic per-face delete_faces: deleting a box face (impossible to defeature) fails
+        //    closed atomically, even when mixed with a genuinely removable through-hole!
+        let blk = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+        let bore =
+            BrepSolid::make_cylinder(5.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).expect("bore");
+        let drilled = blk.cut(&bore).expect("drilled");
+        let dmesh = drilled.tessellate(0.2, 0.25);
+        let bore_fid = dmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("bore face")
+            .id;
+        let top_fid = dmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face")
+            .id;
+
+        // Top face alone fails closed naming `top_fid`
+        let err_top = drilled
+            .delete_faces(&[top_fid])
+            .err()
+            .expect("unremovable box top face must fail closed");
+        assert_eq!(err_top.code, KernelErrorCode::OperationFailed);
+        assert!(
+            err_top.message.contains(&format!("[{top_fid}]")),
+            "error must name un-deleted face {top_fid}: {}",
+            err_top.message
+        );
+
+        // Mixed [top_fid, bore_fid] and [bore_fid, top_fid] MUST fail closed atomically naming `top_fid`
+        for pair in [&[top_fid, bore_fid][..], &[bore_fid, top_fid][..]] {
+            let err_mix = drilled
+                .delete_faces(pair)
+                .err()
+                .expect("mixed unremovable + removable faces must fail closed atomically");
+            assert_eq!(err_mix.code, KernelErrorCode::OperationFailed);
+            assert!(
+                err_mix.message.contains(&format!("#{top_fid}(")),
+                "mixed error must name un-deleted face {top_fid}: {}",
+                err_mix.message
+            );
+        }
+
+        // Cooperative cancellation on delete_faces releases lock cleanly and returns Cancelled
+        let flag = KernelCancelFlag::new();
+        flag.cancel();
+        let cancel_err = with_occt_cancellation(&flag, || drilled.delete_faces(&[bore_fid]))
+            .err()
+            .expect("pre-cancelled delete_faces must return Cancelled");
+        assert_eq!(cancel_err.code, KernelErrorCode::Cancelled);
+
+        // Subsequent uncancelled call on the same bore succeeds cleanly (lock released)
+        let healed = drilled.delete_faces(&[bore_fid]).expect("delete bore");
+        assert_eq!(healed.mass_properties().num_faces, 6);
+        assert!((healed.mass_properties().volume_mm3 - 32_000.0).abs() < 1e-2);
+
+        // 2. Conical move_face (+3 mm and -3 mm) produces exact frustum with 0 cylindrical step faces
+        let cone = BrepSolid::loft_circles(PlaneFrame::top(), &[0.0, 30.0], &[20.0, 10.0], true)
+            .expect("loft cone");
+        let cmesh = cone.tessellate(0.2, 0.25);
+        let top_cap = cmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top cap")
+            .id;
+
+        let plus3 = cone.move_face(top_cap, 3.0).expect("cone +3 mm");
+        let p3_mp = plus3.mass_properties();
+        let p3_mesh = plus3.tessellate(0.2, 0.25);
+        assert_eq!(p3_mp.num_solids, 1);
+        assert!(plus3.validate_geometry_report().is_valid);
+        assert_eq!(
+            p3_mesh.faces.len(),
+            3,
+            "unified +3 mm cone must have exactly 3 faces (zero seam/step)"
+        );
+        assert!(
+            p3_mesh
+                .faces
+                .iter()
+                .all(|f| f.surface_type != SurfaceKind::Cylinder),
+            "+3 mm cone must have ZERO cylindrical step faces"
+        );
+        assert!(
+            (p3_mp.volume_mm3 - 22_842.520_184_251).abs() < 1e-3,
+            "cone +3 mm exact volume mismatch: {}",
+            p3_mp.volume_mm3
+        );
+        let p3_cls = plus3.classify_points_in_solid(&[[9.6, 32.0, 0.0], [9.0, 32.0, 0.0]]);
+        assert!(!p3_cls[0], "[9.6, 32.0, 0.0] must be OUTSIDE +3 mm cone");
+        assert!(p3_cls[1], "[9.0, 32.0, 0.0] must be INSIDE +3 mm cone");
+
+        let minus3 = cone.move_face(top_cap, -3.0).expect("cone -3 mm");
+        let m3_mp = minus3.mass_properties();
+        let m3_mesh = minus3.tessellate(0.2, 0.25);
+        assert_eq!(m3_mp.num_solids, 1);
+        assert!(minus3.validate_geometry_report().is_valid);
+        assert_eq!(m3_mesh.faces.len(), 3);
+        assert!(
+            (m3_mp.volume_mm3 - 20_951.281_406_790).abs() < 1e-3,
+            "cone -3 mm exact volume mismatch: {}",
+            m3_mp.volume_mm3
+        );
+        let m3_cls = minus3.classify_points_in_solid(&[[10.5, 28.0, 0.0], [10.5, 26.0, 0.0]]);
+        assert!(!m3_cls[0], "[10.5, 28.0, 0.0] must be OUTSIDE -3 mm cone");
+        assert!(m3_cls[1], "[10.5, 26.0, 0.0] must be INSIDE -3 mm cone");
+
+        // Apex-crossing outward shift (+35 mm past y=60 apex) fails closed!
+        let apex_err = cone
+            .move_face(top_cap, 35.0)
+            .err()
+            .expect("apex-crossing +35 mm move_face must fail closed");
+        assert_eq!(apex_err.code, KernelErrorCode::InvalidInput);
+
+        // 3. Package B: EditBlindHoleDeeper produces exact clean 10-face solid across all 4 matrix paths
+        let build_a1 = || {
+            let b = BrepSolid::make_box([40.0, 21.0, 40.0], [-20.0, 0.0, -20.0]).expect("blk");
+            let c1 =
+                BrepSolid::make_cylinder(5.0, 11.0, [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+            let c2 =
+                BrepSolid::make_cylinder(5.0, 11.0, [0.0, 11.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+            b.cut(&c1).expect("cut1").cut(&c2).expect("cut2")
+        };
+        let step_rt = |s: &BrepSolid, tag: &str| -> BrepSolid {
+            let p = std::env::temp_dir().join(format!(
+                "c19c_kern_b_{}_{}.step",
+                std::process::id(),
+                tag
+            ));
+            s.export_step_ap242(&p).expect("export step");
+            let (imp, cls) = BrepSolid::import_step_classified(&p).expect("import step");
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(cls.solid_count, 1);
+            imp
+        };
+        let t_far = [250_000.123, -180_000.456, 420_000.789];
+        let r_far = [37.0, 23.0, 51.0];
+        let cases = [
+            ("1_near_direct", build_a1()),
+            (
+                "2_near_step_then_xf",
+                step_rt(&build_a1(), "near")
+                    .transformed(t_far, r_far)
+                    .expect("xf"),
+            ),
+            (
+                "3_xf_then_far_step",
+                step_rt(
+                    &build_a1().transformed(t_far, r_far).expect("xf_far"),
+                    "far",
+                ),
+            ),
+            (
+                "4_far_direct",
+                build_a1().transformed(t_far, r_far).expect("far_dir"),
+            ),
+        ];
+        for (name, solid) in &cases {
+            let holes = solid.analyze_holes_f64();
+            assert_eq!(holes.len(), 2, "{name}: expected 2 blind holes");
+            let h0 = &holes[0];
+            let (post, rep) = solid
+                .edit_recognized_hole(&RecognizedHoleEditSpec {
+                    expected_classification: HoleClassification::BlindFlat,
+                    wall_face_ids: h0.wall_face_ids.clone(),
+                    bottom_face_ids: h0.bottom_face_ids.clone(),
+                    expected_entry_point: h0.entry_point,
+                    expected_axis_dir: h0.axis_dir,
+                    expected_diameter_mm: h0.diameter_mm,
+                    expected_depth_mm: h0.depth_mm,
+                    edit_kind: RecognizedHoleEditKind::DepthOnly,
+                    target_diameter_mm: None,
+                    target_depth_mm: Some(10.5),
+                })
+                .unwrap_or_else(|e| panic!("{name} EditBlindHoleDeeper failed: {e}"));
+            let pa = post.validate_geometry_report();
+            assert!(pa.is_valid && pa.solid_count == 1 && pa.open_shell_count == 0);
+            assert_eq!(
+                pa.face_count, 10,
+                "{name}: EditBlindHoleDeeper must yield clean 10-face solid (no coaxial split)"
+            );
+            let exp_dv = -std::f64::consts::PI * 25.0 * 0.5;
+            assert!(
+                (rep.actual_delta_volume_mm3 - exp_dv).abs() < 1e-3,
+                "{name}: dV={} vs exp={exp_dv}",
+                rep.actual_delta_volume_mm3
+            );
+        }
     }
 }

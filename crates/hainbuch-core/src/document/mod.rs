@@ -20,8 +20,109 @@ use hainbuch_kernel::{
 use hainbuch_sketch::{Sketch2D, Sketch3D};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const MAX_LINKED_CAD_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LINKED_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn is_step_cad_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+}
+
+pub(crate) fn read_regular_file_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' rejected: symlink is not allowed for linked CAD provenance",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' rejected: not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "'{}' exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "'{}' exceeded maximum allowed size ({max_bytes} bytes) while reading",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+struct LiveSidecarProbe {
+    path: PathBuf,
+    present: bool,
+    sha256: Option<String>,
+    read_error: Option<String>,
+}
+
+fn probe_step_sidecar(step_path: &Path) -> LiveSidecarProbe {
+    let sidecar_path = step_path.with_extension("pmi.json");
+    match std::fs::symlink_metadata(&sidecar_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LiveSidecarProbe {
+            path: sidecar_path,
+            present: false,
+            sha256: None,
+            read_error: None,
+        },
+        Err(e) => LiveSidecarProbe {
+            path: sidecar_path,
+            present: true,
+            sha256: None,
+            read_error: Some(format!("sidecar stat failed: {e}")),
+        },
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                LiveSidecarProbe {
+                    path: sidecar_path,
+                    present: true,
+                    sha256: None,
+                    read_error: Some("sidecar rejected: symlink or non-regular file".into()),
+                }
+            } else {
+                match read_regular_file_bytes_bounded(&sidecar_path, MAX_LINKED_SIDECAR_BYTES) {
+                    Ok(bytes) => LiveSidecarProbe {
+                        path: sidecar_path,
+                        present: true,
+                        sha256: Some(crate::drawing::sha256_hex(&bytes)),
+                        read_error: None,
+                    },
+                    Err(e) => LiveSidecarProbe {
+                        path: sidecar_path,
+                        present: true,
+                        sha256: None,
+                        read_error: Some(e),
+                    },
+                }
+            }
+        }
+    }
+}
 
 /// Persistent reference to a closed 3D surface boundary / profile loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1064,6 +1165,117 @@ impl MaterialAssignmentStatus {
     }
 }
 
+/// Cryptographic and geometric binding snapshot for an additional external linked CAD source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedCadSourceBinding {
+    pub feature_id: FeatureId,
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sidecar_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_volume_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_face_count: Option<u32>,
+}
+
+/// Authoritative live audit status for an external linked CAD feature (`FeatureKind::ImportedStep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkedCadSourceStatus {
+    /// Live file SHA-256, sidecar presence/SHA-256, sidecar integrity, and geometry match the
+    /// recorded cryptographic binding with zero drift.
+    VerifiedUnchanged,
+    /// External linked CAD file bytes changed (live SHA-256 differs from recorded binding).
+    SourceContentChanged,
+    /// External linked CAD file is missing, unreadable, or a rejected symlink / non-regular file.
+    SourceMissingOrUnreadable,
+    /// Companion `.pmi.json` sidecar was added, removed, modified, or failed integrity checks.
+    SidecarChangedOrTampered,
+    /// Rebuilt linked source geometry (`volume_mm3` or `face_count`) drifted from the binding.
+    GeometryChanged,
+    /// Linked external CAD feature lacks a recorded cryptographic binding (e.g. legacy `.hcad`
+    /// without `linked_source_sha256`) or carries prior unconfirmed drift.
+    UnboundOrUnconfirmedDrift,
+}
+
+/// Per-feature live audit breakdown for an external linked CAD source (`FeatureKind::ImportedStep`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedCadSourceAuditEntry {
+    pub feature_id: FeatureId,
+    pub feature_name: String,
+    pub source_path: String,
+    pub status: LinkedCadSourceStatus,
+    pub drift_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<String>,
+    #[serde(default)]
+    pub recorded_sidecar_present: bool,
+    #[serde(default)]
+    pub live_sidecar_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_sidecar_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_sidecar_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_rejection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_volume_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_volume_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_face_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_face_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_material: Option<MaterialKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_material_status: Option<MaterialAssignmentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_step_material_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_step_density_g_cm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+/// Complete live provenance audit report for all external linked CAD sources in a [`PartDocument`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedCadSourceAuditReport {
+    /// `true` iff the document has at least one active external linked CAD feature.
+    pub has_linked_sources: bool,
+    /// `true` iff ANY external linked CAD source drifted, went missing, had a changed/tampered
+    /// sidecar, changed geometry, or lacked a confirmed cryptographic binding.
+    pub drift_detected: bool,
+    /// Effective fail-closed material status accounting for live linked-source drift
+    /// (`UnassignedUnknown` whenever `drift_detected`, otherwise `doc.material_status`).
+    pub effective_material_status: MaterialAssignmentStatus,
+    /// Effective verified material gate (`false` whenever `drift_detected` OR `UnassignedUnknown`).
+    pub effective_material_verified: bool,
+    /// Human-readable drift diagnostic summary (`None` when clean).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_reason: Option<String>,
+    /// Live SHA-256 hex digest observed on disk for the primary linked CAD source (if readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_source_sha256: Option<String>,
+    /// Live verified material parsed from the primary linked STEP / sidecar (if any),
+    /// surfaced for explicit user re-confirmation without silent auto-promotion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_material: Option<MaterialKind>,
+    /// Per-feature live audit breakdown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<LinkedCadSourceAuditEntry>,
+}
+
 /// Detailed provenance audit record for [`PartDocument::material`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialProvenanceRecord {
@@ -1079,6 +1291,44 @@ pub struct MaterialProvenanceRecord {
     pub sidecar_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_rejection_reason: Option<String>,
+    /// External linked CAD source path bound to this material provenance (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_source_path: Option<String>,
+    /// Cryptographic SHA-256 hex digest of the linked external CAD file bytes bound to this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_source_sha256: Option<String>,
+    /// Companion `.pmi.json` sidecar path for the linked external CAD file (if applicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_sidecar_path: Option<String>,
+    /// Cryptographic SHA-256 hex digest of the companion `.pmi.json` sidecar bytes (when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_sidecar_sha256: Option<String>,
+    /// Whether a companion `.pmi.json` sidecar file existed when this provenance binding was captured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linked_sidecar_present: bool,
+    /// Expected primary solid volume (`mm³`) of the linked CAD source when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_expected_volume_mm3: Option<f64>,
+    /// Expected primary solid face count of the linked CAD source when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_expected_face_count: Option<u32>,
+    /// `true` whenever a linked external CAD source or its sidecar drifted, went missing, was
+    /// tampered with, changed geometry, or lacked a confirmed cryptographic source binding.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_drift_detected: bool,
+    /// Exact human-readable diagnostic describing the detected linked-source drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_drift_reason: Option<String>,
+    /// Live SHA-256 hex digest observed on disk for the linked external CAD source during audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_source_sha256: Option<String>,
+    /// Verified material parsed from the live linked STEP file (or valid sidecar) when drift was
+    /// observed, surfaced transparently WITHOUT silently auto-promoting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_live_material: Option<MaterialKind>,
+    /// Cryptographic bindings for any additional active linked CAD features beyond the primary one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_linked_sources: Vec<LinkedCadSourceBinding>,
 }
 
 impl Default for MaterialProvenanceRecord {
@@ -1090,6 +1340,18 @@ impl Default for MaterialProvenanceRecord {
             step_density_g_cm3: None,
             sidecar_verified: false,
             sidecar_rejection_reason: None,
+            linked_source_path: None,
+            linked_source_sha256: None,
+            linked_sidecar_path: None,
+            linked_sidecar_sha256: None,
+            linked_sidecar_present: false,
+            linked_expected_volume_mm3: None,
+            linked_expected_face_count: None,
+            source_drift_detected: false,
+            source_drift_reason: None,
+            detected_live_source_sha256: None,
+            detected_live_material: None,
+            additional_linked_sources: Vec::new(),
         }
     }
 }
@@ -1459,42 +1721,200 @@ impl PartDocument {
     }
 
     /// Explicitly assigns a material as an authoritative user decision (replacing any prior
-    /// `UnassignedUnknown` or imported material status).
+    /// `UnassignedUnknown` or imported material status). When this document contains active
+    /// external linked CAD features (`FeatureKind::ImportedStep`), cryptographically binds this
+    /// explicit approval to the current linked source SHA-256 and sidecar state so any later
+    /// external file/sidecar swap invalidates the approval fail-closed.
     pub fn assign_material_explicit(&mut self, mat: MaterialKind) {
+        self.assign_material_explicit_inner(mat, None);
+    }
+
+    /// Explicitly assigns a material as an authoritative user decision while binding any active
+    /// external linked CAD features to BOTH current file/sidecar SHA-256 digests AND the exact
+    /// rebuilt source geometry from `build`.
+    pub fn assign_material_explicit_with_build(
+        &mut self,
+        mat: MaterialKind,
+        build: &RebuildOutput,
+    ) {
+        self.assign_material_explicit_inner(mat, Some(build));
+    }
+
+    fn assign_material_explicit_inner(&mut self, mat: MaterialKind, build: Option<&RebuildOutput>) {
+        let prev_prov = self.material_provenance.clone();
         self.material = mat;
         self.material_status = MaterialAssignmentStatus::ExplicitUserAssigned;
+
+        let active_linked = self.active_linked_cad_features();
+        if active_linked.is_empty() {
+            self.material_provenance = Some(MaterialProvenanceRecord {
+                status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                source_detail: format!("Explicitly assigned by user: {}", mat.name()),
+                ..MaterialProvenanceRecord::default()
+            });
+            return;
+        }
+
+        if let Some(b) = build {
+            self.record_step_import_provenance(&b.step_import_reports);
+        }
+
+        let Some((primary_fid, _, primary_path)) = active_linked.first() else {
+            return;
+        };
+        let primary_is_step = is_step_cad_path(primary_path);
+        let primary_sha = read_regular_file_bytes_bounded(primary_path, MAX_LINKED_CAD_FILE_BYTES)
+            .ok()
+            .map(|b| crate::drawing::sha256_hex(&b));
+        let (sc_path_opt, sc_present, sc_sha) = if primary_is_step {
+            let probe = probe_step_sidecar(primary_path);
+            (
+                Some(probe.path.display().to_string()),
+                probe.present,
+                probe.sha256,
+            )
+        } else {
+            (None, false, None)
+        };
+
+        let (expected_vol, expected_faces) = if let Some(b) = build {
+            self.extract_linked_source_geometry(
+                *primary_fid,
+                b.solid.is_some(),
+                b.mass_props,
+                &b.step_import_reports,
+            )
+        } else if let Some(ref prev) = prev_prov {
+            if primary_sha.is_some()
+                && prev.linked_source_sha256.as_deref() == primary_sha.as_deref()
+            {
+                (
+                    prev.linked_expected_volume_mm3,
+                    prev.linked_expected_face_count,
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let additional = self.capture_additional_linked_bindings(
+            &active_linked[1..],
+            build.map(|b| (b.solid.is_some(), b.mass_props, &b.step_import_reports)),
+            prev_prov.as_ref(),
+        );
+
+        let primary_path_str = primary_path.display().to_string();
+        for prov in &mut self.step_import_provenance {
+            if prov.source_path == primary_path_str {
+                prov.source_sha256 = primary_sha.clone();
+            }
+        }
+
         self.material_provenance = Some(MaterialProvenanceRecord {
             status: MaterialAssignmentStatus::ExplicitUserAssigned,
             source_detail: format!("Explicitly assigned by user: {}", mat.name()),
-            step_material_name: None,
-            step_density_g_cm3: None,
-            sidecar_verified: false,
-            sidecar_rejection_reason: None,
+            linked_source_path: Some(primary_path_str),
+            linked_source_sha256: primary_sha,
+            linked_sidecar_path: sc_path_opt,
+            linked_sidecar_sha256: sc_sha,
+            linked_sidecar_present: sc_present,
+            linked_expected_volume_mm3: expected_vol,
+            linked_expected_face_count: expected_faces,
+            source_drift_detected: false,
+            source_drift_reason: None,
+            detected_live_source_sha256: None,
+            detected_live_material: None,
+            additional_linked_sources: additional,
+            ..MaterialProvenanceRecord::default()
         });
     }
 
-    /// Returns `true` iff `self.material` has verified provenance (native document, explicit user
-    /// assignment, verified ISO 10303 STEP semantic material, or cryptographically & geometrically
-    /// verified sidecar). Returns `false` for `MaterialAssignmentStatus::UnassignedUnknown`.
-    pub const fn has_verified_material(&self) -> bool {
+    /// Returns `true` iff this document contains at least one active native solid-generating
+    /// feature (extrusion, revolution, loft, sweep, rib, sheet metal, surface solid, weldment, or
+    /// pipe routing) distinct from external `FeatureKind::ImportedStep` neutral CAD imports.
+    pub fn has_native_solid_generating_features(&self) -> bool {
+        let limit = self
+            .rollback_count
+            .unwrap_or(self.features.len())
+            .min(self.features.len());
+        self.features[..limit].iter().any(|f| {
+            !f.suppressed
+                && matches!(
+                    f.kind,
+                    FeatureKind::ExtrudeBoss { .. }
+                        | FeatureKind::RevolveBoss { .. }
+                        | FeatureKind::LoftConic { .. }
+                        | FeatureKind::MultiSketchLoft { .. }
+                        | FeatureKind::SweepPipe { cut: false, .. }
+                        | FeatureKind::SweepProfile { cut: false, .. }
+                        | FeatureKind::Rib { .. }
+                        | FeatureKind::SheetMetal { .. }
+                        | FeatureKind::SheetBaseFlange { .. }
+                        | FeatureKind::FillPatch { .. }
+                        | FeatureKind::RuledSurface { .. }
+                        | FeatureKind::BoundaryPatchG2 { .. }
+                        | FeatureKind::GuideLoft { .. }
+                        | FeatureKind::WeldmentFrame { .. }
+                        | FeatureKind::PipeRouting { .. }
+                )
+        })
+    }
+
+    /// Returns `true` iff this document is a legacy neutral-only CAD import (active `ImportedStep`
+    /// feature(s) with zero native solid-generating features) whose missing `material_status`
+    /// deserialized to default `NativeDocumentAuthoritative` without any cryptographic
+    /// `linked_source_sha256` provenance binding (e.g. pre-provenance `.hcad`/`.hcproj` files
+    /// that silently defaulted imported STEP files to synthetic `AlloySteel42CrMo4`).
+    pub fn is_legacy_unbound_neutral_import(&self) -> bool {
+        self.has_external_linked_cad_sources()
+            && !self.has_native_solid_generating_features()
+            && self.material_status == MaterialAssignmentStatus::NativeDocumentAuthoritative
+            && self
+                .material_provenance
+                .as_ref()
+                .and_then(|p| p.linked_source_sha256.as_ref())
+                .is_none()
+    }
+
+    /// Returns `true` iff `self.material` has verified in-memory provenance (native document,
+    /// explicit user assignment, verified ISO 10303 STEP semantic material, or cryptographically
+    /// & geometrically verified sidecar), is NOT a legacy neutral-only import masquerading as
+    /// default `NativeDocumentAuthoritative`, and has NOT been flagged with unconfirmed
+    /// linked-source drift. Returns `false` for `MaterialAssignmentStatus::UnassignedUnknown` or
+    /// drifted/unbound legacy neutral import state.
+    pub fn has_verified_material(&self) -> bool {
         self.material_status.is_verified()
+            && !self.is_legacy_unbound_neutral_import()
+            && !self
+                .material_provenance
+                .as_ref()
+                .is_some_and(|p| p.source_drift_detected)
     }
 
     /// Returns `Some(self.material)` only when `self.has_verified_material()`; `None` when
-    /// `MaterialAssignmentStatus::UnassignedUnknown`.
-    pub const fn verified_material(&self) -> Option<MaterialKind> {
-        if self.material_status.is_verified() {
+    /// `MaterialAssignmentStatus::UnassignedUnknown` or unconfirmed linked-source drift.
+    pub fn verified_material(&self) -> Option<MaterialKind> {
+        if self.has_verified_material() {
             Some(self.material)
         } else {
             None
         }
     }
 
-    /// Computes authoritative solid mass in kilograms ONLY when `self.has_verified_material()` and
-    /// `build` has a valid positive-volume 3D solid; returns `None` for `UnassignedUnknown`
-    /// (NEVER returning fake default-Steel mass!).
+    /// Computes authoritative solid mass in kilograms ONLY when `self.has_verified_material()`,
+    /// all active external linked CAD sources match their cryptographic provenance bindings with
+    /// zero drift, and `build` has a valid positive-volume 3D solid; returns `None` otherwise
+    /// (NEVER returning fake default-Steel or stale pre-swap mass!).
     pub fn verified_mass_kg(&self, build: &RebuildOutput) -> Option<f64> {
         if !self.has_verified_material() || build.solid.is_none() {
+            return None;
+        }
+        if !self
+            .audit_linked_cad_sources(Some(build))
+            .effective_material_verified
+        {
             return None;
         }
         let vol = build.mass_props.volume_mm3;
@@ -1516,9 +1936,23 @@ impl PartDocument {
 
     /// Returns the effective [`MaterialProvenanceRecord`] for this document.
     pub fn material_provenance_effective(&self) -> MaterialProvenanceRecord {
+        if self.is_legacy_unbound_neutral_import() {
+            let reason = "Legacy neutral CAD import missing material_status and linked_source_sha256 — default native_document_authoritative synthetic material rejected fail-closed; explicit refresh or material assignment required.".to_string();
+            let mut out = self.material_provenance.clone().unwrap_or_default();
+            out.status = MaterialAssignmentStatus::UnassignedUnknown;
+            out.source_detail = format!("UnassignedUnknown (legacy neutral CAD import): {reason}");
+            out.sidecar_verified = false;
+            out.source_drift_detected = true;
+            out.source_drift_reason = Some(reason);
+            return out;
+        }
         if let Some(ref rec) = self.material_provenance {
             let mut out = rec.clone();
-            out.status = self.material_status;
+            out.status = if rec.source_drift_detected {
+                MaterialAssignmentStatus::UnassignedUnknown
+            } else {
+                self.material_status
+            };
             return out;
         }
         match self.material_status {
@@ -1528,10 +1962,7 @@ impl PartDocument {
             MaterialAssignmentStatus::ExplicitUserAssigned => MaterialProvenanceRecord {
                 status: MaterialAssignmentStatus::ExplicitUserAssigned,
                 source_detail: format!("Explicitly assigned by user: {}", self.material.name()),
-                step_material_name: None,
-                step_density_g_cm3: None,
-                sidecar_verified: false,
-                sidecar_rejection_reason: None,
+                ..MaterialProvenanceRecord::default()
             },
             MaterialAssignmentStatus::ImportedStepSemanticVerified => MaterialProvenanceRecord {
                 status: MaterialAssignmentStatus::ImportedStepSemanticVerified,
@@ -1541,8 +1972,7 @@ impl PartDocument {
                 ),
                 step_material_name: Some(self.material.step_designation().to_string()),
                 step_density_g_cm3: Some(self.material.density_g_cm3()),
-                sidecar_verified: false,
-                sidecar_rejection_reason: None,
+                ..MaterialProvenanceRecord::default()
             },
             MaterialAssignmentStatus::ImportedSidecarVerified => MaterialProvenanceRecord {
                 status: MaterialAssignmentStatus::ImportedSidecarVerified,
@@ -1550,20 +1980,853 @@ impl PartDocument {
                     "Verified STEP .pmi.json sidecar material: {}",
                     self.material.name()
                 ),
-                step_material_name: None,
                 step_density_g_cm3: Some(self.material.density_g_cm3()),
                 sidecar_verified: true,
-                sidecar_rejection_reason: None,
+                ..MaterialProvenanceRecord::default()
             },
             MaterialAssignmentStatus::UnassignedUnknown => MaterialProvenanceRecord {
                 status: MaterialAssignmentStatus::UnassignedUnknown,
                 source_detail: "Unassigned / unknown material (neutral CAD import without verified material provenance)".into(),
-                step_material_name: None,
-                step_density_g_cm3: None,
-                sidecar_verified: false,
-                sidecar_rejection_reason: None,
+                ..MaterialProvenanceRecord::default()
             },
         }
+    }
+
+    fn active_linked_cad_features(&self) -> Vec<(FeatureId, String, PathBuf)> {
+        let limit = self
+            .rollback_count
+            .unwrap_or(self.features.len())
+            .min(self.features.len());
+        self.features[..limit]
+            .iter()
+            .filter(|f| !f.suppressed)
+            .filter_map(|f| match &f.kind {
+                FeatureKind::ImportedStep { path } => Some((f.id, f.name.clone(), path.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns `true` iff this document currently has at least one active (unsuppressed, within
+    /// rollback bar) external linked CAD feature (`FeatureKind::ImportedStep`).
+    pub fn has_external_linked_cad_sources(&self) -> bool {
+        !self.active_linked_cad_features().is_empty()
+    }
+
+    fn has_active_solid_features_besides_single_import(&self, import_fid: FeatureId) -> bool {
+        let limit = self
+            .rollback_count
+            .unwrap_or(self.features.len())
+            .min(self.features.len());
+        self.features[..limit].iter().any(|f| {
+            !f.suppressed
+                && f.id != import_fid
+                && !matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. }
+                        | FeatureKind::SketchOnFace { .. }
+                        | FeatureKind::Sketch3D { .. }
+                        | FeatureKind::RefPlane { .. }
+                        | FeatureKind::RefAxis { .. }
+                        | FeatureKind::RefPoint { .. }
+                )
+        })
+    }
+
+    fn extract_linked_source_geometry(
+        &self,
+        import_fid: FeatureId,
+        has_solid: bool,
+        mass_props: MassProperties,
+        step_import_reports: &HashMap<
+            FeatureId,
+            crate::step_validation::StepImportEvaluationReport,
+        >,
+    ) -> (Option<f64>, Option<u32>) {
+        if !self.has_active_solid_features_besides_single_import(import_fid) {
+            if has_solid {
+                let vol = (mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 0.0)
+                    .then_some(mass_props.volume_mm3);
+                let faces = (mass_props.num_faces > 0).then_some(mass_props.num_faces);
+                return (vol, faces);
+            }
+            return (None, None);
+        }
+        if let Some(rep) = step_import_reports.get(&import_fid) {
+            let vol = (rep.classification.raw_compound_volume_mm3.is_finite()
+                && rep.classification.raw_compound_volume_mm3 > 0.0)
+                .then_some(rep.classification.raw_compound_volume_mm3);
+            let faces = (rep.classification.primary_face_count > 0)
+                .then_some(rep.classification.primary_face_count);
+            return (vol, faces);
+        }
+        (None, None)
+    }
+
+    fn capture_additional_linked_bindings(
+        &self,
+        extra_features: &[(FeatureId, String, PathBuf)],
+        build_parts: Option<(
+            bool,
+            MassProperties,
+            &HashMap<FeatureId, crate::step_validation::StepImportEvaluationReport>,
+        )>,
+        prev_prov: Option<&MaterialProvenanceRecord>,
+    ) -> Vec<LinkedCadSourceBinding> {
+        let mut out = Vec::with_capacity(extra_features.len());
+        for (fid, _, path) in extra_features {
+            let is_step = is_step_cad_path(path);
+            let live_sha = read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES)
+                .ok()
+                .map(|b| crate::drawing::sha256_hex(&b));
+            let (sidecar_path, sidecar_present, sidecar_sha256) = if is_step {
+                let probe = probe_step_sidecar(path);
+                (
+                    Some(probe.path.display().to_string()),
+                    probe.present,
+                    probe.sha256,
+                )
+            } else {
+                (None, false, None)
+            };
+            let (expected_volume_mm3, expected_face_count) =
+                if let Some((has_solid, mp, reports)) = build_parts {
+                    self.extract_linked_source_geometry(*fid, has_solid, mp, reports)
+                } else if let Some(prev) = prev_prov.and_then(|p| {
+                    p.additional_linked_sources
+                        .iter()
+                        .find(|b| b.feature_id == *fid)
+                }) {
+                    if live_sha.is_some() && prev.source_sha256.as_deref() == live_sha.as_deref() {
+                        (prev.expected_volume_mm3, prev.expected_face_count)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+            out.push(LinkedCadSourceBinding {
+                feature_id: *fid,
+                source_path: path.display().to_string(),
+                source_sha256: live_sha,
+                sidecar_path,
+                sidecar_sha256,
+                sidecar_present,
+                expected_volume_mm3,
+                expected_face_count,
+            });
+        }
+        out
+    }
+
+    /// Read-only live audit of all active external linked CAD features (`FeatureKind::ImportedStep`)
+    /// against this document's recorded cryptographic & geometric material provenance binding.
+    ///
+    /// - For native `.hcad` documents with 0 external linked CAD features: returns immediately
+    ///   (`has_linked_sources = false`, `drift_detected = false`) with zero disk I/O.
+    /// - For linked external CAD features: verifies live file bytes SHA-256, live `.pmi.json`
+    ///   sidecar presence/SHA-256/integrity, live parsed ISO 10303 STEP semantic material,
+    ///   optional rebuilt geometry (`volume_mm3` + `face_count`), and flags legacy/unbound linked
+    ///   `.hcad` documents lacking a recorded `linked_source_sha256` as drifted/unverified.
+    pub fn audit_linked_cad_sources(
+        &self,
+        build: Option<&RebuildOutput>,
+    ) -> LinkedCadSourceAuditReport {
+        self.audit_linked_cad_sources_from_parts(
+            build.map(|b| (b.solid.is_some(), b.mass_props, &b.step_import_reports)),
+        )
+    }
+
+    pub(crate) fn audit_linked_cad_sources_from_parts(
+        &self,
+        build_parts: Option<(
+            bool,
+            MassProperties,
+            &HashMap<FeatureId, crate::step_validation::StepImportEvaluationReport>,
+        )>,
+    ) -> LinkedCadSourceAuditReport {
+        let active_linked = self.active_linked_cad_features();
+        if active_linked.is_empty() {
+            let verified = self.has_verified_material();
+            return LinkedCadSourceAuditReport {
+                has_linked_sources: false,
+                drift_detected: false,
+                effective_material_status: if verified {
+                    self.material_status
+                } else {
+                    MaterialAssignmentStatus::UnassignedUnknown
+                },
+                effective_material_verified: verified,
+                drift_reason: None,
+                detected_live_source_sha256: None,
+                detected_live_material: None,
+                entries: Vec::new(),
+            };
+        }
+
+        let prov = self.material_provenance.as_ref();
+        let mut entries = Vec::with_capacity(active_linked.len());
+
+        for (idx, (feat_id, feat_name, path)) in active_linked.iter().enumerate() {
+            let path_str = path.display().to_string();
+            let is_step = is_step_cad_path(path);
+
+            let (
+                recorded_source_sha256,
+                recorded_sidecar_present,
+                recorded_sidecar_sha256,
+                recorded_volume_mm3,
+                recorded_face_count,
+                prior_drift_unconfirmed,
+                prior_drift_reason,
+                prior_sidecar_verified,
+            ) = if idx == 0 {
+                (
+                    prov.and_then(|p| p.linked_source_sha256.clone()),
+                    prov.is_some_and(|p| p.linked_sidecar_present),
+                    prov.and_then(|p| p.linked_sidecar_sha256.clone()),
+                    prov.and_then(|p| p.linked_expected_volume_mm3),
+                    prov.and_then(|p| p.linked_expected_face_count),
+                    prov.is_some_and(|p| p.source_drift_detected),
+                    prov.and_then(|p| p.source_drift_reason.clone()),
+                    prov.is_some_and(|p| p.sidecar_verified),
+                )
+            } else {
+                let extra = prov.and_then(|p| {
+                    p.additional_linked_sources
+                        .iter()
+                        .find(|b| b.feature_id == *feat_id)
+                        .or_else(|| {
+                            p.additional_linked_sources
+                                .iter()
+                                .find(|b| b.source_path == path_str)
+                        })
+                });
+                (
+                    extra.and_then(|b| b.source_sha256.clone()),
+                    extra.is_some_and(|b| b.sidecar_present),
+                    extra.and_then(|b| b.sidecar_sha256.clone()),
+                    extra.and_then(|b| b.expected_volume_mm3),
+                    extra.and_then(|b| b.expected_face_count),
+                    false,
+                    None,
+                    false,
+                )
+            };
+
+            let (live_volume_mm3, live_face_count, build_step_sha) =
+                if let Some((has_solid, mp, reports)) = build_parts {
+                    let (v, fc) =
+                        self.extract_linked_source_geometry(*feat_id, has_solid, mp, reports);
+                    let rep_sha = reports.get(feat_id).and_then(|r| r.source_sha256.clone());
+                    (v, fc, rep_sha)
+                } else {
+                    (None, None, None)
+                };
+
+            let mut status = LinkedCadSourceStatus::VerifiedUnchanged;
+            let mut drift = false;
+            let mut reasons: Vec<String> = Vec::new();
+            let mut live_source_sha256: Option<String> = None;
+            let mut detected_live_material: Option<MaterialKind> = None;
+            let mut detected_live_material_status: Option<MaterialAssignmentStatus> = None;
+            let mut detected_live_step_material_name: Option<String> = None;
+            let mut detected_live_step_density_g_cm3: Option<f64> = None;
+            let mut step_found_semantic_entities = false;
+
+            match read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES) {
+                Ok(raw_bytes) => {
+                    let sha = crate::drawing::sha256_hex(&raw_bytes);
+                    live_source_sha256 = Some(sha);
+                    if is_step {
+                        let step_txt = String::from_utf8_lossy(&raw_bytes);
+                        let sem = crate::step_validation::parse_step_semantic_material(&step_txt);
+                        step_found_semantic_entities = sem.found_semantic_entities;
+                        detected_live_step_material_name = sem.primary_material_name;
+                        detected_live_step_density_g_cm3 = sem.density_g_cm3;
+                        if let Some(mat) = sem.resolved_material {
+                            detected_live_material = Some(mat);
+                            detected_live_material_status =
+                                Some(MaterialAssignmentStatus::ImportedStepSemanticVerified);
+                        }
+                    }
+                }
+                Err(read_err) => {
+                    drift = true;
+                    status = LinkedCadSourceStatus::SourceMissingOrUnreadable;
+                    reasons.push(format!(
+                        "Linked CAD source '{path_str}' is missing or unreadable: {read_err}"
+                    ));
+                }
+            }
+
+            let mut sidecar_path_opt: Option<String> = None;
+            let mut live_sidecar_present = false;
+            let mut live_sidecar_sha256: Option<String> = None;
+            let mut sidecar_rejection_reason: Option<String> = None;
+            let mut live_sidecar_verified_mat: Option<MaterialKind> = None;
+
+            if is_step {
+                let sc_probe = probe_step_sidecar(path);
+                sidecar_path_opt = Some(sc_probe.path.display().to_string());
+                live_sidecar_present = sc_probe.present;
+                live_sidecar_sha256 = sc_probe.sha256.clone();
+                if let Some(ref sc_err) = sc_probe.read_error {
+                    sidecar_rejection_reason = Some(sc_err.clone());
+                } else if live_sidecar_present {
+                    if let Some(ref live_sha) = live_source_sha256 {
+                        let check_vol = live_volume_mm3.or(recorded_volume_mm3);
+                        let check_faces = live_face_count.or(recorded_face_count);
+                        if let (Some(v), Some(fc)) = (check_vol, check_faces) {
+                            match crate::step_validation::verify_step_material_sidecar(
+                                &sc_probe.path,
+                                live_sha,
+                                v,
+                                fc,
+                            ) {
+                                crate::step_validation::StepSidecarMaterialCheck::NotPresent => {}
+                                crate::step_validation::StepSidecarMaterialCheck::Verified {
+                                    material: sc_mat,
+                                    ..
+                                } => {
+                                    live_sidecar_verified_mat = Some(sc_mat);
+                                    if detected_live_material.is_none()
+                                        && !step_found_semantic_entities
+                                    {
+                                        detected_live_material = Some(sc_mat);
+                                        detected_live_material_status =
+                                            Some(MaterialAssignmentStatus::ImportedSidecarVerified);
+                                    }
+                                }
+                                crate::step_validation::StepSidecarMaterialCheck::Rejected {
+                                    reason,
+                                } => {
+                                    sidecar_rejection_reason = Some(reason);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1. Check RebuildOutput freshness against live file on disk
+            if let (Some(ref b_sha), Some(ref live_sha)) = (&build_step_sha, &live_source_sha256) {
+                if !b_sha.eq_ignore_ascii_case(live_sha) {
+                    drift = true;
+                    if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                        status = LinkedCadSourceStatus::SourceContentChanged;
+                    }
+                    reasons.push(format!(
+                        "RebuildOutput STEP SHA-256 ({b_sha}) does not match live file '{path_str}' ({live_sha})"
+                    ));
+                }
+            }
+
+            // 2. Check missing cryptographic source binding (legacy linked .hcad or unbound ImportedStep)
+            if recorded_source_sha256.is_none() {
+                drift = true;
+                if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                    status = LinkedCadSourceStatus::UnboundOrUnconfirmedDrift;
+                }
+                let live_mat_note = match detected_live_material {
+                    Some(m) => format!("; live source declares {m:?}"),
+                    None => String::new(),
+                };
+                let legacy_prov_note = self
+                    .step_import_provenance
+                    .iter()
+                    .find(|p| p.source_path == path_str)
+                    .and_then(|p| p.source_sha256.as_deref())
+                    .map(|old_sha| match live_source_sha256.as_deref() {
+                        Some(live_sha) if !old_sha.eq_ignore_ascii_case(live_sha) => {
+                            format!(" (legacy step_import_provenance SHA-256 {old_sha} != live {live_sha})")
+                        }
+                        _ => format!(" (legacy step_import_provenance SHA-256 {old_sha} lacks material binding)"),
+                    })
+                    .unwrap_or_default();
+                reasons.push(format!(
+                    "Linked CAD source '{path_str}' lacks a recorded cryptographic linked_source_sha256 material binding{legacy_prov_note}{live_mat_note}; explicit user confirmation required"
+                ));
+            } else if let (Some(ref rec_sha), Some(ref live_sha)) =
+                (&recorded_source_sha256, &live_source_sha256)
+            {
+                // 3. Check cryptographic source SHA-256 match
+                if !rec_sha.eq_ignore_ascii_case(live_sha) {
+                    drift = true;
+                    status = LinkedCadSourceStatus::SourceContentChanged;
+                    let live_mat_desc = match detected_live_material {
+                        Some(m) => format!("live source declares {m:?} ({})", m.name()),
+                        None => "live source has no verified material (UnassignedUnknown)".into(),
+                    };
+                    reasons.push(format!(
+                        "Linked CAD source '{path_str}' content changed: recorded SHA-256 {rec_sha} != live SHA-256 {live_sha}; previous material {:?} ({}) invalidated ({live_mat_desc}); explicit user re-confirmation required",
+                        self.material,
+                        self.material_status.as_str()
+                    ));
+                }
+            }
+
+            // 4. Check sidecar presence, SHA-256, and integrity
+            if is_step {
+                if live_sidecar_present != recorded_sidecar_present {
+                    drift = true;
+                    if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                        status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                    }
+                    let change_lbl = if live_sidecar_present {
+                        "added"
+                    } else {
+                        "removed"
+                    };
+                    let sc_disp = sidecar_path_opt.as_deref().unwrap_or(".pmi.json");
+                    reasons.push(format!(
+                        "Companion sidecar '{sc_disp}' was {change_lbl} since material provenance was bound (recorded_present={recorded_sidecar_present}, live_present={live_sidecar_present})"
+                    ));
+                } else if recorded_sidecar_present
+                    && live_sidecar_present
+                    && recorded_sidecar_sha256 != live_sidecar_sha256
+                {
+                    drift = true;
+                    if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                        status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                    }
+                    let sc_disp = sidecar_path_opt.as_deref().unwrap_or(".pmi.json");
+                    reasons.push(format!(
+                        "Companion sidecar '{sc_disp}' content changed: recorded SHA-256 {} != live SHA-256 {}",
+                        recorded_sidecar_sha256.as_deref().unwrap_or("none"),
+                        live_sidecar_sha256.as_deref().unwrap_or("none")
+                    ));
+                }
+
+                if idx == 0
+                    && self.material_status == MaterialAssignmentStatus::ImportedSidecarVerified
+                {
+                    if !live_sidecar_present {
+                        drift = true;
+                        if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                            status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                        }
+                        reasons.push(
+                            "ImportedSidecarVerified material invalidated: companion .pmi.json sidecar is missing"
+                                .into(),
+                        );
+                    } else if let Some(ref rej) = sidecar_rejection_reason {
+                        drift = true;
+                        if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                            status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                        }
+                        reasons.push(format!(
+                            "ImportedSidecarVerified material invalidated: sidecar verification failed ({rej})"
+                        ));
+                    } else if let Some(sc_mat) = live_sidecar_verified_mat {
+                        if sc_mat != self.material {
+                            drift = true;
+                            if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                                status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                            }
+                            reasons.push(format!(
+                                "ImportedSidecarVerified material ({:?}) conflicts with live verified sidecar material ({sc_mat:?})",
+                                self.material
+                            ));
+                        }
+                    }
+                } else if prior_sidecar_verified {
+                    if let Some(ref rej) = sidecar_rejection_reason {
+                        drift = true;
+                        if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                            status = LinkedCadSourceStatus::SidecarChangedOrTampered;
+                        }
+                        reasons.push(format!(
+                            "Previously verified companion .pmi.json sidecar failed integrity verification: {rej}"
+                        ));
+                    }
+                }
+            }
+
+            // 5. Defense-in-depth: verify live STEP semantic material agrees when claiming ImportedStepSemanticVerified
+            if idx == 0
+                && is_step
+                && live_source_sha256.is_some()
+                && self.material_status == MaterialAssignmentStatus::ImportedStepSemanticVerified
+                && detected_live_material != Some(self.material)
+            {
+                drift = true;
+                if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                    status = LinkedCadSourceStatus::SourceContentChanged;
+                }
+                reasons.push(format!(
+                    "Document claims ImportedStepSemanticVerified ({:?}) but live STEP '{path_str}' resolves to {:?}",
+                    self.material, detected_live_material
+                ));
+            }
+
+            // 6. Check geometry volume & face-count drift when live build geometry is available
+            if let (Some(rec_vol), Some(live_vol)) = (recorded_volume_mm3, live_volume_mm3) {
+                let rel_err = ((live_vol - rec_vol) / rec_vol.abs().max(1e-9)).abs();
+                if !live_vol.is_finite()
+                    || live_vol <= 0.0
+                    || rel_err > crate::step_validation::CAXIF_DEFAULT_REL_TOL
+                {
+                    drift = true;
+                    if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                        status = LinkedCadSourceStatus::GeometryChanged;
+                    }
+                    reasons.push(format!(
+                        "Linked CAD geometry volume changed for '{path_str}': recorded {rec_vol:.2} mm³ -> live {live_vol:.2} mm³ (rel_err={:.3}%)",
+                        rel_err * 100.0
+                    ));
+                }
+            }
+            if let (Some(rec_faces), Some(live_faces)) = (recorded_face_count, live_face_count) {
+                if live_faces != rec_faces {
+                    drift = true;
+                    if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                        status = LinkedCadSourceStatus::GeometryChanged;
+                    }
+                    reasons.push(format!(
+                        "Linked CAD geometry face count changed for '{path_str}': recorded {rec_faces} -> live {live_faces}"
+                    ));
+                }
+            }
+
+            // 7. Preserve prior unconfirmed drift across save/reload until explicit user re-confirmation
+            if prior_drift_unconfirmed {
+                drift = true;
+                if status == LinkedCadSourceStatus::VerifiedUnchanged {
+                    status = LinkedCadSourceStatus::UnboundOrUnconfirmedDrift;
+                }
+                if reasons.is_empty() {
+                    reasons.push(prior_drift_reason.unwrap_or_else(|| {
+                        format!(
+                            "Prior linked CAD source drift on '{path_str}' remains unconfirmed; explicit user re-confirmation required"
+                        )
+                    }));
+                }
+            }
+
+            entries.push(LinkedCadSourceAuditEntry {
+                feature_id: *feat_id,
+                feature_name: feat_name.clone(),
+                source_path: path_str,
+                status,
+                drift_detected: drift,
+                recorded_source_sha256,
+                live_source_sha256,
+                sidecar_path: sidecar_path_opt,
+                recorded_sidecar_present,
+                live_sidecar_present,
+                recorded_sidecar_sha256,
+                live_sidecar_sha256,
+                sidecar_rejection_reason,
+                recorded_volume_mm3,
+                live_volume_mm3,
+                recorded_face_count,
+                live_face_count,
+                detected_live_material,
+                detected_live_material_status,
+                detected_live_step_material_name,
+                detected_live_step_density_g_cm3,
+                reasons,
+            });
+        }
+
+        let drift_detected = entries.iter().any(|e| e.drift_detected);
+        let drift_reason = if drift_detected {
+            let joined: Vec<String> = entries
+                .iter()
+                .flat_map(|e| e.reasons.iter().cloned())
+                .collect();
+            if joined.is_empty() {
+                Some("Linked external CAD source provenance drift detected.".into())
+            } else {
+                Some(joined.join(" | "))
+            }
+        } else {
+            None
+        };
+        let detected_live_source_sha256 =
+            entries.first().and_then(|e| e.live_source_sha256.clone());
+        let detected_live_material = entries.first().and_then(|e| e.detected_live_material);
+        let effective_material_status = if drift_detected {
+            MaterialAssignmentStatus::UnassignedUnknown
+        } else {
+            self.material_status
+        };
+        let effective_material_verified = !drift_detected && self.material_status.is_verified();
+
+        LinkedCadSourceAuditReport {
+            has_linked_sources: true,
+            drift_detected,
+            effective_material_status,
+            effective_material_verified,
+            drift_reason,
+            detected_live_source_sha256,
+            detected_live_material,
+            entries,
+        }
+    }
+
+    /// Reconciles live external linked CAD sources onto `self.material_status`,
+    /// `self.material_provenance`, and `self.step_import_provenance`.
+    ///
+    /// - For native `.hcad` documents (0 external linked CAD features) or unchanged linked CAD
+    ///   sources: performs ZERO mutations (preserving bit-identical `ContentHash`).
+    /// - Whenever ANY linked source drifted, went missing, had a changed/tampered sidecar,
+    ///   changed geometry, or lacked a cryptographic binding: IMMEDIATELY fails closed by demoting
+    ///   `self.material_status` to [`MaterialAssignmentStatus::UnassignedUnknown`], setting
+    ///   `source_drift_detected = true` with the exact diagnostic, AND updating stored source
+    ///   SHAs so saving `reopened.hcad` NEVER preserves stale pre-swap SHAs or stale verified
+    ///   material status!
+    pub fn reconcile_linked_cad_sources(
+        &mut self,
+        build: Option<&RebuildOutput>,
+    ) -> LinkedCadSourceAuditReport {
+        let report = self.audit_linked_cad_sources(build);
+        if !report.has_linked_sources || !report.drift_detected {
+            return report;
+        }
+
+        let prev_prov = self.material_provenance.clone();
+        self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+
+        let primary = report.entries.first();
+        let reason_txt = report.drift_reason.clone().unwrap_or_else(|| {
+            "Linked external CAD source drift detected; explicit user re-confirmation required."
+                .into()
+        });
+        let primary_vol = primary.and_then(|e| e.live_volume_mm3).or_else(|| {
+            prev_prov
+                .as_ref()
+                .and_then(|p| p.linked_expected_volume_mm3)
+        });
+        let primary_faces = primary.and_then(|e| e.live_face_count).or_else(|| {
+            prev_prov
+                .as_ref()
+                .and_then(|p| p.linked_expected_face_count)
+        });
+
+        let additional: Vec<LinkedCadSourceBinding> = report
+            .entries
+            .iter()
+            .skip(1)
+            .map(|e| LinkedCadSourceBinding {
+                feature_id: e.feature_id,
+                source_path: e.source_path.clone(),
+                source_sha256: e.live_source_sha256.clone(),
+                sidecar_path: e.sidecar_path.clone(),
+                sidecar_sha256: e.live_sidecar_sha256.clone(),
+                sidecar_present: e.live_sidecar_present,
+                expected_volume_mm3: e.live_volume_mm3.or(e.recorded_volume_mm3),
+                expected_face_count: e.live_face_count.or(e.recorded_face_count),
+            })
+            .collect();
+
+        self.material_provenance = Some(MaterialProvenanceRecord {
+            status: MaterialAssignmentStatus::UnassignedUnknown,
+            source_detail: format!("UnassignedUnknown (linked CAD source drift): {reason_txt}"),
+            step_material_name: primary.and_then(|e| e.detected_live_step_material_name.clone()),
+            step_density_g_cm3: primary.and_then(|e| e.detected_live_step_density_g_cm3),
+            sidecar_verified: false,
+            sidecar_rejection_reason: primary.and_then(|e| e.sidecar_rejection_reason.clone()),
+            linked_source_path: primary.map(|e| e.source_path.clone()),
+            linked_source_sha256: primary.and_then(|e| e.live_source_sha256.clone()),
+            linked_sidecar_path: primary.and_then(|e| e.sidecar_path.clone()),
+            linked_sidecar_sha256: primary.and_then(|e| e.live_sidecar_sha256.clone()),
+            linked_sidecar_present: primary.is_some_and(|e| e.live_sidecar_present),
+            linked_expected_volume_mm3: primary_vol,
+            linked_expected_face_count: primary_faces,
+            source_drift_detected: true,
+            source_drift_reason: Some(reason_txt),
+            detected_live_source_sha256: report.detected_live_source_sha256.clone(),
+            detected_live_material: report.detected_live_material,
+            additional_linked_sources: additional,
+        });
+
+        if let Some(b) = build {
+            self.record_step_import_provenance(&b.step_import_reports);
+        }
+        for entry in &report.entries {
+            for prov in &mut self.step_import_provenance {
+                if prov.source_path == entry.source_path {
+                    prov.source_sha256 = entry.live_source_sha256.clone();
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Rebuilds the document and automatically reconciles any linked external CAD source drift
+    /// onto `self`, guaranteeing `out.mass_grams == 0.0` whenever drift is detected.
+    pub fn rebuild_and_reconcile(
+        &mut self,
+        linear_deflection: f64,
+    ) -> (RebuildOutput, LinkedCadSourceAuditReport) {
+        let mut out = self.rebuild(linear_deflection);
+        let report = self.reconcile_linked_cad_sources(Some(&out));
+        if !report.effective_material_verified {
+            out.mass_grams = 0.0;
+        }
+        (out, report)
+    }
+
+    /// Incrementally rebuilds the document using `cache` and automatically reconciles any linked
+    /// external CAD source drift onto `self`, guaranteeing `out.mass_grams == 0.0` on drift.
+    pub fn rebuild_incremental_and_reconcile(
+        &mut self,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+    ) -> (RebuildOutput, LinkedCadSourceAuditReport) {
+        let mut out = self.rebuild_incremental(cache, linear_deflection);
+        let report = self.reconcile_linked_cad_sources(Some(&out));
+        if !report.effective_material_verified {
+            out.mass_grams = 0.0;
+        }
+        (out, report)
+    }
+
+    /// Explicit user re-confirmation of refreshed linked external CAD source(s) against `build`.
+    ///
+    /// - Verifies that every active linked CAD file exists on disk as a regular non-symlink file,
+    ///   that `build` produced a valid positive-volume 3D solid, and that `build` matches the
+    ///   current live linked source bytes on disk (rejecting stale `RebuildOutput`s).
+    /// - Re-binds cryptographic `linked_source_sha256`, `linked_sidecar_sha256`,
+    ///   `linked_sidecar_present`, and geometry (`linked_expected_volume_mm3` /
+    ///   `linked_expected_face_count`) to the current live files and clears `source_drift_detected`.
+    /// - When `explicit_material_override` is `Some(mat)`: applies `ExplicitUserAssigned(mat)`
+    ///   bound to the refreshed source snapshot.
+    /// - When `explicit_material_override` is `None`: re-evaluates the live STEP ISO 10303
+    ///   semantic material / cryptographically verified `.pmi.json` sidecar; FAILS CLOSED (`Err`)
+    ///   if the refreshed source has NO verified material or carries a tampered/conflicting
+    ///   `.pmi.json` sidecar!
+    pub fn confirm_linked_cad_source_refresh(
+        &mut self,
+        build: &RebuildOutput,
+        explicit_material_override: Option<MaterialKind>,
+    ) -> Result<LinkedCadSourceAuditReport, String> {
+        let active_linked = self.active_linked_cad_features();
+        if active_linked.is_empty() {
+            if let Some(mat) = explicit_material_override {
+                self.assign_material_explicit(mat);
+            }
+            return Ok(self.audit_linked_cad_sources(Some(build)));
+        }
+
+        if build.solid.is_none()
+            || !build.mass_props.volume_mm3.is_finite()
+            || build.mass_props.volume_mm3 <= 0.0
+        {
+            let _ = self.reconcile_linked_cad_sources(Some(build));
+            return Err(
+                "Linked CAD source refresh rejected (fail-closed): RebuildOutput contains no valid positive-volume 3D solid."
+                    .into(),
+            );
+        }
+
+        // Verify every active linked CAD file exists, is readable, and matches `build`'s STEP SHA (if recorded).
+        for (fid, _, path) in &active_linked {
+            let raw = match read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = self.reconcile_linked_cad_sources(Some(build));
+                    return Err(format!(
+                        "Linked CAD source refresh rejected (fail-closed): source '{}' cannot be read ({e}).",
+                        path.display()
+                    ));
+                }
+            };
+            let live_sha = crate::drawing::sha256_hex(&raw);
+            if let Some(rep_sha) = build
+                .step_import_reports
+                .get(fid)
+                .and_then(|r| r.source_sha256.as_deref())
+            {
+                if !rep_sha.eq_ignore_ascii_case(&live_sha) {
+                    let _ = self.reconcile_linked_cad_sources(Some(build));
+                    return Err(format!(
+                        "Linked CAD source refresh rejected (fail-closed): RebuildOutput is stale for '{}' (build SHA-256 {rep_sha} != live SHA-256 {live_sha}) — rebuild before confirming.",
+                        path.display()
+                    ));
+                }
+            }
+        }
+
+        let Some((_, _, primary_path)) = active_linked.first() else {
+            return Err("No active linked CAD source found.".into());
+        };
+        let primary_path_owned = primary_path.clone();
+        self.record_step_import_provenance(&build.step_import_reports);
+
+        if let Some(override_mat) = explicit_material_override {
+            // Update honest geometry provenance for the refreshed source format, then bind explicit user override.
+            self.apply_cad_import_provenance(&primary_path_owned, build);
+            self.assign_material_explicit_with_build(override_mat, build);
+            let report = self.audit_linked_cad_sources(Some(build));
+            if report.drift_detected {
+                return Err(format!(
+                    "Linked CAD source refresh did not clear drift: {}",
+                    report
+                        .drift_reason
+                        .unwrap_or_else(|| "unknown drift".into())
+                ));
+            }
+            return Ok(report);
+        }
+
+        // No explicit override: re-evaluate live STEP ISO 10303 semantic material / verified sidecar.
+        self.apply_cad_import_provenance(&primary_path_owned, build);
+
+        // Reject tampered/conflicting sidecars fail-closed when confirming without an explicit override!
+        let sidecar_rej = self
+            .material_provenance
+            .as_ref()
+            .and_then(|p| p.sidecar_rejection_reason.clone());
+        if let Some(ref rej) = sidecar_rej {
+            self.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+            if let Some(ref mut prov) = self.material_provenance {
+                prov.status = MaterialAssignmentStatus::UnassignedUnknown;
+                prov.sidecar_verified = false;
+                prov.source_drift_detected = true;
+                prov.source_drift_reason = Some(format!(
+                    "Linked CAD source refresh rejected: companion .pmi.json sidecar failed integrity/consistency verification ({rej})"
+                ));
+                prov.source_detail = format!(
+                    "UnassignedUnknown: linked CAD source refresh failed closed due to rejected sidecar ({rej})"
+                );
+            }
+            return Err(format!(
+                "Linked CAD source refresh rejected (fail-closed): companion .pmi.json sidecar failed verification ({rej}); fix/remove sidecar or supply explicit_material_override."
+            ));
+        }
+
+        if !self.material_status.is_verified() {
+            let detail = self
+                .material_provenance
+                .as_ref()
+                .map(|p| p.source_detail.clone())
+                .unwrap_or_else(|| "no verified material in refreshed linked CAD source".into());
+            if let Some(ref mut prov) = self.material_provenance {
+                prov.source_drift_detected = true;
+                prov.source_drift_reason = Some(format!(
+                    "Linked CAD source refresh failed closed without explicit override: {detail}"
+                ));
+            }
+            return Err(format!(
+                "Linked CAD source refresh rejected (fail-closed): refreshed source '{}' has no verified material ({detail}); supply explicit_material_override.",
+                primary_path_owned.display()
+            ));
+        }
+
+        let report = self.audit_linked_cad_sources(Some(build));
+        if report.drift_detected || !report.effective_material_verified {
+            return Err(format!(
+                "Linked CAD source refresh failed post-check: {}",
+                report
+                    .drift_reason
+                    .unwrap_or_else(|| "unverified linked material provenance".into())
+            ));
+        }
+        Ok(report)
     }
 
     /// Inspects an imported neutral CAD file (`STEP`/`IGES`/`STL`/`BREP`) together with its
@@ -1585,10 +2848,43 @@ impl PartDocument {
             .map(|e| e.trim().to_ascii_lowercase())
             .unwrap_or_default();
 
+        let active_linked = self.active_linked_cad_features();
+        let primary_fid = active_linked.first().map(|(fid, _, _)| *fid);
+        let (expected_vol, expected_faces) = if let Some(fid) = primary_fid {
+            self.extract_linked_source_geometry(
+                fid,
+                build.solid.is_some(),
+                build.mass_props,
+                &build.step_import_reports,
+            )
+        } else {
+            let v = (build.solid.is_some()
+                && build.mass_props.volume_mm3.is_finite()
+                && build.mass_props.volume_mm3 > 0.0)
+                .then_some(build.mass_props.volume_mm3);
+            let fc = (build.solid.is_some() && build.mass_props.num_faces > 0)
+                .then_some(build.mass_props.num_faces);
+            (v, fc)
+        };
+        let additional_linked = if active_linked.len() > 1 {
+            self.capture_additional_linked_bindings(
+                &active_linked[1..],
+                Some((
+                    build.solid.is_some(),
+                    build.mass_props,
+                    &build.step_import_reports,
+                )),
+                self.material_provenance.as_ref(),
+            )
+        } else {
+            Vec::new()
+        };
+
+        let raw_bytes = read_regular_file_bytes_bounded(path, MAX_LINKED_CAD_FILE_BYTES).ok();
+        let actual_sha256 = raw_bytes.as_deref().map(crate::drawing::sha256_hex);
+
         match ext.as_str() {
             "step" | "stp" => {
-                let raw_bytes = std::fs::read(path).ok();
-                let actual_sha256 = raw_bytes.as_deref().map(crate::drawing::sha256_hex);
                 let step_txt = raw_bytes
                     .as_deref()
                     .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1601,17 +2897,18 @@ impl PartDocument {
                 };
                 self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
                     format: neutral_fmt,
-                    original_path: orig_path,
+                    original_path: orig_path.clone(),
                     has_native_feature_history: false,
                     format_limitations: vec![
                         "STEP (ISO 10303) transfers exact B-Rep geometry (and optional AP242 PMI / semantic material), not native parametric Hainbuch sketch/feature history.".into(),
                     ],
                 };
 
-                let sidecar_path = path.with_extension("pmi.json");
+                let sc_probe = probe_step_sidecar(path);
+                let sidecar_path_str = sc_probe.path.display().to_string();
                 let sidecar_check = if let Some(ref sha) = actual_sha256 {
                     crate::step_validation::verify_step_material_sidecar(
-                        &sidecar_path,
+                        &sc_probe.path,
                         sha,
                         build.mass_props.volume_mm3,
                         build.mass_props.num_faces,
@@ -1663,6 +2960,18 @@ impl PartDocument {
                         step_density_g_cm3: sem.density_g_cm3,
                         sidecar_verified,
                         sidecar_rejection_reason,
+                        linked_source_path: Some(orig_path),
+                        linked_source_sha256: actual_sha256,
+                        linked_sidecar_path: Some(sidecar_path_str),
+                        linked_sidecar_sha256: sc_probe.sha256,
+                        linked_sidecar_present: sc_probe.present,
+                        linked_expected_volume_mm3: expected_vol,
+                        linked_expected_face_count: expected_faces,
+                        source_drift_detected: false,
+                        source_drift_reason: None,
+                        detected_live_source_sha256: None,
+                        detected_live_material: None,
+                        additional_linked_sources: additional_linked,
                     });
                 } else {
                     // No verified STEP semantic material -> check verified sidecar ONLY if STEP
@@ -1685,6 +2994,18 @@ impl PartDocument {
                                 step_density_g_cm3: Some(sidecar_mat.density_g_cm3()),
                                 sidecar_verified: true,
                                 sidecar_rejection_reason: None,
+                                linked_source_path: Some(orig_path),
+                                linked_source_sha256: actual_sha256,
+                                linked_sidecar_path: Some(sidecar_path_str),
+                                linked_sidecar_sha256: sc_probe.sha256,
+                                linked_sidecar_present: sc_probe.present,
+                                linked_expected_volume_mm3: expected_vol,
+                                linked_expected_face_count: expected_faces,
+                                source_drift_detected: false,
+                                source_drift_reason: None,
+                                detected_live_source_sha256: None,
+                                detected_live_material: None,
+                                additional_linked_sources: additional_linked,
                             });
                         }
                         crate::step_validation::StepSidecarMaterialCheck::Verified {
@@ -1710,6 +3031,18 @@ impl PartDocument {
                                 step_density_g_cm3: sem.density_g_cm3,
                                 sidecar_verified: false,
                                 sidecar_rejection_reason: Some(reason),
+                                linked_source_path: Some(orig_path),
+                                linked_source_sha256: actual_sha256,
+                                linked_sidecar_path: Some(sidecar_path_str),
+                                linked_sidecar_sha256: sc_probe.sha256,
+                                linked_sidecar_present: sc_probe.present,
+                                linked_expected_volume_mm3: expected_vol,
+                                linked_expected_face_count: expected_faces,
+                                source_drift_detected: false,
+                                source_drift_reason: None,
+                                detected_live_source_sha256: None,
+                                detected_live_material: None,
+                                additional_linked_sources: additional_linked,
                             });
                         }
                         crate::step_validation::StepSidecarMaterialCheck::Rejected { reason } => {
@@ -1723,6 +3056,18 @@ impl PartDocument {
                                 step_density_g_cm3: sem.density_g_cm3,
                                 sidecar_verified: false,
                                 sidecar_rejection_reason: Some(reason),
+                                linked_source_path: Some(orig_path),
+                                linked_source_sha256: actual_sha256,
+                                linked_sidecar_path: Some(sidecar_path_str),
+                                linked_sidecar_sha256: sc_probe.sha256,
+                                linked_sidecar_present: sc_probe.present,
+                                linked_expected_volume_mm3: expected_vol,
+                                linked_expected_face_count: expected_faces,
+                                source_drift_detected: false,
+                                source_drift_reason: None,
+                                detected_live_source_sha256: None,
+                                detected_live_material: None,
+                                additional_linked_sources: additional_linked,
                             });
                         }
                         crate::step_validation::StepSidecarMaterialCheck::NotPresent => {
@@ -1746,6 +3091,18 @@ impl PartDocument {
                                 step_density_g_cm3: sem.density_g_cm3,
                                 sidecar_verified: false,
                                 sidecar_rejection_reason: None,
+                                linked_source_path: Some(orig_path),
+                                linked_source_sha256: actual_sha256,
+                                linked_sidecar_path: Some(sidecar_path_str),
+                                linked_sidecar_sha256: sc_probe.sha256,
+                                linked_sidecar_present: sc_probe.present,
+                                linked_expected_volume_mm3: expected_vol,
+                                linked_expected_face_count: expected_faces,
+                                source_drift_detected: false,
+                                source_drift_reason: None,
+                                detected_live_source_sha256: None,
+                                detected_live_material: None,
+                                additional_linked_sources: additional_linked,
                             });
                         }
                     }
@@ -1755,7 +3112,7 @@ impl PartDocument {
                 let tri_faces = build.mass_props.num_faces as usize;
                 self.geometry_provenance = GeometrySourceProvenance::ImportedFacetedMesh {
                     format: NeutralCadFormat::Stl,
-                    original_path: orig_path,
+                    original_path: orig_path.clone(),
                     triangle_face_count: tri_faces,
                     has_native_feature_history: false,
                     is_faceted_mesh: true,
@@ -1769,16 +3126,18 @@ impl PartDocument {
                 self.material_provenance = Some(MaterialProvenanceRecord {
                     status: MaterialAssignmentStatus::UnassignedUnknown,
                     source_detail: "UnassignedUnknown: STL faceted mesh format carries no engineering material or density metadata; explicit user material assignment required.".into(),
-                    step_material_name: None,
-                    step_density_g_cm3: None,
-                    sidecar_verified: false,
-                    sidecar_rejection_reason: None,
+                    linked_source_path: Some(orig_path),
+                    linked_source_sha256: actual_sha256,
+                    linked_expected_volume_mm3: expected_vol,
+                    linked_expected_face_count: expected_faces,
+                    additional_linked_sources: additional_linked,
+                    ..MaterialProvenanceRecord::default()
                 });
             }
             "iges" | "igs" => {
                 self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
                     format: NeutralCadFormat::Iges,
-                    original_path: orig_path,
+                    original_path: orig_path.clone(),
                     has_native_feature_history: false,
                     format_limitations: vec![
                         "IGES 5.3 is a geometry-only neutral interchange format without native parametric feature history or verified engineering material metadata.".into(),
@@ -1789,16 +3148,18 @@ impl PartDocument {
                 self.material_provenance = Some(MaterialProvenanceRecord {
                     status: MaterialAssignmentStatus::UnassignedUnknown,
                     source_detail: "UnassignedUnknown: IGES 5.3 interchange format carries no verified engineering material or density metadata; explicit user material assignment required.".into(),
-                    step_material_name: None,
-                    step_density_g_cm3: None,
-                    sidecar_verified: false,
-                    sidecar_rejection_reason: None,
+                    linked_source_path: Some(orig_path),
+                    linked_source_sha256: actual_sha256,
+                    linked_expected_volume_mm3: expected_vol,
+                    linked_expected_face_count: expected_faces,
+                    additional_linked_sources: additional_linked,
+                    ..MaterialProvenanceRecord::default()
                 });
             }
             "brep" | "brp" => {
                 self.geometry_provenance = GeometrySourceProvenance::ImportedNeutralBRep {
                     format: NeutralCadFormat::Brep,
-                    original_path: orig_path,
+                    original_path: orig_path.clone(),
                     has_native_feature_history: false,
                     format_limitations: vec![
                         "OpenCASCADE native BREP carries exact B-Rep geometry only without parametric feature history or engineering material metadata.".into(),
@@ -1808,10 +3169,12 @@ impl PartDocument {
                 self.material_provenance = Some(MaterialProvenanceRecord {
                     status: MaterialAssignmentStatus::UnassignedUnknown,
                     source_detail: "UnassignedUnknown: BREP geometry file carries no engineering material metadata; explicit user material assignment required.".into(),
-                    step_material_name: None,
-                    step_density_g_cm3: None,
-                    sidecar_verified: false,
-                    sidecar_rejection_reason: None,
+                    linked_source_path: Some(orig_path),
+                    linked_source_sha256: actual_sha256,
+                    linked_expected_volume_mm3: expected_vol,
+                    linked_expected_face_count: expected_faces,
+                    additional_linked_sources: additional_linked,
+                    ..MaterialProvenanceRecord::default()
                 });
             }
             _ => {
@@ -1821,10 +3184,12 @@ impl PartDocument {
                     source_detail:
                         "UnassignedUnknown: imported CAD file has no verified material provenance."
                             .into(),
-                    step_material_name: None,
-                    step_density_g_cm3: None,
-                    sidecar_verified: false,
-                    sidecar_rejection_reason: None,
+                    linked_source_path: Some(orig_path),
+                    linked_source_sha256: actual_sha256,
+                    linked_expected_volume_mm3: expected_vol,
+                    linked_expected_face_count: expected_faces,
+                    additional_linked_sources: additional_linked,
+                    ..MaterialProvenanceRecord::default()
                 });
             }
         }
@@ -2824,15 +4189,24 @@ impl PartDocument {
         mesh: Option<&RenderMesh>,
     ) -> FeatureId {
         let face_signatures = match mesh {
-            Some(m) => face_ids
-                .iter()
-                .filter_map(|&fid| {
-                    m.faces
-                        .iter()
-                        .find(|f| f.id == fid)
-                        .map(FaceSignature::from)
-                })
-                .collect(),
+            Some(m) => {
+                let collected: Vec<FaceSignature> = face_ids
+                    .iter()
+                    .filter_map(|&fid| {
+                        m.faces
+                            .iter()
+                            .find(|f| f.id == fid)
+                            .map(FaceSignature::from)
+                    })
+                    .collect();
+                // Only attach signatures when every requested face ID resolved in `mesh`;
+                // otherwise preserve empty signatures so raw `face_ids` trigger exact fail-closed bounds checks.
+                if collected.len() == face_ids.len() {
+                    collected
+                } else {
+                    Vec::new()
+                }
+            }
             None => Vec::new(),
         };
         self.push_feature(
@@ -3372,6 +4746,11 @@ impl PartDocument {
         self.validate_finite_fields()?;
         let mut out = self.clone();
         out.schema_version = CURRENT_SCHEMA_VERSION;
+        // Reconcile any active linked CAD source drift before persisting so save/reopen NEVER
+        // preserves stale pre-swap SHAs or stale ImportedStepSemanticVerified status!
+        if out.has_external_linked_cad_sources() {
+            let _ = out.reconcile_linked_cad_sources(None);
+        }
         let doc_json = serde_json::to_string_pretty(&out)?;
         let Some(env) = envelope else {
             return Ok(doc_json);
@@ -3426,18 +4805,24 @@ impl PartDocument {
     }
 
     /// Loads a `.hcad` file through the bounded regular-file reader (rejecting symlinks, FIFOs,
-    /// directories, devices, oversized files, duplicate JSON keys, and non-finite floats).
+    /// directories, devices, oversized files, duplicate JSON keys, and non-finite floats), and
+    /// automatically reconciles any active linked external CAD sources against live disk state.
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
         let json = crate::project::read_regular_text_bounded(
             path,
             crate::project::MAX_DOCUMENT_JSON_BYTES,
             ".hcad Dokument",
         )?;
-        Self::from_json_str(&json)
+        let mut doc = Self::from_json_str(&json)?;
+        if doc.has_external_linked_cad_sources() {
+            let _ = doc.reconcile_linked_cad_sources(None);
+        }
+        Ok(doc)
     }
 
     /// Loads a `.hcad` file together with its optional out-of-band
-    /// [`crate::evidence::PersistedEvidenceEnvelope`] through the bounded regular-file reader.
+    /// [`crate::evidence::PersistedEvidenceEnvelope`] through the bounded regular-file reader,
+    /// automatically reconciling any active linked external CAD sources against live disk state.
     /// Rejects symlinks, FIFOs, oversized files, duplicate JSON keys, non-finite floats, and
     /// corrupt or tampered envelopes strictly fail-closed (`Err(CoreError::InvalidDocument)`).
     pub fn load_from_file_with_evidence(
@@ -3448,7 +4833,11 @@ impl PartDocument {
             crate::project::MAX_DOCUMENT_JSON_BYTES,
             ".hcad Dokument",
         )?;
-        Self::from_json_str_with_evidence(&json)
+        let (mut doc, env) = Self::from_json_str_with_evidence(&json)?;
+        if doc.has_external_linked_cad_sources() {
+            let _ = doc.reconcile_linked_cad_sources(None);
+        }
+        Ok((doc, env))
     }
 
     /// Parses a `.hcad` JSON string together with its optional out-of-band
@@ -3557,6 +4946,20 @@ impl PartDocument {
         };
         doc.repair_ids()?;
         doc.validate_finite_fields()?;
+        // Fail closed on legacy neutral-only CAD imports (.hcad & embedded .hcproj) whose missing
+        // `material_status` deserialized to default `NativeDocumentAuthoritative` with synthetic
+        // default Steel (never blanket-downgrading genuine native documents or bound imports!).
+        if doc.is_legacy_unbound_neutral_import() {
+            let reason = "Legacy neutral CAD import missing material_status and linked_source_sha256 — default native_document_authoritative synthetic material rejected fail-closed; explicit refresh or material assignment required.".to_string();
+            doc.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+            let mut prov = doc.material_provenance.unwrap_or_default();
+            prov.status = MaterialAssignmentStatus::UnassignedUnknown;
+            prov.source_detail = format!("UnassignedUnknown (legacy neutral CAD import): {reason}");
+            prov.sidecar_verified = false;
+            prov.source_drift_detected = true;
+            prov.source_drift_reason = Some(reason);
+            doc.material_provenance = Some(prov);
+        }
         Ok(doc)
     }
 

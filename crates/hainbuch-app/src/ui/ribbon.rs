@@ -1962,17 +1962,23 @@ pub fn draw_command_ribbon(
                             ui.selectable_value(&mut selection.filter, f, f.label_de());
                         }
                         ui.separator();
+                        let ribbon_mat_verified =
+                            ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted();
                         ui.label(
                             RichText::new("Werkstoff:").small().color(
-                                if ctrl.doc.has_verified_material() {
+                                if ribbon_mat_verified {
                                     CAD_MUTED
                                 } else {
                                     HAINBUCH_RED
                                 },
                             ),
                         );
-                        let mat_selected_txt = if ctrl.doc.has_verified_material() {
+                        let mat_selected_txt = if ribbon_mat_verified {
                             RichText::new(ctrl.doc.material_display_name())
+                        } else if ctrl.is_linked_source_drifted() {
+                            RichText::new("DRIFT / UNBEKANNT")
+                                .strong()
+                                .color(HAINBUCH_RED)
                         } else {
                             RichText::new("UNBEKANNT / nicht zugeordnet")
                                 .strong()
@@ -1982,7 +1988,7 @@ pub fn draw_command_ribbon(
                             .selected_text(mat_selected_txt)
                             .width(195.0)
                             .show_ui(ui, |ui| {
-                                if !ctrl.doc.has_verified_material() {
+                                if !ribbon_mat_verified {
                                     ui.colored_label(
                                         CAD_AMBER,
                                         RichText::new(
@@ -1994,8 +2000,7 @@ pub fn draw_command_ribbon(
                                     ui.separator();
                                 }
                                 for mat in MaterialKind::ALL {
-                                    let is_cur = ctrl.doc.has_verified_material()
-                                        && ctrl.doc.material == mat;
+                                    let is_cur = ribbon_mat_verified && ctrl.doc.material == mat;
                                     if ui.selectable_label(is_cur, mat.name()).clicked()
                                         && !is_cur
                                         && ctrl.assign_material_explicit_with_undo(
@@ -2007,7 +2012,7 @@ pub fn draw_command_ribbon(
                                     }
                                 }
                             });
-                        if !ctrl.doc.has_verified_material() {
+                        if !ribbon_mat_verified {
                             let prov = ctrl.doc.material_provenance_effective();
                             let tip = match prov.sidecar_rejection_reason {
                                 Some(ref reason) => format!(

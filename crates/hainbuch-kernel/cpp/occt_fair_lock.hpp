@@ -9,9 +9,11 @@
 // Strict lock hierarchy:
 //   1. `FairOcctMutex` (logical exclusive ownership of OCCT kernel)
 //   2. `g_occt_exchange_mutex` (only ever acquired inside `FairOcctMutex`)
-//   3. Pure leaf locks (NEVER acquire any other lock, NEVER invoke destructors/OCCT while held):
-//      - `FairOcctMutex::state_mu_`
-//      - `BoundedRetireQueue::retire_mu_`
+//   3. `FairOcctMutex::state_mu_` (leaf lock, except it may inspect `pre_unlock_has_pending_hook_`
+//      to check `BoundedRetireQueue::retire_mu_` before transitioning to idle; NEVER invokes
+//      destructors or OCCT while held)
+//   4. `BoundedRetireQueue::retire_mu_` (pure leaf lock: NEVER acquires `state_mu_` or any other
+//      lock, NEVER invokes destructors or OCCT while held)
 
 #include <algorithm>
 #include <array>
@@ -35,6 +37,8 @@ struct FairMutexGlobalProfile {
     uint64_t cancelled_wait_ns = 0;
     uint64_t max_wait_ns = 0;
     uint64_t total_hold_ns = 0;
+    uint64_t wrong_owner_unlock_rejections = 0;
+    uint64_t double_unlock_rejections = 0;
 };
 
 struct FairMutexThreadProfile {
@@ -45,6 +49,8 @@ struct FairMutexThreadProfile {
     uint64_t cancelled_wait_ns = 0;
     uint64_t max_wait_ns = 0;
     uint64_t total_hold_ns = 0;
+    uint64_t wrong_owner_unlock_rejections = 0;
+    uint64_t double_unlock_rejections = 0;
 };
 
 inline FairMutexThreadProfile& current_thread_occt_mutex_profile() noexcept {
@@ -61,9 +67,16 @@ enum class FairLockResult {
     Cancelled,
 };
 
+enum class FairUnlockResult : uint8_t {
+    Unlocked = 0,
+    WrongOwner = 1,
+    DoubleUnlock = 2,
+};
+
 class FairOcctMutex {
 public:
     using PreUnlockHook = void (*)(void*) noexcept;
+    using PreUnlockHasPendingHook = bool (*)(void*) noexcept;
 
     explicit FairOcctMutex(bool track_tls_profile = true) noexcept
         : track_tls_profile_(track_tls_profile) {}
@@ -75,9 +88,13 @@ public:
     FairOcctMutex(FairOcctMutex&&) = delete;
     FairOcctMutex& operator=(FairOcctMutex&&) = delete;
 
-    void set_pre_unlock_hook(PreUnlockHook hook, void* ctx) noexcept {
+    void set_pre_unlock_hook(
+        PreUnlockHook hook,
+        void* ctx,
+        PreUnlockHasPendingHook has_pending_hook = nullptr) noexcept {
         std::lock_guard<std::mutex> lk(state_mu_);
         pre_unlock_hook_ = hook;
+        pre_unlock_has_pending_hook_ = has_pending_hook;
         pre_unlock_hook_ctx_ = ctx;
     }
 
@@ -114,53 +131,53 @@ public:
         return lock_impl(/*cancellable=*/true, std::forward<CancelPred>(is_cancelled));
     }
 
-    void unlock() noexcept {
+    FairUnlockResult unlock() noexcept {
+        const std::thread::id self = std::this_thread::get_id();
         PreUnlockHook hook = nullptr;
+        PreUnlockHasPendingHook has_pending_hook = nullptr;
         void* hook_ctx = nullptr;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
-            if (recursion_depth_ == 0 || owner_ != std::this_thread::get_id()) {
-                return;
+            if (recursion_depth_ == 0 || owner_ == std::thread::id{}) {
+                double_unlock_rejections_.fetch_add(1, std::memory_order_relaxed);
+                if (track_tls_profile_) {
+                    ++current_thread_occt_mutex_profile().double_unlock_rejections;
+                }
+                return FairUnlockResult::DoubleUnlock;
+            }
+            if (owner_ != self) {
+                wrong_owner_unlock_rejections_.fetch_add(1, std::memory_order_relaxed);
+                if (track_tls_profile_) {
+                    ++current_thread_occt_mutex_profile().wrong_owner_unlock_rejections;
+                }
+                return FairUnlockResult::WrongOwner;
             }
             if (recursion_depth_ > 1) {
                 --recursion_depth_;
-                return;
+                return FairUnlockResult::Unlocked;
+            }
+            if (in_pre_unlock_hook_) {
+                // Defensive fail-closed rejection: an unbalanced unlock inside a pre-unlock
+                // destructor hook must never tear down the outer unlock's exclusive ownership.
+                double_unlock_rejections_.fetch_add(1, std::memory_order_relaxed);
+                if (track_tls_profile_) {
+                    ++current_thread_occt_mutex_profile().double_unlock_rejections;
+                }
+                return FairUnlockResult::DoubleUnlock;
             }
             // Outermost unlock: keep exclusive logical ownership (`owner_ == self`,
-            // `recursion_depth_ == 1`) while running the bounded retirement drain hook
-            // outside `state_mu_` to strictly preserve lock order (`kernel -> retire_mu_`).
-            if (!in_pre_unlock_hook_ && pre_unlock_hook_ != nullptr) {
+            // `recursion_depth_ == 1`) while running the retirement drain hook outside
+            // `state_mu_` to strictly preserve lock order (`kernel -> state_mu_ -> retire_mu_`).
+            if (pre_unlock_hook_ != nullptr) {
                 in_pre_unlock_hook_ = true;
                 hook = pre_unlock_hook_;
+                has_pending_hook = pre_unlock_has_pending_hook_;
                 hook_ctx = pre_unlock_hook_ctx_;
             }
         }
 
-        if (hook != nullptr) {
-            try {
-                hook(hook_ctx);
-            } catch (...) {
-            }
-        }
-
-        const uint64_t hold_ns = elapsed_ns(owner_hold_start_);
-        total_hold_ns_.fetch_add(hold_ns, std::memory_order_relaxed);
-        if (track_tls_profile_) {
-            current_thread_occt_mutex_profile().total_hold_ns += hold_ns;
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            if (hook != nullptr) {
-                in_pre_unlock_hook_ = false;
-            }
-            if (head_ != nullptr) {
-                handoff_head_locked();
-            } else {
-                owner_ = std::thread::id{};
-                recursion_depth_ = 0;
-            }
-        }
+        finish_outermost_unlock(hook, has_pending_hook, hook_ctx, /*record_hold=*/true);
+        return FairUnlockResult::Unlocked;
     }
 
     // Event-driven wakeup for cancellable waiters. Called after setting a cancellation flag.
@@ -184,6 +201,10 @@ public:
         out.cancelled_wait_ns = cancelled_wait_ns_.load(std::memory_order_relaxed);
         out.max_wait_ns = max_wait_ns_.load(std::memory_order_relaxed);
         out.total_hold_ns = total_hold_ns_.load(std::memory_order_relaxed);
+        out.wrong_owner_unlock_rejections =
+            wrong_owner_unlock_rejections_.load(std::memory_order_relaxed);
+        out.double_unlock_rejections =
+            double_unlock_rejections_.load(std::memory_order_relaxed);
         return out;
     }
 
@@ -195,6 +216,8 @@ public:
         cancelled_wait_ns_.store(0, std::memory_order_relaxed);
         max_wait_ns_.store(0, std::memory_order_relaxed);
         total_hold_ns_.store(0, std::memory_order_relaxed);
+        wrong_owner_unlock_rejections_.store(0, std::memory_order_relaxed);
+        double_unlock_rejections_.store(0, std::memory_order_relaxed);
     }
 
     size_t queued_waiter_count_for_test() const noexcept {
@@ -303,6 +326,77 @@ private:
         }
     }
 
+    void finish_outermost_unlock(
+        PreUnlockHook hook,
+        PreUnlockHasPendingHook has_pending_hook,
+        void* hook_ctx,
+        bool record_hold) noexcept {
+        // Bounded first batch outside `state_mu_` (drains at most `DRAIN_BATCH_LIMIT` items so
+        // an actively queued waiter is NEVER starved behind 256 frees!).
+        if (hook != nullptr) {
+            try {
+                hook(hook_ctx);
+            } catch (...) {
+            }
+        }
+
+        for (;;) {
+            bool drain_another_batch = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                if (head_ != nullptr) {
+                    // Active waiter waiting: hand off immediately after bounded batch!
+                    if (record_hold) {
+                        const uint64_t hold_ns = elapsed_ns(owner_hold_start_);
+                        total_hold_ns_.fetch_add(hold_ns, std::memory_order_relaxed);
+                        if (track_tls_profile_) {
+                            current_thread_occt_mutex_profile().total_hold_ns += hold_ns;
+                        }
+                        record_hold = false;
+                    }
+                    if (hook != nullptr) {
+                        in_pre_unlock_hook_ = false;
+                    }
+                    handoff_head_locked();
+                    return;
+                }
+
+                // Transitioning to IDLE (`head_ == nullptr`): atomically verify the retirement
+                // queue is empty under `state_mu_` (`state_mu_ -> retire_mu_`). If entries
+                // remain (e.g., > 24 queued items or a late enqueue arrived during drain),
+                // release `state_mu_` while retaining exclusive logical ownership and drain
+                // another bounded batch (re-checking for newly arrived waiters each iteration!).
+                if (hook != nullptr &&
+                    has_pending_hook != nullptr &&
+                    has_pending_hook(hook_ctx)) {
+                    drain_another_batch = true;
+                } else {
+                    if (record_hold) {
+                        const uint64_t hold_ns = elapsed_ns(owner_hold_start_);
+                        total_hold_ns_.fetch_add(hold_ns, std::memory_order_relaxed);
+                        if (track_tls_profile_) {
+                            current_thread_occt_mutex_profile().total_hold_ns += hold_ns;
+                        }
+                        record_hold = false;
+                    }
+                    if (hook != nullptr) {
+                        in_pre_unlock_hook_ = false;
+                    }
+                    owner_ = std::thread::id{};
+                    recursion_depth_ = 0;
+                    return;
+                }
+            }
+
+            if (drain_another_batch) {
+                try {
+                    hook(hook_ctx);
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     template <typename CancelPred>
     FairLockResult lock_impl(bool cancellable, CancelPred&& is_cancelled) noexcept {
         if (cancellable && is_cancelled()) {
@@ -352,13 +446,30 @@ private:
             if (node.granted) {
                 if (is_cancelled()) {
                     // Cancel raced with direct handoff: immediately pass ownership to the next
-                    // FIFO waiter (or clear owner_) before reporting Cancelled.
+                    // FIFO waiter, or reclaim any pending retired entries before going idle!
                     if (head_ != nullptr) {
                         handoff_head_locked();
-                    } else {
-                        owner_ = std::thread::id{};
-                        recursion_depth_ = 0;
+                        lk.unlock();
+                        record_contended_wait(elapsed_ns(wait_start), /*cancelled=*/true);
+                        return FairLockResult::Cancelled;
                     }
+                    if (!in_pre_unlock_hook_ &&
+                        pre_unlock_hook_ != nullptr &&
+                        pre_unlock_has_pending_hook_ != nullptr &&
+                        pre_unlock_has_pending_hook_(pre_unlock_hook_ctx_)) {
+                        in_pre_unlock_hook_ = true;
+                        const PreUnlockHook hook = pre_unlock_hook_;
+                        const PreUnlockHasPendingHook has_pending_hook =
+                            pre_unlock_has_pending_hook_;
+                        void* const hook_ctx = pre_unlock_hook_ctx_;
+                        lk.unlock();
+                        finish_outermost_unlock(
+                            hook, has_pending_hook, hook_ctx, /*record_hold=*/false);
+                        record_contended_wait(elapsed_ns(wait_start), /*cancelled=*/true);
+                        return FairLockResult::Cancelled;
+                    }
+                    owner_ = std::thread::id{};
+                    recursion_depth_ = 0;
                     lk.unlock();
                     record_contended_wait(elapsed_ns(wait_start), /*cancelled=*/true);
                     return FairLockResult::Cancelled;
@@ -394,6 +505,7 @@ private:
     WaiterNode* head_ = nullptr;
     WaiterNode* tail_ = nullptr;
     PreUnlockHook pre_unlock_hook_ = nullptr;
+    PreUnlockHasPendingHook pre_unlock_has_pending_hook_ = nullptr;
     void* pre_unlock_hook_ctx_ = nullptr;
     bool in_pre_unlock_hook_ = false;
     bool track_tls_profile_ = true;
@@ -408,6 +520,8 @@ private:
     std::atomic<uint64_t> cancelled_wait_ns_{0};
     std::atomic<uint64_t> max_wait_ns_{0};
     std::atomic<uint64_t> total_hold_ns_{0};
+    std::atomic<uint64_t> wrong_owner_unlock_rejections_{0};
+    std::atomic<uint64_t> double_unlock_rejections_{0};
 };
 
 struct RetirementTelemetrySnapshot {
@@ -466,13 +580,23 @@ public:
             } catch (...) {
             }
             inline_destroyed_total_.fetch_add(1, std::memory_order_relaxed);
-            mtx.unlock();
+            (void)mtx.unlock();
             return;
         }
 
         void* raw = box.get();
         if (try_defer(raw, &destroy_typed<T>, clamped_bytes)) {
             (void)box.release();
+            // Close the late-enqueue idle race window atomically:
+            // If the previous lock owner observed `count_ == 0` under `state_mu_ -> retire_mu_`
+            // and transitioned to idle BEFORE our `try_defer` acquired `retire_mu_`, then the
+            // mutex is now unowned with our entry queued. Attempt a non-blocking uncontended
+            // acquisition; if it succeeds, reclaim immediately and let `unlock()` finish full
+            // idle reclamation (or hand off fairly if a waiter arrives in the meantime).
+            if (mtx.try_lock_if_uncontended_or_reentrant()) {
+                drain_batch_while_locked();
+                (void)mtx.unlock();
+            }
             return;
         }
 
@@ -485,7 +609,7 @@ public:
         }
         inline_destroyed_total_.fetch_add(1, std::memory_order_relaxed);
         drain_all_while_locked();
-        mtx.unlock();
+        (void)mtx.unlock();
     }
 
     // Called from `FairOcctMutex::unlock()` while holding exclusive logical ownership of `mtx`
@@ -528,14 +652,30 @@ public:
         }
         mtx.lock_blocking();
         const size_t drained = drain_all_while_locked();
-        mtx.unlock();
+        (void)mtx.unlock();
         return static_cast<uint64_t>(drained);
+    }
+
+    bool has_pending() const noexcept {
+        std::lock_guard<std::mutex> lk(retire_mu_);
+        return count_ > 0;
+    }
+
+    void attach_to(FairOcctMutex& mtx) noexcept {
+        mtx.set_pre_unlock_hook(
+            &BoundedRetireQueue::pre_unlock_drain_hook,
+            this,
+            &BoundedRetireQueue::pre_unlock_has_pending_hook);
     }
 
     static void pre_unlock_drain_hook(void* ctx) noexcept {
         if (ctx != nullptr) {
             static_cast<BoundedRetireQueue*>(ctx)->drain_batch_while_locked();
         }
+    }
+
+    static bool pre_unlock_has_pending_hook(void* ctx) noexcept {
+        return ctx != nullptr && static_cast<const BoundedRetireQueue*>(ctx)->has_pending();
     }
 
     RetirementTelemetrySnapshot telemetry() const noexcept {

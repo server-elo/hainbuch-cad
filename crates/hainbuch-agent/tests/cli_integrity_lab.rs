@@ -618,7 +618,8 @@ fn cli_preserves_legitimate_flags_negative_numbers_repeatable_params_workspace_f
     let fem_json = parse_stdout_json(&fem_out);
     assert_eq!(fem_json["ok"], true);
 
-    // 4. Negative offset on direct-edit move_face (find a planar face first via topology)
+    // 4. Negative offset on direct-edit move_face (select a non-filleted offsettable planar face,
+    //    e.g. bottom flange cap with normal -Y; Package A2 rightly rejects Torus-bordered face #1!)
     let topo_out = run_cli(
         &[
             "topology",
@@ -634,7 +635,11 @@ fn cli_preserves_legitimate_flags_negative_numbers_repeatable_params_workspace_f
     let topo_json = parse_stdout_json(&topo_out);
     let planar_face_id = topo_json["faces"]
         .as_array()
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|f| f["normal"][1].as_f64().is_some_and(|ny| ny < -0.9))
+                .or_else(|| arr.first())
+        })
         .and_then(|f| f["id"].as_u64())
         .expect("at least one planar face on flange.hcad");
     let face_id_str = planar_face_id.to_string();

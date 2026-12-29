@@ -2130,6 +2130,8 @@ struct RootHashes {
     fem_tnp_registry_sha256: String,
     geometry_fingerprint_error: Option<String>,
     material_fingerprint_error: Option<String>,
+    material_verified: bool,
+    material_drift_reason: Option<String>,
 }
 
 struct DocumentModelFingerprints {
@@ -2327,11 +2329,16 @@ fn compute_root_hashes(
     #[derive(Serialize)]
     struct MatRootPayload {
         material: crate::MaterialKind,
+        material_status: crate::document::MaterialAssignmentStatus,
         density_g_cm3: f64,
         youngs_modulus_mpa: f64,
         poissons_ratio: f64,
         yield_strength_mpa: f64,
         thermal_expansion_per_k: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        linked_source_drift_detected: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        linked_source_live_sha256: Option<String>,
     }
     #[derive(Serialize)]
     struct ThermalRootPayload {
@@ -2396,18 +2403,42 @@ fn compute_root_hashes(
             Some(err),
         ),
     };
-    let (fem_material_sha256, material_fingerprint_error) =
+    let link_audit = doc.audit_linked_cad_sources(Some(build));
+    let material_verified = doc.has_verified_material() && link_audit.effective_material_verified;
+    let effective_material_status = if material_verified {
+        link_audit.effective_material_status
+    } else {
+        crate::document::MaterialAssignmentStatus::UnassignedUnknown
+    };
+    let material_drift_reason = if link_audit.drift_detected {
+        link_audit.drift_reason.clone()
+    } else {
+        None
+    };
+    let (fem_material_sha256, material_fingerprint_error) = if !material_verified {
+        (String::new(), None)
+    } else {
         match crate::fem::compute_fem_material_fingerprint_v2(doc.material) {
             Ok(h) => (h, None),
             Err(err) => (String::new(), Some(err)),
-        };
+        }
+    };
     let mat_payload = MatRootPayload {
         material: doc.material,
+        material_status: effective_material_status,
         density_g_cm3: doc.material.density_g_cm3(),
         youngs_modulus_mpa: doc.material.youngs_modulus_mpa(),
         poissons_ratio: doc.material.poissons_ratio(),
         yield_strength_mpa: doc.material.yield_strength_mpa(),
         thermal_expansion_per_k: doc.material.thermal_expansion_per_k(),
+        linked_source_drift_detected: link_audit
+            .has_linked_sources
+            .then_some(link_audit.drift_detected),
+        linked_source_live_sha256: if link_audit.has_linked_sources {
+            link_audit.detected_live_source_sha256.clone()
+        } else {
+            None
+        },
     };
     let thermal_payload = ThermalRootPayload {
         delta_temp_k: scenario.delta_temp_k.0,
@@ -2450,6 +2481,8 @@ fn compute_root_hashes(
         fem_tnp_registry_sha256,
         geometry_fingerprint_error,
         material_fingerprint_error,
+        material_verified,
+        material_drift_reason,
     }
 }
 
@@ -2912,6 +2945,13 @@ impl EngineeringEvidenceGraph {
         if self.fem_brep_solid_sha256.is_empty() || self.fem_brep_solid_sha256 != live_brep_sha {
             return false;
         }
+        if !doc.has_verified_material()
+            || !doc
+                .audit_linked_cad_sources(None)
+                .effective_material_verified
+        {
+            return false;
+        }
         let Ok(live_mat_sha) = crate::fem::compute_fem_material_fingerprint_v2(doc.material) else {
             return false;
         };
@@ -2963,6 +3003,15 @@ impl EngineeringEvidenceGraph {
     /// silent approval of absent verification stages.
     pub fn unverified_verification_gaps_de(&self) -> Vec<String> {
         let mut gaps = Vec::new();
+        if self.nodes.get(NODE_MATERIAL).is_none_or(|n| {
+            n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
+        }) || self.fem_material_sha256.is_empty()
+        {
+            gaps.push(
+                "Werkstoffzuweisung (input.material_spec): Nicht verifiziert (MaterialAssignmentStatus::UnassignedUnknown — explizite Werkstoffzuweisung erforderlich)."
+                    .into(),
+            );
+        }
         match self.nodes.get(NODE_STRUCTURAL_FEM) {
             None => gaps.push(
                 "3D-Struktur-FEM (analysis.structural_fem): Nicht verifiziert (kein modellgebundener FEM-Nachweis angehaengt)."
@@ -3209,7 +3258,7 @@ impl EngineeringEvidenceGraph {
         let mut changed_roots = Vec::new();
         for (id, hash, _) in &root_specs {
             let changed = self.nodes.get(*id).is_none_or(|prev| {
-                prev.input_hash != **hash || prev.status == EvidenceStatus::Stale
+                prev.input_hash != **hash || prev.status != EvidenceStatus::Valid
             });
             if changed {
                 changed_roots.push((*id).to_string());
@@ -3219,7 +3268,8 @@ impl EngineeringEvidenceGraph {
         let invalidated_ids = self.invalidate_nodes(&changed_refs);
 
         // Update root input nodes to Valid with fresh hashes (unless geometry is stale due to
-        // blocked cyclic/invalid parameter bindings, or geometry/material fingerprinting failed closed).
+        // blocked cyclic/invalid parameter bindings, material is unassigned/unknown, or
+        // geometry/material fingerprinting failed closed).
         for (id, hash, desc) in &root_specs {
             let mut rec = make_root_node(id, hash, &roots.geometry, desc);
             if *id == NODE_GEOMETRY {
@@ -3244,8 +3294,22 @@ impl EngineeringEvidenceGraph {
                     rec.status = EvidenceStatus::SolverError;
                     rec.verdict = VerificationVerdict::SolverError;
                     rec.solver_verdict = VerificationVerdict::SolverError;
+                    rec.key_metrics.insert("material_verified".into(), 0.0);
                     rec.summary_de =
                         format!("Werkstoff-Fingerabdruck fehlgeschlagen (fail-closed): {mat_err}");
+                } else if !roots.material_verified {
+                    rec.status = EvidenceStatus::NotVerified;
+                    rec.verdict = VerificationVerdict::NotVerified;
+                    rec.solver_verdict = VerificationVerdict::NotVerified;
+                    rec.key_metrics.insert("material_verified".into(), 0.0);
+                    rec.summary_de = match roots.material_drift_reason {
+                        Some(ref reason) => format!(
+                            "MATERIAL_UNASSIGNED_UNKNOWN (LINKED_CAD_SOURCE_DRIFT): Verknuepfte externe CAD-Werkstoffprovenienz ungueltig/veraltet — {reason}"
+                        ),
+                        None => "MATERIAL_UNASSIGNED_UNKNOWN: Werkstoff nicht zugewiesen/verifiziert (MaterialAssignmentStatus::UnassignedUnknown) — explizite Werkstoffzuweisung erforderlich; kein stillschweigender Stahl-Fallback.".into(),
+                    };
+                } else {
+                    rec.key_metrics.insert("material_verified".into(), 1.0);
                 }
             }
             self.nodes.insert((*id).to_string(), rec);
@@ -3660,6 +3724,16 @@ impl EngineeringEvidenceGraph {
                 limiting.push(format!(
                     "{NODE_MATERIAL}: Werkstoff-Fingerabdruck fehlgeschlagen (fail-closed): {mat_err}"
                 ));
+            } else if !roots.material_verified {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(match roots.material_drift_reason {
+                    Some(ref reason) => format!(
+                        "{NODE_MATERIAL}: MATERIAL_UNASSIGNED_UNKNOWN (LINKED_CAD_SOURCE_DRIFT) — {reason}"
+                    ),
+                    None => format!(
+                        "{NODE_MATERIAL}: MATERIAL_UNASSIGNED_UNKNOWN — Werkstoff nicht verifiziert (MaterialAssignmentStatus::UnassignedUnknown); explizite Werkstoffzuweisung erforderlich."
+                    ),
+                });
             }
             for aid in &analysis_ids {
                 if let Some(n) = self.nodes.get(*aid) {
@@ -3691,6 +3765,29 @@ impl EngineeringEvidenceGraph {
                         rep.worst_case_crush_safety_factor
                     );
                     if !limiting.iter().any(|l| l.starts_with(NODE_CLAMPING)) {
+                        limiting.push(msg);
+                    }
+                }
+            }
+            if let Some(ref fem_art) = self.artifacts.structural_fem {
+                if compute::structural_fem_physical_validity_hard_failed(&fem_art.result) {
+                    verdicts.push(VerificationVerdict::Fail);
+                    let msg = format!(
+                        "{NODE_STRUCTURAL_FEM}: FEM_PHYSICAL_VALIDITY_FAILED ({:?}, overall={:?})",
+                        fem_art.result.physical_validity.verdict, fem_art.result.overall_verdict
+                    );
+                    if !limiting.iter().any(|l| l.starts_with(NODE_STRUCTURAL_FEM)) {
+                        limiting.push(msg);
+                    }
+                } else if compute::structural_fem_physical_validity_non_voxel_unverified(
+                    &fem_art.result,
+                ) {
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    let msg = format!(
+                        "{NODE_STRUCTURAL_FEM}: FEM_PHYSICAL_VALIDITY_NOT_VERIFIED ({:?})",
+                        fem_art.result.physical_validity.verdict
+                    );
+                    if !limiting.iter().any(|l| l.starts_with(NODE_STRUCTURAL_FEM)) {
                         limiting.push(msg);
                     }
                 }
@@ -4429,11 +4526,21 @@ impl EngineeringEvidenceGraph {
                     all_roots_fresh = false;
                     verdicts.push(VerificationVerdict::SolverError);
                     limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
-                } else if rn.status == EvidenceStatus::Stale {
+                } else if rn.status == EvidenceStatus::Stale
+                    || rn.status == EvidenceStatus::NotVerified
+                {
                     all_roots_fresh = false;
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
+                } else if rn.status == EvidenceStatus::Failed {
+                    all_roots_fresh = false;
+                    verdicts.push(VerificationVerdict::Fail);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
                 }
+            } else {
+                all_roots_fresh = false;
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!("{rid}: fehlender Eingabeknoten"));
             }
         }
         for aid in &analysis_ids {
@@ -5318,7 +5425,16 @@ impl EngineeringEvidenceGraph {
                 } else if rn.status == EvidenceStatus::Stale {
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!("{}: Eingabeknoten veraltet (Stale)", rn.id.0));
+                } else if rn.status == EvidenceStatus::NotVerified {
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
+                } else if rn.status == EvidenceStatus::Failed {
+                    verdicts.push(VerificationVerdict::Fail);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
                 }
+            } else {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!("{rid}: fehlender Eingabeknoten"));
             }
         }
         for aid in &analysis_ids {
@@ -5366,6 +5482,29 @@ impl EngineeringEvidenceGraph {
                     rep.worst_case_crush_safety_factor
                 );
                 if !limiting.iter().any(|l| l.starts_with(NODE_CLAMPING)) {
+                    limiting.push(msg);
+                }
+            }
+        }
+        if let Some(ref fem_art) = self.artifacts.structural_fem {
+            if compute::structural_fem_physical_validity_hard_failed(&fem_art.result) {
+                verdicts.push(VerificationVerdict::Fail);
+                let msg = format!(
+                    "{NODE_STRUCTURAL_FEM}: FEM_PHYSICAL_VALIDITY_FAILED ({:?}, overall={:?})",
+                    fem_art.result.physical_validity.verdict, fem_art.result.overall_verdict
+                );
+                if !limiting.iter().any(|l| l.starts_with(NODE_STRUCTURAL_FEM)) {
+                    limiting.push(msg);
+                }
+            } else if compute::structural_fem_physical_validity_non_voxel_unverified(
+                &fem_art.result,
+            ) {
+                verdicts.push(VerificationVerdict::NotVerified);
+                let msg = format!(
+                    "{NODE_STRUCTURAL_FEM}: FEM_PHYSICAL_VALIDITY_NOT_VERIFIED ({:?})",
+                    fem_art.result.physical_validity.verdict
+                );
+                if !limiting.iter().any(|l| l.starts_with(NODE_STRUCTURAL_FEM)) {
                     limiting.push(msg);
                 }
             }
@@ -6270,10 +6409,12 @@ impl EngineeringEvidenceGraph {
         {
             VerificationVerdict::SolverError
         } else if self.overall_verdict == VerificationVerdict::Fail
-            || policy_report
-                .violations
-                .iter()
-                .any(|v| v.code == "PHYSICAL_TEST_FAILED" || v.code == "CLAMPING_WORST_CASE_FAILED")
+            || policy_report.violations.iter().any(|v| {
+                v.code == "PHYSICAL_TEST_FAILED"
+                    || v.code == "CLAMPING_WORST_CASE_FAILED"
+                    || v.code == "FEM_PHYSICAL_VALIDITY_FAILED"
+                    || v.code == "MODAL_EIGEN_NOT_CONVERGED"
+            })
         {
             VerificationVerdict::Fail
         } else if !policy_report.compliant || !self.release_allowed {
@@ -6449,7 +6590,37 @@ impl EngineeringEvidenceGraph {
                             rn.id.0
                         ),
                     });
+                } else if *rid == NODE_MATERIAL
+                    && (rn.status != EvidenceStatus::Valid
+                        || rn.verdict != VerificationVerdict::Pass
+                        || self.fem_material_sha256.is_empty())
+                {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_MATERIAL.into(),
+                        code: "MATERIAL_UNASSIGNED_UNKNOWN".into(),
+                        message_de: format!(
+                            "Werkstoff ist nicht verifiziert (Status {:?} / Verdict {:?}) — explizite Werkstoffzuweisung erforderlich, Freigabe fail-closed blockiert: {}",
+                            rn.status, rn.verdict, rn.summary_de
+                        ),
+                    });
+                } else if rn.status == EvidenceStatus::NotVerified
+                    || rn.status == EvidenceStatus::Failed
+                {
+                    violations.push(PolicyViolation {
+                        node_id: rn.id.0.clone(),
+                        code: "ROOT_INPUT_UNVERIFIED".into(),
+                        message_de: format!(
+                            "Eingabeknoten '{}' ist nicht verifiziert (Status {:?} / Verdict {:?}): {}",
+                            rn.id.0, rn.status, rn.verdict, rn.summary_de
+                        ),
+                    });
                 }
+            } else if *rid == NODE_MATERIAL {
+                violations.push(PolicyViolation {
+                    node_id: NODE_MATERIAL.into(),
+                    code: "MATERIAL_UNASSIGNED_UNKNOWN".into(),
+                    message_de: "Werkstoff-Evidenzknoten (input.material_spec) fehlt — Freigabe fail-closed blockiert.".into(),
+                });
             }
         }
 
@@ -7278,6 +7449,66 @@ impl EngineeringEvidenceGraph {
                                 ),
                             });
                         }
+                        // Defense-in-depth C19B3 physical validity & release gate audit
+                        let pv = &fem_art.result.physical_validity;
+                        if compute::structural_fem_physical_validity_hard_failed(&fem_art.result) {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_STRUCTURAL_FEM.into(),
+                                code: "FEM_PHYSICAL_VALIDITY_FAILED".into(),
+                                message_de: format!(
+                                    "Physikalische FEM-Gueltigkeitspruefung fehlgeschlagen (verdict={:?}, overall={:?}, u_max/L_char={:.4} vs Limit {:.2}, yield_exceeded={}): {}",
+                                    pv.verdict,
+                                    fem_art.result.overall_verdict,
+                                    pv.max_displacement_to_char_len_ratio,
+                                    pv.small_deformation_ratio_limit,
+                                    pv.yield_exceeded,
+                                    pv.reasons.join(" | ")
+                                ),
+                            });
+                        } else if compute::structural_fem_physical_validity_non_voxel_unverified(
+                            &fem_art.result,
+                        ) {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_STRUCTURAL_FEM.into(),
+                                code: "FEM_PHYSICAL_VALIDITY_NOT_VERIFIED".into(),
+                                message_de: format!(
+                                    "Physikalische FEM-Nutzbarkeit ist nicht verifiziert (verdict={:?}, overall={:?}): {}",
+                                    pv.verdict,
+                                    fem_art.result.overall_verdict,
+                                    pv.reasons.join(" | ")
+                                ),
+                            });
+                        } else {
+                            let is_release_grade_physical = policy.forbid_voxel_fem_fallback
+                                || policy.min_validation_level
+                                    >= ValidationLevel::IndependentlyBenchmarked
+                                || policy.require_signed_certificate
+                                || policy
+                                    .per_node_min_level
+                                    .get(NODE_STRUCTURAL_FEM)
+                                    .is_some_and(|&l| {
+                                        l >= ValidationLevel::IndependentlyBenchmarked
+                                    });
+                            if is_release_grade_physical
+                                && (pv.verdict
+                                    != crate::fem::FemPhysicalValidityVerdict::ValidSmallStrainWithinYield
+                                    || fem_art.result.overall_verdict
+                                        != crate::verify::OverallEngineeringVerdict::Pass
+                                    || !fem_art.result.safety_release_allowed)
+                            {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_STRUCTURAL_FEM.into(),
+                                    code: "FEM_PHYSICAL_VALIDITY_NOT_VERIFIED".into(),
+                                    message_de: format!(
+                                        "FEM-Ergebnis erfuellt freigaberelevante physikalische Gueltigkeit fuer Policy '{}' nicht (verdict={:?}, overall={:?}, safety_release_allowed={}).",
+                                        policy.name,
+                                        pv.verdict,
+                                        fem_art.result.overall_verdict,
+                                        fem_art.result.safety_release_allowed
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -7665,6 +7896,65 @@ impl EngineeringEvidenceGraph {
                 .map(|a| a.result.mesher_used.as_str()),
             &mut violations,
         );
+        // Defense-in-depth C19B3 modal convergence & release-bindability gate on NODE_MODAL_FEM
+        if let Some(ref modal_art) = self.artifacts.modal_fem {
+            let m = &modal_art.result;
+            let modal_fidelity = compute::classify_fem_mesher(&m.mesher_used);
+            if !m.numerical_eigen_converged
+                || m.overall_verdict == crate::verify::OverallEngineeringVerdict::Fail
+            {
+                violations.push(PolicyViolation {
+                    node_id: NODE_MODAL_FEM.into(),
+                    code: "MODAL_EIGEN_NOT_CONVERGED".into(),
+                    message_de: format!(
+                        "Modal-Eigenwertloesung nicht konvergiert oder FAIL (numerical_eigen_converged={}, overall_verdict={:?}).",
+                        m.numerical_eigen_converged, m.overall_verdict
+                    ),
+                });
+            } else if m.overall_verdict == crate::verify::OverallEngineeringVerdict::ReleaseBlocked
+                || m.convergence.status == crate::fem::ModalConvergenceStatus::MultiMeshUnconverged
+                || (m.convergence.status
+                    == crate::fem::ModalConvergenceStatus::SingleMeshUnverified
+                    && modal_fidelity.is_voxel_or_unverified_fallback())
+            {
+                violations.push(PolicyViolation {
+                    node_id: NODE_MODAL_FEM.into(),
+                    code: "MODAL_CONVERGENCE_UNVERIFIED".into(),
+                    message_de: format!(
+                        "Modal-Netzkonvergenz nicht bestanden (status={:?}, mesher='{}', release_bindable={}) — Freigabe fail-closed blockiert.",
+                        m.convergence.status, m.mesher_used, m.release_bindable
+                    ),
+                });
+            } else {
+                let is_release_grade_modal = policy.forbid_voxel_fem_fallback
+                    || policy.min_validation_level >= ValidationLevel::IndependentlyBenchmarked
+                    || policy.require_signed_certificate
+                    || policy
+                        .per_node_min_level
+                        .get(NODE_MODAL_FEM)
+                        .is_some_and(|&l| l >= ValidationLevel::IndependentlyBenchmarked);
+                if is_release_grade_modal
+                    && (!m.release_bindable
+                        || m.convergence.status
+                            != crate::fem::ModalConvergenceStatus::MultiMeshConvergedWithModeTracking
+                        || !m.convergence.converged
+                        || m.overall_verdict != crate::verify::OverallEngineeringVerdict::Pass)
+                {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_MODAL_FEM.into(),
+                        code: "MODAL_CONVERGENCE_UNVERIFIED".into(),
+                        message_de: format!(
+                            "Einzelnetz-/unverifizierte Modalanalyse (status={:?}, converged={}, release_bindable={}, overall={:?}) ist fuer freigaberelevante Policy '{}' fail-closed gesperrt — Multi-Mesh-Konvergenz mit MAC-Mode-Tracking erforderlich.",
+                            m.convergence.status,
+                            m.convergence.converged,
+                            m.release_bindable,
+                            m.overall_verdict,
+                            policy.name
+                        ),
+                    });
+                }
+            }
+        }
         audit_multiphysics_artifact(
             self,
             policy,

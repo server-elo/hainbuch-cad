@@ -33,7 +33,7 @@ struct ScopedFairGuard {
     }
     ~ScopedFairGuard() {
         if (locked) {
-            m.unlock();
+            CHECK(m.unlock() == FairUnlockResult::Unlocked);
         }
     }
     ScopedFairGuard(const ScopedFairGuard&) = delete;
@@ -371,7 +371,7 @@ static void test_bounded_retire_queue_exact_once_and_backpressure() {
     {
         FairOcctMutex mtx;
         BoundedRetireQueue queue(/*max_slots=*/8, /*max_bytes=*/1024);
-        mtx.set_pre_unlock_hook(&BoundedRetireQueue::pre_unlock_drain_hook, &queue);
+        queue.attach_to(mtx);
 
         // 1. Uncontended fast-path -> inline destroy
         for (int i = 0; i < 4; ++i) {
@@ -509,7 +509,7 @@ static void test_nested_reentrant_destructor_during_drain() {
     {
         FairOcctMutex mtx;
         BoundedRetireQueue queue;
-        mtx.set_pre_unlock_hook(&BoundedRetireQueue::pre_unlock_drain_hook, &queue);
+        queue.attach_to(mtx);
 
         std::atomic<bool> ready{false};
         std::atomic<bool> go{false};
@@ -555,7 +555,7 @@ static void test_16_thread_stress_fairness_cancel_and_retire() {
     {
         FairOcctMutex mtx;
         BoundedRetireQueue queue(/*max_slots=*/12, /*max_bytes=*/4096);
-        mtx.set_pre_unlock_hook(&BoundedRetireQueue::pre_unlock_drain_hook, &queue);
+        queue.attach_to(mtx);
 
         constexpr int N_THREADS = 16;
         constexpr int ITERS = 80;
@@ -644,7 +644,7 @@ static void test_16_thread_concurrent_backpressure_storm() {
         FairOcctMutex mtx;
         // Tight caps (max_slots=4, max_bytes=1024) force heavy concurrent backpressure under 16 threads.
         BoundedRetireQueue queue(/*max_slots=*/4, /*max_bytes=*/1024);
-        mtx.set_pre_unlock_hook(&BoundedRetireQueue::pre_unlock_drain_hook, &queue);
+        queue.attach_to(mtx);
 
         std::atomic<bool> stop_holders{false};
         std::vector<std::thread> holders;
@@ -700,6 +700,423 @@ static void test_16_thread_concurrent_backpressure_storm() {
     CHECK(destroyed.load() == constructed.load());
 }
 
+static void test_idle_reclamation_25_and_256_entries_and_waiter_fairness() {
+    // 1. Deterministic 25-entry and 256-entry barrier tests proving 100% idle reclamation
+    //    (ZERO manual drain_all() calls; pending_count == 0 && pending_bytes == 0 after final unlock!).
+    for (const size_t entry_count : {static_cast<size_t>(25), static_cast<size_t>(256)}) {
+        std::atomic<uint64_t> destroyed{0};
+        std::atomic<uint64_t> double_frees{0};
+        {
+            FairOcctMutex mtx;
+            BoundedRetireQueue queue(
+                BoundedRetireQueue::MAX_RING_SLOTS,
+                BoundedRetireQueue::DEFAULT_MAX_BYTES);
+            queue.attach_to(mtx);
+
+            std::atomic<bool> holder_locked{false};
+            std::atomic<bool> release_holder{false};
+            std::thread holder([&]() {
+                mtx.lock_blocking();
+                holder_locked.store(true, std::memory_order_release);
+                while (!release_holder.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+            });
+            while (!holder_locked.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            constexpr uint64_t kItemBytes = 2048;
+            for (size_t i = 0; i < entry_count; ++i) {
+                queue.retire_or_destroy_inline(
+                    mtx,
+                    std::make_unique<TrackedPayload>(&destroyed, &double_frees, i + 1),
+                    kItemBytes);
+            }
+            {
+                const auto mid = queue.telemetry();
+                CHECK(mid.pending_count == entry_count);
+                CHECK(mid.pending_bytes == entry_count * kItemBytes);
+                CHECK(mid.backpressure_sync_total == 0);
+            }
+
+            // Final unlock to idle (no waiters, NO manual drain_all!): MUST reclaim 100% of entries!
+            release_holder.store(true, std::memory_order_release);
+            holder.join();
+
+            const auto after = queue.telemetry();
+            CHECK(after.pending_count == 0);
+            CHECK(after.pending_bytes == 0);
+            CHECK(after.drained_total == entry_count);
+            CHECK(after.deferred_total == entry_count);
+            CHECK(destroyed.load(std::memory_order_acquire) == entry_count);
+            CHECK(double_frees.load(std::memory_order_acquire) == 0);
+        }
+    }
+
+    // 2. Active-waiter fairness proof: when 256 items are queued AND a waiter W is actively waiting,
+    //    holder's unlock MUST drain only ONE bounded batch (`DRAIN_BATCH_LIMIT == 24`) before handing
+    //    off to W (zero starvation!), and W's final unlock to idle MUST reclaim all remaining 232 items!
+    {
+        std::atomic<uint64_t> destroyed{0};
+        std::atomic<uint64_t> double_frees{0};
+        std::atomic<uint64_t> pending_seen_by_waiter{0};
+        std::atomic<uint64_t> destroyed_seen_by_waiter{0};
+        {
+            FairOcctMutex mtx;
+            BoundedRetireQueue queue(
+                BoundedRetireQueue::MAX_RING_SLOTS,
+                BoundedRetireQueue::DEFAULT_MAX_BYTES);
+            queue.attach_to(mtx);
+
+            std::atomic<bool> holder_locked{false};
+            std::atomic<bool> release_holder{false};
+            std::thread holder([&]() {
+                mtx.lock_blocking();
+                holder_locked.store(true, std::memory_order_release);
+                while (!release_holder.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+            });
+            while (!holder_locked.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            for (size_t i = 0; i < 256; ++i) {
+                queue.retire_or_destroy_inline(
+                    mtx,
+                    std::make_unique<TrackedPayload>(&destroyed, &double_frees, i + 1),
+                    1024);
+            }
+            CHECK(queue.telemetry().pending_count == 256);
+
+            std::thread waiter([&]() {
+                mtx.lock_blocking();
+                pending_seen_by_waiter.store(
+                    queue.telemetry().pending_count, std::memory_order_release);
+                destroyed_seen_by_waiter.store(
+                    destroyed.load(std::memory_order_acquire), std::memory_order_release);
+                CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+            });
+            while (mtx.queued_waiter_count_for_test() < 1) {
+                std::this_thread::yield();
+            }
+
+            release_holder.store(true, std::memory_order_release);
+            holder.join();
+            waiter.join();
+
+            CHECK(destroyed_seen_by_waiter.load() == BoundedRetireQueue::DRAIN_BATCH_LIMIT);
+            CHECK(pending_seen_by_waiter.load() == 256 - BoundedRetireQueue::DRAIN_BATCH_LIMIT);
+            const auto after = queue.telemetry();
+            CHECK(after.pending_count == 0);
+            CHECK(after.pending_bytes == 0);
+            CHECK(after.drained_total == 256);
+            CHECK(destroyed.load() == 256);
+            CHECK(double_frees.load() == 0);
+        }
+    }
+
+    std::printf("[PASS] test_idle_reclamation_25_and_256_entries_and_waiter_fairness\n");
+}
+
+static void test_deterministic_late_enqueue_race_and_cancelled_handoff_idle() {
+    // 1. Deterministic barrier-driven late-enqueue race:
+    //    Trigger payload's destructor runs INSIDE Thread A's pre-unlock drain right after `pop_batch`
+    //    emptied `retire_queue` (`count_ == 0`). It signals Thread B to enqueue 30 late entries
+    //    (> 1 drain batch!) and waits for Thread B to finish BEFORE returning to `FairOcctMutex::unlock()`.
+    //    Thread A MUST catch all 30 late entries under `state_mu_ -> retire_mu_` and reclaim 100% before idle!
+    {
+        struct LateEnqueueTrigger {
+            std::atomic<bool>* trigger_fired;
+            std::atomic<bool>* late_enqueued_done;
+            ~LateEnqueueTrigger() {
+                trigger_fired->store(true, std::memory_order_release);
+                while (!late_enqueued_done->load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+        };
+
+        std::atomic<uint64_t> destroyed{0};
+        std::atomic<uint64_t> double_frees{0};
+        std::atomic<bool> holder_locked{false};
+        std::atomic<bool> release_holder{false};
+        std::atomic<bool> trigger_fired{false};
+        std::atomic<bool> late_enqueued_done{false};
+
+        FairOcctMutex mtx;
+        BoundedRetireQueue queue(256, BoundedRetireQueue::DEFAULT_MAX_BYTES);
+        queue.attach_to(mtx);
+
+        std::thread holder([&]() {
+            mtx.lock_blocking();
+            holder_locked.store(true, std::memory_order_release);
+            while (!release_holder.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+        });
+        while (!holder_locked.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        auto trig = std::make_unique<LateEnqueueTrigger>();
+        trig->trigger_fired = &trigger_fired;
+        trig->late_enqueued_done = &late_enqueued_done;
+        queue.retire_or_destroy_inline(mtx, std::move(trig), 512);
+        CHECK(queue.telemetry().pending_count == 1);
+
+        std::thread late_enqueuer([&]() {
+            while (!trigger_fired.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Queue is currently empty (`count_ == 0`), Thread A is mid-unlock preparing to go idle!
+            for (int i = 0; i < 30; ++i) {
+                queue.retire_or_destroy_inline(
+                    mtx,
+                    std::make_unique<TrackedPayload>(&destroyed, &double_frees, static_cast<uint64_t>(i + 1)),
+                    1024);
+            }
+            late_enqueued_done.store(true, std::memory_order_release);
+        });
+
+        release_holder.store(true, std::memory_order_release);
+        holder.join();
+        late_enqueuer.join();
+
+        // ZERO manual drain_all() calls: lock transitioned to idle -> 0 stranded entries!
+        const auto t = queue.telemetry();
+        CHECK(t.pending_count == 0);
+        CHECK(t.pending_bytes == 0);
+        CHECK(destroyed.load() == 30);
+        CHECK(double_frees.load() == 0);
+    }
+
+    // 2. Cancelled final handoff race: 64 pending items + cancellable waiter handed ownership while
+    //    cancelling as the last thread -> MUST reclaim remaining items before idle AND keep hold_ns == 0.
+    {
+        FairOcctMutex mtx;
+        BoundedRetireQueue queue(256, BoundedRetireQueue::DEFAULT_MAX_BYTES);
+        queue.attach_to(mtx);
+        std::atomic<uint64_t> destroyed{0};
+        std::atomic<uint64_t> double_frees{0};
+        uint64_t constructed = 0;
+
+        for (int round = 0; round < 40; ++round) {
+            std::atomic<bool> holder_locked{false};
+            std::atomic<bool> release_holder{false};
+            std::atomic<bool> cancel_w{false};
+            FairLockResult w_res = FairLockResult::Acquired;
+            uint64_t w_hold_ns = 0;
+
+            std::thread holder([&]() {
+                mtx.lock_blocking();
+                holder_locked.store(true, std::memory_order_release);
+                while (!release_holder.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+            });
+            while (!holder_locked.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            for (int i = 0; i < 64; ++i) {
+                queue.retire_or_destroy_inline(
+                    mtx,
+                    std::make_unique<TrackedPayload>(&destroyed, &double_frees, ++constructed),
+                    512);
+            }
+
+            std::thread waiter([&]() {
+                reset_current_thread_occt_mutex_profile();
+                w_res = mtx.lock_cancellable([&]() noexcept {
+                    return cancel_w.load(std::memory_order_acquire);
+                });
+                if (w_res == FairLockResult::Acquired) {
+                    CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+                }
+                w_hold_ns = current_thread_occt_mutex_profile().total_hold_ns;
+            });
+            while (mtx.queued_waiter_count_for_test() < 1) {
+                std::this_thread::yield();
+            }
+
+            if ((round & 1) == 0) {
+                release_holder.store(true, std::memory_order_release);
+                cancel_w.store(true, std::memory_order_release);
+                mtx.notify_cancel_waiters();
+            } else {
+                cancel_w.store(true, std::memory_order_release);
+                mtx.notify_cancel_waiters();
+                release_holder.store(true, std::memory_order_release);
+            }
+
+            holder.join();
+            waiter.join();
+
+            if (w_res == FairLockResult::Cancelled) {
+                CHECK(w_hold_ns == 0);
+            }
+            const auto t = queue.telemetry();
+            CHECK(t.pending_count == 0);
+            CHECK(t.pending_bytes == 0);
+            CHECK(destroyed.load() == constructed);
+            CHECK(double_frees.load() == 0);
+        }
+    }
+
+    // 3. Window-X concurrent unlock-to-idle vs multi-thread late retire stress (300 rounds, ZERO drain_all!).
+    {
+        FairOcctMutex mtx;
+        BoundedRetireQueue queue(256, BoundedRetireQueue::DEFAULT_MAX_BYTES);
+        queue.attach_to(mtx);
+        std::atomic<uint64_t> destroyed{0};
+        std::atomic<uint64_t> double_frees{0};
+        uint64_t total_constructed = 0;
+
+        for (int round = 0; round < 300; ++round) {
+            std::atomic<bool> holder_locked{false};
+            std::atomic<bool> go{false};
+            std::thread holder([&]() {
+                mtx.lock_blocking();
+                holder_locked.store(true, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+            });
+            while (!holder_locked.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            std::vector<std::thread> droppers;
+            droppers.reserve(4);
+            for (int d = 0; d < 4; ++d) {
+                const uint64_t base_id = total_constructed;
+                total_constructed += 2;
+                droppers.emplace_back([&, base_id]() {
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    for (uint64_t k = 0; k < 2; ++k) {
+                        queue.retire_or_destroy_inline(
+                            mtx,
+                            std::make_unique<TrackedPayload>(&destroyed, &double_frees, base_id + k + 1),
+                            256);
+                    }
+                });
+            }
+
+            go.store(true, std::memory_order_release);
+            holder.join();
+            for (auto& t : droppers) {
+                t.join();
+            }
+
+            // NO drain_all(): idle invariant MUST hold after EVERY single round!
+            const auto rt = queue.telemetry();
+            CHECK(rt.pending_count == 0);
+            CHECK(rt.pending_bytes == 0);
+            CHECK(destroyed.load() == total_constructed);
+            CHECK(double_frees.load() == 0);
+        }
+    }
+
+    std::printf("[PASS] test_deterministic_late_enqueue_race_and_cancelled_handoff_idle\n");
+}
+
+static void test_wrong_owner_and_double_unlock_observable_rejection() {
+    FairOcctMutex mtx;
+    mtx.reset_global_profile();
+    reset_current_thread_occt_mutex_profile();
+
+    // 1. Double unlock on freshly constructed idle mutex -> observably rejected!
+    CHECK(mtx.unlock() == FairUnlockResult::DoubleUnlock);
+    {
+        const auto gp = mtx.global_profile();
+        const auto tp = current_thread_occt_mutex_profile();
+        CHECK(gp.double_unlock_rejections == 1);
+        CHECK(gp.wrong_owner_unlock_rejections == 0);
+        CHECK(tp.double_unlock_rejections == 1);
+        CHECK(tp.wrong_owner_unlock_rejections == 0);
+        CHECK(mtx.current_recursion_depth_for_test() == 0);
+    }
+
+    // 2. Owner acquires lock to reentrant depth 2 and queues a FIFO waiter W.
+    mtx.lock_blocking();
+    mtx.lock_blocking();
+    CHECK(mtx.current_recursion_depth_for_test() == 2);
+
+    std::atomic<bool> waiter_entered{false};
+    std::thread waiter([&]() {
+        mtx.lock_blocking();
+        waiter_entered.store(true, std::memory_order_release);
+        CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+    });
+    while (mtx.queued_waiter_count_for_test() < 1) {
+        std::this_thread::yield();
+    }
+
+    // 3. Two non-owner threads attempt unlock() while owner holds depth 2 -> BOTH rejected as WrongOwner!
+    for (int i = 0; i < 2; ++i) {
+        std::thread intruder([&]() {
+            reset_current_thread_occt_mutex_profile();
+            CHECK(mtx.unlock() == FairUnlockResult::WrongOwner);
+            const auto tp = current_thread_occt_mutex_profile();
+            CHECK(tp.wrong_owner_unlock_rejections == 1);
+            CHECK(tp.double_unlock_rejections == 0);
+        });
+        intruder.join();
+    }
+    CHECK(mtx.current_recursion_depth_for_test() == 2);
+    CHECK(mtx.queued_waiter_count_for_test() == 1);
+    CHECK(!waiter_entered.load(std::memory_order_acquire));
+
+    // 4. Owner unwinds reentrant depth 2 -> 1 -> waiter STILL waiting; another wrong-owner unlock rejected!
+    CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+    CHECK(mtx.current_recursion_depth_for_test() == 1);
+    CHECK(!waiter_entered.load(std::memory_order_acquire));
+
+    std::thread intruder3([&]() {
+        reset_current_thread_occt_mutex_profile();
+        CHECK(mtx.unlock() == FairUnlockResult::WrongOwner);
+        CHECK(current_thread_occt_mutex_profile().wrong_owner_unlock_rejections == 1);
+    });
+    intruder3.join();
+    CHECK(mtx.current_recursion_depth_for_test() == 1);
+    CHECK(mtx.queued_waiter_count_for_test() == 1);
+    CHECK(!waiter_entered.load(std::memory_order_acquire));
+
+    // 5. Outermost unlock hands off cleanly to waiter W!
+    CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+    waiter.join();
+    CHECK(waiter_entered.load(std::memory_order_acquire));
+    CHECK(mtx.current_recursion_depth_for_test() == 0);
+
+    // 6. Double unlock on now-idle mutex -> observably rejected, lock remains healthy!
+    CHECK(mtx.unlock() == FairUnlockResult::DoubleUnlock);
+    {
+        const auto gp = mtx.global_profile();
+        const auto tp = current_thread_occt_mutex_profile();
+        CHECK(gp.wrong_owner_unlock_rejections == 3);
+        CHECK(gp.double_unlock_rejections == 2);
+        CHECK(tp.wrong_owner_unlock_rejections == 0);
+        CHECK(tp.double_unlock_rejections == 2);
+    }
+
+    // 7. Subsequent acquisition and unlock succeed cleanly!
+    CHECK(mtx.try_lock_if_uncontended_or_reentrant());
+    CHECK(mtx.current_recursion_depth_for_test() == 1);
+    CHECK(mtx.unlock() == FairUnlockResult::Unlocked);
+    CHECK(mtx.current_recursion_depth_for_test() == 0);
+
+    std::printf("[PASS] test_wrong_owner_and_double_unlock_observable_rejection\n");
+}
+
 int main() {
     test_reentrancy_depth_1_to_8();
     test_strict_fifo_order_and_zero_hot_barger_steal();
@@ -708,6 +1125,9 @@ int main() {
     test_exception_unwind_and_canceled_owner();
     test_bounded_retire_queue_exact_once_and_backpressure();
     test_nested_reentrant_destructor_during_drain();
+    test_idle_reclamation_25_and_256_entries_and_waiter_fairness();
+    test_deterministic_late_enqueue_race_and_cancelled_handoff_idle();
+    test_wrong_owner_and_double_unlock_observable_rejection();
     test_16_thread_stress_fairness_cancel_and_retire();
     test_16_thread_concurrent_backpressure_storm();
     std::printf("ALL SANITIZER TESTS PASSED.\n");

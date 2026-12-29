@@ -656,6 +656,22 @@ impl ElastoplasticResult {
                 self.incremental_work_mj
             ));
         }
+        for (idx, &(lam, disp)) in self.load_disp_curve.iter().enumerate() {
+            if !lam.is_finite() || !disp.is_finite() || disp < 0.0 {
+                errs.push(format!(
+                    "Invalid elastoplastic load_disp_curve[{idx}]=({lam}, {disp}) (must be finite with disp >= 0)."
+                ));
+                break;
+            }
+        }
+        for (idx, &r) in self.max_residual_history.iter().enumerate() {
+            if !r.is_finite() || r < 0.0 {
+                errs.push(format!(
+                    "Invalid elastoplastic max_residual_history[{idx}]={r} (must be finite and >= 0)."
+                ));
+                break;
+            }
+        }
         let final_lam = self.load_disp_curve.last().map_or(0.0, |&(l, _)| l);
         let peak_lam = self
             .load_disp_curve
@@ -3776,11 +3792,48 @@ impl NBodyContactResult {
                 self.total_sliding_pairs, self.total_active_pairs
             ));
         }
-        let sum_cand: usize = self.interfaces.iter().map(|i| i.candidate_pairs).sum();
-        let sum_act: usize = self.interfaces.iter().map(|i| i.active_pairs).sum();
-        let sum_slp: usize = self.interfaces.iter().map(|i| i.sliding_pairs).sum();
-        let sum_fn: f64 = self.interfaces.iter().map(|i| i.normal_force_n).sum();
-        let sum_ft: f64 = self.interfaces.iter().map(|i| i.tangential_force_n).sum();
+        let mut sum_cand: usize = 0;
+        let mut sum_act: usize = 0;
+        let mut sum_slp: usize = 0;
+        let mut sum_fn: f64 = 0.0;
+        let mut sum_ft: f64 = 0.0;
+        for (idx, iface) in self.interfaces.iter().enumerate() {
+            if iface.normal_a_to_b.iter().any(|c| !c.is_finite()) {
+                errs.push(format!(
+                    "Interface #{idx} ({} -> {}) has non-finite normal_a_to_b.",
+                    iface.body_a_name, iface.body_b_name
+                ));
+            }
+            if !iface.normal_force_n.is_finite() || iface.normal_force_n < 0.0 {
+                errs.push(format!(
+                    "Interface #{idx} ({} -> {}) has invalid normal_force_n={} (must be finite and >= 0).",
+                    iface.body_a_name, iface.body_b_name, iface.normal_force_n
+                ));
+            }
+            if !iface.tangential_force_n.is_finite() || iface.tangential_force_n < 0.0 {
+                errs.push(format!(
+                    "Interface #{idx} ({} -> {}) has invalid tangential_force_n={} (must be finite and >= 0).",
+                    iface.body_a_name, iface.body_b_name, iface.tangential_force_n
+                ));
+            }
+            if iface.active_pairs > iface.candidate_pairs
+                || iface.sliding_pairs > iface.active_pairs
+            {
+                errs.push(format!(
+                    "Interface #{idx} ({} -> {}) has inconsistent pair counts (sliding={} > active={} > candidate={}).",
+                    iface.body_a_name,
+                    iface.body_b_name,
+                    iface.sliding_pairs,
+                    iface.active_pairs,
+                    iface.candidate_pairs
+                ));
+            }
+            sum_cand = sum_cand.saturating_add(iface.candidate_pairs);
+            sum_act = sum_act.saturating_add(iface.active_pairs);
+            sum_slp = sum_slp.saturating_add(iface.sliding_pairs);
+            sum_fn += iface.normal_force_n;
+            sum_ft += iface.tangential_force_n;
+        }
         if sum_cand != self.total_candidate_pairs
             || sum_act != self.total_active_pairs
             || sum_slp != self.total_sliding_pairs
@@ -3789,8 +3842,10 @@ impl NBodyContactResult {
                 "N-body contact interface pair totals disagree with per-interface sums.".into(),
             );
         }
-        if (sum_fn - self.total_transmitted_normal_force_n).abs()
-            > 1e-4 * self.total_transmitted_normal_force_n.max(1.0)
+        if !sum_fn.is_finite()
+            || !sum_ft.is_finite()
+            || (sum_fn - self.total_transmitted_normal_force_n).abs()
+                > 1e-4 * self.total_transmitted_normal_force_n.max(1.0)
             || (sum_ft - self.total_transmitted_tangential_force_n).abs()
                 > 1e-4 * self.total_transmitted_tangential_force_n.max(1.0)
         {
@@ -6533,6 +6588,14 @@ impl NlgeomResult {
                 break;
             }
             live_u = live_u.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        }
+        for (idx, &(lam, disp)) in self.load_disp_curve.iter().enumerate() {
+            if !lam.is_finite() || !disp.is_finite() || disp < 0.0 {
+                errs.push(format!(
+                    "Invalid NLGEOM load_disp_curve[{idx}]=({lam}, {disp}) (must be finite with disp >= 0)."
+                ));
+                break;
+            }
         }
         if (self.max_displacement_mm - live_u).abs() > 1e-6 * live_u.max(1.0) {
             errs.push(format!(

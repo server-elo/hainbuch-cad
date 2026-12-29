@@ -413,11 +413,12 @@ const SPEC_NEW: CommandSpec = CommandSpec {
 
 const SPEC_INSPECT: CommandSpec = CommandSpec {
     name: "inspect",
-    usage: "hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
+    usage: "hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--confirm-linked-source-refresh] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--material"),
+        FlagSpec::bool("--confirm-linked-source-refresh"),
         FlagSpec::num("--balancing-rpm"),
         FlagSpec::axis_or_side("--axis"),
         FlagSpec::val("--balancing-grade"),
@@ -455,13 +456,14 @@ const SPEC_RENDER: CommandSpec = CommandSpec {
 
 const SPEC_EXPORT: CommandSpec = CommandSpec {
     name: "export",
-    usage: "hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]",
+    usage: "hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--confirm-linked-source-refresh] [--deflection MM]",
     min_positionals: 2,
     max_positionals: 2,
     flags: &[
         FlagSpec::val("--format"),
         FlagSpec::bool("--ap242"),
         FlagSpec::val("--material"),
+        FlagSpec::bool("--confirm-linked-source-refresh"),
         FlagSpec::num("--deflection"),
     ],
 };
@@ -481,11 +483,12 @@ const SPEC_DFM: CommandSpec = CommandSpec {
 
 const SPEC_VERIFY: CommandSpec = CommandSpec {
     name: "verify",
-    usage: "hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--require-pmi-gdt] [--pmi-verification-scope model_and_drawing_annotations|model_pmi_only_concept]",
+    usage: "hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--confirm-linked-source-refresh] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--require-pmi-gdt] [--pmi-verification-scope model_and_drawing_annotations|model_pmi_only_concept]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--material"),
+        FlagSpec::bool("--confirm-linked-source-refresh"),
         FlagSpec::bool("--step-roundtrip"),
         FlagSpec::num("--min-wall"),
         FlagSpec::num("--target-vol"),
@@ -615,11 +618,12 @@ const SPEC_CAM: CommandSpec = CommandSpec {
 
 const SPEC_FEM: CommandSpec = CommandSpec {
     name: "fem",
-    usage: "hainbuch-cli fem <file.hcad|.hcproj|.step> [--material MAT] [--mesher auto|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
+    usage: "hainbuch-cli fem <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--mesher auto|tet4|tet10|hex8] [--res 4] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--material"),
+        FlagSpec::bool("--confirm-linked-source-refresh"),
         FlagSpec::val("--mesher"),
         FlagSpec::num("--res"),
         FlagSpec::val("--analysis-type"),
@@ -634,11 +638,12 @@ const SPEC_FEM: CommandSpec = CommandSpec {
 
 const SPEC_MODAL: CommandSpec = CommandSpec {
     name: "modal",
-    usage: "hainbuch-cli modal <file.hcad|.hcproj|.step> [--material MAT] [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
+    usage: "hainbuch-cli modal <file.hcad|.hcproj|.step> [--material MAT] [--confirm-linked-source-refresh] [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 4] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--max-rpm 24000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
         FlagSpec::val("--material"),
+        FlagSpec::bool("--confirm-linked-source-refresh"),
         FlagSpec::num("--modes"),
         FlagSpec::val("--mesher"),
         FlagSpec::num("--res"),
@@ -1426,24 +1431,37 @@ fn open_session(path: &str, ws_root: Option<PathBuf>) -> Result<AgentSession, To
     }
 }
 
-fn open_session_with_material(
+fn open_session_with_material_and_refresh(
     path: &str,
     material_opt: Option<&str>,
+    confirm_linked_source_refresh: bool,
     ws_root: Option<PathBuf>,
 ) -> Result<AgentSession, ToolResult> {
-    let parsed_mat = match material_opt {
-        Some(raw) => {
-            validate_material(raw)?;
-            match hainbuch_core::MaterialKind::from_str_alias(raw) {
-                Some(m) => Some(m),
-                None => {
-                    return Err(ToolResult::err(
-                        format!("Invalid value '{raw}' for '--material'"),
-                        json!({ "flag": "--material", "value": raw }),
-                    ));
-                }
-            }
+    if let Some(raw) = material_opt {
+        validate_material(raw)?;
+    }
+    if confirm_linked_source_refresh {
+        let mut sess = new_cli_session(ws_root);
+        let mut open_args = json!({
+            "path": path,
+            "confirm_linked_source_refresh": true,
+        });
+        if let Some(raw) = material_opt {
+            open_args["material"] = json!(raw);
         }
+        let res = sess.call_tool("cad_open", &open_args);
+        return if res.is_error { Err(res) } else { Ok(sess) };
+    }
+    let parsed_mat = match material_opt {
+        Some(raw) => match hainbuch_core::MaterialKind::from_str_alias(raw) {
+            Some(m) => Some(m),
+            None => {
+                return Err(ToolResult::err(
+                    format!("Invalid value '{raw}' for '--material'"),
+                    json!({ "flag": "--material", "value": raw }),
+                ));
+            }
+        },
         None => None,
     };
     let mut sess = open_session(path, ws_root)?;
@@ -2958,7 +2976,12 @@ fn main() -> ExitCode {
                     return print_result(&e);
                 }
             }
-            match open_session_with_material(path, parsed.val("--material"), ws_root) {
+            match open_session_with_material_and_refresh(
+                path,
+                parsed.val("--material"),
+                parsed.has("--confirm-linked-source-refresh"),
+                ws_root,
+            ) {
                 Ok(mut s) => {
                     let mut st = s.call_tool("cad_get_state", &json!({}));
                     if !st.is_error {
@@ -3238,7 +3261,12 @@ fn main() -> ExitCode {
             if let Some(v) = unbalance {
                 modal_args["residual_unbalance_g_mm"] = json!(v);
             }
-            match open_session_with_material(path, parsed.val("--material"), ws_root) {
+            match open_session_with_material_and_refresh(
+                path,
+                parsed.val("--material"),
+                parsed.has("--confirm-linked-source-refresh"),
+                ws_root,
+            ) {
                 Ok(mut s) => print_solver_result(&s.call_tool("cad_modal_analysis", &modal_args)),
                 Err(e) => print_result(&e),
             }
@@ -3320,7 +3348,12 @@ fn main() -> ExitCode {
             if let Some(d) = defl {
                 exp_args["deflection_mm"] = json!(d);
             }
-            match open_session_with_material(path, parsed.val("--material"), ws_root) {
+            match open_session_with_material_and_refresh(
+                path,
+                parsed.val("--material"),
+                parsed.has("--confirm-linked-source-refresh"),
+                ws_root,
+            ) {
                 Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
                 Err(e) => print_result(&e),
             }
@@ -3402,7 +3435,12 @@ fn main() -> ExitCode {
             if let Some(at) = parsed.val("--analysis-type") {
                 fem_args["analysis_type"] = json!(at);
             }
-            match open_session_with_material(path, parsed.val("--material"), ws_root) {
+            match open_session_with_material_and_refresh(
+                path,
+                parsed.val("--material"),
+                parsed.has("--confirm-linked-source-refresh"),
+                ws_root,
+            ) {
                 Ok(mut s) => print_solver_result(&s.call_tool("cad_run_fem", &fem_args)),
                 Err(e) => print_result(&e),
             }
@@ -3458,7 +3496,8 @@ fn main() -> ExitCode {
                         }
                     }
                     let res = s.call_tool("cad_direct_edit", &json!({ "action": "deep_heal" }));
-                    if res.is_error {
+                    if res.is_error || res.payload.get("ok").and_then(Value::as_bool) != Some(true)
+                    {
                         return print_result(&res);
                     }
                     if let Some(out_path) = out_opt {
@@ -3567,7 +3606,8 @@ fn main() -> ExitCode {
                         }
                     }
                     let res = s.call_tool("cad_direct_edit", &de_args);
-                    if res.is_error {
+                    if res.is_error || res.payload.get("ok").and_then(Value::as_bool) != Some(true)
+                    {
                         return print_result(&res);
                     }
                     if let Some(out_path) = out_opt {
@@ -3654,8 +3694,12 @@ fn main() -> ExitCode {
                     json!({ "command": "verify" }),
                 ));
             }
-            let mut sess = match open_session_with_material(file, parsed.val("--material"), ws_root)
-            {
+            let mut sess = match open_session_with_material_and_refresh(
+                file,
+                parsed.val("--material"),
+                parsed.has("--confirm-linked-source-refresh"),
+                ws_root,
+            ) {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
             };

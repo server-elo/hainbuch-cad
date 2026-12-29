@@ -1444,6 +1444,8 @@ pub enum OptimizeAction {
     CancelBackgroundWorkholding,
     /// Adopts a specific validated concept/draft candidate ID from the current fresh report.
     LoadWorkholdingCandidate(String),
+    /// Explicitly confirms/refreshes drifted linked external CAD source(s).
+    ConfirmLinkedSourceRefresh,
 }
 
 pub fn ui_optimize_lab(
@@ -2496,6 +2498,74 @@ pub fn ui_optimize_lab(
                 ui.strong(
                     RichText::new("Aktives 3D-Modell: Engineering Evidence Graph").color(CAD_NAVY),
                 );
+                if let Some(drift) = ctrl.linked_source_drift_info() {
+                    let old_sha = drift
+                        .recorded_source_sha256
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("ungebunden");
+                    let live_sha = drift
+                        .live_source_sha256
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("nicht lesbar");
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(
+                                    "DRIFT: Verknuepfte CAD-Quelle geaendert — MATERIAL_UNASSIGNED_UNKNOWN (NOT_VERIFIED)",
+                                )
+                                .small()
+                                .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Ursache: {} | SHA-256: alt {old_sha} -> live {live_sha}",
+                                    sanitize_ui_text(&drift.reason)
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(HAINBUCH_RED),
+                                )
+                                .clicked()
+                            {
+                                action = OptimizeAction::ConfirmLinkedSourceRefresh;
+                            }
+                        });
+                    ui.add_space(4.0);
+                } else if !ctrl.doc.has_verified_material() {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(254, 240, 240))
+                        .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(
+                                    "[MATERIAL_UNASSIGNED_UNKNOWN] Material unbekannt — NODE_MATERIAL=NotVerified, Freigabe blockiert",
+                                )
+                                .small()
+                                .strong(),
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
                 ui.horizontal_wrapped(|ui| {
                     let can_refresh = has_solid && !state.evidence_job_running && scenario_err.is_none();
                     let refresh_resp = ui.add_enabled(
@@ -3077,14 +3147,25 @@ fn render_active_evidence_graph_section(
         .small()
         .color(CAD_NAVY),
     );
-    ui.label(
-        RichText::new(format!(
-            "Bindung: Modell {short_model} | B-Rep {short_brep} | B-Rep-Masse {:.4} kg",
-            ctrl.mass_grams / 1000.0
-        ))
-        .small()
-        .color(CAD_MUTED),
-    );
+    if ctrl.doc.has_verified_material() && !ctrl.is_linked_source_drifted() {
+        ui.label(
+            RichText::new(format!(
+                "Bindung: Modell {short_model} | B-Rep {short_brep} | B-Rep-Masse {:.4} kg",
+                ctrl.mass_grams / 1000.0
+            ))
+            .small()
+            .color(CAD_MUTED),
+        );
+    } else {
+        ui.colored_label(
+            HAINBUCH_RED,
+            RichText::new(format!(
+                "Bindung: Modell {short_model} | B-Rep {short_brep} | B-Rep-Masse: NOT_VERIFIED (MATERIAL_UNASSIGNED_UNKNOWN)"
+            ))
+            .small()
+            .strong(),
+        );
+    }
 
     if let Some(ref rd) = state.release_decision {
         let pcol = match banner_status {
@@ -3110,7 +3191,44 @@ fn render_active_evidence_graph_section(
             .small()
             .strong(),
         );
-        for v in rd.policy_report.violations.iter().take(5) {
+        // Always prioritize & surface critical E1/E3 violations first so they are never truncated!
+        let mut shown = 0usize;
+        let is_priority_code = |code: &str| {
+            matches!(
+                code,
+                "MATERIAL_UNASSIGNED_UNKNOWN"
+                    | "FEM_PHYSICAL_VALIDITY_FAILED"
+                    | "FEM_PHYSICAL_VALIDITY_NOT_VERIFIED"
+                    | "MODAL_CONVERGENCE_UNVERIFIED"
+                    | "MODAL_EIGEN_NOT_CONVERGED"
+            )
+        };
+        for v in rd
+            .policy_report
+            .violations
+            .iter()
+            .filter(|v| is_priority_code(&v.code))
+        {
+            ui.label(
+                RichText::new(format!(
+                    "  [{}] {}: {}",
+                    v.code,
+                    v.node_id,
+                    sanitize_ui_text(&v.message_de)
+                ))
+                .small()
+                .strong()
+                .color(HAINBUCH_RED),
+            );
+            shown += 1;
+        }
+        for v in rd
+            .policy_report
+            .violations
+            .iter()
+            .filter(|v| !is_priority_code(&v.code))
+            .take(5usize.saturating_sub(shown).max(3))
+        {
             ui.label(
                 RichText::new(format!(
                     "  [{}] {}: {}",

@@ -31,6 +31,7 @@ pub enum DrawingUiAction {
     TriggerAsyncHlr,
     CancelAsyncWorker,
     RunEngineeringVerification,
+    ConfirmLinkedSourceRefresh,
     Export {
         format: DrawingExportFormat,
         policy: DrawingExportPolicy,
@@ -378,14 +379,25 @@ pub fn ui_drawing(
                 RichText::new("KEIN GUELTIGER 3D-KOERPER — EXPORT GESPERRT").strong(),
             );
         } else if freshness.as_ref().is_some_and(|f| f.is_exportable_regular) {
-            ui.colored_label(
-                CAD_GREEN,
-                RichText::new(format!(
-                    "AKTUELL & ASSOZIATIV (ID: {})",
-                    live_identity.short_id()
-                ))
-                .strong(),
-            );
+            if live_identity.is_material_verified() {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(format!(
+                        "AKTUELL & ASSOZIATIV (ID: {})",
+                        live_identity.short_id()
+                    ))
+                    .strong(),
+                );
+            } else {
+                ui.colored_label(
+                    CAD_AMBER,
+                    RichText::new(format!(
+                        "AKTUELL (GEOMETRIE-ENTWURF — MASSE UNBEKANNT / N/A, ID: {})",
+                        live_identity.short_id()
+                    ))
+                    .strong(),
+                );
+            }
         } else if state.drawing_out.is_some() {
             ui.colored_label(
                 HAINBUCH_RED,
@@ -398,6 +410,57 @@ pub fn ui_drawing(
             );
         }
     });
+
+    if !live_identity.is_material_verified() {
+        let drift_frame = egui::Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 5));
+        drift_frame.show(ui, |ui| {
+            if live_identity.linked_source_drift_detected {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "DRIFT: Verknuepfte CAD-Quelle geaendert — Schriftfeld-Masse: UNBEKANNT / N/A (Fertigungsfreigabe gesperrt)",
+                    )
+                    .small()
+                    .strong(),
+                );
+                if let Some(ref reason) = live_identity.linked_source_drift_reason {
+                    ui.label(
+                        RichText::new(format!("Ursache: {}", sanitize_ui_text(reason)))
+                            .small()
+                            .color(CAD_NAVY),
+                    );
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                .small()
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(HAINBUCH_RED),
+                    )
+                    .clicked()
+                {
+                    outcome.action = DrawingUiAction::ConfirmLinkedSourceRefresh;
+                }
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "Material: UNBEKANNT / nicht zugeordnet — Schriftfeld-Masse: UNBEKANNT / N/A (nur Geometrie-Entwurf, Fertigungsfreigabe gesperrt)",
+                    )
+                    .small()
+                    .strong(),
+                );
+            }
+        });
+        ui.add_space(3.0);
+    }
 
     // Unmistakable Stale Deferred-Preview Banner (kept visible when `auto_update_3d == false` or drift detected)
     if let Some(ref rep) = freshness {
@@ -1391,8 +1454,11 @@ pub fn ui_drawing(
         if !is_valid_now {
             if ui
                 .add_enabled(
-                    solid.is_some() && !geometry_stale,
+                    solid.is_some() && !geometry_stale && live_identity.is_material_verified(),
                     egui::Button::new("Fertigungsfreigabe erteilen").small(),
+                )
+                .on_disabled_hover_text(
+                    "Fertigungsfreigabe gesperrt: Werkstoff/Masse ist nicht verifiziert (UNBEKANNT / N/A) oder verknuepfte Quelle ist abgewichen.",
                 )
                 .clicked()
             {
@@ -1431,6 +1497,13 @@ pub fn ui_drawing(
                 if let Some(ref reason) = invalid_reason {
                     ui.colored_label(HAINBUCH_RED, format!("UNGUELTIG: {reason}"));
                 }
+            } else if !live_identity.is_material_verified() {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("Freigabe gesperrt: Werkstoff/Masse UNBEKANNT / N/A")
+                        .small()
+                        .strong(),
+                );
             }
         } else {
             ui.colored_label(
@@ -2308,6 +2381,30 @@ pub fn ui_drawing(
                 ),
                 FontId::proportional(10.0),
                 HAINBUCH_RED,
+            );
+            let (tb_mat_txt, tb_mass_txt, tb_mass_col) =
+                if sheet_is_stale && !live_identity.is_material_verified() {
+                    (
+                        "UNBEKANNT (VERALTET)".to_string(),
+                        "UNBEKANNT / N/A".to_string(),
+                        HAINBUCH_RED,
+                    )
+                } else {
+                    let verified_ok = drw.mass_verified
+                        && !drw.linked_source_drift_detected
+                        && live_identity.is_material_verified();
+                    (
+                        drw.title_block_material_display().to_string(),
+                        drw.title_block_mass_display(),
+                        if verified_ok { CAD_NAVY } else { HAINBUCH_RED },
+                    )
+                };
+            painter.text(
+                tb.min + Vec2::new(6.0, 20.0),
+                egui::Align2::LEFT_TOP,
+                format!("Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"),
+                FontId::proportional(9.0),
+                tb_mass_col,
             );
         });
     }

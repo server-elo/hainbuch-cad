@@ -48,6 +48,7 @@ pub enum FeatureTreeAction {
     SaveNewConfiguration,
     ExportConfigCsv,
     ImportConfigCsv,
+    ConfirmLinkedSourceRefresh,
     Toast(String),
 }
 
@@ -271,7 +272,71 @@ pub fn draw_feature_manager_contents(
             });
         }
     });
-    if ctrl.doc.has_verified_material() {
+    if let Some(drift) = ctrl.linked_source_drift_info() {
+        let old_sha = drift
+            .recorded_source_sha256
+            .as_deref()
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("ungebunden");
+        let live_sha = drift
+            .live_source_sha256
+            .as_deref()
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("nicht lesbar");
+        Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("DRIFT: Verknuepfte CAD-Quelle geaendert (NOT_VERIFIED)")
+                        .small()
+                        .strong(),
+                );
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
+                    )
+                    .small()
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("Ursache: {}", drift.reason))
+                        .small()
+                        .color(CAD_NAVY),
+                );
+                ui.label(
+                    RichText::new(format!("SHA-256: alt {old_sha} -> live {live_sha}"))
+                        .small()
+                        .color(CAD_MUTED),
+                );
+                if let Some(live_mat) = drift.detected_live_material {
+                    ui.label(
+                        RichText::new(format!("Erkanntes Live-Material: {}", live_mat.name()))
+                            .small()
+                            .color(CAD_NAVY),
+                    );
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                .small()
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(HAINBUCH_RED),
+                    )
+                    .clicked()
+                {
+                    action = FeatureTreeAction::ConfirmLinkedSourceRefresh;
+                }
+            });
+        ui.add_space(4.0);
+    } else if ctrl.doc.has_verified_material() {
         let mass_kg = ctrl.verified_mass_kg().unwrap_or(0.0);
         ui.label(
             RichText::new(format!(

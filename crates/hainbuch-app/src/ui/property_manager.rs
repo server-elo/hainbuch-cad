@@ -533,10 +533,31 @@ pub fn draw_property_manager_contents(
                             }
                         } else if let Some(ref err) = cmd.preview_error {
                             ui.separator();
-                            ui.colored_label(
-                                HAINBUCH_RED,
-                                RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
-                            );
+                            if matches!(
+                                cmd.kind,
+                                FeatureKind::DeleteFace { .. } | FeatureKind::MoveFace { .. }
+                            ) {
+                                Frame::NONE
+                                    .fill(Color32::from_rgb(254, 240, 240))
+                                    .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            RichText::new(format!(
+                                                "[!] Direct-Edit fehlgeschlagen (atomar blockiert): {err}"
+                                            ))
+                                            .small()
+                                            .strong(),
+                                        );
+                                    });
+                            } else {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
+                                );
+                            }
                         } else if cmd.preview_is_stale_or_computing() {
                             ui.separator();
                             ui.colored_label(
@@ -633,10 +654,16 @@ pub fn draw_property_manager_contents(
                         )
                         .clicked()
                         {
-                            if let Some(lbl) = ctrl.commit_transaction() {
-                                action = PropertyAction::Toast(format!(
-                                    "{lbl} uebernommen (1 Undo-Schritt)"
-                                ));
+                            match ctrl.commit_transaction_checked() {
+                                Ok(Some(lbl)) => {
+                                    action = PropertyAction::Toast(format!(
+                                        "{lbl} uebernommen (1 Undo-Schritt)"
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    action = PropertyAction::Toast(err);
+                                }
                             }
                         }
                         if draw_icon_button(
