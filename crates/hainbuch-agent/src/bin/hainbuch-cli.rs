@@ -1322,14 +1322,166 @@ fn print_cam_result(res: &ToolResult) -> ExitCode {
     evaluate_cam_exit_code(res)
 }
 
+fn is_cli_fem_modal_verified(res: &ToolResult) -> bool {
+    if res.is_error {
+        return false;
+    }
+    if evaluate_solver_tool_exit_code(res) != ExitCode::SUCCESS {
+        return false;
+    }
+    if let Some(v_str) = res.payload.get("overall_verdict").and_then(Value::as_str) {
+        if !matches!(
+            OverallEngineeringVerdict::from_wire_str(v_str),
+            Some(OverallEngineeringVerdict::Pass)
+        ) {
+            return false;
+        }
+    } else {
+        let is_non_static_multiphysics = res
+            .payload
+            .get("analysis_type")
+            .and_then(Value::as_str)
+            .is_some_and(|at| {
+                matches!(
+                    at,
+                    "thermal"
+                        | "thermomechanical"
+                        | "elastoplastic"
+                        | "nlgeom"
+                        | "buckling"
+                        | "adaptive_convergence"
+                )
+            });
+        if !is_non_static_multiphysics {
+            return false;
+        }
+    }
+    if res.payload.get("release_bindable").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if res
+        .payload
+        .get("safety_release_allowed")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    if res
+        .payload
+        .get("operational_release_allowed")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    if res.payload.get("passed").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if let Some(pv_verdict) = res
+        .payload
+        .get("physical_validity")
+        .and_then(|pv| pv.get("verdict"))
+        .and_then(Value::as_str)
+    {
+        if !matches!(
+            pv_verdict,
+            "VALID_SMALL_STRAIN_WITHIN_YIELD" | "VALID_WITHIN_PHYSICAL_ENVELOPE"
+        ) {
+            return false;
+        }
+    }
+    if let Some(cv) = res
+        .payload
+        .get("combined_verdict")
+        .filter(|v| v.is_object())
+    {
+        let cv_pass = cv
+            .get("overall_verdict")
+            .and_then(Value::as_str)
+            .and_then(OverallEngineeringVerdict::from_wire_str)
+            .is_some_and(OverallEngineeringVerdict::is_pass);
+        if !cv_pass
+            || cv.get("overall_passed").and_then(Value::as_bool) != Some(true)
+            || cv
+                .get("operational_release_allowed")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return false;
+        }
+    }
+    if let Some(cb) = res
+        .payload
+        .get("campbell_diagram")
+        .filter(|v| v.is_object())
+    {
+        let cb_pass = cb
+            .get("overall_verdict")
+            .and_then(Value::as_str)
+            .and_then(OverallEngineeringVerdict::from_wire_str)
+            .is_some_and(OverallEngineeringVerdict::is_pass);
+        let cb_status_pass = cb
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("pass"));
+        let cb_pv_ok = cb
+            .get("physical_validity")
+            .and_then(|pv| pv.get("verdict"))
+            .and_then(Value::as_str)
+            .is_none_or(|v| v == "VALID_WITHIN_PHYSICAL_ENVELOPE");
+        if !cb_pass
+            || !cb_status_pass
+            || !cb_pv_ok
+            || cb.get("passed").and_then(Value::as_bool) != Some(true)
+            || cb
+                .get("operational_release_allowed")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return false;
+        }
+    }
+    if let Some(conv) = res.payload.get("convergence").filter(|v| v.is_object()) {
+        if conv.get("converged").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn finalize_cli_fem_modal_result(mut res: ToolResult) -> (ToolResult, ExitCode) {
+    if res.is_error {
+        if let Some(obj) = res.payload.as_object_mut() {
+            obj.insert("ok".into(), json!(false));
+            obj.insert("transport_ok".into(), json!(false));
+            obj.insert("verified".into(), json!(false));
+        }
+        return (res, ExitCode::FAILURE);
+    }
+    let verified = is_cli_fem_modal_verified(&res);
+    if let Some(obj) = res.payload.as_object_mut() {
+        obj.insert("transport_ok".into(), json!(true));
+        obj.insert("verified".into(), json!(verified));
+        obj.insert("ok".into(), json!(verified));
+    }
+    let code = if verified {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    (res, code)
+}
+
+fn print_fem_modal_result(res: ToolResult) -> ExitCode {
+    let (finalized, code) = finalize_cli_fem_modal_result(res);
+    print_json_payload(&finalized.payload);
+    code
+}
+
 fn print_dfm_result(res: &ToolResult, report_only: bool) -> ExitCode {
     print_json_payload(&res.payload);
     evaluate_dfm_exit_code(res, report_only)
-}
-
-fn print_solver_result(res: &ToolResult) -> ExitCode {
-    print_json_payload(&res.payload);
-    evaluate_solver_tool_exit_code(res)
 }
 
 fn extract_global_flags_with_env(
@@ -3569,8 +3721,8 @@ fn main() -> ExitCode {
                 parsed.has("--confirm-linked-source-refresh"),
                 ws_root,
             ) {
-                Ok(mut s) => print_solver_result(&s.call_tool("cad_modal_analysis", &modal_args)),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_fem_modal_result(s.call_tool("cad_modal_analysis", &modal_args)),
+                Err(e) => print_fem_modal_result(e),
             }
         }
         "cam" => {
@@ -3743,8 +3895,8 @@ fn main() -> ExitCode {
                 parsed.has("--confirm-linked-source-refresh"),
                 ws_root,
             ) {
-                Ok(mut s) => print_solver_result(&s.call_tool("cad_run_fem", &fem_args)),
-                Err(e) => print_result(&e),
+                Ok(mut s) => print_fem_modal_result(s.call_tool("cad_run_fem", &fem_args)),
+                Err(e) => print_fem_modal_result(e),
             }
         }
         "assembly" => {
@@ -4907,5 +5059,79 @@ mod tests {
         ));
         // But --bogus-flag --help still fails!
         assert!(parse_command_args(&SPEC_DFM, &svec(&["--bogus-flag", "--help"])).is_err());
+    }
+
+    #[test]
+    fn cli_fem_and_modal_verdict_contract_rejects_unverified_and_accepts_pass() {
+        // 1. Unverified coarse Hex8 FEM (`overall_verdict=NOT_VERIFIED`, `safety_release_allowed=false`):
+        //    MUST rewrite `ok` to `false`, emit `transport_ok=true`, `verified=false`, and return FAILURE!
+        let (unv_fem, code_unv_fem) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": true,
+            "status": "Valid",
+            "overall_verdict": "NOT_VERIFIED",
+            "safety_release_allowed": false,
+            "physical_validity": { "verdict": "NOT_VERIFIED_COARSE_OR_UNCONVERGED_MESH" }
+        })));
+        assert_eq!(code_unv_fem, ExitCode::FAILURE);
+        assert_eq!(unv_fem.payload["ok"], false);
+        assert_eq!(unv_fem.payload["transport_ok"], true);
+        assert_eq!(unv_fem.payload["verified"], false);
+        assert_eq!(unv_fem.payload["overall_verdict"], "NOT_VERIFIED");
+
+        // 2. Unverified single-mesh Modal + Campbell (`overall_verdict=NOT_VERIFIED`, `release_bindable=false`):
+        let (unv_modal, code_unv_modal) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": true,
+            "status": "Valid",
+            "overall_verdict": "NOT_VERIFIED",
+            "release_bindable": false,
+            "operational_release_allowed": false,
+            "convergence": { "status": "SINGLE_MESH_UNVERIFIED", "converged": false }
+        })));
+        assert_eq!(code_unv_modal, ExitCode::FAILURE);
+        assert_eq!(unv_modal.payload["ok"], false);
+        assert_eq!(unv_modal.payload["transport_ok"], true);
+        assert_eq!(unv_modal.payload["verified"], false);
+
+        // 3. Verified PASS static Tet10 FEM:
+        let (pass_fem, code_pass_fem) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": true,
+            "status": "Valid",
+            "overall_verdict": "PASS",
+            "safety_release_allowed": true,
+            "physical_validity": { "verdict": "VALID_SMALL_STRAIN_WITHIN_YIELD" }
+        })));
+        assert_eq!(code_pass_fem, ExitCode::SUCCESS);
+        assert_eq!(pass_fem.payload["ok"], true);
+        assert_eq!(pass_fem.payload["transport_ok"], true);
+        assert_eq!(pass_fem.payload["verified"], true);
+
+        // 4. Verified PASS Campbell-only:
+        let (pass_cb, code_pass_cb) = finalize_cli_fem_modal_result(ToolResult::ok(json!({
+            "ok": true,
+            "mode": "campbell_rotordynamics",
+            "passed": true,
+            "overall_verdict": "PASS",
+            "operational_release_allowed": true,
+            "physical_validity": { "verdict": "VALID_WITHIN_PHYSICAL_ENVELOPE" },
+            "campbell_diagram": {
+                "status": "Pass",
+                "passed": true,
+                "overall_verdict": "PASS",
+                "operational_release_allowed": true,
+                "physical_validity": { "verdict": "VALID_WITHIN_PHYSICAL_ENVELOPE" }
+            }
+        })));
+        assert_eq!(code_pass_cb, ExitCode::SUCCESS);
+        assert_eq!(pass_cb.payload["ok"], true);
+        assert_eq!(pass_cb.payload["transport_ok"], true);
+        assert_eq!(pass_cb.payload["verified"], true);
+
+        // 5. Transport error -> `ok=false`, `transport_ok=false`, `verified=false`, FAILURE
+        let (err_res, code_err) =
+            finalize_cli_fem_modal_result(ToolResult::err("missing solid", json!({})));
+        assert_eq!(code_err, ExitCode::FAILURE);
+        assert_eq!(err_res.payload["ok"], false);
+        assert_eq!(err_res.payload["transport_ok"], false);
+        assert_eq!(err_res.payload["verified"], false);
     }
 }

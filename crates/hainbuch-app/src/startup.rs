@@ -1,6 +1,6 @@
 //! Desktop startup, authoritative single-source version metadata, strict CLI argument parsing,
 //! OS-enforced single-instance guard, safe `wgpu` configuration, and localized German
-//! startup/panic diagnostics (Cycle 19C5B / `v19.25.10-Kandidat`).
+//! startup/panic diagnostics (Cycle 19C6 / `v19.25.11-Kandidat`).
 
 use egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use std::any::Any;
@@ -13,33 +13,33 @@ use std::sync::{Arc, Mutex};
 pub const APP_CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Authoritative engineering cycle tag for this desktop build (single source of truth).
-pub const APP_CYCLE_TAG: &str = "19C5B";
+pub const APP_CYCLE_TAG: &str = "19C6";
 
 /// Authoritative pre-release candidate identifier (kept distinct from `Cargo.toml` `19.4.0`
 /// and published GitHub Release `v19.2.1`).
-pub const APP_CANDIDATE_VERSION: &str = "v19.25.10-Kandidat";
+pub const APP_CANDIDATE_VERSION: &str = "v19.25.11-Kandidat";
 
-/// Short display version string: `"19.4.0 (19C5B)"`.
+/// Short display version string: `"19.4.0 (19C6)"`.
 pub fn display_version_short() -> String {
     format!("{APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
 }
 
-/// Full display version string: `"19.4.0 (Zyklus 19C5B / v19.25.10-Kandidat)"`.
+/// Full display version string: `"19.4.0 (Zyklus 19C6 / v19.25.11-Kandidat)"`.
 pub fn display_version_long() -> String {
     format!("{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
 }
 
-/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C5B)"`).
+/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C6)"`).
 pub fn display_version_badge() -> String {
     format!("HAINBUCH CAD {APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
 }
 
-/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C5B"`.
+/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C6"`.
 pub fn display_version_badge_compact() -> String {
     format!("HAINBUCH {APP_CYCLE_TAG}")
 }
 
-/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C5B / v19.25.10-Kandidat)"`).
+/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C6 / v19.25.11-Kandidat)"`).
 pub fn display_version_about_title() -> String {
     format!("HAINBUCH CAD v{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
 }

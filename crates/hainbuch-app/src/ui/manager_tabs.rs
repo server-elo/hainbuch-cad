@@ -11,10 +11,7 @@ use crate::ui::feature_manager::{
 };
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, paint_cad_icon, CadIcon};
 use crate::ui::property_manager::{draw_property_manager_contents, PropertyAction};
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-    SW_TAB_ACTIVE_BG,
-};
+use crate::ui::theme::{active_theme_tokens, CAD_BLUE};
 use crate::ui::{LeftManagerTab, PanelVisibility};
 use crate::viewport::{SectionViewManager, SelectionEngine};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
@@ -807,11 +804,11 @@ pub fn draw_left_manager_panel_with_status(
                         left_tab_label(tab).to_string()
                     };
                     let text_col = if is_active {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     } else if show_badge {
-                        CAD_AMBER
+                        tk.accent_warning
                     } else {
-                        CAD_NAVY
+                        tk.text_primary
                     };
                     let icon_sz = 12.0_f32;
                     let galley = ui.painter().layout_no_wrap(
@@ -826,16 +823,16 @@ pub fn draw_left_manager_panel_with_status(
                     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if ui.is_rect_visible(tab_rect) {
                         let fill = if is_active {
-                            SW_TAB_ACTIVE_BG
+                            tk.tab_active_bg
                         } else if resp.hovered() {
-                            Color32::from_rgb(236, 241, 249)
+                            tk.hover_bg
                         } else {
                             Color32::TRANSPARENT
                         };
                         let stroke = if is_active {
-                            Stroke::new(1.0_f32, SW_BORDER)
+                            Stroke::new(1.0_f32, tk.border)
                         } else if resp.hovered() {
-                            Stroke::new(0.8_f32, Color32::from_rgb(200, 212, 228))
+                            Stroke::new(0.8_f32, tk.border_strong)
                         } else {
                             Stroke::NONE
                         };
@@ -886,12 +883,16 @@ pub fn draw_left_manager_panel_with_status(
                                 egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
                                 egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
                             ],
-                            Stroke::new(2.0_f32, HAINBUCH_RED),
+                            Stroke::new(2.0_f32, tk.accent_primary),
                         );
                     }
                     if show_badge {
                         let r = resp.rect;
-                        let dot_col = if has_pending { HAINBUCH_RED } else { CAD_AMBER };
+                        let dot_col = if has_pending {
+                            tk.accent_primary
+                        } else {
+                            tk.accent_warning
+                        };
                         ui.painter().circle_filled(
                             egui::pos2(r.right() - 4.0, r.top() + 4.0),
                             2.5,
@@ -900,6 +901,9 @@ pub fn draw_left_manager_panel_with_status(
                     }
                     if resp.clicked() {
                         panels.active_left_tab = tab;
+                        if tab == LeftManagerTab::FeatureManager {
+                            tree_state.edit_requested_feature = None;
+                        }
                     }
                 }
 
@@ -918,6 +922,7 @@ pub fn draw_left_manager_panel_with_status(
             // Active tab contents
             match effective_left_tab(panels.active_left_tab, has_pending) {
                 LeftManagerTab::FeatureManager => {
+                    let prev_edit_req = tree_state.edit_requested_feature;
                     out.tree_action = draw_feature_manager_contents_with_status(
                         ui,
                         ctrl,
@@ -926,6 +931,11 @@ pub fn draw_left_manager_panel_with_status(
                         &selection.selected_faces,
                         has_active_error,
                     );
+                    if tree_state.edit_requested_feature.is_some()
+                        && tree_state.edit_requested_feature != prev_edit_req
+                    {
+                        panels.select_left_tab(LeftManagerTab::PropertyManager);
+                    }
                 }
                 LeftManagerTab::PropertyManager => {
                     out.prop_action = draw_property_manager_contents(
@@ -965,6 +975,7 @@ pub fn draw_configuration_manager_contents(
         .design_table
         .sync_freshness(&ctrl.doc, ctrl.solid.as_ref());
 
+    let tk = active_theme_tokens();
     let mut action = ConfigManagerAction::None;
 
     ui.horizontal(|ui| {
@@ -973,13 +984,13 @@ pub fn draw_configuration_manager_contents(
             RichText::new("ConfigurationManager")
                 .size(13.5)
                 .strong()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("({})", ctrl.doc.configurations.len()))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
             );
         });
     });
@@ -990,16 +1001,16 @@ pub fn draw_configuration_manager_contents(
         ui.label(
             RichText::new(format!("Bauteil: {} |", ctrl.doc.name))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
         );
         ui.label(
             RichText::new(format!("Aktiv: {active_display}"))
                 .small()
                 .strong()
                 .color(if active_cfg_opt.is_some() {
-                    HAINBUCH_RED
+                    tk.accent_primary
                 } else {
-                    CAD_MUTED
+                    tk.text_muted
                 }),
         );
     });
@@ -1010,7 +1021,7 @@ pub fn draw_configuration_manager_contents(
         RichText::new("Neue Konfiguration erstellen:")
             .small()
             .strong()
-            .color(CAD_NAVY),
+            .color(tk.text_primary),
     );
     ui.horizontal(|ui| {
         let resp = ui.add(
@@ -1065,19 +1076,19 @@ pub fn draw_configuration_manager_contents(
 
             if ctrl.doc.configurations.is_empty() {
                 Frame::group(ui.style())
-                    .fill(SW_SURFACE_WHITE)
+                    .fill(tk.surface_bg)
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new("Keine benannten Konfigurationen gespeichert.")
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                         ui.label(
                             RichText::new(
                                 "Speichere den aktuellen Stand als 'Standard', um Varianten mit eigenen Parametern und unterdrueckten Features zu verwalten.",
                             )
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                         if ui.small_button("+ 'Standard' speichern").clicked() {
                             save_standard_requested = true;
@@ -1088,14 +1099,14 @@ pub fn draw_configuration_manager_contents(
                     let is_active =
                         ctrl.doc.active_configuration.as_deref() == Some(cfg.name.as_str());
                     let card_bg = if is_active {
-                        Color32::from_rgb(253, 241, 241)
+                        tk.active_bg
                     } else {
-                        SW_SURFACE_WHITE
+                        tk.surface_bg
                     };
                     let card_stroke = if is_active {
-                        Stroke::new(1.2_f32, HAINBUCH_RED)
+                        Stroke::new(1.2_f32, tk.accent_primary)
                     } else {
-                        Stroke::new(1.0_f32, SW_BORDER)
+                        Stroke::new(1.0_f32, tk.border)
                     };
                     Frame::NONE
                         .fill(card_bg)
@@ -1107,9 +1118,9 @@ pub fn draw_configuration_manager_contents(
                                 let name_txt = if is_active {
                                     RichText::new(format!("[Aktiv] {}", cfg.name))
                                         .strong()
-                                        .color(HAINBUCH_RED)
+                                        .color(tk.accent_primary)
                                 } else {
-                                    RichText::new(&cfg.name).strong().color(CAD_NAVY)
+                                    RichText::new(&cfg.name).strong().color(tk.text_primary)
                                 };
                                 if ui
                                     .selectable_label(is_active, name_txt)
@@ -1125,7 +1136,7 @@ pub fn draw_configuration_manager_contents(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                            .small_button(RichText::new("X").color(tk.accent_primary))
                                             .on_hover_text("Konfiguration loeschen")
                                             .clicked()
                                         {
@@ -1141,7 +1152,7 @@ pub fn draw_configuration_manager_contents(
                                         if !is_active
                                             && ui
                                                 .small_button(
-                                                    RichText::new("Aktiv").color(CAD_BLUE),
+                                                    RichText::new("Aktiv").color(tk.accent_info),
                                                 )
                                                 .on_hover_text("Konfiguration aktivieren")
                                                 .clicked()
@@ -1169,7 +1180,7 @@ pub fn draw_configuration_manager_contents(
                                     mat_str
                                 ))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                             );
                         });
                     ui.add_space(3.0);
@@ -1183,7 +1194,7 @@ pub fn draw_configuration_manager_contents(
                 RichText::new("Aktive Parameter-Ueberschreibungen:")
                     .small()
                     .strong()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             );
             let active_cfg = ctrl
                 .doc
@@ -1195,7 +1206,7 @@ pub fn draw_configuration_manager_contents(
                     ui.label(
                         RichText::new("(Keine Parameter-Ueberschreibungen in dieser Konfiguration)")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 } else {
                     let mut pairs: Vec<(&String, &String)> =
@@ -1207,9 +1218,9 @@ pub fn draw_configuration_manager_contents(
                                 RichText::new(format!("{k} ="))
                                     .small()
                                     .strong()
-                                    .color(CAD_BLUE),
+                                    .color(tk.accent_info),
                             );
-                            ui.label(RichText::new(v).small().color(CAD_NAVY));
+                            ui.label(RichText::new(v).small().color(tk.text_primary));
                         });
                     }
                 }
@@ -1220,14 +1231,14 @@ pub fn draw_configuration_manager_contents(
                             cfg.suppressed_features
                         ))
                         .small()
-                        .color(CAD_AMBER),
+                        .color(tk.accent_warning),
                     );
                 }
             } else if ctrl.doc.parameters.is_empty() {
                 ui.label(
                     RichText::new("(Keine globalen Parameter definiert)")
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
             } else {
                 for p in &ctrl.doc.parameters {
@@ -1236,9 +1247,9 @@ pub fn draw_configuration_manager_contents(
                             RichText::new(format!("{} =", p.name))
                                 .small()
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         );
-                        ui.label(RichText::new(&p.expr).small().color(CAD_NAVY));
+                        ui.label(RichText::new(&p.expr).small().color(tk.text_primary));
                     });
                 }
             }
@@ -1273,23 +1284,24 @@ fn draw_design_table_preview_section(
         return;
     }
 
+    let tk = active_theme_tokens();
     let is_stale = dt.is_stale();
     let frame_stroke = if is_stale || dt.last_error.is_some() {
-        Stroke::new(1.2_f32, HAINBUCH_RED)
+        Stroke::new(1.2_f32, tk.accent_primary)
     } else if dt.validation_running {
-        Stroke::new(1.2_f32, CAD_BLUE)
+        Stroke::new(1.2_f32, tk.accent_info)
     } else if dt
         .staged_batch
         .as_ref()
         .is_some_and(|b| b.all_valid && !b.cancelled)
     {
-        Stroke::new(1.2_f32, CAD_GREEN)
+        Stroke::new(1.2_f32, tk.accent_success)
     } else {
-        Stroke::new(1.2_f32, CAD_AMBER)
+        Stroke::new(1.2_f32, tk.accent_warning)
     };
 
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
+        .fill(tk.surface_bg)
         .stroke(frame_stroke)
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 5))
@@ -1299,10 +1311,10 @@ fn draw_design_table_preview_section(
                     RichText::new("Design-Tabelle (Vorschau & Pruefung)")
                         .small()
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 if let Some(ref src) = dt.source_label {
-                    ui.label(RichText::new(format!("({src})")).small().color(CAD_MUTED));
+                    ui.label(RichText::new(format!("({src})")).small().color(tk.text_muted));
                 }
             });
 
@@ -1313,10 +1325,10 @@ fn draw_design_table_preview_section(
                         RichText::new(format!("Validierung laeuft... (Gen #{})", dt.job_generation))
                             .small()
                             .strong()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                     );
                     if ui
-                        .small_button(RichText::new("Validierung abbrechen").color(HAINBUCH_RED))
+                        .small_button(RichText::new("Validierung abbrechen").color(tk.accent_primary))
                         .on_hover_text("Laufende Design-Tabellen-Pruefung abbrechen")
                         .clicked()
                     {
@@ -1331,20 +1343,20 @@ fn draw_design_table_preview_section(
                     RichText::new(format!("Fehler: {err}"))
                         .small()
                         .strong()
-                        .color(HAINBUCH_RED),
+                        .color(tk.accent_primary),
                 );
             }
 
             if let Some(ref notice) = dt.last_discarded_notice {
                 ui.add_space(2.0);
-                ui.label(RichText::new(notice).small().color(CAD_AMBER));
+                ui.label(RichText::new(notice).small().color(tk.accent_warning));
             }
 
             if is_stale {
                 ui.add_space(3.0);
                 Frame::NONE
-                    .fill(Color32::from_rgb(254, 240, 240))
-                    .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_primary))
                     .corner_radius(CornerRadius::same(3))
                     .inner_margin(Margin::symmetric(5, 4))
                     .show(ui, |ui| {
@@ -1352,13 +1364,13 @@ fn draw_design_table_preview_section(
                             RichText::new("VERALTET / STALE — NEUPRUEFUNG ERFORDERLICH")
                                 .small()
                                 .strong()
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                         );
                         for reason in &dt.stale_reasons {
                             ui.label(
                                 RichText::new(format!("- {reason}"))
                                     .small()
-                                    .color(HAINBUCH_RED),
+                                    .color(tk.accent_primary),
                             );
                         }
                     });
@@ -1371,14 +1383,14 @@ fn draw_design_table_preview_section(
                     ui.label(
                         RichText::new("Uebernahme wegen Modell-Drift gesperrt.")
                             .small()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                     );
                 } else if batch.cancelled {
                     ui.label(
                         RichText::new("ABGEBROCHEN — UEBERNAHME GESPERRT")
                             .small()
                             .strong()
-                            .color(CAD_AMBER),
+                            .color(tk.accent_warning),
                     );
                 } else if !batch.all_valid {
                     ui.label(
@@ -1388,7 +1400,7 @@ fn draw_design_table_preview_section(
                         ))
                         .small()
                         .strong()
-                        .color(HAINBUCH_RED),
+                        .color(tk.accent_primary),
                     );
                 } else {
                     ui.label(
@@ -1401,7 +1413,7 @@ fn draw_design_table_preview_section(
                         ))
                         .small()
                         .strong()
-                        .color(CAD_GREEN),
+                        .color(tk.accent_success),
                     );
                 }
 
@@ -1418,8 +1430,8 @@ fn draw_design_table_preview_section(
                         continue;
                     }
                     let col = match diag.severity {
-                        DesignTableDiagnosticSeverity::Error => HAINBUCH_RED,
-                        DesignTableDiagnosticSeverity::Warning => CAD_AMBER,
+                        DesignTableDiagnosticSeverity::Error => tk.accent_primary,
+                        DesignTableDiagnosticSeverity::Warning => tk.accent_warning,
                     };
                     ui.label(RichText::new(&diag.message_de).small().color(col));
                 }
@@ -1434,19 +1446,19 @@ fn draw_design_table_preview_section(
                                 .striped(true)
                                 .spacing([6.0, 3.0])
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("Zeile").small().strong().color(CAD_NAVY));
+                                    ui.label(RichText::new("Zeile").small().strong().color(tk.text_primary));
                                     ui.label(
                                         RichText::new("Konfiguration")
                                             .small()
                                             .strong()
-                                            .color(CAD_NAVY),
+                                            .color(tk.text_primary),
                                     );
-                                    ui.label(RichText::new("Status").small().strong().color(CAD_NAVY));
+                                    ui.label(RichText::new("Status").small().strong().color(tk.text_primary));
                                     ui.label(
                                         RichText::new("Volumen / Masse / Diagnose")
                                             .small()
                                             .strong()
-                                            .color(CAD_NAVY),
+                                            .color(tk.text_primary),
                                     );
                                     ui.end_row();
 
@@ -1454,7 +1466,7 @@ fn draw_design_table_preview_section(
                                         ui.label(
                                             RichText::new(format!("{}", row.row_number))
                                                 .small()
-                                                .color(CAD_MUTED),
+                                                .color(tk.text_muted),
                                         );
                                         ui.horizontal(|ui| {
                                             let display_name = if row.config_name.trim().is_empty() {
@@ -1466,14 +1478,14 @@ fn draw_design_table_preview_section(
                                                 RichText::new(display_name)
                                                     .small()
                                                     .strong()
-                                                    .color(CAD_NAVY),
+                                                    .color(tk.text_primary),
                                             );
                                             if row.replaces_existing {
                                                 ui.label(
                                                     RichText::new("Ersetzt")
                                                         .small()
                                                         .strong()
-                                                        .color(CAD_AMBER),
+                                                        .color(tk.accent_warning),
                                                 );
                                             }
                                             if row.replaces_active {
@@ -1481,7 +1493,7 @@ fn draw_design_table_preview_section(
                                                     RichText::new("[Aktiv]")
                                                         .small()
                                                         .strong()
-                                                        .color(HAINBUCH_RED),
+                                                        .color(tk.accent_primary),
                                                 );
                                             }
                                         });
@@ -1489,7 +1501,7 @@ fn draw_design_table_preview_section(
                                         if row.valid {
                                             ui.label(
                                                 RichText::new("OK").small().strong().color(
-                                                    if is_stale { CAD_MUTED } else { CAD_GREEN },
+                                                    if is_stale { tk.text_muted } else { tk.accent_success },
                                                 ),
                                             );
                                         } else {
@@ -1497,7 +1509,7 @@ fn draw_design_table_preview_section(
                                                 RichText::new("FEHLER")
                                                     .small()
                                                     .strong()
-                                                    .color(HAINBUCH_RED),
+                                                    .color(tk.accent_primary),
                                             );
                                         }
 
@@ -1522,9 +1534,9 @@ fn draw_design_table_preview_section(
                                             };
                                             ui.label(RichText::new(detail).small().color(
                                                 if row.warnings.is_empty() {
-                                                    CAD_NAVY
+                                                    tk.text_primary
                                                 } else {
-                                                    CAD_AMBER
+                                                    tk.accent_warning
                                                 },
                                             ));
                                         } else {
@@ -1534,7 +1546,7 @@ fn draw_design_table_preview_section(
                                                 row.errors.join(" | ")
                                             };
                                             ui.label(
-                                                RichText::new(err_txt).small().color(HAINBUCH_RED),
+                                                RichText::new(err_txt).small().color(tk.accent_primary),
                                             );
                                         }
                                         ui.end_row();
@@ -1561,8 +1573,8 @@ fn draw_design_table_preview_section(
                 if let Some(conflicts) = conflict_list {
                     ui.add_space(4.0);
                     Frame::NONE
-                        .fill(Color32::from_rgb(255, 248, 232))
-                        .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+                        .fill(tk.warning_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.accent_warning))
                         .corner_radius(CornerRadius::same(3))
                         .inner_margin(Margin::symmetric(5, 4))
                         .show(ui, |ui| {
@@ -1572,7 +1584,7 @@ fn draw_design_table_preview_section(
                                 ))
                                 .small()
                                 .strong()
-                                .color(CAD_AMBER),
+                                .color(tk.accent_warning),
                             );
                             if replaces_active_flag {
                                 ui.label(
@@ -1580,7 +1592,7 @@ fn draw_design_table_preview_section(
                                         "Aktive Konfiguration wird ersetzt und neu aufgebaut.",
                                     )
                                     .small()
-                                    .color(HAINBUCH_RED),
+                                    .color(tk.accent_primary),
                                 );
                             }
                             if show_replace_checkbox {
@@ -1633,6 +1645,7 @@ pub fn draw_dimxpert_manager_contents(
     selection: &SelectionEngine,
     state: &mut DimXpertState,
 ) -> DimXpertAction {
+    let tk = active_theme_tokens();
     state.sync_from_part_doc(&ctrl.doc);
     let mut action = DimXpertAction::None;
     let selected_face = {
@@ -1650,14 +1663,14 @@ pub fn draw_dimxpert_manager_contents(
             RichText::new("Hainbuch CAD Toleranz-Manager")
                 .size(13.5)
                 .strong()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new("ISO 2768-mK")
                     .small()
                     .strong()
-                    .color(CAD_BLUE),
+                    .color(tk.accent_info),
             );
         });
     });
@@ -1669,8 +1682,8 @@ pub fn draw_dimxpert_manager_contents(
         .show(ui, |ui| {
             // 1. ISO 2768-mK General Tolerance Info Card
             Frame::NONE
-                .fill(SW_SURFACE_WHITE)
-                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .fill(tk.surface_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::symmetric(6, 5))
                 .show(ui, |ui| {
@@ -1678,17 +1691,17 @@ pub fn draw_dimxpert_manager_contents(
                         RichText::new("Allgemeintoleranz (ISO 2768-mK)")
                             .small()
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                     ui.label(
                         RichText::new("Laengenmasse: Klasse m (+/-0,1 mm bis 6 mm; +/-0,2 mm bis 30 mm)")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                     ui.label(
                         RichText::new("Form & Lage: Klasse K | Oberflaeche: Ra 3,2 µm")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 });
 
@@ -1705,7 +1718,7 @@ pub fn draw_dimxpert_manager_contents(
                     auth_threads.len()
                 ))
                 .strong()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
             )
             .default_open(true)
             .show(ui, |ui| {
@@ -1713,7 +1726,7 @@ pub fn draw_dimxpert_manager_contents(
                     ui.label(
                         RichText::new("(Keine verifizierten ISO-Gewinde im aktuellen Modell)")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 } else {
                     for t in &auth_threads {
@@ -1738,9 +1751,9 @@ pub fn draw_dimxpert_manager_contents(
                             .selectable_label(
                                 is_sel,
                                 RichText::new(lbl).small().color(if t.is_internal {
-                                    CAD_BLUE
+                                    tk.accent_info
                                 } else {
-                                    CAD_AMBER
+                                    tk.accent_warning
                                 }),
                             )
                             .on_hover_text(tip);
@@ -1752,7 +1765,7 @@ pub fn draw_dimxpert_manager_contents(
                 if !heuristic_hints.is_empty() {
                     ui.add_space(4.0);
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new(format!(
                             "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde) ({}):",
                             heuristic_hints.len()
@@ -1774,7 +1787,7 @@ pub fn draw_dimxpert_manager_contents(
                         let resp = ui
                             .selectable_label(
                                 is_sel,
-                                RichText::new(lbl).small().color(CAD_MUTED),
+                                RichText::new(lbl).small().color(tk.text_muted),
                             )
                             .on_hover_text(tip);
                         if resp.clicked() && h.face_id != 0 {
@@ -1790,7 +1803,7 @@ pub fn draw_dimxpert_manager_contents(
             egui::CollapsingHeader::new(
                 RichText::new(format!("[B] Bezuege / Datums ({})", state.datums.len()))
                     .strong()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             )
             .default_open(true)
             .show(ui, |ui| {
@@ -1802,9 +1815,9 @@ pub fn draw_dimxpert_manager_contents(
                     RichText::new(face_status)
                         .small()
                         .color(if selected_face.is_some() {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_MUTED
+                            tk.text_muted
                         }),
                 );
                 ui.horizontal(|ui| {
@@ -1863,7 +1876,7 @@ pub fn draw_dimxpert_manager_contents(
                             RichText::new(format!("[Bezug {}] - {face_txt}", d.label))
                                 .small()
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         if resp.clicked() {
                             if let Some(fid) = d.face_id {
@@ -1872,7 +1885,7 @@ pub fn draw_dimxpert_manager_contents(
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                .small_button(RichText::new("X").color(tk.accent_primary))
                                 .on_hover_text("Bezug entfernen")
                                 .clicked()
                             {
@@ -1900,7 +1913,7 @@ pub fn draw_dimxpert_manager_contents(
                     state.annotations.len()
                 ))
                 .strong()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
             )
             .default_open(true)
             .show(ui, |ui| {
@@ -1954,11 +1967,11 @@ pub fn draw_dimxpert_manager_contents(
                     ui.label(
                         RichText::new(format!("Vorschau: {preview}"))
                             .small()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(RichText::new("+ Anheften").strong().color(CAD_GREEN))
+                            .small_button(RichText::new("+ Anheften").strong().color(tk.accent_success))
                             .on_hover_text(
                                 "Toleranz an die gewaehlte 3D-Flaeche (oder Bauteil) anheften",
                             )
@@ -1987,7 +2000,7 @@ pub fn draw_dimxpert_manager_contents(
                     ui.label(
                         RichText::new("(Noch keine GD&T-Toleranzen angeheftet)")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 } else {
                     let mut remove_id: Option<u32> = None;
@@ -1997,8 +2010,8 @@ pub fn draw_dimxpert_manager_contents(
                         let mut edit_datum = entry.datum_ref.clone();
                         let mut row_changed = false;
                         Frame::NONE
-                            .fill(SW_SURFACE_WHITE)
-                            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                            .fill(tk.surface_bg)
+                            .stroke(Stroke::new(1.0_f32, tk.border))
                             .corner_radius(CornerRadius::same(2))
                             .inner_margin(Margin::symmetric(5, 3))
                             .show(ui, |ui| {
@@ -2017,7 +2030,7 @@ pub fn draw_dimxpert_manager_contents(
                                             RichText::new(format!("{} ({face_tag})", entry.label))
                                                 .small()
                                                 .strong()
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                         )
                                         .on_hover_text(format!(
                                             "{} | Toleranz {}{}",
@@ -2039,7 +2052,7 @@ pub fn draw_dimxpert_manager_contents(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                                .small_button(RichText::new("X").color(tk.accent_primary))
                                                 .on_hover_text("Toleranz entfernen")
                                                 .clicked()
                                             {
@@ -2112,7 +2125,7 @@ pub fn draw_dimxpert_manager_contents(
             egui::CollapsingHeader::new(
                 RichText::new("[M] 3D-B-Rep Rundlauf (TIR) & GD&T-Pruefer")
                     .strong()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             )
             .default_open(true)
             .show(ui, |ui| {
@@ -2136,7 +2149,7 @@ pub fn draw_dimxpert_manager_contents(
                         egui::Button::new(
                             RichText::new("3D-Rundlauf & GD&T pruefen")
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         ),
                     )
                     .on_hover_text(
@@ -2179,7 +2192,7 @@ pub fn draw_dimxpert_manager_contents(
                 if let Some(ref rep) = state.metrology_report {
                     if state.metrology_mesh_rev != ctrl.mesh_revision {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new("Modell geaendert - bitte erneut pruefen.").small(),
                         );
                     }
@@ -2196,7 +2209,7 @@ pub fn draw_dimxpert_manager_contents(
                         ))
                         .small()
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                     if datum_a_resp.clicked() {
                         if let Some(fid) = rep.datum_axis_face_id {
@@ -2211,9 +2224,9 @@ pub fn draw_dimxpert_manager_contents(
                                 .map(|fid| format!("F#{fid}"))
                                 .unwrap_or_else(|| "UNAUFGELOEST".into());
                             let col = match d.status {
-                                MetrologyStatus::Pass => CAD_GREEN,
-                                MetrologyStatus::Fail => HAINBUCH_RED,
-                                MetrologyStatus::NotVerified => CAD_AMBER,
+                                MetrologyStatus::Pass => tk.accent_success,
+                                MetrologyStatus::Fail => tk.accent_primary,
+                                MetrologyStatus::NotVerified => tk.accent_warning,
                             };
                             ui.colored_label(
                                 col,
@@ -2263,9 +2276,9 @@ pub fn draw_dimxpert_manager_contents(
 
                     ui.add_space(4.0);
                     let (ov_lbl, ov_col) = match rep.overall_status {
-                        MetrologyStatus::Pass => ("GESAMT: PASS", CAD_GREEN),
-                        MetrologyStatus::Fail => ("GESAMT: FAIL", HAINBUCH_RED),
-                        MetrologyStatus::NotVerified => ("GESAMT: NOT_VERIFIED", CAD_AMBER),
+                        MetrologyStatus::Pass => ("GESAMT: PASS", tk.accent_success),
+                        MetrologyStatus::Fail => ("GESAMT: FAIL", tk.accent_primary),
+                        MetrologyStatus::NotVerified => ("GESAMT: NOT_VERIFIED", tk.accent_warning),
                     };
                     ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
                     ui.label(
@@ -2274,11 +2287,11 @@ pub fn draw_dimxpert_manager_contents(
                             crate::workspaces::sanitize_ui_text(&rep.soll_ist_summary())
                         ))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                     if rep.gdt_checks.is_empty() {
                         ui.colored_label(
-                            CAD_AMBER,
+                            tk.accent_warning,
                             RichText::new(
                                 "(0 GD&T-Pruefungen -> NOT_VERIFIED - oben PMI anheften fuer Normpruefung)",
                             )
@@ -2340,7 +2353,7 @@ pub fn draw_dimxpert_manager_contents(
                                             action = DimXpertAction::FocusFace(fid);
                                         }
                                     }
-                                    ui.label(RichText::new(trace_lbl).small().color(CAD_MUTED))
+                                    ui.label(RichText::new(trace_lbl).small().color(tk.text_muted))
                                         .on_hover_text(&detail_clean);
                                     if chk.status == MetrologyStatus::NotVerified {
                                         ui.label(
@@ -2348,7 +2361,7 @@ pub fn draw_dimxpert_manager_contents(
                                                 .small(),
                                         );
                                         ui.colored_label(
-                                            CAD_AMBER,
+                                            tk.accent_warning,
                                             RichText::new("NOT_VERIFIED").small().strong(),
                                         );
                                     } else {
@@ -2361,12 +2374,12 @@ pub fn draw_dimxpert_manager_contents(
                                         );
                                         if chk.status == MetrologyStatus::Pass {
                                             ui.colored_label(
-                                                CAD_GREEN,
+                                                tk.accent_success,
                                                 RichText::new("PASS").small().strong(),
                                             );
                                         } else {
                                             ui.colored_label(
-                                                HAINBUCH_RED,
+                                                tk.accent_primary,
                                                 RichText::new("FAIL").small().strong(),
                                             );
                                         }
@@ -2379,7 +2392,7 @@ pub fn draw_dimxpert_manager_contents(
                     ui.label(
                         RichText::new("Klicke auf '3D-Rundlauf & GD&T pruefen' fuer eine Live-Analyse.")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 }
             });
@@ -2390,7 +2403,7 @@ pub fn draw_dimxpert_manager_contents(
             egui::CollapsingHeader::new(
                 RichText::new("[I] ISO 2768-1 / 2768-2 Allgemeintoleranz-Rechner")
                     .strong()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             )
             .default_open(false)
             .show(ui, |ui| {
@@ -2521,7 +2534,7 @@ pub fn draw_dimxpert_manager_contents(
                     state.stackup_links.len()
                 ))
                 .strong()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
             )
             .default_open(false)
             .show(ui, |ui| {
@@ -2551,15 +2564,15 @@ pub fn draw_dimxpert_manager_contents(
                 let link_count = state.stackup_links.len();
                 for (idx, link) in state.stackup_links.iter_mut().enumerate() {
                     Frame::NONE
-                        .fill(SW_SURFACE_WHITE)
-                        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                        .fill(tk.surface_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.border))
                         .corner_radius(CornerRadius::same(2))
                         .inner_margin(Margin::symmetric(4, 3))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let sign_lbl = if link.sign < 0 { "-" } else { "+" };
                                 if ui
-                                    .small_button(RichText::new(sign_lbl).strong().color(CAD_BLUE))
+                                    .small_button(RichText::new(sign_lbl).strong().color(tk.accent_info))
                                     .on_hover_text("Vorzeichen in Schliessmass-Gleichung (+ / -)")
                                     .clicked()
                                 {
@@ -2575,7 +2588,7 @@ pub fn draw_dimxpert_manager_contents(
                                     |ui| {
                                         if link_count > 1
                                             && ui
-                                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                                .small_button(RichText::new("X").color(tk.accent_primary))
                                                 .on_hover_text("Glied entfernen")
                                                 .clicked()
                                         {
@@ -2621,7 +2634,7 @@ pub fn draw_dimxpert_manager_contents(
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button(RichText::new("+ Glied hinzufuegen").color(CAD_GREEN))
+                        .small_button(RichText::new("+ Glied hinzufuegen").color(tk.accent_success))
                         .clicked()
                     {
                         let n = state.stackup_links.len() + 1;
@@ -2669,9 +2682,9 @@ pub fn draw_dimxpert_manager_contents(
                         ui.label(RichText::new("Worst-Case:").small());
                         ui.colored_label(
                             if rep.worst_case_passes {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             },
                             RichText::new(format!(
                                 "{:.3}..{:.3} [{}]",
@@ -2686,9 +2699,9 @@ pub fn draw_dimxpert_manager_contents(
                         ui.label(RichText::new("RSS 3-Sigma:").small());
                         ui.colored_label(
                             if rep.rss_passes {
-                                CAD_GREEN
+                                tk.accent_success
                             } else {
-                                HAINBUCH_RED
+                                tk.accent_primary
                             },
                             RichText::new(format!(
                                 "{:.3}..{:.3} [{}]",
@@ -2702,11 +2715,11 @@ pub fn draw_dimxpert_manager_contents(
                         ui.end_row();
                         ui.label(RichText::new("Cpk / Ausschuss:").small());
                         let cpk_col = if rep.cpk >= 1.33 {
-                            CAD_GREEN
+                            tk.accent_success
                         } else if rep.cpk >= 1.0 {
-                            CAD_AMBER
+                            tk.accent_warning
                         } else {
-                            HAINBUCH_RED
+                            tk.accent_primary
                         };
                         ui.colored_label(
                             cpk_col,
@@ -2726,7 +2739,7 @@ pub fn draw_dimxpert_manager_contents(
                         RichText::new("Varianz-Anteile (RSS % / WC %):")
                             .small()
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                     for c in &rep.contributors {
                         let s = if c.sign < 0 { "-" } else { "+" };
@@ -2742,6 +2755,7 @@ pub fn draw_dimxpert_manager_contents(
                         let frac = (c.rss_variance_share_pct / 100.0).clamp(0.0, 1.0) as f32;
                         ui.add(
                             egui::ProgressBar::new(frac)
+                                .fill(CAD_BLUE)
                                 .desired_width(210.0)
                                 .desired_height(6.0),
                         );

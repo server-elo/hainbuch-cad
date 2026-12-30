@@ -7,6 +7,7 @@
 
 use egui::{Color32, CornerRadius, Margin, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 // Legacy constant aliases retained for backwards-compatible accents & light defaults
@@ -14,7 +15,7 @@ pub const HAINBUCH_RED: Color32 = Color32::from_rgb(209, 18, 26);
 pub const CAD_NAVY: Color32 = Color32::from_rgb(24, 34, 48);
 pub const CAD_BLUE: Color32 = Color32::from_rgb(22, 101, 216);
 pub const CAD_GREEN: Color32 = Color32::from_rgb(16, 124, 65);
-pub const CAD_AMBER: Color32 = Color32::from_rgb(186, 114, 12);
+pub const CAD_AMBER: Color32 = Color32::from_rgb(154, 88, 6);
 pub const CAD_GOLD: Color32 = Color32::from_rgb(214, 158, 18);
 pub const CAD_MUTED: Color32 = Color32::from_gray(102);
 
@@ -98,6 +99,7 @@ pub struct ThemeTokens {
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
+    pub disabled_text: Color32,
     pub menubar_bg: Color32,
     pub ribbon_bg: Color32,
     pub panel_bg: Color32,
@@ -112,6 +114,9 @@ pub struct ThemeTokens {
     pub error_bg: Color32,
     pub warning_bg: Color32,
     pub info_bg: Color32,
+    pub success_bg: Color32,
+    pub selection_fill: Color32,
+    pub info_button_fill: Color32,
     pub viewport_bg_top: [u8; 3],
     pub viewport_bg_bottom: [u8; 3],
 }
@@ -128,6 +133,7 @@ impl ThemeTokens {
                 text_primary: CAD_NAVY,
                 text_secondary: Color32::from_rgb(55, 65, 81),
                 text_muted: CAD_MUTED,
+                disabled_text: Color32::from_gray(145),
                 menubar_bg: SW_MENUBAR_BG,
                 ribbon_bg: SW_RIBBON_BG,
                 panel_bg: SW_PANEL_BG,
@@ -142,18 +148,22 @@ impl ThemeTokens {
                 error_bg: Color32::from_rgb(255, 245, 244),
                 warning_bg: Color32::from_rgb(255, 249, 234),
                 info_bg: Color32::from_rgb(238, 245, 255),
+                success_bg: Color32::from_rgb(235, 249, 240),
+                selection_fill: HAINBUCH_RED,
+                info_button_fill: CAD_BLUE,
                 viewport_bg_top: crate::viewport::STUDIO_BG_TOP,
                 viewport_bg_bottom: crate::viewport::STUDIO_BG_BOTTOM,
             },
             ThemeMode::Dark => Self {
                 mode,
-                accent_primary: Color32::from_rgb(239, 51, 64),
+                accent_primary: Color32::from_rgb(255, 107, 116),
                 accent_info: Color32::from_rgb(96, 165, 250),
                 accent_success: Color32::from_rgb(52, 211, 153),
                 accent_warning: Color32::from_rgb(251, 191, 36),
                 text_primary: Color32::from_rgb(241, 245, 249),
                 text_secondary: Color32::from_rgb(203, 213, 225),
                 text_muted: Color32::from_rgb(148, 163, 184),
+                disabled_text: Color32::from_rgb(138, 152, 172),
                 menubar_bg: Color32::from_rgb(17, 21, 28),
                 ribbon_bg: Color32::from_rgb(24, 29, 38),
                 panel_bg: Color32::from_rgb(21, 26, 34),
@@ -168,18 +178,22 @@ impl ThemeTokens {
                 error_bg: Color32::from_rgb(62, 24, 29),
                 warning_bg: Color32::from_rgb(58, 44, 18),
                 info_bg: Color32::from_rgb(24, 42, 68),
+                success_bg: Color32::from_rgb(20, 52, 38),
+                selection_fill: Color32::from_rgb(178, 28, 38),
+                info_button_fill: Color32::from_rgb(30, 96, 196),
                 viewport_bg_top: [22, 28, 38],
                 viewport_bg_bottom: [42, 50, 64],
             },
             ThemeMode::HighContrast => Self {
                 mode,
-                accent_primary: Color32::from_rgb(255, 64, 76),
+                accent_primary: Color32::from_rgb(255, 108, 118),
                 accent_info: Color32::from_rgb(112, 200, 255),
                 accent_success: Color32::from_rgb(74, 242, 146),
                 accent_warning: Color32::from_rgb(255, 220, 48),
                 text_primary: Color32::WHITE,
                 text_secondary: Color32::from_rgb(235, 240, 245),
                 text_muted: Color32::from_rgb(200, 210, 222),
+                disabled_text: Color32::from_rgb(176, 186, 200),
                 menubar_bg: Color32::BLACK,
                 ribbon_bg: Color32::from_rgb(10, 12, 16),
                 panel_bg: Color32::from_rgb(8, 10, 14),
@@ -194,6 +208,9 @@ impl ThemeTokens {
                 error_bg: Color32::from_rgb(80, 8, 16),
                 warning_bg: Color32::from_rgb(72, 54, 0),
                 info_bg: Color32::from_rgb(0, 46, 96),
+                success_bg: Color32::from_rgb(0, 58, 28),
+                selection_fill: Color32::from_rgb(190, 20, 32),
+                info_button_fill: Color32::from_rgb(0, 88, 184),
                 viewport_bg_top: [10, 12, 16],
                 viewport_bg_bottom: [26, 31, 40],
             },
@@ -201,13 +218,12 @@ impl ThemeTokens {
     }
 
     /// Computes exact WCAG 2.1 contrast ratio between `text_primary` and `panel_bg`.
-    #[cfg(test)]
-    pub fn wcag_text_contrast_ratio(&self) -> f64 {
+    #[allow(dead_code)]
+    pub fn wcag_text_contrast_ratio(&self) -> f32 {
         wcag_contrast_ratio(self.text_primary, self.panel_bg)
     }
 }
 
-#[cfg(test)]
 fn srgb_channel_linear(c: u8) -> f64 {
     let v = f64::from(c) / 255.0;
     if v <= 0.03928 {
@@ -217,30 +233,51 @@ fn srgb_channel_linear(c: u8) -> f64 {
     }
 }
 
-#[cfg(test)]
-fn relative_luminance(c: Color32) -> f64 {
-    0.2126 * srgb_channel_linear(c.r())
+/// Computes exact WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+#[allow(dead_code)]
+pub fn relative_luminance(c: Color32) -> f32 {
+    (0.2126 * srgb_channel_linear(c.r())
         + 0.7152 * srgb_channel_linear(c.g())
-        + 0.0722 * srgb_channel_linear(c.b())
+        + 0.0722 * srgb_channel_linear(c.b())) as f32
 }
 
 /// Computes exact WCAG 2.1 luminance contrast ratio in `[1.0, 21.0]`.
-#[cfg(test)]
-pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
-    let l1 = relative_luminance(fg);
-    let l2 = relative_luminance(bg);
+#[allow(dead_code)]
+pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let l1 = 0.2126 * srgb_channel_linear(fg.r())
+        + 0.7152 * srgb_channel_linear(fg.g())
+        + 0.0722 * srgb_channel_linear(fg.b());
+    let l2 = 0.2126 * srgb_channel_linear(bg.r())
+        + 0.7152 * srgb_channel_linear(bg.g())
+        + 0.0722 * srgb_channel_linear(bg.b());
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
+    ((hi + 0.05) / (lo + 0.05)) as f32
 }
 
+#[cfg(not(test))]
 static ACTIVE_THEME_MODE: AtomicU8 = AtomicU8::new(ThemeMode::Light.to_u8());
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ACTIVE_THEME_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(ThemeMode::Light.to_u8()) };
+}
+
 pub fn set_active_theme_mode(mode: ThemeMode) {
+    #[cfg(not(test))]
     ACTIVE_THEME_MODE.store(mode.to_u8(), Ordering::Release);
+    #[cfg(test)]
+    TEST_ACTIVE_THEME_MODE.with(|c| c.set(mode.to_u8()));
 }
 
 pub fn active_theme_mode() -> ThemeMode {
-    ThemeMode::from_u8(ACTIVE_THEME_MODE.load(Ordering::Acquire))
+    #[cfg(not(test))]
+    {
+        ThemeMode::from_u8(ACTIVE_THEME_MODE.load(Ordering::Acquire))
+    }
+    #[cfg(test)]
+    {
+        ThemeMode::from_u8(TEST_ACTIVE_THEME_MODE.with(std::cell::Cell::get))
+    }
 }
 
 pub fn active_theme_tokens() -> ThemeTokens {
@@ -279,8 +316,11 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     // Do NOT set `override_text_color`: keep `selection.stroke` (WHITE on HAINBUCH_RED) and
     // disabled widget dimming intact while `widgets.*.fg_stroke` applies `tk.text_primary`.
 
-    visuals.selection.bg_fill = tk.accent_primary;
+    visuals.selection.bg_fill = tk.selection_fill;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.hyperlink_color = tk.accent_info;
+    visuals.warn_fg_color = tk.accent_warning;
+    visuals.error_fg_color = tk.accent_primary;
 
     visuals.widgets.noninteractive.bg_fill = tk.panel_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(border_w, tk.border);
@@ -335,6 +375,54 @@ mod tests {
         let dark = ThemeTokens::for_mode(ThemeMode::Dark);
         let hc = ThemeTokens::for_mode(ThemeMode::HighContrast);
 
+        for (name, tk) in [("Light", &light), ("Dark", &dark), ("HighContrast", &hc)] {
+            for (bg_name, bg) in [
+                ("panel_bg", tk.panel_bg),
+                ("surface_bg", tk.surface_bg),
+                ("menubar_bg", tk.menubar_bg),
+                ("ribbon_bg", tk.ribbon_bg),
+                ("status_bg", tk.status_bg),
+            ] {
+                let primary_cr = wcag_contrast_ratio(tk.text_primary, bg);
+                assert!(
+                    primary_cr >= 4.5,
+                    "{name}: text_primary on {bg_name} contrast {primary_cr:.2} < 4.5"
+                );
+                let secondary_cr = wcag_contrast_ratio(tk.text_secondary, bg);
+                assert!(
+                    secondary_cr >= 4.5,
+                    "{name}: text_secondary on {bg_name} contrast {secondary_cr:.2} < 4.5"
+                );
+                let muted_cr = wcag_contrast_ratio(tk.text_muted, bg);
+                assert!(
+                    muted_cr >= 4.5,
+                    "{name}: text_muted on {bg_name} contrast {muted_cr:.2} < 4.5"
+                );
+                for (acc_name, acc) in [
+                    ("accent_primary", tk.accent_primary),
+                    ("accent_info", tk.accent_info),
+                    ("accent_success", tk.accent_success),
+                    ("accent_warning", tk.accent_warning),
+                ] {
+                    let acc_cr = wcag_contrast_ratio(acc, bg);
+                    assert!(
+                        acc_cr >= 4.5,
+                        "{name}: {acc_name} on {bg_name} contrast {acc_cr:.2} < 4.5"
+                    );
+                }
+            }
+            let sel_cr = wcag_contrast_ratio(Color32::WHITE, tk.selection_fill);
+            assert!(
+                sel_cr >= 4.5,
+                "{name}: WHITE on selection_fill contrast {sel_cr:.2} < 4.5"
+            );
+            let info_btn_cr = wcag_contrast_ratio(Color32::WHITE, tk.info_button_fill);
+            assert!(
+                info_btn_cr >= 4.5,
+                "{name}: WHITE on info_button_fill contrast {info_btn_cr:.2} < 4.5"
+            );
+        }
+
         assert!(
             light.wcag_text_contrast_ratio() >= 10.0,
             "Light contrast too low: {:.2}",
@@ -360,5 +448,236 @@ mod tests {
         assert_eq!(active_theme_tokens().mode, ThemeMode::Dark);
         set_active_theme_mode(ThemeMode::Light);
         assert_eq!(active_theme_mode(), ThemeMode::Light);
+    }
+
+    #[test]
+    fn dark_theme_headless_regression_zero_black_on_dark_across_ribbon_status_tree_and_dialogs() {
+        use crate::commands::SketchTool;
+        use crate::document::DocumentController;
+        use crate::ui::dialogs::{
+            draw_async_file_load_overlay, draw_dialogs, draw_fallback_file_path_modal,
+            draw_unsaved_changes_modal, FallbackFileDialogMode, FallbackFileDialogState,
+            FeatureWorksDialogStatus, MassPropsDialogState, UnsavedPromptReason,
+        };
+        use crate::ui::feature_manager::{draw_feature_manager_contents, FeatureManagerState};
+        use crate::ui::property_manager::draw_property_manager_contents;
+        use crate::ui::ribbon::draw_command_ribbon;
+        use crate::ui::status_bar::{draw_status_bar_with_level, StatusToastLevel};
+        use crate::ui::task_pane::{draw_task_pane, TaskPaneState};
+        use crate::ui::{CenterMode, PanelVisibility, RibbonTab, ViewportTool};
+        use crate::viewport::{
+            DisplayMode, MeshBvh, OrbitCamera, SectionViewManager, SelectionEngine,
+        };
+        use egui::{Pos2, Rect, Vec2};
+        use hainbuch_core::PartDocument;
+
+        fn collect_galleys(out: &egui::FullOutput) -> Vec<(String, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let txt = ts.galley.text().to_string();
+                        if !txt.trim().is_empty() {
+                            let col = ts
+                                .galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|s| s.format.color)
+                                .filter(|c| *c != Color32::PLACEHOLDER)
+                                .unwrap_or(ts.fallback_color);
+                            acc.push((txt, col));
+                        }
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let dark = ThemeTokens::for_mode(ThemeMode::Dark);
+        let ctx = egui::Context::default();
+        apply_hainbuch_theme_mode(&ctx, ThemeMode::Dark);
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let first_feat_id = ctrl.doc.features.first().map(|f| f.id);
+        let mut ribbon_tab = RibbonTab::Features;
+        let mut center_mode = CenterMode::Viewport3D;
+        let mut panels = PanelVisibility {
+            show_task_pane: true,
+            ..Default::default()
+        };
+        let mut camera = OrbitCamera::default();
+        let mut display_mode = DisplayMode::ShadedWithEdges;
+        let mut show_mesh_wf = false;
+        let mut show_planes = true;
+        let mut show_plane_labels = true;
+        let mut show_grid = true;
+        let mut selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let mut fm_state = FeatureManagerState::default();
+        let mut task_state = TaskPaneState::default();
+        let empty_bvh = MeshBvh::default();
+        let mut pending_cmd = None;
+        let mut new_view_name = String::new();
+        let mut measure_picks = Vec::new();
+        let mut show_mass = false;
+        let mut mass_state = MassPropsDialogState::default();
+        let mut show_prof = false;
+        let mut show_fw = false;
+        let mut show_lib = false;
+        let mut show_view_popup = false;
+        let mut show_shortcuts = true;
+        let mut show_about = true;
+        let mut show_rec = false;
+        let mut show_unsaved = false;
+        let mut fallback_state = FallbackFileDialogState::default();
+        fallback_state.open_for(
+            FallbackFileDialogMode::OpenAny,
+            Some(&std::env::temp_dir()),
+            Some("Direktpfad-Fallback im Dark Theme"),
+        );
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+
+        let mut out = Default::default();
+        for frame in 0..3 {
+            let mut frame_raw = raw.clone();
+            frame_raw.time = Some(frame as f64 * 0.25);
+            out = ctx.run(frame_raw, |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut ctrl,
+                    &mut ribbon_tab,
+                    &mut center_mode,
+                    &mut panels,
+                    &camera,
+                    &mut display_mode,
+                    &mut show_mesh_wf,
+                    &mut show_planes,
+                    &mut show_plane_labels,
+                    &mut show_grid,
+                    None,
+                    SketchTool::Line,
+                    None,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &mut selection,
+                    &mut section,
+                    false,
+                    false,
+                );
+                draw_status_bar_with_level(
+                    ctx,
+                    &ctrl,
+                    &mut panels,
+                    None,
+                    false,
+                    None,
+                    ViewportTool::Select,
+                    &selection,
+                    None,
+                    None,
+                    Some([1.0, 2.0, 3.0]),
+                    &empty_bvh,
+                    "Bereit im Dark Theme",
+                    "Metal",
+                    0,
+                    StatusToastLevel::Info,
+                );
+                let _ = draw_task_pane(ctx, &mut panels, &mut task_state);
+                egui::SidePanel::left("dark_test_left_tree")
+                    .default_width(260.0)
+                    .show(ctx, |ui| {
+                        let _ =
+                            draw_feature_manager_contents(ui, &mut ctrl, &mut fm_state, false, &[]);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_property_manager_contents(
+                        ui,
+                        &mut ctrl,
+                        &mut pending_cmd,
+                        first_feat_id,
+                        &selection,
+                        &mut section,
+                    );
+                });
+                let _ = draw_async_file_load_overlay(
+                    ctx,
+                    "flansch.step",
+                    "Datei wird geprüft...",
+                    None,
+                    0.5,
+                );
+                let _ = draw_fallback_file_path_modal(ctx, &mut fallback_state);
+                let _ = draw_unsaved_changes_modal(
+                    ctx,
+                    "Spannflansch_DN110",
+                    &UnsavedPromptReason::CloseWindow,
+                );
+                let _ = draw_dialogs(
+                    ctx,
+                    &mut ctrl,
+                    &mut camera,
+                    &mut new_view_name,
+                    ViewportTool::Select,
+                    &mut measure_picks,
+                    &mut show_mass,
+                    &mut mass_state,
+                    &mut show_prof,
+                    &mut show_fw,
+                    None,
+                    FeatureWorksDialogStatus::default(),
+                    &mut show_lib,
+                    &mut show_view_popup,
+                    &mut show_shortcuts,
+                    &mut show_about,
+                    &mut show_rec,
+                    &mut show_unsaved,
+                );
+            });
+        }
+
+        let galleys = collect_galleys(&out);
+        assert!(
+            galleys.len() >= 40,
+            "Expected substantial rendered text across Dark Theme UI, got only {}",
+            galleys.len()
+        );
+
+        let dark_panel_lum = relative_luminance(dark.panel_bg);
+        for (txt, col) in &galleys {
+            assert_ne!(
+                *col, CAD_NAVY,
+                "Dark Theme regression: text '{txt}' rendered in CAD_NAVY!"
+            );
+            assert_ne!(
+                *col,
+                Color32::BLACK,
+                "Dark Theme regression: text '{txt}' rendered in Color32::BLACK!"
+            );
+            let fg_lum = relative_luminance(*col);
+            let cr = wcag_contrast_ratio(*col, dark.panel_bg);
+            // Allow subtle disabled controls (which egui dims slightly) while guaranteeing ZERO
+            // dark/black-on-dark unreadable text (luminance must stay clearly bright above dark.panel_bg).
+            assert!(
+                fg_lum > dark_panel_lum + 0.14 && cr >= 3.2,
+                "Dark Theme unreadable text '{txt}': fg={col:?} (lum={fg_lum:.3}) on panel_bg={:?} (lum={dark_panel_lum:.3}), contrast={cr:.2}:1",
+                dark.panel_bg
+            );
+        }
     }
 }

@@ -12,12 +12,9 @@ use crate::ui::i18n::{
     active_unit_system, drag_length_mm, drag_length_mm_precision, drag_length_mm_prefixed, t,
 };
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
-use crate::ui::theme::{
-    active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
-    SW_BORDER,
-};
+use crate::ui::theme::active_theme_tokens;
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
-use egui::{Color32, Frame, Margin, RichText, Stroke};
+use egui::{Frame, Margin, RichText, Stroke};
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, BendDirection, EdgeFlangeSpec, FlangeEdge, SheetHoleSpec,
 };
@@ -131,7 +128,7 @@ pub fn draw_property_manager_panel(
                         RichText::new("PropertyManager")
                             .size(14.0)
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -169,6 +166,7 @@ pub fn draw_property_manager_contents(
     section: &mut SectionViewManager,
 ) -> PropertyAction {
     let mut action = PropertyAction::None;
+    let tk = active_theme_tokens();
 
     // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY - OK / Cancel!)
     if let Some(cmd) = pending_cmd.as_mut() {
@@ -185,7 +183,7 @@ pub fn draw_property_manager_contents(
             RichText::new(cmd.cmd_type.title_de())
                 .strong()
                 .size(14.0)
-                .color(HAINBUCH_RED),
+                .color(tk.accent_primary),
         );
         ui.label(
             RichText::new(t(
@@ -193,7 +191,7 @@ pub fn draw_property_manager_contents(
                 "Adjust parameters and press OK to commit to the feature tree.",
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         ui.add_space(4.0);
 
@@ -328,7 +326,7 @@ pub fn draw_property_manager_contents(
                                         "Schritt 1/2: Ziel-Flaeche im 3D-Viewport anklicken",
                                         "Step 1/2: Click target planar face in 3D viewport",
                                     ),
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                 ),
                                 HolePickStage::PlacePoint { face_id } => (
                                     if crate::ui::i18n::active_language()
@@ -339,18 +337,18 @@ pub fn draw_property_manager_contents(
                                         let _ = face_id;
                                         "Schritt 2/2: Jetzt Punkt auf der Flaeche anklicken"
                                     },
-                                    CAD_BLUE,
+                                    tk.accent_info,
                                 ),
                                 HolePickStage::PointPlaced { .. } => (
                                     t(
                                         "Punkt gesetzt (Klick auf Flaeche versetzt | OK bestaetigt)",
                                         "Point placed (click face to reposition | OK commits)",
                                     ),
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                 ),
                             };
                             egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(245, 248, 252))
+                                .fill(tk.info_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, step_col))
                                 .inner_margin(egui::Margin::same(6))
                                 .show(ui, |ui| {
@@ -374,7 +372,7 @@ pub fn draw_property_manager_contents(
                                             ui.label(
                                                 RichText::new(target_lbl)
                                                     .small()
-                                                    .color(CAD_MUTED),
+                                                    .color(tk.text_muted),
                                             );
                                             if ui
                                                 .small_button(t("Andere Flaeche", "Change Face"))
@@ -496,18 +494,18 @@ pub fn draw_property_manager_contents(
                             ui.separator();
                             if cmd.cached_ref_plane_frame().is_some() {
                                 ui.colored_label(
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     RichText::new("OK: 3D-Ebenenvorschau aktiv - bereit fuer OK")
                                         .small(),
                                 );
                             } else if let Some(ref err) = cmd.preview_error {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] {err}")).small(),
                                 );
                             } else {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(
                                         "[!] Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)",
                                     )
@@ -518,12 +516,12 @@ pub fn draw_property_manager_contents(
                             ui.separator();
                             if let Some(ref err) = cmd.preview_error {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] {err}")).small(),
                                 );
                             } else {
                                 ui.colored_label(
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     RichText::new(format!(
                                         "OK: 3D-Skizze gueltig ({:.1} mm) - bereit fuer OK",
                                         sketch.total_length_mm()
@@ -538,13 +536,13 @@ pub fn draw_property_manager_contents(
                                 FeatureKind::DeleteFace { .. } | FeatureKind::MoveFace { .. }
                             ) {
                                 Frame::NONE
-                                    .fill(Color32::from_rgb(254, 240, 240))
-                                    .stroke(Stroke::new(1.3_f32, HAINBUCH_RED))
+                                    .fill(tk.error_bg)
+                                    .stroke(Stroke::new(1.3_f32, tk.accent_primary))
                                     .corner_radius(egui::CornerRadius::same(4))
                                     .inner_margin(Margin::symmetric(8, 5))
                                     .show(ui, |ui| {
                                         ui.colored_label(
-                                            HAINBUCH_RED,
+                                            tk.accent_primary,
                                             RichText::new(format!(
                                                 "[!] Direct-Edit fehlgeschlagen (atomar blockiert): {err}"
                                             ))
@@ -554,14 +552,14 @@ pub fn draw_property_manager_contents(
                                     });
                             } else {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
                                 );
                             }
                         } else if cmd.preview_is_stale_or_computing() {
                             ui.separator();
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(cmd.preview_status_summary()).small(),
                             );
                         } else if cmd.preview_enabled && cmd.current_preview_mesh_if_fresh().is_some() {
@@ -574,7 +572,7 @@ pub fn draw_property_manager_contents(
                             } else {
                                 "OK: 3D-Vorschau gueltig - bereit fuer OK".to_string()
                             };
-                            ui.colored_label(CAD_GREEN, RichText::new(ok_msg).small());
+                            ui.colored_label(tk.accent_success, RichText::new(ok_msg).small());
                         }
                     });
 
@@ -587,7 +585,7 @@ pub fn draw_property_manager_contents(
             RichText::new("ECHTE SCHNITTANSICHT (OCCT)")
                 .strong()
                 .size(13.5)
-                .color(HAINBUCH_RED),
+                .color(tk.accent_primary),
         );
         draw_section_controls(ui, section);
         ui.separator();
@@ -635,13 +633,13 @@ pub fn draw_property_manager_contents(
 
         if is_tx_dirty {
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(254, 249, 235))
+                .fill(tk.warning_bg)
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("Transaktion aktiv (ungespeicherte Aenderung)")
                             .small()
                             .strong()
-                            .color(CAD_AMBER),
+                            .color(tk.accent_warning),
                     );
                     ui.horizontal(|ui| {
                         if draw_icon_button(
@@ -753,17 +751,17 @@ pub fn draw_property_manager_contents(
             ui.add_space(4.0);
 
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(246, 249, 254))
-                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .fill(tk.info_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
-                        ui.label(RichText::new("Skizzenebene").strong().color(CAD_NAVY));
+                        ui.label(RichText::new("Skizzenebene").strong().color(tk.text_primary));
                     });
                     ui.label(
                         RichText::new(format!("Aktuell: {plane_readout}"))
                             .small()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                     );
                     ui.add_space(2.0);
                     if draw_icon_button(
@@ -810,7 +808,7 @@ pub fn draw_property_manager_contents(
                             })
                             .unwrap_or_else(|| "Ref-Ebene waehlen...".to_string());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Ref:").small().color(CAD_MUTED));
+                            ui.label(RichText::new("Ref:").small().color(tk.text_muted));
                             egui::ComboBox::from_id_salt(("sk_rehost_ref_cb", fid))
                                 .selected_text(ref_label)
                                 .width(150.0)
@@ -895,13 +893,13 @@ pub fn draw_property_manager_contents(
             .map(|d| d.message.clone());
         if let Some(ref bmsg) = broken_tnp_msg {
             egui::Frame::new()
-                .fill(Color32::from_rgb(255, 246, 230))
-                .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                .fill(tk.warning_bg)
+                .stroke(Stroke::new(1.2_f32, tk.accent_primary))
                 .corner_radius(4.0)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new("TNP Referenz-Reparatur-Assistent").strong(),
                     );
                     ui.label(RichText::new(bmsg).small());
@@ -912,7 +910,7 @@ pub fn draw_property_manager_contents(
                                 "TNP-Abstammung aktiv: {splits_n} geteilte Flaechen-Verzweigung(en) nachverfolgt."
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     let can_repair = !selection.selected_faces.is_empty()
@@ -1052,26 +1050,14 @@ pub fn draw_property_manager_contents(
         if let Some(ref frep) = failure_rep_opt {
             use hainbuch_core::failure::{ErrorClass, FitMeasure, GeometryRemedy};
             let (badge, border_col, bg_col) = match frep.code.class {
-                ErrorClass::Refusal => (
-                    "Geometrie-Grenze",
-                    HAINBUCH_RED,
-                    Color32::from_rgb(255, 245, 244),
-                ),
+                ErrorClass::Refusal => ("Geometrie-Grenze", tk.accent_primary, tk.error_bg),
                 ErrorClass::Unclassed => (
                     "Unklassifizierter Kernel-Fehler",
-                    CAD_AMBER,
-                    Color32::from_rgb(255, 249, 234),
+                    tk.accent_warning,
+                    tk.warning_bg,
                 ),
-                ErrorClass::Defect => (
-                    "Kernel-Defekt",
-                    HAINBUCH_RED,
-                    Color32::from_rgb(255, 238, 240),
-                ),
-                ErrorClass::ResourceLimit => (
-                    "Ressourcenlimit",
-                    CAD_BLUE,
-                    Color32::from_rgb(238, 245, 255),
-                ),
+                ErrorClass::Defect => ("Kernel-Defekt", tk.accent_primary, tk.error_bg),
+                ErrorClass::ResourceLimit => ("Ressourcenlimit", tk.accent_info, tk.info_bg),
             };
             egui::Frame::new()
                 .fill(bg_col)
@@ -1084,7 +1070,7 @@ pub fn draw_property_manager_contents(
                         ui.label(
                             RichText::new(frep.code.signature())
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     });
                     ui.label(RichText::new(&frep.summary_de).small());
@@ -1096,7 +1082,7 @@ pub fn draw_property_manager_contents(
                             ))
                             .small()
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         );
                         ui.horizontal_wrapped(|ui| {
                             if let Some(suggested) = fit.suggested_repair_value() {
@@ -1220,7 +1206,7 @@ pub fn draw_property_manager_contents(
                             }
                         });
                     } else if let GeometryRemedy::ChangeInput { ref suggestion_de } = frep.remedy {
-                        ui.label(RichText::new(suggestion_de).small().color(CAD_MUTED));
+                        ui.label(RichText::new(suggestion_de).small().color(tk.text_muted));
                     }
                 });
             ui.add_space(4.0);
@@ -1362,7 +1348,7 @@ pub fn draw_property_manager_contents(
                         "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n- Linksklick: Flaeche / Kante / Ebene waehlen\n- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)\n- Shift + Mittlere / Linke oder Rechte Maustaste ziehen: Verschieben (Pan)\n- Mausrad / Trackpad-Pinch: Zoomen\n- Alt + Ziehen (oder 'Rahmen'): Auswahlrahmen",
                     )
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
     }
 
@@ -1370,6 +1356,7 @@ pub fn draw_property_manager_contents(
 }
 
 fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
+    let tk = active_theme_tokens();
     ui.horizontal(|ui| {
         ui.checkbox(&mut section.plane1.enabled, t("Ebene 1:", "Plane 1:"));
         for ax in [SectionAxis::ZFront, SectionAxis::XRight, SectionAxis::YTop] {
@@ -1410,7 +1397,7 @@ fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
     });
 
     if let Some(ref err) = section.last_error {
-        ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+        ui.colored_label(tk.accent_primary, RichText::new(err).small());
     } else {
         ui.label(
             RichText::new(format!(
@@ -1418,7 +1405,7 @@ fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
                 section.cap_face_ids.len()
             ))
             .small()
-            .color(CAD_GREEN),
+            .color(tk.accent_success),
         );
     }
 }
@@ -1549,6 +1536,7 @@ fn draw_feature_kind_editor(
     recognized_hole_remaining_wall_mm: Option<f64>,
 ) -> bool {
     let mut changed = false;
+    let tk = active_theme_tokens();
     match kind {
         FeatureKind::Sketch {
             plane,
@@ -1596,7 +1584,7 @@ fn draw_feature_kind_editor(
             }
             if let Some(pid) = plane_feature_id {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     RichText::new(format!(
                         "Parametrisch an Ref-Ebene #{pid} gebunden (folgt Versatz/Winkel)"
                     ))
@@ -1727,7 +1715,7 @@ fn draw_feature_kind_editor(
                                 if *closed { "geschlossen" } else { "offen" }
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     _ => {}
@@ -1823,7 +1811,7 @@ fn draw_feature_kind_editor(
                 .changed();
             if let Some(s3d_id) = spine_sketch_3d_id {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     RichText::new(format!("Parametrisch an 3D-Skizze #{s3d_id} gebunden")).small(),
                 );
             } else {
@@ -2134,7 +2122,7 @@ fn draw_feature_kind_editor(
             });
             if remove_face_ids.is_empty() {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(
                         "[!] Keine Oeffnungsflaeche gewaehlt - bitte Flaeche(n) im 3D-Viewport anklicken",
                     )
@@ -2275,7 +2263,7 @@ fn draw_feature_kind_editor(
                 .changed();
             if let Some(s3d_id) = spine_sketch_3d_id {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     RichText::new(format!("Parametrisch an 3D-Skizze #{s3d_id} gebunden")).small(),
                 );
             } else {
@@ -2654,7 +2642,7 @@ fn draw_feature_kind_editor(
                         ui.label(
                             RichText::new("Tipp: Klicke eine planare Flaeche im 3D-Viewport.")
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     }
                     ui.horizontal(|ui| {
@@ -2684,7 +2672,7 @@ fn draw_feature_kind_editor(
                             "Strg+Klick auf 2 planare Flaechen im 3D-Viewport oder einzeln setzen:",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                     if let Some(&sfid) = selected_faces.last() {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_planar) {
@@ -2738,7 +2726,7 @@ fn draw_feature_kind_editor(
                         ui.label(
                             RichText::new("Tipp: Klicke eine zylindrische Flaeche im 3D-Viewport.")
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     }
                     ui.horizontal(|ui| {
@@ -2789,7 +2777,7 @@ fn draw_feature_kind_editor(
                     }
                     if PlaneFrame::from_three_points(*p1, *p2, *p3).is_none() {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new("Punkte sind kollinear - keine Ebene definierbar")
                                 .small(),
                         );
@@ -2960,7 +2948,7 @@ fn draw_feature_kind_editor(
                 ui.label(
                     RichText::new("Tipp: Klicke eine zylindrische Flaeche im 3D-Viewport.")
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
             }
             ui.separator();
@@ -3132,7 +3120,7 @@ fn draw_feature_kind_editor(
             ui.label(
                 RichText::new(format!("Zeichnung: {}", pattern.din82_callout(*pitch_mm)))
                     .small()
-                    .color(CAD_BLUE),
+                    .color(tk.accent_info),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Teilung t:").small());
@@ -3255,12 +3243,12 @@ fn draw_feature_kind_editor(
                     "B-Rep Defeaturing: Entfernt ausgewaehlte Flaechen (Bohrungen, Fasen, Verrundungen, Taschen) und schliesst die umgebenden analytischen Flaechen.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.add_space(4.0);
             if face_ids.is_empty() {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(
                         "[!] Keine Flaeche gewaehlt - bitte Flaeche(n) im 3D-Viewport anklicken",
                     )
@@ -3285,7 +3273,7 @@ fn draw_feature_kind_editor(
                                 fi.area_mm2
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                 }
@@ -3392,7 +3380,7 @@ fn draw_feature_kind_editor(
                     "Positiv = nach aussen verschieben, negativ = nach innen. Planare Flaechen lassen sich direkt am 3D-Pfeil ziehen.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         }
         FeatureKind::EditRecognizedHole {
@@ -3407,8 +3395,8 @@ fn draw_feature_kind_editor(
             ..
         } => {
             Frame::group(ui.style())
-                .fill(Color32::from_rgb(245, 248, 254))
-                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .fill(tk.info_bg)
+                .stroke(Stroke::new(1.0_f32, tk.border))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
@@ -3416,7 +3404,7 @@ fn draw_feature_kind_editor(
                         )
                         .small()
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                     );
                 });
             ui.add_space(4.0);
@@ -3430,7 +3418,7 @@ fn draw_feature_kind_editor(
                     ui.label(
                         RichText::new(hole_classification_label_de(*classification))
                             .small()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                     );
                     ui.end_row();
                     ui.label(RichText::new("Ø_alt:").small().strong());
@@ -3447,7 +3435,7 @@ fn draw_feature_kind_editor(
                             bottom_face_ids.len()
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                     ui.end_row();
                     if let Some(rw) = recognized_hole_remaining_wall_mm {
@@ -3460,7 +3448,7 @@ fn draw_feature_kind_editor(
 
             if !classification.supports_direct_edit() {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(
                         "[!] E_UNSUPPORTED: Nur Durchgangsbohrungen (Through) und flache Sackloecher (BlindFlat) werden direkt bearbeitet.",
                     )
@@ -3514,10 +3502,13 @@ fn draw_feature_kind_editor(
                                     "Geschaetzter Reststeg: {:.3} mm (Durchbruch-Warnung!)",
                                     est_web
                                 ),
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                             )
                         } else {
-                            (format!("Geschaetzter Reststeg: {est_web:.3} mm"), CAD_GREEN)
+                            (
+                                format!("Geschaetzter Reststeg: {est_web:.3} mm"),
+                                tk.accent_success,
+                            )
                         };
                         ui.colored_label(col, RichText::new(lbl).small());
                     }
@@ -3527,7 +3518,7 @@ fn draw_feature_kind_editor(
                             "Ziel-Tiefe: gesperrt (Durchgangsbohrung — nur Durchmesser aenderbar)",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
 
@@ -3551,15 +3542,15 @@ fn draw_feature_kind_editor(
                     RecognizedHoleEditKind::DiameterOnly => "Modus: Nur Durchmesser",
                     RecognizedHoleEditKind::DiameterAndDepth => "Modus: Durchmesser + Tiefe",
                 };
-                ui.label(RichText::new(mode_lbl).small().color(CAD_MUTED));
+                ui.label(RichText::new(mode_lbl).small().color(tk.text_muted));
                 if let Some(err) = preview_error {
                     ui.colored_label(
-                        HAINBUCH_RED,
+                        tk.accent_primary,
                         RichText::new(format!("Validierung / Fail-Closed: {err}")).small(),
                     );
                 } else if preview_stale_or_computing {
                     ui.colored_label(
-                        CAD_AMBER,
+                        tk.accent_warning,
                         RichText::new("Async-f64-Vorschau wird berechnet...").small(),
                     );
                 }
@@ -3640,7 +3631,7 @@ fn draw_feature_kind_editor(
             }
             if let Some(pid) = plane_feature_id {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     RichText::new(format!("Parametrisch an Ref-Ebene #{pid} gebunden")).small(),
                 );
             } else {
@@ -3653,7 +3644,7 @@ fn draw_feature_kind_editor(
                     "Mehrstufige B-Rep Geometrieheilung: ShapeFix_Shape, Wireframe-Reparatur, Kleinflaechen-Bereinigung und Domain-Vereinigung.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.separator();
             ui.label(
@@ -3668,9 +3659,9 @@ fn draw_feature_kind_editor(
             if let Some(rep) = heal_report {
                 ui.add_space(4.0);
                 let col = if rep.is_valid_after {
-                    CAD_GREEN
+                    tk.accent_success
                 } else {
-                    HAINBUCH_RED
+                    tk.accent_primary
                 };
                 ui.colored_label(
                     col,
@@ -3690,10 +3681,10 @@ fn draw_feature_kind_editor(
                         rep.volume_after
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
                 if !rep.error.is_empty() {
-                    ui.colored_label(HAINBUCH_RED, RichText::new(&rep.error).small());
+                    ui.colored_label(tk.accent_primary, RichText::new(&rep.error).small());
                 }
             }
         }
@@ -3705,7 +3696,7 @@ fn draw_feature_kind_editor(
                 RichText::new("Blechparameter (DIN 6935):")
                     .strong()
                     .small()
-                    .color(CAD_NAVY),
+                    .color(tk.text_primary),
             );
             ui.horizontal(|ui| {
                 ui.label(t("Breite X:", "Width X:"));
@@ -3760,7 +3751,7 @@ fn draw_feature_kind_editor(
             match compute_flat_pattern(part) {
                 Ok(fp) => {
                     ui.colored_label(
-                        CAD_BLUE,
+                        tk.accent_info,
                         RichText::new(format!(
                             "Abwicklung: {:.1} x {:.1} mm ({:.1} cm², {} Bieg.)",
                             fp.flat_width_mm,
@@ -3773,7 +3764,10 @@ fn draw_feature_kind_editor(
                     );
                 }
                 Err(err) => {
-                    ui.colored_label(HAINBUCH_RED, RichText::new(format!("[!] {err}")).small());
+                    ui.colored_label(
+                        tk.accent_primary,
+                        RichText::new(format!("[!] {err}")).small(),
+                    );
                 }
             }
 
@@ -3835,7 +3829,7 @@ fn draw_feature_kind_editor(
                         changed = true;
                     }
                     if ui
-                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .small_button(RichText::new("X").color(tk.accent_primary))
                         .clicked()
                     {
                         rm_flange = Some(idx);
@@ -3942,7 +3936,7 @@ fn draw_feature_kind_editor(
                         changed = true;
                     }
                     if ui
-                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .small_button(RichText::new("X").color(tk.accent_primary))
                         .clicked()
                     {
                         rm_hem = Some(idx);
@@ -4011,7 +4005,7 @@ fn draw_feature_kind_editor(
                         )
                         .changed();
                     if ui
-                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .small_button(RichText::new("X").color(tk.accent_primary))
                         .clicked()
                     {
                         rm_jog = Some(idx);
@@ -4069,7 +4063,7 @@ fn draw_feature_kind_editor(
                     )
                     .changed();
                     if ui
-                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .small_button(RichText::new("X").color(tk.accent_primary))
                         .clicked()
                     {
                         rm_hole = Some(idx);
@@ -4126,7 +4120,7 @@ fn draw_feature_kind_editor(
             ui.separator();
             if let Some(fid) = *face_id {
                 ui.horizontal(|ui| {
-                    ui.colored_label(CAD_BLUE, format!("Ziel: Planflaeche #{fid}"));
+                    ui.colored_label(tk.accent_info, format!("Ziel: Planflaeche #{fid}"));
                     if ui.small_button("Ebene nutzen").clicked() {
                         *face_id = None;
                         *face_signature = None;
@@ -4158,12 +4152,12 @@ fn draw_feature_kind_editor(
         } => {
             if *face_id != 0 {
                 ui.colored_label(
-                    CAD_BLUE,
+                    tk.accent_info,
                     RichText::new(format!("Ziel-Flaeche: #{face_id}")).strong(),
                 );
             } else {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("Keine Flaeche gewaehlt (im 3D-Viewport anklicken)").small(),
                 );
             }
@@ -4292,13 +4286,13 @@ fn draw_feature_kind_editor(
             let unit = active_unit_system();
             if *face_id == 0 && face_signature.is_none() {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(255, 244, 244))
-                    .stroke(Stroke::new(1.0_f32, HAINBUCH_RED))
+                    .fill(tk.error_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.accent_primary))
                     .corner_radius(3.0)
                     .inner_margin(5.0)
                     .show(ui, |ui| {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(t(
                                 "Keine Flaeche gewaehlt — bitte 3D-Flaeche waehlen",
                                 "No face selected — please select a 3D face",
@@ -4321,7 +4315,7 @@ fn draw_feature_kind_editor(
                     t("ohne Signatur", "no signature")
                 };
                 ui.colored_label(
-                    CAD_BLUE,
+                    tk.accent_info,
                     RichText::new(format!(
                         "{}: F{} ({kind_lbl}{area_txt})",
                         t("Ziel-Flaeche", "Target Face"),
@@ -4330,7 +4324,7 @@ fn draw_feature_kind_editor(
                     .strong()
                     .small(),
                 );
-                ui.label(RichText::new(sig_txt).small().color(CAD_MUTED));
+                ui.label(RichText::new(sig_txt).small().color(tk.text_muted));
             }
             ui.horizontal_wrapped(|ui| {
                 if let Some(&sel_f) = selected_faces.last() {
@@ -4430,14 +4424,14 @@ fn draw_feature_kind_editor(
             ui.add_space(3.0);
             let support_required = active_mode.requires_support_face();
             let support_border = if support_required && !has_support {
-                HAINBUCH_RED
+                tk.accent_primary
             } else if has_support {
-                CAD_BLUE
+                tk.accent_info
             } else {
-                SW_BORDER
+                tk.border
             };
             egui::Frame::new()
-                .fill(Color32::from_rgb(248, 250, 253))
+                .fill(tk.surface_bg)
                 .stroke(Stroke::new(1.0_f32, support_border))
                 .corner_radius(3.0)
                 .inner_margin(5.0)
@@ -4460,12 +4454,12 @@ fn draw_feature_kind_editor(
                             t("Signatur wird bei Uebernahme erfasst", "signature pending")
                         };
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new(format!("F{sfid} ({kind_lbl}) — {sig_badge}")).small(),
                         );
                     } else if support_required {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(t(
                                 "[!] Keine Stuetzflaeche gebunden — fuer G1/G2 bitte 3D-Flaeche waehlen & binden",
                                 "[!] No support face bound — select & bind a 3D face for G1/G2",
@@ -4479,7 +4473,7 @@ fn draw_feature_kind_editor(
                                 "Free C0 mode (no support face, no G1/G2 proof)",
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -4684,7 +4678,7 @@ fn draw_feature_kind_editor(
                     curve_3d.len()
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
         }
         FeatureKind::PipeRouting { spec } => {
@@ -4730,7 +4724,7 @@ fn draw_feature_kind_editor(
                             unit.format_length(b.bend_radius_mm)
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
             }
@@ -4783,7 +4777,7 @@ fn draw_feature_kind_editor(
                         unit.format_mass_grams(item.total_mass_kg * 1000.0)
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
         }
@@ -4885,6 +4879,7 @@ fn draw_feature_kind_editor(
 /// - Full inline editing of existing `Helix3D`, `Spline3D`, and connected `Line3D` entities.
 fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
     let mut changed = false;
+    let tk = active_theme_tokens();
 
     let active_mode = match sketch.entities.first() {
         Some(Sketch3DEntity::Helix3D { .. }) => Some(Sketch3DCreateMode::Helix),
@@ -4919,7 +4914,7 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
             sketch.total_length_mm()
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
     ui.separator();
 
@@ -5639,6 +5634,7 @@ fn format_point_3d_unit(pt: [f64; 3]) -> String {
 
 fn draw_loop_summary_readout(ui: &mut egui::Ui, summary: &LoopSummary3D) {
     let unit = active_unit_system();
+    let tk = active_theme_tokens();
     let closure_txt = if summary.closed {
         t("Geschlossen", "Closed")
     } else {
@@ -5652,7 +5648,7 @@ fn draw_loop_summary_readout(ui: &mut egui::Ui, summary: &LoopSummary3D) {
             unit.format_length(summary.perimeter_mm)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
     ui.label(
         RichText::new(format!(
@@ -5662,7 +5658,7 @@ fn draw_loop_summary_readout(ui: &mut egui::Ui, summary: &LoopSummary3D) {
             format_point_3d_unit(summary.end_mm)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
     let dx = summary.bbox_max_mm[0] - summary.bbox_min_mm[0];
     let dy = summary.bbox_max_mm[1] - summary.bbox_min_mm[1];
@@ -5675,12 +5671,13 @@ fn draw_loop_summary_readout(ui: &mut egui::Ui, summary: &LoopSummary3D) {
             unit.format_length(dz)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
 }
 
 fn draw_curve_summary_readout(ui: &mut egui::Ui, summary: &CurveSummary3D) {
     let unit = active_unit_system();
+    let tk = active_theme_tokens();
     let closure_txt = if summary.closed {
         t("Geschlossen", "Closed")
     } else {
@@ -5694,7 +5691,7 @@ fn draw_curve_summary_readout(ui: &mut egui::Ui, summary: &CurveSummary3D) {
             unit.format_length(summary.length_mm)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
     ui.label(
         RichText::new(format!(
@@ -5704,7 +5701,7 @@ fn draw_curve_summary_readout(ui: &mut egui::Ui, summary: &CurveSummary3D) {
             format_point_3d_unit(summary.end_mm)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
     let dx = summary.bbox_max_mm[0] - summary.bbox_min_mm[0];
     let dy = summary.bbox_max_mm[1] - summary.bbox_min_mm[1];
@@ -5717,7 +5714,7 @@ fn draw_curve_summary_readout(ui: &mut egui::Ui, summary: &CurveSummary3D) {
             unit.format_length(dz)
         ))
         .small()
-        .color(CAD_MUTED),
+        .color(tk.text_muted),
     );
 }
 
@@ -5739,15 +5736,16 @@ fn draw_surface_continuity_report_card(
     preview_error: Option<&str>,
 ) {
     let unit = active_unit_system();
+    let tk = active_theme_tokens();
     if preview_stale_or_computing {
         egui::Frame::new()
-            .fill(Color32::from_rgb(254, 249, 235))
-            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+            .fill(tk.warning_bg)
+            .stroke(Stroke::new(1.0_f32, tk.accent_warning))
             .corner_radius(3.0)
             .inner_margin(5.0)
             .show(ui, |ui| {
                 ui.colored_label(
-                    CAD_AMBER,
+                    tk.accent_warning,
                     RichText::new(t(
                         "Naht-Kontinuitaet: Vorschau wird aktualisiert (veralteter Bericht ausgeblendet)",
                         "Seam Continuity: Preview updating (stale report hidden)",
@@ -5760,8 +5758,8 @@ fn draw_surface_continuity_report_card(
 
     let Some(rep) = report else {
         egui::Frame::new()
-            .fill(Color32::from_rgb(248, 249, 251))
-            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .fill(tk.surface_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
             .corner_radius(3.0)
             .inner_margin(5.0)
             .show(ui, |ui| {
@@ -5771,7 +5769,7 @@ fn draw_surface_continuity_report_card(
                         "Seam Continuity Verification: No current report yet (configure boundary/support)",
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             });
         return;
@@ -5785,8 +5783,8 @@ fn draw_surface_continuity_report_card(
                 "ABGELEHNT (Fail-Closed — Soll-Kontinuitaet nicht erreicht)",
                 "REJECTED (Fail-Closed — requested continuity not achieved)",
             ),
-            HAINBUCH_RED,
-            Color32::from_rgb(255, 244, 244),
+            tk.accent_primary,
+            tk.error_bg,
         )
     } else if is_free_c0 {
         (
@@ -5794,8 +5792,8 @@ fn draw_surface_continuity_report_card(
                 "Freie C0-Platte (G0 — kein G1/G2-Nachweis)",
                 "Free C0 Plate (G0 — no G1/G2 proof)",
             ),
-            CAD_BLUE,
-            Color32::from_rgb(242, 247, 255),
+            tk.accent_info,
+            tk.info_bg,
         )
     } else {
         (
@@ -5803,8 +5801,8 @@ fn draw_surface_continuity_report_card(
                 "ERFUELLT (B-Rep Naht-Stichprobenpruefung)",
                 "PASSED (B-Rep seam sampling check)",
             ),
-            CAD_GREEN,
-            Color32::from_rgb(241, 251, 245),
+            tk.accent_success,
+            tk.success_bg,
         )
     };
 
@@ -5821,7 +5819,7 @@ fn draw_surface_continuity_report_card(
                 ))
                 .strong()
                 .small()
-                .color(CAD_NAVY),
+                .color(tk.text_primary),
             );
             ui.colored_label(border_col, RichText::new(badge_txt).strong().small());
             ui.label(
@@ -5845,7 +5843,7 @@ fn draw_surface_continuity_report_card(
                     t("Stichproben", "samples")
                 ))
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.label(
                 RichText::new(format!(
@@ -5870,7 +5868,7 @@ fn draw_surface_continuity_report_card(
                         "Max G1 normal angle: — (C0 mode / no qualified seam)",
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
             if rep.requested_continuity == SeamContinuityLevel::G2Curvature {
@@ -5887,7 +5885,7 @@ fn draw_surface_continuity_report_card(
                     }
                     _ => {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!(
                                 "Max. G2-Kruemmungsdiff.: {} (Tol <= {:.4} 1/mm)",
                                 t(
@@ -5912,7 +5910,7 @@ fn draw_surface_continuity_report_card(
             } else {
                 rep.sampling_caveat.as_str()
             };
-            ui.label(RichText::new(caveat).small().color(CAD_MUTED));
+            ui.label(RichText::new(caveat).small().color(tk.text_muted));
         });
 }
 
@@ -5931,11 +5929,16 @@ fn draw_surface_profile_selector(
     selected_edges: &[u32],
 ) -> bool {
     let mut changed = false;
+    let tk = active_theme_tokens();
     let is_missing = profile_ref.is_none() && legacy_points.is_empty();
-    let border_col = if is_missing { HAINBUCH_RED } else { SW_BORDER };
+    let border_col = if is_missing {
+        tk.accent_primary
+    } else {
+        tk.border
+    };
 
     egui::Frame::new()
-        .fill(Color32::from_rgb(249, 250, 252))
+        .fill(tk.surface_bg)
         .stroke(Stroke::new(1.0_f32, border_col))
         .corner_radius(3.0)
         .inner_margin(5.0)
@@ -5945,7 +5948,7 @@ fn draw_surface_profile_selector(
                     RichText::new(t(slot_label_de, slot_label_en))
                         .strong()
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 if (!is_missing) && ui.small_button(t("Loesen", "Clear")).clicked() {
                     *profile_ref = None;
@@ -6105,7 +6108,7 @@ fn draw_surface_profile_selector(
                     match s.ordered_edge_chain_points_f64(selected_edges, true, 0.05) {
                         Ok(pts) => {
                             ui.colored_label(
-                                CAD_GREEN,
+                                tk.accent_success,
                                 RichText::new(format!(
                                     "{}: {} ({} Pkt.)",
                                     t("Viewport-Kantenauswahl", "Viewport edge selection"),
@@ -6117,7 +6120,7 @@ fn draw_surface_profile_selector(
                         }
                         Err(e) => {
                             ui.colored_label(
-                                CAD_AMBER,
+                                tk.accent_warning,
                                 RichText::new(format!(
                                     "{}: {}",
                                     t("Viewport-Kantenauswahl", "Viewport edge selection"),
@@ -6140,7 +6143,7 @@ fn draw_surface_profile_selector(
                     if let Some(sk2) = catalog.sketches_2d.iter().find(|s| s.feature_id == *sketch_id)
                     {
                         if let Some(ref warn) = sk2.open_warning {
-                            ui.colored_label(HAINBUCH_RED, RichText::new(warn).small());
+                            ui.colored_label(tk.accent_primary, RichText::new(warn).small());
                         } else {
                             if sk2.profile_summaries.len() > 1 {
                                 ui.horizontal(|ui| {
@@ -6167,7 +6170,7 @@ fn draw_surface_profile_selector(
                                 draw_loop_summary_readout(ui, &oriented);
                             } else {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(t(
                                         "[!] Profil-Index ausserhalb der gueltigen Skizzenprofile",
                                         "[!] Profile index out of range",
@@ -6181,7 +6184,7 @@ fn draw_surface_profile_selector(
                     {
                         if sk3.closed_loop_summaries.is_empty() {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(t(
                                     "[!] 3D-Skizze enthaelt keine geschlossene Schleife",
                                     "[!] 3D sketch contains no closed loop",
@@ -6197,7 +6200,7 @@ fn draw_surface_profile_selector(
                         }
                     } else {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!(
                                 "[!] Referenzierte Skizze #{} nicht gefunden",
                                 *sketch_id
@@ -6223,7 +6226,7 @@ fn draw_surface_profile_selector(
                         t("ohne Signatur", "no signature")
                     };
                     ui.colored_label(
-                        CAD_BLUE,
+                        tk.accent_info,
                         RichText::new(format!(
                             "{}: F{} ({sig_txt})",
                             t("3D-Flaechenrand", "3D Face Outer Loop"),
@@ -6242,7 +6245,7 @@ fn draw_surface_profile_selector(
                             }
                             Err(e) => {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] Randkontur ungueltig: {e}")).small(),
                                 );
                             }
@@ -6261,7 +6264,7 @@ fn draw_surface_profile_selector(
                     flip_orientation,
                 }) => {
                     ui.colored_label(
-                        CAD_BLUE,
+                        tk.accent_info,
                         RichText::new(format!(
                             "{}: {:?} ({}/{} TNP-Sign.)",
                             t("3D-Kantenkette", "3D Edge Chain"),
@@ -6275,7 +6278,7 @@ fn draw_surface_profile_selector(
                         match s.ordered_edge_chain_points_f64(edge_ids, true, 0.05) {
                             Ok(pts) => {
                                 ui.colored_label(
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     RichText::new(t(
                                         "Kantenkette geschlossen & eindeutig verkettet",
                                         "Edge chain closed & uniquely chained",
@@ -6290,7 +6293,7 @@ fn draw_surface_profile_selector(
                             }
                             Err(e) => {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] Kette ungueltig/offen: {e}"))
                                         .small(),
                                 );
@@ -6327,7 +6330,7 @@ fn draw_surface_profile_selector(
                                 "Legacy 3D points (editable):",
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                         changed |= draw_manual_points_3d_editor(ui, legacy_points, true);
                         if let Some(sum) = summarize_3d_loop(legacy_points, true, false) {
@@ -6335,7 +6338,7 @@ fn draw_surface_profile_selector(
                         }
                     } else {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(t(
                                 "[!] Pflichteingabe fehlt: Bitte 2D-/3D-Skizze, 3D-Flaechenrand oder geschlossene 3D-Kantenkette waehlen.",
                                 "[!] Required input missing: select a 2D/3D sketch, 3D face outer loop, or closed 3D edge chain.",
@@ -6364,11 +6367,16 @@ fn draw_surface_guide_selector(
     selected_edges: &[u32],
 ) -> bool {
     let mut changed = false;
+    let tk = active_theme_tokens();
     let is_missing = guide_ref.is_none() && legacy_points.is_empty();
-    let border_col = if is_missing { HAINBUCH_RED } else { SW_BORDER };
+    let border_col = if is_missing {
+        tk.accent_primary
+    } else {
+        tk.border
+    };
 
     egui::Frame::new()
-        .fill(Color32::from_rgb(249, 250, 252))
+        .fill(tk.surface_bg)
         .stroke(Stroke::new(1.0_f32, border_col))
         .corner_radius(3.0)
         .inner_margin(5.0)
@@ -6378,7 +6386,7 @@ fn draw_surface_guide_selector(
                     RichText::new(t(slot_label_de, slot_label_en))
                         .strong()
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 if (!is_missing) && ui.small_button(t("Loesen", "Clear")).clicked() {
                     *guide_ref = None;
@@ -6536,7 +6544,7 @@ fn draw_surface_guide_selector(
                             draw_curve_summary_readout(ui, &oriented);
                         } else {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(t(
                                     "[!] 3D-Skizze enthaelt keine gueltige Leitkurve",
                                     "[!] 3D sketch contains no valid guide curve",
@@ -6572,7 +6580,7 @@ fn draw_surface_guide_selector(
                             draw_curve_summary_readout(ui, &oriented);
                         } else {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(t(
                                     "[!] 2D-Skizze enthaelt keine Leitkurve",
                                     "[!] 2D sketch contains no guide curve",
@@ -6582,7 +6590,7 @@ fn draw_surface_guide_selector(
                         }
                     } else {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!(
                                 "[!] Referenzierte Leitkurven-Skizze #{} nicht gefunden",
                                 *sketch_id
@@ -6603,7 +6611,7 @@ fn draw_surface_guide_selector(
                     flip_orientation,
                 }) => {
                     ui.colored_label(
-                        CAD_BLUE,
+                        tk.accent_info,
                         RichText::new(format!(
                             "{}: {:?} ({}/{} TNP-Sign.)",
                             t("Leit-Kantenkette", "Guide Edge Chain"),
@@ -6622,7 +6630,7 @@ fn draw_surface_guide_selector(
                                         _ => false,
                                     };
                                 ui.colored_label(
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     RichText::new(t(
                                         "Leit-Kantenkette eindeutig verkettet",
                                         "Guide edge chain uniquely chained",
@@ -6637,7 +6645,7 @@ fn draw_surface_guide_selector(
                             }
                             Err(e) => {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!("[!] Leitkette ungueltig: {e}")).small(),
                                 );
                             }
@@ -6673,7 +6681,7 @@ fn draw_surface_guide_selector(
                                 "Legacy 3D guide points (editable):",
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                         changed |= draw_manual_points_3d_editor(ui, legacy_points, false);
                         if let Some(sum) = summarize_3d_curve(legacy_points, false, false) {
@@ -6681,7 +6689,7 @@ fn draw_surface_guide_selector(
                         }
                     } else {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(t(
                                 "[!] Pflichteingabe fehlt: Bitte 3D-Skizze, 2D-Skizze oder 3D-Kantenkette als Leitkurve waehlen.",
                                 "[!] Required input missing: select a 3D sketch, 2D sketch, or 3D edge chain as guide curve.",
@@ -6702,10 +6710,11 @@ fn draw_manual_points_3d_editor(
     require_loop: bool,
 ) -> bool {
     let mut changed = false;
+    let tk = active_theme_tokens();
     let min_pts = if require_loop { 3 } else { 2 };
     if points.len() < min_pts {
         ui.colored_label(
-            HAINBUCH_RED,
+            tk.accent_primary,
             RichText::new(format!(
                 "[!] Mindestens {min_pts} 3D-Punkte erforderlich (aktuell: {})",
                 points.len()

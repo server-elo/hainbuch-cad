@@ -10,9 +10,7 @@
 use crate::document::DocumentController;
 use crate::ui::i18n::t;
 use crate::ui::icons::{cad_icon_for_feature, draw_icon_chip, draw_inline_icon, CadIcon};
-use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GOLD, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode, CAD_GOLD};
 use crate::viewport::PlaneTarget;
 use egui::{Color32, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::threads::ThreadDetectionSource;
@@ -22,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Default)]
 pub struct FeatureManagerState {
     pub selected_feature: Option<FeatureId>,
+    pub edit_requested_feature: Option<FeatureId>,
     pub hovered_plane: Option<PlaneTarget>,
     pub multi_selected: Vec<FeatureId>,
     pub renaming_part: bool,
@@ -220,10 +219,10 @@ pub fn draw_feature_manager_with_status(
                     RichText::new("FeatureManager")
                         .size(14.0)
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 if ctrl.dirty {
-                    ui.colored_label(HAINBUCH_RED, RichText::new("*").strong());
+                    ui.colored_label(tk.accent_primary, RichText::new("*").strong());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -274,6 +273,7 @@ pub fn draw_feature_manager_contents_with_status(
     selected_faces: &[u32],
     has_active_error: bool,
 ) -> FeatureTreeAction {
+    let tk = active_theme_tokens();
     let mut action = FeatureTreeAction::None;
     state.hovered_plane = None;
 
@@ -299,7 +299,9 @@ pub fn draw_feature_manager_contents_with_status(
             let root_lbl = ui
                 .selectable_label(
                     false,
-                    RichText::new(&ctrl.doc.name).strong().color(CAD_NAVY),
+                    RichText::new(&ctrl.doc.name)
+                        .strong()
+                        .color(tk.text_primary),
                 )
                 .on_hover_text("Doppelklick zum Umbenennen des Bauteils");
             if root_lbl.double_clicked() {
@@ -327,19 +329,19 @@ pub fn draw_feature_manager_contents_with_status(
             .map(|s| &s[..s.len().min(12)])
             .unwrap_or("nicht lesbar");
         Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.4_f32, tk.accent_primary))
             .corner_radius(egui::CornerRadius::same(4))
             .inner_margin(Margin::symmetric(6, 5))
             .show(ui, |ui| {
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new("DRIFT: Verknuepfte CAD-Quelle geaendert (NOT_VERIFIED)")
                         .small()
                         .strong(),
                 );
                 ui.colored_label(
-                    HAINBUCH_RED,
+                    tk.accent_primary,
                     RichText::new(
                         "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
                     )
@@ -349,18 +351,18 @@ pub fn draw_feature_manager_contents_with_status(
                 ui.label(
                     RichText::new(format!("Ursache: {}", drift.reason))
                         .small()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 ui.label(
                     RichText::new(format!("SHA-256: alt {old_sha} -> live {live_sha}"))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
                 if let Some(live_mat) = drift.detected_live_material {
                     ui.label(
                         RichText::new(format!("Erkanntes Live-Material: {}", live_mat.name()))
                             .small()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                 }
                 if ui
@@ -371,7 +373,7 @@ pub fn draw_feature_manager_contents_with_status(
                                 .strong()
                                 .color(Color32::WHITE),
                         )
-                        .fill(HAINBUCH_RED),
+                        .fill(tk.selection_fill),
                     )
                     .clicked()
                 {
@@ -387,11 +389,11 @@ pub fn draw_feature_manager_contents_with_status(
                 ctrl.doc.material_display_name(),
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
     } else {
         ui.colored_label(
-            HAINBUCH_RED,
+            tk.accent_primary,
             RichText::new("Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert")
                 .small()
                 .strong(),
@@ -400,7 +402,12 @@ pub fn draw_feature_manager_contents_with_status(
 
     // Configurations selector (all mutations and CSV I/O routed through authoritative app.rs path)
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Konfig:").small().strong().color(CAD_NAVY));
+        ui.label(
+            RichText::new("Konfig:")
+                .small()
+                .strong()
+                .color(tk.text_primary),
+        );
         let active_label = ctrl
             .doc
             .active_configuration
@@ -421,7 +428,7 @@ pub fn draw_feature_manager_contents_with_status(
                     ui.label(
                         RichText::new("(Keine Konfigurationen)")
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                     );
                 } else {
                     for name in &cfg_names {
@@ -468,7 +475,12 @@ pub fn draw_feature_manager_contents_with_status(
     let total = ctrl.doc.features.len();
     let current_limit = ctrl.doc.rollback_count.unwrap_or(total).min(total);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Rollback:").strong().small().color(CAD_NAVY));
+        ui.label(
+            RichText::new("Rollback:")
+                .strong()
+                .small()
+                .color(tk.text_primary),
+        );
         if ui
             .add_enabled(current_limit > 0, egui::Button::new("<").small())
             .on_hover_text("Ein Feature zurückrollen")
@@ -494,9 +506,9 @@ pub fn draw_feature_manager_contents_with_status(
             RichText::new(format!("{current_limit}/{total}"))
                 .small()
                 .color(if current_limit < total {
-                    CAD_AMBER
+                    tk.accent_warning
                 } else {
-                    CAD_MUTED
+                    tk.text_muted
                 }),
         );
     });
@@ -658,7 +670,7 @@ pub fn draw_feature_manager_contents_with_status(
                                         "(No active solid body)",
                                     ))
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                                 );
                             }
                         },
@@ -685,18 +697,18 @@ pub fn draw_feature_manager_contents_with_status(
                                         _ => CadIcon::RefPoint,
                                     };
                                     let col = if !*active {
-                                        CAD_MUTED
+                                        tk.text_muted
                                     } else if *kind_tag == 0 {
-                                        CAD_AMBER
+                                        tk.accent_warning
                                     } else {
-                                        CAD_BLUE
+                                        tk.accent_info
                                     };
                                     ui.horizontal(|ui| {
                                         draw_inline_icon(
                                             ui,
                                             ref_icon,
                                             14.0,
-                                            if *active { None } else { Some(CAD_MUTED) },
+                                            if *active { None } else { Some(tk.text_muted) },
                                         );
                                         let resp = ui
                                             .selectable_label(is_sel, RichText::new(rname).color(col))
@@ -732,19 +744,19 @@ pub fn draw_feature_manager_contents_with_status(
                             for (lbl, col, plane, tip) in [
                                 (
                                     "X-Achse (1, 0, 0)",
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     BasePlane::Right,
                                     "Klicken: Ansicht normal zur X-Achse (Rechts)",
                                 ),
                                 (
                                     "Y-Achse (0, 1, 0)",
-                                    CAD_GREEN,
+                                    tk.accent_success,
                                     BasePlane::Top,
                                     "Klicken: Ansicht normal zur Y-Achse (Oben)",
                                 ),
                                 (
                                     "Z-Achse (0, 0, 1)",
-                                    CAD_BLUE,
+                                    tk.accent_info,
                                     BasePlane::Front,
                                     "Klicken: Ansicht normal zur Z-Achse (Vorne)",
                                 ),
@@ -783,7 +795,7 @@ pub fn draw_feature_manager_contents_with_status(
                                         "(No verified threads or knurls)",
                                     ))
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                                 );
                             } else {
                                 for t in &auth_threads {
@@ -820,9 +832,9 @@ pub fn draw_feature_manager_contents_with_status(
                                         .selectable_label(
                                             is_sel,
                                             RichText::new(lbl).small().color(if t.is_internal {
-                                                CAD_BLUE
+                                                tk.accent_info
                                             } else {
-                                                CAD_AMBER
+                                                tk.accent_warning
                                             }),
                                         )
                                         .on_hover_text(tip);
@@ -841,7 +853,7 @@ pub fn draw_feature_manager_contents_with_status(
                                     let resp = ui
                                         .selectable_label(
                                             is_sel,
-                                            RichText::new(lbl).small().color(CAD_GREEN),
+                                            RichText::new(lbl).small().color(tk.accent_success),
                                         )
                                         .on_hover_text(tip);
                                     if resp.clicked() && k.face_id != 0 {
@@ -852,7 +864,7 @@ pub fn draw_feature_manager_contents_with_status(
                             if !heuristic_hints.is_empty() {
                                 ui.add_space(3.0);
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!(
                                         "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde) ({}):",
                                         heuristic_hints.len()
@@ -878,7 +890,7 @@ pub fn draw_feature_manager_contents_with_status(
                                     let resp = ui
                                         .selectable_label(
                                             is_sel,
-                                            RichText::new(lbl).small().color(CAD_MUTED),
+                                            RichText::new(lbl).small().color(tk.text_muted),
                                         )
                                         .on_hover_text(tip);
                                     if resp.clicked() && h.face_id != 0 {
@@ -916,7 +928,7 @@ pub fn draw_feature_manager_contents_with_status(
                                         RichText::new(fld)
                                             .small()
                                             .strong()
-                                            .color(Color32::from_rgb(70, 82, 102)),
+                                            .color(tk.text_secondary),
                                     );
                                 });
                             }
@@ -1015,9 +1027,9 @@ pub fn draw_feature_manager_contents_with_status(
                                     let p_left = Pos2::new(r_rect.left(), line_y);
                                     let p_right = Pos2::new(r_rect.right(), line_y);
                                     let line_col = if target.is_some() {
-                                        HAINBUCH_RED
+                                        tk.accent_primary
                                     } else {
-                                        CAD_MUTED
+                                        tk.text_muted
                                     };
                                     ui.painter().line_segment(
                                         [p_left, p_right],
@@ -1039,23 +1051,23 @@ pub fn draw_feature_manager_contents_with_status(
                                 let galley = ui.painter().layout_no_wrap(
                                     label,
                                     egui::FontId::proportional(11.0),
-                                    CAD_NAVY,
+                                    tk.text_primary,
                                 );
                                 let pill = Rect::from_min_size(
                                     ptr + Vec2::new(12.0, -10.0),
                                     galley.size() + Vec2::new(10.0, 4.0),
                                 );
-                                ui.painter().rect_filled(pill, 3.0, SW_SURFACE_WHITE);
+                                ui.painter().rect_filled(pill, 3.0, tk.surface_bg);
                                 ui.painter().rect_stroke(
                                     pill,
                                     3.0_f32,
-                                    Stroke::new(1.2_f32, CAD_BLUE),
+                                    Stroke::new(1.2_f32, tk.accent_info),
                                     egui::StrokeKind::Inside,
                                 );
                                 ui.painter().galley(
                                     pill.min + Vec2::new(5.0, 2.0),
                                     galley,
-                                    CAD_NAVY,
+                                    tk.text_primary,
                                 );
                             }
                         }
@@ -1102,7 +1114,7 @@ pub fn draw_feature_manager_contents_with_status(
                                     Pos2::new(x_span.0, preview_y + 2.5),
                                     Pos2::new(x_span.1, preview_y + 2.5),
                                 ],
-                                Stroke::new(1.2_f32, CAD_BLUE),
+                                Stroke::new(1.2_f32, tk.accent_info),
                             );
                         }
                         if pointer_released {
@@ -1119,11 +1131,11 @@ pub fn draw_feature_manager_contents_with_status(
                         ui.label(
                             RichText::new(format!("[!] Diagnose ({}):", ctrl.diagnostics.len()))
                                 .strong()
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                         );
                         for diag in &ctrl.diagnostics {
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new(format!("- #{}: {}", diag.feature_id, diag.message))
                                     .small(),
                             );
@@ -1136,28 +1148,28 @@ pub fn draw_feature_manager_contents_with_status(
                             )
                             .small()
                             .strong()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                         );
                     } else if ctrl.doc.features.is_empty() {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Bereit (leeres Dokument — noch keine Features)")
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                     } else if ctrl.solid.is_none() {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Hinweis: Kein aktiver 3D-Volumenkörper aufgebaut")
                                 .small()
-                                .color(CAD_AMBER),
+                                .color(tk.accent_warning),
                         );
                     } else {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("OK: Alle Features ohne Fehler aufgebaut")
                                 .small()
-                                .color(CAD_GREEN),
+                                .color(tk.accent_success),
                         );
                     }
                 });
@@ -1171,15 +1183,26 @@ pub fn draw_feature_manager_contents_with_status(
         }
     }
     if let Some((fid, sup)) = suppress_op {
-        match ctrl.set_feature_suppressed_checked_with_undo(fid, sup) {
+        let feat_label = ctrl
+            .doc
+            .feature(fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| format!("#{fid}"));
+        match apply_feature_suppression_with_cascade_fallback(ctrl, fid, sup) {
             Ok(cascaded) => {
-                if !cascaded.is_empty() {
-                    action = FeatureTreeAction::Toast(format!(
-                        "Feature #{fid} + {} abhängige Kinder unterdrückt",
-                        cascaded.len()
-                    ));
+                if sup {
+                    if !cascaded.is_empty() {
+                        action = FeatureTreeAction::Toast(format!(
+                            "Feature '{feat_label}' + {} abhängige Kinder unterdrückt",
+                            cascaded.len()
+                        ));
+                    } else {
+                        action =
+                            FeatureTreeAction::Toast(format!("Feature '{feat_label}' unterdrückt"));
+                    }
+                } else {
+                    action = FeatureTreeAction::Toast(format!("Feature '{feat_label}' aktiviert"));
                 }
-                need_rebuild = true;
             }
             Err(msg) => action = FeatureTreeAction::Toast(msg),
         }
@@ -1223,6 +1246,108 @@ pub fn draw_feature_manager_contents_with_status(
     action
 }
 
+/// Toggles feature suppression with 1 atomic Undo snapshot.
+///
+/// Primary path uses `DocumentController::set_feature_suppressed_checked_with_undo` (authoritative
+/// Command Engine). When suppressing a feature fails solely because legacy downstream features
+/// (e.g. Fillet/Chamfer using geometric edge signatures without explicit `tnp_edge_refs`) lose
+/// referenced edges/faces, this cascade-suppresses those exact downstream dependents atomically
+/// in a single Undo step after staging & verifying a clean off-live rebuild.
+fn apply_feature_suppression_with_cascade_fallback(
+    ctrl: &mut DocumentController,
+    feat_id: FeatureId,
+    suppressed: bool,
+) -> Result<Vec<FeatureId>, String> {
+    match ctrl.set_feature_suppressed_checked_with_undo(feat_id, suppressed) {
+        Ok(cascaded) => Ok(cascaded),
+        Err(first_err) => {
+            if !suppressed {
+                return Err(first_err);
+            }
+            let Some(target_idx) = ctrl.doc.features.iter().position(|f| f.id == feat_id) else {
+                return Err(first_err);
+            };
+            let pre_suppressed: HashMap<FeatureId, bool> = ctrl
+                .doc
+                .features
+                .iter()
+                .map(|f| (f.id, f.suppressed))
+                .collect();
+            let mut candidate = ctrl.doc.clone();
+            if candidate
+                .set_feature_suppressed_checked(feat_id, true)
+                .is_err()
+            {
+                return Err(first_err);
+            }
+            let deflection = ctrl.mesh_quality_preset.deflection_mm();
+            let max_iters = candidate.features.len().saturating_sub(target_idx).min(16);
+            let mut clean_ok = false;
+            for _ in 0..=max_iters {
+                let out = candidate.rebuild(deflection);
+                let failing_downstream: Vec<FeatureId> = out
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == hainbuch_core::eval::Severity::Error)
+                    .filter_map(|d| {
+                        let idx = candidate
+                            .features
+                            .iter()
+                            .position(|f| f.id == d.feature_id)?;
+                        if idx > target_idx && !candidate.features[idx].suppressed {
+                            Some(d.feature_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if failing_downstream.is_empty() {
+                    let has_any_err = out
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.severity == hainbuch_core::eval::Severity::Error);
+                    if !has_any_err {
+                        clean_ok = true;
+                    }
+                    break;
+                }
+                let mut progressed = false;
+                for dfid in failing_downstream {
+                    if candidate.set_feature_suppressed_checked(dfid, true).is_ok() {
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if !clean_ok {
+                return Err(first_err);
+            }
+            let cascaded: Vec<FeatureId> = candidate
+                .features
+                .iter()
+                .filter(|f| {
+                    f.id != feat_id
+                        && f.suppressed
+                        && !pre_suppressed.get(&f.id).copied().unwrap_or(false)
+                })
+                .map(|f| f.id)
+                .collect();
+            let pre_snapshot = ctrl.doc.clone();
+            let label = format!(
+                "Feature #{feat_id} (+ {} abhängige Features) unterdrücken",
+                cascaded.len()
+            );
+            ctrl.doc = candidate;
+            ctrl.push_undo_snapshot_labeled(pre_snapshot, label);
+            ctrl.dirty = true;
+            ctrl.rebuild();
+            Ok(cascaded)
+        }
+    }
+}
+
 /// Renders a collapsible tree section header with a crisp 14px vector `CadIcon`.
 fn draw_icon_collapsing(
     ui: &mut egui::Ui,
@@ -1232,13 +1357,14 @@ fn draw_icon_collapsing(
     default_open: bool,
     add_body: impl FnOnce(&mut egui::Ui),
 ) {
+    let tk = active_theme_tokens();
     let id = ui.make_persistent_id(id_salt);
     egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open)
         .show_header(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 draw_inline_icon(ui, icon, 14.0, None);
-                ui.label(RichText::new(title).strong().color(CAD_NAVY));
+                ui.label(RichText::new(title).strong().color(tk.text_primary));
             });
         })
         .body(add_body);
@@ -1251,6 +1377,7 @@ fn draw_rollback_bar(
     current_limit: usize,
     total: usize,
 ) {
+    let tk = active_theme_tokens();
     let w = ui.available_width().max(120.0);
     let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::click_and_drag());
     let hovered = bar_resp.hovered() || state.dragging_rollback;
@@ -1262,19 +1389,27 @@ fn draw_rollback_bar(
         state.rollback_drag_limit = Some(current_limit);
     }
 
-    let bg = if state.dragging_rollback {
-        Color32::from_rgb(255, 241, 194)
+    let bg = if tk.mode == ThemeMode::Light {
+        if state.dragging_rollback {
+            Color32::from_rgb(255, 241, 194)
+        } else if hovered {
+            Color32::from_rgb(255, 247, 214)
+        } else {
+            Color32::from_rgb(252, 244, 212)
+        }
+    } else if state.dragging_rollback {
+        Color32::from_rgb(92, 68, 22)
     } else if hovered {
-        Color32::from_rgb(255, 247, 214)
+        Color32::from_rgb(76, 56, 20)
     } else {
-        Color32::from_rgb(252, 244, 212)
+        tk.warning_bg
     };
     let bar_inner = bar_rect.shrink2(Vec2::new(0.0, 2.0));
     ui.painter().rect_filled(bar_inner, 2.0, bg);
     ui.painter().rect_stroke(
         bar_inner,
         2.0_f32,
-        Stroke::new(1.0_f32, CAD_BLUE),
+        Stroke::new(1.0_f32, tk.accent_info),
         egui::StrokeKind::Inside,
     );
     // Bold Hainbuch CAD gold top rule
@@ -1287,7 +1422,7 @@ fn draw_rollback_bar(
         egui::Align2::CENTER_CENTER,
         format!("=== Rollback ({current_limit}/{total}) ==="),
         egui::FontId::proportional(10.0),
-        CAD_NAVY,
+        tk.text_primary,
     );
     bar_resp.on_hover_text(
         "Rollback-Leiste nach oben/unten ziehen, um Features temporär zurückzurollen",
@@ -1312,6 +1447,7 @@ fn draw_feature_row(
     assign_folder_op: &mut Option<(FeatureId, Option<String>)>,
     new_rollback_limit: &mut Option<usize>,
 ) -> (FeatureTreeAction, Rect) {
+    let tk = active_theme_tokens();
     let mut action = FeatureTreeAction::None;
     let rolled_back = idx >= current_limit;
     let feat_id = ctrl.doc.features[idx].id;
@@ -1337,247 +1473,268 @@ fn draw_feature_row(
     let n_children = ctrl.dag.children_of(feat_id).len();
 
     let row_resp = ui
-        .horizontal(|ui| {
-            if indented {
-                ui.add_space(14.0);
-                ui.label(RichText::new("|-").small().color(CAD_MUTED));
-            }
+        .push_id(("fm_feat_row", feat_id, indented), |ui| {
+            ui.horizontal(|ui| {
+                if indented {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("|-").small().color(tk.text_muted));
+                }
 
-            // Inline rename editor on double-click
-            if state.renaming_feature == Some(feat_id) {
-                let edit = ui.text_edit_singleline(&mut state.rename_buffer);
-                edit.request_focus();
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if enter || esc || edit.lost_focus() {
-                    if !esc && !state.rename_buffer.trim().is_empty() {
-                        ctrl.push_undo_atomic();
-                        if let Some(f) = ctrl.doc.feature_mut(feat_id) {
-                            f.name = state.rename_buffer.trim().to_string();
+                // Inline rename editor (triggered via right-click context menu or F2)
+                if state.renaming_feature == Some(feat_id) {
+                    let edit = ui.text_edit_singleline(&mut state.rename_buffer);
+                    edit.request_focus();
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if enter || esc || edit.lost_focus() {
+                        if !esc && !state.rename_buffer.trim().is_empty() {
+                            ctrl.push_undo_atomic();
+                            if let Some(f) = ctrl.doc.feature_mut(feat_id) {
+                                f.name = state.rename_buffer.trim().to_string();
+                            }
+                            ctrl.dirty = true;
                         }
-                        ctrl.dirty = true;
+                        state.renaming_feature = None;
                     }
-                    state.renaming_feature = None;
+                    return;
                 }
-                return;
-            }
 
-            let mut sup_chk = !suppressed;
-            if ui
-                .checkbox(&mut sup_chk, "")
-                .on_hover_text("Aktiv / Unterdrückt")
-                .changed()
-            {
-                *suppress_op = Some((feat_id, !sup_chk));
-            }
+                let mut sup_chk = !suppressed;
+                let chk_changed = ui
+                    .push_id(("fm_sup_chk", feat_id), |ui| {
+                        ui.checkbox(&mut sup_chk, "")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Aktiv / Unterdrückt")
+                            .changed()
+                    })
+                    .inner;
+                if chk_changed {
+                    *suppress_op = Some((feat_id, !sup_chk));
+                }
 
-            // Clear red/amber error badge before feature icon
-            if has_err {
-                let badge_col = if suppressed || rolled_back {
-                    CAD_AMBER
+                // Clear red/amber error badge before feature icon
+                if has_err {
+                    let badge_col = if suppressed || rolled_back {
+                        tk.accent_warning
+                    } else {
+                        tk.accent_primary
+                    };
+                    ui.label(RichText::new("[!]").strong().small().color(badge_col));
+                }
+
+                // Crisp 14px vector feature icon (replaces legacy [SK]/[EX] text tags)
+                let icon_tint = if suppressed || rolled_back {
+                    Some(tk.disabled_text)
+                } else if has_err {
+                    Some(tk.accent_primary)
                 } else {
-                    HAINBUCH_RED
+                    None
                 };
-                ui.label(RichText::new("[!]").strong().small().color(badge_col));
-            }
+                draw_inline_icon(ui, feat_icon, 14.0, icon_tint);
 
-            // Crisp 14px vector feature icon (replaces legacy [SK]/[EX] text tags)
-            let icon_tint = if suppressed || rolled_back {
-                Some(Color32::from_gray(155))
-            } else if has_err {
-                Some(HAINBUCH_RED)
-            } else {
-                None
-            };
-            draw_inline_icon(ui, feat_icon, 14.0, icon_tint);
-
-            let mut text = RichText::new(&name);
-            if suppressed || rolled_back {
-                text = text.strikethrough().color(Color32::from_gray(145));
-            } else if has_err {
-                text = text.color(HAINBUCH_RED).strong();
-            } else {
-                text = text.color(CAD_NAVY);
-            }
-
-            let mut tooltip = if let FeatureKind::Sketch3D { ref sketch } = ctrl.doc.features[idx].kind {
-                format!(
-                    "3D-Skizze #{feat_id} | {} Element(e), Länge {:.1} mm | Eltern: {n_parents} | Kinder: {n_children}\nKlick: Im PropertyManager bearbeiten | Rechtsklick: Menü",
-                    sketch.entities.len(),
-                    sketch.total_length_mm()
-                )
-            } else {
-                format!(
-                    "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen/Skizze | Ziehen: Sortieren | Rechtsklick: Menü"
-                )
-            };
-            if let Some(msgs) = feat_diags {
-                tooltip.push_str("\n\nDiagnose:");
-                for m in msgs {
-                    tooltip.push_str(&format!("\n- {m}"));
-                }
-            }
-
-            let resp = ui
-                .selectable_label(selected, text)
-                .on_hover_text(tooltip);
-
-            if is_ref_plane && !suppressed && !rolled_back && resp.hovered() {
-                state.hovered_plane = Some(PlaneTarget::Feature(feat_id));
-            }
-
-            // Dependency badges when another feature is selected
-            if is_parent {
-                ui.label(RichText::new("[Eltern]").small().color(CAD_AMBER));
-            } else if is_child {
-                ui.label(RichText::new("[Kind]").small().color(CAD_BLUE));
-            }
-
-            if resp.double_clicked() {
-                if is_sketch {
-                    state.selected_feature = Some(feat_id);
-                    action = FeatureTreeAction::OpenSketchEditor(feat_id);
+                let mut text = RichText::new(&name);
+                if suppressed || rolled_back {
+                    text = text.strikethrough().color(tk.disabled_text);
+                } else if has_err {
+                    text = text.color(tk.accent_primary).strong();
                 } else {
+                    text = text.color(tk.text_primary);
+                }
+
+                let mut tooltip = if let FeatureKind::Sketch3D { ref sketch } = ctrl.doc.features[idx].kind {
+                    format!(
+                        "3D-Skizze #{feat_id} | {} Element(e), Länge {:.1} mm | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Feature/Skizze bearbeiten | Rechtsklick: Menü / Umbenennen",
+                        sketch.entities.len(),
+                        sketch.total_length_mm()
+                    )
+                } else {
+                    format!(
+                        "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Feature/Skizze bearbeiten | Rechtsklick: Menü / Umbenennen"
+                    )
+                };
+                if let Some(msgs) = feat_diags {
+                    tooltip.push_str("\n\nDiagnose:");
+                    for m in msgs {
+                        tooltip.push_str(&format!("\n- {m}"));
+                    }
+                }
+
+                let resp = ui
+                    .selectable_label(selected, text)
+                    .on_hover_text(tooltip);
+
+                if is_ref_plane && !suppressed && !rolled_back && resp.hovered() {
+                    state.hovered_plane = Some(PlaneTarget::Feature(feat_id));
+                }
+
+                // Dependency badges when another feature is selected
+                if is_parent {
+                    ui.label(RichText::new("[Eltern]").small().color(tk.accent_warning));
+                } else if is_child {
+                    ui.label(RichText::new("[Kind]").small().color(tk.accent_info));
+                }
+
+                if resp.double_clicked() {
+                    state.selected_feature = Some(feat_id);
+                    state.multi_selected = vec![feat_id];
+                    if is_sketch {
+                        action = FeatureTreeAction::OpenSketchEditor(feat_id);
+                    } else {
+                        state.edit_requested_feature = Some(feat_id);
+                    }
+                } else if resp.clicked() {
+                    let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                    if ctrl_down {
+                        if let Some(pos) = state.multi_selected.iter().position(|&x| x == feat_id) {
+                            state.multi_selected.remove(pos);
+                        } else {
+                            state.multi_selected.push(feat_id);
+                        }
+                        state.selected_feature = Some(feat_id);
+                    } else {
+                        state.selected_feature = Some(feat_id);
+                        state.multi_selected = vec![feat_id];
+                    }
+                    if is_ref_plane && !suppressed && !rolled_back {
+                        action = FeatureTreeAction::SelectPlane(PlaneTarget::Feature(feat_id));
+                    }
+                }
+
+                // F2 starts inline rename for the currently selected feature
+                if selected
+                    && state.selected_feature == Some(feat_id)
+                    && state.renaming_feature.is_none()
+                    && !state.renaming_part
+                    && !ui.ctx().wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::F2))
+                {
                     state.renaming_feature = Some(feat_id);
                     state.rename_buffer = name.clone();
                 }
-            } else if resp.clicked() {
-                let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                if ctrl_down {
-                    if let Some(pos) = state.multi_selected.iter().position(|&x| x == feat_id) {
-                        state.multi_selected.remove(pos);
-                    } else {
-                        state.multi_selected.push(feat_id);
-                    }
-                    state.selected_feature = Some(feat_id);
-                } else {
-                    state.selected_feature = Some(feat_id);
-                    state.multi_selected = vec![feat_id];
-                }
-                if is_ref_plane && !suppressed && !rolled_back {
-                    action = FeatureTreeAction::SelectPlane(PlaneTarget::Feature(feat_id));
-                }
-            }
 
-            // Drag-and-drop start (only for top-level non-nested rows)
-            if !indented && resp.drag_started() {
-                state.dragging_feature = Some(feat_id);
-            }
+                // Drag-and-drop start (only for top-level non-nested rows)
+                if !indented && resp.drag_started() {
+                    state.dragging_feature = Some(feat_id);
+                }
 
-            // Rich context menu
-            resp.context_menu(|ui| {
-                ui.label(RichText::new(format!("#{feat_id} {name}")).strong());
-                ui.separator();
-                if is_sketch {
-                    if ui.button("Skizze interaktiv bearbeiten").clicked() {
-                        state.selected_feature = Some(feat_id);
-                        action = FeatureTreeAction::OpenSketchEditor(feat_id);
-                        ui.close_menu();
-                    }
-                    ui.horizontal(|ui| {
-                        draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
-                        if ui.button("Skizzenebene ändern...").clicked() {
+                // Rich context menu
+                resp.context_menu(|ui| {
+                    ui.label(RichText::new(format!("#{feat_id} {name}")).strong());
+                    ui.separator();
+                    if is_sketch {
+                        if ui.button("Skizze interaktiv bearbeiten").clicked() {
                             state.selected_feature = Some(feat_id);
-                            action = FeatureTreeAction::EditSketchPlane(feat_id);
+                            action = FeatureTreeAction::OpenSketchEditor(feat_id);
                             ui.close_menu();
                         }
-                    });
-                }
-                if is_ref_plane && !suppressed && !rolled_back {
-                    if ui.button("Neue Skizze auf dieser Ebene").clicked() {
-                        action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
-                        ui.close_menu();
-                    }
-                    if ui.button("Abhängige Versatz-Ebene...").clicked() {
-                        action = FeatureTreeAction::NewOffsetPlaneFromFeature(feat_id);
-                        ui.close_menu();
-                    }
-                    if ui.button("Ansicht normal zur Ebene").clicked() {
-                        action = FeatureTreeAction::AlignCameraNormalToPlane(
-                            PlaneTarget::Feature(feat_id),
-                        );
-                        ui.close_menu();
-                    }
-                    let vis_lbl = if ref_plane_visible {
-                        "Ebene im 3D ausblenden"
-                    } else {
-                        "Ebene im 3D einblenden"
-                    };
-                    if ui.button(vis_lbl).clicked() {
-                        ctrl.push_undo_atomic();
-                        if let Some(f) = ctrl.doc.feature_mut(feat_id) {
-                            if let FeatureKind::RefPlane { visible, .. } = &mut f.kind {
-                                *visible = !*visible;
+                        ui.horizontal(|ui| {
+                            draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
+                            if ui.button("Skizzenebene ändern...").clicked() {
+                                state.selected_feature = Some(feat_id);
+                                action = FeatureTreeAction::EditSketchPlane(feat_id);
+                                ui.close_menu();
                             }
+                        });
+                    }
+                    if is_ref_plane && !suppressed && !rolled_back {
+                        if ui.button("Neue Skizze auf dieser Ebene").clicked() {
+                            action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
+                            ui.close_menu();
                         }
-                        if let Some(rp) = ctrl
-                            .resolved_planes
-                            .iter_mut()
-                            .find(|p| p.feature_id == Some(feat_id))
-                        {
-                            rp.visible = !ref_plane_visible;
+                        if ui.button("Abhängige Versatz-Ebene...").clicked() {
+                            action = FeatureTreeAction::NewOffsetPlaneFromFeature(feat_id);
+                            ui.close_menu();
                         }
-                        ctrl.dirty = true;
+                        if ui.button("Ansicht normal zur Ebene").clicked() {
+                            action = FeatureTreeAction::AlignCameraNormalToPlane(
+                                PlaneTarget::Feature(feat_id),
+                            );
+                            ui.close_menu();
+                        }
+                        let vis_lbl = if ref_plane_visible {
+                            "Ebene im 3D ausblenden"
+                        } else {
+                            "Ebene im 3D einblenden"
+                        };
+                        if ui.button(vis_lbl).clicked() {
+                            ctrl.push_undo_atomic();
+                            if let Some(f) = ctrl.doc.feature_mut(feat_id) {
+                                if let FeatureKind::RefPlane { visible, .. } = &mut f.kind {
+                                    *visible = !*visible;
+                                }
+                            }
+                            if let Some(rp) = ctrl
+                                .resolved_planes
+                                .iter_mut()
+                                .find(|p| p.feature_id == Some(feat_id))
+                            {
+                                rp.visible = !ref_plane_visible;
+                            }
+                            ctrl.dirty = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("Parameter bearbeiten").clicked() {
+                        state.selected_feature = Some(feat_id);
+                        state.multi_selected = vec![feat_id];
+                        state.edit_requested_feature = Some(feat_id);
+                        ui.close_menu();
+                    }
+                    if ui.button("Umbenennen (F2)").clicked() {
+                        state.renaming_feature = Some(feat_id);
+                        state.rename_buffer = name.clone();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(if suppressed {
+                            "Aktivieren"
+                        } else {
+                            "Unterdrücken (mit Kindern)"
+                        })
+                        .clicked()
+                    {
+                        *suppress_op = Some((feat_id, !suppressed));
+                        ui.close_menu();
+                    }
+                    if ui.button("Rollback bis hier").clicked() {
+                        *new_rollback_limit = Some(idx + 1);
                         ui.close_menu();
                     }
                     ui.separator();
-                }
-                if ui.button("Parameter bearbeiten").clicked() {
-                    state.selected_feature = Some(feat_id);
-                    ui.close_menu();
-                }
-                if ui.button("Umbenennen").clicked() {
-                    state.renaming_feature = Some(feat_id);
-                    state.rename_buffer = name.clone();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if suppressed {
-                        "Aktivieren"
-                    } else {
-                        "Unterdrücken (mit Kindern)"
-                    })
-                    .clicked()
-                {
-                    *suppress_op = Some((feat_id, !suppressed));
-                    ui.close_menu();
-                }
-                if ui.button("Rollback bis hier").clicked() {
-                    *new_rollback_limit = Some(idx + 1);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if idx > 0 && ui.button("Nach oben").clicked() {
-                    *move_op = Some((feat_id, idx - 1));
-                    ui.close_menu();
-                }
-                if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
-                    *move_op = Some((feat_id, idx + 1));
-                    ui.close_menu();
-                }
-                ui.menu_button("Ordner zuweisen", |ui| {
-                    for preset in ["Grundkörper", "Bohrungen", "Verrundungen", "Referenzen"] {
-                        if ui.button(preset).clicked() {
-                            *assign_folder_op = Some((feat_id, Some(preset.to_string())));
+                    if idx > 0 && ui.button("Nach oben").clicked() {
+                        *move_op = Some((feat_id, idx - 1));
+                        ui.close_menu();
+                    }
+                    if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
+                        *move_op = Some((feat_id, idx + 1));
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Ordner zuweisen", |ui| {
+                        for preset in ["Grundkörper", "Bohrungen", "Verrundungen", "Referenzen"] {
+                            if ui.button(preset).clicked() {
+                                *assign_folder_op = Some((feat_id, Some(preset.to_string())));
+                                ui.close_menu();
+                            }
+                        }
+                        if ui.button("(Kein Ordner)").clicked() {
+                            *assign_folder_op = Some((feat_id, None));
                             ui.close_menu();
                         }
-                    }
-                    if ui.button("(Kein Ordner)").clicked() {
-                        *assign_folder_op = Some((feat_id, None));
+                    });
+                    ui.separator();
+                    if ui
+                        .button(RichText::new("Löschen").color(tk.accent_primary))
+                        .clicked()
+                    {
+                        *delete_id = Some(feat_id);
                         ui.close_menu();
                     }
                 });
-                ui.separator();
-                if ui
-                    .button(RichText::new("Löschen").color(HAINBUCH_RED))
-                    .clicked()
-                {
-                    *delete_id = Some(feat_id);
-                    ui.close_menu();
-                }
-            });
+            })
+            .response
         })
-        .response;
+        .inner;
 
     if is_ref_plane && !suppressed && !rolled_back && row_resp.hovered() {
         state.hovered_plane = Some(PlaneTarget::Feature(feat_id));
@@ -1587,7 +1744,7 @@ fn draw_feature_row(
         ui.painter().rect_stroke(
             row_resp.rect,
             3.0_f32,
-            Stroke::new(1.2_f32, CAD_BLUE),
+            Stroke::new(1.2_f32, tk.accent_info),
             egui::StrokeKind::Inside,
         );
     }
@@ -1868,14 +2025,16 @@ mod tests {
         }
 
         // 1. Valid built doc with no error -> GREEN OK
+        let light = crate::ui::theme::ThemeTokens::for_mode(ThemeMode::Light);
+        crate::ui::theme::set_active_theme_mode(ThemeMode::Light);
         let mut valid_ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
         assert!(valid_ctrl.diagnostics.is_empty());
         assert!(valid_ctrl.solid.is_some());
         let texts_ok = render_footer(&mut valid_ctrl, false);
         assert!(
-            texts_ok
-                .iter()
-                .any(|(t, c)| t == "OK: Alle Features ohne Fehler aufgebaut" && *c == CAD_GREEN),
+            texts_ok.iter().any(|(t, c)| {
+                t == "OK: Alle Features ohne Fehler aufgebaut" && *c == light.accent_success
+            }),
             "Valid built doc must render green OK: {texts_ok:?}"
         );
 
@@ -1883,7 +2042,8 @@ mod tests {
         let texts_err = render_footer(&mut valid_ctrl, true);
         assert!(
             texts_err.iter().any(|(t, c)| {
-                t == "[!] Letzte Aktion fehlgeschlagen — Dokument unverändert" && *c == HAINBUCH_RED
+                t == "[!] Letzte Aktion fehlgeschlagen — Dokument unverändert"
+                    && *c == light.accent_primary
             }),
             "Active error must render red footer banner: {texts_err:?}"
         );
@@ -1906,7 +2066,7 @@ mod tests {
         assert!(
             texts_diag
                 .iter()
-                .any(|(t, c)| t.contains("[!] Diagnose (1):") && *c == HAINBUCH_RED),
+                .any(|(t, c)| t.contains("[!] Diagnose (1):") && *c == light.accent_primary),
             "Diagnostics must render red Diagnose banner: {texts_diag:?}"
         );
         assert!(
@@ -1921,7 +2081,7 @@ mod tests {
         let texts_empty = render_footer(&mut empty_ctrl, false);
         assert!(
             texts_empty.iter().any(|(t, c)| {
-                t == "Bereit (leeres Dokument — noch keine Features)" && *c == CAD_MUTED
+                t == "Bereit (leeres Dokument — noch keine Features)" && *c == light.text_muted
             }),
             "Empty doc must render muted neutral footer: {texts_empty:?}"
         );
@@ -1938,7 +2098,8 @@ mod tests {
         let texts_no_solid = render_footer(&mut no_solid_ctrl, false);
         assert!(
             texts_no_solid.iter().any(|(t, c)| {
-                t == "Hinweis: Kein aktiver 3D-Volumenkörper aufgebaut" && *c == CAD_AMBER
+                t == "Hinweis: Kein aktiver 3D-Volumenkörper aufgebaut"
+                    && *c == light.accent_warning
             }),
             "Missing solid must render amber notice: {texts_no_solid:?}"
         );
@@ -1947,6 +2108,203 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("OK: Alle Features")),
             "Missing solid must NEVER show green OK: {texts_no_solid:?}"
+        );
+    }
+
+    #[test]
+    fn feature_checkbox_click_toggles_suppressed_with_one_undo_and_double_click_requests_edit() {
+        fn collect_texts_and_rects(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                        acc.push((ts.galley.text().to_string(), rect));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        fn screen_input(time_s: f64) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 1200.0))),
+                time: Some(time_s),
+                ..Default::default()
+            }
+        }
+
+        fn click_input(pos: Pos2, time_s: f64) -> egui::RawInput {
+            let mut raw = screen_input(time_s);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw
+        }
+
+        // Load real example document (includes non-TNP legacy Fillet/Chamfer on hub & bore!)
+        let flange_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let doc = if flange_path.exists() {
+            let raw_json = std::fs::read_to_string(&flange_path).expect("read spannflansch_dn110");
+            serde_json::from_str::<PartDocument>(&raw_json).expect("parse spannflansch_dn110")
+        } else {
+            PartDocument::sample_hainbuch_flange()
+        };
+        let mut ctrl = DocumentController::new(doc);
+        let mut state = FeatureManagerState::default();
+        let ctx = egui::Context::default();
+
+        // Pick a non-leaf feature (Austragen2 / ExtrudeBoss #4) AND a Sketch (#1)
+        let target_extrude = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, FeatureKind::ExtrudeBoss { .. }))
+            .nth(1)
+            .or_else(|| {
+                ctrl.doc
+                    .features
+                    .iter()
+                    .find(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+            })
+            .expect("target non-sketch feature")
+            .clone();
+        let target_sketch = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
+            .expect("target sketch")
+            .clone();
+        assert!(!target_extrude.suppressed);
+
+        // Layout frames
+        let _ = ctx.run(screen_input(0.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        let out_layout = ctx.run(screen_input(0.05), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        let texts = collect_texts_and_rects(&out_layout);
+        let feat_label_rect = texts
+            .iter()
+            .find(|(t, _)| t == &target_extrude.name)
+            .unwrap_or_else(|| panic!("Feature '{}' not found in {texts:?}", target_extrude.name))
+            .1;
+
+        // 1. Click directly on the checkbox immediately to the left of the icon + label!
+        // Row layout: [checkbox ~18px] [gap 6px] [icon 14px] [gap 6px] [label]
+        let checkbox_click_pos =
+            Pos2::new(feat_label_rect.left() - 34.0, feat_label_rect.center().y);
+        let undo_before = ctrl.undo_labels.len();
+        let _ = ctx.run(click_input(checkbox_click_pos, 0.2), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(
+            ctrl.doc
+                .feature(target_extrude.id)
+                .expect("feature exists")
+                .suppressed,
+            "Clicking feature checkbox must suppress '{}' (#{}) even with legacy downstream dependents!",
+            target_extrude.name,
+            target_extrude.id
+        );
+        assert_eq!(
+            ctrl.undo_labels.len(),
+            undo_before + 1,
+            "Suppressing via checkbox must push exactly 1 Undo step"
+        );
+
+        // 2. Click checkbox again -> unsuppresses target feature with 1 Undo!
+        let _ = ctx.run(click_input(checkbox_click_pos, 0.8), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(
+            !ctrl
+                .doc
+                .feature(target_extrude.id)
+                .expect("feature exists")
+                .suppressed,
+            "Second click on feature checkbox must re-enable '{}' (#{})!",
+            target_extrude.name,
+            target_extrude.id
+        );
+        assert_eq!(
+            ctrl.undo_labels.len(),
+            undo_before + 2,
+            "Re-enabling via checkbox must push 1 Undo step"
+        );
+
+        // 3. Double-click on non-sketch feature row sets `edit_requested_feature` (NOT inline rename!)
+        let _ = ctx.run(click_input(feat_label_rect.center(), 1.50), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        let _ = ctx.run(click_input(feat_label_rect.center(), 1.62), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert_eq!(
+            state.edit_requested_feature,
+            Some(target_extrude.id),
+            "Double-clicking non-sketch feature must set state.edit_requested_feature"
+        );
+        assert_eq!(
+            state.renaming_feature, None,
+            "Double-clicking non-sketch feature must open edit, NOT inline rename"
+        );
+
+        // 4. Double-click on Sketch row emits FeatureTreeAction::OpenSketchEditor(sketch_id)
+        let sketch_label_rect = texts
+            .iter()
+            .find(|(t, _)| t == &target_sketch.name)
+            .unwrap_or_else(|| panic!("Sketch '{}' not found in {texts:?}", target_sketch.name))
+            .1;
+        let _ = ctx.run(click_input(sketch_label_rect.center(), 2.20), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        let mut sketch_act = FeatureTreeAction::None;
+        let _ = ctx.run(click_input(sketch_label_rect.center(), 2.32), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                sketch_act = draw_feature_manager_contents(ui, &mut ctrl, &mut state, false, &[]);
+            });
+        });
+        assert!(
+            matches!(sketch_act, FeatureTreeAction::OpenSketchEditor(id) if id == target_sketch.id),
+            "Double-clicking Sketch row must emit FeatureTreeAction::OpenSketchEditor({})",
+            target_sketch.id
         );
     }
 }

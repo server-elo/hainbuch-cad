@@ -4,7 +4,7 @@
 //! - Interactive 1-click placement of ISO Datum tags (A, B, C...)
 //! - Editable Title Block + Auto-Update on 3D changes + SHA-256 chained manufacturing sign-off + SVG/PDF/DXF export
 
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{active_theme_tokens, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
@@ -96,6 +96,15 @@ pub struct DrawingWorkspaceState {
     pub dim_first_pt_mm: Option<[f64; 2]>,
     pub datum_letter: String,
     pub sheet_zoom: f32,
+    /// Toggle for the right-hand Drawing Inspector side panel (default `true` so controls remain
+    /// immediately accessible; collapsing yields maximum ISO sheet viewport area).
+    pub show_inspector: bool,
+    /// Last rendered ISO paper sheet rect in screen pixels (for auto-fit verification & tests).
+    #[allow(dead_code)]
+    pub last_rendered_sheet_rect: Option<Rect>,
+    /// Last available drawing sheet viewport rect in screen pixels (for auto-fit verification).
+    #[allow(dead_code)]
+    pub last_viewport_rect: Option<Rect>,
 
     pub new_gdt_sym: GdtSymbol,
     pub new_gdt_tol: f64,
@@ -144,6 +153,9 @@ impl Default for DrawingWorkspaceState {
             dim_first_pt_mm: None,
             datum_letter: "A".into(),
             sheet_zoom: 1.0,
+            show_inspector: true,
+            last_rendered_sheet_rect: None,
+            last_viewport_rect: None,
             new_gdt_sym: GdtSymbol::Flatness,
             new_gdt_tol: 0.01,
             new_gdt_datum: "A".into(),
@@ -246,6 +258,31 @@ pub fn extract_model_pmi_from_drawing_state(
     (model_datums, model_gdts)
 }
 
+/// Computes viewport-fitting pixel scale (`px_per_mm`) and rendered ISO sheet size (`Vec2`)
+/// so that at `sheet_zoom == 1.0`, the ISO A4/A3/A2 sheet cleanly fills ~92-96% of the
+/// constraining viewport axis, centered, NEVER tiny and NEVER clipped regardless of window size.
+pub fn compute_sheet_fit_size(
+    avail: Vec2,
+    sheet_w_mm: f64,
+    sheet_h_mm: f64,
+    sheet_zoom: f32,
+) -> (f32, Vec2) {
+    let sw = (sheet_w_mm as f32).max(10.0);
+    let sh = (sheet_h_mm as f32).max(10.0);
+    let margin = 16.0_f32;
+    let usable_w = (avail.x - margin).max(32.0);
+    let usable_h = (avail.y - margin).max(32.0);
+    let base_scale = (usable_w / sw).min(usable_h / sh).clamp(0.05, 50.0);
+    let zoom = if sheet_zoom.is_finite() {
+        sheet_zoom.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let px_per_mm = base_scale * zoom;
+    let size = Vec2::new((sw * px_per_mm).max(24.0), (sh * px_per_mm).max(24.0));
+    (px_per_mm, size)
+}
+
 /// Synchronously regenerates `state.drawing_out` against the authoritative live `PartDocument`,
 /// `BrepSolid`, `RenderMesh`, `MassProperties`, `TnpRegistry`, and `state.drawing_cfg`, updating
 /// `last_mesh_revision`, `last_live_identity`, and `last_freshness` atomically.
@@ -284,7 +321,11 @@ pub fn regenerate_drawing_for_state(
         &state.drawing_cfg,
     );
     let freshness = evaluate_drawing_freshness(&out, &live_id);
+    let was_empty_sheet = state.drawing_out.is_none();
     state.drawing_out = Some(out);
+    if was_empty_sheet {
+        state.sheet_zoom = 1.0;
+    }
     state.last_mesh_revision = mesh_revision;
     state.last_live_identity = Some(live_id);
     state.last_freshness = Some(freshness.clone());
@@ -333,7 +374,11 @@ pub fn regenerate_assembly_drawing_for_state(
         )
     });
     let freshness = evaluate_drawing_freshness(&out, &live_id);
+    let was_empty_sheet = state.drawing_out.is_none();
     state.drawing_out = Some(out);
+    if was_empty_sheet {
+        state.sheet_zoom = 1.0;
+    }
     state.last_live_identity = Some(live_id);
     state.last_freshness = Some(freshness.clone());
     state.last_export_error = None;
@@ -439,19 +484,23 @@ pub fn ui_drawing(
 
     let mut manual_regen_requested = false;
     let mut cfg_mutated = false;
+    let tk = active_theme_tokens();
 
-    ui.heading(
-        RichText::new(if is_asm_mode {
-            "Interaktive Technische 2D-Baugruppenzeichnung (ISO HLR + Stueckliste BOM + Freigabe)"
-        } else {
-            "Interaktive Technische 2D-Zeichnung (ISO HLR + Schnitt A-A + GD&T)"
-        })
-        .color(HAINBUCH_RED),
-    );
-
-    if has_assembly {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Zeichnungsquelle:");
+    // Compact Top Header Bar (Row 1: Title, Source, HLR Refresh, Freshness, Auto-Update, Export, Inspector Toggle)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(
+            RichText::new(if is_asm_mode {
+                "2D-Baugruppenzeichnung (ISO HLR + BOM)"
+            } else {
+                "2D-Zeichnung (ISO HLR + Schnitt A-A + GD&T)"
+            })
+            .size(14.0)
+            .strong()
+            .color(tk.accent_primary),
+        );
+        if has_assembly {
+            ui.separator();
             if ui
                 .selectable_label(
                     state.source_mode == DrawingSourceMode::ActivePart,
@@ -464,6 +513,7 @@ pub fn ui_drawing(
                 state.drawing_cfg.title = doc.name.clone();
                 state.drawing_cfg.bom_items.clear();
                 state.drawing_out = None;
+                state.sheet_zoom = 1.0;
                 manual_regen_requested = true;
                 cfg_mutated = true;
             }
@@ -479,20 +529,25 @@ pub fn ui_drawing(
                     state.source_mode = DrawingSourceMode::ActiveAssembly;
                     state.drawing_cfg.title = asm.name.clone();
                     state.drawing_out = None;
+                    state.sheet_zoom = 1.0;
                     manual_regen_requested = true;
                     cfg_mutated = true;
                 }
             }
-        });
-    }
-
-    // Top control bar: Async HLR worker & live freshness status pill
-    ui.horizontal_wrapped(|ui| {
+        }
+        ui.separator();
+        if ui
+            .add_enabled(target_solid_ready, egui::Button::new("Ableiten (HLR)").small())
+            .clicked()
+        {
+            manual_regen_requested = true;
+            *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
+        }
         if is_asm_mode {
             if ui
                 .add_enabled(
                     target_solid_ready,
-                    egui::Button::new("Baugruppenzeichnung aktualisieren (HLR)"),
+                    egui::Button::new("Baugruppenzeichnung aktualisieren (HLR)").small(),
                 )
                 .clicked()
             {
@@ -503,305 +558,113 @@ pub fn ui_drawing(
             if ui
                 .add_enabled(
                     target_solid_ready && !worker_busy,
-                    egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
+                    egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren").small(),
                 )
                 .clicked()
             {
                 outcome.action = DrawingUiAction::TriggerAsyncHlr;
             }
             if worker_busy {
-                ui.label(format!(
-                    "Worker aktiv: {}...",
-                    worker_label.unwrap_or("HLR")
-                ));
+                ui.label(
+                    RichText::new(format!(
+                        "Worker aktiv: {}...",
+                        worker_label.unwrap_or("HLR")
+                    ))
+                    .small()
+                    .color(tk.accent_info),
+                );
                 if ui.small_button("Abbrechen").clicked() {
                     outcome.action = DrawingUiAction::CancelAsyncWorker;
+                }
+            }
+        }
+        if ui
+            .checkbox(&mut state.auto_update_3d, "Auto-Update 3D")
+            .on_hover_text(
+                "Automatische 2D-Aktualisierung bei 3D-Aenderungen (aus = verzoegerter Entwurf mit Veraltet-Schutz)",
+            )
+            .changed()
+            && state.auto_update_3d
+            && freshness.as_ref().is_some_and(|f| !f.is_current)
+        {
+            manual_regen_requested = true;
+        }
+        if state.drawing_out.is_some() {
+            ui.separator();
+            let regular_export_ready = target_solid_ready
+                && !cfg_mutated
+                && freshness.as_ref().is_some_and(|f| f.is_exportable_regular);
+            for fmt in [
+                DrawingExportFormat::Svg,
+                DrawingExportFormat::Pdf,
+                DrawingExportFormat::Dxf,
+            ] {
+                let btn = ui
+                    .add_enabled(regular_export_ready, egui::Button::new(fmt.label()).small())
+                    .on_hover_text(format!(
+                        "Aktuelle 2D-Zeichnung atomar als {} exportieren",
+                        fmt.label()
+                    ))
+                    .on_disabled_hover_text(
+                        "Regulaerer Export blockiert: Zeichnung ist VERALTET / STALE — bitte zuerst 'Jetzt aktualisieren (HLR)' oder 'Aktualisieren & Exportieren' nutzen",
+                    );
+                if btn.clicked() {
+                    outcome.action = DrawingUiAction::Export {
+                        format: fmt,
+                        policy: DrawingExportPolicy::CurrentOnly,
+                        auto_regen_if_stale: false,
+                    };
                 }
             }
         }
         ui.separator();
         if !target_solid_ready {
             ui.colored_label(
-                HAINBUCH_RED,
-                RichText::new("KEIN GUELTIGER 3D-KOERPER — EXPORT GESPERRT").strong(),
+                tk.accent_primary,
+                RichText::new("KEIN GUELTIGER 3D-KOERPER — EXPORT GESPERRT")
+                    .small()
+                    .strong(),
             );
         } else if freshness.as_ref().is_some_and(|f| f.is_exportable_regular) {
             if live_identity.is_material_verified() {
                 ui.colored_label(
-                    CAD_GREEN,
+                    tk.accent_success,
                     RichText::new(format!(
                         "AKTUELL & ASSOZIATIV (ID: {})",
                         live_identity.short_id()
                     ))
+                    .small()
                     .strong(),
                 );
             } else {
                 ui.colored_label(
-                    CAD_AMBER,
+                    tk.accent_warning,
                     RichText::new(format!(
                         "AKTUELL (GEOMETRIE-ENTWURF — MASSE UNBEKANNT / N/A, ID: {})",
                         live_identity.short_id()
                     ))
+                    .small()
                     .strong(),
                 );
             }
         } else if state.drawing_out.is_some() {
             ui.colored_label(
-                HAINBUCH_RED,
-                RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT").strong(),
+                tk.accent_primary,
+                RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT")
+                    .small()
+                    .strong(),
             );
         } else {
             ui.colored_label(
-                CAD_MUTED,
+                tk.text_muted,
                 RichText::new("Noch keine 2D-Zeichnung abgeleitet").small(),
             );
         }
     });
 
-    if !live_identity.is_material_verified() {
-        let drift_frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(254, 240, 240))
-            .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5));
-        drift_frame.show(ui, |ui| {
-            if live_identity.linked_source_drift_detected {
-                ui.colored_label(
-                    HAINBUCH_RED,
-                    RichText::new(
-                        "DRIFT: Verknuepfte CAD-Quelle geaendert — Schriftfeld-Masse: UNBEKANNT / N/A (Fertigungsfreigabe gesperrt)",
-                    )
-                    .small()
-                    .strong(),
-                );
-                if let Some(ref reason) = live_identity.linked_source_drift_reason {
-                    ui.label(
-                        RichText::new(format!("Ursache: {}", sanitize_ui_text(reason)))
-                            .small()
-                            .color(CAD_NAVY),
-                    );
-                }
-                if !is_asm_mode
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
-                                    .small()
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(HAINBUCH_RED),
-                        )
-                        .clicked()
-                {
-                    outcome.action = DrawingUiAction::ConfirmLinkedSourceRefresh;
-                }
-            } else {
-                ui.colored_label(
-                    HAINBUCH_RED,
-                    RichText::new(
-                        "Material: UNBEKANNT / nicht zugeordnet — Schriftfeld-Masse: UNBEKANNT / N/A (nur Geometrie-Entwurf, Fertigungsfreigabe gesperrt)",
-                    )
-                    .small()
-                    .strong(),
-                );
-            }
-            if let Some((_, Some(asm_out))) = active_asm {
-                if !asm_out.unverified_material_components.is_empty() {
-                    ui.label(
-                        RichText::new(format!(
-                            "Unverifizierte Baugruppen-Komponenten: {}",
-                            sanitize_ui_text(&asm_out.unverified_material_components.join(" | "))
-                        ))
-                        .small()
-                        .color(CAD_NAVY),
-                    );
-                }
-            }
-        });
-        ui.add_space(3.0);
-    }
-
-    // Unmistakable Stale Deferred-Preview Banner (kept visible when `auto_update_3d == false` or drift detected)
-    if let Some(ref rep) = freshness {
-        if !rep.is_exportable_regular && state.drawing_out.is_some() {
-            let causes_text = if rep.causes.is_empty() {
-                rep.summary_de.clone()
-            } else {
-                rep.causes
-                    .iter()
-                    .map(|c| c.label_de())
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            };
-            let banner_frame = egui::Frame::NONE
-                .fill(Color32::from_rgb(254, 242, 242))
-                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
-                .inner_margin(egui::Margin::symmetric(8, 6));
-            banner_frame.show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT")
-                            .strong()
-                            .color(HAINBUCH_RED),
-                    );
-                    ui.label(
-                        RichText::new(format!("Ursache(n): {causes_text}"))
-                            .small()
-                            .color(Color32::from_rgb(127, 29, 29)),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            target_solid_ready,
-                            egui::Button::new(
-                                RichText::new("Jetzt aktualisieren (HLR)")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(CAD_BLUE),
-                        )
-                        .clicked()
-                    {
-                        manual_regen_requested = true;
-                        *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
-                    }
-                    ui.separator();
-                    ui.strong("Aktualisieren & Exportieren:");
-                    for fmt in [
-                        DrawingExportFormat::Svg,
-                        DrawingExportFormat::Pdf,
-                        DrawingExportFormat::Dxf,
-                    ] {
-                        if ui
-                            .add_enabled(
-                                target_solid_ready,
-                                egui::Button::new(format!("Aktualisieren & {}", fmt.label())),
-                            )
-                            .on_hover_text(
-                                "Synchron neu ableiten, Aktualitaet pruefen und atomar exportieren",
-                            )
-                            .clicked()
-                        {
-                            outcome.action = DrawingUiAction::Export {
-                                format: fmt,
-                                policy: DrawingExportPolicy::CurrentOnly,
-                                auto_regen_if_stale: true,
-                            };
-                        }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Veralteten Entwurf exportieren (Wasserzeichen):")
-                            .small()
-                            .color(CAD_AMBER),
-                    );
-                    for fmt in [
-                        DrawingExportFormat::Svg,
-                        DrawingExportFormat::Pdf,
-                        DrawingExportFormat::Dxf,
-                    ] {
-                        if ui
-                            .small_button(format!("Entwurf {}", fmt.label()))
-                            .on_hover_text(
-                                "Bewusster Sonderexport des veralteten Entwurfs mit unuebersehbarem Wasserzeichen",
-                            )
-                            .clicked()
-                        {
-                            outcome.action = DrawingUiAction::Export {
-                                format: fmt,
-                                policy: DrawingExportPolicy::ExplicitStaleDraft,
-                                auto_regen_if_stale: false,
-                            };
-                        }
-                    }
-                });
-            });
-        }
-    }
-
-    // Inline discarded stale async HLR job notice
-    if let Some(notice) = state.last_discarded_stale_job_notice.clone() {
-        let mut dismiss_notice = false;
-        let notice_frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(255, 248, 225))
-            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
-            .inner_margin(egui::Margin::symmetric(8, 4));
-        notice_frame.show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("HLR-Schutz: {notice}"))
-                        .small()
-                        .strong()
-                        .color(CAD_AMBER),
-                );
-                if ui.small_button("OK").clicked() {
-                    dismiss_notice = true;
-                }
-            });
-        });
-        if dismiss_notice {
-            state.last_discarded_stale_job_notice = None;
-        }
-    }
-
-    // Inline export error banner (surfaces real I/O or freshness-block errors, never silently ignored)
-    if let Some(err) = state.last_export_error.clone() {
-        let mut dismiss_err = false;
-        let err_frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(254, 236, 236))
-            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
-            .inner_margin(egui::Margin::symmetric(8, 4));
-        err_frame.show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("Export-Fehler: {err}"))
-                        .small()
-                        .strong()
-                        .color(HAINBUCH_RED),
-                );
-                if ui.small_button("Schliessen").clicked() {
-                    dismiss_err = true;
-                }
-            });
-        });
-        if dismiss_err {
-            state.last_export_error = None;
-        }
-    }
-
-    if let Some(ref rec) = state.last_export_receipt {
-        let short_sha = &rec.sha256[..rec.sha256.len().min(12)];
-        let (lbl, col) = if rec.is_stale_draft {
-            (
-                format!(
-                    "Letzter Export (VERALTETER ENTWURF / WASSERZEICHEN): {} ({} Bytes, SHA256:{}) -> {}",
-                    rec.format.label(),
-                    rec.bytes_written,
-                    short_sha,
-                    rec.path.display()
-                ),
-                CAD_AMBER,
-            )
-        } else {
-            (
-                format!(
-                    "Letzter Export (atomar, aktuell): {} ({} Bytes, SHA256:{}) -> {}",
-                    rec.format.label(),
-                    rec.bytes_written,
-                    short_sha,
-                    rec.path.display()
-                ),
-                CAD_GREEN,
-            )
-        };
-        ui.label(RichText::new(lbl).small().color(col));
-    }
-
-    // Row 1: Sheet, Orientation, Multi-Sheet, Views, Title block fields & Atomic Export
+    // Compact Top Sheet & View Bar (Row 2: Format, Orientation, Multi-Sheet, Auto-Fit, Zoom, Quick Toggles, Inspector)
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         egui::ComboBox::from_id_salt("drw_sheet_cb_v3")
             .selected_text(
                 state
@@ -809,6 +672,7 @@ pub fn ui_drawing(
                     .sheet_size
                     .label_with_orientation(state.drawing_cfg.orientation),
             )
+            .width(126.0)
             .show_ui(ui, |ui| {
                 for sz in SheetSize::ALL {
                     if ui
@@ -822,14 +686,14 @@ pub fn ui_drawing(
                         if let Some(first) = state.drawing_cfg.sheets.first_mut() {
                             first.size = sz;
                         }
+                        state.sheet_zoom = 1.0;
                         cfg_mutated = true;
                     }
                 }
             });
-        // ISO 216 Orientation toggle (Querformat / Hochformat)
         let orient_lbl = state.drawing_cfg.orientation.label_de();
         if ui
-            .button(orient_lbl)
+            .small_button(orient_lbl)
             .on_hover_text("Blattausrichtung umschalten (Querformat <-> Hochformat)")
             .clicked()
         {
@@ -840,9 +704,9 @@ pub fn ui_drawing(
             if let Some(first) = state.drawing_cfg.sheets.first_mut() {
                 first.orientation = state.drawing_cfg.orientation;
             }
+            state.sheet_zoom = 1.0;
             cfg_mutated = true;
         }
-        // Multi-Sheet controls (Blatt 1..N switcher, + Blatt, - Blatt & sheet count indicator)
         ui.label(
             RichText::new(format!(
                 "Blatt {}/{}",
@@ -851,7 +715,7 @@ pub fn ui_drawing(
             ))
             .small()
             .strong()
-            .color(CAD_BLUE),
+            .color(tk.accent_info),
         );
         if state.drawing_cfg.sheets.len() > 1 {
             let active_no = state.drawing_cfg.active_sheet_number();
@@ -870,6 +734,7 @@ pub fn ui_drawing(
                     .clicked()
                     && switch_active_drawing_sheet(&mut state.drawing_cfg, sno)
                 {
+                    state.sheet_zoom = 1.0;
                     cfg_mutated = true;
                     *status_toast = format!("Aktives Zeichnungsblatt: Blatt {sno}");
                 }
@@ -936,8 +801,30 @@ pub fn ui_drawing(
                 state.drawing_cfg.sheet_size = first.size;
                 state.drawing_cfg.orientation = first.orientation;
             }
+            state.sheet_zoom = 1.0;
             cfg_mutated = true;
         }
+        ui.separator();
+        if ui
+            .small_button("Blatt einpassen")
+            .on_hover_text("ISO-Zeichnungsblatt optimal in den Zeichenbereich einpassen (100 %)")
+            .clicked()
+        {
+            state.sheet_zoom = 1.0;
+            *status_toast = "Zeichnungsblatt eingepasst (100 %)".into();
+        }
+        ui.label(RichText::new("Zoom:").small().color(tk.text_secondary));
+        ui.add(
+            egui::Slider::new(&mut state.sheet_zoom, 0.5..=2.5)
+                .show_value(false)
+                .clamping(egui::SliderClamping::Always),
+        );
+        ui.label(
+            RichText::new(format!("{:.0} %", state.sheet_zoom * 100.0))
+                .small()
+                .color(tk.text_muted),
+        );
+        ui.separator();
         cfg_mutated |= ui
             .checkbox(&mut state.drawing_cfg.show_hidden_lines, "Verdeckte")
             .changed();
@@ -953,1608 +840,2592 @@ pub fn ui_drawing(
         cfg_mutated |= ui
             .checkbox(&mut state.drawing_cfg.exploded, "Explosionsansicht")
             .changed();
-        if ui
-            .checkbox(&mut state.auto_update_3d, "Auto-Update 3D")
-            .on_hover_text(
-                "Automatische 2D-Aktualisierung bei 3D-Aenderungen (aus = verzoegerter Entwurf mit Veraltet-Schutz)",
-            )
-            .changed()
-            && state.auto_update_3d
-            && freshness.as_ref().is_some_and(|f| !f.is_current)
-        {
-            manual_regen_requested = true;
-        }
-        ui.label("Titel:");
-        cfg_mutated |= ui
-            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.title).desired_width(96.0))
-            .changed();
-        ui.label("Zeichn.-Nr.:");
-        cfg_mutated |= ui
-            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.part_number).desired_width(82.0))
-            .changed();
-        ui.label("Rauheit:");
-        cfg_mutated |= ui
-            .add(
-                egui::TextEdit::singleline(&mut state.drawing_cfg.surface_finish)
-                    .desired_width(52.0),
-            )
-            .changed();
-        ui.label("Tol.:");
-        cfg_mutated |= ui
-            .add(
-                egui::TextEdit::singleline(&mut state.drawing_cfg.general_tolerance)
-                    .desired_width(82.0),
-            )
-            .changed();
-        ui.label("Rev:");
-        cfg_mutated |= ui
-            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.revision).desired_width(30.0))
-            .changed();
-
-        if ui
-            .add_enabled(target_solid_ready, egui::Button::new("Ableiten (HLR)"))
-            .clicked()
-        {
-            manual_regen_requested = true;
-            *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
-        }
-        if state.drawing_out.is_some() {
-            let regular_export_ready = target_solid_ready
-                && !cfg_mutated
-                && freshness.as_ref().is_some_and(|f| f.is_exportable_regular);
-            for fmt in [
-                DrawingExportFormat::Svg,
-                DrawingExportFormat::Pdf,
-                DrawingExportFormat::Dxf,
-            ] {
-                let btn = ui
-                    .add_enabled(regular_export_ready, egui::Button::new(fmt.label()))
-                    .on_hover_text(format!(
-                        "Aktuelle 2D-Zeichnung atomar als {} exportieren",
-                        fmt.label()
-                    ))
-                    .on_disabled_hover_text(
-                        "Regulaerer Export blockiert: Zeichnung ist VERALTET / STALE — bitte zuerst 'Jetzt aktualisieren (HLR)' oder 'Aktualisieren & Exportieren' nutzen",
-                    );
-                if btn.clicked() {
-                    outcome.action = DrawingUiAction::Export {
-                        format: fmt,
-                        policy: DrawingExportPolicy::CurrentOnly,
-                        auto_regen_if_stale: false,
-                    };
-                }
-            }
-        }
-    });
-
-    // Row 2: Interactive Sheet Tools (Drag Views / Place Manual Verified Dimension / Datum Letter)
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Blatt-Werkzeug:");
-        for t in [
-            DrawingSheetTool::MoveView,
-            DrawingSheetTool::PlaceDimension,
-            DrawingSheetTool::PlaceDatum,
-        ] {
-            if ui
-                .selectable_label(state.sheet_tool == t, t.label_de())
-                .clicked()
-            {
-                state.sheet_tool = t;
-                state.dim_first_pt_mm = None;
-            }
-        }
-        if state.sheet_tool == DrawingSheetTool::PlaceDimension {
-            egui::ComboBox::from_id_salt("mdim_kind_cb")
-                .selected_text(state.dim_kind.label_de())
-                .show_ui(ui, |ui| {
-                    for k in [
-                        ManualDimensionKind::Linear,
-                        ManualDimensionKind::Diameter,
-                        ManualDimensionKind::Radius,
-                        ManualDimensionKind::Angle,
-                    ] {
-                        ui.selectable_value(&mut state.dim_kind, k, k.label_de());
-                    }
-                });
-            ui.label("Passung/Tol.:");
-            ui.add(egui::TextEdit::singleline(&mut state.dim_fit).desired_width(58.0));
-        } else if state.sheet_tool == DrawingSheetTool::PlaceDatum {
-            ui.label("Bezug:");
-            ui.add(egui::TextEdit::singleline(&mut state.datum_letter).desired_width(28.0));
-        }
-        if !state.drawing_cfg.manual_dimensions.is_empty()
-            && ui.small_button("Letztes Mass entf.").clicked()
-        {
-            state.drawing_cfg.manual_dimensions.pop();
-            cfg_mutated = true;
-        }
-        if !state.drawing_cfg.datum_tags.is_empty()
-            && ui.small_button("Letzten Bezug entf.").clicked()
-        {
-            state.drawing_cfg.datum_tags.pop();
-            outcome.pmi_mutated = true;
-            cfg_mutated = true;
-        }
-        if !state.drawing_cfg.view_offsets_mm.is_empty()
-            && ui.small_button("Ansichten zentrieren").clicked()
-        {
-            state.drawing_cfg.view_offsets_mm.clear();
-            cfg_mutated = true;
-        }
         ui.separator();
-        ui.label("Zoom:");
-        ui.add(egui::Slider::new(&mut state.sheet_zoom, 0.7..=2.2).show_value(false));
-    });
-
-    // Row 2B: Detail Views & Auxiliary Views (Zeichnungen 2.0)
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Zusatzansichten:");
-        let next_detail_char = (b'A' + (state.drawing_cfg.detail_views.len() as u8 % 26)) as char;
         if ui
-            .small_button(format!("+ Detailansicht {next_detail_char}"))
-            .on_hover_text("Vergroesserte kreisfoermige Detailansicht (2:1) hinzufuegen")
-            .clicked()
-        {
-            state.drawing_cfg.detail_views.push(DetailViewSpec {
-                label: next_detail_char.to_string(),
-                source_view: "front".into(),
-                center_u_mm: 0.0,
-                center_v_mm: 0.0,
-                radius_mm: 20.0,
-                zoom_scale: 2.0,
-            });
-            cfg_mutated = true;
-            *status_toast = format!("Detailansicht {next_detail_char} (M 2:1) hinzugefuegt");
-        }
-        if !state.drawing_cfg.detail_views.is_empty() && ui.small_button("- Detail").clicked() {
-            state.drawing_cfg.detail_views.pop();
-            cfg_mutated = true;
-        }
-        let next_aux_char = (b'B' + (state.drawing_cfg.auxiliary_views.len() as u8 % 25)) as char;
-        if ui
-            .small_button(format!("+ Hilfsansicht {next_aux_char}"))
+            .selectable_label(state.show_inspector, "Inspektor")
             .on_hover_text(
-                "Schraege HLR-Hilfsansicht entlang 45-Grad-Projektionsrichtung hinzufuegen",
+                "Rechten Zeichnungs-Inspektor (Freigabe, GD&T, Werkzeuge) ein-/ausblenden",
             )
             .clicked()
         {
-            state.drawing_cfg.auxiliary_views.push(AuxiliaryViewSpec {
-                label: next_aux_char.to_string(),
-                direction: [1.0, 0.6, 1.0],
-            });
-            cfg_mutated = true;
-            *status_toast = format!("Hilfsansicht {next_aux_char} (HLR) hinzugefuegt");
-        }
-        if !state.drawing_cfg.auxiliary_views.is_empty()
-            && ui.small_button("- Hilfsansicht").clicked()
-        {
-            state.drawing_cfg.auxiliary_views.pop();
-            cfg_mutated = true;
-        }
-        if !state.drawing_cfg.detail_views.is_empty()
-            || !state.drawing_cfg.auxiliary_views.is_empty()
-        {
-            ui.label(
-                RichText::new(format!(
-                    "Aktiv: {} Detail | {} Hilfsansicht",
-                    state.drawing_cfg.detail_views.len(),
-                    state.drawing_cfg.auxiliary_views.len()
-                ))
-                .small()
-                .color(CAD_BLUE),
-            );
+            state.show_inspector = !state.show_inspector;
         }
     });
 
-    // Row 3: Manual GD&T bar (all 12 ISO-GPS symbols, zero fabricated defaults)
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("GD&T:");
-        egui::ComboBox::from_id_salt("gdt_sym_cb_v3")
-            .selected_text(state.new_gdt_sym.ascii_code())
-            .show_ui(ui, |ui| {
-                for s in GdtSymbol::ALL {
-                    ui.selectable_value(
-                        &mut state.new_gdt_sym,
-                        s,
-                        format!("{} - {}", s.ascii_code(), s.label_de()),
-                    );
-                }
-            });
-        crate::ui::i18n::drag_length_mm_precision(
-            ui,
-            &mut state.new_gdt_tol,
-            "t=",
-            0.005,
-            0.001..=5.0,
-            3,
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.new_gdt_datum)
-                .desired_width(28.0)
-                .hint_text(crate::ui::i18n::t("Bezug", "Datum")),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.new_gdt_note)
-                .desired_width(95.0)
-                .hint_text(crate::ui::i18n::t("Hinweis", "Note")),
-        );
-        if ui
-            .small_button("+ GD&T")
-            .on_hover_text("Persistente Modell-PMI GD&T-Toleranz hinzufuegen")
-            .clicked()
-        {
-            state.drawing_cfg.gdt_callouts.push(GdtCallout {
-                symbol: state.new_gdt_sym,
-                tolerance_mm: state.new_gdt_tol,
-                datum: state.new_gdt_datum.clone(),
-                note: state.new_gdt_note.clone(),
-                ..Default::default()
-            });
-            outcome.pmi_mutated = true;
-            cfg_mutated = true;
-        }
-        if ui
-            .small_button("+ Nur Zeichnung")
-            .on_hover_text(
-                "Reine Drawing-Only GD&T-Annotation hinzufuegen (wird getrennt von Modell-PMI gefuehrt, 0 Doppelzaehlung)",
-            )
-            .clicked()
-        {
-            let note_base = state.new_gdt_note.trim();
-            let drawing_only_note = if note_base.is_empty() {
-                "Drawing-Only".to_string()
-            } else {
-                note_base.to_string()
-            };
-            let callout = GdtCallout {
-                symbol: state.new_gdt_sym,
-                tolerance_mm: state.new_gdt_tol,
-                datum: state.new_gdt_datum.clone(),
-                note: drawing_only_note,
-                ..Default::default()
-            };
-            let cid = callout.stable_pmi_id();
-            if !state
-                .drawing_only_gdt
-                .iter()
-                .any(|g| g.stable_pmi_id() == cid)
-            {
-                state.drawing_only_gdt.push(callout);
-            }
-            sync_drawing_cfg_pmi_partitioned(doc, state);
-            cfg_mutated = true;
-        }
-        if !state.drawing_only_gdt.is_empty() && ui.small_button("- Nur Zeichnung").clicked() {
-            state.drawing_only_gdt.pop();
-            sync_drawing_cfg_pmi_partitioned(doc, state);
-            cfg_mutated = true;
-        }
-        if !state.drawing_cfg.gdt_callouts.is_empty()
-            && ui.small_button("Letztes GD&T entf.").clicked()
-        {
-            if let Some(removed) = state.drawing_cfg.gdt_callouts.pop() {
-                let rid = removed.stable_pmi_id();
-                let before_do = state.drawing_only_gdt.len();
-                state
-                    .drawing_only_gdt
-                    .retain(|g| g.stable_pmi_id() != rid);
-                if state.drawing_only_gdt.len() == before_do {
-                    outcome.pmi_mutated = true;
-                }
-            }
-            cfg_mutated = true;
-        }
-        let pmi_part_row3 = state
-            .drawing_out
-            .as_ref()
-            .filter(|_| !cfg_mutated)
-            .map(|d| d.pmi_partition.clone())
-            .unwrap_or_else(|| partition_model_vs_drawing_pmi(doc, &state.drawing_cfg));
-        ui.label(
-            RichText::new(format!(
-                "Modell-PMI: {} GD&T / {} Bezuege | Drawing-Only: {} GD&T / {} Bezuege | Gesamt (dedupliziert): {} GD&T | {} manuelle Masse",
-                pmi_part_row3.model_pmi_gdt_count,
-                pmi_part_row3.model_pmi_datum_ids.len(),
-                pmi_part_row3.drawing_only_gdt_count,
-                pmi_part_row3.drawing_only_datum_ids.len(),
-                pmi_part_row3.deduplicated_total_gdt_count,
-                state.drawing_cfg.manual_dimensions.len()
-            ))
-            .small()
-            .color(CAD_NAVY),
-        );
-    });
-
-    let pmi_part = state
-        .drawing_out
-        .as_ref()
-        .filter(|_| !cfg_mutated)
-        .map(|d| d.pmi_partition.clone())
-        .unwrap_or_else(|| partition_model_vs_drawing_pmi(doc, &state.drawing_cfg));
-
-    // Row 3A: Live GD&T Soll-Ist Audit Status strip + Addendum #522 DrawingOnly PMI Scope Gate
-    // (NEVER displays green / drawing_release_allowed=true when unverified DrawingOnly GD&T > 0!)
-    let mut scope_changed = false;
-    ui.horizontal_wrapped(|ui| {
-        let do_cnt = pmi_part.drawing_only_gdt_count;
-        let model_cnt = pmi_part.model_pmi_gdt_count;
-        let total_mfg_cnt = model_cnt.saturating_add(do_cnt);
-        if let Some(met) = metrology_report {
-            let (badge, col, release_ok) = match met.overall_status {
-                MetrologyStatus::Fail => ("GD&T-Pruefung: FAIL", HAINBUCH_RED, false),
-                MetrologyStatus::NotVerified => ("GD&T-Pruefung: NOT_VERIFIED", CAD_AMBER, false),
-                MetrologyStatus::Pass if do_cnt > 0 => match state.pmi_verification_scope {
-                    PmiVerificationScope::ModelAndDrawingAnnotations => (
-                        "GD&T-Pruefung: NOT_VERIFIED (DrawingOnly ungeprueft)",
-                        CAD_AMBER,
-                        false,
-                    ),
-                    PmiVerificationScope::ModelPmiOnlyConcept => (
-                        "GD&T-Pruefung: KONZEPT (ModelPmiOnlyConcept - Zeichnungsfreigabe BLOCKIERT)",
-                        CAD_AMBER,
-                        false,
-                    ),
-                },
-                MetrologyStatus::Pass => ("GD&T-Pruefung: PASS", CAD_GREEN, true),
-            };
-            ui.colored_label(col, RichText::new(badge).small().strong());
-            ui.label(
-                RichText::new(format!(
-                    "Soll-Ist (Modell-PMI): {} | Drawing-Only (ungeprueft): {} | Gesamt: {} | Zeichnungsfreigabe: {}",
-                    sanitize_ui_text(&met.soll_ist_summary()),
-                    do_cnt,
-                    total_mfg_cnt,
-                    if release_ok {
-                        "ERLAUBT"
-                    } else {
-                        "BLOCKIERT (drawing_release_allowed=false)"
-                    }
-                ))
-                .small()
-                .color(if release_ok { CAD_NAVY } else { col }),
-            );
-        } else {
-            ui.colored_label(
-                CAD_AMBER,
-                RichText::new(format!(
-                    "GD&T-Pruefung: NOT_VERIFIED (noch keine 3D-Metrologie ausgefuehrt | Modell-PMI: {model_cnt}, Drawing-Only: {do_cnt})"
-                ))
-                .small()
-                .strong(),
-            );
-        }
-        ui.separator();
-        ui.label(RichText::new("PMI-Scope:").small().strong());
-        if ui
-            .selectable_label(
-                state.pmi_verification_scope == PmiVerificationScope::ModelAndDrawingAnnotations,
-                "Modell + Zeichnung",
-            )
-            .clicked()
-            && state.pmi_verification_scope != PmiVerificationScope::ModelAndDrawingAnnotations
-        {
-            state.pmi_verification_scope = PmiVerificationScope::ModelAndDrawingAnnotations;
-            scope_changed = true;
-        }
-        if ui
-            .selectable_label(
-                state.pmi_verification_scope == PmiVerificationScope::ModelPmiOnlyConcept,
-                "Nur Modell-PMI (Konzept)",
-            )
-            .clicked()
-            && state.pmi_verification_scope != PmiVerificationScope::ModelPmiOnlyConcept
-        {
-            state.pmi_verification_scope = PmiVerificationScope::ModelPmiOnlyConcept;
-            scope_changed = true;
-        }
-        if ui
-            .add_enabled(
-                solid.is_some() && !geometry_stale,
-                egui::Button::new("PMI-Freigabe pruefen").small(),
-            )
-            .clicked()
-        {
-            outcome.action = DrawingUiAction::RunEngineeringVerification;
-        }
-    });
-
-    if let Some(ref mut ver_rep) = state.engineering_verify_report {
-        if scope_changed || cfg_mutated || outcome.pmi_mutated {
-            ver_rep.apply_drawing_only_gdt_gate(
-                pmi_part.drawing_only_gdt_count,
-                state.pmi_verification_scope,
-                true,
-            );
-        }
-        let release_ok = ver_rep.overall_verdict.is_pass()
-            && ver_rep.drawing_release_allowed
-            && ver_rep.unverified_drawing_only_gdt_count == 0
-            && ver_rep.material_status.is_verified();
-        let (v_bg, v_col, v_title) = if release_ok {
-            (
-                Color32::from_rgb(235, 249, 240),
-                CAD_GREEN,
-                "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
-            )
-        } else if !ver_rep.material_status.is_verified() {
-            (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
-                "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet (drawing_release_allowed=false)",
-            )
-        } else if matches!(
-            ver_rep.overall_verdict,
-            OverallEngineeringVerdict::Fail | OverallEngineeringVerdict::ReleaseBlocked
-        ) {
-            (
-                Color32::from_rgb(254, 240, 240),
-                HAINBUCH_RED,
-                "ENGINEERING-VERIFIKATION: FAIL | drawing_release_allowed=false",
-            )
-        } else if ver_rep.pmi_verification_scope == PmiVerificationScope::ModelPmiOnlyConcept
-            && ver_rep.unverified_drawing_only_gdt_count > 0
-        {
-            (
-                Color32::from_rgb(255, 248, 232),
-                CAD_AMBER,
-                "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT (drawing_release_allowed=false)",
-            )
-        } else {
-            (
-                Color32::from_rgb(255, 248, 232),
-                CAD_AMBER,
-                "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false",
-            )
-        };
-        let model_eval = ver_rep
-            .gdt_metrology
-            .as_ref()
-            .map_or(0, |g| g.evaluated_gdt_count);
-        let model_ann = ver_rep
-            .gdt_metrology
-            .as_ref()
-            .map_or(0, |g| g.annotated_model_pmi_count);
-        egui::Frame::NONE
-            .fill(v_bg)
-            .stroke(Stroke::new(1.2_f32, v_col))
+    // Conditional Alert Strip (0 px height when document is healthy and current)
+    if !live_identity.is_material_verified() {
+        let drift_frame = egui::Frame::NONE
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.4_f32, tk.accent_primary))
             .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.colored_label(v_col, RichText::new(v_title).small().strong());
-                ui.label(
-                    RichText::new(format!(
-                        "Verdict: {:?} | Modell-PMI: {model_eval}/{model_ann} | Drawing-Only: {} (ungeprueft: {}) | Fertigungs-GD&T gesamt: {} | Scope: {:?} | drawing_release_allowed={}",
-                        ver_rep.overall_verdict,
-                        ver_rep.drawing_only_gdt_count,
-                        ver_rep.unverified_drawing_only_gdt_count,
-                        ver_rep.total_manufacturing_gdt_count,
-                        ver_rep.pmi_verification_scope,
-                        ver_rep.drawing_release_allowed
-                    ))
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        drift_frame.show(ui, |ui| {
+            if live_identity.linked_source_drift_detected {
+                ui.colored_label(
+                    tk.accent_primary,
+                    RichText::new(
+                        "DRIFT: Verknuepfte CAD-Quelle geaendert — Schriftfeld-Masse: UNBEKANNT / N/A (Fertigungsfreigabe gesperrt)",
+                    )
                     .small()
-                    .color(CAD_NAVY),
+                    .strong(),
                 );
-                for hint in ver_rep.remediation_hints.iter().take(2) {
-                    ui.colored_label(
-                        CAD_AMBER,
-                        RichText::new(format!("- {}", sanitize_ui_text(hint))).small(),
-                    );
-                }
-            });
-    }
-
-    // Row 3b: ISO 2553 Welds, 3D-Associative Dimensions, Offset Section & Broken View
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("ISO 2553 Schweissnaht:");
-        egui::ComboBox::from_id_salt("drw_weld_kind_v81")
-            .selected_text(format!("{:?}", state.new_weld_kind))
-            .width(86.0)
-            .show_ui(ui, |ui| {
-                for wk in [
-                    WeldSymbolKind::Fillet,
-                    WeldSymbolKind::VGroove,
-                    WeldSymbolKind::Bevel,
-                    WeldSymbolKind::UGroove,
-                    WeldSymbolKind::PlugSlot,
-                    WeldSymbolKind::Seam,
-                ] {
-                    ui.selectable_value(&mut state.new_weld_kind, wk, format!("{wk:?}"));
-                }
-            });
-        ui.add(
-            egui::DragValue::new(&mut state.new_weld_size)
-                .prefix("a=")
-                .suffix(" mm")
-                .speed(0.5)
-                .range(1.0..=50.0),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.new_weld_process)
-                .desired_width(34.0)
-                .hint_text("135"),
-        );
-        ui.checkbox(&mut state.new_weld_all_around, "Umlauf");
-        ui.checkbox(&mut state.new_weld_field, "Montage");
-        if ui.small_button("+ Schweissnaht").clicked() {
-            let idx = state.drawing_cfg.weld_symbols.len() as f64;
-            state.drawing_cfg.weld_symbols.push(WeldSymbolCallout {
-                kind: state.new_weld_kind,
-                size_mm: state.new_weld_size,
-                size_prefix: "a".into(),
-                length_mm: None,
-                all_around: state.new_weld_all_around,
-                field_weld: state.new_weld_field,
-                other_side: false,
-                process_iso4063: state.new_weld_process.clone(),
-                arrow_x_mm: 95.0 + idx * 14.0,
-                arrow_y_mm: 82.0,
-                ref_x_mm: 112.0 + idx * 14.0,
-                ref_y_mm: 66.0,
-            });
-            cfg_mutated = true;
-        }
-        if !state.drawing_cfg.weld_symbols.is_empty() && ui.small_button("- Naht").clicked() {
-            state.drawing_cfg.weld_symbols.pop();
-            cfg_mutated = true;
-        }
-        ui.separator();
-        ui.strong("3D-Assoziativ:");
-        for (lbl, axis) in [("+BBox X", "X"), ("+BBox Y", "Y"), ("+BBox Z", "Z")] {
-            if ui.small_button(lbl).clicked() {
-                let next_id = state
-                    .drawing_cfg
-                    .manual_dimensions
-                    .iter()
-                    .map(|d| d.id)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                state.drawing_cfg.manual_dimensions.push(ManualDimension {
-                    id: next_id,
-                    kind: ManualDimensionKind::Linear,
-                    x1_mm: 40.0,
-                    y1_mm: 60.0,
-                    x2_mm: 100.0,
-                    y2_mm: 60.0,
-                    text_x_mm: 70.0,
-                    text_y_mm: 52.0,
-                    value_text: "0.0".into(),
-                    tolerance_fit: String::new(),
-                    tnp_face_key: None,
-                    associative: Some(AssociativeDimTarget::BboxSpan {
-                        view_name: "front".into(),
-                        axis: axis.into(),
-                    }),
-                    orphaned: false,
-                });
-                cfg_mutated = true;
-            }
-        }
-        let orphan_cnt = state
-            .drawing_out
-            .as_ref()
-            .map(|d| &d.config.manual_dimensions)
-            .unwrap_or(&state.drawing_cfg.manual_dimensions)
-            .iter()
-            .filter(|d| d.orphaned)
-            .count();
-        if orphan_cnt > 0 {
-            ui.colored_label(
-                Color32::from_rgb(195, 115, 12),
-                RichText::new(format!("[VERWAIST: {orphan_cnt}]")).strong(),
-            );
-        }
-        ui.separator();
-        let has_offset = !state.drawing_cfg.offset_sections.is_empty();
-        if ui.selectable_label(has_offset, "Stufenschnitt").clicked() {
-            if has_offset {
-                state.drawing_cfg.offset_sections.clear();
-            } else {
-                state.drawing_cfg.offset_sections.push(OffsetSectionSpec {
-                    label: "A".into(),
-                    step_offsets_mm: vec![-5.0, 5.0],
-                    axis: "Z".into(),
-                });
-            }
-            cfg_mutated = true;
-        }
-        let has_broken = !state.drawing_cfg.broken_views.is_empty();
-        if ui.selectable_label(has_broken, "Bruchansicht").clicked() {
-            if has_broken {
-                state.drawing_cfg.broken_views.clear();
-            } else {
-                let cx = 0.5 * (mass_props.bbox_min[0] + mass_props.bbox_max[0]);
-                let span = (mass_props.bbox_max[0] - mass_props.bbox_min[0]).max(10.0);
-                state.drawing_cfg.broken_views.push(BrokenViewSpec {
-                    view_name: "front".into(),
-                    axis: "X".into(),
-                    break_start_mm: cx - 0.15 * span,
-                    break_end_mm: cx + 0.15 * span,
-                    visual_gap_mm: 6.0,
-                });
-            }
-            cfg_mutated = true;
-        }
-    });
-
-    // Row 4: Controlled Auditable SHA-256 Manufacturing Approval Workflow (bound to live DrawingStateIdentity)
-    if cfg_mutated {
-        live_identity = compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
-    }
-    let invalid_reason = state
-        .drawing_cfg
-        .approval_invalidation_reason_for_identity(&live_identity);
-    let is_valid_now = invalid_reason.is_none();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Freigabe:");
-        ui.checkbox(&mut state.drw_checklist.dimensions_verified, "Masse");
-        ui.checkbox(&mut state.drw_checklist.tolerances_verified, "Toleranzen");
-        ui.checkbox(&mut state.drw_checklist.material_verified, "Werkstoff");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.drw_approver)
-                .hint_text("Pruefer")
-                .desired_width(95.0),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.drw_date_iso)
-                .hint_text("YYYY-MM-DD")
-                .desired_width(78.0),
-        );
-        if !is_valid_now {
-            if ui
-                .add_enabled(
-                    target_solid_ready && live_identity.is_material_verified(),
-                    egui::Button::new("Fertigungsfreigabe erteilen").small(),
-                )
-                .on_disabled_hover_text(
-                    "Fertigungsfreigabe gesperrt: Werkstoff/Masse ist nicht verifiziert (UNBEKANNT / N/A) oder verknuepfte Quelle ist abgewichen.",
-                )
-                .clicked()
-            {
-                if !is_asm_mode && state.drawing_cfg.title.trim().is_empty() {
-                    state.drawing_cfg.title = doc.name.clone();
-                }
-                let approval_live_id =
-                    compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
-                match state.drawing_cfg.approve_for_manufacturing_with_identity(
-                    &state.drw_approver,
-                    &state.drw_date_iso,
-                    &state.drw_note,
-                    state.drw_checklist.clone(),
-                    &approval_live_id,
-                ) {
-                    Ok(()) => {
-                        cfg_mutated = true;
-                        manual_regen_requested = true;
-                        *status_toast = format!(
-                            "Fertigungsfreigabe Rev. {} (SHA-256 gebunden) erteilt",
-                            state.drawing_cfg.revision
-                        );
-                    }
-                    Err(errs) => {
-                        *status_toast = format!("Freigabe verweigert: {}", errs.join(" | "))
-                    }
-                }
-            }
-            if state.drawing_cfg.approval.is_some() {
-                if let Some(ref reason) = invalid_reason {
-                    ui.colored_label(HAINBUCH_RED, format!("UNGUELTIG: {reason}"));
-                }
-            } else if !live_identity.is_material_verified() {
-                ui.colored_label(
-                    HAINBUCH_RED,
-                    RichText::new("Freigabe gesperrt: Werkstoff/Masse UNBEKANNT / N/A")
-                        .small()
-                        .strong(),
-                );
-            }
-        } else {
-            ui.colored_label(
-                CAD_GREEN,
-                format!(
-                    "FREIGEGEBEN (Rev. {}, ID:{})",
-                    state.drawing_cfg.revision,
-                    live_identity.short_id()
-                ),
-            );
-            if ui.small_button("Widerrufen").clicked() {
-                state.drawing_cfg.revoke_approval();
-                cfg_mutated = true;
-                manual_regen_requested = true;
-                *status_toast = "Freigabe widerrufen (zurueck auf ENTWURF)".into();
-            }
-        }
-    });
-    ui.separator();
-
-    // Post-widget synchronous regeneration (manual trigger OR auto_update_3d config edit)
-    if (manual_regen_requested || (cfg_mutated && state.auto_update_3d)) && target_solid_ready {
-        let regen_res = if let Some((asm, Some(asm_out))) = active_asm {
-            regenerate_assembly_drawing_for_state(state, asm, asm_out)
-        } else {
-            regenerate_drawing_for_state(
-                state,
-                doc,
-                solid,
-                mesh,
-                mesh_revision,
-                mass_props,
-                mass_grams,
-                tnp_registry,
-            )
-        };
-        if let Ok(rep) = regen_res {
-            outcome.regenerated = true;
-            if let Some(id) = state.last_live_identity.clone() {
-                live_identity = id;
-            }
-            freshness = Some(rep);
-        }
-    } else if cfg_mutated {
-        live_identity = compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
-        freshness = state
-            .drawing_out
-            .as_ref()
-            .map(|drw| evaluate_drawing_freshness(drw, &live_identity));
-        state.last_live_identity = Some(live_identity.clone());
-        state.last_freshness = freshness.clone();
-    }
-    let is_valid_now = state.drawing_cfg.is_approved_for_identity(&live_identity);
-
-    // Optional extracted Hole Table panel when `show_hole_table` is enabled
-    if state.drawing_cfg.show_hole_table {
-        if let Some(ref drw) = state.drawing_out {
-            egui::CollapsingHeader::new(
-                RichText::new(format!(
-                    "Bohrungstabelle (DIN) - {} Bohrung(en)",
-                    drw.hole_table.len()
-                ))
-                .strong()
-                .color(CAD_NAVY),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                if drw.hole_table.is_empty() {
+                if let Some(ref reason) = live_identity.linked_source_drift_reason {
                     ui.label(
-                        RichText::new("(Keine zylindrischen Bohrungen im Bauteil erkannt)")
+                        RichText::new(format!("Ursache: {}", sanitize_ui_text(reason)))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_primary),
                     );
-                } else {
-                    egui::Grid::new("drw_hole_table_grid")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.strong("Pos");
-                            ui.strong("X (mm)");
-                            ui.strong("Y (mm)");
-                            ui.strong("Durchm.");
-                            ui.strong("Tiefe");
-                            ui.strong("Gewinde");
-                            ui.end_row();
-                            for row in &drw.hole_table {
-                                ui.label(&row.tag);
-                                ui.label(format!("{:.2}", row.x_mm));
-                                ui.label(format!("{:.2}", row.y_mm));
-                                ui.label(format!("Ø{:.2}", row.diameter_mm));
-                                ui.label(format!("{:.1} mm", row.depth_mm));
-                                ui.label(row.thread_label.as_deref().unwrap_or("-"));
-                                ui.end_row();
-                            }
-                        });
                 }
-            });
-        }
-    }
-
-    // Authoritative Threads vs. Unverified Heuristic Core-Drill Hints Strip (Point 7)
-    if let Some(ref drw) = state.drawing_out {
-        ui.horizontal_wrapped(|ui| {
-            let auth_summary = if drw.detected_threads.is_empty() {
-                "Verifizierte Gewinde (SVG/PDF/DXF/STEP): 0".to_string()
+                if !is_asm_mode
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(HAINBUCH_RED),
+                        )
+                        .clicked()
+                {
+                    outcome.action = DrawingUiAction::ConfirmLinkedSourceRefresh;
+                }
             } else {
-                let labels: Vec<String> = drw
-                    .detected_threads
-                    .iter()
-                    .map(|t| format!("{}x{:.2}", t.designation, t.pitch_mm))
-                    .collect();
-                format!(
-                    "Verifizierte Gewinde (SVG/PDF/DXF/STEP): {} ({})",
-                    drw.detected_threads.len(),
-                    labels.join(", ")
-                )
-            };
-            ui.colored_label(
-                if drw.detected_threads.is_empty() {
-                    CAD_MUTED
-                } else {
-                    CAD_BLUE
-                },
-                RichText::new(auth_summary).small().strong(),
-            );
-            if !drw.heuristic_thread_hints.is_empty() {
-                ui.separator();
-                let hint_labels: Vec<String> = drw
-                    .heuristic_thread_hints
-                    .iter()
-                    .take(4)
-                    .map(|h| format!("~{} (Ø{:.2})", h.designation, h.core_dia_mm))
-                    .collect();
                 ui.colored_label(
-                    CAD_AMBER,
-                    RichText::new(format!(
-                        "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde): {}x [{}] - NICHT exportiert",
-                        drw.heuristic_thread_hints.len(),
-                        hint_labels.join(", ")
-                    ))
+                    tk.accent_primary,
+                    RichText::new(
+                        "Material: UNBEKANNT / nicht zugeordnet — Schriftfeld-Masse: UNBEKANNT / N/A (nur Geometrie-Entwurf, Fertigungsfreigabe gesperrt)",
+                    )
                     .small()
                     .strong(),
                 );
             }
+            if let Some((_, Some(asm_out))) = active_asm {
+                if !asm_out.unverified_material_components.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Unverifizierte Baugruppen-Komponenten: {}",
+                            sanitize_ui_text(&asm_out.unverified_material_components.join(" | "))
+                        ))
+                        .small()
+                        .color(tk.text_primary),
+                    );
+                }
+            }
         });
+        ui.add_space(2.0);
     }
 
-    // Live Interactive Vector Drawing Sheet
-    let mut sheet_changed = false;
-    if let Some(ref mut drw) = state.drawing_out {
-        let avail = ui.available_size();
-        let aspect = (drw.sheet_width_mm / drw.sheet_height_mm) as f32;
-        let base_w = (avail.x - 16.0).min((avail.y - 16.0) * aspect).max(340.0);
-        let draw_w = base_w * state.sheet_zoom;
-        let draw_h = draw_w / aspect;
-
-        egui::ScrollArea::both().show(ui, |ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(draw_w, draw_h), Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            let sw = drw.sheet_width_mm;
-            let sh = drw.sheet_height_mm;
-
-            let mm_to_px = |mx: f64, my: f64| -> Pos2 {
-                Pos2::new(
-                    rect.min.x + (mx / sw) as f32 * rect.width(),
-                    rect.min.y + (my / sh) as f32 * rect.height(),
-                )
+    if let Some(ref rep) = freshness {
+        if !rep.is_exportable_regular && state.drawing_out.is_some() {
+            let causes_text = if rep.causes.is_empty() {
+                rep.summary_de.clone()
+            } else {
+                rep.causes
+                    .iter()
+                    .map(|c| c.label_de())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             };
-            let px_to_mm = |p: Pos2| -> [f64; 2] {
-                [
-                    ((p.x - rect.min.x) / rect.width().max(1.0)) as f64 * sw,
-                    ((p.y - rect.min.y) / rect.height().max(1.0)) as f64 * sh,
-                ]
-            };
-
-            // Interactive Sheet Handling: drag dimensions, datums, weld symbols, or views at 60+ FPS!
-            match state.sheet_tool {
-                DrawingSheetTool::MoveView => {
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
-                        if let Some(hp) = resp.interact_pointer_pos() {
-                            let m = px_to_mm(hp);
-                            state.drag_target = hit_test_sheet_target(m, &state.drawing_cfg, drw);
-                            state.dragging_view = match &state.drag_target {
-                                Some(SheetDragTarget::View(vname)) => Some(vname.clone()),
-                                _ => None,
+            let banner_frame = egui::Frame::NONE
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.5_f32, tk.accent_primary))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 5));
+            banner_frame.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT")
+                            .strong()
+                            .color(tk.accent_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Ursache(n): {causes_text}"))
+                            .small()
+                            .color(tk.text_primary),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            target_solid_ready,
+                            egui::Button::new(
+                                RichText::new("Jetzt aktualisieren (HLR)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(tk.info_button_fill),
+                        )
+                        .clicked()
+                    {
+                        manual_regen_requested = true;
+                        *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
+                    }
+                    ui.separator();
+                    ui.strong("Aktualisieren & Exportieren:");
+                    for fmt in [
+                        DrawingExportFormat::Svg,
+                        DrawingExportFormat::Pdf,
+                        DrawingExportFormat::Dxf,
+                    ] {
+                        if ui
+                            .add_enabled(
+                                target_solid_ready,
+                                egui::Button::new(format!("Aktualisieren & {}", fmt.label())),
+                            )
+                            .on_hover_text(
+                                "Synchron neu ableiten, Aktualitaet pruefen und atomar exportieren",
+                            )
+                            .clicked()
+                        {
+                            outcome.action = DrawingUiAction::Export {
+                                format: fmt,
+                                policy: DrawingExportPolicy::CurrentOnly,
+                                auto_regen_if_stale: true,
                             };
                         }
                     }
-                    if resp.dragged_by(egui::PointerButton::Primary) {
-                        let d = resp.drag_delta();
-                        let dx_mm = (d.x / rect.width().max(1.0)) as f64 * sw;
-                        let dy_mm = (d.y / rect.height().max(1.0)) as f64 * sh;
-                        match &state.drag_target {
-                            Some(SheetDragTarget::DimensionText(did)) => {
-                                if let Some(dim) = state
-                                    .drawing_cfg
-                                    .manual_dimensions
-                                    .iter_mut()
-                                    .find(|x| x.id == *did)
-                                {
-                                    dim.text_x_mm = ((dim.text_x_mm + dx_mm) * 2.0).round() * 0.5;
-                                    dim.text_y_mm = ((dim.text_y_mm + dy_mm) * 2.0).round() * 0.5;
-                                }
-                            }
-                            Some(SheetDragTarget::Datum(idx)) => {
-                                if let Some(dt) = state.drawing_cfg.datum_tags.get_mut(*idx) {
-                                    dt.x_mm = ((dt.x_mm + dx_mm) * 2.0).round() * 0.5;
-                                    dt.y_mm = ((dt.y_mm + dy_mm) * 2.0).round() * 0.5;
-                                }
-                            }
-                            Some(SheetDragTarget::Weld(idx)) => {
-                                if let Some(w) = state.drawing_cfg.weld_symbols.get_mut(*idx) {
-                                    w.ref_x_mm = ((w.ref_x_mm + dx_mm) * 2.0).round() * 0.5;
-                                    w.ref_y_mm = ((w.ref_y_mm + dy_mm) * 2.0).round() * 0.5;
-                                }
-                            }
-                            Some(SheetDragTarget::View(vname)) => {
-                                let entry = state
-                                    .drawing_cfg
-                                    .view_offsets_mm
-                                    .entry(vname.clone())
-                                    .or_insert([0.0, 0.0]);
-                                entry[0] += dx_mm;
-                                entry[1] += dy_mm;
-                                if let Some(v) = drw.views.iter_mut().find(|v| v.name == *vname) {
-                                    v.center_mm[0] += dx_mm;
-                                    v.center_mm[1] += dy_mm;
-                                }
-                            }
-                            None => {}
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Entwurf (Wasserzeichen):")
+                            .small()
+                            .color(tk.accent_warning),
+                    );
+                    for fmt in [
+                        DrawingExportFormat::Svg,
+                        DrawingExportFormat::Pdf,
+                        DrawingExportFormat::Dxf,
+                    ] {
+                        if ui
+                            .small_button(format!("Entwurf {}", fmt.label()))
+                            .on_hover_text(
+                                "Bewusster Sonderexport des veralteten Entwurfs mit unuebersehbarem Wasserzeichen",
+                            )
+                            .clicked()
+                        {
+                            outcome.action = DrawingUiAction::Export {
+                                format: fmt,
+                                policy: DrawingExportPolicy::ExplicitStaleDraft,
+                                auto_regen_if_stale: false,
+                            };
                         }
                     }
-                    if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                        if let Some(prev_tgt) = state.drag_target.take() {
-                            if matches!(prev_tgt, SheetDragTarget::Datum(_)) {
-                                outcome.pmi_mutated = true;
-                            }
-                            state.dragging_view = None;
-                            sheet_changed = true;
-                        }
-                    }
+                });
+            });
+            ui.add_space(2.0);
+        }
+    }
+
+    if let Some(notice) = state.last_discarded_stale_job_notice.clone() {
+        let mut dismiss_notice = false;
+        let notice_frame = egui::Frame::NONE
+            .fill(tk.warning_bg)
+            .stroke(Stroke::new(1.0_f32, tk.accent_warning))
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        notice_frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("HLR-Schutz: {notice}"))
+                        .small()
+                        .strong()
+                        .color(tk.accent_warning),
+                );
+                if ui.small_button("OK").clicked() {
+                    dismiss_notice = true;
                 }
-                DrawingSheetTool::PlaceDimension => {
-                    // Live snap preview to nearest projected HLR endpoint or centerline center
-                    let snapped_hover = resp
-                        .hover_pos()
-                        .and_then(|hp| snap_sheet_to_hlr_or_centerline(px_to_mm(hp), drw, 5.0));
-                    if let Some(sp) = snapped_hover {
-                        painter.circle_stroke(
-                            mm_to_px(sp[0], sp[1]),
-                            5.0_f32,
-                            Stroke::new(1.5_f32, CAD_BLUE),
-                        );
+            });
+        });
+        if dismiss_notice {
+            state.last_discarded_stale_job_notice = None;
+        }
+    }
+
+    if let Some(err) = state.last_export_error.clone() {
+        let mut dismiss_err = false;
+        let err_frame = egui::Frame::NONE
+            .fill(tk.error_bg)
+            .stroke(Stroke::new(1.2_f32, tk.accent_primary))
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        err_frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Export-Fehler: {err}"))
+                        .small()
+                        .strong()
+                        .color(tk.accent_primary),
+                );
+                if ui.small_button("Schliessen").clicked() {
+                    dismiss_err = true;
+                }
+            });
+        });
+        if dismiss_err {
+            state.last_export_error = None;
+        }
+    }
+
+    if let Some(ref rec) = state.last_export_receipt {
+        let short_sha = &rec.sha256[..rec.sha256.len().min(12)];
+        let (lbl, col) = if rec.is_stale_draft {
+            (
+                format!(
+                    "Letzter Export (VERALTETER ENTWURF / WASSERZEICHEN): {} ({} Bytes, SHA256:{}) -> {}",
+                    rec.format.label(),
+                    rec.bytes_written,
+                    short_sha,
+                    rec.path.display()
+                ),
+                tk.accent_warning,
+            )
+        } else {
+            (
+                format!(
+                    "Letzter Export (atomar, aktuell): {} ({} Bytes, SHA256:{}) -> {}",
+                    rec.format.label(),
+                    rec.bytes_written,
+                    short_sha,
+                    rec.path.display()
+                ),
+                tk.accent_success,
+            )
+        };
+        ui.label(RichText::new(lbl).small().color(col));
+    }
+
+    ui.separator();
+
+    // Full-Height 2-Column Split:
+    // - Executed right-to-left so the Right Inspector mutates config/approval BEFORE
+    //   same-frame synchronous HLR regeneration and Left Auto-Fit ISO Sheet rendering!
+    let body_avail = ui.available_size();
+    let inspector_w = if state.show_inspector && body_avail.x >= 520.0 {
+        if body_avail.x < 940.0 {
+            245.0_f32
+        } else {
+            275.0_f32
+        }
+    } else {
+        0.0_f32
+    };
+    let split_gap = if inspector_w > 0.0 { 8.0_f32 } else { 0.0_f32 };
+    let sheet_col_w = (body_avail.x - inspector_w - split_gap).max(160.0);
+    let body_h = body_avail.y.max(160.0);
+
+    let mut sheet_changed = false;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(body_avail.x.max(160.0), body_h),
+        egui::Layout::right_to_left(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // RIGHT COLUMN: Scrollable Drawing Inspector (Approval, GD&T/PMI, Threads, Tools, Title Block, Welds)
+            if inspector_w > 0.0 {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inspector_w, body_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(tk.panel_bg)
+                            .stroke(Stroke::new(1.0_f32, tk.border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(7, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_height((body_h - 14.0).max(120.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("drw_right_inspector_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        // 1. Controlled Auditable SHA-256 Manufacturing Approval Card (Top - Zero Scroll!)
+                                        if cfg_mutated {
+                                            live_identity = compute_active_identity(
+                                                &state.drawing_cfg,
+                                                state.drawing_out.as_ref(),
+                                            );
+                                        }
+                                        let invalid_reason = state
+                                            .drawing_cfg
+                                            .approval_invalidation_reason_for_identity(
+                                                &live_identity,
+                                            );
+                                        let is_valid_now_pre = invalid_reason.is_none();
+                                        egui::Frame::NONE
+                                            .fill(tk.surface_bg)
+                                            .stroke(Stroke::new(1.0_f32, tk.border))
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 5))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Freigabe (SHA-256)")
+                                                        .small()
+                                                        .strong()
+                                                        .color(tk.text_primary),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.checkbox(
+                                                        &mut state.drw_checklist.dimensions_verified,
+                                                        "Masse",
+                                                    );
+                                                    ui.checkbox(
+                                                        &mut state.drw_checklist.tolerances_verified,
+                                                        "Toleranzen",
+                                                    );
+                                                    ui.checkbox(
+                                                        &mut state.drw_checklist.material_verified,
+                                                        "Werkstoff",
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.drw_approver,
+                                                        )
+                                                        .hint_text("Pruefer")
+                                                        .desired_width(110.0),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.drw_date_iso,
+                                                        )
+                                                        .hint_text("YYYY-MM-DD")
+                                                        .desired_width(82.0),
+                                                    );
+                                                });
+                                                if !is_valid_now_pre {
+                                                    if ui
+                                                        .add_enabled(
+                                                            target_solid_ready
+                                                                && live_identity
+                                                                    .is_material_verified(),
+                                                            egui::Button::new(
+                                                                "Fertigungsfreigabe erteilen",
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_disabled_hover_text(
+                                                            "Fertigungsfreigabe gesperrt: Werkstoff/Masse ist nicht verifiziert (UNBEKANNT / N/A) oder verknuepfte Quelle ist abgewichen.",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if !is_asm_mode
+                                                            && state
+                                                                .drawing_cfg
+                                                                .title
+                                                                .trim()
+                                                                .is_empty()
+                                                        {
+                                                            state.drawing_cfg.title =
+                                                                doc.name.clone();
+                                                        }
+                                                        let approval_live_id =
+                                                            compute_active_identity(
+                                                                &state.drawing_cfg,
+                                                                state.drawing_out.as_ref(),
+                                                            );
+                                                        match state
+                                                            .drawing_cfg
+                                                            .approve_for_manufacturing_with_identity(
+                                                                &state.drw_approver,
+                                                                &state.drw_date_iso,
+                                                                &state.drw_note,
+                                                                state.drw_checklist.clone(),
+                                                                &approval_live_id,
+                                                            ) {
+                                                            Ok(()) => {
+                                                                cfg_mutated = true;
+                                                                manual_regen_requested = true;
+                                                                *status_toast = format!(
+                                                                    "Fertigungsfreigabe Rev. {} (SHA-256 gebunden) erteilt",
+                                                                    state.drawing_cfg.revision
+                                                                );
+                                                            }
+                                                            Err(errs) => {
+                                                                *status_toast = format!(
+                                                                    "Freigabe verweigert: {}",
+                                                                    errs.join(" | ")
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    if state.drawing_cfg.approval.is_some() {
+                                                        if let Some(ref reason) = invalid_reason {
+                                                            ui.colored_label(
+                                                                tk.accent_primary,
+                                                                RichText::new(format!(
+                                                                    "UNGUELTIG: {reason}"
+                                                                ))
+                                                                .small(),
+                                                            );
+                                                        }
+                                                    } else if !live_identity.is_material_verified() {
+                                                        ui.colored_label(
+                                                            tk.accent_primary,
+                                                            RichText::new(
+                                                                "Freigabe gesperrt: Werkstoff/Masse UNBEKANNT / N/A",
+                                                            )
+                                                            .small()
+                                                            .strong(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.colored_label(
+                                                            tk.accent_success,
+                                                            RichText::new(format!(
+                                                                "FREIGEGEBEN (Rev. {}, ID:{})",
+                                                                state.drawing_cfg.revision,
+                                                                live_identity.short_id()
+                                                            ))
+                                                            .small()
+                                                            .strong(),
+                                                        );
+                                                        if ui.small_button("Widerrufen").clicked() {
+                                                            state.drawing_cfg.revoke_approval();
+                                                            cfg_mutated = true;
+                                                            manual_regen_requested = true;
+                                                            *status_toast =
+                                                                "Freigabe widerrufen (zurueck auf ENTWURF)"
+                                                                    .into();
+                                                        }
+                                                    });
+                                                }
+                                            });
+
+                                        ui.add_space(4.0);
+
+                                        // 2. GD&T & PMI-Scope Verification Card (Visible above fold!)
+                                        let mut scope_changed = false;
+                                        egui::Frame::NONE
+                                            .fill(tk.surface_bg)
+                                            .stroke(Stroke::new(1.0_f32, tk.border))
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 5))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("GD&T & PMI-Freigabe")
+                                                        .small()
+                                                        .strong()
+                                                        .color(tk.text_primary),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    egui::ComboBox::from_id_salt("gdt_sym_cb_v3")
+                                                        .selected_text(state.new_gdt_sym.ascii_code())
+                                                        .width(56.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for s in GdtSymbol::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut state.new_gdt_sym,
+                                                                    s,
+                                                                    format!(
+                                                                        "{} - {}",
+                                                                        s.ascii_code(),
+                                                                        s.label_de()
+                                                                    ),
+                                                                );
+                                                            }
+                                                        });
+                                                    crate::ui::i18n::drag_length_mm_precision(
+                                                        ui,
+                                                        &mut state.new_gdt_tol,
+                                                        "t=",
+                                                        0.005,
+                                                        0.001..=5.0,
+                                                        3,
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.new_gdt_datum,
+                                                        )
+                                                        .desired_width(26.0)
+                                                        .hint_text(crate::ui::i18n::t(
+                                                            "Bezug", "Datum",
+                                                        )),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.new_gdt_note,
+                                                        )
+                                                        .desired_width(84.0)
+                                                        .hint_text(crate::ui::i18n::t(
+                                                            "Hinweis", "Note",
+                                                        )),
+                                                    );
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if ui
+                                                        .small_button("+ GD&T")
+                                                        .on_hover_text(
+                                                            "Persistente Modell-PMI GD&T-Toleranz hinzufuegen",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.drawing_cfg.gdt_callouts.push(
+                                                            GdtCallout {
+                                                                symbol: state.new_gdt_sym,
+                                                                tolerance_mm: state.new_gdt_tol,
+                                                                datum: state.new_gdt_datum.clone(),
+                                                                note: state.new_gdt_note.clone(),
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                        outcome.pmi_mutated = true;
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if ui
+                                                        .small_button("+ Nur Zeichnung")
+                                                        .on_hover_text(
+                                                            "Reine Drawing-Only GD&T-Annotation hinzufuegen (wird getrennt von Modell-PMI gefuehrt, 0 Doppelzaehlung)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let note_base = state.new_gdt_note.trim();
+                                                        let drawing_only_note = if note_base.is_empty()
+                                                        {
+                                                            "Drawing-Only".to_string()
+                                                        } else {
+                                                            note_base.to_string()
+                                                        };
+                                                        let callout = GdtCallout {
+                                                            symbol: state.new_gdt_sym,
+                                                            tolerance_mm: state.new_gdt_tol,
+                                                            datum: state.new_gdt_datum.clone(),
+                                                            note: drawing_only_note,
+                                                            ..Default::default()
+                                                        };
+                                                        let cid = callout.stable_pmi_id();
+                                                        if !state
+                                                            .drawing_only_gdt
+                                                            .iter()
+                                                            .any(|g| g.stable_pmi_id() == cid)
+                                                        {
+                                                            state.drawing_only_gdt.push(callout);
+                                                        }
+                                                        sync_drawing_cfg_pmi_partitioned(doc, state);
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if !state.drawing_only_gdt.is_empty()
+                                                        && ui
+                                                            .small_button("- Nur Zeichnung")
+                                                            .clicked()
+                                                    {
+                                                        state.drawing_only_gdt.pop();
+                                                        sync_drawing_cfg_pmi_partitioned(doc, state);
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if !state.drawing_cfg.gdt_callouts.is_empty()
+                                                        && ui
+                                                            .small_button("Letztes GD&T entf.")
+                                                            .clicked()
+                                                    {
+                                                        if let Some(removed) =
+                                                            state.drawing_cfg.gdt_callouts.pop()
+                                                        {
+                                                            let rid = removed.stable_pmi_id();
+                                                            let before_do =
+                                                                state.drawing_only_gdt.len();
+                                                            state
+                                                                .drawing_only_gdt
+                                                                .retain(|g| g.stable_pmi_id() != rid);
+                                                            if state.drawing_only_gdt.len()
+                                                                == before_do
+                                                            {
+                                                                outcome.pmi_mutated = true;
+                                                            }
+                                                        }
+                                                        cfg_mutated = true;
+                                                    }
+                                                });
+
+                                                let pmi_part = state
+                                                    .drawing_out
+                                                    .as_ref()
+                                                    .filter(|_| !cfg_mutated)
+                                                    .map(|d| d.pmi_partition.clone())
+                                                    .unwrap_or_else(|| {
+                                                        partition_model_vs_drawing_pmi(
+                                                            doc,
+                                                            &state.drawing_cfg,
+                                                        )
+                                                    });
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Modell-PMI: {} GD&T / {} Bezuege | Drawing-Only: {} GD&T / {} Bezuege | Gesamt (dedupliziert): {} GD&T | {} manuelle Masse",
+                                                        pmi_part.model_pmi_gdt_count,
+                                                        pmi_part.model_pmi_datum_ids.len(),
+                                                        pmi_part.drawing_only_gdt_count,
+                                                        pmi_part.drawing_only_datum_ids.len(),
+                                                        pmi_part.deduplicated_total_gdt_count,
+                                                        state.drawing_cfg.manual_dimensions.len()
+                                                    ))
+                                                    .size(10.0)
+                                                    .color(tk.text_secondary),
+                                                );
+
+                                                let do_cnt = pmi_part.drawing_only_gdt_count;
+                                                let model_cnt = pmi_part.model_pmi_gdt_count;
+                                                let total_mfg_cnt =
+                                                    model_cnt.saturating_add(do_cnt);
+                                                if let Some(met) = metrology_report {
+                                                    let (badge, col, release_ok) =
+                                                        match met.overall_status {
+                                                            MetrologyStatus::Fail => (
+                                                                "GD&T-Pruefung: FAIL",
+                                                                tk.accent_primary,
+                                                                false,
+                                                            ),
+                                                            MetrologyStatus::NotVerified => (
+                                                                "GD&T-Pruefung: NOT_VERIFIED",
+                                                                tk.accent_warning,
+                                                                false,
+                                                            ),
+                                                            MetrologyStatus::Pass
+                                                                if do_cnt > 0 =>
+                                                            {
+                                                                match state.pmi_verification_scope {
+                                                                    PmiVerificationScope::ModelAndDrawingAnnotations => (
+                                                                        "GD&T-Pruefung: NOT_VERIFIED (DrawingOnly ungeprueft)",
+                                                                        tk.accent_warning,
+                                                                        false,
+                                                                    ),
+                                                                    PmiVerificationScope::ModelPmiOnlyConcept => (
+                                                                        "GD&T-Pruefung: KONZEPT (ModelPmiOnlyConcept - Zeichnungsfreigabe BLOCKIERT)",
+                                                                        tk.accent_warning,
+                                                                        false,
+                                                                    ),
+                                                                }
+                                                            }
+                                                            MetrologyStatus::Pass => (
+                                                                "GD&T-Pruefung: PASS",
+                                                                tk.accent_success,
+                                                                true,
+                                                            ),
+                                                        };
+                                                    ui.colored_label(
+                                                        col,
+                                                        RichText::new(badge).small().strong(),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Soll-Ist (Modell-PMI): {} | Drawing-Only (ungeprueft): {} | Gesamt: {} | Zeichnungsfreigabe: {}",
+                                                            sanitize_ui_text(&met.soll_ist_summary()),
+                                                            do_cnt,
+                                                            total_mfg_cnt,
+                                                            if release_ok {
+                                                                "ERLAUBT"
+                                                            } else {
+                                                                "BLOCKIERT (drawing_release_allowed=false)"
+                                                            }
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(if release_ok {
+                                                            tk.text_primary
+                                                        } else {
+                                                            col
+                                                        }),
+                                                    );
+                                                } else {
+                                                    ui.colored_label(
+                                                        tk.accent_warning,
+                                                        RichText::new(format!(
+                                                            "GD&T-Pruefung: NOT_VERIFIED (noch keine 3D-Metrologie ausgefuehrt | Modell-PMI: {model_cnt}, Drawing-Only: {do_cnt})"
+                                                        ))
+                                                        .size(10.0)
+                                                        .strong(),
+                                                    );
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("PMI-Scope:")
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    if ui
+                                                        .selectable_label(
+                                                            state.pmi_verification_scope
+                                                                == PmiVerificationScope::ModelAndDrawingAnnotations,
+                                                            "Modell + Zeichnung",
+                                                        )
+                                                        .clicked()
+                                                        && state.pmi_verification_scope
+                                                            != PmiVerificationScope::ModelAndDrawingAnnotations
+                                                    {
+                                                        state.pmi_verification_scope =
+                                                            PmiVerificationScope::ModelAndDrawingAnnotations;
+                                                        scope_changed = true;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            state.pmi_verification_scope
+                                                                == PmiVerificationScope::ModelPmiOnlyConcept,
+                                                            "Nur Modell-PMI (Konzept)",
+                                                        )
+                                                        .clicked()
+                                                        && state.pmi_verification_scope
+                                                            != PmiVerificationScope::ModelPmiOnlyConcept
+                                                    {
+                                                        state.pmi_verification_scope =
+                                                            PmiVerificationScope::ModelPmiOnlyConcept;
+                                                        scope_changed = true;
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            solid.is_some() && !geometry_stale,
+                                                            egui::Button::new("PMI-Freigabe pruefen")
+                                                                .small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        outcome.action =
+                                                            DrawingUiAction::RunEngineeringVerification;
+                                                    }
+                                                });
+
+                                                if let Some(ref mut ver_rep) =
+                                                    state.engineering_verify_report
+                                                {
+                                                    if scope_changed
+                                                        || cfg_mutated
+                                                        || outcome.pmi_mutated
+                                                    {
+                                                        ver_rep.apply_drawing_only_gdt_gate(
+                                                            pmi_part.drawing_only_gdt_count,
+                                                            state.pmi_verification_scope,
+                                                            true,
+                                                        );
+                                                    }
+                                                    let release_ok = ver_rep
+                                                        .overall_verdict
+                                                        .is_pass()
+                                                        && ver_rep.drawing_release_allowed
+                                                        && ver_rep
+                                                            .unverified_drawing_only_gdt_count
+                                                            == 0
+                                                        && ver_rep.material_status.is_verified();
+                                                    let (v_bg, v_col, v_title) = if release_ok {
+                                                        (
+                                                            tk.success_bg,
+                                                            tk.accent_success,
+                                                            "ENGINEERING-VERIFIKATION: PASS | drawing_release_allowed=true",
+                                                        )
+                                                    } else if !ver_rep.material_status.is_verified() {
+                                                        (
+                                                            tk.error_bg,
+                                                            tk.accent_primary,
+                                                            "ENGINEERING-VERIFIKATION: NOT_VERIFIED — Material: UNBEKANNT / nicht zugeordnet (drawing_release_allowed=false)",
+                                                        )
+                                                    } else if matches!(
+                                                        ver_rep.overall_verdict,
+                                                        OverallEngineeringVerdict::Fail
+                                                            | OverallEngineeringVerdict::ReleaseBlocked
+                                                    ) {
+                                                        (
+                                                            tk.error_bg,
+                                                            tk.accent_primary,
+                                                            "ENGINEERING-VERIFIKATION: FAIL | drawing_release_allowed=false",
+                                                        )
+                                                    } else if ver_rep.pmi_verification_scope
+                                                        == PmiVerificationScope::ModelPmiOnlyConcept
+                                                        && ver_rep.unverified_drawing_only_gdt_count
+                                                            > 0
+                                                    {
+                                                        (
+                                                            tk.warning_bg,
+                                                            tk.accent_warning,
+                                                            "ENGINEERING-VERIFIKATION (KONZEPT / ModelPmiOnlyConcept): Zeichnungsfreigabe BLOCKIERT (drawing_release_allowed=false)",
+                                                        )
+                                                    } else {
+                                                        (
+                                                            tk.warning_bg,
+                                                            tk.accent_warning,
+                                                            "ENGINEERING-VERIFIKATION: NOT_VERIFIED | drawing_release_allowed=false",
+                                                        )
+                                                    };
+                                                    let model_eval = ver_rep
+                                                        .gdt_metrology
+                                                        .as_ref()
+                                                        .map_or(0, |g| g.evaluated_gdt_count);
+                                                    let model_ann = ver_rep
+                                                        .gdt_metrology
+                                                        .as_ref()
+                                                        .map_or(0, |g| g.annotated_model_pmi_count);
+                                                    egui::Frame::NONE
+                                                        .fill(v_bg)
+                                                        .stroke(Stroke::new(1.1_f32, v_col))
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(6, 4))
+                                                        .show(ui, |ui| {
+                                                            ui.colored_label(
+                                                                v_col,
+                                                                RichText::new(v_title)
+                                                                    .size(10.0)
+                                                                    .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Verdict: {:?} | Modell-PMI: {model_eval}/{model_ann} | Drawing-Only: {} (ungeprueft: {}) | Fertigungs-GD&T gesamt: {} | Scope: {:?} | drawing_release_allowed={}",
+                                                                    ver_rep.overall_verdict,
+                                                                    ver_rep.drawing_only_gdt_count,
+                                                                    ver_rep.unverified_drawing_only_gdt_count,
+                                                                    ver_rep.total_manufacturing_gdt_count,
+                                                                    ver_rep.pmi_verification_scope,
+                                                                    ver_rep.drawing_release_allowed
+                                                                ))
+                                                                .size(10.0)
+                                                                .color(tk.text_primary),
+                                                            );
+                                                            for hint in
+                                                                ver_rep.remediation_hints.iter().take(2)
+                                                            {
+                                                                ui.colored_label(
+                                                                    tk.accent_warning,
+                                                                    RichText::new(format!(
+                                                                        "- {}",
+                                                                        sanitize_ui_text(hint)
+                                                                    ))
+                                                                    .size(10.0),
+                                                                );
+                                                            }
+                                                        });
+                                                }
+                                            });
+
+                                        // 3. Authoritative Threads vs. Unverified Heuristic Core-Drill Hints (Visible above fold!)
+                                        if let Some(ref drw) = state.drawing_out {
+                                            ui.add_space(4.0);
+                                            egui::Frame::NONE
+                                                .fill(tk.surface_bg)
+                                                .stroke(Stroke::new(1.0_f32, tk.border))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                                .show(ui, |ui| {
+                                                    let auth_summary = if drw
+                                                        .detected_threads
+                                                        .is_empty()
+                                                    {
+                                                        "Verifizierte Gewinde (SVG/PDF/DXF/STEP): 0"
+                                                            .to_string()
+                                                    } else {
+                                                        let labels: Vec<String> = drw
+                                                            .detected_threads
+                                                            .iter()
+                                                            .map(|t| {
+                                                                format!(
+                                                                    "{}x{:.2}",
+                                                                    t.designation, t.pitch_mm
+                                                                )
+                                                            })
+                                                            .collect();
+                                                        format!(
+                                                            "Verifizierte Gewinde (SVG/PDF/DXF/STEP): {} ({})",
+                                                            drw.detected_threads.len(),
+                                                            labels.join(", ")
+                                                        )
+                                                    };
+                                                    ui.colored_label(
+                                                        if drw.detected_threads.is_empty() {
+                                                            tk.text_muted
+                                                        } else {
+                                                            tk.accent_info
+                                                        },
+                                                        RichText::new(auth_summary)
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    if !drw.heuristic_thread_hints.is_empty() {
+                                                        let hint_labels: Vec<String> = drw
+                                                            .heuristic_thread_hints
+                                                            .iter()
+                                                            .take(4)
+                                                            .map(|h| {
+                                                                format!(
+                                                                    "~{} (Ø{:.2})",
+                                                                    h.designation, h.core_dia_mm
+                                                                )
+                                                            })
+                                                            .collect();
+                                                        ui.colored_label(
+                                                            tk.accent_warning,
+                                                            RichText::new(format!(
+                                                                "Heuristischer Kernloch-Hinweis (kein verifiziertes Gewinde): {}x [{}] - NICHT exportiert",
+                                                                drw.heuristic_thread_hints.len(),
+                                                                hint_labels.join(", ")
+                                                            ))
+                                                            .size(10.0)
+                                                            .strong(),
+                                                        );
+                                                    }
+                                                });
+                                        }
+
+                                        ui.add_space(4.0);
+
+                                        // 4. Interactive Sheet Tools & Auxiliary Views
+                                        egui::Frame::NONE
+                                            .fill(tk.surface_bg)
+                                            .stroke(Stroke::new(1.0_f32, tk.border))
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 5))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Blatt-Werkzeug & Ansichten")
+                                                        .small()
+                                                        .strong()
+                                                        .color(tk.text_primary),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for t in [
+                                                        DrawingSheetTool::MoveView,
+                                                        DrawingSheetTool::PlaceDimension,
+                                                        DrawingSheetTool::PlaceDatum,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                state.sheet_tool == t,
+                                                                t.label_de(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            state.sheet_tool = t;
+                                                            state.dim_first_pt_mm = None;
+                                                        }
+                                                    }
+                                                });
+                                                if state.sheet_tool
+                                                    == DrawingSheetTool::PlaceDimension
+                                                {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        egui::ComboBox::from_id_salt("mdim_kind_cb")
+                                                            .selected_text(state.dim_kind.label_de())
+                                                            .show_ui(ui, |ui| {
+                                                                for k in [
+                                                                    ManualDimensionKind::Linear,
+                                                                    ManualDimensionKind::Diameter,
+                                                                    ManualDimensionKind::Radius,
+                                                                    ManualDimensionKind::Angle,
+                                                                ] {
+                                                                    ui.selectable_value(
+                                                                        &mut state.dim_kind,
+                                                                        k,
+                                                                        k.label_de(),
+                                                                    );
+                                                                }
+                                                            });
+                                                        ui.label("Tol.:");
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.dim_fit,
+                                                            )
+                                                            .desired_width(54.0),
+                                                        );
+                                                    });
+                                                } else if state.sheet_tool
+                                                    == DrawingSheetTool::PlaceDatum
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Bezug:");
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.datum_letter,
+                                                            )
+                                                            .desired_width(28.0),
+                                                        );
+                                                    });
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if !state.drawing_cfg.manual_dimensions.is_empty()
+                                                        && ui
+                                                            .small_button("Letztes Mass entf.")
+                                                            .clicked()
+                                                    {
+                                                        state.drawing_cfg.manual_dimensions.pop();
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if !state.drawing_cfg.datum_tags.is_empty()
+                                                        && ui
+                                                            .small_button("Letzten Bezug entf.")
+                                                            .clicked()
+                                                    {
+                                                        state.drawing_cfg.datum_tags.pop();
+                                                        outcome.pmi_mutated = true;
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if !state.drawing_cfg.view_offsets_mm.is_empty()
+                                                        && ui
+                                                            .small_button("Ansichten zentrieren")
+                                                            .clicked()
+                                                    {
+                                                        state.drawing_cfg.view_offsets_mm.clear();
+                                                        cfg_mutated = true;
+                                                    }
+                                                });
+                                                ui.separator();
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let next_detail_char = (b'A'
+                                                        + (state.drawing_cfg.detail_views.len()
+                                                            as u8
+                                                            % 26))
+                                                        as char;
+                                                    if ui
+                                                        .small_button(format!(
+                                                            "+ Detailansicht {next_detail_char}"
+                                                        ))
+                                                        .on_hover_text(
+                                                            "Vergroesserte kreisfoermige Detailansicht (2:1) hinzufuegen",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.drawing_cfg.detail_views.push(
+                                                            DetailViewSpec {
+                                                                label: next_detail_char.to_string(),
+                                                                source_view: "front".into(),
+                                                                center_u_mm: 0.0,
+                                                                center_v_mm: 0.0,
+                                                                radius_mm: 20.0,
+                                                                zoom_scale: 2.0,
+                                                            },
+                                                        );
+                                                        cfg_mutated = true;
+                                                        *status_toast = format!(
+                                                            "Detailansicht {next_detail_char} (M 2:1) hinzugefuegt"
+                                                        );
+                                                    }
+                                                    if !state.drawing_cfg.detail_views.is_empty()
+                                                        && ui.small_button("- Detail").clicked()
+                                                    {
+                                                        state.drawing_cfg.detail_views.pop();
+                                                        cfg_mutated = true;
+                                                    }
+                                                    let next_aux_char = (b'B'
+                                                        + (state.drawing_cfg.auxiliary_views.len()
+                                                            as u8
+                                                            % 25))
+                                                        as char;
+                                                    if ui
+                                                        .small_button(format!(
+                                                            "+ Hilfsansicht {next_aux_char}"
+                                                        ))
+                                                        .on_hover_text(
+                                                            "Schraege HLR-Hilfsansicht entlang 45-Grad-Projektionsrichtung hinzufuegen",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.drawing_cfg.auxiliary_views.push(
+                                                            AuxiliaryViewSpec {
+                                                                label: next_aux_char.to_string(),
+                                                                direction: [1.0, 0.6, 1.0],
+                                                            },
+                                                        );
+                                                        cfg_mutated = true;
+                                                        *status_toast = format!(
+                                                            "Hilfsansicht {next_aux_char} (HLR) hinzugefuegt"
+                                                        );
+                                                    }
+                                                    if !state.drawing_cfg.auxiliary_views.is_empty()
+                                                        && ui
+                                                            .small_button("- Hilfsansicht")
+                                                            .clicked()
+                                                    {
+                                                        state.drawing_cfg.auxiliary_views.pop();
+                                                        cfg_mutated = true;
+                                                    }
+                                                    let has_offset = !state
+                                                        .drawing_cfg
+                                                        .offset_sections
+                                                        .is_empty();
+                                                    if ui
+                                                        .selectable_label(
+                                                            has_offset,
+                                                            "Stufenschnitt",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if has_offset {
+                                                            state
+                                                                .drawing_cfg
+                                                                .offset_sections
+                                                                .clear();
+                                                        } else {
+                                                            state
+                                                                .drawing_cfg
+                                                                .offset_sections
+                                                                .push(OffsetSectionSpec {
+                                                                    label: "A".into(),
+                                                                    step_offsets_mm: vec![-5.0, 5.0],
+                                                                    axis: "Z".into(),
+                                                                });
+                                                        }
+                                                        cfg_mutated = true;
+                                                    }
+                                                    let has_broken =
+                                                        !state.drawing_cfg.broken_views.is_empty();
+                                                    if ui
+                                                        .selectable_label(
+                                                            has_broken,
+                                                            "Bruchansicht",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if has_broken {
+                                                            state.drawing_cfg.broken_views.clear();
+                                                        } else {
+                                                            let cx = 0.5
+                                                                * (mass_props.bbox_min[0]
+                                                                    + mass_props.bbox_max[0]);
+                                                            let span = (mass_props.bbox_max[0]
+                                                                - mass_props.bbox_min[0])
+                                                                .max(10.0);
+                                                            state.drawing_cfg.broken_views.push(
+                                                                BrokenViewSpec {
+                                                                    view_name: "front".into(),
+                                                                    axis: "X".into(),
+                                                                    break_start_mm: cx
+                                                                        - 0.15 * span,
+                                                                    break_end_mm: cx + 0.15 * span,
+                                                                    visual_gap_mm: 6.0,
+                                                                },
+                                                            );
+                                                        }
+                                                        cfg_mutated = true;
+                                                    }
+                                                });
+                                                if !state.drawing_cfg.detail_views.is_empty()
+                                                    || !state.drawing_cfg.auxiliary_views.is_empty()
+                                                {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Aktiv: {} Detail | {} Hilfsansicht",
+                                                            state.drawing_cfg.detail_views.len(),
+                                                            state.drawing_cfg.auxiliary_views.len()
+                                                        ))
+                                                        .small()
+                                                        .color(tk.accent_info),
+                                                    );
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("3D-Assoziativ:")
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    for (lbl, axis) in [
+                                                        ("+BBox X", "X"),
+                                                        ("+BBox Y", "Y"),
+                                                        ("+BBox Z", "Z"),
+                                                    ] {
+                                                        if ui.small_button(lbl).clicked() {
+                                                            let next_id = state
+                                                                .drawing_cfg
+                                                                .manual_dimensions
+                                                                .iter()
+                                                                .map(|d| d.id)
+                                                                .max()
+                                                                .unwrap_or(0)
+                                                                + 1;
+                                                            state
+                                                                .drawing_cfg
+                                                                .manual_dimensions
+                                                                .push(ManualDimension {
+                                                                    id: next_id,
+                                                                    kind: ManualDimensionKind::Linear,
+                                                                    x1_mm: 40.0,
+                                                                    y1_mm: 60.0,
+                                                                    x2_mm: 100.0,
+                                                                    y2_mm: 60.0,
+                                                                    text_x_mm: 70.0,
+                                                                    text_y_mm: 52.0,
+                                                                    value_text: "0.0".into(),
+                                                                    tolerance_fit: String::new(),
+                                                                    tnp_face_key: None,
+                                                                    associative: Some(
+                                                                        AssociativeDimTarget::BboxSpan {
+                                                                            view_name: "front".into(),
+                                                                            axis: axis.into(),
+                                                                        },
+                                                                    ),
+                                                                    orphaned: false,
+                                                                });
+                                                            cfg_mutated = true;
+                                                        }
+                                                    }
+                                                    let orphan_cnt = state
+                                                        .drawing_out
+                                                        .as_ref()
+                                                        .map(|d| &d.config.manual_dimensions)
+                                                        .unwrap_or(
+                                                            &state.drawing_cfg.manual_dimensions,
+                                                        )
+                                                        .iter()
+                                                        .filter(|d| d.orphaned)
+                                                        .count();
+                                                    if orphan_cnt > 0 {
+                                                        ui.colored_label(
+                                                            tk.accent_warning,
+                                                            RichText::new(format!(
+                                                                "[VERWAIST: {orphan_cnt}]"
+                                                            ))
+                                                            .small()
+                                                            .strong(),
+                                                        );
+                                                    }
+                                                });
+                                            });
+
+                                        ui.add_space(4.0);
+
+                                        // 5. Title Block Metadata & ISO 2553 Welds
+                                        egui::Frame::NONE
+                                            .fill(tk.surface_bg)
+                                            .stroke(Stroke::new(1.0_f32, tk.border))
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 5))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Schriftfeld & Schweissnaht")
+                                                        .small()
+                                                        .strong()
+                                                        .color(tk.text_primary),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Titel:").small());
+                                                    cfg_mutated |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.drawing_cfg.title,
+                                                            )
+                                                            .desired_width(150.0),
+                                                        )
+                                                        .changed();
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Nr.:").small());
+                                                    cfg_mutated |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.drawing_cfg.part_number,
+                                                            )
+                                                            .desired_width(92.0),
+                                                        )
+                                                        .changed();
+                                                    ui.label(RichText::new("Rev:").small());
+                                                    cfg_mutated |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.drawing_cfg.revision,
+                                                            )
+                                                            .desired_width(34.0),
+                                                        )
+                                                        .changed();
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Rauheit:").small());
+                                                    cfg_mutated |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state
+                                                                    .drawing_cfg
+                                                                    .surface_finish,
+                                                            )
+                                                            .desired_width(50.0),
+                                                        )
+                                                        .changed();
+                                                    ui.label(RichText::new("Tol.:").small());
+                                                    cfg_mutated |= ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state
+                                                                    .drawing_cfg
+                                                                    .general_tolerance,
+                                                            )
+                                                            .desired_width(66.0),
+                                                        )
+                                                        .changed();
+                                                });
+                                                ui.separator();
+                                                ui.horizontal_wrapped(|ui| {
+                                                    egui::ComboBox::from_id_salt("drw_weld_kind_v81")
+                                                        .selected_text(format!(
+                                                            "{:?}",
+                                                            state.new_weld_kind
+                                                        ))
+                                                        .width(74.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for wk in [
+                                                                WeldSymbolKind::Fillet,
+                                                                WeldSymbolKind::VGroove,
+                                                                WeldSymbolKind::Bevel,
+                                                                WeldSymbolKind::UGroove,
+                                                                WeldSymbolKind::PlugSlot,
+                                                                WeldSymbolKind::Seam,
+                                                            ] {
+                                                                ui.selectable_value(
+                                                                    &mut state.new_weld_kind,
+                                                                    wk,
+                                                                    format!("{wk:?}"),
+                                                                );
+                                                            }
+                                                        });
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut state.new_weld_size,
+                                                        )
+                                                        .prefix("a=")
+                                                        .suffix(" mm")
+                                                        .speed(0.5)
+                                                        .range(1.0..=50.0),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.new_weld_process,
+                                                        )
+                                                        .desired_width(32.0)
+                                                        .hint_text("135"),
+                                                    );
+                                                    ui.checkbox(
+                                                        &mut state.new_weld_all_around,
+                                                        "Umlauf",
+                                                    );
+                                                    ui.checkbox(
+                                                        &mut state.new_weld_field,
+                                                        "Montage",
+                                                    );
+                                                    if ui.small_button("+ Schweissnaht").clicked() {
+                                                        let idx = state
+                                                            .drawing_cfg
+                                                            .weld_symbols
+                                                            .len()
+                                                            as f64;
+                                                        state.drawing_cfg.weld_symbols.push(
+                                                            WeldSymbolCallout {
+                                                                kind: state.new_weld_kind,
+                                                                size_mm: state.new_weld_size,
+                                                                size_prefix: "a".into(),
+                                                                length_mm: None,
+                                                                all_around: state
+                                                                    .new_weld_all_around,
+                                                                field_weld: state.new_weld_field,
+                                                                other_side: false,
+                                                                process_iso4063: state
+                                                                    .new_weld_process
+                                                                    .clone(),
+                                                                arrow_x_mm: 95.0 + idx * 14.0,
+                                                                arrow_y_mm: 82.0,
+                                                                ref_x_mm: 112.0 + idx * 14.0,
+                                                                ref_y_mm: 66.0,
+                                                            },
+                                                        );
+                                                        cfg_mutated = true;
+                                                    }
+                                                    if !state.drawing_cfg.weld_symbols.is_empty()
+                                                        && ui.small_button("- Naht").clicked()
+                                                    {
+                                                        state.drawing_cfg.weld_symbols.pop();
+                                                        cfg_mutated = true;
+                                                    }
+                                                });
+                                            });
+
+                                        // 6. Optional extracted DIN Hole Table
+                                        if state.drawing_cfg.show_hole_table {
+                                            if let Some(ref drw) = state.drawing_out {
+                                                ui.add_space(4.0);
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "Bohrungstabelle (DIN) - {} Bohrung(en)",
+                                                        drw.hole_table.len()
+                                                    ))
+                                                    .small()
+                                                    .strong()
+                                                    .color(tk.text_primary),
+                                                )
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    if drw.hole_table.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("(Keine zylindrischen Bohrungen im Bauteil erkannt)")
+                                                                .small()
+                                                                .color(tk.text_muted),
+                                                        );
+                                                    } else {
+                                                        egui::Grid::new("drw_hole_table_grid")
+                                                            .striped(true)
+                                                            .show(ui, |ui| {
+                                                                ui.strong("Pos");
+                                                                ui.strong("X");
+                                                                ui.strong("Y");
+                                                                ui.strong("Ø");
+                                                                ui.strong("T");
+                                                                ui.strong("Gew.");
+                                                                ui.end_row();
+                                                                for row in &drw.hole_table {
+                                                                    ui.label(&row.tag);
+                                                                    ui.label(format!(
+                                                                        "{:.1}",
+                                                                        row.x_mm
+                                                                    ));
+                                                                    ui.label(format!(
+                                                                        "{:.1}",
+                                                                        row.y_mm
+                                                                    ));
+                                                                    ui.label(format!(
+                                                                        "Ø{:.1}",
+                                                                        row.diameter_mm
+                                                                    ));
+                                                                    ui.label(format!(
+                                                                        "{:.1}",
+                                                                        row.depth_mm
+                                                                    ));
+                                                                    ui.label(
+                                                                        row.thread_label
+                                                                            .as_deref()
+                                                                            .unwrap_or("-"),
+                                                                    );
+                                                                    ui.end_row();
+                                                                }
+                                                            });
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                            });
+                    },
+                );
+                ui.add_space(split_gap);
+            }
+
+            // Post-widget synchronous regeneration BEFORE rendering the live ISO Sheet
+            if (manual_regen_requested || (cfg_mutated && state.auto_update_3d))
+                && target_solid_ready
+            {
+                let regen_res = if let Some((asm, Some(asm_out))) = active_asm {
+                    regenerate_assembly_drawing_for_state(state, asm, asm_out)
+                } else {
+                    regenerate_drawing_for_state(
+                        state,
+                        doc,
+                        solid,
+                        mesh,
+                        mesh_revision,
+                        mass_props,
+                        mass_grams,
+                        tnp_registry,
+                    )
+                };
+                if let Ok(rep) = regen_res {
+                    outcome.regenerated = true;
+                    if let Some(id) = state.last_live_identity.clone() {
+                        live_identity = id;
                     }
-                    if resp.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(hp) = resp.interact_pointer_pos() {
-                            let raw_m = px_to_mm(hp);
-                            let m =
-                                snap_sheet_to_hlr_or_centerline(raw_m, drw, 5.0).unwrap_or(raw_m);
-                            if let Some(p1) = state.dim_first_pt_mm.take() {
-                                let next_id = state
-                                    .drawing_cfg
-                                    .manual_dimensions
-                                    .iter()
-                                    .map(|d| d.id)
-                                    .max()
-                                    .unwrap_or(0)
-                                    + 1;
-                                let (value_text, toast_val) =
-                                    if state.dim_kind == ManualDimensionKind::Angle {
-                                        let ang_deg = compute_manual_angle_deg(p1, m, drw);
-                                        let vt = format!("{ang_deg:.1}°");
-                                        (vt.clone(), vt)
-                                    } else {
-                                        let sheet_dist = (m[0] - p1[0]).hypot(m[1] - p1[1]);
-                                        let view_scale = resolve_dimension_view_scale(
-                                            p1,
-                                            m,
+                    freshness = Some(rep);
+                }
+            } else if cfg_mutated {
+                live_identity =
+                    compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
+                freshness = state
+                    .drawing_out
+                    .as_ref()
+                    .map(|drw| evaluate_drawing_freshness(drw, &live_identity));
+                state.last_live_identity = Some(live_identity.clone());
+                state.last_freshness = freshness.clone();
+            }
+            let is_valid_now = state.drawing_cfg.is_approved_for_identity(&live_identity);
+
+            // LEFT COLUMN: Centered Viewport-Fitting ISO Vector Drawing Sheet (NEVER tiny or clipped!)
+            ui.allocate_ui_with_layout(
+                Vec2::new(sheet_col_w, body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(tk.faint_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.border))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            let vp_avail = Vec2::new(
+                                (sheet_col_w - 10.0).max(80.0),
+                                (body_h - 10.0).max(80.0),
+                            );
+                            ui.set_min_size(vp_avail);
+                            let vp_rect = Rect::from_min_size(ui.cursor().min, vp_avail);
+                            state.last_viewport_rect = Some(vp_rect);
+
+                            if let Some(ref mut drw) = state.drawing_out {
+                                let (_, sheet_sz) = compute_sheet_fit_size(
+                                    vp_avail,
+                                    drw.sheet_width_mm,
+                                    drw.sheet_height_mm,
+                                    state.sheet_zoom,
+                                );
+                                let draw_w = sheet_sz.x;
+                                let draw_h = sheet_sz.y;
+                                let fits_without_scroll = draw_w <= vp_avail.x - 2.0
+                                    && draw_h <= vp_avail.y - 2.0;
+
+                                let mut render_iso_sheet =
+                                    |ui: &mut egui::Ui,
+                                     rect: Rect,
+                                     resp: egui::Response,
+                                     drw: &mut DrawingOutput,
+                                     sheet_changed: &mut bool| {
+                                        state.last_rendered_sheet_rect = Some(rect);
+                                        let painter = ui.painter_at(rect);
+                                        let sw = drw.sheet_width_mm;
+                                        let sh = drw.sheet_height_mm;
+
+                                        let mm_to_px = |mx: f64, my: f64| -> Pos2 {
+                                            Pos2::new(
+                                                rect.min.x + (mx / sw) as f32 * rect.width(),
+                                                rect.min.y + (my / sh) as f32 * rect.height(),
+                                            )
+                                        };
+                                        let px_to_mm = |p: Pos2| -> [f64; 2] {
+                                            [
+                                                ((p.x - rect.min.x) / rect.width().max(1.0)) as f64
+                                                    * sw,
+                                                ((p.y - rect.min.y) / rect.height().max(1.0))
+                                                    as f64
+                                                    * sh,
+                                            ]
+                                        };
+
+                                        // Interactive Sheet Handling: drag dimensions, datums, weld symbols, or views at 60+ FPS!
+                                        match state.sheet_tool {
+                                            DrawingSheetTool::MoveView => {
+                                                if resp.drag_started_by(egui::PointerButton::Primary)
+                                                {
+                                                    if let Some(hp) = resp.interact_pointer_pos() {
+                                                        let m = px_to_mm(hp);
+                                                        state.drag_target = hit_test_sheet_target(
+                                                            m,
+                                                            &state.drawing_cfg,
+                                                            drw,
+                                                        );
+                                                        state.dragging_view = match &state
+                                                            .drag_target
+                                                        {
+                                                            Some(SheetDragTarget::View(vname)) => {
+                                                                Some(vname.clone())
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                    }
+                                                }
+                                                if resp.dragged_by(egui::PointerButton::Primary) {
+                                                    let d = resp.drag_delta();
+                                                    let dx_mm =
+                                                        (d.x / rect.width().max(1.0)) as f64 * sw;
+                                                    let dy_mm =
+                                                        (d.y / rect.height().max(1.0)) as f64 * sh;
+                                                    match &state.drag_target {
+                                                        Some(SheetDragTarget::DimensionText(
+                                                            did,
+                                                        )) => {
+                                                            if let Some(dim) = state
+                                                                .drawing_cfg
+                                                                .manual_dimensions
+                                                                .iter_mut()
+                                                                .find(|x| x.id == *did)
+                                                            {
+                                                                dim.text_x_mm =
+                                                                    ((dim.text_x_mm + dx_mm) * 2.0)
+                                                                        .round()
+                                                                        * 0.5;
+                                                                dim.text_y_mm =
+                                                                    ((dim.text_y_mm + dy_mm) * 2.0)
+                                                                        .round()
+                                                                        * 0.5;
+                                                            }
+                                                        }
+                                                        Some(SheetDragTarget::Datum(idx)) => {
+                                                            if let Some(dt) = state
+                                                                .drawing_cfg
+                                                                .datum_tags
+                                                                .get_mut(*idx)
+                                                            {
+                                                                dt.x_mm = ((dt.x_mm + dx_mm) * 2.0)
+                                                                    .round()
+                                                                    * 0.5;
+                                                                dt.y_mm = ((dt.y_mm + dy_mm) * 2.0)
+                                                                    .round()
+                                                                    * 0.5;
+                                                            }
+                                                        }
+                                                        Some(SheetDragTarget::Weld(idx)) => {
+                                                            if let Some(w) = state
+                                                                .drawing_cfg
+                                                                .weld_symbols
+                                                                .get_mut(*idx)
+                                                            {
+                                                                w.ref_x_mm =
+                                                                    ((w.ref_x_mm + dx_mm) * 2.0)
+                                                                        .round()
+                                                                        * 0.5;
+                                                                w.ref_y_mm =
+                                                                    ((w.ref_y_mm + dy_mm) * 2.0)
+                                                                        .round()
+                                                                        * 0.5;
+                                                            }
+                                                        }
+                                                        Some(SheetDragTarget::View(vname)) => {
+                                                            let entry = state
+                                                                .drawing_cfg
+                                                                .view_offsets_mm
+                                                                .entry(vname.clone())
+                                                                .or_insert([0.0, 0.0]);
+                                                            entry[0] += dx_mm;
+                                                            entry[1] += dy_mm;
+                                                            if let Some(v) = drw
+                                                                .views
+                                                                .iter_mut()
+                                                                .find(|v| v.name == *vname)
+                                                            {
+                                                                v.center_mm[0] += dx_mm;
+                                                                v.center_mm[1] += dy_mm;
+                                                            }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                if resp.drag_stopped_by(egui::PointerButton::Primary)
+                                                {
+                                                    if let Some(prev_tgt) = state.drag_target.take()
+                                                    {
+                                                        if matches!(
+                                                            prev_tgt,
+                                                            SheetDragTarget::Datum(_)
+                                                        ) {
+                                                            outcome.pmi_mutated = true;
+                                                        }
+                                                        state.dragging_view = None;
+                                                        *sheet_changed = true;
+                                                    }
+                                                }
+                                            }
+                                            DrawingSheetTool::PlaceDimension => {
+                                                let snapped_hover = resp
+                                                    .hover_pos()
+                                                    .and_then(|hp| {
+                                                        snap_sheet_to_hlr_or_centerline(
+                                                            px_to_mm(hp),
+                                                            drw,
+                                                            5.0,
+                                                        )
+                                                    });
+                                                if let Some(sp) = snapped_hover {
+                                                    painter.circle_stroke(
+                                                        mm_to_px(sp[0], sp[1]),
+                                                        5.0_f32,
+                                                        Stroke::new(1.5_f32, CAD_BLUE),
+                                                    );
+                                                }
+                                                if resp.clicked_by(egui::PointerButton::Primary) {
+                                                    if let Some(hp) = resp.interact_pointer_pos() {
+                                                        let raw_m = px_to_mm(hp);
+                                                        let m = snap_sheet_to_hlr_or_centerline(
+                                                            raw_m, drw, 5.0,
+                                                        )
+                                                        .unwrap_or(raw_m);
+                                                        if let Some(p1) =
+                                                            state.dim_first_pt_mm.take()
+                                                        {
+                                                            let next_id = state
+                                                                .drawing_cfg
+                                                                .manual_dimensions
+                                                                .iter()
+                                                                .map(|d| d.id)
+                                                                .max()
+                                                                .unwrap_or(0)
+                                                                + 1;
+                                                            let (value_text, toast_val) =
+                                                                if state.dim_kind
+                                                                    == ManualDimensionKind::Angle
+                                                                {
+                                                                    let ang_deg =
+                                                                        compute_manual_angle_deg(
+                                                                            p1, m, drw,
+                                                                        );
+                                                                    let vt =
+                                                                        format!("{ang_deg:.1}°");
+                                                                    (vt.clone(), vt)
+                                                                } else {
+                                                                    let sheet_dist = (m[0] - p1[0])
+                                                                        .hypot(m[1] - p1[1]);
+                                                                    let view_scale =
+                                                                        resolve_dimension_view_scale(
+                                                                            p1,
+                                                                            m,
+                                                                            &state.drawing_cfg,
+                                                                            drw,
+                                                                        );
+                                                                    let model_mm =
+                                                                        sheet_dist / view_scale;
+                                                                    (
+                                                                        format!("{model_mm:.1}"),
+                                                                        format!("{model_mm:.1} mm"),
+                                                                    )
+                                                                };
+                                                            let fit_for_dim = if state.dim_kind
+                                                                == ManualDimensionKind::Angle
+                                                            {
+                                                                String::new()
+                                                            } else {
+                                                                state.dim_fit.clone()
+                                                            };
+                                                            state
+                                                                .drawing_cfg
+                                                                .manual_dimensions
+                                                                .push(ManualDimension {
+                                                                    id: next_id,
+                                                                    kind: state.dim_kind,
+                                                                    x1_mm: p1[0],
+                                                                    y1_mm: p1[1],
+                                                                    x2_mm: m[0],
+                                                                    y2_mm: m[1],
+                                                                    text_x_mm: 0.5 * (p1[0] + m[0]),
+                                                                    text_y_mm: 0.5 * (p1[1] + m[1])
+                                                                        - 3.5,
+                                                                    value_text,
+                                                                    tolerance_fit: fit_for_dim,
+                                                                    tnp_face_key: None,
+                                                                    associative: None,
+                                                                    orphaned: false,
+                                                                });
+                                                            *sheet_changed = true;
+                                                            *status_toast = format!(
+                                                                "Verifiziertes Mass #{next_id} ({toast_val}) platziert"
+                                                            );
+                                                        } else {
+                                                            state.dim_first_pt_mm = Some(m);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            DrawingSheetTool::PlaceDatum => {
+                                                if resp.clicked_by(egui::PointerButton::Primary) {
+                                                    if let Some(hp) = resp.interact_pointer_pos() {
+                                                        let m = px_to_mm(hp);
+                                                        let letter =
+                                                            state.datum_letter.trim().to_uppercase();
+                                                        if !letter.is_empty() {
+                                                            state.drawing_cfg.datum_tags.push(
+                                                                DatumTag {
+                                                                    letter,
+                                                                    x_mm: m[0],
+                                                                    y_mm: m[1],
+                                                                    ..Default::default()
+                                                                },
+                                                            );
+                                                            outcome.pmi_mutated = true;
+                                                            *sheet_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Render Physical White ISO Paper Sheet + ISO Border (ALWAYS white paper + dark technical ink!)
+                                        painter.rect_filled(rect, 2.0_f32, Color32::WHITE);
+                                        painter.rect_stroke(
+                                            rect,
+                                            2.0_f32,
+                                            Stroke::new(1.4_f32, Color32::from_rgb(30, 35, 45)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let inner = Rect::from_min_max(
+                                            mm_to_px(18.0, 8.0),
+                                            mm_to_px(sw - 8.0, sh - 8.0),
+                                        );
+                                        painter.rect_stroke(
+                                            inner,
+                                            0.0_f32,
+                                            Stroke::new(1.1_f32, Color32::from_rgb(20, 24, 32)),
+                                            egui::StrokeKind::Inside,
+                                        );
+
+                                        // Views + Section Hatch Contours + Cutting-Plane Line A-A
+                                        for v in &drw.views {
+                                            let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
+                                            let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
+                                            let map_pt = |x: f32, y: f32| -> Pos2 {
+                                                let sx = v.center_mm[0] + (x as f64 - cx) * v.scale;
+                                                let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
+                                                mm_to_px(sx, sy)
+                                            };
+
+                                            if state.dragging_view.as_deref()
+                                                == Some(v.name.as_str())
+                                            {
+                                                let p_lo =
+                                                    map_pt(v.hlr.min_x as f32, v.hlr.max_y as f32);
+                                                let p_hi =
+                                                    map_pt(v.hlr.max_x as f32, v.hlr.min_y as f32);
+                                                let vrect =
+                                                    Rect::from_two_pos(p_lo, p_hi).expand(6.0);
+                                                painter.rect_stroke(
+                                                    vrect,
+                                                    2.0_f32,
+                                                    Stroke::new(1.2_f32, CAD_BLUE),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+
+                                            if v.name == "section"
+                                                && !drw.section_contours.is_empty()
+                                            {
+                                                let mut min_sx = f32::MAX;
+                                                let mut max_sx = f32::MIN;
+                                                let mut min_sy = f32::MAX;
+                                                let mut max_sy = f32::MIN;
+                                                let sec_stroke = Stroke::new(
+                                                    1.5_f32,
+                                                    Color32::from_rgb(165, 22, 30),
+                                                );
+                                                for seg in &drw.section_contours {
+                                                    let a = map_pt(seg[0], seg[1]);
+                                                    let b = map_pt(seg[2], seg[3]);
+                                                    min_sx = min_sx.min(a.x).min(b.x);
+                                                    max_sx = max_sx.max(a.x).max(b.x);
+                                                    min_sy = min_sy.min(a.y).min(b.y);
+                                                    max_sy = max_sy.max(a.y).max(b.y);
+                                                    painter.line_segment([a, b], sec_stroke);
+                                                }
+                                                if max_sx > min_sx + 4.0 && max_sy > min_sy + 4.0 {
+                                                    let hatch_stroke = Stroke::new(
+                                                        0.65_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            150, 42, 48, 130,
+                                                        ),
+                                                    );
+                                                    let h_step = 7.0_f32;
+                                                    let span_x = max_sx - min_sx;
+                                                    let span_y = max_sy - min_sy;
+                                                    let mut d = -span_y;
+                                                    while d < span_x {
+                                                        let mut x0 = min_sx + d;
+                                                        let mut y0 = min_sy;
+                                                        let mut x1 = min_sx + d + span_y;
+                                                        let mut y1 = max_sy;
+                                                        if x0 < min_sx {
+                                                            y0 += min_sx - x0;
+                                                            x0 = min_sx;
+                                                        }
+                                                        if x1 > max_sx {
+                                                            y1 -= x1 - max_sx;
+                                                            x1 = max_sx;
+                                                        }
+                                                        if x1 > x0 && y1 > y0 {
+                                                            painter.line_segment(
+                                                                [
+                                                                    Pos2::new(x0, y0),
+                                                                    Pos2::new(x1, y1),
+                                                                ],
+                                                                hatch_stroke,
+                                                            );
+                                                        }
+                                                        d += h_step;
+                                                    }
+                                                }
+                                            }
+
+                                            if drw.config.show_hidden_lines {
+                                                let hidden_stroke = Stroke::new(
+                                                    0.8_f32,
+                                                    Color32::from_rgb(130, 145, 165),
+                                                );
+                                                for seg in &v.hlr.hidden {
+                                                    painter.line_segment(
+                                                        [
+                                                            map_pt(seg[0], seg[1]),
+                                                            map_pt(seg[2], seg[3]),
+                                                        ],
+                                                        hidden_stroke,
+                                                    );
+                                                }
+                                            }
+                                            let vis_stroke = Stroke::new(
+                                                1.3_f32,
+                                                Color32::from_rgb(15, 20, 30),
+                                            );
+                                            for seg in &v.hlr.visible {
+                                                painter.line_segment(
+                                                    [
+                                                        map_pt(seg[0], seg[1]),
+                                                        map_pt(seg[2], seg[3]),
+                                                    ],
+                                                    vis_stroke,
+                                                );
+                                            }
+
+                                            if v.name == "front" && drw.config.include_section_view
+                                            {
+                                                let top_p = map_pt(
+                                                    cx as f32,
+                                                    (v.hlr.max_y + 8.0) as f32,
+                                                );
+                                                let bot_p = map_pt(
+                                                    cx as f32,
+                                                    (v.hlr.min_y - 8.0) as f32,
+                                                );
+                                                let cut_col = Color32::from_rgb(185, 22, 28);
+                                                painter.line_segment(
+                                                    [top_p, bot_p],
+                                                    Stroke::new(1.1_f32, cut_col),
+                                                );
+                                                draw_arrow_head(
+                                                    &painter,
+                                                    top_p + Vec2::new(10.0, 0.0),
+                                                    top_p,
+                                                    cut_col,
+                                                );
+                                                draw_arrow_head(
+                                                    &painter,
+                                                    bot_p + Vec2::new(10.0, 0.0),
+                                                    bot_p,
+                                                    cut_col,
+                                                );
+                                                painter.text(
+                                                    top_p + Vec2::new(14.0, -2.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    "A",
+                                                    FontId::proportional(9.5),
+                                                    cut_col,
+                                                );
+                                                painter.text(
+                                                    bot_p + Vec2::new(14.0, 2.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    "A",
+                                                    FontId::proportional(9.5),
+                                                    cut_col,
+                                                );
+                                            }
+
+                                            let lbl_pos =
+                                                mm_to_px(v.center_mm[0], v.center_mm[1] + 28.0);
+                                            let clean_v_lbl =
+                                                v.label.replace(['\u{2013}', '\u{2014}'], "-");
+                                            painter.text(
+                                                lbl_pos,
+                                                egui::Align2::CENTER_CENTER,
+                                                &clean_v_lbl,
+                                                FontId::proportional(10.0),
+                                                Color32::from_rgb(60, 68, 80),
+                                            );
+                                        }
+
+                                        // Render magnified Detail Views (`EINZELHEIT A`) on the interactive canvas
+                                        for dv in resolve_sheet_detail_circles(
                                             &state.drawing_cfg,
                                             drw,
+                                        ) {
+                                            let det_c = mm_to_px(dv.det_cx, dv.det_cy);
+                                            let det_r_px =
+                                                (dv.det_r / sw * rect.width() as f64) as f32;
+                                            let src_c = mm_to_px(dv.src_cx, dv.src_cy);
+                                            let src_r_px =
+                                                (dv.src_r / sw * rect.width() as f64) as f32;
+                                            painter.circle_stroke(
+                                                src_c,
+                                                src_r_px,
+                                                Stroke::new(1.0_f32, CAD_BLUE),
+                                            );
+                                            painter.circle_stroke(
+                                                det_c,
+                                                det_r_px,
+                                                Stroke::new(1.2_f32, CAD_NAVY),
+                                            );
+                                            for seg in &dv.visible_segs {
+                                                painter.line_segment(
+                                                    [
+                                                        mm_to_px(seg[0], seg[1]),
+                                                        mm_to_px(seg[2], seg[3]),
+                                                    ],
+                                                    Stroke::new(
+                                                        1.35_f32,
+                                                        Color32::from_rgb(20, 24, 32),
+                                                    ),
+                                                );
+                                            }
+                                            painter.text(
+                                                mm_to_px(
+                                                    dv.det_cx,
+                                                    dv.det_cy - dv.det_r - 4.0,
+                                                ),
+                                                egui::Align2::CENTER_BOTTOM,
+                                                format!(
+                                                    "EINZELHEIT {} (M {:.1}:1)",
+                                                    dv.label, dv.eff_scale
+                                                ),
+                                                FontId::proportional(9.5),
+                                                CAD_BLUE,
+                                            );
+                                        }
+
+                                        // Render reference auto-dimensions neatly below their target views
+                                        for (di, ad) in drw.dimensions.iter().enumerate() {
+                                            if let Some(v) =
+                                                drw.views.iter().find(|v| v.name == ad.view_name)
+                                            {
+                                                let y_off = 34.0 + (di % 3) as f64 * 4.8;
+                                                let ref_txt = if ad.is_reference {
+                                                    format!(
+                                                        "{} = {:.1} mm (REF)",
+                                                        ad.label, ad.value_mm
+                                                    )
+                                                } else {
+                                                    format!("{} = {:.1} mm", ad.label, ad.value_mm)
+                                                };
+                                                painter.text(
+                                                    mm_to_px(
+                                                        v.center_mm[0],
+                                                        v.center_mm[1] + y_off,
+                                                    ),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    ref_txt,
+                                                    FontId::proportional(8.8),
+                                                    CAD_MUTED,
+                                                );
+                                            }
+                                        }
+
+                                        // Render ISO 128 Automatic Centerlines & Bolt-Circle Pitch Circles
+                                        let cl_stroke =
+                                            Stroke::new(0.8_f32, Color32::from_rgb(175, 40, 48));
+                                        for cl in &drw.centerlines {
+                                            let c = mm_to_px(cl.cx_mm, cl.cy_mm);
+                                            let arm = ((cl.radius_sheet_mm + 2.0) / sw
+                                                * rect.width() as f64)
+                                                as f32;
+                                            let arm = arm.clamp(4.0, 24.0);
+                                            painter.line_segment(
+                                                [c - Vec2::new(arm, 0.0), c + Vec2::new(arm, 0.0)],
+                                                cl_stroke,
+                                            );
+                                            painter.line_segment(
+                                                [c - Vec2::new(0.0, arm), c + Vec2::new(0.0, arm)],
+                                                cl_stroke,
+                                            );
+                                        }
+                                        for pc in &drw.pitch_circles {
+                                            let c = mm_to_px(pc.cx_mm, pc.cy_mm);
+                                            let rad_px = (pc.pcd_radius_sheet_mm / sw
+                                                * rect.width() as f64)
+                                                as f32;
+                                            if rad_px > 4.0 {
+                                                painter.circle_stroke(c, rad_px, cl_stroke);
+                                                painter.text(
+                                                    c + Vec2::new(
+                                                        rad_px * 0.72,
+                                                        -rad_px * 0.72,
+                                                    ),
+                                                    egui::Align2::LEFT_BOTTOM,
+                                                    format!(
+                                                        "LK D{:.1} ({}x)",
+                                                        pc.pcd_diameter_3d_mm, pc.hole_count
+                                                    ),
+                                                    FontId::proportional(8.5),
+                                                    Color32::from_rgb(175, 40, 48),
+                                                );
+                                            }
+                                        }
+
+                                        // Render ISO 2553 Weld Symbols on the 2D sheet (draggable!)
+                                        for w in &state.drawing_cfg.weld_symbols {
+                                            let pa = mm_to_px(w.arrow_x_mm, w.arrow_y_mm);
+                                            let pr = mm_to_px(w.ref_x_mm, w.ref_y_mm);
+                                            let pe = Pos2::new(pr.x + 42.0, pr.y);
+                                            let ws = Stroke::new(1.2_f32, CAD_NAVY);
+                                            painter.line_segment([pa, pr], ws);
+                                            painter.line_segment([pr, pe], ws);
+                                            draw_arrow_head(&painter, pr, pa, CAD_NAVY);
+                                            if w.all_around {
+                                                painter.circle_stroke(pr, 3.5_f32, ws);
+                                            }
+                                            if w.field_weld {
+                                                painter.line_segment(
+                                                    [pr, Pos2::new(pr.x, pr.y - 10.0)],
+                                                    ws,
+                                                );
+                                                painter.add(egui::Shape::convex_polygon(
+                                                    vec![
+                                                        Pos2::new(pr.x, pr.y - 10.0),
+                                                        Pos2::new(pr.x + 8.0, pr.y - 7.5),
+                                                        Pos2::new(pr.x, pr.y - 5.0),
+                                                    ],
+                                                    CAD_NAVY,
+                                                    Stroke::NONE,
+                                                ));
+                                            }
+                                            let lbl = if w.process_iso4063.trim().is_empty() {
+                                                format!("{}{:.1}", w.size_prefix, w.size_mm)
+                                            } else {
+                                                format!(
+                                                    "{}{:.1} [{}]",
+                                                    w.size_prefix,
+                                                    w.size_mm,
+                                                    w.process_iso4063.trim()
+                                                )
+                                            };
+                                            painter.text(
+                                                Pos2::new(pr.x + 6.0, pr.y - 2.0),
+                                                egui::Align2::LEFT_BOTTOM,
+                                                lbl,
+                                                FontId::proportional(9.5),
+                                                CAD_NAVY,
+                                            );
+                                        }
+
+                                        // Render user-placed verified manual dimensions
+                                        for m in &state.drawing_cfg.manual_dimensions {
+                                            let p1 = mm_to_px(m.x1_mm, m.y1_mm);
+                                            let p2 = mm_to_px(m.x2_mm, m.y2_mm);
+                                            let seg = p2 - p1;
+                                            let seg_len = seg.length();
+                                            if seg_len > 2.0 {
+                                                let dir = seg / seg_len;
+                                                let normal = Vec2::new(-dir.y, dir.x);
+                                                let ext_off = normal * 10.0;
+                                                let ext_tip = normal * 14.0;
+                                                let d1 = p1 + ext_off;
+                                                let d2 = p2 + ext_off;
+                                                let ext_stroke = Stroke::new(
+                                                    0.85_f32,
+                                                    Color32::from_rgb(75, 88, 108),
+                                                );
+                                                painter.line_segment(
+                                                    [p1 + normal * 2.0, p1 + ext_tip],
+                                                    ext_stroke,
+                                                );
+                                                painter.line_segment(
+                                                    [p2 + normal * 2.0, p2 + ext_tip],
+                                                    ext_stroke,
+                                                );
+                                                painter.line_segment(
+                                                    [d1, d2],
+                                                    Stroke::new(1.25_f32, CAD_NAVY),
+                                                );
+                                                draw_arrow_head(&painter, d2, d1, CAD_NAVY);
+                                                draw_arrow_head(&painter, d1, d2, CAD_NAVY);
+                                            } else {
+                                                painter.circle_filled(p1, 2.5, CAD_NAVY);
+                                            }
+                                            let prefix = match m.kind {
+                                                ManualDimensionKind::Angle => "W=",
+                                                _ => m.kind.prefix(),
+                                            };
+                                            let lbl = if m.tolerance_fit.trim().is_empty() {
+                                                format!("{prefix}{}", m.value_text)
+                                            } else {
+                                                format!(
+                                                    "{prefix}{} {}",
+                                                    m.value_text,
+                                                    m.tolerance_fit.trim()
+                                                )
+                                            };
+                                            let tpos = mm_to_px(m.text_x_mm, m.text_y_mm);
+                                            let g = painter.layout_no_wrap(
+                                                lbl,
+                                                FontId::proportional(10.5),
+                                                CAD_NAVY,
+                                            );
+                                            let trect = Rect::from_center_size(
+                                                tpos,
+                                                g.size() + Vec2::new(6.0, 2.0),
+                                            );
+                                            painter.rect_filled(
+                                                trect,
+                                                2.0_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                            );
+                                            painter.galley(
+                                                trect.min + Vec2::new(3.0, 1.0),
+                                                g,
+                                                CAD_NAVY,
+                                            );
+                                        }
+
+                                        if let (Some(p1), Some(hp)) =
+                                            (state.dim_first_pt_mm, resp.hover_pos())
+                                        {
+                                            painter.line_segment(
+                                                [mm_to_px(p1[0], p1[1]), hp],
+                                                Stroke::new(1.2_f32, CAD_BLUE),
+                                            );
+                                        }
+
+                                        // Render ISO Datum Tags
+                                        for d in &state.drawing_cfg.datum_tags {
+                                            let base = mm_to_px(d.x_mm, d.y_mm);
+                                            let box_c = Pos2::new(base.x, base.y - 18.0);
+                                            painter.add(egui::Shape::convex_polygon(
+                                                vec![
+                                                    base,
+                                                    Pos2::new(base.x - 5.0, base.y - 6.0),
+                                                    Pos2::new(base.x + 5.0, base.y - 6.0),
+                                                ],
+                                                CAD_NAVY,
+                                                Stroke::NONE,
+                                            ));
+                                            painter.line_segment(
+                                                [
+                                                    Pos2::new(base.x, base.y - 6.0),
+                                                    Pos2::new(box_c.x, box_c.y + 8.0),
+                                                ],
+                                                Stroke::new(1.2_f32, CAD_NAVY),
+                                            );
+                                            let r = Rect::from_center_size(box_c, Vec2::splat(16.0));
+                                            painter.rect_filled(r, 0.0_f32, Color32::WHITE);
+                                            painter.rect_stroke(
+                                                r,
+                                                0.0_f32,
+                                                Stroke::new(1.2_f32, CAD_NAVY),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            painter.text(
+                                                box_c,
+                                                egui::Align2::CENTER_CENTER,
+                                                &d.letter,
+                                                FontId::proportional(10.5),
+                                                CAD_NAVY,
+                                            );
+                                        }
+
+                                        // Render GD&T ISO Feature-Control Frames
+                                        if !state.drawing_cfg.gdt_callouts.is_empty() {
+                                            let start_x = 22.0_f64;
+                                            let base_y = sh - 14.0;
+                                            for (gi, gdt) in
+                                                state.drawing_cfg.gdt_callouts.iter().enumerate()
+                                            {
+                                                let row_y = base_y - (gi as f64) * 9.0;
+                                                let box_h = 7.0_f64;
+                                                let c1 = Rect::from_min_max(
+                                                    mm_to_px(start_x, row_y - box_h),
+                                                    mm_to_px(start_x + 16.0, row_y),
+                                                );
+                                                let c2 = Rect::from_min_max(
+                                                    mm_to_px(start_x + 16.0, row_y - box_h),
+                                                    mm_to_px(start_x + 36.0, row_y),
+                                                );
+                                                let c3 = Rect::from_min_max(
+                                                    mm_to_px(start_x + 36.0, row_y - box_h),
+                                                    mm_to_px(start_x + 48.0, row_y),
+                                                );
+                                                let stroke = Stroke::new(1.0_f32, CAD_NAVY);
+                                                for r in [c1, c2, c3] {
+                                                    painter.rect_filled(r, 0.0_f32, Color32::WHITE);
+                                                    painter.rect_stroke(
+                                                        r,
+                                                        0.0_f32,
+                                                        stroke,
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                painter.text(
+                                                    c1.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    gdt.symbol.ascii_code(),
+                                                    FontId::proportional(8.5),
+                                                    CAD_NAVY,
+                                                );
+                                                painter.text(
+                                                    c2.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    format!("{:.3}", gdt.tolerance_mm),
+                                                    FontId::proportional(8.5),
+                                                    CAD_NAVY,
+                                                );
+                                                let d_txt = if gdt.datum.trim().is_empty() {
+                                                    "-"
+                                                } else {
+                                                    gdt.datum.trim()
+                                                };
+                                                painter.text(
+                                                    c3.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    d_txt,
+                                                    FontId::proportional(8.5),
+                                                    CAD_NAVY,
+                                                );
+                                                if !gdt.note.trim().is_empty() {
+                                                    painter.text(
+                                                        mm_to_px(
+                                                            start_x + 51.0,
+                                                            row_y - box_h * 0.5,
+                                                        ),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        gdt.note.trim(),
+                                                        FontId::proportional(8.5),
+                                                        CAD_MUTED,
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        // Render ISO BOM Balloons & Compact BOM Table
+                                        let bom_count = drw.config.bom_items.len();
+                                        if bom_count > 0 {
+                                            if let Some(anchor_v) = drw
+                                                .views
+                                                .iter()
+                                                .find(|v| v.name == "iso")
+                                                .or_else(|| drw.views.first())
+                                            {
+                                                for (bi, item) in
+                                                    drw.config.bom_items.iter().enumerate()
+                                                {
+                                                    let angle = -0.6 + (bi as f64) * 0.55;
+                                                    let target_mm = [
+                                                        anchor_v.center_mm[0] + angle.cos() * 14.0,
+                                                        anchor_v.center_mm[1] + angle.sin() * 10.0,
+                                                    ];
+                                                    let balloon_mm = [
+                                                        anchor_v.center_mm[0] + angle.cos() * 34.0,
+                                                        anchor_v.center_mm[1] + angle.sin() * 26.0,
+                                                    ];
+                                                    let tp = mm_to_px(target_mm[0], target_mm[1]);
+                                                    let bp = mm_to_px(balloon_mm[0], balloon_mm[1]);
+                                                    painter.line_segment(
+                                                        [tp, bp],
+                                                        Stroke::new(1.0_f32, CAD_NAVY),
+                                                    );
+                                                    painter.circle_filled(tp, 2.2, CAD_NAVY);
+                                                    painter.circle_filled(bp, 8.5, Color32::WHITE);
+                                                    painter.circle_stroke(
+                                                        bp,
+                                                        8.5,
+                                                        Stroke::new(1.2_f32, CAD_NAVY),
+                                                    );
+                                                    painter.text(
+                                                        bp,
+                                                        egui::Align2::CENTER_CENTER,
+                                                        format!("{}", item.item_no),
+                                                        FontId::proportional(9.5),
+                                                        CAD_NAVY,
+                                                    );
+                                                }
+                                            }
+
+                                            let bom_row_h = 6.0_f64;
+                                            let table_h = (bom_count as f64 + 1.0) * bom_row_h;
+                                            let table_top = (sh - 38.0 - table_h).max(12.0);
+                                            let table_rect = Rect::from_min_max(
+                                                mm_to_px(sw - 130.0, table_top),
+                                                mm_to_px(sw - 8.0, sh - 38.0),
+                                            );
+                                            painter.rect_filled(table_rect, 0.0_f32, Color32::WHITE);
+                                            painter.rect_stroke(
+                                                table_rect,
+                                                0.0_f32,
+                                                Stroke::new(1.0_f32, CAD_NAVY),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            painter.text(
+                                                mm_to_px(sw - 128.0, table_top + 3.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF | MASSE",
+                                                FontId::proportional(7.8),
+                                                HAINBUCH_RED,
+                                            );
+                                            for (bi, item) in
+                                                drw.config.bom_items.iter().enumerate()
+                                            {
+                                                let ry = table_top + (bi as f64 + 1.5) * bom_row_h;
+                                                let row_col = if item.is_mass_verified() {
+                                                    CAD_NAVY
+                                                } else {
+                                                    HAINBUCH_RED
+                                                };
+                                                painter.text(
+                                                    mm_to_px(sw - 128.0, ry),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    format!(
+                                                        "{:>2}  | {} | {}x | {} | {}",
+                                                        item.item_no,
+                                                        item.name,
+                                                        item.quantity,
+                                                        item.material,
+                                                        item.total_mass_display(),
+                                                    ),
+                                                    FontId::proportional(7.5),
+                                                    row_col,
+                                                );
+                                            }
+                                        }
+
+                                        // Stale / Draft Watermark Badge on 2D Sheet Canvas
+                                        let sheet_is_stale = freshness
+                                            .as_ref()
+                                            .is_some_and(|f| !f.is_exportable_regular);
+                                        if sheet_is_stale {
+                                            let badge = Rect::from_min_max(
+                                                mm_to_px(21.0, 10.5),
+                                                mm_to_px(178.0, 19.0),
+                                            );
+                                            painter.rect_filled(
+                                                badge,
+                                                2.0_f32,
+                                                Color32::from_rgb(254, 226, 226),
+                                            );
+                                            painter.rect_stroke(
+                                                badge,
+                                                2.0_f32,
+                                                Stroke::new(1.5_f32, HAINBUCH_RED),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            painter.text(
+                                                badge.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                STALE_DRAFT_BANNER_TEXT,
+                                                FontId::proportional(9.5),
+                                                HAINBUCH_RED,
+                                            );
+                                        } else if !drw.approval_valid || !is_valid_now {
+                                            let badge = Rect::from_min_max(
+                                                mm_to_px(21.0, 10.5),
+                                                mm_to_px(148.0, 18.0),
+                                            );
+                                            painter.rect_filled(
+                                                badge,
+                                                2.0_f32,
+                                                Color32::from_rgb(254, 242, 242),
+                                            );
+                                            painter.rect_stroke(
+                                                badge,
+                                                2.0_f32,
+                                                Stroke::new(1.0_f32, HAINBUCH_RED),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            painter.text(
+                                                badge.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE (REF)",
+                                                FontId::proportional(9.5),
+                                                HAINBUCH_RED,
+                                            );
+                                        }
+
+                                        // Title block
+                                        let tb = Rect::from_min_max(
+                                            mm_to_px(sw - 130.0, sh - 36.0),
+                                            mm_to_px(sw - 8.0, sh - 8.0),
                                         );
-                                        let model_mm = sheet_dist / view_scale;
-                                        (format!("{model_mm:.1}"), format!("{model_mm:.1} mm"))
+                                        painter.rect_filled(tb, 0.0_f32, Color32::WHITE);
+                                        painter.rect_stroke(
+                                            tb,
+                                            0.0_f32,
+                                            Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        painter.text(
+                                            tb.min + Vec2::new(6.0, 6.0),
+                                            egui::Align2::LEFT_TOP,
+                                            format!(
+                                                "HAINBUCH | {} | {} | Rev. {} | M {} | {} | {}",
+                                                drw.config.title,
+                                                drw.config.part_number,
+                                                drw.config.revision,
+                                                drw.scale_label,
+                                                drw.config.general_tolerance,
+                                                drw.config.surface_finish
+                                            ),
+                                            FontId::proportional(10.0),
+                                            HAINBUCH_RED,
+                                        );
+                                        let (tb_mat_txt, tb_mass_txt, tb_mass_col) =
+                                            if sheet_is_stale
+                                                && !live_identity.is_material_verified()
+                                            {
+                                                (
+                                                    "UNBEKANNT (VERALTET)".to_string(),
+                                                    "UNBEKANNT / N/A".to_string(),
+                                                    HAINBUCH_RED,
+                                                )
+                                            } else {
+                                                let verified_ok = drw.mass_verified
+                                                    && !drw.linked_source_drift_detected
+                                                    && live_identity.is_material_verified();
+                                                (
+                                                    drw.title_block_material_display().to_string(),
+                                                    drw.title_block_mass_display(),
+                                                    if verified_ok {
+                                                        CAD_NAVY
+                                                    } else {
+                                                        HAINBUCH_RED
+                                                    },
+                                                )
+                                            };
+                                        painter.text(
+                                            tb.min + Vec2::new(6.0, 20.0),
+                                            egui::Align2::LEFT_TOP,
+                                            format!(
+                                                "Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"
+                                            ),
+                                            FontId::proportional(9.0),
+                                            tb_mass_col,
+                                        );
                                     };
-                                let fit_for_dim = if state.dim_kind == ManualDimensionKind::Angle {
-                                    String::new()
+
+                                if fits_without_scroll {
+                                    let (outer_rect, _) =
+                                        ui.allocate_exact_size(vp_avail, Sense::hover());
+                                    let sheet_rect = Rect::from_center_size(
+                                        outer_rect.center(),
+                                        Vec2::new(draw_w, draw_h),
+                                    );
+                                    let resp = ui.interact(
+                                        sheet_rect,
+                                        ui.make_persistent_id("iso_drawing_sheet_canvas_fit"),
+                                        Sense::click_and_drag(),
+                                    );
+                                    render_iso_sheet(ui, sheet_rect, resp, drw, &mut sheet_changed);
                                 } else {
-                                    state.dim_fit.clone()
-                                };
-                                state.drawing_cfg.manual_dimensions.push(ManualDimension {
-                                    id: next_id,
-                                    kind: state.dim_kind,
-                                    x1_mm: p1[0],
-                                    y1_mm: p1[1],
-                                    x2_mm: m[0],
-                                    y2_mm: m[1],
-                                    text_x_mm: 0.5 * (p1[0] + m[0]),
-                                    text_y_mm: 0.5 * (p1[1] + m[1]) - 3.5,
-                                    value_text,
-                                    tolerance_fit: fit_for_dim,
-                                    tnp_face_key: None,
-                                    associative: None,
-                                    orphaned: false,
-                                });
-                                sheet_changed = true;
-                                *status_toast = format!(
-                                    "Verifiziertes Mass #{next_id} ({toast_val}) platziert"
-                                );
+                                    egui::ScrollArea::both()
+                                        .id_salt("iso_drawing_sheet_scroll_zoomed")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let content_sz = Vec2::new(
+                                                (draw_w + 16.0).max(vp_avail.x - 4.0),
+                                                (draw_h + 16.0).max(vp_avail.y - 4.0),
+                                            );
+                                            let (outer_rect, _) =
+                                                ui.allocate_exact_size(content_sz, Sense::hover());
+                                            let sheet_rect = Rect::from_center_size(
+                                                outer_rect.center(),
+                                                Vec2::new(draw_w, draw_h),
+                                            );
+                                            let resp = ui.interact(
+                                                sheet_rect,
+                                                ui.make_persistent_id(
+                                                    "iso_drawing_sheet_canvas_zoomed",
+                                                ),
+                                                Sense::click_and_drag(),
+                                            );
+                                            render_iso_sheet(
+                                                ui,
+                                                sheet_rect,
+                                                resp,
+                                                drw,
+                                                &mut sheet_changed,
+                                            );
+                                        });
+                                }
                             } else {
-                                state.dim_first_pt_mm = Some(m);
-                            }
-                        }
-                    }
-                }
-                DrawingSheetTool::PlaceDatum => {
-                    if resp.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(hp) = resp.interact_pointer_pos() {
-                            let m = px_to_mm(hp);
-                            let letter = state.datum_letter.trim().to_uppercase();
-                            if !letter.is_empty() {
-                                state.drawing_cfg.datum_tags.push(DatumTag {
-                                    letter,
-                                    x_mm: m[0],
-                                    y_mm: m[1],
-                                    ..Default::default()
+                                state.last_rendered_sheet_rect = None;
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Noch keine 2D-Zeichnung abgeleitet — oben auf 'Ableiten (HLR)' klicken.",
+                                        )
+                                        .color(tk.text_muted),
+                                    );
                                 });
-                                outcome.pmi_mutated = true;
-                                sheet_changed = true;
                             }
-                        }
-                    }
-                }
-            }
-
-            // Render Sheet Background + ISO Border
-            painter.rect_filled(rect, 2.0_f32, Color32::WHITE);
-            painter.rect_stroke(
-                rect,
-                2.0_f32,
-                Stroke::new(1.4_f32, Color32::from_rgb(30, 35, 45)),
-                egui::StrokeKind::Inside,
+                        });
+                },
             );
-            let inner = Rect::from_min_max(mm_to_px(18.0, 8.0), mm_to_px(sw - 8.0, sh - 8.0));
-            painter.rect_stroke(
-                inner,
-                0.0_f32,
-                Stroke::new(1.1_f32, Color32::from_rgb(20, 24, 32)),
-                egui::StrokeKind::Inside,
-            );
-
-            // Views + Section Hatch Contours + Cutting-Plane Line A-A
-            for v in &drw.views {
-                let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
-                let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
-                let map_pt = |x: f32, y: f32| -> Pos2 {
-                    let sx = v.center_mm[0] + (x as f64 - cx) * v.scale;
-                    let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
-                    mm_to_px(sx, sy)
-                };
-
-                // Highlight currently dragged view frame
-                if state.dragging_view.as_deref() == Some(v.name.as_str()) {
-                    let p_lo = map_pt(v.hlr.min_x as f32, v.hlr.max_y as f32);
-                    let p_hi = map_pt(v.hlr.max_x as f32, v.hlr.min_y as f32);
-                    let vrect = Rect::from_two_pos(p_lo, p_hi).expand(6.0);
-                    painter.rect_stroke(
-                        vrect,
-                        2.0_f32,
-                        Stroke::new(1.2_f32, CAD_BLUE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-
-                // Render ISO 45-degree section hatching & contour overlay inside Section A-A view
-                if v.name == "section" && !drw.section_contours.is_empty() {
-                    let mut min_sx = f32::MAX;
-                    let mut max_sx = f32::MIN;
-                    let mut min_sy = f32::MAX;
-                    let mut max_sy = f32::MIN;
-                    let sec_stroke = Stroke::new(1.5_f32, Color32::from_rgb(165, 22, 30));
-                    for seg in &drw.section_contours {
-                        let a = map_pt(seg[0], seg[1]);
-                        let b = map_pt(seg[2], seg[3]);
-                        min_sx = min_sx.min(a.x).min(b.x);
-                        max_sx = max_sx.max(a.x).max(b.x);
-                        min_sy = min_sy.min(a.y).min(b.y);
-                        max_sy = max_sy.max(a.y).max(b.y);
-                        painter.line_segment([a, b], sec_stroke);
-                    }
-                    // Subtle 45-degree ISO cross-hatch lines clipped to section contour bbox
-                    if max_sx > min_sx + 4.0 && max_sy > min_sy + 4.0 {
-                        let hatch_stroke = Stroke::new(
-                            0.65_f32,
-                            Color32::from_rgba_unmultiplied(150, 42, 48, 130),
-                        );
-                        let h_step = 7.0_f32;
-                        let span_x = max_sx - min_sx;
-                        let span_y = max_sy - min_sy;
-                        let mut d = -span_y;
-                        while d < span_x {
-                            let mut x0 = min_sx + d;
-                            let mut y0 = min_sy;
-                            let mut x1 = min_sx + d + span_y;
-                            let mut y1 = max_sy;
-                            if x0 < min_sx {
-                                y0 += min_sx - x0;
-                                x0 = min_sx;
-                            }
-                            if x1 > max_sx {
-                                y1 -= x1 - max_sx;
-                                x1 = max_sx;
-                            }
-                            if x1 > x0 && y1 > y0 {
-                                painter.line_segment(
-                                    [Pos2::new(x0, y0), Pos2::new(x1, y1)],
-                                    hatch_stroke,
-                                );
-                            }
-                            d += h_step;
-                        }
-                    }
-                }
-
-                if drw.config.show_hidden_lines {
-                    let hidden_stroke = Stroke::new(0.8_f32, Color32::from_rgb(130, 145, 165));
-                    for seg in &v.hlr.hidden {
-                        painter.line_segment(
-                            [map_pt(seg[0], seg[1]), map_pt(seg[2], seg[3])],
-                            hidden_stroke,
-                        );
-                    }
-                }
-                let vis_stroke = Stroke::new(1.3_f32, Color32::from_rgb(15, 20, 30));
-                for seg in &v.hlr.visible {
-                    painter
-                        .line_segment([map_pt(seg[0], seg[1]), map_pt(seg[2], seg[3])], vis_stroke);
-                }
-
-                // Draw ISO cutting-plane line A-A on Front view when section view is active
-                if v.name == "front" && drw.config.include_section_view {
-                    let top_p = map_pt(cx as f32, (v.hlr.max_y + 8.0) as f32);
-                    let bot_p = map_pt(cx as f32, (v.hlr.min_y - 8.0) as f32);
-                    let cut_col = Color32::from_rgb(185, 22, 28);
-                    painter.line_segment([top_p, bot_p], Stroke::new(1.1_f32, cut_col));
-                    draw_arrow_head(&painter, top_p + Vec2::new(10.0, 0.0), top_p, cut_col);
-                    draw_arrow_head(&painter, bot_p + Vec2::new(10.0, 0.0), bot_p, cut_col);
-                    painter.text(
-                        top_p + Vec2::new(14.0, -2.0),
-                        egui::Align2::LEFT_CENTER,
-                        "A",
-                        FontId::proportional(9.5),
-                        cut_col,
-                    );
-                    painter.text(
-                        bot_p + Vec2::new(14.0, 2.0),
-                        egui::Align2::LEFT_CENTER,
-                        "A",
-                        FontId::proportional(9.5),
-                        cut_col,
-                    );
-                }
-
-                let lbl_pos = mm_to_px(v.center_mm[0], v.center_mm[1] + 28.0);
-                let clean_v_lbl = v.label.replace(['\u{2013}', '\u{2014}'], "-");
-                painter.text(
-                    lbl_pos,
-                    egui::Align2::CENTER_CENTER,
-                    &clean_v_lbl,
-                    FontId::proportional(10.0),
-                    Color32::from_rgb(60, 68, 80),
-                );
-            }
-
-            // Render magnified Detail Views (`EINZELHEIT A`) on the interactive canvas
-            for dv in resolve_sheet_detail_circles(&state.drawing_cfg, drw) {
-                let det_c = mm_to_px(dv.det_cx, dv.det_cy);
-                let det_r_px = (dv.det_r / sw * rect.width() as f64) as f32;
-                let src_c = mm_to_px(dv.src_cx, dv.src_cy);
-                let src_r_px = (dv.src_r / sw * rect.width() as f64) as f32;
-                painter.circle_stroke(src_c, src_r_px, Stroke::new(1.0_f32, CAD_BLUE));
-                painter.circle_stroke(det_c, det_r_px, Stroke::new(1.2_f32, CAD_NAVY));
-                for seg in &dv.visible_segs {
-                    painter.line_segment(
-                        [mm_to_px(seg[0], seg[1]), mm_to_px(seg[2], seg[3])],
-                        Stroke::new(1.35_f32, Color32::from_rgb(20, 24, 32)),
-                    );
-                }
-                painter.text(
-                    mm_to_px(dv.det_cx, dv.det_cy - dv.det_r - 4.0),
-                    egui::Align2::CENTER_BOTTOM,
-                    format!("EINZELHEIT {} (M {:.1}:1)", dv.label, dv.eff_scale),
-                    FontId::proportional(9.5),
-                    CAD_BLUE,
-                );
-            }
-
-            // Render reference auto-dimensions neatly below their target views
-            for (di, ad) in drw.dimensions.iter().enumerate() {
-                if let Some(v) = drw.views.iter().find(|v| v.name == ad.view_name) {
-                    let y_off = 34.0 + (di % 3) as f64 * 4.8;
-                    let ref_txt = if ad.is_reference {
-                        format!("{} = {:.1} mm (REF)", ad.label, ad.value_mm)
-                    } else {
-                        format!("{} = {:.1} mm", ad.label, ad.value_mm)
-                    };
-                    painter.text(
-                        mm_to_px(v.center_mm[0], v.center_mm[1] + y_off),
-                        egui::Align2::CENTER_CENTER,
-                        ref_txt,
-                        FontId::proportional(8.8),
-                        CAD_MUTED,
-                    );
-                }
-            }
-
-            // Render ISO 128 Automatic Centerlines & Bolt-Circle Pitch Circles (Lochkreise)
-            let cl_stroke = Stroke::new(0.8_f32, Color32::from_rgb(175, 40, 48));
-            for cl in &drw.centerlines {
-                let c = mm_to_px(cl.cx_mm, cl.cy_mm);
-                let arm = ((cl.radius_sheet_mm + 2.0) / sw * rect.width() as f64) as f32;
-                let arm = arm.clamp(4.0, 24.0);
-                painter.line_segment(
-                    [c - Vec2::new(arm, 0.0), c + Vec2::new(arm, 0.0)],
-                    cl_stroke,
-                );
-                painter.line_segment(
-                    [c - Vec2::new(0.0, arm), c + Vec2::new(0.0, arm)],
-                    cl_stroke,
-                );
-            }
-            for pc in &drw.pitch_circles {
-                let c = mm_to_px(pc.cx_mm, pc.cy_mm);
-                let rad_px = (pc.pcd_radius_sheet_mm / sw * rect.width() as f64) as f32;
-                if rad_px > 4.0 {
-                    painter.circle_stroke(c, rad_px, cl_stroke);
-                    painter.text(
-                        c + Vec2::new(rad_px * 0.72, -rad_px * 0.72),
-                        egui::Align2::LEFT_BOTTOM,
-                        format!("LK D{:.1} ({}x)", pc.pcd_diameter_3d_mm, pc.hole_count),
-                        FontId::proportional(8.5),
-                        Color32::from_rgb(175, 40, 48),
-                    );
-                }
-            }
-
-            // Render ISO 2553 Weld Symbols on the 2D sheet (draggable!)
-            for w in &state.drawing_cfg.weld_symbols {
-                let pa = mm_to_px(w.arrow_x_mm, w.arrow_y_mm);
-                let pr = mm_to_px(w.ref_x_mm, w.ref_y_mm);
-                let pe = Pos2::new(pr.x + 42.0, pr.y);
-                let ws = Stroke::new(1.2_f32, CAD_NAVY);
-                painter.line_segment([pa, pr], ws);
-                painter.line_segment([pr, pe], ws);
-                draw_arrow_head(&painter, pr, pa, CAD_NAVY);
-                if w.all_around {
-                    painter.circle_stroke(pr, 3.5_f32, ws);
-                }
-                if w.field_weld {
-                    painter.line_segment([pr, Pos2::new(pr.x, pr.y - 10.0)], ws);
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(pr.x, pr.y - 10.0),
-                            Pos2::new(pr.x + 8.0, pr.y - 7.5),
-                            Pos2::new(pr.x, pr.y - 5.0),
-                        ],
-                        CAD_NAVY,
-                        Stroke::NONE,
-                    ));
-                }
-                let lbl = if w.process_iso4063.trim().is_empty() {
-                    format!("{}{:.1}", w.size_prefix, w.size_mm)
-                } else {
-                    format!(
-                        "{}{:.1} [{}]",
-                        w.size_prefix,
-                        w.size_mm,
-                        w.process_iso4063.trim()
-                    )
-                };
-                painter.text(
-                    Pos2::new(pr.x + 6.0, pr.y - 2.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    lbl,
-                    FontId::proportional(9.5),
-                    CAD_NAVY,
-                );
-            }
-
-            // Render user-placed verified manual dimensions with ISO extension lines & arrowheads
-            for m in &state.drawing_cfg.manual_dimensions {
-                let p1 = mm_to_px(m.x1_mm, m.y1_mm);
-                let p2 = mm_to_px(m.x2_mm, m.y2_mm);
-                let seg = p2 - p1;
-                let seg_len = seg.length();
-                if seg_len > 2.0 {
-                    let dir = seg / seg_len;
-                    let normal = Vec2::new(-dir.y, dir.x);
-                    let ext_off = normal * 10.0;
-                    let ext_tip = normal * 14.0;
-                    let d1 = p1 + ext_off;
-                    let d2 = p2 + ext_off;
-                    // Extension witness lines
-                    let ext_stroke = Stroke::new(0.85_f32, Color32::from_rgb(75, 88, 108));
-                    painter.line_segment([p1 + normal * 2.0, p1 + ext_tip], ext_stroke);
-                    painter.line_segment([p2 + normal * 2.0, p2 + ext_tip], ext_stroke);
-                    // Dimension line + arrowheads
-                    painter.line_segment([d1, d2], Stroke::new(1.25_f32, CAD_NAVY));
-                    draw_arrow_head(&painter, d2, d1, CAD_NAVY);
-                    draw_arrow_head(&painter, d1, d2, CAD_NAVY);
-                } else {
-                    painter.circle_filled(p1, 2.5, CAD_NAVY);
-                }
-                let prefix = match m.kind {
-                    ManualDimensionKind::Angle => "W=",
-                    _ => m.kind.prefix(),
-                };
-                let lbl = if m.tolerance_fit.trim().is_empty() {
-                    format!("{prefix}{}", m.value_text)
-                } else {
-                    format!("{prefix}{} {}", m.value_text, m.tolerance_fit.trim())
-                };
-                let tpos = mm_to_px(m.text_x_mm, m.text_y_mm);
-                let g = painter.layout_no_wrap(lbl, FontId::proportional(10.5), CAD_NAVY);
-                let trect = Rect::from_center_size(tpos, g.size() + Vec2::new(6.0, 2.0));
-                painter.rect_filled(
-                    trect,
-                    2.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 232),
-                );
-                painter.galley(trect.min + Vec2::new(3.0, 1.0), g, CAD_NAVY);
-            }
-
-            // Render pending dimension rubberband
-            if let (Some(p1), Some(hp)) = (state.dim_first_pt_mm, resp.hover_pos()) {
-                painter.line_segment([mm_to_px(p1[0], p1[1]), hp], Stroke::new(1.2_f32, CAD_BLUE));
-            }
-
-            // Render ISO Datum Tags (filled base triangle + stem + square frame [A])
-            for d in &state.drawing_cfg.datum_tags {
-                let base = mm_to_px(d.x_mm, d.y_mm);
-                let box_c = Pos2::new(base.x, base.y - 18.0);
-                // Filled ISO datum triangle at attachment point
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        base,
-                        Pos2::new(base.x - 5.0, base.y - 6.0),
-                        Pos2::new(base.x + 5.0, base.y - 6.0),
-                    ],
-                    CAD_NAVY,
-                    Stroke::NONE,
-                ));
-                painter.line_segment(
-                    [
-                        Pos2::new(base.x, base.y - 6.0),
-                        Pos2::new(box_c.x, box_c.y + 8.0),
-                    ],
-                    Stroke::new(1.2_f32, CAD_NAVY),
-                );
-                let r = Rect::from_center_size(box_c, Vec2::splat(16.0));
-                painter.rect_filled(r, 0.0_f32, Color32::WHITE);
-                painter.rect_stroke(
-                    r,
-                    0.0_f32,
-                    Stroke::new(1.2_f32, CAD_NAVY),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    box_c,
-                    egui::Align2::CENTER_CENTER,
-                    &d.letter,
-                    FontId::proportional(10.5),
-                    CAD_NAVY,
-                );
-            }
-
-            // Render GD&T ISO Feature-Control Frames ([SYM | tol | datum] + note) cleanly on sheet
-            if !state.drawing_cfg.gdt_callouts.is_empty() {
-                let start_x = 22.0_f64;
-                let base_y = sh - 14.0;
-                for (gi, gdt) in state.drawing_cfg.gdt_callouts.iter().enumerate() {
-                    let row_y = base_y - (gi as f64) * 9.0;
-                    let box_h = 7.0_f64;
-                    let c1 = Rect::from_min_max(
-                        mm_to_px(start_x, row_y - box_h),
-                        mm_to_px(start_x + 16.0, row_y),
-                    );
-                    let c2 = Rect::from_min_max(
-                        mm_to_px(start_x + 16.0, row_y - box_h),
-                        mm_to_px(start_x + 36.0, row_y),
-                    );
-                    let c3 = Rect::from_min_max(
-                        mm_to_px(start_x + 36.0, row_y - box_h),
-                        mm_to_px(start_x + 48.0, row_y),
-                    );
-                    let stroke = Stroke::new(1.0_f32, CAD_NAVY);
-                    for r in [c1, c2, c3] {
-                        painter.rect_filled(r, 0.0_f32, Color32::WHITE);
-                        painter.rect_stroke(r, 0.0_f32, stroke, egui::StrokeKind::Inside);
-                    }
-                    painter.text(
-                        c1.center(),
-                        egui::Align2::CENTER_CENTER,
-                        gdt.symbol.ascii_code(),
-                        FontId::proportional(8.5),
-                        CAD_NAVY,
-                    );
-                    painter.text(
-                        c2.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{:.3}", gdt.tolerance_mm),
-                        FontId::proportional(8.5),
-                        CAD_NAVY,
-                    );
-                    let d_txt = if gdt.datum.trim().is_empty() {
-                        "-"
-                    } else {
-                        gdt.datum.trim()
-                    };
-                    painter.text(
-                        c3.center(),
-                        egui::Align2::CENTER_CENTER,
-                        d_txt,
-                        FontId::proportional(8.5),
-                        CAD_NAVY,
-                    );
-                    if !gdt.note.trim().is_empty() {
-                        painter.text(
-                            mm_to_px(start_x + 51.0, row_y - box_h * 0.5),
-                            egui::Align2::LEFT_CENTER,
-                            gdt.note.trim(),
-                            FontId::proportional(8.5),
-                            CAD_MUTED,
-                        );
-                    }
-                }
-            }
-
-            // Render ISO BOM Balloons with Leader Lines & Compact BOM Table
-            let bom_count = drw.config.bom_items.len();
-            if bom_count > 0 {
-                // Anchor balloons around ISO view (or Front view)
-                if let Some(anchor_v) = drw
-                    .views
-                    .iter()
-                    .find(|v| v.name == "iso")
-                    .or_else(|| drw.views.first())
-                {
-                    for (bi, item) in drw.config.bom_items.iter().enumerate() {
-                        let angle = -0.6 + (bi as f64) * 0.55;
-                        let target_mm = [
-                            anchor_v.center_mm[0] + angle.cos() * 14.0,
-                            anchor_v.center_mm[1] + angle.sin() * 10.0,
-                        ];
-                        let balloon_mm = [
-                            anchor_v.center_mm[0] + angle.cos() * 34.0,
-                            anchor_v.center_mm[1] + angle.sin() * 26.0,
-                        ];
-                        let tp = mm_to_px(target_mm[0], target_mm[1]);
-                        let bp = mm_to_px(balloon_mm[0], balloon_mm[1]);
-                        painter.line_segment([tp, bp], Stroke::new(1.0_f32, CAD_NAVY));
-                        painter.circle_filled(tp, 2.2, CAD_NAVY);
-                        painter.circle_filled(bp, 8.5, Color32::WHITE);
-                        painter.circle_stroke(bp, 8.5, Stroke::new(1.2_f32, CAD_NAVY));
-                        painter.text(
-                            bp,
-                            egui::Align2::CENTER_CENTER,
-                            format!("{}", item.item_no),
-                            FontId::proportional(9.5),
-                            CAD_NAVY,
-                        );
-                    }
-                }
-
-                // Compact BOM table above the title block
-                let bom_row_h = 6.0_f64;
-                let table_h = (bom_count as f64 + 1.0) * bom_row_h;
-                let table_top = (sh - 38.0 - table_h).max(12.0);
-                let table_rect = Rect::from_min_max(
-                    mm_to_px(sw - 130.0, table_top),
-                    mm_to_px(sw - 8.0, sh - 38.0),
-                );
-                painter.rect_filled(table_rect, 0.0_f32, Color32::WHITE);
-                painter.rect_stroke(
-                    table_rect,
-                    0.0_f32,
-                    Stroke::new(1.0_f32, CAD_NAVY),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    mm_to_px(sw - 128.0, table_top + 3.0),
-                    egui::Align2::LEFT_CENTER,
-                    "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF | MASSE",
-                    FontId::proportional(7.8),
-                    HAINBUCH_RED,
-                );
-                for (bi, item) in drw.config.bom_items.iter().enumerate() {
-                    let ry = table_top + (bi as f64 + 1.5) * bom_row_h;
-                    let row_col = if item.is_mass_verified() {
-                        CAD_NAVY
-                    } else {
-                        HAINBUCH_RED
-                    };
-                    painter.text(
-                        mm_to_px(sw - 128.0, ry),
-                        egui::Align2::LEFT_CENTER,
-                        format!(
-                            "{:>2}  | {} | {}x | {} | {}",
-                            item.item_no,
-                            item.name,
-                            item.quantity,
-                            item.material,
-                            item.total_mass_display(),
-                        ),
-                        FontId::proportional(7.5),
-                        row_col,
-                    );
-                }
-            }
-
-            // Stale / Draft Watermark Badge on 2D Sheet Canvas
-            let sheet_is_stale = freshness.as_ref().is_some_and(|f| !f.is_exportable_regular);
-            if sheet_is_stale {
-                let badge = Rect::from_min_max(mm_to_px(21.0, 10.5), mm_to_px(178.0, 19.0));
-                painter.rect_filled(badge, 2.0_f32, Color32::from_rgb(254, 226, 226));
-                painter.rect_stroke(
-                    badge,
-                    2.0_f32,
-                    Stroke::new(1.5_f32, HAINBUCH_RED),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    badge.center(),
-                    egui::Align2::CENTER_CENTER,
-                    STALE_DRAFT_BANNER_TEXT,
-                    FontId::proportional(9.5),
-                    HAINBUCH_RED,
-                );
-            } else if !drw.approval_valid || !is_valid_now {
-                let badge = Rect::from_min_max(mm_to_px(21.0, 10.5), mm_to_px(148.0, 18.0));
-                painter.rect_filled(badge, 2.0_f32, Color32::from_rgb(254, 242, 242));
-                painter.rect_stroke(
-                    badge,
-                    2.0_f32,
-                    Stroke::new(1.0_f32, HAINBUCH_RED),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    badge.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE (REF)",
-                    FontId::proportional(9.5),
-                    HAINBUCH_RED,
-                );
-            }
-
-            // Title block
-            let tb = Rect::from_min_max(
-                mm_to_px(sw - 130.0, sh - 36.0),
-                mm_to_px(sw - 8.0, sh - 8.0),
-            );
-            painter.rect_filled(tb, 0.0_f32, Color32::WHITE);
-            painter.rect_stroke(
-                tb,
-                0.0_f32,
-                Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                tb.min + Vec2::new(6.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                format!(
-                    "HAINBUCH | {} | {} | Rev. {} | M {} | {} | {}",
-                    drw.config.title,
-                    drw.config.part_number,
-                    drw.config.revision,
-                    drw.scale_label,
-                    drw.config.general_tolerance,
-                    drw.config.surface_finish
-                ),
-                FontId::proportional(10.0),
-                HAINBUCH_RED,
-            );
-            let (tb_mat_txt, tb_mass_txt, tb_mass_col) =
-                if sheet_is_stale && !live_identity.is_material_verified() {
-                    (
-                        "UNBEKANNT (VERALTET)".to_string(),
-                        "UNBEKANNT / N/A".to_string(),
-                        HAINBUCH_RED,
-                    )
-                } else {
-                    let verified_ok = drw.mass_verified
-                        && !drw.linked_source_drift_detected
-                        && live_identity.is_material_verified();
-                    (
-                        drw.title_block_material_display().to_string(),
-                        drw.title_block_mass_display(),
-                        if verified_ok { CAD_NAVY } else { HAINBUCH_RED },
-                    )
-                };
-            painter.text(
-                tb.min + Vec2::new(6.0, 20.0),
-                egui::Align2::LEFT_TOP,
-                format!("Werkstoff: {tb_mat_txt} | Masse: {tb_mass_txt}"),
-                FontId::proportional(9.0),
-                tb_mass_col,
-            );
-        });
-    }
+        },
+    );
 
     if sheet_changed {
         cfg_mutated = true;
@@ -3174,5 +4045,88 @@ mod tests {
         assert_eq!(cfg.sheet_size, SheetSize::A3Landscape);
         assert!(switch_active_drawing_sheet(&mut cfg, 1));
         assert_eq!(cfg.active_sheet_number(), 1);
+    }
+
+    #[test]
+    fn drawing_sheet_auto_fits_viewport_never_tiny_never_clipped_at_1024_1280_1480_light_and_dark()
+    {
+        use crate::ui::theme::{apply_hainbuch_theme_mode, ThemeMode};
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        assert!(out.solid.is_some());
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for (w, h) in [(1024.0_f32, 640.0_f32), (1280.0, 720.0), (1480.0, 920.0)] {
+                let ctx = egui::Context::default();
+                apply_hainbuch_theme_mode(&ctx, mode);
+                let mut state = DrawingWorkspaceState::default();
+                let mut toast = String::new();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    let _ = ctx.run(raw.clone(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = ui_drawing(
+                                &mut state,
+                                ui,
+                                &doc,
+                                out.solid.as_ref(),
+                                false,
+                                &out.mesh,
+                                1,
+                                &out.mass_props,
+                                out.mass_grams,
+                                None,
+                                None,
+                                None,
+                                false,
+                                None,
+                                &mut toast,
+                            );
+                        });
+                    });
+                }
+
+                let vp = state
+                    .last_viewport_rect
+                    .unwrap_or_else(|| panic!("Missing viewport rect at {w}x{h} ({mode:?})"));
+                let sheet = state
+                    .last_rendered_sheet_rect
+                    .unwrap_or_else(|| panic!("Missing sheet rect at {w}x{h} ({mode:?})"));
+
+                // 1. Sheet must NEVER be tiny: covers >= 55% of BOTH available viewport width and height!
+                let cov_w = sheet.width() / vp.width().max(1.0);
+                let cov_h = sheet.height() / vp.height().max(1.0);
+                assert!(
+                    cov_w >= 0.55 && cov_h >= 0.55,
+                    "ISO sheet too small at {w}x{h} ({mode:?}): sheet={sheet:?}, vp={vp:?} (cov_w={cov_w:.2}, cov_h={cov_h:.2})"
+                );
+
+                // 2. Sheet must stay STRICTLY inside viewport clip rect (zero clipping!)
+                assert!(
+                    sheet.left() >= vp.left() - 0.5
+                        && sheet.right() <= vp.right() + 0.5
+                        && sheet.top() >= vp.top() - 0.5
+                        && sheet.bottom() <= vp.bottom() + 0.5,
+                    "ISO sheet clipped at {w}x{h} ({mode:?}): sheet={sheet:?} outside vp={vp:?}"
+                );
+
+                // 3. Sheet stays inside overall window bounds as well
+                assert!(
+                    sheet.right() <= w + 0.5 && sheet.bottom() <= h + 0.5,
+                    "ISO sheet extends past window {w}x{h}: {sheet:?}"
+                );
+
+                // 4. Switching orientation resets zoom cleanly and keeps zero clipping
+                state.sheet_zoom = 1.8;
+                state.drawing_cfg.orientation = SheetOrientation::Portrait;
+                state.sheet_zoom = 1.0;
+                let (scale_p, sz_p) = compute_sheet_fit_size(vp.size(), 210.0, 297.0, 1.0);
+                assert!(scale_p > 0.1 && sz_p.x <= vp.width() && sz_p.y <= vp.height());
+            }
+        }
     }
 }

@@ -8,9 +8,7 @@
 use crate::document::PdmRepoStatus;
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
-use crate::ui::theme::{
-    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
-};
+use crate::ui::theme::active_theme_tokens;
 use crate::ui::{PanelVisibility, TaskPaneTab};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::library::{builtin_library, DesignLibraryItem};
@@ -354,7 +352,7 @@ pub fn draw_task_pane(
                                 egui::pos2(r.right() - 1.0, r.top() + 2.0),
                                 egui::pos2(r.right() - 1.0, r.bottom() - 2.0),
                             ],
-                            Stroke::new(2.0_f32, HAINBUCH_RED),
+                            Stroke::new(2.0_f32, tk.accent_primary),
                         );
                     }
                     if resp.clicked() {
@@ -389,7 +387,7 @@ pub fn draw_task_pane(
                     RichText::new(task_tab_title_de(panels.active_task_tab))
                         .size(13.5)
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -427,9 +425,10 @@ pub fn draw_task_pane(
 
 fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    let tk = active_theme_tokens();
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Suche:").small().color(CAD_MUTED));
+        ui.label(RichText::new("Suche:").small().color(tk.text_muted));
         ui.add(
             egui::TextEdit::singleline(&mut state.library_filter)
                 .desired_width(155.0)
@@ -451,7 +450,7 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
         ui.label(
             RichText::new("Keine Norm-Bausteine für diesen Suchbegriff gefunden.")
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
         );
         return action;
     }
@@ -470,34 +469,43 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
         .show(ui, |ui| {
             for cat in &categories {
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("[K] {cat}")).strong().color(CAD_NAVY),
+                    RichText::new(format!("[K] {cat}"))
+                        .strong()
+                        .color(tk.text_primary),
                 )
                 .default_open(true)
                 .show(ui, |ui| {
                     for it in items.iter().filter(|x| &x.category == cat) {
                         Frame::NONE
-                            .fill(SW_SURFACE_WHITE)
-                            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                            .fill(tk.surface_bg)
+                            .stroke(Stroke::new(1.0_f32, tk.border))
                             .corner_radius(CornerRadius::same(3))
                             .inner_margin(Margin::symmetric(6, 4))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(&it.name_de).small().strong().color(CAD_NAVY),
+                                        RichText::new(&it.name_de)
+                                            .small()
+                                            .strong()
+                                            .color(tk.text_primary),
                                     );
                                 });
                                 ui.label(
                                     RichText::new(format!("Norm: {}", it.standard))
                                         .small()
-                                        .color(CAD_BLUE),
+                                        .color(tk.accent_info),
                                 );
                                 ui.label(
-                                    RichText::new(&it.description_de).small().color(CAD_MUTED),
+                                    RichText::new(&it.description_de)
+                                        .small()
+                                        .color(tk.text_muted),
                                 );
                                 ui.horizontal(|ui| {
                                     if ui
                                         .small_button(
-                                            RichText::new("+ Einfügen").strong().color(CAD_GREEN),
+                                            RichText::new("+ Einfügen")
+                                                .strong()
+                                                .color(tk.accent_success),
                                         )
                                         .on_hover_text(format!(
                                             "{} in das aktuelle Bauteil einfügen",
@@ -520,18 +528,19 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
 
 fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    let tk = active_theme_tokens();
 
     ui.label(
         RichText::new("Parametrische DIN/ISO Normteile (3D B-Rep):")
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
     );
     ui.add_space(4.0);
 
     // Parameter selectors shared cleanly across DIN families
     Frame::NONE
-        .fill(SW_SURFACE_WHITE)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.surface_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(6, 5))
         .show(ui, |ui| {
@@ -599,8 +608,8 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                     _ => entry.default_spec.clone(),
                 };
                 Frame::NONE
-                    .fill(SW_SURFACE_WHITE)
-                    .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                    .fill(tk.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.border))
                     .corner_radius(CornerRadius::same(3))
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
@@ -608,22 +617,24 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                             RichText::new(format!("{} - {}", entry.standard, entry.name_de))
                                 .small()
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         ui.label(
                             RichText::new(format!("Auswahl: {}", spec.display_name()))
                                 .small()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         );
                         ui.label(
                             RichText::new(&entry.description_de)
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .small_button(
-                                    RichText::new("Als Teil öffnen").strong().color(CAD_GREEN),
+                                    RichText::new("Als Teil öffnen")
+                                        .strong()
+                                        .color(tk.accent_success),
                                 )
                                 .on_hover_text("Normteil als neues aktives 3D-Bauteil erzeugen")
                                 .clicked()
@@ -632,7 +643,9 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                             }
                             if ui
                                 .small_button(
-                                    RichText::new("+ In Baugruppe").strong().color(CAD_BLUE),
+                                    RichText::new("+ In Baugruppe")
+                                        .strong()
+                                        .color(tk.accent_info),
                                 )
                                 .on_hover_text("Normteil direkt in die aktive Baugruppe einfügen")
                                 .clicked()
@@ -650,6 +663,7 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
 
 fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    let tk = active_theme_tokens();
 
     if !state.dir_loaded {
         state.refresh_dir();
@@ -678,13 +692,13 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
         {
             state.refresh_dir();
         }
-        ui.label(RichText::new(short_path).small().color(CAD_NAVY))
+        ui.label(RichText::new(short_path).small().color(tk.text_primary))
             .on_hover_text(full_path);
     });
     ui.label(
         RichText::new("Filter: .hcpart .hcad .hcproj .step .iges .brep .stl")
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
     );
     ui.separator();
 
@@ -698,7 +712,7 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                 ui.label(
                     RichText::new("(Keine Unterordner oder CAD-Dateien in diesem Verzeichnis)")
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
                 return;
             }
@@ -709,7 +723,10 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                         let resp = ui
                             .selectable_label(
                                 false,
-                                RichText::new(&entry.name).small().strong().color(CAD_NAVY),
+                                RichText::new(&entry.name)
+                                    .small()
+                                    .strong()
+                                    .color(tk.text_primary),
                             )
                             .on_hover_text(format!("Ordner öffnen: {}", entry.path.display()));
                         if resp.clicked() {
@@ -731,7 +748,7 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                         let resp = ui
                             .selectable_label(
                                 false,
-                                RichText::new(&entry.name).small().color(CAD_NAVY),
+                                RichText::new(&entry.name).small().color(tk.text_primary),
                             )
                             .on_hover_text(format!(
                                 "{}\nKlicken zum {}",
@@ -763,11 +780,12 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
 
 fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    let tk = active_theme_tokens();
 
     ui.label(
         RichText::new("PBR-Oberflächen (1-Klick Zuweisung):")
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
     );
     ui.add_space(4.0);
 
@@ -782,11 +800,15 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
                 .show(ui, |ui| {
                     for (idx, preset) in presets.iter().enumerate() {
                         let is_active = state.active_appearance == idx;
-                        let border_col = if is_active { HAINBUCH_RED } else { SW_BORDER };
+                        let border_col = if is_active {
+                            tk.accent_primary
+                        } else {
+                            tk.border
+                        };
                         let border_w = if is_active { 1.8_f32 } else { 1.0_f32 };
 
                         let resp = Frame::NONE
-                            .fill(SW_SURFACE_WHITE)
+                            .fill(tk.surface_bg)
                             .stroke(Stroke::new(border_w, border_col))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(5, 5))
@@ -816,17 +838,18 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
                                 ui.painter().rect_stroke(
                                     swatch_rect,
                                     3.0_f32,
-                                    Stroke::new(1.0_f32, SW_BORDER),
+                                    Stroke::new(1.0_f32, tk.border),
                                     egui::StrokeKind::Inside,
                                 );
 
                                 ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(preset.name)
-                                        .small()
-                                        .strong()
-                                        .color(if is_active { HAINBUCH_RED } else { CAD_NAVY }),
-                                );
+                                ui.label(RichText::new(preset.name).small().strong().color(
+                                    if is_active {
+                                        tk.accent_primary
+                                    } else {
+                                        tk.text_primary
+                                    },
+                                ));
                                 ui.label(
                                     RichText::new(format!(
                                         "Met {:.0}% | Rau {:.0}%",
@@ -834,7 +857,7 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
                                         preset.roughness * 100.0
                                     ))
                                     .size(9.5)
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                                 );
                                 if swatch_resp.clicked() {
                                     state.active_appearance = idx;
@@ -867,10 +890,11 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
 
 fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    let tk = active_theme_tokens();
     if !state.has_saved_file {
         ui.add_space(4.0);
         ui.colored_label(
-            CAD_MUTED,
+            tk.text_muted,
             RichText::new(t(
                 "Bitte Bauteil zuerst speichern",
                 "Please save the part first",
@@ -884,7 +908,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
                 "Save the active part as a .hcad / .hcpart file (Ctrl+S) to manage file-scoped Git-PDM revisions and 3D diffs.",
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         return action;
     }
@@ -896,14 +920,14 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
     ui.horizontal(|ui| {
         if state.pdm_status.is_git_repo {
             ui.colored_label(
-                CAD_GREEN,
+                tk.accent_success,
                 RichText::new(format!("Git-PDM [{}]", state.pdm_status.branch))
                     .small()
                     .strong(),
             );
         } else {
             ui.colored_label(
-                CAD_MUTED,
+                tk.text_muted,
                 RichText::new(t("Kein Git-PDM aktiv", "No Git-PDM active")).small(),
             );
         }
@@ -922,7 +946,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
                 "Initializes a local Git-PDM repository for CAD revisions & 1-click 3D diff.",
             ))
             .small()
-            .color(CAD_MUTED),
+            .color(tk.text_muted),
         );
         if ui
             .button(t("Git-PDM initialisieren", "Initialize Git-PDM"))
@@ -938,7 +962,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
         RichText::new(t("Neue Revision speichern:", "Save New Revision:"))
             .small()
             .strong()
-            .color(CAD_NAVY),
+            .color(tk.text_primary),
     );
     ui.add(
         egui::TextEdit::singleline(&mut state.pdm_commit_msg)
@@ -968,7 +992,7 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
     });
 
     if let Some(ref err) = state.pdm_status.last_error {
-        ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+        ui.colored_label(tk.accent_primary, RichText::new(err).small());
     }
 
     ui.separator();
@@ -993,20 +1017,20 @@ fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPa
                         "No commits recorded for this file yet.",
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
             }
             for rev in &state.pdm_status.revisions {
                 Frame::NONE
-                    .fill(SW_SURFACE_WHITE)
-                    .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                    .fill(tk.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, tk.border))
                     .corner_radius(CornerRadius::same(3))
                     .inner_margin(Margin::same(5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let badge = rev.tag.as_deref().unwrap_or(rev.short_hash.as_str());
-                            ui.colored_label(CAD_BLUE, RichText::new(badge).small().strong());
-                            ui.label(RichText::new(&rev.date).size(10.0).color(CAD_MUTED));
+                            ui.colored_label(tk.accent_info, RichText::new(badge).small().strong());
+                            ui.label(RichText::new(&rev.date).size(10.0).color(tk.text_muted));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

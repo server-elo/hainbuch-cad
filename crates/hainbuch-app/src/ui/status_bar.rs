@@ -8,9 +8,7 @@
 use crate::commands::PendingFeatureCmd;
 use crate::document::{AutosaveStatus, DocumentController};
 use crate::ui::i18n::localize_error_message_de;
-use crate::ui::theme::{
-    active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
-};
+use crate::ui::theme::active_theme_tokens;
 use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
 use egui::{Frame, Margin, Pos2, Rect, RichText, Stroke};
@@ -231,7 +229,7 @@ pub fn draw_status_bar_with_level(
         .inner_margin(Margin::symmetric(8, 3));
 
     egui::TopBottomPanel::bottom("status_bar_v4")
-        .exact_height(26.0)
+        .exact_height(28.0)
         .frame(status_frame)
         .show(ctx, |ui| {
             let full_rect = ui.max_rect();
@@ -239,9 +237,11 @@ pub fn draw_status_bar_with_level(
             let compact_narrow = total_w < 1160.0;
             let compact_mid = (1160.0..1380.0).contains(&total_w);
 
-            // Guarantee a minimum dedicated strip on the left so right-to-left telemetry can NEVER
-            // invade or overlap the mode, selection, and status_toast zone at 1024/1280/1480 px.
-            let min_left_w = (total_w * 0.34).clamp(240.0, 440.0).min((total_w - 180.0).max(120.0));
+            // Guarantee a generous dedicated strip on the left so right-to-left telemetry can NEVER
+            // invade or overlap the mode, selection, and status_toast zone at 900/1024/1280/1480 px.
+            let min_left_w = (total_w * 0.42)
+                .clamp(280.0, 480.0)
+                .min((total_w - 190.0).max(140.0));
             let right_bounds = Rect::from_min_max(
                 Pos2::new(
                     (full_rect.left() + min_left_w + 8.0).min(full_rect.right()),
@@ -258,15 +258,15 @@ pub fn draw_status_bar_with_level(
                 .unwrap_or_else(|| "n/a".into());
             let occt_mb = cstats.native_occt_bytes as f64 / (1024.0 * 1024.0);
             let mem_col = if cstats.evicted_pinned_count > 8 {
-                CAD_AMBER
+                tk.accent_warning
             } else {
-                CAD_MUTED
+                tk.text_muted
             };
             let bvh_txt = format!("BVH: {}Tri/{}N", bvh.triangle_count, bvh.node_count());
             let bvh_col = if bvh.triangle_count > 0 {
-                CAD_GREEN
+                tk.accent_success
             } else {
-                CAD_MUTED
+                tk.text_muted
             };
             let coord_txt = format_cursor_coords_unit(cursor_world_pos, panels.unit_system);
             let ram_hover = format!(
@@ -301,7 +301,7 @@ pub fn draw_status_bar_with_level(
                         RichText::new(panels.ui_lang.code())
                             .strong()
                             .small()
-                            .color(CAD_BLUE),
+                            .color(tk.accent_info),
                     )
                     .corner_radius(egui::CornerRadius::same(3));
                     if ui
@@ -327,9 +327,10 @@ pub fn draw_status_bar_with_level(
                             panels.unit_system.length_suffix()
                         )
                     };
-                    let unit_btn =
-                        egui::Button::new(RichText::new(unit_lbl).strong().small().color(CAD_NAVY))
-                            .corner_radius(egui::CornerRadius::same(3));
+                    let unit_btn = egui::Button::new(
+                        RichText::new(unit_lbl).strong().small().color(tk.text_primary),
+                    )
+                    .corner_radius(egui::CornerRadius::same(3));
                     if ui
                         .add(unit_btn)
                         .on_hover_text(tr(
@@ -346,9 +347,9 @@ pub fn draw_status_bar_with_level(
                     if compact_narrow {
                         // < 1160 px: collapse GPU, RAM, BVH (and idle MCP / XYZ) into one crisp "Info" pill
                         let info_col = if cstats.evicted_pinned_count > 8 {
-                            CAD_AMBER
+                            tk.accent_warning
                         } else {
-                            CAD_MUTED
+                            tk.text_muted
                         };
                         let info_pill = egui::Button::new(
                             RichText::new("Info").small().strong().color(info_col),
@@ -362,7 +363,7 @@ pub fn draw_status_bar_with_level(
                                 RichText::new(format!("MCP ({mcp_sync_count})"))
                                     .small()
                                     .strong()
-                                    .color(CAD_GREEN),
+                                    .color(tk.accent_success),
                             );
                             ui.separator();
                         }
@@ -370,18 +371,18 @@ pub fn draw_status_bar_with_level(
                         // >= 1160 px: Live 3D Cursor World Coordinates
                         ui.label(RichText::new(&coord_txt).monospace().small().color(
                             if cursor_world_pos.is_some() {
-                                CAD_BLUE
+                                tk.accent_info
                             } else {
-                                CAD_MUTED
+                                tk.text_muted
                             },
                         ));
                         ui.separator();
 
                         // MCP badge: green ONLY when actively synced (`mcp_sync_count > 0`)
                         let (mcp_lbl, mcp_col) = if mcp_sync_count > 0 {
-                            (format!("MCP ({mcp_sync_count})"), CAD_GREEN)
+                            (format!("MCP ({mcp_sync_count})"), tk.accent_success)
                         } else {
-                            ("MCP".to_string(), CAD_MUTED)
+                            ("MCP".to_string(), tk.text_muted)
                         };
                         let mcp_rt = if mcp_sync_count > 0 {
                             RichText::new(mcp_lbl).small().strong().color(mcp_col)
@@ -396,12 +397,15 @@ pub fn draw_status_bar_with_level(
                     match &ctrl.autosave_status {
                         AutosaveStatus::Idle => {}
                         AutosaveStatus::Pending => {
-                            ui.colored_label(CAD_AMBER, RichText::new("Autosave...").small());
+                            ui.colored_label(
+                                tk.accent_warning,
+                                RichText::new("Autosave...").small(),
+                            );
                             ui.separator();
                         }
                         AutosaveStatus::Saved { saved_count } => {
                             ui.colored_label(
-                                CAD_GREEN,
+                                tk.accent_success,
                                 RichText::new(format!("Autosave OK ({saved_count})")).small(),
                             );
                             ui.separator();
@@ -409,7 +413,7 @@ pub fn draw_status_bar_with_level(
                         AutosaveStatus::Failed(err) => {
                             let err_de = localize_error_message_de(err);
                             ui.colored_label(
-                                HAINBUCH_RED,
+                                tk.accent_primary,
                                 RichText::new("AUTOSAVE FEHLER").strong().small(),
                             )
                             .on_hover_text(err_de);
@@ -433,7 +437,7 @@ pub fn draw_status_bar_with_level(
                         ui.label(
                             RichText::new(format!("GPU: {gpu_backend_name}"))
                                 .small()
-                                .color(CAD_MUTED),
+                                .color(tk.text_muted),
                         );
                         ui.separator();
 
@@ -487,7 +491,7 @@ pub fn draw_status_bar_with_level(
                         "Verknüpfte CAD-Quelle abgewichen (NOT_VERIFIED):\n{}\nSHA-256: alt={old_sha} -> live={live_sha}\nErkanntes Live-Material: {live_mat}",
                         drift.reason
                     );
-                    (txt, tip, HAINBUCH_RED, true)
+                    (txt, tip, tk.accent_primary, true)
                 } else if ctrl.doc.has_verified_material() {
                     let full_txt = format!(
                         "{} | {} | {}F/{}E | {:.1} ms",
@@ -510,7 +514,7 @@ pub fn draw_status_bar_with_level(
                     } else {
                         full_txt.clone()
                     };
-                    (txt, full_txt, CAD_NAVY, false)
+                    (txt, full_txt, tk.text_primary, false)
                 } else {
                     let unverified_msg =
                         "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert";
@@ -527,7 +531,7 @@ pub fn draw_status_bar_with_level(
                             ctrl.rebuild_ms,
                         )
                     };
-                    (txt, unverified_msg.to_string(), HAINBUCH_RED, true)
+                    (txt, unverified_msg.to_string(), tk.accent_primary, true)
                 };
 
             let small_font = egui::TextStyle::Small.resolve(ui.style());
@@ -583,7 +587,7 @@ pub fn draw_status_bar_with_level(
                     // 1. Background job indicator OR active mode/command
                     if let Some(job_lbl) = worker_busy_label {
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new(format!("RECHNET: {job_lbl}..."))
                                 .strong()
                                 .small(),
@@ -592,14 +596,14 @@ pub fn draw_status_bar_with_level(
                     }
                     if awaiting_sketch_plane {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new("SKIZZE: Ebene oder Planfläche wählen (Esc)")
                                 .strong()
                                 .small(),
                         );
                     } else if let Some(cmd) = pending_cmd {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(format!("BEFEHL: {}", cmd.cmd_type.title_de()))
                                 .strong()
                                 .small(),
@@ -609,7 +613,12 @@ pub fn draw_status_bar_with_level(
                             ViewportTool::Select => "Teile-Modus",
                             ViewportTool::Measure => "MESSMODUS (2 Elemente klicken)",
                         };
-                        ui.label(RichText::new(mode).strong().small().color(CAD_NAVY));
+                        ui.label(
+                            RichText::new(mode)
+                                .strong()
+                                .small()
+                                .color(tk.text_primary),
+                        );
                     }
                     ui.separator();
 
@@ -621,7 +630,11 @@ pub fn draw_status_bar_with_level(
                         RichText::new(format!("Auswahl: {sel_txt}"))
                             .small()
                             .strong()
-                            .color(if has_sel { HAINBUCH_RED } else { CAD_MUTED }),
+                            .color(if has_sel {
+                                tk.accent_primary
+                            } else {
+                                tk.text_muted
+                            }),
                     );
                     ui.separator();
 
@@ -633,7 +646,7 @@ pub fn draw_status_bar_with_level(
                                 RichText::new(thread_banner)
                                     .small()
                                     .strong()
-                                    .color(CAD_BLUE),
+                                    .color(tk.accent_info),
                             );
                             ui.separator();
                         }
@@ -657,16 +670,20 @@ pub fn draw_status_bar_with_level(
                             StatusToastLevel::Error => RichText::new(&display_toast)
                                 .small()
                                 .strong()
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                             StatusToastLevel::Warning => RichText::new(&display_toast)
                                 .small()
                                 .strong()
-                                .color(CAD_AMBER),
+                                .color(tk.accent_warning),
                             StatusToastLevel::Success => {
-                                RichText::new(&display_toast).small().color(CAD_GREEN)
+                                RichText::new(&display_toast)
+                                    .small()
+                                    .color(tk.accent_success)
                             }
                             StatusToastLevel::Info => {
-                                RichText::new(&display_toast).small().color(CAD_NAVY)
+                                RichText::new(&display_toast)
+                                    .small()
+                                    .color(tk.text_primary)
                             }
                         };
                         ui.add(egui::Label::new(toast_rt).truncate())
@@ -820,6 +837,9 @@ mod tests {
 
     #[test]
     fn status_bar_headless_layout_has_zero_overlap_and_red_error_at_1024_1280_1480() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, ThemeMode, CAD_GREEN, CAD_MUTED, HAINBUCH_RED,
+        };
         use egui::{Color32, Vec2};
         use hainbuch_core::PartDocument;
 
@@ -864,6 +884,7 @@ mod tests {
 
         for (w, h) in [(1024.0_f32, 640.0_f32), (1280.0, 720.0), (1480.0, 920.0)] {
             let ctx = egui::Context::default();
+            apply_hainbuch_theme_mode(&ctx, ThemeMode::Light);
             let mut panels = PanelVisibility::default();
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
@@ -963,6 +984,132 @@ mod tests {
                         texts[i].0,
                         texts[j].0
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_bar_narrow_resize_and_dark_theme_no_clip_no_overlap_wcag_contrast() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, wcag_contrast_ratio, ThemeMode, ThemeTokens,
+        };
+        use egui::{Color32, Vec2};
+        use hainbuch_core::PartDocument;
+
+        fn collect_texts(out: &egui::FullOutput) -> Vec<(String, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        let ctrl = DocumentController::new(PartDocument::empty("Leer"));
+        let sel = SelectionEngine::default();
+        let empty_bvh = MeshBvh::default();
+        let toast = "Geöffnet: spannflansch_dn110.hcad — Bereit für Konstruktion";
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tk = ThemeTokens::for_mode(mode);
+            for (w, h) in [
+                (900.0_f32, 600.0_f32),
+                (1024.0, 640.0),
+                (1280.0, 720.0),
+                (1480.0, 920.0),
+            ] {
+                let ctx = egui::Context::default();
+                apply_hainbuch_theme_mode(&ctx, mode);
+                let mut panels = PanelVisibility::default();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let mut out = Default::default();
+                for _ in 0..2 {
+                    out = ctx.run(raw.clone(), |ctx| {
+                        draw_status_bar_with_level(
+                            ctx,
+                            &ctrl,
+                            &mut panels,
+                            None,
+                            false,
+                            None,
+                            ViewportTool::Select,
+                            &sel,
+                            None,
+                            None,
+                            Some([10.0, 20.0, 30.0]),
+                            &empty_bvh,
+                            toast,
+                            "Metal",
+                            0,
+                            StatusToastLevel::Success,
+                        );
+                    });
+                }
+
+                let texts = collect_texts(&out);
+                assert!(
+                    texts.iter().any(|(t, _, _)| t.contains("Geöffnet")),
+                    "Status toast must remain visible at {w}x{h} ({mode:?}), got: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|(t, _, _)| t.contains("MMGS")),
+                    "Units button must remain visible at {w}x{h} ({mode:?})"
+                );
+
+                // Every status bar text must stay inside the viewport horizontally and have >= 4.5 contrast
+                for (t, r, col) in &texts {
+                    assert!(
+                        r.left() >= -1.0 && r.right() <= w + 1.0,
+                        "Status bar text '{t}' clipped horizontally ({r:?}) at {w}x{h}"
+                    );
+                    let ratio = wcag_contrast_ratio(*col, tk.status_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "Status bar text '{t}' contrast {ratio:.2}:1 < 4.5 in {mode:?} (fg={col:?}, bg={:?})",
+                        tk.status_bg
+                    );
+                }
+
+                // Zero pairwise text overlap
+                for i in 0..texts.len() {
+                    for j in (i + 1)..texts.len() {
+                        let inter = texts[i].1.intersect(texts[j].1);
+                        let ow = (inter.max.x - inter.min.x).max(0.0);
+                        let oh = (inter.max.y - inter.min.y).max(0.0);
+                        assert!(
+                            ow <= 0.5 || oh <= 0.5,
+                            "Status bar overlap at {w}x{h} ({mode:?}) between '{}' ({:?}) and '{}' ({:?})",
+                            texts[i].0,
+                            texts[i].1,
+                            texts[j].0,
+                            texts[j].1
+                        );
+                    }
                 }
             }
         }

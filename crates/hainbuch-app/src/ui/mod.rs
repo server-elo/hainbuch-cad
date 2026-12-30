@@ -19,7 +19,9 @@ pub use crate::startup::{
 };
 #[allow(unused_imports)]
 pub use dialogs::{
-    draw_async_file_load_overlay, draw_second_instance_warning_modal, draw_unsaved_changes_modal,
+    draw_async_file_load_overlay, draw_async_file_load_overlay_with_progress,
+    draw_fallback_file_path_modal, draw_second_instance_warning_modal, draw_unsaved_changes_modal,
+    FallbackFileDialogChoice, FallbackFileDialogMode, FallbackFileDialogState,
     SecondInstanceChoice, UnsavedChangesChoice, UnsavedPromptChoice, UnsavedPromptReason,
 };
 #[allow(unused_imports)]

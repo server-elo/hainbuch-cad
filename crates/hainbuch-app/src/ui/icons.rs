@@ -6,7 +6,8 @@
 
 use crate::commands::SketchTool;
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
+    active_theme_tokens, ThemeMode, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_NAVY, HAINBUCH_RED,
+    SW_SURFACE_WHITE,
 };
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 use hainbuch_core::FeatureKind;
@@ -341,13 +342,14 @@ pub fn draw_icon_button(
     let pad_y = 3.5_f32;
     let gap = if label.is_empty() { 0.0 } else { 5.0 };
 
+    let tk = active_theme_tokens();
     let font_id = FontId::proportional(12.0);
     let text_col = if !enabled {
-        Color32::from_gray(152)
+        tk.disabled_text
     } else if active {
-        HAINBUCH_RED
+        tk.accent_primary
     } else {
-        CAD_NAVY
+        tk.text_primary
     };
     let galley = ui
         .painter()
@@ -388,7 +390,7 @@ pub fn draw_icon_button(
             Vec2::splat(icon_size),
         );
         let icon_tint = if !enabled {
-            Some(Color32::from_gray(156))
+            Some(tk.disabled_text)
         } else {
             None
         };
@@ -444,10 +446,11 @@ pub fn draw_icon_chip(
             egui::StrokeKind::Inside,
         );
 
+        let tk = active_theme_tokens();
         let inset = (size * 0.16).clamp(2.5, 5.0);
         let icon_rect = rect.shrink(inset);
         let icon_tint = if !enabled {
-            Some(Color32::from_gray(156))
+            Some(tk.disabled_text)
         } else {
             None
         };
@@ -467,26 +470,23 @@ fn button_visuals(
     hovered: bool,
     pressed: bool,
 ) -> (Color32, Color32, f32) {
+    let tk = active_theme_tokens();
     if !enabled {
-        return (
-            Color32::from_rgb(245, 246, 248),
-            Color32::from_rgb(220, 224, 230),
-            1.0,
-        );
+        return (tk.faint_bg, tk.border, 1.0);
     }
     if pressed {
-        return (Color32::from_rgb(249, 224, 226), HAINBUCH_RED, 1.25);
+        return (tk.active_bg, tk.accent_primary, 1.25);
     }
     if active {
-        return (Color32::from_rgb(253, 234, 236), HAINBUCH_RED, 1.25);
+        return (tk.active_bg, tk.accent_primary, 1.25);
     }
     if hovered {
-        return (Color32::from_rgb(232, 241, 254), CAD_BLUE, 1.15);
+        return (tk.hover_bg, tk.accent_info, 1.15);
     }
     if highlighted {
-        return (Color32::from_rgb(235, 244, 255), CAD_BLUE, 1.2);
+        return (tk.info_bg, tk.accent_info, 1.2);
     }
-    (SW_SURFACE_WHITE, SW_BORDER, 1.0)
+    (tk.surface_bg, tk.border, 1.0)
 }
 
 struct Palette {
@@ -529,21 +529,41 @@ impl Palette {
                 white: Color32::from_rgba_unmultiplied(255, 255, 255, 180),
             }
         } else {
-            Self {
-                navy: CAD_NAVY,
-                blue: CAD_BLUE,
-                blue_fill: Color32::from_rgb(194, 220, 252),
-                gold_top: Color32::from_rgb(248, 214, 110),
-                gold_side: Color32::from_rgb(220, 170, 52),
-                gold_dark: Color32::from_rgb(138, 92, 16),
-                red: HAINBUCH_RED,
-                red_fill: Color32::from_rgb(252, 206, 208),
-                green: CAD_GREEN,
-                green_fill: Color32::from_rgb(196, 240, 214),
-                amber: CAD_AMBER,
-                slate: Color32::from_rgb(92, 114, 146),
-                steel: Color32::from_rgb(214, 222, 234),
-                white: SW_SURFACE_WHITE,
+            let tk = active_theme_tokens();
+            if tk.mode == ThemeMode::Light {
+                Self {
+                    navy: CAD_NAVY,
+                    blue: CAD_BLUE,
+                    blue_fill: Color32::from_rgb(194, 220, 252),
+                    gold_top: Color32::from_rgb(248, 214, 110),
+                    gold_side: Color32::from_rgb(220, 170, 52),
+                    gold_dark: Color32::from_rgb(138, 92, 16),
+                    red: HAINBUCH_RED,
+                    red_fill: Color32::from_rgb(252, 206, 208),
+                    green: CAD_GREEN,
+                    green_fill: Color32::from_rgb(196, 240, 214),
+                    amber: CAD_AMBER,
+                    slate: Color32::from_rgb(92, 114, 146),
+                    steel: Color32::from_rgb(214, 222, 234),
+                    white: SW_SURFACE_WHITE,
+                }
+            } else {
+                Self {
+                    navy: tk.text_primary,
+                    blue: tk.accent_info,
+                    blue_fill: tk.info_bg,
+                    gold_top: Color32::from_rgb(252, 224, 128),
+                    gold_side: Color32::from_rgb(232, 184, 68),
+                    gold_dark: Color32::from_rgb(176, 124, 28),
+                    red: tk.accent_primary,
+                    red_fill: tk.error_bg,
+                    green: tk.accent_success,
+                    green_fill: tk.success_bg,
+                    amber: tk.accent_warning,
+                    slate: tk.text_muted,
+                    steel: Color32::from_rgb(92, 108, 130),
+                    white: tk.surface_bg,
+                }
             }
         }
     }

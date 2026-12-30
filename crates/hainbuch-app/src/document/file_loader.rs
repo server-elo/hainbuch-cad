@@ -38,6 +38,13 @@ pub struct FileLoadProgress {
     pub generation: u64,
     pub file_name: String,
     pub phase_de: String,
+    /// Honest staged progress fraction in `0.0..=1.0` (initialized at `0.05`, strictly `< 1.0`
+    /// while work is in flight — NEVER `1.0` until completion!).
+    pub progress_pct: f32,
+    /// 1-based current stage index within [`Self::stage_total`].
+    pub stage_index: u8,
+    /// Total number of stages for the active file load workflow.
+    pub stage_total: u8,
     pub started_at: Instant,
     pub cancel_requested: bool,
 }
@@ -304,20 +311,67 @@ fn check_regular_non_empty_cad_file(path: &Path) -> Result<(), FileLoadError> {
 /// Shared by both asynchronous background loading and synchronous `DocumentController` import paths.
 #[allow(dead_code)]
 pub fn validate_cad_import_document_sync(
-    mut candidate_doc: PartDocument,
+    candidate_doc: PartDocument,
     import_feature_id: FeatureId,
     path: &Path,
     deflection_mm: f64,
     cancel: Option<&CancellationToken>,
 ) -> Result<(PartDocument, RebuildOutput), FileLoadError> {
+    validate_cad_import_document_inner(
+        candidate_doc,
+        import_feature_id,
+        path,
+        deflection_mm,
+        cancel,
+        false,
+        None,
+    )
+}
+
+fn validate_cad_import_document_inner(
+    mut candidate_doc: PartDocument,
+    import_feature_id: FeatureId,
+    path: &Path,
+    deflection_mm: f64,
+    cancel: Option<&CancellationToken>,
+    already_checked_regular_file: bool,
+    progress: Option<&Arc<Mutex<FileLoadProgress>>>,
+) -> Result<(PartDocument, RebuildOutput), FileLoadError> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(FileLoadError::cancelled_for(path));
     }
 
-    check_regular_non_empty_cad_file(path)?;
+    if !already_checked_regular_file {
+        if let Some(prog) = progress {
+            update_progress_stage(prog, "CAD-Datei wird validiert...", 0.20, 2, 5);
+        }
+        check_regular_non_empty_cad_file(path)?;
+    }
 
-    let mut cache = RebuildCache::default();
-    let mut out = candidate_doc.rebuild_incremental_cancellable(&mut cache, deflection_mm, cancel);
+    if let Some(prog) = progress {
+        update_progress_stage(
+            prog,
+            "Geometrie wird importiert / aufgebaut (OCCT)...",
+            0.40,
+            3,
+            5,
+        );
+    }
+
+    // For a standalone 1-feature external CAD import (`.step`/`.stl`/`.iges`/`.brep`), avoid
+    // passing a throwaway `RebuildCache` that would redundantly SHA-256 hash the external CAD
+    // file AND deep-clone the entire multi-thousand-face OCCT B-Rep solid (`st.try_clone()`)
+    // only to discard the cache immediately. Cooperative OCCT cancellation stays bound via
+    // `ScopedOcctCancelGuard`. Multi-feature append imports retain `rebuild_incremental_cancellable`
+    // for inter-feature cancellation checks.
+    let mut out = if candidate_doc.features.len() == 1 {
+        let _occt_cancel_guard =
+            cancel.map(|tok| hainbuch_kernel::ScopedOcctCancelGuard::bind(tok.kernel_flag()));
+        candidate_doc.rebuild(deflection_mm)
+    } else {
+        let mut cache = RebuildCache::default();
+        candidate_doc.rebuild_incremental_cancellable(&mut cache, deflection_mm, cancel)
+    };
 
     if out.cancelled || cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(FileLoadError::cancelled_for(path));
@@ -357,6 +411,15 @@ pub fn validate_cad_import_document_sync(
         });
     }
 
+    if let Some(prog) = progress {
+        update_progress_stage(
+            prog,
+            "Provenienz, PMI & Masse werden geprüft...",
+            0.85,
+            4,
+            5,
+        );
+    }
     candidate_doc.apply_cad_import_provenance(path, &out);
     out.mass_grams = candidate_doc
         .verified_mass_kg(&out)
@@ -379,10 +442,23 @@ pub fn validate_external_cad_import_sync(
     deflection_mm: f64,
     cancel: Option<&CancellationToken>,
 ) -> Result<(PartDocument, RebuildOutput, FeatureId), FileLoadError> {
+    validate_external_cad_import_with_progress(path, base_doc, deflection_mm, cancel, None)
+}
+
+fn validate_external_cad_import_with_progress(
+    path: &Path,
+    base_doc: Option<&PartDocument>,
+    deflection_mm: f64,
+    cancel: Option<&CancellationToken>,
+    progress: Option<&Arc<Mutex<FileLoadProgress>>>,
+) -> Result<(PartDocument, RebuildOutput, FeatureId), FileLoadError> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(FileLoadError::cancelled_for(path));
     }
 
+    if let Some(prog) = progress {
+        update_progress_stage(prog, "CAD-Datei wird validiert...", 0.20, 2, 5);
+    }
     check_regular_non_empty_cad_file(path)?;
 
     let fname = path
@@ -420,30 +496,38 @@ pub fn validate_external_cad_import_sync(
         }
     };
 
-    let (validated_doc, validated_out) = validate_cad_import_document_sync(
+    let (validated_doc, validated_out) = validate_cad_import_document_inner(
         candidate_doc,
         added_feature_id,
         path,
         deflection_mm,
         cancel,
+        true,
+        progress,
     )?;
 
     Ok((validated_doc, validated_out, added_feature_id))
 }
 
-fn update_progress_phase(progress: &Arc<Mutex<FileLoadProgress>>, phase_de: &str) {
+fn update_progress_stage(
+    progress: &Arc<Mutex<FileLoadProgress>>,
+    phase_de: &str,
+    progress_pct: f32,
+    stage_index: u8,
+    stage_total: u8,
+) {
+    let clamped_pct = progress_pct.clamp(0.0, 0.99);
+    let apply = |guard: &mut FileLoadProgress| {
+        if !guard.cancel_requested {
+            guard.phase_de = phase_de.to_string();
+            guard.progress_pct = clamped_pct;
+            guard.stage_index = stage_index;
+            guard.stage_total = stage_total;
+        }
+    };
     match progress.lock() {
-        Ok(mut guard) => {
-            if !guard.cancel_requested {
-                guard.phase_de = phase_de.to_string();
-            }
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            if !guard.cancel_requested {
-                guard.phase_de = phase_de.to_string();
-            }
-        }
+        Ok(mut guard) => apply(&mut guard),
+        Err(poisoned) => apply(&mut poisoned.into_inner()),
     }
 }
 
@@ -458,13 +542,14 @@ fn execute_open_path(
     cancel_token: &CancellationToken,
     progress: &Arc<Mutex<FileLoadProgress>>,
 ) -> Result<FileLoadPayload, FileLoadError> {
-    update_progress_phase(progress, "Datei wird geprüft...");
+    update_progress_stage(progress, "Datei wird geprüft...", 0.05, 1, 5);
     if is_job_cancelled(cancel_flag, cancel_token) {
         return Err(FileLoadError::cancelled_for(&path));
     }
 
     match OpenFileKind::from_path(&path) {
         OpenFileKind::Part => {
+            update_progress_stage(progress, "Bauteil-Datei wird eingelesen...", 0.20, 2, 5);
             let (mut doc, evidence_env) =
                 PartDocument::load_from_file_with_evidence(&path).map_err(|err| FileLoadError {
                     title_de: "Bauteil-Datei abgelehnt (Integritäts-/Dateifehler)".to_string(),
@@ -480,7 +565,13 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_phase(progress, "Geometrie wird importiert / aufgebaut (OCCT)...");
+            update_progress_stage(
+                progress,
+                "Geometrie wird importiert / aufgebaut (OCCT)...",
+                0.40,
+                3,
+                5,
+            );
             let mut cache = RebuildCache::default();
             let mut out = doc.rebuild_incremental_cancellable(
                 &mut cache,
@@ -491,7 +582,13 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_phase(progress, "Fertigstellung...");
+            update_progress_stage(
+                progress,
+                "Provenienz, PMI & Verknüpfungen werden geprüft...",
+                0.85,
+                4,
+                5,
+            );
             if doc.has_external_linked_cad_sources() {
                 let audit = doc.reconcile_linked_cad_sources(Some(&out));
                 if !audit.effective_material_verified {
@@ -499,6 +596,7 @@ fn execute_open_path(
                 }
             }
 
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 5, 5);
             Ok(FileLoadPayload::Part {
                 path,
                 doc,
@@ -507,7 +605,7 @@ fn execute_open_path(
             })
         }
         OpenFileKind::Project => {
-            update_progress_phase(progress, "Projektpaket wird entpackt...");
+            update_progress_stage(progress, "Projektpaket wird entpackt...", 0.20, 2, 5);
             let extract_dir = create_unique_project_extract_dir();
             let (mut package, report) =
                 match hainbuch_core::project::ProjectPackage::recover_and_open_hcproj(
@@ -535,7 +633,13 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_phase(progress, "Geometrie wird importiert / aufgebaut (OCCT)...");
+            update_progress_stage(
+                progress,
+                "Geometrie wird importiert / aufgebaut (OCCT)...",
+                0.40,
+                3,
+                5,
+            );
             let mut cache = RebuildCache::default();
             let mut out = package.part.rebuild_incremental_cancellable(
                 &mut cache,
@@ -547,7 +651,13 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_phase(progress, "Fertigstellung...");
+            update_progress_stage(
+                progress,
+                "Provenienz, PMI & Verknüpfungen werden geprüft...",
+                0.85,
+                4,
+                5,
+            );
             if package.part.has_external_linked_cad_sources() {
                 let audit = package.part.reconcile_linked_cad_sources(Some(&out));
                 if !audit.effective_material_verified {
@@ -555,6 +665,7 @@ fn execute_open_path(
                 }
             }
 
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 5, 5);
             Ok(FileLoadPayload::Project {
                 path,
                 package: Box::new(package),
@@ -564,7 +675,7 @@ fn execute_open_path(
             })
         }
         OpenFileKind::Assembly => {
-            update_progress_phase(progress, "Baugruppe wird geladen...");
+            update_progress_stage(progress, "Baugruppe wird geladen...", 0.40, 2, 3);
             let assembly = hainbuch_core::assembly::AssemblyDocument::load_from_file(&path)
                 .map_err(|err| FileLoadError {
                     title_de: "Baugruppe abgelehnt (Integritäts-/Dateifehler)".to_string(),
@@ -580,10 +691,11 @@ fn execute_open_path(
                 return Err(FileLoadError::cancelled_for(&path));
             }
 
-            update_progress_phase(progress, "Fertigstellung...");
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 3, 3);
             Ok(FileLoadPayload::Assembly { path, assembly })
         }
         OpenFileKind::Drawing => {
+            update_progress_stage(progress, "Zeichnung wird eingelesen...", 0.25, 2, 4);
             let meta = std::fs::metadata(&path).map_err(|err| FileLoadError {
                 title_de: "Zeichnung konnte nicht gelesen werden".to_string(),
                 detail_de: format!(
@@ -622,6 +734,7 @@ fn execute_open_path(
             if is_job_cancelled(cancel_flag, cancel_token) {
                 return Err(FileLoadError::cancelled_for(&path));
             }
+            update_progress_stage(progress, "Zeichnung wird verarbeitet...", 0.65, 3, 4);
             let drawing = hainbuch_core::drawing::DrawingDocument::from_json_str(&raw).map_err(
                 |err| FileLoadError {
                     title_de: "Zeichnung abgelehnt (Format-/Integritätsfehler)".to_string(),
@@ -633,21 +746,21 @@ fn execute_open_path(
                     cancelled: false,
                 },
             )?;
-            update_progress_phase(progress, "Fertigstellung...");
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 4, 4);
             Ok(FileLoadPayload::Drawing { path, drawing })
         }
         OpenFileKind::ExternalCad => {
-            update_progress_phase(progress, "Geometrie wird importiert / aufgebaut (OCCT)...");
-            let (doc, out, _fid) = validate_external_cad_import_sync(
+            let (doc, out, _fid) = validate_external_cad_import_with_progress(
                 &path,
                 None,
                 deflection_mm,
                 Some(cancel_token),
+                Some(progress),
             )?;
             if is_job_cancelled(cancel_flag, cancel_token) {
                 return Err(FileLoadError::cancelled_for(&path));
             }
-            update_progress_phase(progress, "Fertigstellung...");
+            update_progress_stage(progress, "Fertigstellung...", 0.96, 5, 5);
             Ok(FileLoadPayload::ExternalCadReplace { path, doc, out })
         }
         OpenFileKind::Unsupported => Err(FileLoadError {
@@ -669,23 +782,23 @@ fn execute_import_into_doc(
     cancel_token: &CancellationToken,
     progress: &Arc<Mutex<FileLoadProgress>>,
 ) -> Result<FileLoadPayload, FileLoadError> {
-    update_progress_phase(progress, "Datei wird geprüft...");
+    update_progress_stage(progress, "Datei wird geprüft...", 0.05, 1, 5);
     if is_job_cancelled(cancel_flag, cancel_token) {
         return Err(FileLoadError::cancelled_for(&path));
     }
 
-    update_progress_phase(progress, "Geometrie wird importiert / aufgebaut (OCCT)...");
-    let (doc, out, added_feature_id) = validate_external_cad_import_sync(
+    let (doc, out, added_feature_id) = validate_external_cad_import_with_progress(
         &path,
         Some(&base_doc),
         deflection_mm,
         Some(cancel_token),
+        Some(progress),
     )?;
     if is_job_cancelled(cancel_flag, cancel_token) {
         return Err(FileLoadError::cancelled_for(&path));
     }
 
-    update_progress_phase(progress, "Fertigstellung...");
+    update_progress_stage(progress, "Fertigstellung...", 0.96, 5, 5);
     Ok(FileLoadPayload::ExternalCadAppend {
         path,
         doc,
@@ -813,6 +926,9 @@ impl BackgroundFileLoader {
             generation,
             file_name: display_file_name(&path),
             phase_de: "Datei wird geprüft...".to_string(),
+            progress_pct: 0.05,
+            stage_index: 1,
+            stage_total: 5,
             started_at,
             cancel_requested: false,
         }));
@@ -1385,6 +1501,221 @@ mod tests {
         assert!(
             !extract_dir.exists(),
             "cleanup_payload_result must remove stale .hcproj extract_dir from disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_progress_percentage_starts_at_5_pct_never_100_pct_in_flight_and_advances() {
+        let dir = unique_test_dir("staged_progress");
+        let dn110 = examples_dir().join("spannflansch_dn110.hcad");
+        assert!(dn110.is_file());
+
+        // Export DN110 to STEP and STL so we verify staged progress across .hcad, .step, and .stl
+        let doc = PartDocument::load_from_file(&dn110).expect("load DN110");
+        let build = doc.rebuild(0.15);
+        let solid = build.solid.as_ref().expect("DN110 solid");
+
+        let step_path = dir.join("dn110_staged.step");
+        solid.export_step(&step_path).expect("export DN110 STEP");
+        let stl_path = dir.join("dn110_staged.stl");
+        solid.export_stl(&stl_path, 0.25).expect("export DN110 STL");
+
+        let mut loader = BackgroundFileLoader::new();
+        for probe_path in [dn110, step_path, stl_path] {
+            let gen = loader.start_open(probe_path.clone(), 0.15);
+            let mut max_seen: f32 = 0.0;
+            let mut saw_progress = false;
+            if let Some(p0) = loader.progress() {
+                saw_progress = true;
+                assert_eq!(p0.generation, gen);
+                assert!(
+                    (0.05..1.0).contains(&p0.progress_pct),
+                    "initial progress_pct for {} must be in [0.05, 1.0), got {}",
+                    probe_path.display(),
+                    p0.progress_pct
+                );
+                assert!(p0.stage_index >= 1 && p0.stage_index <= p0.stage_total);
+                max_seen = p0.progress_pct;
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let done = loop {
+                if let Some(p) = loader.progress() {
+                    saw_progress = true;
+                    assert!(
+                        p.progress_pct >= max_seen - 1e-6 && p.progress_pct < 1.0,
+                        "progress_pct for {} must be monotonic and strictly < 1.0 while in flight (prev={max_seen}, cur={})",
+                        probe_path.display(),
+                        p.progress_pct
+                    );
+                    assert!(
+                        p.stage_index >= 1 && p.stage_index <= p.stage_total,
+                        "invalid stage {}/{} for {}",
+                        p.stage_index,
+                        p.stage_total,
+                        probe_path.display()
+                    );
+                    max_seen = p.progress_pct;
+                }
+                if let Some(c) = loader.poll() {
+                    break c;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout loading {}",
+                    probe_path.display()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert!(saw_progress, "expected at least one progress snapshot");
+            assert!(
+                done.result.is_ok(),
+                "expected clean load for {}, got {:?}",
+                probe_path.display(),
+                done.result.err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Generates a guaranteed closed, watertight binary STL cylinder with exact triangle count
+    /// `4 * radial_segments` (`2 * radial_segments` side tris + `2 * radial_segments` cap tris)
+    /// for reproducible OCCT STL load-scaling telemetry.
+    fn write_watertight_cylinder_binary_stl(path: &Path, radial_segments: usize) -> usize {
+        use std::io::Write;
+        let n = radial_segments.max(8);
+        let r = 50.0f32;
+        let h = 40.0f32;
+        let mut tris: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::with_capacity(n * 4);
+        let mut ring_bot = Vec::with_capacity(n);
+        let mut ring_top = Vec::with_capacity(n);
+        for i in 0..n {
+            let ang = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+            let x = (r as f64 * ang.cos()) as f32;
+            let z = (r as f64 * ang.sin()) as f32;
+            ring_bot.push([x, 0.0, z]);
+            ring_top.push([x, h, z]);
+        }
+        let center_bot = [0.0f32, 0.0, 0.0];
+        let center_top = [0.0f32, h, 0.0];
+        for i in 0..n {
+            let j = (i + 1) % n;
+            // Side quad split into 2 outward-facing CCW triangles
+            tris.push((ring_bot[i], ring_top[i], ring_top[j]));
+            tris.push((ring_bot[i], ring_top[j], ring_bot[j]));
+            // Top cap (normal +Y)
+            tris.push((center_top, ring_top[j], ring_top[i]));
+            // Bottom cap (normal -Y)
+            tris.push((center_bot, ring_bot[i], ring_bot[j]));
+        }
+        let mut f = std::fs::File::create(path).expect("create binary stl");
+        let mut header = [0u8; 80];
+        let label = b"Hainbuch CAD Watertight STL Scaling Probe";
+        header[..label.len()].copy_from_slice(label);
+        f.write_all(&header).expect("write stl header");
+        f.write_all(&(tris.len() as u32).to_le_bytes())
+            .expect("write tri count");
+        for (a, b, c) in &tris {
+            let ux = b[0] - a[0];
+            let uy = b[1] - a[1];
+            let uz = b[2] - a[2];
+            let vx = c[0] - a[0];
+            let vy = c[1] - a[1];
+            let vz = c[2] - a[2];
+            let nx = uy * vz - uz * vy;
+            let ny = uz * vx - ux * vz;
+            let nz = ux * vy - uy * vx;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+            for val in [
+                nx / len,
+                ny / len,
+                nz / len,
+                a[0],
+                a[1],
+                a[2],
+                b[0],
+                b[1],
+                b[2],
+                c[0],
+                c[1],
+                c[2],
+            ] {
+                f.write_all(&val.to_le_bytes()).expect("write float");
+            }
+            f.write_all(&0u16.to_le_bytes()).expect("write attr");
+        }
+        tris.len()
+    }
+
+    #[test]
+    fn heavy_step_hcad_and_stl_load_profile_telemetry() {
+        let dir = unique_test_dir("load_profile");
+        let dn110_hcad = examples_dir().join("spannflansch_dn110.hcad");
+        let futter_hcad = examples_dir().join("futterkoerper_toplus_mini_65_ap140_10000747.hcad");
+        assert!(dn110_hcad.is_file());
+        assert!(futter_hcad.is_file());
+
+        let mut loader = BackgroundFileLoader::new();
+
+        // 1. DN110 .hcad
+        let _ = loader.start_open(dn110_hcad.clone(), 0.15);
+        let done_dn110 = wait_for_loader(&mut loader, Duration::from_secs(60));
+        let dn110_ms = done_dn110.elapsed_ms;
+        let dn110_solid = match done_dn110.result {
+            Ok(FileLoadPayload::Part { out, .. }) => out.solid.expect("DN110 solid"),
+            other => panic!("expected DN110 Part payload, got {:?}", other.err()),
+        };
+
+        // 2. Export DN110.step and measure BackgroundFileLoader load
+        let dn110_step = dir.join("DN110.step");
+        dn110_solid
+            .export_step(&dn110_step)
+            .expect("export DN110.step");
+        let _ = loader.start_open(dn110_step.clone(), 0.15);
+        let done_step = wait_for_loader(&mut loader, Duration::from_secs(60));
+        let step_ms = done_step.elapsed_ms;
+        assert!(done_step.result.is_ok(), "DN110.step load must succeed");
+
+        // 3. Futterkoerper .hcad
+        let _ = loader.start_open(futter_hcad.clone(), 0.15);
+        let done_futter = wait_for_loader(&mut loader, Duration::from_secs(120));
+        let futter_ms = done_futter.elapsed_ms;
+        assert!(
+            done_futter.result.is_ok(),
+            "Futterkoerper .hcad load must succeed: {:?}",
+            done_futter.result.err()
+        );
+
+        // 4. Watertight ~2,000-triangle binary STL (500 radial segments = 2,000 triangles)
+        let stl_2k = dir.join("probe_2k.stl");
+        let n_2k = write_watertight_cylinder_binary_stl(&stl_2k, 500);
+        assert_eq!(n_2k, 2_000);
+        let _ = loader.start_open(stl_2k.clone(), 0.15);
+        let done_2k = wait_for_loader(&mut loader, Duration::from_secs(120));
+        let stl_2k_ms = done_2k.elapsed_ms;
+        assert!(
+            done_2k.result.is_ok(),
+            "2,000-tri STL load must succeed: {:?}",
+            done_2k.result.err()
+        );
+
+        // 5. Watertight ~10,000-triangle binary STL (2,500 radial segments = 10,000 triangles)
+        let stl_10k = dir.join("probe_10k.stl");
+        let n_10k = write_watertight_cylinder_binary_stl(&stl_10k, 2_500);
+        assert_eq!(n_10k, 10_000);
+        let _ = loader.start_open(stl_10k.clone(), 0.15);
+        let done_10k = wait_for_loader(&mut loader, Duration::from_secs(300));
+        let stl_10k_ms = done_10k.elapsed_ms;
+        assert!(
+            done_10k.result.is_ok(),
+            "10,000-tri STL load must succeed: {:?}",
+            done_10k.result.err()
+        );
+
+        eprintln!(
+            "[FILE_LOADER_PROFILE] DN110.hcad={dn110_ms:.1}ms | DN110.step={step_ms:.1}ms | Futterkoerper.hcad={futter_ms:.1}ms | STL_2000tri={stl_2k_ms:.1}ms | STL_10000tri={stl_10k_ms:.1}ms"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

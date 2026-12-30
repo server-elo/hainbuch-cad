@@ -14,10 +14,11 @@ use crate::document::{
 use crate::ui::command_palette::{draw_command_palette, CommandPaletteState};
 use crate::ui::command_registry::{CommandTarget, PanelToggleTarget};
 use crate::ui::dialogs::{
-    draw_async_file_load_overlay, draw_dialogs, draw_second_instance_warning_modal,
-    draw_unsaved_changes_modal, DialogAction, FeatureWorksDialogStatus, FeatureWorksScanIdentity,
-    MassPropsDialogState, MeasurePick, SecondInstanceChoice, UnsavedPromptChoice,
-    UnsavedPromptReason,
+    draw_async_file_load_overlay_with_progress, draw_dialogs, draw_fallback_file_path_modal,
+    draw_second_instance_warning_modal, draw_unsaved_changes_modal, DialogAction,
+    FallbackFileDialogChoice, FallbackFileDialogMode, FallbackFileDialogState,
+    FeatureWorksDialogStatus, FeatureWorksScanIdentity, MassPropsDialogState, MeasurePick,
+    SecondInstanceChoice, UnsavedPromptChoice, UnsavedPromptReason,
 };
 use crate::ui::feature_manager::{
     draw_feature_manager_with_status, FeatureManagerState, FeatureTreeAction,
@@ -163,6 +164,7 @@ pub struct HainbuchCadApp {
     show_view_popup: bool,
     show_shortcuts_modal: bool,
     command_palette: CommandPaletteState,
+    fallback_file_dialog: FallbackFileDialogState,
     applied_theme_mode: ThemeMode,
     show_about_modal: bool,
     show_recovery_prompt: bool,
@@ -182,6 +184,8 @@ pub struct HainbuchCadApp {
     gpu_backend_name: String,
     #[cfg(test)]
     suppress_native_file_dialogs_for_test: bool,
+    #[cfg(test)]
+    force_fallback_file_dialog_for_test: bool,
     #[cfg(test)]
     ctrl_o_open_triggered_count: usize,
     #[cfg(test)]
@@ -1013,6 +1017,7 @@ impl HainbuchCadApp {
             show_view_popup: false,
             show_shortcuts_modal: false,
             command_palette: CommandPaletteState::default(),
+            fallback_file_dialog: FallbackFileDialogState::default(),
             applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: !is_secondary_instance && autosave::has_recovery_autosave(),
@@ -1032,6 +1037,8 @@ impl HainbuchCadApp {
             gpu_backend_name,
             #[cfg(test)]
             suppress_native_file_dialogs_for_test: false,
+            #[cfg(test)]
+            force_fallback_file_dialog_for_test: false,
             #[cfg(test)]
             ctrl_o_open_triggered_count: 0,
             #[cfg(test)]
@@ -1158,6 +1165,7 @@ impl HainbuchCadApp {
             show_view_popup: false,
             show_shortcuts_modal: false,
             command_palette: CommandPaletteState::default(),
+            fallback_file_dialog: FallbackFileDialogState::default(),
             applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: false,
@@ -1176,6 +1184,7 @@ impl HainbuchCadApp {
             status_toast_level_text: String::new(),
             gpu_backend_name: "headless-test".to_string(),
             suppress_native_file_dialogs_for_test: true,
+            force_fallback_file_dialog_for_test: false,
             ctrl_o_open_triggered_count: 0,
             pending_open_dialog_triggered_count: 0,
         }
@@ -1438,7 +1447,7 @@ impl HainbuchCadApp {
                     out,
                     Some(path.clone()),
                     None,
-                    true,
+                    false,
                     &undo_label,
                     false,
                 );
@@ -1512,7 +1521,7 @@ impl HainbuchCadApp {
                     out,
                     None,
                     Some(path.clone()),
-                    true,
+                    false,
                     &undo_label,
                     false,
                 );
@@ -1646,7 +1655,7 @@ impl HainbuchCadApp {
                     out,
                     None,
                     None,
-                    true,
+                    false,
                     &undo_label,
                     false,
                 );
@@ -1725,7 +1734,7 @@ impl HainbuchCadApp {
         self.ribbon_tab = RibbonTab::Sketch;
         self.center_mode = CenterMode::Viewport3D;
         self.ctrl
-            .replace_document(Self::default_startup_document(), None, None, true);
+            .replace_document(Self::default_startup_document(), None, None, false);
         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
         self.reset_workspaces_for_standalone_part();
         self.cleanup_project_temp_dir();
@@ -1749,7 +1758,7 @@ impl HainbuchCadApp {
         self.appearance_override_rgb = None;
         self.appearance_override_pbr = None;
         self.ctrl
-            .replace_document(PartDocument::sample_hainbuch_flange(), None, None, true);
+            .replace_document(PartDocument::sample_hainbuch_flange(), None, None, false);
         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
         self.reset_workspaces_for_standalone_part();
         self.cleanup_project_temp_dir();
@@ -1757,30 +1766,188 @@ impl HainbuchCadApp {
         self.set_status_ok("HAINBUCH Spannflansch DN110 geladen");
     }
 
+    fn has_native_file_dialog_backend() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    fn fallback_dialog_initial_path(
+        &self,
+        mode: FallbackFileDialogMode,
+    ) -> Option<std::path::PathBuf> {
+        let base_dir = self
+            .ctrl
+            .current_file
+            .as_deref()
+            .or(self.ctrl.current_project_file.as_deref())
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                self.fallback_file_dialog
+                    .current_dir
+                    .is_dir()
+                    .then(|| self.fallback_file_dialog.current_dir.clone())
+            })
+            .or_else(|| std::env::current_dir().ok());
+        if mode.is_save() {
+            let ext = mode.default_extension().unwrap_or("hcad");
+            let file_name = format!("{}.{ext}", self.ctrl.doc.name);
+            Some(match base_dir {
+                Some(dir) => dir.join(file_name),
+                None => std::path::PathBuf::from(file_name),
+            })
+        } else {
+            base_dir
+        }
+    }
+
+    fn open_fallback_file_dialog(&mut self, mode: FallbackFileDialogMode) {
+        let initial = self.fallback_dialog_initial_path(mode);
+        self.fallback_file_dialog.open_for(
+            mode,
+            initial.as_deref(),
+            Some(
+                "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen.",
+            ),
+        );
+        self.set_status_warning(
+            "Nativer Dateidialog nicht verfügbar — direkter Pfad-Dialog geöffnet",
+        );
+    }
+
+    fn pick_file_or_open_fallback(
+        &mut self,
+        mode: FallbackFileDialogMode,
+        native_pick: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        let force_fallback = self.force_fallback_file_dialog_for_test;
+        #[cfg(not(test))]
+        let force_fallback = false;
+
+        if force_fallback || !Self::has_native_file_dialog_backend() {
+            self.open_fallback_file_dialog(mode);
+            return None;
+        }
+
+        #[cfg(test)]
+        if self.suppress_native_file_dialogs_for_test {
+            return None;
+        }
+
+        let t0 = std::time::Instant::now();
+        if let Some(path) = native_pick() {
+            return Some(path);
+        }
+        if t0.elapsed() < std::time::Duration::from_millis(60) {
+            self.open_fallback_file_dialog(mode);
+        }
+        None
+    }
+
+    fn show_fallback_file_dialog_modal(&mut self, ctx: &egui::Context) {
+        if !self.fallback_file_dialog.open {
+            return;
+        }
+        let mode = self.fallback_file_dialog.mode;
+        match draw_fallback_file_path_modal(ctx, &mut self.fallback_file_dialog) {
+            FallbackFileDialogChoice::None => {}
+            FallbackFileDialogChoice::Cancelled => {
+                if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                self.set_status_info("Dateiauswahl abgebrochen");
+            }
+            FallbackFileDialogChoice::Confirmed(path) => {
+                if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                match mode {
+                    FallbackFileDialogMode::OpenAny | FallbackFileDialogMode::OpenProject => {
+                        self.start_async_file_open(path);
+                    }
+                    FallbackFileDialogMode::ImportCad => {
+                        self.start_async_cad_import(path);
+                    }
+                    FallbackFileDialogMode::SaveHcad => {
+                        if self.save_hcad_to_path(&path).is_ok() {
+                            self.set_status_ok(format!("Gespeichert unter: {}", path.display()));
+                        }
+                    }
+                    FallbackFileDialogMode::SaveProject => {
+                        let _ = self.save_hcproj_to_path(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_blocking_centered_modal_open(&self) -> bool {
+        self.show_second_instance_warning
+            || self.file_loader.is_busy()
+            || self.fallback_file_dialog.open
+            || self.pending_unsaved_action.is_some()
+            || self.show_unsaved_close_confirm
+            || self.show_recovery_prompt
+            || self.command_palette.open
+            || self.show_about_modal
+            || self.show_shortcuts_modal
+    }
+
+    fn start_edit_feature(&mut self, edit_fid: FeatureId) {
+        if self.ctrl.doc.feature(edit_fid).is_none() {
+            return;
+        }
+        if self.pending_cmd.is_some() {
+            self.cancel_pending_cmd_headless();
+        }
+        self.tree_state.selected_feature = Some(edit_fid);
+        self.tree_state.multi_selected = vec![edit_fid];
+        self.center_mode = CenterMode::Viewport3D;
+        self.ribbon_tab = RibbonTab::Features;
+        if self.panels.unified_left_tabs {
+            self.panels.select_left_tab(LeftManagerTab::PropertyManager);
+        } else {
+            self.panels.show_property_manager = true;
+        }
+        self.set_status_info(format!("Feature #{edit_fid} zum Bearbeiten geöffnet"));
+    }
+
     fn open_file_dialog_now(&mut self) {
         #[cfg(test)]
         {
             self.pending_open_dialog_triggered_count =
                 self.pending_open_dialog_triggered_count.saturating_add(1);
-            if self.suppress_native_file_dialogs_for_test {
+            if !self.force_fallback_file_dialog_for_test
+                && self.suppress_native_file_dialogs_for_test
+            {
                 self.set_status_info("Datei-Öffnen-Dialog angefordert (Testmodus)");
                 return;
             }
         }
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter(
-                "Hainbuch CAD (Teil / Projekt / Baugruppe / Zeichnung / CAD)",
-                &[
-                    "hcad", "hcpart", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges", "igs",
-                    "brep", "brp", "stl", "json",
-                ],
-            )
-            .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
-            .add_filter("Hainbuch Projektpaket", &["hcproj"])
-            .add_filter("Hainbuch Baugruppe", &["hcasm"])
-            .add_filter("Hainbuch Zeichnung", &["hcdrw"])
-            .pick_file()
-        {
+        if let Some(p) = self.pick_file_or_open_fallback(FallbackFileDialogMode::OpenAny, || {
+            rfd::FileDialog::new()
+                .add_filter(
+                    "Hainbuch CAD (Teil / Projekt / Baugruppe / Zeichnung / CAD)",
+                    &[
+                        "hcad", "hcpart", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges", "igs",
+                        "brep", "brp", "stl", "json",
+                    ],
+                )
+                .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
+                .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                .add_filter("Hainbuch Baugruppe", &["hcasm"])
+                .add_filter("Hainbuch Zeichnung", &["hcdrw"])
+                .pick_file()
+        }) {
             self.start_async_file_open(p);
         }
     }
@@ -1790,21 +1957,26 @@ impl HainbuchCadApp {
         {
             self.pending_open_dialog_triggered_count =
                 self.pending_open_dialog_triggered_count.saturating_add(1);
-            if self.suppress_native_file_dialogs_for_test {
+            if !self.force_fallback_file_dialog_for_test
+                && self.suppress_native_file_dialogs_for_test
+            {
                 self.set_status_info("Projektpaket-Öffnen-Dialog angefordert (Testmodus)");
                 return;
             }
         }
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Hainbuch Projektpaket", &["hcproj"])
-            .add_filter(
-                "Hainbuch CAD (Alle Formate)",
-                &[
-                    "hcproj", "hcad", "hcpart", "hcasm", "hcdrw", "step", "stp", "iges", "igs",
-                    "brep", "brp", "stl", "json",
-                ],
-            )
-            .pick_file()
+        if let Some(p) =
+            self.pick_file_or_open_fallback(FallbackFileDialogMode::OpenProject, || {
+                rfd::FileDialog::new()
+                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                    .add_filter(
+                        "Hainbuch CAD (Alle Formate)",
+                        &[
+                            "hcproj", "hcad", "hcpart", "hcasm", "hcdrw", "step", "stp", "iges",
+                            "igs", "brep", "brp", "stl", "json",
+                        ],
+                    )
+                    .pick_file()
+            })
         {
             self.start_async_file_open(p);
         }
@@ -1862,15 +2034,13 @@ impl HainbuchCadApp {
         if let Some(proj_path) = self.ctrl.current_project_file.clone() {
             return self.save_hcproj_to_path(&proj_path).is_ok();
         }
-        #[cfg(test)]
-        if self.suppress_native_file_dialogs_for_test {
-            return false;
-        }
-        if let Some(p) = rfd::FileDialog::new()
-            .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
-            .add_filter("Hainbuch CAD", &["hcad"])
-            .save_file()
-        {
+        let default_name = format!("{}.hcad", self.ctrl.doc.name);
+        if let Some(p) = self.pick_file_or_open_fallback(FallbackFileDialogMode::SaveHcad, || {
+            rfd::FileDialog::new()
+                .set_file_name(default_name)
+                .add_filter("Hainbuch CAD", &["hcad"])
+                .save_file()
+        }) {
             self.save_hcad_to_path(&p).is_ok()
         } else {
             false
@@ -8479,7 +8649,7 @@ impl HainbuchCadApp {
                         let _ = self.workspaces.assembly.sync_motion_freshness();
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.ctrl
-                            .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
+                            .replace_document(pkg.part, None, Some(path.to_path_buf()), false);
                         self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.sync_drawing_freshness();
@@ -8569,7 +8739,7 @@ impl HainbuchCadApp {
                     self.appearance_override_rgb = None;
                     self.appearance_override_pbr = None;
                     self.ctrl
-                        .replace_document(loaded, Some(path.to_path_buf()), None, true);
+                        .replace_document(loaded, Some(path.to_path_buf()), None, false);
                     self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
                     self.reset_workspaces_for_standalone_part();
                     self.cleanup_project_temp_dir();
@@ -8730,7 +8900,7 @@ impl HainbuchCadApp {
                             validated_out,
                             None,
                             None,
-                            true,
+                            false,
                             &undo_label,
                             false,
                         );
@@ -9456,21 +9626,30 @@ impl HainbuchCadApp {
                 self.request_guarded_document_action(ctx, PendingUnsavedAction::OpenFileDialog);
             }
             RibbonAction::SaveHcad => {
-                let target = self.ctrl.current_file.clone().or_else(|| {
-                    rfd::FileDialog::new()
-                        .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
-                        .add_filter("Hainbuch CAD", &["hcad"])
-                        .save_file()
-                });
+                let target = if let Some(existing) = self.ctrl.current_file.clone() {
+                    Some(existing)
+                } else {
+                    let default_name = format!("{}.hcad", self.ctrl.doc.name);
+                    self.pick_file_or_open_fallback(FallbackFileDialogMode::SaveHcad, || {
+                        rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("Hainbuch CAD", &["hcad"])
+                            .save_file()
+                    })
+                };
                 if let Some(p) = target {
                     let _ = self.save_hcad_to_path(&p);
                 }
             }
             RibbonAction::SaveAsHcad => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
-                    .add_filter("Hainbuch CAD", &["hcad"])
-                    .save_file()
+                let default_name = format!("{}.hcad", self.ctrl.doc.name);
+                if let Some(p) =
+                    self.pick_file_or_open_fallback(FallbackFileDialogMode::SaveHcad, || {
+                        rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("Hainbuch CAD", &["hcad"])
+                            .save_file()
+                    })
                 {
                     if self.save_hcad_to_path(&p).is_ok() {
                         self.set_status_ok(format!("Gespeichert unter: {}", p.display()));
@@ -9482,24 +9661,30 @@ impl HainbuchCadApp {
             }
             RibbonAction::SaveProjectPackage => {
                 let default_name = format!("{}.hcproj", self.ctrl.doc.name);
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(default_name)
-                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
-                    .save_file()
+                if let Some(p) =
+                    self.pick_file_or_open_fallback(FallbackFileDialogMode::SaveProject, || {
+                        rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                            .save_file()
+                    })
                 {
                     let _ = self.save_hcproj_to_path(&p);
                 }
             }
             RibbonAction::ImportStep => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "CAD-Dateien (STEP/IGES/BREP/STL)",
-                        &[
-                            "step", "stp", "iges", "igs", "brep", "brp", "stl", "STEP", "STP",
-                            "IGES", "IGS", "BREP", "BRP", "STL",
-                        ],
-                    )
-                    .pick_file()
+                if let Some(p) =
+                    self.pick_file_or_open_fallback(FallbackFileDialogMode::ImportCad, || {
+                        rfd::FileDialog::new()
+                            .add_filter(
+                                "CAD-Dateien (STEP/IGES/BREP/STL)",
+                                &[
+                                    "step", "stp", "iges", "igs", "brep", "brp", "stl", "STEP",
+                                    "STP", "IGES", "IGS", "BREP", "BRP", "STL",
+                                ],
+                            )
+                            .pick_file()
+                    })
                 {
                     self.start_async_cad_import(p);
                 }
@@ -9618,7 +9803,7 @@ impl HainbuchCadApp {
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.appearance_override_pbr = None;
-                    self.ctrl.replace_document(sess.part, None, None, true);
+                    self.ctrl.replace_document(sess.part, None, None, false);
                     self.reset_workspaces_for_standalone_part();
                     if let Some(asm) = sess.assembly {
                         self.workspaces.assembly.load_assembly(asm);
@@ -10037,6 +10222,14 @@ impl HainbuchCadApp {
 
                 // Full Hainbuch CAD mouse bindings alongside Mac Trackpad support:
                 // - Middle Mouse Button drag = Orbit (Drehen)
+                // Clear stale widget keyboard focus when interacting with the 3D viewport so
+                // global shortcuts (Ctrl+Z / Ctrl+Y / Ctrl+B) are never stuck behind sidebar focus.
+                if response.clicked() || response.drag_started() {
+                    if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                    }
+                }
+
                 // - Left-Drag (non-marquee) = Orbit (Drehen)
                 // - Shift + Middle Mouse Button drag = Pan (Verschieben)
                 // - Shift + Left-Drag OR Right-Drag = Pan (Verschieben)
@@ -12785,6 +12978,7 @@ impl HainbuchCadApp {
                             .map(|f| (f.id, f.name.clone()))
                             .collect()
                     };
+                    let tk = active_theme_tokens();
                     let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
                     egui::Area::new(egui::Id::new("sketch_plane_select_banner_v3"))
                         .anchor(
@@ -12798,13 +12992,13 @@ impl HainbuchCadApp {
                         .show(ctx, |ui| {
                             ui.set_max_width(banner_max_w);
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgba_unmultiplied(255, 250, 242, 246))
+                                .fill(tk.surface_bg)
                                 .stroke(Stroke::new(
                                     1.5_f32,
                                     if edit_fid_opt.is_some() {
-                                        CAD_BLUE
+                                        tk.accent_info
                                     } else {
-                                        HAINBUCH_RED
+                                        tk.accent_primary
                                     },
                                 ))
                                 .show(ui, |ui| {
@@ -12813,14 +13007,14 @@ impl HainbuchCadApp {
                                             egui::RichText::new(banner_title)
                                                 .strong()
                                                 .size(11.8)
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                         );
                                         ui.add_space(3.0);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 egui::RichText::new("Schnellwahl:")
                                                     .small()
-                                                    .color(CAD_MUTED),
+                                                    .color(tk.text_muted),
                                             );
                                             for bp in [
                                                 BasePlane::Front,
@@ -12831,11 +13025,19 @@ impl HainbuchCadApp {
                                                 BasePlane::Left,
                                             ] {
                                                 let col = bp.color();
-                                                let btn_col = Color32::from_rgb(
-                                                    (col[0] * 185.0) as u8,
-                                                    (col[1] * 185.0) as u8,
-                                                    (col[2] * 185.0) as u8,
-                                                );
+                                                let btn_col = if tk.mode == ThemeMode::Light {
+                                                    Color32::from_rgb(
+                                                        (col[0] * 185.0) as u8,
+                                                        (col[1] * 185.0) as u8,
+                                                        (col[2] * 185.0) as u8,
+                                                    )
+                                                } else {
+                                                    Color32::from_rgb(
+                                                        (120.0 + col[0] * 135.0).min(255.0) as u8,
+                                                        (120.0 + col[1] * 135.0).min(255.0) as u8,
+                                                        (120.0 + col[2] * 135.0).min(255.0) as u8,
+                                                    )
+                                                };
                                                 let btn = ui.small_button(
                                                     egui::RichText::new(bp.short_label())
                                                         .strong()
@@ -12854,7 +13056,7 @@ impl HainbuchCadApp {
                                                 let btn = ui.small_button(
                                                     egui::RichText::new(rname)
                                                         .strong()
-                                                        .color(CAD_AMBER),
+                                                        .color(tk.accent_warning),
                                                 );
                                                 if btn.hovered() {
                                                     new_banner_hover =
@@ -12869,7 +13071,7 @@ impl HainbuchCadApp {
                                             if ui
                                                 .small_button(
                                                     egui::RichText::new("Abbrechen")
-                                                        .color(HAINBUCH_RED),
+                                                        .color(tk.accent_primary),
                                                 )
                                                 .clicked()
                                             {
@@ -12967,6 +13169,7 @@ impl HainbuchCadApp {
                                     )
                                 }
                             };
+                            let tk = active_theme_tokens();
                             let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
                             egui::Area::new(egui::Id::new("hole_wizard_two_step_banner_v11"))
                                 .anchor(
@@ -12980,7 +13183,7 @@ impl HainbuchCadApp {
                                 .show(ctx, |ui| {
                                     ui.set_max_width(banner_max_w);
                                     egui::Frame::popup(ui.style())
-                                        .fill(Color32::from_rgba_unmultiplied(248, 251, 255, 246))
+                                        .fill(tk.surface_bg)
                                         .stroke(Stroke::new(1.5_f32, border_col))
                                         .show(ui, |ui| {
                                             ui.horizontal_wrapped(|ui| {
@@ -12988,14 +13191,14 @@ impl HainbuchCadApp {
                                                     egui::RichText::new(title_txt)
                                                         .strong()
                                                         .size(11.8)
-                                                        .color(CAD_NAVY),
+                                                        .color(tk.text_primary),
                                                 );
                                                 if show_ok
                                                     && ui
                                                         .small_button(
                                                             egui::RichText::new("OK")
                                                                 .strong()
-                                                                .color(CAD_GREEN),
+                                                                .color(tk.accent_success),
                                                         )
                                                         .clicked()
                                                 {
@@ -13005,7 +13208,7 @@ impl HainbuchCadApp {
                                                     && ui
                                                         .small_button(
                                                             egui::RichText::new("Andere Flaeche")
-                                                                .color(CAD_BLUE),
+                                                                .color(tk.accent_info),
                                                         )
                                                         .clicked()
                                                 {
@@ -13014,7 +13217,7 @@ impl HainbuchCadApp {
                                                 if ui
                                                     .small_button(
                                                         egui::RichText::new("Abbrechen")
-                                                            .color(HAINBUCH_RED),
+                                                            .color(tk.accent_primary),
                                                     )
                                                     .clicked()
                                                 {
@@ -13049,6 +13252,7 @@ impl HainbuchCadApp {
                     if let Some(sel_pt) = self.selected_plane {
                         let pname = self.plane_display_name(sel_pt);
                         let is_vis = self.is_plane_persistently_visible(sel_pt);
+                        let tk = active_theme_tokens();
                         let mini_max_w = (rect.width() - 28.0).clamp(240.0, 560.0);
                         egui::Area::new(egui::Id::new("plane_mini_toolbar_v3"))
                             .anchor(
@@ -13062,21 +13266,21 @@ impl HainbuchCadApp {
                             .show(ctx, |ui| {
                                 ui.set_max_width(mini_max_w);
                                 egui::Frame::popup(ui.style())
-                                    .fill(Color32::from_rgba_unmultiplied(250, 252, 255, 244))
-                                    .stroke(Stroke::new(1.2_f32, CAD_BLUE))
+                                    .fill(tk.surface_bg)
+                                    .stroke(Stroke::new(1.2_f32, tk.accent_info))
                                     .show(ui, |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 egui::RichText::new(&pname)
                                                     .strong()
                                                     .size(11.5)
-                                                    .color(CAD_NAVY),
+                                                    .color(tk.text_primary),
                                             );
                                             if !is_vis {
                                                 ui.label(
                                                     egui::RichText::new("(aus)")
                                                         .small()
-                                                        .color(CAD_MUTED),
+                                                        .color(tk.text_muted),
                                                 );
                                             }
                                             ui.separator();
@@ -13084,7 +13288,7 @@ impl HainbuchCadApp {
                                                 .small_button(
                                                     egui::RichText::new("Skizze")
                                                         .strong()
-                                                        .color(HAINBUCH_RED),
+                                                        .color(tk.accent_primary),
                                                 )
                                                 .on_hover_text(
                                                     "Neue Skizze auf dieser Ebene starten",
@@ -13166,8 +13370,93 @@ impl HainbuchCadApp {
                     self.toggle_plane_visibility(pt);
                 }
 
+                // Empty-Start Welcome Card inside 3D viewport (0 OCCT calls, 0 idle repaints)
+                let mut welcome_action: Option<RibbonAction> = None;
+                let show_empty_welcome = self.ctrl.doc.features.is_empty()
+                    && self.center_mode == CenterMode::Viewport3D
+                    && !self.file_loader.is_busy()
+                    && self.pending_cmd.is_none()
+                    && self.active_sketch_id.is_none()
+                    && !self.has_blocking_centered_modal_open();
+                if show_empty_welcome {
+                    let tk = active_theme_tokens();
+                    let card_max_w = (rect.width() - 32.0).clamp(280.0, 560.0);
+                    egui::Area::new(egui::Id::new("empty_start_welcome_card_v1"))
+                        .anchor(
+                            egui::Align2::CENTER_BOTTOM,
+                            Vec2::new(
+                                rect.center().x - ctx.screen_rect().center().x,
+                                rect.bottom() - 24.0 - ctx.screen_rect().bottom(),
+                            ),
+                        )
+                        .constrain_to(rect)
+                        .show(ctx, |ui| {
+                            ui.set_max_width(card_max_w);
+                            egui::Frame::popup(ui.style())
+                                .fill(tk.surface_bg)
+                                .stroke(Stroke::new(1.25_f32, tk.border_strong))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Schnellstart — Leeres Bauteil")
+                                                .strong()
+                                                .size(13.5)
+                                                .color(tk.text_primary),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Starten Sie direkt mit einer 2D-Skizze, öffnen Sie eine CAD-Datei oder laden Sie das Beispielbauteil.",
+                                            )
+                                            .small()
+                                            .color(tk.text_secondary),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new("Neue 2D-Skizze starten")
+                                                        .strong()
+                                                        .color(tk.accent_primary),
+                                                )
+                                                .clicked()
+                                            {
+                                                welcome_action = Some(RibbonAction::NewSketchSmart);
+                                            }
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new("Datei öffnen (Ctrl+O)")
+                                                        .strong()
+                                                        .color(tk.accent_info),
+                                                )
+                                                .clicked()
+                                            {
+                                                welcome_action = Some(RibbonAction::OpenHcad);
+                                            }
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new("Beispiel laden (DN110)")
+                                                        .strong()
+                                                        .color(tk.accent_success),
+                                                )
+                                                .clicked()
+                                            {
+                                                welcome_action =
+                                                    Some(RibbonAction::LoadSampleFlange);
+                                            }
+                                        });
+                                    });
+                                });
+                        });
+                }
+                if let Some(act) = welcome_action {
+                    self.handle_ribbon_action(ctx, act);
+                }
+
                 // Unified 3D Overlays Legend / Quick-Close Chips (bottom-right of 3D viewport)
                 if fem_legend_max.is_some() || cam_overlay_active {
+                    let tk = active_theme_tokens();
                     egui::Area::new(egui::Id::new("viewport_3d_overlays_legend_v3"))
                         .anchor(
                             egui::Align2::RIGHT_BOTTOM,
@@ -13179,7 +13468,8 @@ impl HainbuchCadApp {
                         .constrain_to(rect)
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgba_unmultiplied(250, 252, 255, 240))
+                                .fill(tk.surface_bg)
+                                .stroke(Stroke::new(1.0_f32, tk.border))
                                 .show(ui, |ui| {
                                     if let Some(max_mpa) = fem_legend_max {
                                         ui.horizontal(|ui| {
@@ -13189,7 +13479,7 @@ impl HainbuchCadApp {
                                                 ))
                                                 .small()
                                                 .strong()
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                             );
                                             if ui.small_button("Heatmap Aus").clicked() {
                                                 self.workspaces.fem.show_3d_heatmap = false;
@@ -13225,7 +13515,7 @@ impl HainbuchCadApp {
                                                     "CAM 3D-Wege (Blau=G1, Gelb=G0, Rot=Spannmittel)",
                                                 )
                                                 .small()
-                                                .color(CAD_BLUE),
+                                                .color(tk.accent_info),
                                             );
                                             if ui.small_button("CAM-Wege Aus").clicked() {
                                                 self.workspaces.cam.show_3d_toolpath = false;
@@ -13238,12 +13528,13 @@ impl HainbuchCadApp {
 
                 // Hover/selection geometry summary chip (bottom-left of viewport)
                 if let Some(info) = self.selection_summary(&self.ctrl.mesh) {
+                    let tk = active_theme_tokens();
                     ui.painter().text(
                         rect.left_bottom() + Vec2::new(12.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
                         info,
                         FontId::proportional(12.0),
-                        CAD_NAVY,
+                        tk.text_primary,
                     );
                 }
             });
@@ -13539,24 +13830,81 @@ impl HainbuchCadApp {
         }
     }
 
+    fn consume_cmd_or_ctrl_key(ctx: &egui::Context, shift: bool, key: egui::Key) -> bool {
+        ctx.input_mut(|i| {
+            if i.modifiers.alt {
+                return false;
+            }
+            if !shift && i.modifiers.shift {
+                return false;
+            }
+            let cmd_mods = egui::Modifiers {
+                command: true,
+                shift,
+                ..egui::Modifiers::NONE
+            };
+            let ctrl_mods = egui::Modifiers {
+                ctrl: true,
+                shift,
+                ..egui::Modifiers::NONE
+            };
+            i.consume_key(cmd_mods, key) || i.consume_key(ctrl_mods, key)
+        })
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Global Ctrl+K / Cmd+K opens/toggles Command Palette from anywhere in the app
-        let open_palette_pressed =
-            ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::K));
-        if open_palette_pressed {
+        // Global Ctrl+K / Cmd+K opens/toggles Command Palette (unless fallback path modal owns keyboard)
+        if !self.fallback_file_dialog.open
+            && Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::K)
+        {
             self.command_palette.toggle();
             return;
         }
-        if self.command_palette.open || ctx.wants_keyboard_input() {
+        // Never fire global Ctrl+Z/Y/O/S/B while typing inside a blocking text-entry modal, inline
+        // rename, or while a centered confirmation modal is awaiting user action.
+        let blocking_text_or_confirm_modal = self.command_palette.open
+            || self.fallback_file_dialog.open
+            || self.tree_state.renaming_feature.is_some()
+            || self.tree_state.renaming_part
+            || self.show_second_instance_warning
+            || self.pending_unsaved_action.is_some()
+            || self.show_unsaved_close_confirm
+            || self.show_recovery_prompt;
+        if blocking_text_or_confirm_modal {
             return;
         }
-        let mut do_undo = false;
-        let mut do_redo = false;
-        let mut do_open = false;
-        let mut do_save = false;
+
+        // Ctrl+O / Cmd+O and Ctrl+S / Cmd+S fire reliably even if a non-modal sidebar widget
+        // previously retained focus (inline rename & modal text boxes are already guarded above).
+        let do_open = Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::O);
+        let do_save = !do_open && Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::S);
+        if do_open {
+            #[cfg(test)]
+            {
+                self.ctrl_o_open_triggered_count =
+                    self.ctrl_o_open_triggered_count.saturating_add(1);
+            }
+            self.handle_ribbon_action(ctx, RibbonAction::OpenHcad);
+            return;
+        }
+        if do_save {
+            self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
+            return;
+        }
+
+        // Text-editing guard for Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z / Ctrl+B and bare viewport keys.
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        // Match Ctrl+Shift+Z / Cmd+Shift+Z BEFORE Ctrl+Z / Cmd+Z (egui matches_logically ignores extra Shift).
+        let do_redo = Self::consume_cmd_or_ctrl_key(ctx, true, egui::Key::Z)
+            || Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::Y);
+        let do_undo = !do_redo && Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::Z);
+        let do_rebuild_shortcut = Self::consume_cmd_or_ctrl_key(ctx, false, egui::Key::B);
+
         let mut do_delete = false;
         let mut do_esc = false;
-        let mut do_rebuild_shortcut = false;
         let mut do_pivot = false;
         let mut do_toggle_plane_filter = false;
         let mut do_prev_view = false;
@@ -13617,25 +13965,6 @@ impl HainbuchCadApp {
             }
             if i.key_pressed(egui::Key::Escape) {
                 do_esc = true;
-            }
-            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::O) {
-                do_open = true;
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::B) {
-                do_rebuild_shortcut = true;
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                if i.modifiers.shift {
-                    do_redo = true;
-                } else {
-                    do_undo = true;
-                }
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::Y) {
-                do_redo = true;
-            }
-            if i.modifiers.command && i.key_pressed(egui::Key::S) {
-                do_save = true;
             }
             if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
                 && self.center_mode == CenterMode::Viewport3D
@@ -13754,17 +14083,6 @@ impl HainbuchCadApp {
                 }
             }
         }
-        if do_open {
-            #[cfg(test)]
-            {
-                self.ctrl_o_open_triggered_count =
-                    self.ctrl_o_open_triggered_count.saturating_add(1);
-            }
-            self.handle_ribbon_action(ctx, RibbonAction::OpenHcad);
-        }
-        if do_save {
-            self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
-        }
         if do_delete {
             self.delete_selected_tree_features();
         }
@@ -13869,13 +14187,10 @@ impl HainbuchCadApp {
     fn show_project_open_notice_banner(&mut self, ctx: &egui::Context) {
         if let Some(notice) = self.project_open_notice.clone() {
             let mut dismiss = false;
+            let tk = active_theme_tokens();
             let (accent, bg) = match notice.kind {
-                ProjectOpenNoticeKind::RecoveredFromBackup => {
-                    (CAD_AMBER, Color32::from_rgb(255, 248, 225))
-                }
-                ProjectOpenNoticeKind::IntegrityOrOpenError => {
-                    (HAINBUCH_RED, Color32::from_rgb(254, 236, 236))
-                }
+                ProjectOpenNoticeKind::RecoveredFromBackup => (tk.accent_warning, tk.warning_bg),
+                ProjectOpenNoticeKind::IntegrityOrOpenError => (tk.accent_primary, tk.error_bg),
             };
             let banner_frame = egui::Frame::NONE
                 .fill(bg)
@@ -13910,8 +14225,9 @@ impl HainbuchCadApp {
         let Some(reason) = self.active_invalid_sketch_gate_reason() else {
             return;
         };
-        let accent = HAINBUCH_RED;
-        let bg = Color32::from_rgb(254, 236, 236);
+        let tk = active_theme_tokens();
+        let accent = tk.accent_primary;
+        let bg = tk.error_bg;
         let banner_frame = egui::Frame::NONE
             .fill(bg)
             .stroke(Stroke::new(1.5_f32, accent))
@@ -14053,7 +14369,18 @@ impl HainbuchCadApp {
             self.workspaces.sketch.can_undo(),
             self.workspaces.sketch.can_redo(),
         );
+        let rib_had_action = !matches!(rib_act, RibbonAction::None);
         self.handle_ribbon_action(ctx, rib_act);
+        if rib_had_action
+            && !self.command_palette.open
+            && !self.fallback_file_dialog.open
+            && self.tree_state.renaming_feature.is_none()
+            && !self.tree_state.renaming_part
+        {
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            }
+        }
         if was_in_sketch2d
             && self.center_mode != CenterMode::Sketch2D
             && self.active_sketch_id.is_some()
@@ -14110,6 +14437,9 @@ impl HainbuchCadApp {
                 self.bump_document_epoch_and_invalidate_file_load();
             }
             self.handle_tree_action(mgr_out.tree_action);
+            if let Some(edit_fid) = self.tree_state.edit_requested_feature.take() {
+                self.start_edit_feature(edit_fid);
+            }
             self.handle_property_action(ctx, mgr_out.prop_action);
             self.handle_config_manager_action(mgr_out.config_action);
             match mgr_out.dimxpert_action {
@@ -14146,6 +14476,9 @@ impl HainbuchCadApp {
                 self.bump_document_epoch_and_invalidate_file_load();
             }
             self.handle_tree_action(tree_act);
+            if let Some(edit_fid) = self.tree_state.edit_requested_feature.take() {
+                self.start_edit_feature(edit_fid);
+            }
         }
 
         // Re-validate selected RefPlane after tree actions (e.g. delete / suppress / rollback this frame)
@@ -14614,8 +14947,25 @@ impl HainbuchCadApp {
             last_compute_ms: self.featureworks_last_compute_ms,
             last_error: self.featureworks_last_error.as_deref(),
         };
-        let mut legacy_unsaved_close_confirm =
-            self.show_unsaved_close_confirm && self.pending_unsaved_action.is_none();
+        // Strict Single-Modal Priority Queue (ZERO overlapping centered modals EVER!):
+        //   1. show_second_instance_warning  ("Zweite Instanz erkannt")
+        //   2. file_loader.progress()        ("Lade Datei..." overlay)
+        //   3. fallback_file_dialog.open     ("Datei öffnen / speichern (Direktpfad)")
+        //   4. pending_unsaved_action / show_unsaved_close_confirm ("Ungespeicherte Änderungen")
+        //   5. show_recovery_prompt          ("Crash-Recovery")
+        let active_load_progress = self.file_loader.progress();
+        let has_second_instance = self.show_second_instance_warning;
+        let has_file_load = active_load_progress.is_some();
+        let has_fallback_file_dialog = self.fallback_file_dialog.open;
+        let has_unsaved_modal =
+            self.pending_unsaved_action.is_some() || self.show_unsaved_close_confirm;
+        let higher_than_unsaved = has_second_instance || has_file_load || has_fallback_file_dialog;
+        let higher_than_recovery = higher_than_unsaved || has_unsaved_modal;
+
+        let mut recovery_prompt_slot = !higher_than_recovery && self.show_recovery_prompt;
+        let mut legacy_unsaved_close_confirm = !higher_than_unsaved
+            && self.show_unsaved_close_confirm
+            && self.pending_unsaved_action.is_none();
         let dlg_act = draw_dialogs(
             ctx,
             &mut self.ctrl,
@@ -14633,31 +14983,43 @@ impl HainbuchCadApp {
             &mut self.show_view_popup,
             &mut self.show_shortcuts_modal,
             &mut self.show_about_modal,
-            &mut self.show_recovery_prompt,
+            &mut recovery_prompt_slot,
             &mut legacy_unsaved_close_confirm,
         );
-        if self.pending_unsaved_action.is_none() {
+        if !higher_than_recovery {
+            self.show_recovery_prompt = recovery_prompt_slot;
+        }
+        if !higher_than_unsaved && self.pending_unsaved_action.is_none() {
             self.show_unsaved_close_confirm = legacy_unsaved_close_confirm;
         }
         self.handle_dialog_action(ctx, dlg_act);
 
-        // Generalized unsaved-changes confirmation modal (Close / New / Load Sample / Open / Drop)
-        self.show_pending_unsaved_changes_modal(ctx);
-
-        // Single-instance startup warning modal when another Hainbuch CAD instance is already active
-        self.show_second_instance_warning_modal_if_needed(ctx);
-
-        // Non-blocking background file loading overlay with cooperative cancel (0 repaints when idle!)
-        if let Some(prog) = self.file_loader.progress() {
-            let elapsed_s = prog.started_at.elapsed().as_secs_f32();
-            let phase_label = if prog.cancel_requested {
-                "Wird abgebrochen..."
-            } else {
-                prog.phase_de.as_str()
-            };
-            if draw_async_file_load_overlay(ctx, &prog.file_name, phase_label, None, elapsed_s) {
+        if has_second_instance {
+            // Priority 1: Single-instance startup warning modal
+            self.show_second_instance_warning_modal_if_needed(ctx);
+        } else if let Some(prog) = active_load_progress.as_ref() {
+            // Priority 2: Non-blocking background file loading overlay with honest progress bar
+            let stage_label = format!(
+                "Schritt {}/{} — {}",
+                prog.stage_index, prog.stage_total, prog.phase_de
+            );
+            if draw_async_file_load_overlay_with_progress(
+                ctx,
+                prog,
+                Some(prog.progress_pct),
+                Some(&stage_label),
+            ) {
                 self.file_loader.cancel_active();
             }
+        } else if has_fallback_file_dialog {
+            // Priority 3: Built-in direct file-path modal when native file portal is unavailable
+            self.show_fallback_file_dialog_modal(ctx);
+        } else if self.pending_unsaved_action.is_some() {
+            // Priority 4: Generalized unsaved-changes confirmation modal
+            self.show_pending_unsaved_changes_modal(ctx);
+        }
+        // Keep polling active background file loads even while Priority 1 is shown (0 repaints when idle!)
+        if active_load_progress.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
@@ -14733,6 +15095,12 @@ impl HainbuchCadApp {
 impl eframe::App for HainbuchCadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_egui_frame(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        if !self.is_secondary_instance {
+            autosave::clear_autosave();
+        }
     }
 }
 
@@ -39766,5 +40134,815 @@ So
             "[c19c5b-ssot] declared={}/{} | cli_ver=OK | cli_help=OK | title_clean_dirty=OK | toast=OK | ribbon_1024_1280_1480=OK | about=OK | stale_19c3_rejected=8/8 | i18n_ssot=OK",
             declared.cycle_tag, declared.candidate_version
         );
+    }
+
+    /// Cycle 19C6 E2E #1: Standalone file open (sync & async) clears Undo history (`push_undo: false`)
+    /// so `Ctrl+Z` / `Cmd+Z` immediately after opening NEVER wipes the document to `0` features
+    /// (while `ExternalCadAppend` / `import_step_path` stays 1-Undo reversible), and `Ctrl+Z`,
+    /// `Ctrl+Y`, `Ctrl+Shift+Z`, `Ctrl+S`, `Ctrl+O` work reliably with both `Modifiers::CTRL` and
+    /// `Modifiers::COMMAND` while staying guarded during blocking modals / inline rename.
+    #[test]
+    fn c19c6_desktop_undo_after_open_never_wipes_doc_and_ctrl_shortcuts_work() {
+        let examples = c19c3_examples_dir();
+        let dn110_hcad = examples.join("spannflansch_dn110.hcad");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+        let tmp = c19c3_unique_temp_dir("c19c6_undo_shortcuts");
+
+        let param_expr = |app: &HainbuchCadApp, name: &str| -> Option<String> {
+            app.ctrl
+                .doc
+                .parameters
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.expr.clone())
+        };
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        // 1. Sync standalone open of DN110 .hcad from empty startup doc -> clean Undo stack!
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app.open_part_or_project_path(&dn110_hcad);
+        assert!(
+            !app.ctrl.doc.features.is_empty(),
+            "DN110 must have features after sync open"
+        );
+        let expected_feat_count = app.ctrl.doc.features.len();
+        let expected_vol = app.ctrl.mass_props.volume_mm3;
+        assert!(
+            (expected_vol - 207_070.0).abs() < 250.0,
+            "DN110 volume should be ~207,070 mm³, got {expected_vol:.2}"
+        );
+        assert!(
+            app.ctrl.undo_labels.is_empty(),
+            "Sync standalone open MUST start with empty undo_labels, got {:?}",
+            app.ctrl.undo_labels
+        );
+        assert!(
+            !app.ctrl.undo.can_undo(),
+            "Sync standalone open MUST clear undo stack"
+        );
+
+        // Press BOTH Modifiers::CTRL + Key::Z and Modifiers::COMMAND + Key::Z -> safe no-op!
+        for mods in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            t += 0.1;
+            let _ = ctx.run(
+                c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, mods),
+                |ctx| {
+                    app.update_egui_frame(ctx);
+                },
+            );
+            assert_eq!(
+                app.ctrl.doc.features.len(),
+                expected_feat_count,
+                "Undo ({mods:?}+Z) right after sync open MUST NEVER wipe opened features!"
+            );
+            assert!(
+                (app.ctrl.mass_props.volume_mm3 - expected_vol).abs() < 1e-3,
+                "Undo ({mods:?}+Z) right after sync open MUST preserve exact solid volume!"
+            );
+        }
+
+        // 2. Async standalone open of DN110 .hcad from empty startup doc -> clean Undo stack!
+        let mut app_async =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        app_async.start_async_file_open(dn110_hcad.clone());
+        c19c3_poll_loader_until_idle(
+            &ctx,
+            &mut app_async,
+            &mut t,
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(app_async.ctrl.doc.features.len(), expected_feat_count);
+        assert!(
+            (app_async.ctrl.mass_props.volume_mm3 - expected_vol).abs() < 1e-3,
+            "Async open must match DN110 volume"
+        );
+        assert!(
+            app_async.ctrl.undo_labels.is_empty() && !app_async.ctrl.undo.can_undo(),
+            "Async standalone open MUST clear undo history, got {:?}",
+            app_async.ctrl.undo_labels
+        );
+
+        for mods in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            t += 0.1;
+            let _ = ctx.run(
+                c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, mods),
+                |ctx| {
+                    app_async.update_egui_frame(ctx);
+                },
+            );
+            assert_eq!(
+                app_async.ctrl.doc.features.len(),
+                expected_feat_count,
+                "Undo ({mods:?}+Z) right after async open MUST NEVER wipe opened features!"
+            );
+            assert!(
+                (app_async.ctrl.mass_props.volume_mm3 - expected_vol).abs() < 1e-3,
+                "Undo ({mods:?}+Z) right after async open MUST preserve solid volume!"
+            );
+        }
+
+        // 3. ExternalCadAppend / import_step_path MUST remain 1-Undo reversible!
+        let sample_box = hainbuch_kernel::BrepSolid::make_box([12.0, 12.0, 12.0], [0.0, 0.0, 0.0])
+            .expect("make box");
+        let append_step = tmp.join("append_block.step");
+        sample_box
+            .export_step(&append_step)
+            .expect("export append step");
+        app_async.import_step_path(append_step);
+        assert_eq!(
+            app_async.ctrl.doc.features.len(),
+            expected_feat_count + 1,
+            "import_step_path appends 1 feature"
+        );
+        assert_eq!(
+            app_async.ctrl.undo_labels.len(),
+            1,
+            "import_step_path must push 1 Undo step"
+        );
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app_async.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            app_async.ctrl.doc.features.len(),
+            expected_feat_count,
+            "Ctrl+Z after append import reverts the appended STEP cleanly while preserving DN110"
+        );
+
+        // 4. Edit parameter Flansch_H -> Ctrl+Z reverts -> Ctrl+Y redoes -> Ctrl+Z reverts -> Ctrl+Shift+Z redoes!
+        let orig_flansch_h = param_expr(&app, "Flansch_H").expect("Flansch_H parameter present");
+        let edited_flansch_h = if orig_flansch_h == "22" { "24" } else { "22" };
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".into(),
+            new_expr: edited_flansch_h.into(),
+        }));
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(edited_flansch_h)
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+
+        // Guard test: while inline rename is active, Ctrl+Z must NOT undo the document!
+        app.tree_state.renaming_feature = app.ctrl.doc.features.first().map(|f| f.id);
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(edited_flansch_h),
+            "Ctrl+Z MUST NOT fire global document undo while renaming a feature inline"
+        );
+        app.tree_state.renaming_feature = None;
+        // Settle 1 frame after ending inline rename so egui drops focus of the removed TextEdit
+        t += 0.1;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        assert!(
+            !ctx.wants_keyboard_input(),
+            "After ending inline rename, keyboard focus must not remain stuck"
+        );
+
+        // Real Ctrl+Z reverts Flansch_H cleanly
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(orig_flansch_h.as_str()),
+            "Modifiers::CTRL + Key::Z must undo Flansch_H edit"
+        );
+
+        // Real Ctrl+Y redoes Flansch_H cleanly
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Y, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(edited_flansch_h),
+            "Modifiers::CTRL + Key::Y must redo Flansch_H edit"
+        );
+
+        // Undo again with CTRL+Z, then redo with CTRL+SHIFT+Z
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::Z, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(orig_flansch_h.as_str())
+        );
+
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(
+                1280.0,
+                720.0,
+                t,
+                egui::Key::Z,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            ),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(
+            param_expr(&app, "Flansch_H").as_deref(),
+            Some(edited_flansch_h),
+            "Modifiers::CTRL | Modifiers::SHIFT + Key::Z must redo Flansch_H edit"
+        );
+
+        // 5. Ctrl+S saves dirty document cleanly to its current_file!
+        let saved_copy = tmp.join("ctrl_s_target.hcad");
+        app.save_hcad_to_path(&saved_copy)
+            .expect("initial save copy");
+        assert!(!app.ctrl.dirty);
+        assert!(app.apply_parameter_action(ParameterAction::CommitExpr {
+            name: "Flansch_H".into(),
+            new_expr: "25".into(),
+        }));
+        assert!(app.ctrl.dirty);
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::S, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            !app.ctrl.dirty,
+            "Modifiers::CTRL + Key::S must save cleanly"
+        );
+        let saved_disk = std::fs::read_to_string(&saved_copy).expect("read Ctrl+S file");
+        assert!(
+            saved_disk.contains("\"25\""),
+            "Ctrl+S must persist updated Flansch_H='25' to disk"
+        );
+
+        // 6. Ctrl+O opens cleanly (triggers open path on clean document)
+        let ctrl_o_before = app.ctrl_o_open_triggered_count;
+        let open_dlg_before = app.pending_open_dialog_triggered_count;
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_key_raw_input(1280.0, 720.0, t, egui::Key::O, egui::Modifiers::CTRL),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(app.ctrl_o_open_triggered_count, ctrl_o_before + 1);
+        assert_eq!(app.pending_open_dialog_triggered_count, open_dlg_before + 1);
+
+        eprintln!(
+            "[c19c6-t1] undo_after_open_sync_async_safe=OK | append_1undo=OK | ctrl_z_y_shiftz_s_o=OK | rename_guard=OK"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C6 E2E #2: Strict 5-tier non-overlapping modal priority queue, built-in
+    /// `FallbackFileDialog` open & save, honest `CAD_BLUE` async loading progress bar (`< 100%`
+    /// with explicit `"%"`), Empty-Start Welcome Card (`idle_occt == 0`, `!has_requested_repaint`,
+    /// 1-click DN110 load), Feature-Checkbox suppression toggle + double-click non-sketch feature
+    /// edit, and Dark Theme readable contrast across chrome & banners.
+    #[test]
+    fn c19c6_desktop_modal_priority_fallback_dialog_welcome_tree_checkbox_doubleclick_and_progress()
+    {
+        let examples = c19c3_examples_dir();
+        let dn110_hcad = examples.join("spannflansch_dn110.hcad");
+        assert!(
+            dn110_hcad.is_file(),
+            "missing DN110 example: {dn110_hcad:?}"
+        );
+        let tmp = c19c3_unique_temp_dir("c19c6_modals_ux");
+
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+
+        // ------------------------------------------------------------------
+        // 1. Empty-Start Welcome Card on clean startup doc: 3 buttons, idle_occt=0, 0 idle repaints!
+        // ------------------------------------------------------------------
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        for _ in 0..4 {
+            t += 1.0;
+            let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+        }
+        let occt_before = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        t += 1.0;
+        let out_welcome = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let idle_occt = hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_before;
+        assert_eq!(
+            idle_occt, 0,
+            "Empty-Start Welcome Card idle frame MUST acquire 0 OCCT mutex locks"
+        );
+        assert!(
+            !ctx.has_requested_repaint(),
+            "Empty-Start Welcome Card idle frame MUST NOT request extra repaints"
+        );
+        let welcome_texts = c18_all_texts(&out_welcome);
+        for expected in [
+            "Schnellstart — Leeres Bauteil",
+            "Neue 2D-Skizze starten",
+            "Datei öffnen (Ctrl+O)",
+            "Beispiel laden (DN110)",
+        ] {
+            assert!(
+                welcome_texts.iter().any(|s| s == expected),
+                "Welcome Card missing '{expected}'; got {welcome_texts:?}"
+            );
+        }
+
+        // Click "Beispiel laden (DN110)" -> loads DN110 and Welcome Card disappears immediately!
+        let load_dn110_btn = find_button_rect(&out_welcome, "Beispiel laden (DN110)");
+        t += 0.2;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, load_dn110_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(app.ctrl.doc.name, "Hainbuch_Spannflansch_DN110");
+        assert_eq!(app.ctrl.doc.features.len(), 10);
+        assert!(
+            app.ctrl.undo_labels.is_empty(),
+            "Loading DN110 from Welcome Card starts clean Undo history"
+        );
+        t += 0.2;
+        let out_after_sample = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let after_sample_texts = c18_all_texts(&out_after_sample);
+        assert!(
+            !after_sample_texts
+                .iter()
+                .any(|s| s == "Schnellstart — Leeres Bauteil"),
+            "Welcome Card MUST disappear once model features exist"
+        );
+
+        // ------------------------------------------------------------------
+        // 2. Strict Single-Modal Priority Queue (ZERO overlapping centered modals!)
+        // ------------------------------------------------------------------
+        app.is_secondary_instance = true;
+        app.show_second_instance_warning = true;
+        app.second_instance_existing_pid = Some(9876);
+        app.show_recovery_prompt = true;
+        let out_p1 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let p1_texts = c18_all_texts(&out_p1);
+        assert!(
+            p1_texts
+                .iter()
+                .any(|s| s.contains("Zweite Instanz erkannt")),
+            "Priority 1 SecondInstance modal must render: {p1_texts:?}"
+        );
+        assert!(
+            !p1_texts.iter().any(|s| s.contains("Crash-Recovery")),
+            "Priority 5 Crash-Recovery MUST NOT overlap Priority 1 SecondInstance: {p1_texts:?}"
+        );
+
+        // Dismiss Priority 1 -> Priority 5 Crash-Recovery appears cleanly on next frames!
+        let cont_btn = find_button_rect(&out_p1, "Trotzdem fortfahren");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, cont_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.show_second_instance_warning);
+        assert!(
+            app.show_recovery_prompt,
+            "show_recovery_prompt must stay preserved while suppressed by Priority 1"
+        );
+        let out_p5 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let p5_texts = c18_all_texts(&out_p5);
+        assert!(
+            p5_texts.iter().any(|s| s.contains("Crash-Recovery")),
+            "After dismissing Priority 1, Crash-Recovery must appear cleanly: {p5_texts:?}"
+        );
+
+        // Async Loader (Priority 2) + Recovery (Priority 5): ONLY "Lade Datei..." renders!
+        app.is_secondary_instance = false;
+        app.start_async_file_open(dn110_hcad.clone());
+        let out_p2 = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        if app.file_loader.is_busy() {
+            let p2_texts = c18_all_texts(&out_p2);
+            assert!(
+                p2_texts.iter().any(|s| s.contains("Lade Datei")),
+                "Priority 2 async loader overlay must render: {p2_texts:?}"
+            );
+            assert!(
+                !p2_texts.iter().any(|s| s.contains("Crash-Recovery")),
+                "Crash-Recovery MUST NOT overlap Priority 2 async loader overlay: {p2_texts:?}"
+            );
+        }
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(30));
+        app.show_recovery_prompt = false;
+
+        // ------------------------------------------------------------------
+        // 3. Honest Async Loading Progress Bar: calm CAD_BLUE < 100%, explicit "%", NEVER full red!
+        // ------------------------------------------------------------------
+        fn walk_shapes_for_bar(
+            shapes: &[egui::epaint::ClippedShape],
+            has_blue: &mut bool,
+            has_red_bar: &mut bool,
+        ) {
+            fn visit(s: &egui::Shape, has_blue: &mut bool, has_red_bar: &mut bool) {
+                match s {
+                    egui::Shape::Rect(r) => {
+                        let c = r.fill;
+                        if c.b() > 130
+                            && c.b() > c.r().saturating_add(80)
+                            && r.rect.width() >= 20.0
+                            && r.rect.height() >= 8.0
+                        {
+                            *has_blue = true;
+                        }
+                        if (c == HAINBUCH_RED || (c.r() > 140 && c.g() < 45 && c.b() < 45))
+                            && r.rect.width() >= 80.0
+                            && r.rect.height() >= 10.0
+                            && r.rect.height() <= 32.0
+                        {
+                            *has_red_bar = true;
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for item in v {
+                            visit(item, has_blue, has_red_bar);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                visit(&cs.shape, has_blue, has_red_bar);
+            }
+        }
+        let prog_ctx = egui::Context::default();
+        let fake_prog = crate::document::file_loader::FileLoadProgress {
+            generation: 7,
+            file_name: "futterkoerper.hcad".to_string(),
+            phase_de: "Baue 3D-Geometrie (OCCT)...".to_string(),
+            progress_pct: 0.40,
+            stage_index: 3,
+            stage_total: 4,
+            started_at: std::time::Instant::now(),
+            cancel_requested: false,
+        };
+        let stage_label = format!(
+            "Schritt {}/{} — {}",
+            fake_prog.stage_index, fake_prog.stage_total, fake_prog.phase_de
+        );
+        let _ = prog_ctx.run(c19c3_raw_input(1280.0, 720.0, 0.1), |ctx| {
+            let _ = draw_async_file_load_overlay_with_progress(
+                ctx,
+                &fake_prog,
+                Some(fake_prog.progress_pct),
+                Some(&stage_label),
+            );
+        });
+        let out_prog = prog_ctx.run(c19c3_raw_input(1280.0, 720.0, 0.2), |ctx| {
+            let _ = draw_async_file_load_overlay_with_progress(
+                ctx,
+                &fake_prog,
+                Some(fake_prog.progress_pct),
+                Some(&stage_label),
+            );
+        });
+        let prog_texts = c18_all_texts(&out_prog);
+        assert!(
+            prog_texts.iter().any(|s| s.contains("40 %")),
+            "Progress overlay must render explicit percentage '< 100 %' ('40 %'): {prog_texts:?}"
+        );
+        assert!(
+            prog_texts.iter().any(|s| s.contains("Schritt 3/4")),
+            "Progress overlay must render staged progress label 'Schritt 3/4': {prog_texts:?}"
+        );
+        let mut has_blue_bar = false;
+        let mut has_red_bar = false;
+        walk_shapes_for_bar(&out_prog.shapes, &mut has_blue_bar, &mut has_red_bar);
+        assert!(
+            has_blue_bar,
+            "Async loading progress bar must use calm CAD_BLUE fill"
+        );
+        assert!(
+            !has_red_bar,
+            "Async loading progress bar must NEVER render full red HAINBUCH_RED fill"
+        );
+
+        // ------------------------------------------------------------------
+        // 4. Built-in FallbackFileDialog opens real .hcad AND saves real .hcad cleanly!
+        // ------------------------------------------------------------------
+        app.execute_new_empty_part_now();
+        app.force_fallback_file_dialog_for_test = true;
+        app.handle_ribbon_action(&ctx, RibbonAction::OpenHcad);
+        assert!(
+            app.fallback_file_dialog.open,
+            "OpenHcad must open FallbackFileDialog when native dialog is unavailable"
+        );
+        assert!(
+            app.status_toast
+                .contains("Nativer Dateidialog nicht verfügbar"),
+            "Expected German warning toast for fallback file dialog, got: {}",
+            app.status_toast
+        );
+        app.fallback_file_dialog.path_input = dn110_hcad.display().to_string();
+        let out_fb_open = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let fb_open_texts = c18_all_texts(&out_fb_open);
+        assert!(
+            fb_open_texts
+                .iter()
+                .any(|s| s.contains("Datei öffnen (Direktpfad)")),
+            "Fallback open modal must render title: {fb_open_texts:?}"
+        );
+        let open_confirm_btn = find_button_rect(&out_fb_open, "Öffnen");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, open_confirm_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        c19c3_poll_loader_until_idle(&ctx, &mut app, &mut t, std::time::Duration::from_secs(30));
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(dn110_hcad.as_path()));
+        assert!((app.ctrl.mass_props.volume_mm3 - 207_070.0).abs() < 250.0);
+
+        // Save via FallbackFileDialog ("Datei speichern (Direktpfad)")
+        let fb_saved_path = tmp.join("fallback_saved_dn110.hcad");
+        app.handle_ribbon_action(&ctx, RibbonAction::SaveAsHcad);
+        assert!(app.fallback_file_dialog.open);
+        app.fallback_file_dialog.path_input = fb_saved_path.display().to_string();
+        let out_fb_save = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let save_confirm_btn = find_button_rect(&out_fb_save, "Speichern");
+        t += 0.1;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1280.0, 720.0, t, save_confirm_btn.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(!app.fallback_file_dialog.open);
+        assert!(
+            fb_saved_path.is_file(),
+            "FallbackFileDialog Save must write .hcad file cleanly to disk"
+        );
+        assert_eq!(
+            app.ctrl.current_file.as_deref(),
+            Some(fb_saved_path.as_path())
+        );
+        app.force_fallback_file_dialog_for_test = false;
+
+        // ------------------------------------------------------------------
+        // 5. Real Feature-Checkbox click toggles suppression + rebuilds; double-click non-sketch edits!
+        // ------------------------------------------------------------------
+        app.panels.unified_left_tabs = true;
+        app.panels.select_left_tab(LeftManagerTab::FeatureManager);
+        let target_feat = app
+            .ctrl
+            .doc
+            .features
+            .iter()
+            .rev()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Fillet { .. } | FeatureKind::ExtrudeBoss { .. }
+                )
+            })
+            .expect("target non-sketch feature in DN110")
+            .clone();
+        assert!(!target_feat.suppressed);
+
+        t += 0.2;
+        let _ = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        t += 0.2;
+        let out_tree = ctx.run(c19c3_raw_input(1480.0, 920.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let tree_texts = collect_painted_texts(&out_tree);
+        let feat_rect = tree_texts
+            .iter()
+            .find(|(txt, _)| txt == &target_feat.name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Feature '{}' not painted in FeatureManager: {tree_texts:?}",
+                    target_feat.name
+                )
+            })
+            .1;
+        let checkbox_pos = Pos2::new(feat_rect.left() - 34.0, feat_rect.center().y);
+        let rev_before = app.ctrl.mesh_revision;
+        let undo_before = app.ctrl.undo_labels.len();
+        t += 0.2;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, checkbox_pos),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            app.ctrl
+                .doc
+                .feature(target_feat.id)
+                .expect("feature exists")
+                .suppressed,
+            "Clicking Feature-Checkbox in full app frame must suppress '{}' (#{})",
+            target_feat.name,
+            target_feat.id
+        );
+        assert!(
+            app.ctrl.mesh_revision != rev_before,
+            "Suppressing feature via checkbox must trigger 3D rebuild"
+        );
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before + 1);
+
+        // Toggle checkbox back on cleanly
+        t += 0.6;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, checkbox_pos),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert!(
+            !app.ctrl
+                .doc
+                .feature(target_feat.id)
+                .expect("feature exists")
+                .suppressed,
+            "Second checkbox click must unsuppress feature"
+        );
+
+        // Double-click non-sketch feature row -> switches to PropertyManager edit mode!
+        t += 0.6;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, feat_rect.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        t += 0.10;
+        let _ = ctx.run(
+            c19c3_click_raw_input(1480.0, 920.0, t, feat_rect.center()),
+            |ctx| {
+                app.update_egui_frame(ctx);
+            },
+        );
+        assert_eq!(app.tree_state.selected_feature, Some(target_feat.id));
+        assert_eq!(app.panels.active_left_tab, LeftManagerTab::PropertyManager);
+        assert!(
+            app.tree_state.renaming_feature.is_none(),
+            "Double-click on non-sketch feature must open edit mode, NOT inline rename"
+        );
+        assert!(
+            app.status_toast.contains(&format!(
+                "Feature #{} zum Bearbeiten geöffnet",
+                target_feat.id
+            )),
+            "Expected feature-edit German toast, got: {}",
+            app.status_toast
+        );
+
+        // ------------------------------------------------------------------
+        // 6. Dark Theme readability across Ribbon, StatusBar, FeatureManager & Banners!
+        // ------------------------------------------------------------------
+        app.panels.theme_mode = ThemeMode::Dark;
+        app.panels.select_left_tab(LeftManagerTab::FeatureManager);
+        app.project_open_notice = Some(ProjectOpenNotice {
+            kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+            title: "Dark-Theme Banner-Test".into(),
+            detail: "Kontrastprüfung im dunklen Erscheinungsbild".into(),
+            recovered_from: None,
+            cleaned_temp_count: 0,
+        });
+        t += 0.2;
+        let _ = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        t += 0.2;
+        let out_dark = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let dark_tk = crate::ui::theme::ThemeTokens::for_mode(ThemeMode::Dark);
+        let mut banner_found = false;
+        let mut bad_dark_texts: Vec<(String, Color32, f32)> = Vec::new();
+        fn inspect_dark_chrome_texts(
+            shapes: &[egui::epaint::ClippedShape],
+            dark_tk: crate::ui::theme::ThemeTokens,
+            banner_found: &mut bool,
+            bad: &mut Vec<(String, Color32, f32)>,
+        ) {
+            fn visit(
+                s: &egui::Shape,
+                dark_tk: crate::ui::theme::ThemeTokens,
+                banner_found: &mut bool,
+                bad: &mut Vec<(String, Color32, f32)>,
+            ) {
+                match s {
+                    egui::Shape::Text(ts) => {
+                        let txt = ts.galley.text();
+                        if txt.contains("Dark-Theme Banner-Test") {
+                            *banner_found = true;
+                        }
+                        // Check chrome & banner bands (top 165px, bottom 32px, left 300px panel)
+                        let in_chrome_or_banner =
+                            ts.pos.y <= 165.0 || ts.pos.y >= 688.0 || ts.pos.x <= 265.0;
+                        if in_chrome_or_banner && !txt.trim().is_empty() {
+                            for row in &ts.galley.rows {
+                                for glyph in &row.glyphs {
+                                    let mut col = ts
+                                        .galley
+                                        .job
+                                        .sections
+                                        .get(glyph.section_index as usize)
+                                        .map(|sec| sec.format.color)
+                                        .unwrap_or(ts.fallback_color);
+                                    if col == Color32::PLACEHOLDER {
+                                        col = ts.fallback_color;
+                                    }
+                                    if col == CAD_NAVY {
+                                        let ratio = crate::ui::theme::wcag_contrast_ratio(
+                                            col,
+                                            dark_tk.panel_bg,
+                                        );
+                                        bad.push((txt.to_string(), col, ratio));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for item in v {
+                            visit(item, dark_tk, banner_found, bad);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                visit(&cs.shape, dark_tk, banner_found, bad);
+            }
+        }
+        inspect_dark_chrome_texts(
+            &out_dark.shapes,
+            dark_tk,
+            &mut banner_found,
+            &mut bad_dark_texts,
+        );
+        assert!(
+            banner_found,
+            "Error notice banner must render cleanly in Dark Theme"
+        );
+        assert!(
+            bad_dark_texts.is_empty(),
+            "Dark Theme chrome & banners MUST NOT paint dark CAD_NAVY text: {bad_dark_texts:?}"
+        );
+        assert!(
+            crate::ui::theme::wcag_contrast_ratio(dark_tk.accent_primary, dark_tk.error_bg) >= 4.5,
+            "Dark Theme error banner accent contrast must be >= 4.5:1"
+        );
+        assert!(
+            crate::ui::theme::wcag_contrast_ratio(dark_tk.accent_warning, dark_tk.warning_bg)
+                >= 4.5,
+            "Dark Theme warning banner accent contrast must be >= 4.5:1"
+        );
+
+        // Reset theme mode cleanly for subsequent tests in same thread
+        crate::ui::theme::set_active_theme_mode(ThemeMode::Light);
+
+        eprintln!(
+            "[c19c6-t2] welcome_idle0=OK | modal_priority=OK | progress_blue=OK | fallback_open_save=OK | checkbox_dblclick=OK | dark_chrome_banners=OK"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

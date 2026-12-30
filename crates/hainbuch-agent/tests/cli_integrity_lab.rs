@@ -585,7 +585,11 @@ fn cli_preserves_legitimate_flags_negative_numbers_repeatable_params_workspace_f
     assert!(ws_after_eq.status.success());
     assert_eq!(parse_stdout_json(&ws_after_eq)["ok"], true);
 
-    // 3. Negative numeric values & signed sides on fem
+    // 3. Negative numeric values & signed sides on fem:
+    //    CLI parser accepts negative forces (`-100.5`, `-5000`, `-0.1`) and signed sides (`-y`, `+y`)
+    //    and runs the Hex8 solver (`transport_ok == true`, `numerical_solve_converged == true`,
+    //    exact reaction force balancing applied load), while honestly failing closed on verification
+    //    because coarse Voxel Hex8 is `NOT_VERIFIED` (`ok == false`, `verified == false`, non-zero exit!).
     let fem_out = run_cli(
         &[
             "fem",
@@ -610,13 +614,26 @@ fn cli_preserves_legitimate_flags_negative_numbers_repeatable_params_workspace_f
         ws.path(),
     );
     assert!(
-        fem_out.status.success(),
-        "fem with negative forces and signed sides must succeed: stdout={} stderr={}",
+        !fem_out.status.success(),
+        "unverified coarse Hex8 fem MUST exit non-zero (never false exit 0): stdout={} stderr={}",
         String::from_utf8_lossy(&fem_out.stdout),
         String::from_utf8_lossy(&fem_out.stderr)
     );
     let fem_json = parse_stdout_json(&fem_out);
-    assert_eq!(fem_json["ok"], true);
+    assert_eq!(fem_json["transport_ok"], true, "{fem_json}");
+    assert_eq!(fem_json["numerical_solve_converged"], true, "{fem_json}");
+    assert_eq!(fem_json["status"], "Valid", "{fem_json}");
+    assert_eq!(fem_json["ok"], false, "{fem_json}");
+    assert_eq!(fem_json["verified"], false, "{fem_json}");
+    assert_eq!(fem_json["overall_verdict"], "NOT_VERIFIED", "{fem_json}");
+    assert_eq!(fem_json["safety_release_allowed"], false, "{fem_json}");
+    let rx = fem_json["reaction_force_n"][0].as_f64().unwrap_or(0.0);
+    let ry = fem_json["reaction_force_n"][1].as_f64().unwrap_or(0.0);
+    let rz = fem_json["reaction_force_n"][2].as_f64().unwrap_or(0.0);
+    assert!(
+        (rx - 100.5).abs() < 1e-2 && (ry - 5000.0).abs() < 1e-1 && (rz - 0.1).abs() < 1e-2,
+        "expected negative forces to be parsed & balanced by reaction force, got [{rx}, {ry}, {rz}]"
+    );
 
     // 4. Negative offset on direct-edit move_face (select a non-filleted offsettable planar face,
     //    e.g. bottom flange cap with normal -Y; Package A2 rightly rejects Torus-bordered face #1!)

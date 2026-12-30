@@ -9,10 +9,7 @@ use crate::ui::i18n::{
     display_version_about_title, display_version_badge, display_version_badge_compact,
 };
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
-use crate::ui::theme::{
-    active_theme_tokens, ThemeMode, CAD_AMBER, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
-    SW_BORDER,
-};
+use crate::ui::theme::{active_theme_tokens, ThemeMode};
 use crate::ui::{tr, CenterMode, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
     DisplayMode, OrbitCamera, PlaneTarget, ProjectionMode, SectionViewManager, SelectionEngine,
@@ -301,10 +298,13 @@ pub fn draw_command_ribbon(
             let bar_w = ui.available_width();
             let compact_badge = bar_w < 1120.0;
             let compact_controls = bar_w < 1200.0;
+            let ultra_compact = bar_w < 980.0;
             let bar_full_rect = ui.max_rect();
 
             egui::menu::bar(ui, |ui| {
-                if compact_controls {
+                if ultra_compact {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                } else if compact_controls {
                     ui.spacing_mut().item_spacing.x = 4.0;
                 }
                 crate::ui::icons::draw_hainbuch_brand_icon(ui, 19.0);
@@ -318,7 +318,7 @@ pub fn draw_command_ribbon(
                     RichText::new(badge_txt)
                         .strong()
                         .size(if compact_badge { 11.5 } else { 12.5 })
-                        .color(HAINBUCH_RED),
+                        .color(tk.accent_primary),
                 )
                 .on_hover_text(display_version_about_title());
                 ui.separator();
@@ -349,7 +349,9 @@ pub fn draw_command_ribbon(
                     }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Projektpaket (.hcproj) öffnen...").color(CAD_BLUE))
+                        .button(
+                            RichText::new("Projektpaket (.hcproj) öffnen...").color(tk.accent_info),
+                        )
                         .clicked()
                     {
                         action = RibbonAction::OpenProjectPackage;
@@ -357,7 +359,8 @@ pub fn draw_command_ribbon(
                     }
                     if ui
                         .button(
-                            RichText::new("Projektpaket (.hcproj) speichern...").color(CAD_BLUE),
+                            RichText::new("Projektpaket (.hcproj) speichern...")
+                                .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -434,7 +437,7 @@ pub fn draw_command_ribbon(
                     }
                     ui.separator();
                     if ui
-                        .button(RichText::new("Beenden").color(HAINBUCH_RED))
+                        .button(RichText::new("Beenden").color(tk.accent_primary))
                         .clicked()
                     {
                         action = RibbonAction::QuitApp;
@@ -471,7 +474,7 @@ pub fn draw_command_ribbon(
                                 ui.label(
                                     RichText::new("(Keine gespeicherten Schritte)")
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             } else {
                                 for (rev_idx, lbl) in ctrl.undo_labels.iter().rev().take(15).enumerate() {
@@ -535,7 +538,7 @@ pub fn draw_command_ribbon(
                     }
                     ui.checkbox(&mut section.enabled, "Schnittansicht (OCCT)");
                     ui.separator();
-                    ui.label(RichText::new("Darstellungsart:").small().color(CAD_MUTED));
+                    ui.label(RichText::new("Darstellungsart:").small().color(tk.text_muted));
                     for (mode, lbl) in [
                         (DisplayMode::ShadedWithEdges, "Schattiert mit Kanten"),
                         (DisplayMode::Shaded, "Schattiert (ohne Kanten)"),
@@ -575,14 +578,21 @@ pub fn draw_command_ribbon(
                 // 4. Einfügen / Insert
                 ui.menu_button(tr(lang, "Einfügen", "Insert"), |ui| {
                     if ui
-                        .button(RichText::new("Skizze (Neue Skizze)").strong().color(HAINBUCH_RED))
+                        .button(
+                            RichText::new("Skizze (Neue Skizze)")
+                                .strong()
+                                .color(tk.accent_primary),
+                        )
                         .clicked()
                     {
                         action = RibbonAction::NewSketchSmart;
                         ui.close_menu();
                     }
                     if ui
-                        .button(RichText::new("3D-Skizze (Helix / B-Spline / Linienzug)").color(CAD_BLUE))
+                        .button(
+                            RichText::new("3D-Skizze (Helix / B-Spline / Linienzug)")
+                                .color(tk.accent_info),
+                        )
                         .clicked()
                     {
                         *center_mode = CenterMode::Viewport3D;
@@ -670,7 +680,7 @@ pub fn draw_command_ribbon(
                             }
                         });
                         if ui
-                            .button(RichText::new("Norm-Bibliothek").color(CAD_BLUE))
+                            .button(RichText::new("Norm-Bibliothek").color(tk.accent_info))
                             .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfügen")
                             .clicked()
                         {
@@ -716,7 +726,7 @@ pub fn draw_command_ribbon(
                         .button(
                             RichText::new("Design Library (Norm-Bausteine)...")
                                 .strong()
-                                .color(CAD_BLUE),
+                                .color(tk.accent_info),
                         )
                         .clicked()
                     {
@@ -760,7 +770,7 @@ pub fn draw_command_ribbon(
                             ui.label(
                                 RichText::new("(Keine gespeicherten Konfigurationen)")
                                     .small()
-                                    .color(CAD_MUTED),
+                                    .color(tk.text_muted),
                             );
                         } else {
                             for name in cfg_names {
@@ -903,26 +913,36 @@ pub fn draw_command_ribbon(
                     bar_full_rect.right_bottom(),
                 );
                 if right_rect.width() > 24.0 {
+                    let qat_icon_only_undo = right_rect.width() < 215.0;
+                    let qat_icon_only_all = right_rect.width() < 140.0;
                     let qat_inner = ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(right_rect)
                             .layout(egui::Layout::right_to_left(egui::Align::Center)),
                         |ui| {
                             ui.set_clip_rect(right_rect);
-                            if compact_controls {
+                            if ultra_compact {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                            } else if compact_controls {
                                 ui.spacing_mut().item_spacing.x = 3.0;
                             }
-                            let rebuild_lbl = if compact_controls {
+                            let rebuild_lbl = if qat_icon_only_all {
+                                ""
+                            } else if compact_controls {
                                 "Aufbau"
                             } else {
                                 "Neu aufbauen"
                             };
-                            let redo_lbl = if compact_controls {
+                            let redo_lbl = if qat_icon_only_undo {
+                                ""
+                            } else if compact_controls {
                                 "Wdh."
                             } else {
                                 "Wiederholen"
                             };
-                            let undo_lbl = if compact_controls {
+                            let undo_lbl = if qat_icon_only_undo {
+                                ""
+                            } else if compact_controls {
                                 "Zurück"
                             } else {
                                 "Rückgängig"
@@ -966,7 +986,7 @@ pub fn draw_command_ribbon(
                                     format!("Verlauf ({})", ctrl.undo_labels.len())
                                 };
                                 ui.menu_button(
-                                    RichText::new(hist_lbl).small().color(CAD_BLUE),
+                                    RichText::new(hist_lbl).small().color(tk.accent_info),
                                     |ui| {
                                         ui.label(
                                             RichText::new(
@@ -1014,7 +1034,7 @@ pub fn draw_command_ribbon(
                                         RichText::new(&doc_title)
                                             .small()
                                             .strong()
-                                            .color(CAD_NAVY),
+                                            .color(tk.text_primary),
                                     )
                                     .truncate(),
                                 )
@@ -1036,161 +1056,188 @@ pub fn draw_command_ribbon(
         .inner_margin(Margin::symmetric(8, 4));
 
     egui::TopBottomPanel::top("command_manager_v4")
-        .exact_height(78.0)
+        .exact_height(88.0)
         .frame(ribbon_frame)
         .show(ctx, |ui| {
-            // Tab strip row with non-overlapping right-aligned context pill
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Tab strip row with horizontal scroll fallback & non-overlapping right-aligned context pill
             let lang = panels.ui_lang;
             let tab_row_w = ui.available_width();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let row_max_rect = ui.max_rect();
-                let mut tabs_end_x = row_max_rect.left();
-                for (tab, label, target_mode) in [
-                    (RibbonTab::Features, tr(lang, "Features", "Features"), Some(CenterMode::Viewport3D)),
-                    (RibbonTab::Sketch, tr(lang, "Skizze", "Sketch"), None),
-                    (RibbonTab::SheetMetal, tr(lang, "Blech", "Sheet Metal"), Some(CenterMode::Viewport3D)),
-                    (RibbonTab::Evaluate, tr(lang, "Auswerten", "Evaluate"), Some(CenterMode::Viewport3D)),
-                    (RibbonTab::View, tr(lang, "Ansicht", "View"), Some(CenterMode::Viewport3D)),
-                    (RibbonTab::Assembly, tr(lang, "Baugruppe", "Assembly"), Some(CenterMode::Assembly)),
-                    (RibbonTab::Drawing, tr(lang, "Zeichnung", "Drawing"), Some(CenterMode::Drawing)),
-                    (RibbonTab::Engineering, tr(lang, "Engineering", "Engineering"), None),
-                ] {
-                    let is_active = *ribbon_tab == tab;
-                    let text = if is_active {
-                        RichText::new(label)
-                            .strong()
-                            .size(12.0)
-                            .color(tk.accent_primary)
-                    } else {
-                        RichText::new(label).size(12.0).color(tk.text_primary)
-                    };
-                    let btn = egui::Button::new(text)
-                        .fill(if is_active {
-                            tk.tab_active_bg
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if is_active {
-                            Stroke::new(1.0_f32, tk.border)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(3));
-                    let resp = ui.add(btn);
-                    tabs_end_x = tabs_end_x.max(resp.rect.right());
-                    if is_active {
-                        // Crisp Hainbuch CAD Red active tab bottom accent line
-                        let r = resp.rect;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
-                                egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
-                            ],
-                            Stroke::new(2.0_f32, HAINBUCH_RED),
-                        );
-                    }
-                    if resp.clicked() {
-                        *ribbon_tab = tab;
-                        match tab {
-                            RibbonTab::Sketch => {
-                                *center_mode = if active_sketch_id.is_some() {
-                                    CenterMode::Sketch2D
-                                } else {
-                                    CenterMode::Viewport3D
-                                };
-                            }
-                            RibbonTab::Engineering => {
-                                if !matches!(
-                                    *center_mode,
-                                    CenterMode::Parameters
-                                        | CenterMode::Fem
-                                        | CenterMode::Metrology
-                                        | CenterMode::CalculixLab
-                                        | CenterMode::OpenFoamLab
-                                        | CenterMode::Optimize
-                                        | CenterMode::Cam
-                                ) {
-                                    *center_mode = CenterMode::Fem;
-                                }
-                            }
-                            _ => {
-                                if let Some(m) = target_mode {
-                                    *center_mode = m;
-                                }
-                            }
-                        }
-                    }
-                }
+            let row_rect = Rect::from_min_size(ui.cursor().min, egui::vec2(tab_row_w, 24.0));
+            ui.allocate_rect(row_rect, egui::Sense::hover());
 
-                // Right-aligned compact Hainbuch CAD context hint pill strictly bounded to the
-                // space right of the tabs in a Left-to-Right box so `Label::truncate()` never
-                // overflows rightward!
-                let avail_pill_w = (row_max_rect.right() - (tabs_end_x + 8.0)).max(0.0);
-                if tab_row_w >= 760.0 && avail_pill_w > 90.0 {
-                    let summary = ctx_info.context_summary();
-                    let is_actionable = ctx_info.highlight_fillet_chamfer()
-                        || ctx_info.highlight_thread_knurl()
-                        || ctx_info.highlight_sketch_on_face()
-                        || ctx_info.in_sketch
-                        || ctx_info.selected_plane;
-                    let (pill_bg, pill_stroke, pill_fg) = if is_actionable {
-                        (
-                            Color32::from_rgb(232, 240, 254),
-                            Stroke::new(1.0_f32, CAD_BLUE),
-                            CAD_BLUE,
-                        )
-                    } else {
-                        (
-                            Color32::from_rgb(240, 242, 246),
-                            Stroke::new(1.0_f32, SW_BORDER),
-                            CAD_MUTED,
-                        )
-                    };
-                    let desired_pill_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            summary.clone(),
-                            egui::FontId::proportional(10.5),
-                            pill_fg,
-                        )
-                        .size()
-                        .x
-                        + 22.0;
-                    let pill_w = desired_pill_w.min(avail_pill_w);
-                    let pill_rect = Rect::from_min_max(
-                        Pos2::new(row_max_rect.right() - pill_w, row_max_rect.top()),
-                        Pos2::new(row_max_rect.right(), row_max_rect.top() + 22.0),
-                    );
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(pill_rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(pill_rect);
-                            Frame::NONE
-                                .fill(pill_bg)
-                                .stroke(pill_stroke)
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(8, 1))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&summary)
-                                                .size(10.5)
+            let summary = ctx_info.context_summary();
+            let is_actionable = ctx_info.highlight_fillet_chamfer()
+                || ctx_info.highlight_thread_knurl()
+                || ctx_info.highlight_sketch_on_face()
+                || ctx_info.in_sketch
+                || ctx_info.selected_plane;
+            let (pill_bg, pill_stroke, pill_fg) = if is_actionable {
+                (
+                    tk.info_bg,
+                    Stroke::new(1.0_f32, tk.accent_info),
+                    tk.accent_info,
+                )
+            } else {
+                (
+                    tk.faint_bg,
+                    Stroke::new(1.0_f32, tk.border),
+                    tk.text_muted,
+                )
+            };
+            let desired_pill_w = ui
+                .painter()
+                .layout_no_wrap(
+                    summary.clone(),
+                    egui::FontId::proportional(10.5),
+                    pill_fg,
+                )
+                .size()
+                .x
+                + 22.0;
+
+            let tabs_max_w = if tab_row_w >= 860.0 {
+                (tab_row_w - desired_pill_w.min(260.0) - 8.0).max(520.0)
+            } else {
+                tab_row_w
+            };
+            let tabs_slot = Rect::from_min_size(row_rect.min, egui::vec2(tabs_max_w.min(tab_row_w), 24.0));
+            let tabs_end_x = ui
+                .allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(tabs_slot)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(tabs_slot);
+                        let mut end_x = tabs_slot.left();
+                        egui::ScrollArea::horizontal()
+                            .id_salt("cmd_mgr_tabs_hscroll")
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (tab, label, target_mode) in [
+                                        (RibbonTab::Features, tr(lang, "Features", "Features"), Some(CenterMode::Viewport3D)),
+                                        (RibbonTab::Sketch, tr(lang, "Skizze", "Sketch"), None),
+                                        (RibbonTab::SheetMetal, tr(lang, "Blech", "Sheet Metal"), Some(CenterMode::Viewport3D)),
+                                        (RibbonTab::Evaluate, tr(lang, "Auswerten", "Evaluate"), Some(CenterMode::Viewport3D)),
+                                        (RibbonTab::View, tr(lang, "Ansicht", "View"), Some(CenterMode::Viewport3D)),
+                                        (RibbonTab::Assembly, tr(lang, "Baugruppe", "Assembly"), Some(CenterMode::Assembly)),
+                                        (RibbonTab::Drawing, tr(lang, "Zeichnung", "Drawing"), Some(CenterMode::Drawing)),
+                                        (RibbonTab::Engineering, tr(lang, "Engineering", "Engineering"), None),
+                                    ] {
+                                        let is_active = *ribbon_tab == tab;
+                                        let text = if is_active {
+                                            RichText::new(label)
                                                 .strong()
-                                                .color(pill_fg),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&summary);
+                                                .size(12.0)
+                                                .color(tk.accent_primary)
+                                        } else {
+                                            RichText::new(label).size(12.0).color(tk.text_primary)
+                                        };
+                                        let btn = egui::Button::new(text)
+                                            .fill(if is_active {
+                                                tk.tab_active_bg
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(if is_active {
+                                                Stroke::new(1.0_f32, tk.border)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(CornerRadius::same(3));
+                                        let resp = ui.add(btn);
+                                        end_x = end_x.max(resp.rect.right());
+                                        if is_active {
+                                            let r = resp.rect;
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
+                                                    egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
+                                                ],
+                                                Stroke::new(2.0_f32, tk.accent_primary),
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            *ribbon_tab = tab;
+                                            match tab {
+                                                RibbonTab::Sketch => {
+                                                    *center_mode = if active_sketch_id.is_some() {
+                                                        CenterMode::Sketch2D
+                                                    } else {
+                                                        CenterMode::Viewport3D
+                                                    };
+                                                }
+                                                RibbonTab::Engineering => {
+                                                    if !matches!(
+                                                        *center_mode,
+                                                        CenterMode::Parameters
+                                                            | CenterMode::Fem
+                                                            | CenterMode::Metrology
+                                                            | CenterMode::CalculixLab
+                                                            | CenterMode::OpenFoamLab
+                                                            | CenterMode::Optimize
+                                                            | CenterMode::Cam
+                                                    ) {
+                                                        *center_mode = CenterMode::Fem;
+                                                    }
+                                                }
+                                                _ => {
+                                                    if let Some(m) = target_mode {
+                                                        *center_mode = m;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 });
-                        },
-                    );
-                }
-            });
+                            });
+                        end_x.min(tabs_slot.right())
+                    },
+                )
+                .inner;
 
-            ui.add_space(2.0);
+            // Right-aligned compact Hainbuch CAD context hint pill strictly bounded to the
+            // space right of the tabs in a Left-to-Right box so `Label::truncate()` never
+            // overflows rightward!
+            let avail_pill_w = (row_rect.right() - (tabs_end_x + 8.0)).max(0.0);
+            if tab_row_w >= 860.0 && avail_pill_w > 90.0 {
+                let pill_w = desired_pill_w.min(avail_pill_w);
+                let pill_rect = Rect::from_min_max(
+                    Pos2::new(row_rect.right() - pill_w, row_rect.top()),
+                    Pos2::new(row_rect.right(), row_rect.top() + 22.0),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(pill_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(pill_rect);
+                        Frame::NONE
+                            .fill(pill_bg)
+                            .stroke(pill_stroke)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(8, 1))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&summary)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(pill_fg),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&summary);
+                            });
+                    },
+                );
+            }
+
             ui.separator();
 
             // Active CommandManager command row inside a horizontal ScrollArea so no button is ever
@@ -1207,7 +1254,7 @@ pub fn draw_command_ribbon(
                         let no_solid_tip =
                             "Benötigt zuerst einen 3D-Volumenkörper (Skizze -> Austragen)";
                         // Group 1: Base / Cut / Revolve
-                        ui.label(RichText::new("Basis:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Basis:").small().color(tk.text_muted));
                         let hl_extrude = !ctx_info.has_solid && ctx_info.can_extrude();
                         if draw_context_cmd_button(
                             ui,
@@ -1268,7 +1315,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 2: Dress-up & Engineering features (context-aware!)
-                        ui.label(RichText::new("Detail:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Detail:").small().color(tk.text_muted));
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::HoleWizard,
@@ -1356,7 +1403,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 3: Loft / Sweep / Pattern / Mirror
-                        ui.label(RichText::new("Form:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Form:").small().color(tk.text_muted));
                         for (icon, lbl, cmd, needs_solid) in [
                             (CadIcon::Loft, "Loft", PendingFeatureType::LoftConic, false),
                             (CadIcon::Sweep, "Sweep", PendingFeatureType::SweepProfile, false),
@@ -1424,7 +1471,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 4: Direct Editing & Deep Heal (context-sensitive on face selection!)
-                        ui.label(RichText::new("Direkt:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Direkt:").small().color(tk.text_muted));
                         let hl_direct = ctx_info.highlight_direct_edit();
                         if draw_context_cmd_button(
                             ui,
@@ -1485,7 +1532,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 5: 3D Engraving & Surface Tools (Block 5)
-                        ui.label(RichText::new("Gravur & Flächen:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Gravur & Flächen:").small().color(tk.text_muted));
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::TextEngrave,
@@ -1609,7 +1656,7 @@ pub fn draw_command_ribbon(
                         });
                         let weitere_lbl = if ctx_info.has_solid && ctx_info.highlight_thread_knurl()
                         {
-                            RichText::new("Weitere*").strong().color(CAD_BLUE)
+                            RichText::new("Weitere*").strong().color(tk.accent_info)
                         } else {
                             RichText::new("Weitere")
                         };
@@ -1643,7 +1690,7 @@ pub fn draw_command_ribbon(
                                 ),
                             ] {
                                 let txt = if hl && ctx_info.has_solid {
-                                    RichText::new(lbl).strong().color(CAD_BLUE)
+                                    RichText::new(lbl).strong().color(tk.accent_info)
                                 } else {
                                     RichText::new(lbl)
                                 };
@@ -1863,7 +1910,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 2 (Zeichnen - ALWAYS visible in Skizze tab!)
-                        ui.label(RichText::new("Zeichnen:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Zeichnen:").small().color(tk.text_muted));
                         for st in [
                             SketchTool::Line,
                             SketchTool::Centerline,
@@ -1912,7 +1959,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 3 (Bearbeiten)
-                        ui.label(RichText::new("Bearbeiten:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Bearbeiten:").small().color(tk.text_muted));
                         for st in [SketchTool::SmartDimension, SketchTool::PowerTrim] {
                             let is_active = in_active_sketch && active_sketch_tool == st;
                             let is_armed = !in_active_sketch && pending_sketch_tool == Some(st);
@@ -1954,7 +2001,7 @@ pub fn draw_command_ribbon(
                             !f.suppressed && matches!(f.kind, FeatureKind::SheetMetal { .. })
                         });
                         let no_sm_tip = "Erstelle zuerst ein Basis-Blech-Feature im Bauteil";
-                        ui.label(RichText::new("Blechkonstruktion (DIN 6935):").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Blechkonstruktion (DIN 6935):").small().color(tk.text_muted));
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::SheetMetal,
@@ -1970,7 +2017,7 @@ pub fn draw_command_ribbon(
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::SheetMetal);
                         }
                         ui.separator();
-                        ui.label(RichText::new("Abwicklung / Laser:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Abwicklung / Laser:").small().color(tk.text_muted));
                         if draw_context_cmd_button(
                             ui,
                             CadIcon::FlatPattern,
@@ -2000,7 +2047,7 @@ pub fn draw_command_ribbon(
                     }
 
                     RibbonTab::Evaluate => {
-                        ui.label(RichText::new("Prüfen:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Prüfen:").small().color(tk.text_muted));
                         let measuring = tool == ViewportTool::Measure;
                         if draw_icon_button(ui, CadIcon::Measure, "Messen", measuring, false, true)
                             .on_hover_text("Abstand, Durchmesser und Fläche messen (MMGS)")
@@ -2089,7 +2136,7 @@ pub fn draw_command_ribbon(
                             *ribbon_tab = RibbonTab::Engineering;
                         }
                         ui.separator();
-                        ui.label(RichText::new("Filter:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Filter:").small().color(tk.text_muted));
                         for f in [
                             SelectionFilter::All,
                             SelectionFilter::FacesOnly,
@@ -2105,9 +2152,9 @@ pub fn draw_command_ribbon(
                         ui.label(
                             RichText::new("Werkstoff:").small().color(
                                 if ribbon_mat_verified {
-                                    CAD_MUTED
+                                    tk.text_muted
                                 } else {
-                                    HAINBUCH_RED
+                                    tk.accent_primary
                                 },
                             ),
                         );
@@ -2116,11 +2163,11 @@ pub fn draw_command_ribbon(
                         } else if ctrl.is_linked_source_drifted() {
                             RichText::new("DRIFT / UNBEKANNT")
                                 .strong()
-                                .color(HAINBUCH_RED)
+                                .color(tk.accent_primary)
                         } else {
                             RichText::new("UNBEKANNT / nicht zugeordnet")
                                 .strong()
-                                .color(HAINBUCH_RED)
+                                .color(tk.accent_primary)
                         };
                         let mat_resp = egui::ComboBox::from_id_salt("material_combo_v4")
                             .selected_text(mat_selected_txt)
@@ -2128,7 +2175,7 @@ pub fn draw_command_ribbon(
                             .show_ui(ui, |ui| {
                                 if !ribbon_mat_verified {
                                     ui.colored_label(
-                                        CAD_AMBER,
+                                        tk.accent_warning,
                                         RichText::new(
                                             "Werkstoff unbekannt — bitte explizit zuweisen:",
                                         )
@@ -2167,7 +2214,7 @@ pub fn draw_command_ribbon(
                     }
 
                     RibbonTab::View => {
-                        ui.label(RichText::new("Ausrichtung:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Ausrichtung:").small().color(tk.text_muted));
                         for (lbl, v) in [
                             ("Vorne", StandardView::Front),
                             ("Hinten", StandardView::Back),
@@ -2268,7 +2315,7 @@ pub fn draw_command_ribbon(
                             action = RibbonAction::ToggleMeshWireframe;
                         }
                         ui.separator();
-                        ui.label(RichText::new("Mesh:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Mesh:").small().color(tk.text_muted));
                         egui::ComboBox::from_id_salt("ribbon_mesh_quality_cb")
                             .selected_text(ctrl.mesh_quality_preset.short_label())
                             .width(92.0)
@@ -2292,7 +2339,7 @@ pub fn draw_command_ribbon(
                         ui.label(
                             RichText::new("Baugruppe: Komponenten, 6-DOF Mates, Explosion, Kollision, BOM")
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         ui.separator();
                         if draw_icon_button(
@@ -2315,7 +2362,7 @@ pub fn draw_command_ribbon(
                         ui.label(
                             RichText::new("Zeichnung: 2D-Ableitung (HLR, Schnitt A-A, ISO-Maße, SVG/PDF/DXF)")
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         ui.separator();
                         if draw_icon_button(
@@ -2334,7 +2381,7 @@ pub fn draw_command_ribbon(
                     }
 
                     RibbonTab::Engineering => {
-                        ui.label(RichText::new("Simulation & Labore:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Simulation & Labore:").small().color(tk.text_muted));
                         if draw_icon_button(
                             ui,
                             CadIcon::Fem,
@@ -2401,7 +2448,7 @@ pub fn draw_command_ribbon(
                             *center_mode = CenterMode::Optimize;
                         }
                         ui.separator();
-                        ui.label(RichText::new("Fertigung & Daten:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Fertigung & Daten:").small().color(tk.text_muted));
                         if draw_icon_button(
                             ui,
                             CadIcon::Cam,
@@ -2809,6 +2856,169 @@ mod tests {
                     .any(|(t, _)| t == "Öffnen (.hcad)...   Ctrl+O"),
                 "Datei menu must display 'Öffnen (.hcad)...   Ctrl+O' at {w}x{h}, got: {menu_texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ribbon_narrow_resizes_and_dark_theme_no_clip_no_overlap_wcag_contrast() {
+        use crate::ui::theme::{
+            apply_hainbuch_theme_mode, wcag_contrast_ratio, ThemeMode, ThemeTokens, CAD_NAVY,
+        };
+        use egui::{Color32, Vec2};
+
+        fn collect_texts_with_clip(out: &egui::FullOutput) -> Vec<(String, Rect, Rect, Color32)> {
+            fn walk(shape: &egui::Shape, clip: Rect, acc: &mut Vec<(String, Rect, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        let col = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .unwrap_or(ts.fallback_color);
+                        acc.push((ts.galley.text().to_string(), rect, clip, col));
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, clip, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, clipped.clip_rect, &mut acc);
+            }
+            acc
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        ctrl.dirty = true;
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tk = ThemeTokens::for_mode(mode);
+            for (w, h) in [
+                (900.0_f32, 600.0_f32),
+                (1024.0, 640.0),
+                (1150.0, 680.0),
+                (1280.0, 720.0),
+                (1480.0, 920.0),
+            ] {
+                let ctx = egui::Context::default();
+                apply_hainbuch_theme_mode(&ctx, mode);
+                let mut ribbon_tab = RibbonTab::Features;
+                let mut center_mode = CenterMode::Viewport3D;
+                let mut panels = PanelVisibility::default();
+                let camera = OrbitCamera::default();
+                let mut display_mode = DisplayMode::ShadedWithEdges;
+                let mut show_mesh_wf = false;
+                let mut show_planes = true;
+                let mut show_plane_labels = true;
+                let mut show_grid = true;
+                let mut selection = SelectionEngine::default();
+                let mut section = SectionViewManager::default();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let mut out = Default::default();
+                for _ in 0..2 {
+                    out = ctx.run(raw.clone(), |ctx| {
+                        let _ = draw_command_ribbon(
+                            ctx,
+                            &mut ctrl,
+                            &mut ribbon_tab,
+                            &mut center_mode,
+                            &mut panels,
+                            &camera,
+                            &mut display_mode,
+                            &mut show_mesh_wf,
+                            &mut show_planes,
+                            &mut show_plane_labels,
+                            &mut show_grid,
+                            None,
+                            SketchTool::Line,
+                            None,
+                            None,
+                            false,
+                            None,
+                            ViewportTool::Select,
+                            &mut selection,
+                            &mut section,
+                            false,
+                            false,
+                        );
+                    });
+                }
+
+                let texts = collect_texts_with_clip(&out);
+                // 1. Essential menus must remain present and unclipped at all widths including 900px
+                for must_have in ["Datei", "Bearbeiten", "Ansicht", "Einfügen"] {
+                    let hit = texts
+                        .iter()
+                        .find(|(t, _, _, _)| t == must_have)
+                        .unwrap_or_else(|| {
+                            panic!("Menu '{must_have}' missing at {w}x{h} ({mode:?})")
+                        });
+                    assert!(
+                        hit.1.left() >= hit.2.left() - 1.0 && hit.1.right() <= hit.2.right() + 1.0,
+                        "Menu '{must_have}' clipped horizontally ({:?} vs clip {:?}) at {w}x{h}",
+                        hit.1,
+                        hit.2
+                    );
+                }
+
+                // 2. Zero overlap in menubar (y < 30px)
+                let menubar_texts: Vec<&(String, Rect, Rect, Color32)> = texts
+                    .iter()
+                    .filter(|(_, r, _, _)| r.center().y < 30.0)
+                    .collect();
+                for i in 0..menubar_texts.len() {
+                    for j in (i + 1)..menubar_texts.len() {
+                        let inter = menubar_texts[i].1.intersect(menubar_texts[j].1);
+                        let ow = (inter.max.x - inter.min.x).max(0.0);
+                        let oh = (inter.max.y - inter.min.y).max(0.0);
+                        assert!(
+                            ow <= 0.5 || oh <= 0.5,
+                            "Menubar overlap at {w}x{h} ({mode:?}) between '{}' ({:?}) and '{}' ({:?})",
+                            menubar_texts[i].0,
+                            menubar_texts[i].1,
+                            menubar_texts[j].0,
+                            menubar_texts[j].1
+                        );
+                    }
+                }
+
+                // 3. CommandManager buttons inside viewport must NOT clip vertically at bottom
+                for (t, r, clip, col) in &texts {
+                    if r.center().y > 30.0 && r.left() >= clip.left() && r.right() <= clip.right() {
+                        assert!(
+                            r.bottom() <= clip.bottom() + 1.5,
+                            "Ribbon text '{t}' vertically clipped at bottom ({r:?} vs clip {clip:?}) at {w}x{h} ({mode:?})"
+                        );
+                    }
+                    // 4. In Dark mode, ZERO dark-navy text and readable contrast against dark panel/ribbon
+                    if mode == ThemeMode::Dark && !t.trim().is_empty() {
+                        assert_ne!(
+                            *col, CAD_NAVY,
+                            "Dark mode ribbon text '{t}' must NEVER use CAD_NAVY at {w}x{h}"
+                        );
+                        let contrast_panel = wcag_contrast_ratio(*col, tk.panel_bg);
+                        let contrast_ribbon = wcag_contrast_ratio(*col, tk.ribbon_bg);
+                        let contrast_bar = wcag_contrast_ratio(*col, tk.menubar_bg);
+                        let best_contrast = contrast_panel.max(contrast_ribbon).max(contrast_bar);
+                        // White text on HAINBUCH_RED pill also has > 4.5 contrast vs dark surfaces
+                        assert!(
+                            best_contrast >= 4.0,
+                            "Dark mode ribbon text '{t}' has low contrast {best_contrast:.2}:1 (fg={col:?}) at {w}x{h}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -1,22 +1,23 @@
 //! Floating CAD Dialogs: Measure Inspector, Mass Properties, View Orientation (Space),
 //! and Crash-Recovery startup dialog.
 
+use crate::document::file_loader::FileLoadProgress;
 use crate::document::DocumentController;
 use crate::ui::i18n::{
     active_unit_system, display_version_about_subtitle, display_version_about_title,
     localize_error_message_de, t,
 };
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{active_theme_tokens, ThemeMode, CAD_BLUE};
 use crate::ui::ViewportTool;
 use crate::viewport::{OrbitCamera, PickPrecision, StandardView};
-use egui::{RichText, Vec2};
+use egui::{Color32, RichText, Vec2};
 use hainbuch_core::featureworks::{
     FeatureWorksRecognitionStatus, FeatureWorksReport, RecognizedHole,
 };
 use hainbuch_core::library::builtin_library;
 use hainbuch_core::metrology::{compute_balancing_report, BalancingAxis, Iso1940Grade};
 use hainbuch_core::{GeometrySourceProvenance, HoleClassification, MeshQualityGrade};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Persistent UI controls for the upgraded Mass Properties dialog (ISO 1940-1 balancing).
 #[derive(Debug, Clone)]
@@ -47,11 +48,12 @@ pub const ALL_ISO1940_GRADES: [Iso1940Grade; 6] = [
 
 /// Returns `(label, color)` for a `MeshQualityGrade` badge (strictly ASCII).
 pub fn mesh_quality_grade_badge(grade: MeshQualityGrade) -> (&'static str, egui::Color32) {
+    let tk = active_theme_tokens();
     match grade {
-        MeshQualityGrade::Excellent => ("Excellent", CAD_GREEN),
-        MeshQualityGrade::Good => ("Good", CAD_BLUE),
-        MeshQualityGrade::Warning => ("Warning", CAD_AMBER),
-        MeshQualityGrade::Defective => ("Defective", HAINBUCH_RED),
+        MeshQualityGrade::Excellent => ("Excellent", tk.accent_success),
+        MeshQualityGrade::Good => ("Good", tk.accent_info),
+        MeshQualityGrade::Warning => ("Warning", tk.accent_warning),
+        MeshQualityGrade::Defective => ("Defective", tk.accent_primary),
     }
 }
 
@@ -222,6 +224,7 @@ pub fn draw_unsaved_changes_modal(
     doc_name: &str,
     reason: &UnsavedPromptReason,
 ) -> UnsavedPromptChoice {
+    let tk = active_theme_tokens();
     let mut choice = UnsavedPromptChoice::None;
     let action_label = reason.action_label_de();
     let (save_lbl, discard_lbl) = if reason.is_close() {
@@ -241,13 +244,13 @@ pub fn draw_unsaved_changes_modal(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new(save_lbl).strong().color(CAD_GREEN))
+                    .button(RichText::new(save_lbl).strong().color(tk.accent_success))
                     .clicked()
                 {
                     choice = UnsavedPromptChoice::SaveAndContinue;
                 }
                 if ui
-                    .button(RichText::new(discard_lbl).color(HAINBUCH_RED))
+                    .button(RichText::new(discard_lbl).color(tk.accent_primary))
                     .clicked()
                 {
                     choice = UnsavedPromptChoice::DiscardAndContinue;
@@ -278,6 +281,7 @@ pub fn draw_second_instance_warning_modal(
     ctx: &egui::Context,
     existing_pid: Option<u32>,
 ) -> SecondInstanceChoice {
+    let tk = active_theme_tokens();
     let mut choice = SecondInstanceChoice::None;
     let running_line = match existing_pid {
         Some(pid) => format!("Es läuft bereits eine andere Instanz von Hainbuch CAD (PID {pid})."),
@@ -291,7 +295,7 @@ pub fn draw_second_instance_warning_modal(
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.colored_label(
-                CAD_AMBER,
+                tk.accent_warning,
                 RichText::new(&running_line).strong(),
             );
             ui.add_space(4.0);
@@ -303,7 +307,7 @@ pub fn draw_second_instance_warning_modal(
                     "Automatische Sicherungen (Autosave) werden in dieser zweiten Instanz isoliert verwaltet, um die Wiederherstellung der Erstinstanz nicht zu überschreiben.",
                 )
                 .small()
-                .color(CAD_MUTED),
+                .color(tk.text_muted),
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -311,7 +315,7 @@ pub fn draw_second_instance_warning_modal(
                     .button(
                         RichText::new("Trotzdem fortfahren")
                             .strong()
-                            .color(CAD_AMBER),
+                            .color(tk.accent_warning),
                     )
                     .clicked()
                 {
@@ -321,7 +325,7 @@ pub fn draw_second_instance_warning_modal(
                     .button(
                         RichText::new("Diese Instanz schließen")
                             .strong()
-                            .color(HAINBUCH_RED),
+                            .color(tk.accent_primary),
                     )
                     .clicked()
                 {
@@ -331,6 +335,84 @@ pub fn draw_second_instance_warning_modal(
         });
 
     choice
+}
+
+/// Computes an honest, bounded progress fraction in `[0.0, 1.0]` and optional stage caption
+/// for the async file load overlay so the bar NEVER starts at 100% or flashes red.
+pub fn estimate_async_load_progress(
+    phase_de: &str,
+    progress_0_to_1: Option<f32>,
+    elapsed_s: f32,
+) -> (f32, Option<String>) {
+    let safe_elapsed = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+        elapsed_s
+    } else {
+        0.0
+    };
+    if let Some(frac) = progress_0_to_1 {
+        let clamped = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        return (clamped, None);
+    }
+
+    let lower = phase_de.to_lowercase();
+    if lower.contains("fertig") {
+        (
+            0.95,
+            Some("Fertigstellung... (95 % — Schritt 4/4)".to_string()),
+        )
+    } else if lower.contains("geprüft") || lower.contains("geprueft") {
+        (
+            0.08,
+            Some("Schritt 1/4 — Datei wird geprüft...".to_string()),
+        )
+    } else if lower.contains("datei wird gelesen") || lower.contains("entpackt") {
+        (
+            0.22,
+            Some("Schritt 2/4 — Datei wird eingelesen...".to_string()),
+        )
+    } else if lower.contains("geometrie")
+        || lower.contains("occt")
+        || lower.contains("import")
+        || lower.contains("aufgebaut")
+        || lower.contains("baugruppe")
+    {
+        let pct = (0.35 + 0.47 * (1.0 - (-safe_elapsed / 18.0).exp())).clamp(0.35, 0.82);
+        (
+            pct,
+            Some(format!(
+                "Lade Geometrie... (ca. {:.0} % — Schritt 3/4)",
+                pct * 100.0
+            )),
+        )
+    } else if lower.contains("abgebrochen") {
+        (0.12, None)
+    } else {
+        let pct = (0.12 + 0.55 * (1.0 - (-safe_elapsed / 20.0).exp())).clamp(0.12, 0.67);
+        (pct, None)
+    }
+}
+
+/// Renders a non-blocking centered progress overlay from a [`FileLoadProgress`] snapshot with
+/// optional explicit progress fraction and stage label override. Returns `true` when the user
+/// clicks `"Abbrechen"`.
+#[allow(dead_code)]
+pub fn draw_async_file_load_overlay_with_progress(
+    ctx: &egui::Context,
+    prog: &FileLoadProgress,
+    progress_pct: Option<f32>,
+    stage_label: Option<&str>,
+) -> bool {
+    let elapsed_s = prog.started_at.elapsed().as_secs_f32();
+    let phase_de = if prog.cancel_requested {
+        "Wird abgebrochen..."
+    } else {
+        stage_label.unwrap_or(prog.phase_de.as_str())
+    };
+    draw_async_file_load_overlay(ctx, &prog.file_name, phase_de, progress_pct, elapsed_s)
 }
 
 /// Renders a non-blocking centered progress overlay while a CAD file or project package loads in
@@ -343,52 +425,72 @@ pub fn draw_async_file_load_overlay(
     progress_0_to_1: Option<f32>,
     elapsed_s: f32,
 ) -> bool {
+    let tk = active_theme_tokens();
     let mut cancelled = false;
     let safe_elapsed = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
         elapsed_s
     } else {
         0.0
     };
+    let (pct, stage_caption) =
+        estimate_async_load_progress(phase_de, progress_0_to_1, safe_elapsed);
+    let pct_text = format!("{:.0} %", pct * 100.0);
+    let bar_text_col = if tk.mode == ThemeMode::Light && pct < 0.06 {
+        tk.text_primary
+    } else {
+        Color32::WHITE
+    };
+    let phase_line = match stage_caption {
+        Some(ref cap) if !cap.contains(phase_de) && !phase_de.contains(cap.as_str()) => {
+            format!("{phase_de} — {cap}")
+        }
+        Some(cap) => cap,
+        None => phase_de.to_string(),
+    };
 
     egui::Window::new("Lade Datei...")
         .collapsible(false)
         .resizable(false)
-        .default_width(380.0)
+        .default_width(400.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.add(egui::Label::new(RichText::new(file_label).strong().color(CAD_NAVY)).truncate())
-                .on_hover_text(file_label);
+            ui.add(
+                egui::Label::new(RichText::new(file_label).strong().color(tk.text_primary))
+                    .truncate(),
+            )
+            .on_hover_text(file_label);
             ui.add_space(4.0);
-            ui.label(RichText::new(phase_de).small().color(CAD_BLUE));
+            ui.add(
+                egui::Label::new(RichText::new(&phase_line).small().color(tk.accent_info))
+                    .truncate(),
+            )
+            .on_hover_text(&phase_line);
             ui.add_space(6.0);
 
-            let bar = if let Some(frac) = progress_0_to_1 {
-                let clamped = if frac.is_finite() {
-                    frac.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                egui::ProgressBar::new(clamped)
-                    .animate(true)
-                    .show_percentage()
-            } else {
-                let pulse = 0.25 + 0.55 * (safe_elapsed * 0.7).sin().abs();
-                egui::ProgressBar::new(pulse.clamp(0.15, 0.90))
-                    .animate(true)
-                    .text(format!("{safe_elapsed:.1} s"))
-            };
+            let bar = egui::ProgressBar::new(pct)
+                .fill(CAD_BLUE)
+                .text(RichText::new(&pct_text).strong().color(bar_text_col))
+                .animate(true);
             ui.add(bar);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Hinweis: Große STEP-/STL-Dateien können im OCCT-Kernel einige Sekunden dauern.",
+                )
+                .small()
+                .color(tk.text_muted),
+            );
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("Verstrichene Zeit: {safe_elapsed:.1} s"))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("Abbrechen").strong().color(HAINBUCH_RED))
+                        .button(RichText::new("Abbrechen").strong().color(tk.accent_primary))
                         .clicked()
                     {
                         cancelled = true;
@@ -398,6 +500,502 @@ pub fn draw_async_file_load_overlay(
         });
 
     cancelled
+}
+
+/// Operation mode for the built-in fallback file-path dialog when no native OS file portal is
+/// available (e.g. minimal Linux/Wayland/headless environments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum FallbackFileDialogMode {
+    #[default]
+    OpenAny,
+    OpenProject,
+    ImportCad,
+    SaveHcad,
+    SaveProject,
+}
+
+#[allow(dead_code)]
+impl FallbackFileDialogMode {
+    pub const fn is_save(self) -> bool {
+        matches!(self, Self::SaveHcad | Self::SaveProject)
+    }
+
+    pub const fn window_title_de(self) -> &'static str {
+        if self.is_save() {
+            "Datei speichern (Direktpfad)"
+        } else {
+            "Datei öffnen (Direktpfad)"
+        }
+    }
+
+    pub const fn confirm_label_de(self) -> &'static str {
+        if self.is_save() {
+            "Speichern"
+        } else {
+            "Öffnen"
+        }
+    }
+
+    pub const fn default_extension(self) -> Option<&'static str> {
+        match self {
+            Self::SaveHcad => Some("hcad"),
+            Self::SaveProject => Some("hcproj"),
+            Self::OpenAny | Self::OpenProject | Self::ImportCad => None,
+        }
+    }
+
+    pub fn matches_extension(self, ext_lower: &str) -> bool {
+        match self {
+            Self::OpenAny => matches!(
+                ext_lower,
+                "hcad"
+                    | "hcpart"
+                    | "hcproj"
+                    | "hcasm"
+                    | "hcdrw"
+                    | "step"
+                    | "stp"
+                    | "iges"
+                    | "igs"
+                    | "brep"
+                    | "brp"
+                    | "stl"
+            ),
+            Self::OpenProject | Self::SaveProject => ext_lower == "hcproj",
+            Self::ImportCad => {
+                matches!(
+                    ext_lower,
+                    "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl"
+                )
+            }
+            Self::SaveHcad => matches!(ext_lower, "hcad" | "hcpart"),
+        }
+    }
+
+    pub const fn filter_hint_de(self) -> &'static str {
+        match self {
+            Self::OpenAny => {
+                "Unterstützte Dateien: .hcad, .hcproj, .hcasm, .hcdrw, .step, .stp, .iges, .brep, .stl"
+            }
+            Self::OpenProject | Self::SaveProject => "Projektpakete: .hcproj",
+            Self::ImportCad => "CAD-Importformate: .step, .stp, .iges, .brep, .stl",
+            Self::SaveHcad => "Bauteildateien: .hcad",
+        }
+    }
+}
+
+/// Persistent UI state for the built-in German fallback file-path dialog.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct FallbackFileDialogState {
+    pub open: bool,
+    pub mode: FallbackFileDialogMode,
+    pub path_input: String,
+    pub current_dir: PathBuf,
+    pub notice_de: String,
+    pub error_de: Option<String>,
+}
+
+impl Default for FallbackFileDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: FallbackFileDialogMode::OpenAny,
+            path_input: String::new(),
+            current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            notice_de: "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen.".to_string(),
+            error_de: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl FallbackFileDialogState {
+    /// Opens the fallback modal initialized for `mode`, optional `initial_path`, and explanation.
+    pub fn open_for(
+        &mut self,
+        mode: FallbackFileDialogMode,
+        initial_path: Option<&Path>,
+        notice_de: Option<&str>,
+    ) {
+        self.open = true;
+        self.mode = mode;
+        self.error_de = None;
+        if let Some(msg) = notice_de {
+            self.notice_de = msg.to_string();
+        } else if self.notice_de.trim().is_empty() {
+            self.notice_de =
+                "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen."
+                    .to_string();
+        }
+        if let Some(p) = initial_path {
+            if p.is_dir() {
+                self.current_dir = p.to_path_buf();
+                self.path_input.clear();
+            } else {
+                if let Some(parent) = p.parent().filter(|par| par.is_dir()) {
+                    self.current_dir = parent.to_path_buf();
+                }
+                self.path_input = p.display().to_string();
+            }
+        }
+        if !self.current_dir.is_dir() {
+            self.current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        }
+    }
+}
+
+/// Outcome returned by [`draw_fallback_file_path_modal`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum FallbackFileDialogChoice {
+    #[default]
+    None,
+    Confirmed(PathBuf),
+    Cancelled,
+}
+
+fn resolve_examples_dir(current_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(current_dir.join("examples"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("examples"));
+        if let Some(p) = cwd.parent() {
+            candidates.push(p.join("examples"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("examples"));
+                cur = dir.parent();
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+fn validate_fallback_file_path(
+    mode: FallbackFileDialogMode,
+    current_dir: &Path,
+    raw_input: &str,
+) -> Result<Result<PathBuf, PathBuf>, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Bitte einen Dateipfad eingeben oder unten aus der Liste auswählen.".to_string(),
+        );
+    }
+    let raw_path = PathBuf::from(trimmed);
+    let mut resolved = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        current_dir.join(raw_path)
+    };
+
+    if !mode.is_save() {
+        if resolved.is_dir() {
+            // Signal directory navigation cleanly instead of failing.
+            return Ok(Err(resolved));
+        }
+        if !resolved.exists() {
+            return Err(format!("Datei nicht gefunden: {}", resolved.display()));
+        }
+        return Ok(Ok(resolved));
+    }
+
+    if resolved.is_dir() {
+        return Err(
+            "Der angegebene Pfad ist ein Ordner — bitte einen Dateinamen anhängen.".to_string(),
+        );
+    }
+    if resolved.extension().is_none() {
+        if let Some(ext) = mode.default_extension() {
+            resolved.set_extension(ext);
+        }
+    }
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!("Zielordner existiert nicht: {}", parent.display()));
+        }
+    }
+    Ok(Ok(resolved))
+}
+
+/// Renders the built-in German fallback file-path modal (`"Datei öffnen (Direktpfad)"` /
+/// `"Datei speichern (Direktpfad)"`) for environments where native system file portals are
+/// unavailable or declined.
+#[allow(dead_code)]
+pub fn draw_fallback_file_path_modal(
+    ctx: &egui::Context,
+    state: &mut FallbackFileDialogState,
+) -> FallbackFileDialogChoice {
+    if !state.open {
+        return FallbackFileDialogChoice::None;
+    }
+
+    let tk = active_theme_tokens();
+    let mut choice = FallbackFileDialogChoice::None;
+    let mut submit_requested = false;
+    let mut cancel_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&state.current_dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = path.is_dir();
+            if is_dir {
+                entries.push((true, name, path));
+            } else {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if state.mode.matches_extension(&ext) {
+                    entries.push((false, name, path));
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+
+    egui::Window::new(state.mode.window_title_de())
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .min_width(420.0)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let notice = if state.notice_de.trim().is_empty() {
+                "Nativer System-Dateidialog nicht verfügbar — Pfad direkt eingeben oder unten auswählen."
+            } else {
+                state.notice_de.as_str()
+            };
+            egui::Frame::NONE
+                .fill(tk.info_bg)
+                .stroke(egui::Stroke::new(1.0_f32, tk.accent_info))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(notice).small().color(tk.text_primary));
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Schnellzugriff:")
+                        .small()
+                        .strong()
+                        .color(tk.text_secondary),
+                );
+                if ui.small_button("Beispiele").clicked() {
+                    if let Some(ex_dir) = resolve_examples_dir(&state.current_dir) {
+                        state.current_dir = ex_dir;
+                        state.error_de = None;
+                    } else {
+                        state.error_de =
+                            Some("Ordner 'examples' wurde nicht gefunden.".to_string());
+                    }
+                }
+                if ui.small_button("Home").clicked() {
+                    if let Some(home) = resolve_home_dir() {
+                        state.current_dir = home;
+                        state.error_de = None;
+                    } else {
+                        state.error_de =
+                            Some("Benutzer-Home-Verzeichnis konnte nicht ermittelt werden.".to_string());
+                    }
+                }
+                let has_parent = state.current_dir.parent().is_some();
+                if ui
+                    .add_enabled(has_parent, egui::Button::new("Übergeordneter Ordner").small())
+                    .clicked()
+                {
+                    if let Some(parent) = state.current_dir.parent().map(|p| p.to_path_buf()) {
+                        state.current_dir = parent;
+                        state.error_de = None;
+                    }
+                }
+            });
+
+            ui.add_space(3.0);
+            let cur_dir_str = state.current_dir.display().to_string();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Ordner:")
+                        .small()
+                        .strong()
+                        .color(tk.text_secondary),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(&cur_dir_str).small().color(tk.text_primary))
+                        .truncate(),
+                )
+                .on_hover_text(&cur_dir_str);
+            });
+            ui.label(
+                RichText::new(state.mode.filter_hint_de())
+                    .small()
+                    .color(tk.text_muted),
+            );
+            ui.add_space(4.0);
+
+            let mut navigate_dir: Option<PathBuf> = None;
+            egui::Frame::NONE
+                .fill(tk.panel_bg)
+                .stroke(egui::Stroke::new(1.0_f32, tk.border))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("fallback_file_dialog_entries_scroll")
+                        .max_height(210.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if entries.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "(Keine Unterordner oder passenden CAD-Dateien in diesem Verzeichnis)",
+                                    )
+                                    .small()
+                                    .color(tk.text_muted),
+                                );
+                                return;
+                            }
+                            for (is_dir, name, path) in &entries {
+                                if *is_dir {
+                                    let lbl = RichText::new(format!("[DIR] {name}"))
+                                        .small()
+                                        .strong()
+                                        .color(tk.accent_info);
+                                    if ui
+                                        .selectable_label(false, lbl)
+                                        .on_hover_text(format!("Ordner öffnen: {}", path.display()))
+                                        .clicked()
+                                    {
+                                        navigate_dir = Some(path.clone());
+                                    }
+                                } else {
+                                    let path_str = path.display().to_string();
+                                    let is_selected = state.path_input.trim() == path_str;
+                                    let lbl = RichText::new(name).small().color(tk.text_primary);
+                                    let resp = ui
+                                        .selectable_label(is_selected, lbl)
+                                        .on_hover_text(format!(
+                                            "{}\nKlick: Pfad übernehmen | Doppelklick: {}",
+                                            path.display(),
+                                            state.mode.confirm_label_de()
+                                        ));
+                                    if resp.double_clicked() {
+                                        state.path_input = path_str;
+                                        state.error_de = None;
+                                        submit_requested = true;
+                                    } else if resp.clicked() {
+                                        state.path_input = path_str;
+                                        state.error_de = None;
+                                    }
+                                }
+                            }
+                        });
+                });
+
+            if let Some(dir) = navigate_dir {
+                state.current_dir = dir;
+                state.error_de = None;
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Pfad:")
+                        .small()
+                        .strong()
+                        .color(tk.text_primary),
+                );
+                let edit_resp = ui.add_sized(
+                    [(ui.available_width() - 4.0).max(160.0), 22.0],
+                    egui::TextEdit::singleline(&mut state.path_input)
+                        .hint_text("Dateipfad eingeben (z.B. examples/spannflansch_dn110.hcad)"),
+                );
+                if edit_resp.changed() {
+                    state.error_de = None;
+                }
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_requested = true;
+                }
+            });
+
+            if let Some(ref err) = state.error_de {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(tk.error_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, tk.accent_primary))
+                    .corner_radius(egui::CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(err).small().strong().color(tk.accent_primary));
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Abbrechen").clicked() {
+                        cancel_requested = true;
+                    }
+                    if ui
+                        .button(
+                            RichText::new(state.mode.confirm_label_de())
+                                .strong()
+                                .color(tk.accent_success),
+                        )
+                        .clicked()
+                    {
+                        submit_requested = true;
+                    }
+                });
+            });
+        });
+
+    if cancel_requested {
+        state.open = false;
+        state.error_de = None;
+        choice = FallbackFileDialogChoice::Cancelled;
+    } else if submit_requested {
+        match validate_fallback_file_path(state.mode, &state.current_dir, &state.path_input) {
+            Ok(Ok(path)) => {
+                state.open = false;
+                state.error_de = None;
+                choice = FallbackFileDialogChoice::Confirmed(path);
+            }
+            Ok(Err(dir)) => {
+                state.current_dir = dir;
+                state.error_de = None;
+            }
+            Err(msg) => {
+                state.error_de = Some(msg);
+            }
+        }
+    }
+
+    choice
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,6 +1019,7 @@ pub fn draw_dialogs(
     show_recovery_prompt: &mut bool,
     show_unsaved_close_confirm: &mut bool,
 ) -> DialogAction {
+    let tk = active_theme_tokens();
     let mut action = DialogAction::None;
 
     let unit = active_unit_system();
@@ -458,7 +1057,7 @@ pub fn draw_dialogs(
                         ))
                         .size(15.0)
                         .strong()
-                        .color(CAD_BLUE),
+                        .color(tk.accent_info),
                     );
                     ui.label(format!(
                         "dX: {}   dY: {}   dZ: {}",
@@ -481,7 +1080,7 @@ pub fn draw_dialogs(
                                 "Note: Legacy f32 mesh — sub-micron accuracy not guaranteed at large world coordinates.",
                             ))
                             .small()
-                            .color(CAD_AMBER),
+                            .color(tk.accent_warning),
                         );
                     }
                 }
@@ -515,25 +1114,25 @@ pub fn draw_dialogs(
                                     ctrl.doc.material_status
                                 ))
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                             );
                             if !prov.source_detail.is_empty() {
                                 ui.label(
                                     RichText::new(&prov.source_detail)
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             }
                         } else {
                             egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(254, 240, 240))
-                                .stroke(egui::Stroke::new(1.2_f32, HAINBUCH_RED))
+                                .fill(tk.error_bg)
+                                .stroke(egui::Stroke::new(1.2_f32, tk.accent_primary))
                                 .corner_radius(egui::CornerRadius::same(4))
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
                                     if let Some(ref drift) = linked_drift {
                                         ui.colored_label(
-                                            HAINBUCH_RED,
+                                            tk.accent_primary,
                                             RichText::new(
                                                 "DRIFT: Verknuepfte CAD-Quelle geaendert (NOT_VERIFIED)",
                                             )
@@ -542,7 +1141,7 @@ pub fn draw_dialogs(
                                         ui.label(
                                             RichText::new(format!("Ursache: {}", drift.reason))
                                                 .small()
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                         );
                                         if let Some(ref live_sha) = drift.live_source_sha256 {
                                             let old_sha = drift
@@ -556,7 +1155,7 @@ pub fn draw_dialogs(
                                                     "SHA-256: alt {old_sha} -> live {live_short}"
                                                 ))
                                                 .small()
-                                                .color(CAD_MUTED),
+                                                .color(tk.text_muted),
                                             );
                                         }
                                         if let Some(live_mat) = drift.detected_live_material {
@@ -566,12 +1165,12 @@ pub fn draw_dialogs(
                                                     live_mat.name()
                                                 ))
                                                 .small()
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                             );
                                         }
                                     }
                                     ui.colored_label(
-                                        HAINBUCH_RED,
+                                        tk.accent_primary,
                                         RichText::new(
                                             "Material: UNBEKANNT / nicht zugeordnet — Masse nicht verifiziert",
                                         )
@@ -581,12 +1180,12 @@ pub fn draw_dialogs(
                                         ui.label(
                                             RichText::new(&prov.source_detail)
                                                 .small()
-                                                .color(CAD_NAVY),
+                                                .color(tk.text_primary),
                                         );
                                     }
                                     if let Some(ref rej) = prov.sidecar_rejection_reason {
                                         ui.colored_label(
-                                            HAINBUCH_RED,
+                                            tk.accent_primary,
                                             RichText::new(format!("Sidecar abgelehnt: {rej}"))
                                                 .small(),
                                         );
@@ -596,7 +1195,7 @@ pub fn draw_dialogs(
                         if let Some(ref rej) = prov.sidecar_rejection_reason {
                             if mat_verified {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!("Sidecar-Hinweis: {rej}")).small(),
                                 );
                             }
@@ -611,7 +1210,7 @@ pub fn draw_dialogs(
                                     ui.label(unit.format_mass_grams(kg * 1000.0));
                                 } else {
                                     ui.colored_label(
-                                        HAINBUCH_RED,
+                                        tk.accent_primary,
                                         RichText::new(
                                             "Masse nicht verifiziert (Werkstoff unbekannt)",
                                         )
@@ -656,13 +1255,13 @@ pub fn draw_dialogs(
                         egui::CollapsingHeader::new(
                             RichText::new("Trägheits-Tensor (kg*mm^2) & Hauptträgheitsmomente")
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
                             if !mat_verified {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(
                                         "NOT_VERIFIED — Werkstoff unbekannt. Bitte zuerst Werkstoff manuell zuweisen.",
                                     )
@@ -707,14 +1306,14 @@ pub fn draw_dialogs(
                                     ui.label(
                                         RichText::new("Trägheits-Tensor nicht verfügbar (leerer oder ungültiger Körper).")
                                             .small()
-                                            .color(CAD_MUTED),
+                                            .color(tk.text_muted),
                                     );
                                 }
                             } else {
                                 ui.label(
                                     RichText::new("Kein 3D-Volumenkörper für Trägheits-Tensor vorhanden.")
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             }
                         });
@@ -726,7 +1325,7 @@ pub fn draw_dialogs(
                         egui::CollapsingHeader::new(
                             RichText::new("ISO 1940-1 Wuchtgüte-Rechner (Dynamische Auswuchtung)")
                                 .strong()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
@@ -770,7 +1369,7 @@ pub fn draw_dialogs(
                             if !mat_verified {
                                 ui.add_space(4.0);
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(
                                         "[NOT_VERIFIED] ISO 1940-1 Auswuchtung gesperrt — Werkstoff UNBEKANNT / nicht zugeordnet.",
                                     )
@@ -791,9 +1390,9 @@ pub fn draw_dialogs(
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     let (badge_txt, badge_col) = if rep.passed {
-                                        ("OK", CAD_GREEN)
+                                        ("OK", tk.accent_success)
                                     } else {
-                                        ("FAIL", HAINBUCH_RED)
+                                        ("FAIL", tk.accent_primary)
                                     };
                                     ui.label(
                                         RichText::new(format!("[{badge_txt}]"))
@@ -808,7 +1407,7 @@ pub fn draw_dialogs(
                                             rep.target_grade.max_mm_s()
                                         ))
                                         .strong()
-                                        .color(CAD_NAVY),
+                                        .color(tk.text_primary),
                                     );
                                 });
                                 egui::Grid::new("mass_props_balancing_grid")
@@ -855,7 +1454,7 @@ pub fn draw_dialogs(
                                 ui.label(
                                     RichText::new("Kein 3D-Volumenkörper für Wuchtgüte-Berechnung vorhanden.")
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             }
                         });
@@ -870,7 +1469,7 @@ pub fn draw_dialogs(
                                 ctrl.mesh_quality_preset.label_de()
                             ))
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
@@ -885,10 +1484,10 @@ pub fn draw_dialogs(
                                     ui.separator();
                                     ui.strong("Watertight:");
                                     if mq.watertight {
-                                        ui.colored_label(CAD_GREEN, RichText::new("OK").strong());
+                                        ui.colored_label(tk.accent_success, RichText::new("OK").strong());
                                     } else {
                                         ui.colored_label(
-                                            HAINBUCH_RED,
+                                            tk.accent_primary,
                                             RichText::new("FAIL").strong(),
                                         );
                                     }
@@ -909,9 +1508,9 @@ pub fn draw_dialogs(
                                         let edge_col = if mq.boundary_edge_count == 0
                                             && mq.non_manifold_edge_count == 0
                                         {
-                                            CAD_GREEN
+                                            tk.accent_success
                                         } else {
-                                            HAINBUCH_RED
+                                            tk.accent_primary
                                         };
                                         ui.colored_label(
                                             edge_col,
@@ -934,11 +1533,11 @@ pub fn draw_dialogs(
                                         ui.strong("B-Rep-Volumenfehler:");
                                         if let Some(err_pct) = mq.brep_volume_error_pct {
                                             let vol_col = if err_pct <= 0.5 {
-                                                CAD_GREEN
+                                                tk.accent_success
                                             } else if err_pct <= 2.0 {
-                                                CAD_AMBER
+                                                tk.accent_warning
                                             } else {
-                                                HAINBUCH_RED
+                                                tk.accent_primary
                                             };
                                             ui.colored_label(
                                                 vol_col,
@@ -951,7 +1550,7 @@ pub fn draw_dialogs(
                                     });
                                 for issue in &mq.issues {
                                     ui.colored_label(
-                                        CAD_AMBER,
+                                        tk.accent_warning,
                                         RichText::new(format!("- {issue}")).small(),
                                     );
                                 }
@@ -959,7 +1558,7 @@ pub fn draw_dialogs(
                                 ui.label(
                                     RichText::new("Kein Dreiecks-Netz für Audit vorhanden.")
                                         .small()
-                                        .color(CAD_MUTED),
+                                        .color(tk.text_muted),
                                 );
                             }
                         });
@@ -982,7 +1581,7 @@ pub fn draw_dialogs(
                     ui.label(
                         RichText::new(format!("Gesamtaufbauzeit: {total_ms:.2} ms"))
                             .strong()
-                            .color(CAD_NAVY),
+                            .color(tk.text_primary),
                     );
                     ui.separator();
                     ui.label(
@@ -991,13 +1590,15 @@ pub fn draw_dialogs(
                             ctrl.feature_timings.len()
                         ))
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 });
                 ui.separator();
 
                 if ctrl.feature_timings.is_empty() {
-                    ui.label(RichText::new("Keine Feature-Zeitdaten vorhanden.").color(CAD_MUTED));
+                    ui.label(
+                        RichText::new("Keine Feature-Zeitdaten vorhanden.").color(tk.text_muted),
+                    );
                 } else {
                     let max_ms = ctrl
                         .feature_timings
@@ -1022,14 +1623,15 @@ pub fn draw_dialogs(
                                         let frac = (ft.elapsed_ms / max_ms).clamp(0.0, 1.0) as f32;
                                         ui.add(
                                             egui::ProgressBar::new(frac)
+                                                .fill(CAD_BLUE)
                                                 .desired_width(120.0)
                                                 .desired_height(12.0),
                                         );
                                         ui.label(format!("{:.2} ms", ft.elapsed_ms));
                                         if ft.from_cache {
-                                            ui.colored_label(CAD_GREEN, "[Cache]");
+                                            ui.colored_label(tk.accent_success, "[Cache]");
                                         } else {
-                                            ui.colored_label(CAD_BLUE, "Live");
+                                            ui.colored_label(tk.accent_info, "Live");
                                         }
                                         ui.label(
                                             RichText::new(format!(
@@ -1037,7 +1639,7 @@ pub fn draw_dialogs(
                                                 ft.face_count, ft.edge_count
                                             ))
                                             .small()
-                                            .color(CAD_MUTED),
+                                            .color(tk.text_muted),
                                         );
                                         ui.end_row();
                                     }
@@ -1069,7 +1671,7 @@ pub fn draw_dialogs(
                             egui::Button::new(
                                 RichText::new("Neu analysieren")
                                     .strong()
-                                    .color(if is_stale { HAINBUCH_RED } else { CAD_NAVY }),
+                                    .color(if is_stale { tk.accent_primary } else { tk.text_primary }),
                             ),
                         )
                         .on_hover_text(
@@ -1085,7 +1687,7 @@ pub fn draw_dialogs(
                             egui::Button::new(
                                 RichText::new("Geometrie heilen (Deep Heal)")
                                     .strong()
-                                    .color(CAD_GREEN),
+                                    .color(tk.accent_success),
                             ),
                         )
                         .on_hover_text(
@@ -1100,7 +1702,7 @@ pub fn draw_dialogs(
                 if featureworks_status.scan_running {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.colored_label(
-                            CAD_BLUE,
+                            tk.accent_info,
                             RichText::new(
                                 "Analyse läuft im Hintergrund (f64 B-Rep Topologie) — UI bleibt reaktionsfähig...",
                             )
@@ -1111,7 +1713,7 @@ pub fn draw_dialogs(
                 } else if is_stale {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.colored_label(
-                            HAINBUCH_RED,
+                            tk.accent_primary,
                             RichText::new(
                                 "VERALTET / STALE — Modell wurde seit dem letzten Scan geändert. Bearbeitung gesperrt!",
                             )
@@ -1123,7 +1725,7 @@ pub fn draw_dialogs(
                                 "Bitte 'Neu analysieren' klicken, um die Feature-Erkennung auf dem aktuellen B-Rep-Stand zu aktualisieren.",
                             )
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                     });
                 } else if is_current {
@@ -1140,7 +1742,7 @@ pub fn draw_dialogs(
                                 featureworks_status.last_compute_ms
                             ))
                             .small()
-                            .color(CAD_GREEN),
+                            .color(tk.accent_success),
                         );
                     }
                 } else if ctrl.solid.is_some() && !ctrl.geometry_stale {
@@ -1149,13 +1751,13 @@ pub fn draw_dialogs(
                             "Noch keine FeatureWorks-Analyse vorhanden — bitte 'Neu analysieren' klicken.",
                         )
                         .small()
-                        .color(CAD_MUTED),
+                        .color(tk.text_muted),
                     );
                 }
 
                 if let Some(err) = featureworks_status.last_error {
                     let err_de = localize_error_message_de(err);
-                    ui.colored_label(HAINBUCH_RED, RichText::new(format!("[!] {err_de}")).small());
+                    ui.colored_label(tk.accent_primary, RichText::new(format!("[!] {err_de}")).small());
                 }
 
                 // Honest Source-Geometry Provenance Banner (Faceted STL vs Neutral IGES/STEP vs Native)
@@ -1168,13 +1770,13 @@ pub fn draw_dialogs(
                         ..
                     } => {
                         egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(254, 240, 240))
-                            .stroke(egui::Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .fill(tk.error_bg)
+                            .stroke(egui::Stroke::new(1.3_f32, tk.accent_primary))
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(format!(
                                         "FacetedMeshNotAnalyticBRep — {} ({triangle_face_count} Dreiecksflächen, KEIN analytischer B-Rep)",
                                         format.label()
@@ -1183,7 +1785,7 @@ pub fn draw_dialogs(
                                     .strong(),
                                 );
                                 for lim in format_limitations {
-                                    ui.label(RichText::new(format!("- {lim}")).small().color(CAD_NAVY));
+                                    ui.label(RichText::new(format!("- {lim}")).small().color(tk.text_primary));
                                 }
                             });
                     }
@@ -1194,13 +1796,13 @@ pub fn draw_dialogs(
                         ..
                     } => {
                         egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(255, 248, 232))
-                            .stroke(egui::Stroke::new(1.1_f32, CAD_AMBER))
+                            .fill(tk.warning_bg)
+                            .stroke(egui::Stroke::new(1.1_f32, tk.accent_warning))
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    CAD_AMBER,
+                                    tk.accent_warning,
                                     RichText::new(format!(
                                         "Neutral-B-Rep-Import: {} | Native Feature-Historie: {}",
                                         format.label(),
@@ -1210,7 +1812,7 @@ pub fn draw_dialogs(
                                     .strong(),
                                 );
                                 for lim in format_limitations {
-                                    ui.label(RichText::new(format!("- {lim}")).small().color(CAD_NAVY));
+                                    ui.label(RichText::new(format!("- {lim}")).small().color(tk.text_primary));
                                 }
                             });
                     }
@@ -1221,13 +1823,13 @@ pub fn draw_dialogs(
                         == FeatureWorksRecognitionStatus::FacetedMeshNotAnalyticBRep
                     {
                         egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(254, 240, 240))
-                            .stroke(egui::Stroke::new(1.3_f32, HAINBUCH_RED))
+                            .fill(tk.error_bg)
+                            .stroke(egui::Stroke::new(1.3_f32, tk.accent_primary))
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.colored_label(
-                                    HAINBUCH_RED,
+                                    tk.accent_primary,
                                     RichText::new(
                                         "FeatureWorks-Status: FacetedMeshNotAnalyticBRep — Analytische Feature-Erkennung auf facettiertem STL-Netz blockiert (0 halluzinierte Fasen/Bohrungen)",
                                     )
@@ -1235,19 +1837,19 @@ pub fn draw_dialogs(
                                     .strong(),
                                 );
                                 if let Some(ref diag) = rep.recognition_diagnostic {
-                                    ui.label(RichText::new(diag).small().color(CAD_NAVY));
+                                    ui.label(RichText::new(diag).small().color(tk.text_primary));
                                 }
                             });
                     } else if let Some(ref diag) = rep.recognition_diagnostic {
-                        ui.colored_label(CAD_AMBER, RichText::new(diag).small());
+                        ui.colored_label(tk.accent_warning, RichText::new(diag).small());
                     }
-                    ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
+                    ui.label(RichText::new(&rep.summary_de).small().color(tk.text_muted));
                 }
                 if let Some(ref hr) = ctrl.last_heal_report {
                     let heal_col = if hr.is_valid_after {
-                        CAD_GREEN
+                        tk.accent_success
                     } else {
-                        HAINBUCH_RED
+                        tk.accent_primary
                     };
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.label(
@@ -1271,11 +1873,11 @@ pub fn draw_dialogs(
                                 hr.volume_after
                             ))
                             .small()
-                            .color(CAD_MUTED),
+                            .color(tk.text_muted),
                         );
                         if !hr.error.is_empty() {
                             let err_de = localize_error_message_de(&hr.error);
-                            ui.colored_label(HAINBUCH_RED, RichText::new(err_de).small());
+                            ui.colored_label(tk.accent_primary, RichText::new(err_de).small());
                         }
                     });
                 }
@@ -1285,13 +1887,13 @@ pub fn draw_dialogs(
                     .map(|r| &r.geometry_audit)
                     .or(ctrl.geometry_audit.as_ref());
                 if let Some(audit) = audit_opt {
-                    ui.strong(RichText::new("B-Rep Geometrieprüfung (OCCT BRepCheck)").color(CAD_NAVY));
+                    ui.strong(RichText::new("B-Rep Geometrieprüfung (OCCT BRepCheck)").color(tk.text_primary));
                     egui::Grid::new("geom_audit_grid").striped(true).show(ui, |ui| {
                         ui.label("B-Rep Gültigkeit:");
                         if audit.is_valid && audit.open_shell_count == 0 {
-                            ui.colored_label(CAD_GREEN, "OK - Wasserdicht & gültig");
+                            ui.colored_label(tk.accent_success, "OK - Wasserdicht & gültig");
                         } else {
-                            ui.colored_label(HAINBUCH_RED, "Warnung - Geometriefehler erkannt");
+                            ui.colored_label(tk.accent_primary, "Warnung - Geometriefehler erkannt");
                         }
                         ui.end_row();
                         ui.label("Körper / Schalen:");
@@ -1308,9 +1910,9 @@ pub fn draw_dialogs(
                         ui.end_row();
                         ui.label("Kurze Kanten / Sliver:");
                         let warn_col = if audit.short_edge_ids.is_empty() && audit.sliver_face_ids.is_empty() {
-                            CAD_GREEN
+                            tk.accent_success
                         } else {
-                            CAD_AMBER
+                            tk.accent_warning
                         };
                         ui.colored_label(
                             warn_col,
@@ -1325,16 +1927,16 @@ pub fn draw_dialogs(
                         ui.end_row();
                     });
                     for issue in &audit.issues {
-                        ui.colored_label(HAINBUCH_RED, format!("- {issue}"));
+                        ui.colored_label(tk.accent_primary, format!("- {issue}"));
                     }
                 } else {
-                    ui.label(RichText::new("Kein 3D-Körper für Geometrieprüfung vorhanden.").color(CAD_MUTED));
+                    ui.label(RichText::new("Kein 3D-Körper für Geometrieprüfung vorhanden.").color(tk.text_muted));
                 }
 
                 ui.separator();
                 ui.strong(
                     RichText::new("Erkannte Features (Klick markiert vollständige Flächengruppe im 3D-Viewport)")
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 if let Some(rep) = featureworks_report {
                     egui::ScrollArea::vertical()
@@ -1410,7 +2012,7 @@ pub fn draw_dialogs(
                                             "Bearbeitung gesperrt (nicht unterstützter Bohrungstyp)",
                                         );
                                         ui.colored_label(
-                                            CAD_AMBER,
+                                            tk.accent_warning,
                                             RichText::new(format!("  Gesperrt: {reason}")).small(),
                                         );
                                     }
@@ -1421,7 +2023,7 @@ pub fn draw_dialogs(
                                 ui.add_space(6.0);
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.colored_label(
-                                        HAINBUCH_RED,
+                                        tk.accent_primary,
                                         RichText::new(
                                             "Nicht sicher erkannt (mehrdeutig/nicht unterstützt) — Bearbeitung gesperrt",
                                         )
@@ -1454,7 +2056,7 @@ pub fn draw_dialogs(
                                                 "Mehrdeutige oder nicht unterstützte Bohrungsgeometrie — Bearbeitung gesperrt",
                                             );
                                             ui.colored_label(
-                                                CAD_AMBER,
+                                                tk.accent_warning,
                                                 RichText::new(format!("  Grund: {reason}")).small(),
                                             );
                                         });
@@ -1519,7 +2121,7 @@ pub fn draw_dialogs(
                         "Parametrische Norm-Features mit 1 Klick in das aktive Bauteil einfügen:",
                     )
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -1533,7 +2135,7 @@ pub fn draw_dialogs(
                                             ui.label(
                                                 RichText::new(&item.name_de)
                                                     .strong()
-                                                    .color(CAD_NAVY),
+                                                    .color(tk.text_primary),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
@@ -1541,13 +2143,13 @@ pub fn draw_dialogs(
                                                     item.category, item.standard
                                                 ))
                                                 .small()
-                                                .color(CAD_BLUE),
+                                                .color(tk.accent_info),
                                             );
                                         });
                                         ui.label(
                                             RichText::new(&item.description_de)
                                                 .small()
-                                                .color(CAD_MUTED),
+                                                .color(tk.text_muted),
                                         );
                                     });
                                     ui.with_layout(
@@ -1557,7 +2159,7 @@ pub fn draw_dialogs(
                                                 .button(
                                                     RichText::new("Einfügen")
                                                         .strong()
-                                                        .color(CAD_GREEN),
+                                                        .color(tk.accent_success),
                                                 )
                                                 .clicked()
                                             {
@@ -1672,7 +2274,7 @@ pub fn draw_dialogs(
                 ui.label(
                     RichText::new("Übersicht — 3D-Navigation (Hainbuch CAD Maus & Trackpad)")
                         .strong()
-                        .color(CAD_NAVY),
+                        .color(tk.text_primary),
                 );
                 ui.label("- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)");
                 ui.label("- Shift + Mittlere / Linke Maustaste ziehen: Verschieben (Pan)");
@@ -1682,7 +2284,7 @@ pub fn draw_dialogs(
                 ui.label("- Direkt-Lineal & 3D-Triade: Standard 1 mm | Shift = 5 mm | Alt = 0.1 mm");
                 ui.label("- Rechtsklick auf 3D-Fläche: Direktbearbeitung (Verschieben / Löschen / Teilen)");
                 ui.separator();
-                ui.label(RichText::new("Tastenkürzel").strong().color(CAD_NAVY));
+                ui.label(RichText::new("Tastenkürzel").strong().color(tk.text_primary));
                 ui.label("- 1 .. 6: Standardansichten (Vorne, Hinten, Oben, Unten, Rechts, Links)");
                 ui.label("- 7: Isometrische Ansicht   |   Leertaste: Ausrichtungs-Dialog");
                 ui.label("- F: Auf Modell einpassen   |   Alt+Links: Vorherige Ansicht");
@@ -1718,12 +2320,12 @@ pub fn draw_dialogs(
                             RichText::new(display_version_about_title())
                                 .strong()
                                 .size(15.5)
-                                .color(HAINBUCH_RED),
+                                .color(tk.accent_primary),
                         );
                         ui.label(
                             RichText::new(display_version_about_subtitle())
                                 .small()
-                                .color(CAD_NAVY),
+                                .color(tk.text_primary),
                         );
                         ui.label(t(
                             "Parametrischer 3D-B-Rep CAD/FEM/CAM Desktop-Arbeitsplatz",
@@ -1738,7 +2340,7 @@ pub fn draw_dialogs(
                         hainbuch_kernel::occt_version()
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1747,9 +2349,9 @@ pub fn draw_dialogs(
                         unit.short_code()
                     ))
                     .small()
-                    .color(CAD_MUTED),
+                    .color(tk.text_muted),
                 );
-                ui.label(RichText::new("Dateiformate: .hcad, .hcproj (SHA-256), STEP AP242, IGES, BREP, STL, OBJ, glTF 2.0, 3MF, URDF").small().color(CAD_MUTED));
+                ui.label(RichText::new("Dateiformate: .hcad, .hcproj (SHA-256), STEP AP242, IGES, BREP, STL, OBJ, glTF 2.0, 3MF, URDF").small().color(tk.text_muted));
             });
         *show_about_modal = open;
     }
@@ -1773,7 +2375,7 @@ pub fn draw_dialogs(
                     .button(
                         RichText::new(t("Wiederherstellen", "Recover"))
                             .strong()
-                            .color(CAD_GREEN),
+                            .color(tk.accent_success),
                     )
                     .clicked()
                 {
@@ -1781,7 +2383,7 @@ pub fn draw_dialogs(
                     action = DialogAction::RecoverAutosave;
                 }
                 if ui
-                    .button(RichText::new(t("Verwerfen", "Discard")).color(HAINBUCH_RED))
+                    .button(RichText::new(t("Verwerfen", "Discard")).color(tk.accent_primary))
                     .clicked()
                 {
                     *show_recovery_prompt = false;
@@ -2224,5 +2826,220 @@ mod tests {
             );
         });
         assert!(clicked, "Clicking Abbrechen must return true");
+    }
+
+    #[test]
+    fn async_file_load_overlay_never_full_red_at_t0_and_shows_honest_percentage() {
+        use crate::ui::theme::{apply_hainbuch_theme_mode, HAINBUCH_RED};
+
+        fn collect_rect_fills(out: &egui::FullOutput) -> Vec<(egui::Rect, Color32)> {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(egui::Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Rect(rs) => {
+                        if rs.fill != Color32::TRANSPARENT {
+                            acc.push((rs.rect, rs.fill));
+                        }
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut acc);
+            }
+            acc
+        }
+
+        // Verify staged progress progression across all 4 phases (NEVER 1.0 at t=0!)
+        let (p_check, _) = estimate_async_load_progress("Datei wird geprüft...", None, 0.0);
+        assert!(
+            p_check > 0.0 && p_check < 0.25,
+            "Initial check phase at t=0 must be < 0.25, got {p_check}"
+        );
+        let (p_read, _) = estimate_async_load_progress("Datei wird gelesen...", None, 0.2);
+        assert!(p_read > p_check && p_read < 0.35, "Read phase: {p_read}");
+        let (p_occt_0, cap_occt) = estimate_async_load_progress(
+            "Geometrie wird importiert / aufgebaut (OCCT)...",
+            None,
+            0.0,
+        );
+        let (p_occt_10, _) = estimate_async_load_progress(
+            "Geometrie wird importiert / aufgebaut (OCCT)...",
+            None,
+            10.0,
+        );
+        let (p_occt_90, _) = estimate_async_load_progress(
+            "Geometrie wird importiert / aufgebaut (OCCT)...",
+            None,
+            90.0,
+        );
+        assert!((0.35..=0.82).contains(&p_occt_0));
+        assert!(p_occt_10 > p_occt_0 && p_occt_10 < 0.82);
+        assert!(
+            p_occt_90 <= 0.82,
+            "OCCT ramp must never hit 100%: {p_occt_90}"
+        );
+        assert!(cap_occt
+            .as_deref()
+            .is_some_and(|s| s.contains("Schritt 3/4")));
+        let (p_fin, _) = estimate_async_load_progress("Fertigstellung...", None, 5.0);
+        assert!((0.90..=0.98).contains(&p_fin));
+
+        // Render with real Hainbuch Light theme (where selection.bg_fill is HAINBUCH_RED!)
+        // and verify progress bar fill is CAD_BLUE and NEVER HAINBUCH_RED, and "%" renders!
+        let ctx = egui::Context::default();
+        apply_hainbuch_theme_mode(&ctx, ThemeMode::Light);
+        let mut out = Default::default();
+        for frame in 0..3 {
+            let mut raw = dialog_screen();
+            raw.time = Some(frame as f64 * 0.25);
+            out = ctx.run(raw, |ctx| {
+                let _ = draw_async_file_load_overlay(
+                    ctx,
+                    "futterkoerper_gross.stl",
+                    "Datei wird geprüft...",
+                    None,
+                    0.0,
+                );
+            });
+        }
+
+        let texts = collect_dialog_texts(&out);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains('%')),
+            "Progress bar must display explicit percentage text: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "8 %"),
+            "At t=0 'Datei wird geprüft...' must show '8 %': {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "100 %"),
+            "At t=0 progress must NEVER show 100 %: {texts:?}"
+        );
+
+        let fills = collect_rect_fills(&out);
+        assert!(
+            fills
+                .iter()
+                .any(|(_, c)| c.b() > 130 && c.b() > c.r().saturating_add(80)),
+            "Progress bar must render calm CAD_BLUE fill (possibly pulse-modulated), got: {fills:?}"
+        );
+        assert!(
+            !fills
+                .iter()
+                .any(|(_, c)| *c == HAINBUCH_RED || (c.r() > 140 && c.g() < 45 && c.b() < 45)),
+            "Progress bar must NEVER render HAINBUCH_RED fill: {fills:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_file_path_modal_lists_entries_validates_and_confirms_open_and_save() {
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_fallback_dlg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("unterordner")).expect("mkdir");
+        let hcad_file = tmp.join("flansch_demo.hcad");
+        std::fs::write(&hcad_file, "{}").expect("write hcad");
+        std::fs::write(tmp.join("notiz.txt"), "ignore").expect("write txt");
+
+        let ctx = egui::Context::default();
+        let mut st = FallbackFileDialogState::default();
+        st.open_for(FallbackFileDialogMode::OpenAny, Some(&tmp), None);
+
+        // Frame 1 + 2: layout directory listing
+        let _ = ctx.run(dialog_screen(), |ctx| {
+            assert_eq!(
+                draw_fallback_file_path_modal(ctx, &mut st),
+                FallbackFileDialogChoice::None
+            );
+        });
+        let out = ctx.run(dialog_screen(), |ctx| {
+            assert_eq!(
+                draw_fallback_file_path_modal(ctx, &mut st),
+                FallbackFileDialogChoice::None
+            );
+        });
+        let texts = collect_dialog_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Datei öffnen (Direktpfad)"));
+        assert!(texts.iter().any(|(t, _)| t == "[DIR] unterordner"));
+        assert!(texts.iter().any(|(t, _)| t == "flansch_demo.hcad"));
+        assert!(
+            !texts.iter().any(|(t, _)| t == "notiz.txt"),
+            "Non-CAD files should be filtered out"
+        );
+
+        // Single-click file populates path_input
+        let file_rect = texts
+            .iter()
+            .find(|(t, _)| t == "flansch_demo.hcad")
+            .expect("flansch_demo.hcad")
+            .1;
+        let _ = ctx.run(dialog_click_at(file_rect.center()), |ctx| {
+            assert_eq!(
+                draw_fallback_file_path_modal(ctx, &mut st),
+                FallbackFileDialogChoice::None
+            );
+        });
+        assert_eq!(PathBuf::from(&st.path_input), hcad_file);
+
+        // Click "Öffnen" confirms exact path and closes modal
+        let open_btn = texts
+            .iter()
+            .find(|(t, _)| t == "Öffnen")
+            .expect("Öffnen button")
+            .1;
+        let mut got = FallbackFileDialogChoice::None;
+        let _ = ctx.run(dialog_click_at(open_btn.center()), |ctx| {
+            got = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        assert_eq!(got, FallbackFileDialogChoice::Confirmed(hcad_file.clone()));
+        assert!(!st.open);
+
+        // Non-existent path shows explicit German error and keeps dialog open
+        st.open_for(FallbackFileDialogMode::OpenAny, Some(&tmp), None);
+        st.path_input = tmp.join("nicht_vorhanden.hcad").display().to_string();
+        let _ = ctx.run(dialog_screen(), |ctx| {
+            let _ = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        let _ = ctx.run(dialog_click_at(open_btn.center()), |ctx| {
+            got = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        assert_eq!(got, FallbackFileDialogChoice::None);
+        assert!(st.open);
+        assert!(st
+            .error_de
+            .as_deref()
+            .is_some_and(|e| e.contains("nicht gefunden")));
+
+        // SaveHcad mode appends default .hcad extension cleanly (2 frames for new window title)
+        st.open_for(FallbackFileDialogMode::SaveHcad, Some(&tmp), None);
+        st.path_input = "neu_teil".to_string();
+        let _ = ctx.run(dialog_screen(), |ctx| {
+            let _ = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        let out_save = ctx.run(dialog_screen(), |ctx| {
+            let _ = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        let save_texts = collect_dialog_texts(&out_save);
+        let save_btn = save_texts
+            .iter()
+            .find(|(t, _)| t == "Speichern")
+            .expect("Speichern button")
+            .1;
+        let _ = ctx.run(dialog_click_at(save_btn.center()), |ctx| {
+            got = draw_fallback_file_path_modal(ctx, &mut st);
+        });
+        assert_eq!(
+            got,
+            FallbackFileDialogChoice::Confirmed(tmp.join("neu_teil.hcad"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
