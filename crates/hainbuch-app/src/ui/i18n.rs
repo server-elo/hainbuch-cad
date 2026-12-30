@@ -6,36 +6,14 @@
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Underlying Cargo package version (`env!("CARGO_PKG_VERSION")`).
-pub const UI_CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Active development cycle tag displayed consistently in Ribbon & About surfaces.
-pub const UI_CYCLE_TAG: &str = "19C3";
-
-/// Active release-candidate label for Cycle 19C3.
-pub const UI_CANDIDATE_VERSION: &str = "v19.25.7-Kandidat";
-
-/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C3)"`).
-pub fn display_version_badge() -> String {
-    format!("HAINBUCH CAD {UI_CARGO_VERSION} ({UI_CYCLE_TAG})")
-}
-
-/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C3"`.
-pub fn display_version_badge_compact() -> String {
-    format!("HAINBUCH {UI_CYCLE_TAG}")
-}
-
-/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"`).
-pub fn display_version_about_title() -> String {
-    format!("HAINBUCH CAD v{UI_CARGO_VERSION} (Zyklus {UI_CYCLE_TAG} / {UI_CANDIDATE_VERSION})")
-}
-
-/// Honest About-dialog Cargo-base & release-state subtitle.
-pub fn display_version_about_subtitle() -> String {
-    format!(
-        "Cargo-Basis: {UI_CARGO_VERSION} | Entwicklungsstand: Zyklus {UI_CYCLE_TAG} (nicht veröffentlicht)"
-    )
-}
+// Authoritative version metadata is defined strictly once in `crate::startup`
+// and re-exported here so Ribbon, About dialog, and UI modules never duplicate literals.
+#[allow(unused_imports)]
+pub use crate::startup::{
+    display_version_about_subtitle, display_version_about_title, display_version_badge,
+    display_version_badge_compact, APP_CANDIDATE_VERSION as UI_CANDIDATE_VERSION,
+    APP_CARGO_VERSION as UI_CARGO_VERSION, APP_CYCLE_TAG as UI_CYCLE_TAG,
+};
 
 fn is_ident_boundary_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
@@ -1338,15 +1316,27 @@ mod tests {
         assert!(stl_err.contains("Zeitüberschreitung"));
 
         assert_eq!(localize_error_message_de("   "), "");
-        assert_eq!(display_version_badge(), "HAINBUCH CAD 19.4.0 (19C3)");
-        assert_eq!(display_version_badge_compact(), "HAINBUCH 19C3");
+        let declared =
+            crate::startup::version_ssot_test_support::load_live_declared_candidate_from_repo_docs(
+            );
+        assert_eq!(UI_CARGO_VERSION, declared.cargo_version);
+        assert_eq!(UI_CYCLE_TAG, declared.cycle_tag);
+        assert_eq!(UI_CANDIDATE_VERSION, declared.candidate_version);
+        assert_eq!(
+            display_version_badge(),
+            declared.expected_ribbon_badge_full()
+        );
+        assert_eq!(
+            display_version_badge_compact(),
+            declared.expected_ribbon_badge_compact()
+        );
         assert_eq!(
             display_version_about_title(),
-            "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"
+            declared.expected_about_title()
         );
         assert_eq!(
             display_version_about_subtitle(),
-            "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)"
+            declared.expected_about_subtitle()
         );
     }
 }

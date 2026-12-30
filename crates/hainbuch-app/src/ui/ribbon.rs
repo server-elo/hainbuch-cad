@@ -2634,9 +2634,15 @@ mod tests {
         let mut ctrl = DocumentController::new(doc);
         ctrl.dirty = true;
 
+        let declared =
+            crate::startup::version_ssot_test_support::load_live_declared_candidate_from_repo_docs(
+            );
+        let expected_compact = declared.expected_ribbon_badge_compact();
+        let expected_full = declared.expected_ribbon_badge_full();
+
         for (w, h, expected_badge) in [
-            (1024.0_f32, 640.0_f32, "HAINBUCH 19C3"),
-            (1280.0_f32, 720.0_f32, "HAINBUCH CAD 19.4.0 (19C3)"),
+            (1024.0_f32, 640.0_f32, expected_compact.as_str()),
+            (1280.0_f32, 720.0_f32, expected_full.as_str()),
         ] {
             let ctx = egui::Context::default();
             let mut ribbon_tab = RibbonTab::Features;

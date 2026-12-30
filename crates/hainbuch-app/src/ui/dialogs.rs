@@ -2049,18 +2049,25 @@ mod tests {
             &mut show_sc,
             &mut show_ab,
         );
+        let declared =
+            crate::startup::version_ssot_test_support::load_live_declared_candidate_from_repo_docs(
+            );
+        let expected_about_title = declared.expected_about_title();
+        let expected_about_subtitle = declared.expected_about_subtitle();
         let texts = collect_dialog_texts(&out);
         assert!(
-            texts
-                .iter()
-                .any(|(t, _)| t == "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"),
-            "About dialog must show full Cycle 19C3 version title: {texts:?}"
+            texts.iter().any(|(t, _)| t == &expected_about_title),
+            "About dialog must show declared version title '{expected_about_title}': {texts:?}"
         );
         assert!(
-            texts.iter().any(|(t, _)| {
-                t == "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)"
-            }),
-            "About dialog must show honest Cargo-Basis subtitle: {texts:?}"
+            texts.iter().any(|(t, _)| t == &expected_about_subtitle),
+            "About dialog must show honest Cargo-Basis subtitle '{expected_about_subtitle}': {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t.contains("19C3") || t.contains("v19.25.7-Kandidat")),
+            "About dialog must NOT render stale 19C3 / v19.25.7-Kandidat metadata: {texts:?}"
         );
         assert!(
             texts

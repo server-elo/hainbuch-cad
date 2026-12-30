@@ -854,9 +854,7 @@ impl HainbuchCadApp {
 
         let sync_path = hainbuch_core::live_sync::live_sync_path();
         let ver_short = crate::startup::display_version_short();
-        let default_toast = format!(
-            "Hainbuch CAD {ver_short} bereit — Bitte zuerst eine Ebene im 3D-Fenster wählen (Vorne / Oben / Rechts)"
-        );
+        let default_toast = crate::startup::default_startup_ready_toast();
         let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
             if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
                 let age_ms =
@@ -1173,7 +1171,7 @@ impl HainbuchCadApp {
             active_project_temp_dir: None,
             retired_project_temp_dirs: Vec::new(),
             project_open_notice: None,
-            status_toast: String::new(),
+            status_toast: crate::startup::default_startup_ready_toast(),
             status_toast_level: StatusToastLevel::Info,
             status_toast_level_text: String::new(),
             gpu_backend_name: "headless-test".to_string(),
@@ -37241,6 +37239,11 @@ So
     /// `.hcad`, idle `0` OCCT locks).
     #[test]
     fn c19c3_desktop_ctrl_o_unsaved_changes_modal_second_instance_version_and_layout() {
+        let declared =
+            crate::startup::version_ssot_test_support::load_live_declared_candidate_from_repo_docs(
+            );
+        let expected_title_prefix = declared.expected_window_title_prefix();
+        let expected_dirty_title = format!("{expected_title_prefix} — Modifiziertes_Spannfutter *");
         let tmp = c19c3_unique_temp_dir("ux_shortcuts_modals");
         let ctx = egui::Context::default();
         let mut t = 0.1_f64;
@@ -37269,9 +37272,9 @@ So
             start_cmds.iter().any(|c| matches!(
                 c,
                 egui::ViewportCommand::Title(title)
-                    if title.contains("Hainbuch CAD 19.4.0 (19C3)") && title.contains("Neues_Bauteil")
+                    if title.contains(&expected_title_prefix) && title.contains("Neues_Bauteil")
             )),
-            "Dynamic window title must emit 19.4.0 (19C3) + doc name, got: {start_cmds:?}"
+            "Dynamic window title must emit '{expected_title_prefix}' + doc name, got: {start_cmds:?}"
         );
 
         // ------------------------------------------------------------------
@@ -37353,9 +37356,9 @@ So
             dirty_cmds.iter().any(|c| matches!(
                 c,
                 egui::ViewportCommand::Title(title)
-                    if title.contains("Hainbuch CAD 19.4.0 (19C3) — Modifiziertes_Spannfutter *")
+                    if title.contains(&expected_dirty_title)
             )),
-            "Dirty document must emit '*' in dynamic window title, got: {dirty_cmds:?}"
+            "Dirty document must emit '*' in dynamic window title '{expected_dirty_title}', got: {dirty_cmds:?}"
         );
 
         // B1. NewEmptyPart -> opens modal -> click "Abbrechen" preserves dirty doc
@@ -37561,22 +37564,27 @@ So
         assert_eq!(app.ctrl.doc.name, "Modifiziertes_Spannfutter");
         assert!(app.status_toast.contains("Geöffnet:"));
 
+        let expected_badge_compact = declared.expected_ribbon_badge_compact();
+        let expected_badge_full = declared.expected_ribbon_badge_full();
         for (w, h) in [(1024.0_f32, 640.0_f32), (1280.0, 720.0), (1480.0, 920.0)] {
             t += 0.2;
             let out_res = ctx.run(c19c3_raw_input(w, h, t), |ctx| {
                 app.update_egui_frame(ctx);
             });
             let res_texts = c18_all_texts(&out_res);
+            let expected_badge = if w < 1120.0 {
+                expected_badge_compact.as_str()
+            } else {
+                expected_badge_full.as_str()
+            };
             assert!(
-                res_texts.iter().any(|s| s.contains("19C3")),
-                "Full chrome at {w}x{h} must display 19C3 version badge: {res_texts:?}"
+                res_texts.iter().any(|s| s == expected_badge),
+                "Full chrome at {w}x{h} must display declared badge '{expected_badge}': {res_texts:?}"
             );
-            if w >= 1200.0 {
-                assert!(
-                    res_texts.iter().any(|s| s.contains("19.4.0")),
-                    "Full chrome at {w}x{h} must display 19.4.0 badge: {res_texts:?}"
-                );
-            }
+            assert!(
+                !res_texts.iter().any(|s| s.contains("19C3")),
+                "Full chrome at {w}x{h} must NOT display stale 19C3 badge: {res_texts:?}"
+            );
         }
 
         // Open Datei menu at 1480x920 and verify "Öffnen (.hcad)...   Ctrl+O"
@@ -37613,15 +37621,25 @@ So
             },
         );
 
-        // Open About dialog and confirm 19.4.0 + 19C3 + v19.25.7-Kandidat
+        // Open About dialog and confirm declared Cargo + Cycle + Candidate metadata
+        let expected_about_title = declared.expected_about_title();
+        let expected_about_subtitle = declared.expected_about_subtitle();
         app.show_about_modal = true;
         let out_about = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
         let about_texts = c18_all_texts(&out_about);
         assert!(
-            about_texts.iter().any(|s| s.contains("19.4.0")
-                && s.contains("19C3")
-                && s.contains("v19.25.7-Kandidat")),
-            "About modal must show 19.4.0 / 19C3 / v19.25.7-Kandidat: {about_texts:?}"
+            about_texts.iter().any(|s| s == &expected_about_title),
+            "About modal must show declared title '{expected_about_title}': {about_texts:?}"
+        );
+        assert!(
+            about_texts.iter().any(|s| s == &expected_about_subtitle),
+            "About modal must show declared subtitle '{expected_about_subtitle}': {about_texts:?}"
+        );
+        assert!(
+            !about_texts
+                .iter()
+                .any(|s| s.contains("19C3") || s.contains("v19.25.7-Kandidat")),
+            "About modal must NOT display stale 19C3 / v19.25.7-Kandidat metadata: {about_texts:?}"
         );
         app.show_about_modal = false;
 
@@ -39511,5 +39529,242 @@ So
             "[c19c5-matrix] undo_redo=OK | sketch_pending=OK | save_hcproj_cleanup=OK | asm_drw=OK | live_sync=OK | bypass_sha256_ok_err=OK | supersede_load2=OK | unsaved_guard=OK | positives_hcad_hcproj_hcasm_hcdrw_step_stl_cancel_corrupt=OK | idle_occt=0 | idle_repaint=false"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C5B E2E: Non-circular single-source version metadata verification against live
+    /// `README.md` + `CHANGELOG.md` head declarations across ALL desktop GUI surfaces
+    /// (`window_title_for_doc`, `ViewportCommand::Title` clean & dirty, initial ready toast,
+    /// Ribbon compact & full brand badges at `1024×640`/`1280×720`/`1480×920`, About dialog
+    /// title & subtitle), explicit negative rejection of stale `19C3 / v19.25.7-Kandidat` on all
+    /// 5 surfaces, and source-level SSOT guard confirming `ui/i18n.rs` delegates strictly to
+    /// `crate::startup` with zero duplicated cycle/candidate literals.
+    #[test]
+    fn c19c5b_desktop_version_ssot_matches_declared_readme_changelog_and_rejects_stale_19c3() {
+        use crate::startup::version_ssot_test_support::{
+            load_live_declared_candidate_from_repo_docs, repo_root,
+            validate_version_surfaces_against_declared, VersionSurfaceSnapshot,
+        };
+
+        let declared = load_live_declared_candidate_from_repo_docs();
+        assert_eq!(declared.latest_github_release, "v19.2.1");
+        assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+        assert_ne!(
+            declared.latest_github_release,
+            format!("v{}", declared.cargo_version),
+            "Published GitHub Release (v19.2.1) must stay separated from Cargo version (19.4.0)"
+        );
+        assert_ne!(
+            declared.cycle_tag, "19C3",
+            "Live README/CHANGELOG candidate cycle must have advanced beyond stale 19C3"
+        );
+        assert_ne!(
+            declared.candidate_version, "v19.25.7-Kandidat",
+            "Live README/CHANGELOG candidate label must have advanced beyond stale v19.25.7-Kandidat"
+        );
+
+        // 1. Direct helper & window title checks
+        let helper_default = crate::startup::window_title_for_doc(None, false);
+        assert!(helper_default.starts_with(&declared.expected_window_title_prefix()));
+        assert!(!helper_default.contains("19C3"));
+
+        // 2. Live headless HainbuchCadApp startup: ready toast + dynamic clean & dirty window title
+        let ctx = egui::Context::default();
+        let mut t = 0.1_f64;
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+
+        assert!(
+            app.status_toast
+                .contains(&declared.expected_window_title_prefix()),
+            "Initial ready toast must carry declared short version '{}', got '{}'",
+            declared.expected_window_title_prefix(),
+            app.status_toast
+        );
+        assert!(
+            !app.status_toast.contains("19C3"),
+            "Initial ready toast must NOT emit stale 19C3: {}",
+            app.status_toast
+        );
+
+        t += 0.1;
+        let out_clean = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let emitted_clean_title = out_clean
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|v| {
+                v.commands.iter().find_map(|c| match c {
+                    egui::ViewportCommand::Title(title) => Some(title.clone()),
+                    _ => None,
+                })
+            })
+            .expect("Clean frame must emit ViewportCommand::Title");
+        assert!(emitted_clean_title.contains("Neues_Bauteil"));
+
+        app.ctrl.doc.name = "Spannflansch_SSOT".to_string();
+        app.ctrl.dirty = true;
+        t += 0.1;
+        let out_dirty = ctx.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let emitted_dirty_title = out_dirty
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|v| {
+                v.commands.iter().find_map(|c| match c {
+                    egui::ViewportCommand::Title(title) => Some(title.clone()),
+                    _ => None,
+                })
+            })
+            .expect("Dirty frame must emit ViewportCommand::Title");
+        assert!(emitted_dirty_title.contains("Spannflansch_SSOT *"));
+
+        // 3. Rendered Ribbon brand badge at 1024x640 (compact), 1280x720 (full), and 1480x920 (full)
+        let expected_compact = declared.expected_ribbon_badge_compact();
+        let expected_full = declared.expected_ribbon_badge_full();
+
+        t += 0.2;
+        let out_1024 = ctx.run(c19c3_raw_input(1024.0, 640.0, t), |ctx| {
+            app.update_egui_frame(ctx);
+        });
+        let texts_1024 = c18_all_texts(&out_1024);
+        let rendered_compact = texts_1024
+            .iter()
+            .find(|s| s.as_str() == expected_compact)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "1024x640 compact Ribbon must render '{expected_compact}'; got {texts_1024:?}"
+                )
+            });
+        assert!(!texts_1024.iter().any(|s| s.contains("19C3")));
+
+        let mut rendered_full = String::new();
+        for (w, h) in [(1280.0_f32, 720.0_f32), (1480.0_f32, 920.0_f32)] {
+            t += 0.2;
+            let out_full = ctx.run(c19c3_raw_input(w, h, t), |ctx| {
+                app.update_egui_frame(ctx);
+            });
+            let texts_full = c18_all_texts(&out_full);
+            rendered_full = texts_full
+                .iter()
+                .find(|s| s.as_str() == expected_full)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("{w}x{h} full Ribbon must render '{expected_full}'; got {texts_full:?}")
+                });
+            assert!(!texts_full.iter().any(|s| s.contains("19C3")));
+        }
+
+        // 4. Rendered About dialog title & subtitle
+        let expected_about_title = declared.expected_about_title();
+        let expected_about_subtitle = declared.expected_about_subtitle();
+        app.show_about_modal = true;
+        let out_about = c19c3_run_modal_frames(&ctx, &mut app, 1280.0, 720.0, &mut t);
+        let about_texts = c18_all_texts(&out_about);
+        let rendered_about_title = about_texts
+            .iter()
+            .find(|s| s.as_str() == expected_about_title)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("About modal must render '{expected_about_title}'; got {about_texts:?}")
+            });
+        let rendered_about_subtitle = about_texts
+            .iter()
+            .find(|s| s.as_str() == expected_about_subtitle)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("About modal must render '{expected_about_subtitle}'; got {about_texts:?}")
+            });
+        assert!(!about_texts
+            .iter()
+            .any(|s| s.contains("19C3") || s.contains("v19.25.7-Kandidat")));
+        app.show_about_modal = false;
+
+        // 5. Cross-surface non-circular validation across ALL live surfaces
+        let live_cli_ver = format!("Hainbuch CAD {}", crate::startup::display_version_long());
+        let live_cli_help = crate::startup::format_help_text();
+        let live_check = validate_version_surfaces_against_declared(
+            &VersionSurfaceSnapshot {
+                cli_version_line: &live_cli_ver,
+                cli_help_text: &live_cli_help,
+                window_title_clean: &emitted_clean_title,
+                window_title_dirty: &emitted_dirty_title,
+                ribbon_badge_full: &rendered_full,
+                ribbon_badge_compact: &rendered_compact,
+                about_title: &rendered_about_title,
+                about_subtitle: &rendered_about_subtitle,
+            },
+            &declared,
+        );
+        assert!(
+            live_check.is_ok(),
+            "Live surfaces drifted from declared README/CHANGELOG metadata: {:?}",
+            live_check.unwrap_err()
+        );
+
+        // 6. Explicit negative check: stale 19C3 / v19.25.7-Kandidat MUST FAIL on ALL 5 surfaces
+        let stale_errs = validate_version_surfaces_against_declared(
+            &VersionSurfaceSnapshot {
+                cli_version_line: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
+                cli_help_text: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n",
+                window_title_clean: "Hainbuch CAD 19.4.0 (19C3) — Neues_Bauteil",
+                window_title_dirty: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_SSOT *",
+                ribbon_badge_full: "HAINBUCH CAD 19.4.0 (19C3)",
+                ribbon_badge_compact: "HAINBUCH 19C3",
+                about_title: "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
+                about_subtitle:
+                    "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)",
+            },
+            &declared,
+        )
+        .expect_err("Deliberately stale 19C3 metadata MUST fail validation on all surfaces");
+        assert_eq!(
+            stale_errs.len(),
+            8,
+            "All 8 surface checks across the 5 surfaces must reject stale 19C3: {stale_errs:?}"
+        );
+        for surface_key in [
+            "CLI --version drift",
+            "CLI --help drift",
+            "Window title (clean) drift",
+            "Window title (dirty) drift",
+            "Ribbon full badge drift",
+            "Ribbon compact badge drift",
+            "About title drift",
+            "About subtitle drift",
+        ] {
+            assert!(
+                stale_errs.iter().any(|e| e.contains(surface_key)),
+                "Missing expected stale-19C3 rejection for '{surface_key}': {stale_errs:?}"
+            );
+        }
+
+        // 7. Source-level SSOT guard: ui/i18n.rs non-test code has ZERO hardcoded cycle/candidate literals
+        let i18n_src =
+            std::fs::read_to_string(repo_root().join("crates/hainbuch-app/src/ui/i18n.rs"))
+                .expect("read ui/i18n.rs");
+        let i18n_prod = i18n_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("ui/i18n.rs production section");
+        assert!(
+            i18n_prod.contains("pub use crate::startup::"),
+            "ui/i18n.rs must delegate version metadata strictly to crate::startup"
+        );
+        assert!(
+            !i18n_prod.contains("\"19C"),
+            "ui/i18n.rs non-test code must contain ZERO hardcoded '\"19C...' literals"
+        );
+        assert!(
+            !i18n_prod.contains("\"v19.25."),
+            "ui/i18n.rs non-test code must contain ZERO hardcoded '\"v19.25...' literals"
+        );
+
+        eprintln!(
+            "[c19c5b-ssot] declared={}/{} | cli_ver=OK | cli_help=OK | title_clean_dirty=OK | toast=OK | ribbon_1024_1280_1480=OK | about=OK | stale_19c3_rejected=8/8 | i18n_ssot=OK",
+            declared.cycle_tag, declared.candidate_version
+        );
     }
 }

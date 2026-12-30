@@ -4,9 +4,247 @@
 //! files, and multiple positional files all exit instantaneously (`< 2 s`) with exact exit codes
 //! (`0` or `2`) and localized German diagnostics — NEVER launching a GUI window!
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Once;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredCandidateMetadata {
+    latest_github_release: String,
+    cargo_version: String,
+    cycle_tag: String,
+    candidate_version: String,
+}
+
+impl DeclaredCandidateMetadata {
+    fn expected_cli_version_line(&self) -> String {
+        format!(
+            "Hainbuch CAD {} (Zyklus {} / {})",
+            self.cargo_version, self.cycle_tag, self.candidate_version
+        )
+    }
+}
+
+struct CliVersionSurfaces<'a> {
+    version_stdout: &'a str,
+    help_stdout: &'a str,
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn extract_first_backtick_token(s: &str) -> Option<&str> {
+    let start = s.find('`')? + 1;
+    let rest = &s[start..];
+    let end = rest.find('`')?;
+    Some(&rest[..end])
+}
+
+fn extract_alnum_token_after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let start = s.find(prefix)? + prefix.len();
+    let rest = &s[start..];
+    let len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if len == 0 {
+        None
+    } else {
+        Some(&rest[..len])
+    }
+}
+
+fn parse_declared_current_candidate_from_docs(
+    readme_text: &str,
+    changelog_text: &str,
+) -> Result<DeclaredCandidateMetadata, String> {
+    // 1. Parse README.md strictly within the top status blockquote BEFORE the first `---` divider.
+    let readme_head_lines: Vec<&str> = readme_text
+        .lines()
+        .take_while(|line| line.trim() != "---")
+        .collect();
+    if readme_head_lines.len() == readme_text.lines().count() {
+        return Err("README.md missing top '---' section divider".to_string());
+    }
+
+    let status_idx = readme_head_lines
+        .iter()
+        .position(|line| {
+            line.trim_start()
+                .starts_with("> **Development Status & Release Distinction:**")
+        })
+        .ok_or_else(|| {
+            "README.md head missing '> **Development Status & Release Distinction:**' block"
+                .to_string()
+        })?;
+
+    let status_block: Vec<&str> = readme_head_lines[status_idx..]
+        .iter()
+        .copied()
+        .take_while(|line| line.trim_start().starts_with('>'))
+        .collect();
+
+    let release_line = status_block
+        .iter()
+        .copied()
+        .find(|line| line.contains("Latest Published GitHub Release"))
+        .ok_or_else(|| {
+            "README.md status block missing Latest Published GitHub Release line".to_string()
+        })?;
+    let release_after_colon = release_line
+        .split_once(":**")
+        .map(|(_, rhs)| rhs)
+        .ok_or_else(|| "README.md Latest Published GitHub Release line malformed".to_string())?;
+    let latest_github_release = extract_first_backtick_token(release_after_colon)
+        .filter(|tok| tok.starts_with('v') && tok.len() > 1)
+        .ok_or_else(|| "README.md missing backtick-quoted latest GitHub release".to_string())?
+        .to_string();
+
+    let cargo_line = status_block
+        .iter()
+        .copied()
+        .find(|line| line.contains("Cargo package version"))
+        .ok_or_else(|| "README.md status block missing Cargo package version line".to_string())?;
+    let (_, after_cargo_label) = cargo_line
+        .split_once("Cargo package version")
+        .ok_or_else(|| "README.md Cargo package version line malformed".to_string())?;
+    let cargo_version = extract_first_backtick_token(after_cargo_label)
+        .filter(|tok| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        .ok_or_else(|| "README.md missing backtick-quoted Cargo package version".to_string())?
+        .to_string();
+
+    let current_state_line = status_block
+        .iter()
+        .copied()
+        .find(|line| line.contains("Current Development State"))
+        .ok_or_else(|| {
+            "README.md status block missing Current Development State line".to_string()
+        })?;
+    let (_, state_rhs) = current_state_line
+        .split_once(":**")
+        .ok_or_else(|| "README.md Current Development State line malformed".to_string())?;
+    let readme_cycle_tag = extract_alnum_token_after(state_rhs, "Cycle ")
+        .ok_or_else(|| {
+            format!("README.md Current Development State missing 'Cycle <TAG>': {state_rhs}")
+        })?
+        .to_string();
+    if let Some(zyklus_tag) = extract_alnum_token_after(state_rhs, "Entwicklungsstand Zyklus ") {
+        if zyklus_tag != readme_cycle_tag {
+            return Err(format!(
+                "README.md Current Development State inconsistent: Cycle '{readme_cycle_tag}' != Entwicklungsstand Zyklus '{zyklus_tag}'"
+            ));
+        }
+    }
+    let after_cycle = state_rhs
+        .split_once(&format!("Cycle {readme_cycle_tag}"))
+        .map(|(_, tail)| tail)
+        .unwrap_or(state_rhs);
+    let readme_candidate_raw = extract_first_backtick_token(after_cycle)
+        .filter(|tok| tok.starts_with('v') && tok.len() > 1)
+        .ok_or_else(|| {
+            format!(
+                "README.md Current Development State missing candidate version after Cycle {readme_cycle_tag}: {state_rhs}"
+            )
+        })?;
+    let readme_candidate_version = if readme_candidate_raw.ends_with("-Kandidat") {
+        readme_candidate_raw.to_string()
+    } else {
+        format!("{readme_candidate_raw}-Kandidat")
+    };
+
+    // 2. Parse CHANGELOG.md strictly from the VERY FIRST `## [` heading line only.
+    let first_heading = changelog_text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("## ["))
+        .ok_or_else(|| "CHANGELOG.md missing top '## [' heading".to_string())?;
+    let inner = first_heading
+        .strip_prefix("## [Unreleased — Entwicklungsstand Zyklus ")
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| {
+            format!(
+                "CHANGELOG.md top heading must match '## [Unreleased — Entwicklungsstand Zyklus <CYCLE> / <CANDIDATE>]', got: '{first_heading}'"
+            )
+        })?;
+    let (cl_cycle, cl_candidate) = inner.split_once(" / ").ok_or_else(|| {
+        format!("CHANGELOG.md top heading missing ' / ' separator: '{first_heading}'")
+    })?;
+    let cl_cycle = cl_cycle.trim();
+    let cl_candidate = cl_candidate.trim();
+    if cl_cycle.is_empty() || !cl_cycle.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("CHANGELOG.md invalid cycle tag: '{cl_cycle}'"));
+    }
+    if !cl_candidate.starts_with('v') || !cl_candidate.ends_with("-Kandidat") {
+        return Err(format!(
+            "CHANGELOG.md invalid candidate label (expected v...-Kandidat): '{cl_candidate}'"
+        ));
+    }
+
+    // 3. Enforce strict README <-> CHANGELOG head agreement.
+    if readme_cycle_tag != cl_cycle {
+        return Err(format!(
+            "README.md/CHANGELOG.md cycle drift: README declares '{readme_cycle_tag}', CHANGELOG top heading declares '{cl_cycle}'"
+        ));
+    }
+    if readme_candidate_version != cl_candidate {
+        return Err(format!(
+            "README.md/CHANGELOG.md candidate drift: README declares '{readme_candidate_version}', CHANGELOG top heading declares '{cl_candidate}'"
+        ));
+    }
+
+    Ok(DeclaredCandidateMetadata {
+        latest_github_release,
+        cargo_version,
+        cycle_tag: readme_cycle_tag,
+        candidate_version: readme_candidate_version,
+    })
+}
+
+fn load_live_declared_candidate_from_repo_docs() -> DeclaredCandidateMetadata {
+    let root = repo_root();
+    let readme = std::fs::read_to_string(root.join("README.md"))
+        .expect("failed to read repository README.md");
+    let changelog = std::fs::read_to_string(root.join("CHANGELOG.md"))
+        .expect("failed to read repository CHANGELOG.md");
+    parse_declared_current_candidate_from_docs(&readme, &changelog)
+        .expect("README.md and CHANGELOG.md top candidate headers must parse cleanly and agree")
+}
+
+fn validate_version_surfaces_against_declared(
+    surfaces: &CliVersionSurfaces<'_>,
+    declared: &DeclaredCandidateMetadata,
+) -> Result<(), String> {
+    let expected = declared.expected_cli_version_line();
+    let mut errs = Vec::new();
+
+    let ver_line = surfaces.version_stdout.trim();
+    if ver_line != expected {
+        errs.push(format!(
+            "CLI --version drift: docs declare '{} / {}' (expected '{}'), but binary emitted '{}'",
+            declared.cycle_tag, declared.candidate_version, expected, ver_line
+        ));
+    }
+
+    let help_first = surfaces.help_stdout.lines().next().unwrap_or("").trim();
+    if help_first != expected {
+        errs.push(format!(
+            "CLI --help header drift: docs declare '{} / {}' (expected '{}'), but binary emitted '{}'",
+            declared.cycle_tag, declared.candidate_version, expected, help_first
+        ));
+    }
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join(" | "))
+    }
+}
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_hainbuch-cad")
@@ -45,15 +283,31 @@ fn run_cli(args: &[&str]) -> (i32, String, String, Duration) {
 
 #[test]
 fn cli_help_long_and_short_exit_zero_instantly_without_gui() {
+    let declared = load_live_declared_candidate_from_repo_docs();
+    assert_eq!(declared.latest_github_release, "v19.2.1");
+    assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+    assert_ne!(
+        declared.latest_github_release,
+        format!("v{}", declared.cargo_version)
+    );
+
     let (code_long, out_long, err_long, dur_long) = run_cli(&["--help"]);
     assert_eq!(code_long, 0, "stderr: {err_long}");
     assert!(
         dur_long < Duration::from_secs(2),
         "--help took too long: {dur_long:?}"
     );
-    assert!(out_long.contains("Hainbuch CAD"));
-    assert!(out_long.contains("19.4.0"));
-    assert!(out_long.contains("19C3"));
+    let expected_header = declared.expected_cli_version_line();
+    let actual_header = out_long.lines().next().unwrap_or("").trim();
+    assert_eq!(
+        actual_header, expected_header,
+        "CLI --help header must match declared README.md + CHANGELOG.md candidate metadata (declared {} / {}, got '{actual_header}')",
+        declared.cycle_tag, declared.candidate_version
+    );
+    assert!(
+        !actual_header.contains("19C3") && !actual_header.contains("v19.25.7-Kandidat"),
+        "CLI --help must not emit stale 19C3 / v19.25.7-Kandidat metadata: {actual_header}"
+    );
     assert!(out_long.contains(".hcad"));
     assert!(out_long.contains(".hcproj"));
     assert!(out_long.contains(".step"));
@@ -71,17 +325,38 @@ fn cli_help_long_and_short_exit_zero_instantly_without_gui() {
 }
 
 #[test]
-fn cli_version_long_and_short_exit_zero_with_authoritative_19c3_metadata() {
+fn cli_version_long_and_short_exit_zero_matching_declared_docs() {
+    let declared = load_live_declared_candidate_from_repo_docs();
+    assert_eq!(declared.latest_github_release, "v19.2.1");
+    assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+
     let (code_long, out_long, err_long, dur_long) = run_cli(&["--version"]);
     assert_eq!(code_long, 0, "stderr: {err_long}");
     assert!(
         dur_long < Duration::from_secs(2),
         "--version took too long: {dur_long:?}"
     );
-    assert!(out_long.contains("19.4.0"), "stdout: {out_long}");
-    assert!(out_long.contains("19C3"), "stdout: {out_long}");
-    assert!(out_long.contains("v19.25.7-Kandidat"), "stdout: {out_long}");
     assert!(err_long.is_empty(), "unexpected stderr: {err_long}");
+
+    let (code_help, out_help, err_help, _) = run_cli(&["--help"]);
+    assert_eq!(code_help, 0, "stderr: {err_help}");
+
+    let validation = validate_version_surfaces_against_declared(
+        &CliVersionSurfaces {
+            version_stdout: &out_long,
+            help_stdout: &out_help,
+        },
+        &declared,
+    );
+    assert!(
+        validation.is_ok(),
+        "Real compiled hainbuch-cad binary drifted from declared README.md + CHANGELOG.md metadata: {}",
+        validation.unwrap_err()
+    );
+    assert!(
+        !out_long.contains("19C3") && !out_long.contains("v19.25.7-Kandidat"),
+        "Real compiled binary --version must not emit stale 19C3 / v19.25.7-Kandidat: {out_long}"
+    );
 
     let (code_short, out_short, err_short, dur_short) = run_cli(&["-V"]);
     assert_eq!(code_short, 0, "stderr: {err_short}");
@@ -91,6 +366,54 @@ fn cli_version_long_and_short_exit_zero_with_authoritative_19c3_metadata() {
     );
     assert_eq!(out_short, out_long);
     assert!(err_short.is_empty(), "unexpected stderr: {err_short}");
+}
+
+#[test]
+fn stale_19c3_version_output_is_explicitly_rejected_against_declared_docs() {
+    let declared = load_live_declared_candidate_from_repo_docs();
+    let stale_ver = "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n";
+    let stale_help = "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\nParametrisches 3D-CAD- und Engineering-System\n";
+
+    let err = validate_version_surfaces_against_declared(
+        &CliVersionSurfaces {
+            version_stdout: stale_ver,
+            help_stdout: stale_help,
+        },
+        &declared,
+    )
+    .expect_err("Validator MUST reject deliberately stale 19C3 / v19.25.7-Kandidat output");
+
+    assert!(
+        err.contains("CLI --version drift") && err.contains("CLI --help header drift"),
+        "Error must report both --version and --help drift: {err}"
+    );
+    assert!(
+        err.contains("19C3") && err.contains("v19.25.7-Kandidat"),
+        "Error must name stale 19C3 / v19.25.7-Kandidat output: {err}"
+    );
+    assert!(
+        err.contains(&declared.cycle_tag) && err.contains(&declared.candidate_version),
+        "Error must name declared '{}' / '{}': {err}",
+        declared.cycle_tag,
+        declared.candidate_version
+    );
+
+    // Also prove the parser itself fails closed when README.md and CHANGELOG.md disagree!
+    let readme_19c5b = r#"> **Development Status & Release Distinction:**
+> - **Latest Published GitHub Release (`GET /releases/latest`):** **`v19.2.1`** (`2026-12-24`).
+> - **Annotated Git Tag & Cargo Package Version on `main`:** Tag **`v19.4.0`** on `main @ 1fc67a9`, Cargo package version **`19.4.0`**.
+> - **Current Development State (Candidate Branch `test`):** **Cycle 19C5B (`v19.25.10` candidate / Entwicklungsstand Zyklus 19C5B)** — test.
+
+---
+"#;
+    let changelog_19c3 =
+        "# Changelog\n\n## [Unreleased — Entwicklungsstand Zyklus 19C3 / v19.25.7-Kandidat]\n";
+    let doc_err = parse_declared_current_candidate_from_docs(readme_19c5b, changelog_19c3)
+        .expect_err("Parser MUST fail closed when README.md and CHANGELOG.md top headers disagree");
+    assert!(
+        doc_err.contains("19C5B") && doc_err.contains("19C3"),
+        "Doc-mismatch error must name both cycles: {doc_err}"
+    );
 }
 
 #[test]

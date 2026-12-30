@@ -1,6 +1,6 @@
-//! Desktop startup, authoritative version metadata, strict CLI argument parsing,
+//! Desktop startup, authoritative single-source version metadata, strict CLI argument parsing,
 //! OS-enforced single-instance guard, safe `wgpu` configuration, and localized German
-//! startup/panic diagnostics (Cycle 19C3 / `v19.25.7-Kandidat`).
+//! startup/panic diagnostics (Cycle 19C5B / `v19.25.10-Kandidat`).
 
 use egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use std::any::Any;
@@ -9,28 +9,57 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Authoritative engineering cycle tag for this desktop build.
-pub const APP_CYCLE_TAG: &str = "19C3";
+/// Underlying Cargo package version (`env!("CARGO_PKG_VERSION")`, kept at `19.4.0`).
+pub const APP_CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Authoritative pre-release candidate identifier (kept distinct from `Cargo.toml` `19.4.0`).
-pub const APP_CANDIDATE_VERSION: &str = "v19.25.7-Kandidat";
+/// Authoritative engineering cycle tag for this desktop build (single source of truth).
+pub const APP_CYCLE_TAG: &str = "19C5B";
 
-/// Short display version string: `"19.4.0 (19C3)"`.
+/// Authoritative pre-release candidate identifier (kept distinct from `Cargo.toml` `19.4.0`
+/// and published GitHub Release `v19.2.1`).
+pub const APP_CANDIDATE_VERSION: &str = "v19.25.10-Kandidat";
+
+/// Short display version string: `"19.4.0 (19C5B)"`.
 pub fn display_version_short() -> String {
-    format!("{} ({})", env!("CARGO_PKG_VERSION"), APP_CYCLE_TAG)
+    format!("{APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
 }
 
-/// Full display version string: `"19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"`.
+/// Full display version string: `"19.4.0 (Zyklus 19C5B / v19.25.10-Kandidat)"`.
 pub fn display_version_long() -> String {
+    format!("{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
+}
+
+/// Full top-menubar brand badge (`"HAINBUCH CAD 19.4.0 (19C5B)"`).
+pub fn display_version_badge() -> String {
+    format!("HAINBUCH CAD {APP_CARGO_VERSION} ({APP_CYCLE_TAG})")
+}
+
+/// Compact top-menubar brand badge for narrow windows (`< 1120 px`): `"HAINBUCH 19C5B"`.
+pub fn display_version_badge_compact() -> String {
+    format!("HAINBUCH {APP_CYCLE_TAG}")
+}
+
+/// Full About-dialog headline (`"HAINBUCH CAD v19.4.0 (Zyklus 19C5B / v19.25.10-Kandidat)"`).
+pub fn display_version_about_title() -> String {
+    format!("HAINBUCH CAD v{APP_CARGO_VERSION} (Zyklus {APP_CYCLE_TAG} / {APP_CANDIDATE_VERSION})")
+}
+
+/// Honest About-dialog Cargo-base & release-state subtitle.
+pub fn display_version_about_subtitle() -> String {
     format!(
-        "{} (Zyklus {} / {})",
-        env!("CARGO_PKG_VERSION"),
-        APP_CYCLE_TAG,
-        APP_CANDIDATE_VERSION
+        "Cargo-Basis: {APP_CARGO_VERSION} | Entwicklungsstand: Zyklus {APP_CYCLE_TAG} (nicht veröffentlicht)"
     )
 }
 
-/// Formats a clean German desktop window title including `Hainbuch CAD 19.4.0 (19C3)`,
+/// Default German startup ready toast displayed in the bottom status bar.
+pub fn default_startup_ready_toast() -> String {
+    format!(
+        "Hainbuch CAD {} bereit — Bitte zuerst eine Ebene im 3D-Fenster wählen (Vorne / Oben / Rechts)",
+        display_version_short()
+    )
+}
+
+/// Formats a clean German desktop window title including `Hainbuch CAD <cargo> (<cycle>)`,
 /// optional active document name, and `" *"` when unsaved changes exist.
 pub fn window_title_for_doc(doc_name: Option<&str>, dirty: bool) -> String {
     let base = format!("Hainbuch CAD {}", display_version_short());
@@ -521,34 +550,459 @@ fn read_pid_from_file(file: &mut File) -> Option<u32> {
 }
 
 #[cfg(test)]
+pub(crate) mod version_ssot_test_support {
+    use std::path::PathBuf;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct DeclaredCandidateMetadata {
+        pub latest_github_release: String,
+        pub cargo_version: String,
+        pub cycle_tag: String,
+        pub candidate_version: String,
+    }
+
+    impl DeclaredCandidateMetadata {
+        pub(crate) fn expected_short(&self) -> String {
+            format!("{} ({})", self.cargo_version, self.cycle_tag)
+        }
+
+        pub(crate) fn expected_long(&self) -> String {
+            format!(
+                "{} (Zyklus {} / {})",
+                self.cargo_version, self.cycle_tag, self.candidate_version
+            )
+        }
+
+        pub(crate) fn expected_cli_version_line(&self) -> String {
+            format!("Hainbuch CAD {}", self.expected_long())
+        }
+
+        pub(crate) fn expected_window_title_prefix(&self) -> String {
+            format!("Hainbuch CAD {}", self.expected_short())
+        }
+
+        pub(crate) fn expected_ribbon_badge_full(&self) -> String {
+            format!("HAINBUCH CAD {} ({})", self.cargo_version, self.cycle_tag)
+        }
+
+        pub(crate) fn expected_ribbon_badge_compact(&self) -> String {
+            format!("HAINBUCH {}", self.cycle_tag)
+        }
+
+        pub(crate) fn expected_about_title(&self) -> String {
+            format!(
+                "HAINBUCH CAD v{} (Zyklus {} / {})",
+                self.cargo_version, self.cycle_tag, self.candidate_version
+            )
+        }
+
+        pub(crate) fn expected_about_subtitle(&self) -> String {
+            format!(
+                "Cargo-Basis: {} | Entwicklungsstand: Zyklus {} (nicht veröffentlicht)",
+                self.cargo_version, self.cycle_tag
+            )
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct VersionSurfaceSnapshot<'a> {
+        pub cli_version_line: &'a str,
+        pub cli_help_text: &'a str,
+        pub window_title_clean: &'a str,
+        pub window_title_dirty: &'a str,
+        pub ribbon_badge_full: &'a str,
+        pub ribbon_badge_compact: &'a str,
+        pub about_title: &'a str,
+        pub about_subtitle: &'a str,
+    }
+
+    pub(crate) fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    fn extract_first_backtick_token(s: &str) -> Option<&str> {
+        let start = s.find('`')? + 1;
+        let rest = &s[start..];
+        let end = rest.find('`')?;
+        Some(&rest[..end])
+    }
+
+    fn extract_alnum_token_after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        let start = s.find(prefix)? + prefix.len();
+        let rest = &s[start..];
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if len == 0 {
+            None
+        } else {
+            Some(&rest[..len])
+        }
+    }
+
+    pub(crate) fn parse_declared_current_candidate_from_docs(
+        readme_text: &str,
+        changelog_text: &str,
+    ) -> Result<DeclaredCandidateMetadata, String> {
+        let readme_head_lines: Vec<&str> = readme_text
+            .lines()
+            .take_while(|line| line.trim() != "---")
+            .collect();
+        if readme_head_lines.len() == readme_text.lines().count() {
+            return Err("README.md missing top '---' section divider".to_string());
+        }
+
+        let status_idx = readme_head_lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .starts_with("> **Development Status & Release Distinction:**")
+            })
+            .ok_or_else(|| {
+                "README.md head missing '> **Development Status & Release Distinction:**' block"
+                    .to_string()
+            })?;
+
+        let status_block: Vec<&str> = readme_head_lines[status_idx..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim_start().starts_with('>'))
+            .collect();
+
+        let release_line = status_block
+            .iter()
+            .copied()
+            .find(|line| line.contains("Latest Published GitHub Release"))
+            .ok_or_else(|| {
+                "README.md status block missing Latest Published GitHub Release line".to_string()
+            })?;
+        let release_after_colon = release_line
+            .split_once(":**")
+            .map(|(_, rhs)| rhs)
+            .ok_or_else(|| {
+                "README.md Latest Published GitHub Release line malformed".to_string()
+            })?;
+        let latest_github_release = extract_first_backtick_token(release_after_colon)
+            .filter(|tok| tok.starts_with('v') && tok.len() > 1)
+            .ok_or_else(|| "README.md missing backtick-quoted latest GitHub release".to_string())?
+            .to_string();
+
+        let cargo_line = status_block
+            .iter()
+            .copied()
+            .find(|line| line.contains("Cargo package version"))
+            .ok_or_else(|| {
+                "README.md status block missing Cargo package version line".to_string()
+            })?;
+        let (_, after_cargo_label) = cargo_line
+            .split_once("Cargo package version")
+            .ok_or_else(|| "README.md Cargo package version line malformed".to_string())?;
+        let cargo_version = extract_first_backtick_token(after_cargo_label)
+            .filter(|tok| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .ok_or_else(|| "README.md missing backtick-quoted Cargo package version".to_string())?
+            .to_string();
+
+        let current_state_line = status_block
+            .iter()
+            .copied()
+            .find(|line| line.contains("Current Development State"))
+            .ok_or_else(|| {
+                "README.md status block missing Current Development State line".to_string()
+            })?;
+        let (_, state_rhs) = current_state_line
+            .split_once(":**")
+            .ok_or_else(|| "README.md Current Development State line malformed".to_string())?;
+        let readme_cycle_tag = extract_alnum_token_after(state_rhs, "Cycle ")
+            .ok_or_else(|| {
+                format!("README.md Current Development State missing 'Cycle <TAG>': {state_rhs}")
+            })?
+            .to_string();
+        if let Some(zyklus_tag) = extract_alnum_token_after(state_rhs, "Entwicklungsstand Zyklus ")
+        {
+            if zyklus_tag != readme_cycle_tag {
+                return Err(format!(
+                    "README.md Current Development State inconsistent: Cycle '{readme_cycle_tag}' != Entwicklungsstand Zyklus '{zyklus_tag}'"
+                ));
+            }
+        }
+        let after_cycle = state_rhs
+            .split_once(&format!("Cycle {readme_cycle_tag}"))
+            .map(|(_, tail)| tail)
+            .unwrap_or(state_rhs);
+        let readme_candidate_raw = extract_first_backtick_token(after_cycle)
+            .filter(|tok| tok.starts_with('v') && tok.len() > 1)
+            .ok_or_else(|| {
+                format!(
+                    "README.md Current Development State missing candidate version after Cycle {readme_cycle_tag}: {state_rhs}"
+                )
+            })?;
+        let readme_candidate_version = if readme_candidate_raw.ends_with("-Kandidat") {
+            readme_candidate_raw.to_string()
+        } else {
+            format!("{readme_candidate_raw}-Kandidat")
+        };
+
+        let first_heading = changelog_text
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("## ["))
+            .ok_or_else(|| "CHANGELOG.md missing top '## [' heading".to_string())?;
+        let inner = first_heading
+            .strip_prefix("## [Unreleased — Entwicklungsstand Zyklus ")
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                format!(
+                    "CHANGELOG.md top heading must match '## [Unreleased — Entwicklungsstand Zyklus <CYCLE> / <CANDIDATE>]', got: '{first_heading}'"
+                )
+            })?;
+        let (cl_cycle, cl_candidate) = inner.split_once(" / ").ok_or_else(|| {
+            format!("CHANGELOG.md top heading missing ' / ' separator: '{first_heading}'")
+        })?;
+        let cl_cycle = cl_cycle.trim();
+        let cl_candidate = cl_candidate.trim();
+        if cl_cycle.is_empty() || !cl_cycle.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!("CHANGELOG.md invalid cycle tag: '{cl_cycle}'"));
+        }
+        if !cl_candidate.starts_with('v') || !cl_candidate.ends_with("-Kandidat") {
+            return Err(format!(
+                "CHANGELOG.md invalid candidate label (expected v...-Kandidat): '{cl_candidate}'"
+            ));
+        }
+
+        if readme_cycle_tag != cl_cycle {
+            return Err(format!(
+                "README.md/CHANGELOG.md cycle drift: README declares '{readme_cycle_tag}', CHANGELOG top heading declares '{cl_cycle}'"
+            ));
+        }
+        if readme_candidate_version != cl_candidate {
+            return Err(format!(
+                "README.md/CHANGELOG.md candidate drift: README declares '{readme_candidate_version}', CHANGELOG top heading declares '{cl_candidate}'"
+            ));
+        }
+
+        Ok(DeclaredCandidateMetadata {
+            latest_github_release,
+            cargo_version,
+            cycle_tag: readme_cycle_tag,
+            candidate_version: readme_candidate_version,
+        })
+    }
+
+    pub(crate) fn load_live_declared_candidate_from_repo_docs() -> DeclaredCandidateMetadata {
+        let root = repo_root();
+        let readme = std::fs::read_to_string(root.join("README.md"))
+            .expect("failed to read repository README.md");
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md"))
+            .expect("failed to read repository CHANGELOG.md");
+        parse_declared_current_candidate_from_docs(&readme, &changelog)
+            .expect("README.md and CHANGELOG.md top candidate headers must parse cleanly and agree")
+    }
+
+    pub(crate) fn validate_version_surfaces_against_declared(
+        surfaces: &VersionSurfaceSnapshot<'_>,
+        declared: &DeclaredCandidateMetadata,
+    ) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+
+        let expected_cli = declared.expected_cli_version_line();
+        if surfaces.cli_version_line.trim() != expected_cli {
+            errs.push(format!(
+                "CLI --version drift: docs declare '{} / {}' (expected '{}'), got '{}'",
+                declared.cycle_tag,
+                declared.candidate_version,
+                expected_cli,
+                surfaces.cli_version_line.trim()
+            ));
+        }
+
+        let help_first = surfaces.cli_help_text.lines().next().unwrap_or("").trim();
+        if help_first != expected_cli {
+            errs.push(format!(
+                "CLI --help drift: docs declare '{} / {}' (expected '{}'), got '{}'",
+                declared.cycle_tag, declared.candidate_version, expected_cli, help_first
+            ));
+        }
+
+        let expected_title_prefix = declared.expected_window_title_prefix();
+        if !surfaces
+            .window_title_clean
+            .starts_with(&expected_title_prefix)
+            || surfaces.window_title_clean.contains(" *")
+        {
+            errs.push(format!(
+                "Window title (clean) drift: docs declare prefix '{}', got '{}'",
+                expected_title_prefix, surfaces.window_title_clean
+            ));
+        }
+        if !surfaces
+            .window_title_dirty
+            .starts_with(&expected_title_prefix)
+            || !surfaces.window_title_dirty.ends_with(" *")
+        {
+            errs.push(format!(
+                "Window title (dirty) drift: docs declare prefix '{}' with ' *', got '{}'",
+                expected_title_prefix, surfaces.window_title_dirty
+            ));
+        }
+
+        let expected_badge_full = declared.expected_ribbon_badge_full();
+        if surfaces.ribbon_badge_full != expected_badge_full {
+            errs.push(format!(
+                "Ribbon full badge drift: docs declare '{}', got '{}'",
+                expected_badge_full, surfaces.ribbon_badge_full
+            ));
+        }
+
+        let expected_badge_compact = declared.expected_ribbon_badge_compact();
+        if surfaces.ribbon_badge_compact != expected_badge_compact {
+            errs.push(format!(
+                "Ribbon compact badge drift: docs declare '{}', got '{}'",
+                expected_badge_compact, surfaces.ribbon_badge_compact
+            ));
+        }
+
+        let expected_about_title = declared.expected_about_title();
+        if surfaces.about_title != expected_about_title {
+            errs.push(format!(
+                "About title drift: docs declare '{}', got '{}'",
+                expected_about_title, surfaces.about_title
+            ));
+        }
+
+        let expected_about_subtitle = declared.expected_about_subtitle();
+        if surfaces.about_subtitle != expected_about_subtitle {
+            errs.push(format!(
+                "About subtitle drift: docs declare '{}', got '{}'",
+                expected_about_subtitle, surfaces.about_subtitle
+            ));
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use version_ssot_test_support::{
+        load_live_declared_candidate_from_repo_docs, validate_version_surfaces_against_declared,
+        VersionSurfaceSnapshot,
+    };
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
-    fn version_constants_and_window_title_match_cycle_19c3() {
-        assert_eq!(APP_CYCLE_TAG, "19C3");
-        assert_eq!(APP_CANDIDATE_VERSION, "v19.25.7-Kandidat");
-        assert_eq!(display_version_short(), "19.4.0 (19C3)");
-        assert_eq!(
-            display_version_long(),
-            "19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)"
+    fn version_surfaces_match_declared_docs_non_circular() {
+        let declared = load_live_declared_candidate_from_repo_docs();
+        assert_eq!(declared.latest_github_release, "v19.2.1");
+        assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+
+        let cli_ver = format!("Hainbuch CAD {}", display_version_long());
+        let cli_help = format_help_text();
+        let title_clean = window_title_for_doc(Some("Spannflansch_DN110"), false);
+        let title_dirty = window_title_for_doc(Some("Spannflansch_DN110"), true);
+        let badge_full = crate::ui::display_version_badge();
+        let badge_compact = crate::ui::display_version_badge_compact();
+        let about_title = crate::ui::display_version_about_title();
+        let about_subtitle = crate::ui::display_version_about_subtitle();
+
+        let res = validate_version_surfaces_against_declared(
+            &VersionSurfaceSnapshot {
+                cli_version_line: &cli_ver,
+                cli_help_text: &cli_help,
+                window_title_clean: &title_clean,
+                window_title_dirty: &title_dirty,
+                ribbon_badge_full: &badge_full,
+                ribbon_badge_compact: &badge_compact,
+                about_title: &about_title,
+                about_subtitle: &about_subtitle,
+            },
+            &declared,
+        );
+        assert!(
+            res.is_ok(),
+            "All version surfaces MUST match declared README.md + CHANGELOG.md metadata; drifts: {:?}",
+            res.unwrap_err()
         );
 
+        // Explicit negative check: deliberately stale 19C3 / v19.25.7-Kandidat MUST fail ALL surfaces!
+        let stale_errs = validate_version_surfaces_against_declared(
+            &VersionSurfaceSnapshot {
+                cli_version_line: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
+                cli_help_text: "Hainbuch CAD 19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)\n",
+                window_title_clean: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_DN110",
+                window_title_dirty: "Hainbuch CAD 19.4.0 (19C3) — Spannflansch_DN110 *",
+                ribbon_badge_full: "HAINBUCH CAD 19.4.0 (19C3)",
+                ribbon_badge_compact: "HAINBUCH 19C3",
+                about_title: "HAINBUCH CAD v19.4.0 (Zyklus 19C3 / v19.25.7-Kandidat)",
+                about_subtitle:
+                    "Cargo-Basis: 19.4.0 | Entwicklungsstand: Zyklus 19C3 (nicht veröffentlicht)",
+            },
+            &declared,
+        )
+        .expect_err("Deliberately stale 19C3 metadata MUST fail validation across all surfaces");
+        assert_eq!(
+            stale_errs.len(),
+            8,
+            "All 8 stale 19C3 surface checks must fail: {stale_errs:?}"
+        );
+    }
+
+    #[test]
+    fn version_constants_and_window_title_match_declared_docs() {
+        let declared = load_live_declared_candidate_from_repo_docs();
+        assert_eq!(declared.latest_github_release, "v19.2.1");
+        assert_eq!(declared.cargo_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(APP_CARGO_VERSION, declared.cargo_version);
+        assert_eq!(APP_CYCLE_TAG, declared.cycle_tag);
+        assert_eq!(APP_CANDIDATE_VERSION, declared.candidate_version);
+        assert_eq!(display_version_short(), declared.expected_short());
+        assert_eq!(display_version_long(), declared.expected_long());
+        assert_eq!(
+            display_version_badge(),
+            declared.expected_ribbon_badge_full()
+        );
+        assert_eq!(
+            display_version_badge_compact(),
+            declared.expected_ribbon_badge_compact()
+        );
+        assert_eq!(
+            display_version_about_title(),
+            declared.expected_about_title()
+        );
+        assert_eq!(
+            display_version_about_subtitle(),
+            declared.expected_about_subtitle()
+        );
+        let ready_toast = default_startup_ready_toast();
+        assert!(
+            ready_toast.contains(&declared.expected_window_title_prefix()),
+            "Ready toast must carry declared short version: {ready_toast}"
+        );
+
+        let prefix = declared.expected_window_title_prefix();
         let default_title = window_title_for_doc(None, false);
-        assert!(default_title.contains("Hainbuch CAD 19.4.0 (19C3)"));
+        assert!(default_title.contains(&prefix));
         assert!(!default_title.contains(" *"));
 
         let clean_doc = window_title_for_doc(Some("Spannflansch_DN110"), false);
-        assert!(clean_doc.contains("Hainbuch CAD 19.4.0 (19C3)"));
+        assert!(clean_doc.contains(&prefix));
         assert!(clean_doc.contains("Spannflansch_DN110"));
         assert!(!clean_doc.contains(" *"));
 
         let dirty_doc = window_title_for_doc(Some("Spannflansch_DN110"), true);
-        assert!(dirty_doc.contains("Hainbuch CAD 19.4.0 (19C3)"));
+        assert!(dirty_doc.contains(&prefix));
         assert!(dirty_doc.contains("Spannflansch_DN110 *"));
     }
 
@@ -628,10 +1082,17 @@ mod tests {
         assert!(err_multi.contains("b.hcad"));
         assert!(err_multi.contains("--help"));
 
+        let declared = load_live_declared_candidate_from_repo_docs();
         let help = format_help_text();
+        assert_eq!(
+            help.lines().next().unwrap_or("").trim(),
+            declared.expected_cli_version_line(),
+            "help header must match declared README/CHANGELOG metadata"
+        );
         for token in [
-            "19.4.0",
-            "19C3",
+            declared.cargo_version.as_str(),
+            declared.cycle_tag.as_str(),
+            declared.candidate_version.as_str(),
             "-h, --help",
             "-V, --version",
             "--allow-multiple-instances",
