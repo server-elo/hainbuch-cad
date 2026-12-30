@@ -1743,11 +1743,11 @@ impl AgentSession {
                     );
                     obj.insert(
                         "leaves".into(),
-                        json!(Self::assembly_leaves_json(asm_build)),
+                        json!(Self::assembly_leaves_json(asm, asm_build)),
                     );
                     obj.insert(
                         "components".into(),
-                        json!(Self::assembly_components_json(asm_build)),
+                        json!(Self::assembly_components_json(asm, asm_build)),
                     );
                     obj.insert("bom".into(), json!(asm_build.bom));
                     obj.insert(
@@ -1785,16 +1785,70 @@ impl AgentSession {
         summary
     }
 
-    fn assembly_leaves_json(build: &AssemblyBuildOutput) -> Vec<Value> {
+    fn lookup_component_override_by_leaf_id(
+        asm: &AssemblyDocument,
+        fallback_comp_id: Option<u32>,
+        leaf_id: &str,
+    ) -> (Option<MaterialKind>, Option<String>) {
+        let mut comp_ids: Vec<u32> = Vec::new();
+        for raw_seg in leaf_id.split('/') {
+            let clean = raw_seg.split(['#', '~']).next().unwrap_or(raw_seg);
+            if clean == "root" {
+                continue;
+            }
+            if let Some(id_str) = clean.strip_prefix("comp_") {
+                if let Ok(cid) = id_str.parse::<u32>() {
+                    comp_ids.push(cid);
+                    continue;
+                }
+            }
+            // Pattern/mirror suffix (`linpat_*`, `circpat_*`, `mirror_*`): stop descending.
+            break;
+        }
+        if !comp_ids.is_empty() {
+            let mut cur_asm = asm;
+            for (i, &cid) in comp_ids.iter().enumerate() {
+                let Some(comp) = cur_asm.components.iter().find(|c| c.id == cid) else {
+                    return (None, None);
+                };
+                if i + 1 == comp_ids.len() {
+                    let sha = cur_asm
+                        .component_material_source_bindings
+                        .get(&cid)
+                        .cloned();
+                    return (comp.material, sha);
+                }
+                match &comp.source {
+                    ComponentSource::SubAssembly(sub) => {
+                        cur_asm = sub;
+                    }
+                    _ => return (None, None),
+                }
+            }
+        }
+        if let Some(cid) = fallback_comp_id {
+            if let Some(comp) = asm.components.iter().find(|c| c.id == cid) {
+                let sha = asm.component_material_source_bindings.get(&cid).cloned();
+                return (comp.material, sha);
+            }
+        }
+        (None, None)
+    }
+
+    fn assembly_leaves_json(asm: &AssemblyDocument, build: &AssemblyBuildOutput) -> Vec<Value> {
         if !build.component_parts.is_empty() {
             build
                 .component_parts
                 .iter()
                 .map(|p| {
+                    let (comp_override, comp_override_sha) =
+                        Self::lookup_component_override_by_leaf_id(asm, None, &p.leaf_id);
                     json!({
                         "leaf_id": p.leaf_id,
                         "name": p.name,
                         "part_number": p.part_number,
+                        "component_override": comp_override,
+                        "component_override_source_sha256": comp_override_sha,
                         "material_status": p.material_status,
                         "verified_material": p.verified_material,
                         "verified_mass_grams": p.verified_mass_grams,
@@ -1811,10 +1865,14 @@ impl AgentSession {
                 .components
                 .iter()
                 .map(|c| {
+                    let (comp_override, comp_override_sha) =
+                        Self::lookup_component_override_by_leaf_id(asm, Some(c.id), &c.leaf_id);
                     json!({
                         "leaf_id": c.leaf_id,
                         "name": c.name,
                         "part_number": c.part_number,
+                        "component_override": comp_override,
+                        "component_override_source_sha256": comp_override_sha,
                         "material_status": c.material_status,
                         "verified_material": c.verified_material,
                         "verified_mass_grams": c.verified_mass_grams,
@@ -1825,11 +1883,13 @@ impl AgentSession {
         }
     }
 
-    fn assembly_components_json(build: &AssemblyBuildOutput) -> Vec<Value> {
+    fn assembly_components_json(asm: &AssemblyDocument, build: &AssemblyBuildOutput) -> Vec<Value> {
         build
             .components
             .iter()
             .map(|c| {
+                let (comp_override, comp_override_sha) =
+                    Self::lookup_component_override_by_leaf_id(asm, Some(c.id), &c.leaf_id);
                 json!({
                     "id": c.id,
                     "name": c.name,
@@ -1838,6 +1898,8 @@ impl AgentSession {
                     "translation_mm": c.translation_mm,
                     "rotation_deg": c.rotation_deg,
                     "mass_grams": c.verified_mass_grams,
+                    "component_override": comp_override,
+                    "component_override_source_sha256": comp_override_sha,
                     "material_status": c.material_status,
                     "verified_material": c.verified_material,
                     "verified_mass_grams": c.verified_mass_grams,
@@ -1860,8 +1922,8 @@ impl AgentSession {
             "mate_residual_mm": build.mate_residual_mm,
             "mate_angular_residual_deg": build.mate_angular_residual_deg,
             "component_count": build.components.len(),
-            "components": Self::assembly_components_json(build),
-            "leaves": Self::assembly_leaves_json(build),
+            "components": Self::assembly_components_json(asm, build),
+            "leaves": Self::assembly_leaves_json(asm, build),
             "all_materials_verified": build.all_materials_verified,
             "unverified_material_components": build.unverified_material_components,
             "verified_total_mass_grams": build.verified_total_mass_grams,
@@ -1879,7 +1941,7 @@ impl AgentSession {
     }
 
     fn export_assembly_mass_report_checked(
-        asm_name: &str,
+        asm: &AssemblyDocument,
         build: &AssemblyBuildOutput,
         path: &Path,
     ) -> Result<usize, String> {
@@ -1909,7 +1971,7 @@ impl AgentSession {
         let verified_mass_kg = build.verified_total_mass_grams.map(|g| g / 1000.0);
         let report = json!({
             "report_kind": "assembly_mass_report",
-            "assembly_name": asm_name,
+            "assembly_name": asm.name,
             "all_materials_verified": build.all_materials_verified,
             "has_material_source_drift": false,
             "unverified_material_components": build.unverified_material_components,
@@ -1917,7 +1979,7 @@ impl AgentSession {
             "verified_mass_kg": verified_mass_kg,
             "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
             "bom": build.bom,
-            "leaves": Self::assembly_leaves_json(build),
+            "leaves": Self::assembly_leaves_json(asm, build),
         });
         let serialized = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("Failed to serialize offline assembly mass report: {e}"))?;
@@ -6901,7 +6963,7 @@ impl AgentSession {
             };
             let has_drift = asm_build.has_any_material_source_drift();
             let verified_mass_kg = asm_build.verified_total_mass_grams.map(|g| g / 1000.0);
-            let leaves_json = Self::assembly_leaves_json(&asm_build);
+            let leaves_json = Self::assembly_leaves_json(&asm, &asm_build);
             let payload = json!({
                 "ok": true,
                 "drawing_kind": "assembly",
@@ -8827,8 +8889,37 @@ impl AgentSession {
                         json!({ "index": idx }),
                     );
                 };
-                let clear_override = obj.get("clear").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || matches!(obj.get("material"), Some(Value::Null));
+                let clear_flag = match obj.get("clear") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_bool() {
+                        Some(b) => Some(b),
+                        None => {
+                            return ToolResult::err(
+                                format!("component_materials[{idx}]: 'clear' must be a boolean"),
+                                json!({ "index": idx, "component_id": comp_id }),
+                            );
+                        }
+                    },
+                };
+                let mat_val = obj.get("material");
+                if clear_flag == Some(true) && mat_val.is_some_and(|v| !v.is_null()) {
+                    return ToolResult::err(
+                        format!(
+                            "component_materials[{idx}]: cannot specify both 'clear': true and a non-null 'material'"
+                        ),
+                        json!({ "index": idx, "component_id": comp_id }),
+                    );
+                }
+                if clear_flag == Some(false) && matches!(mat_val, Some(Value::Null)) {
+                    return ToolResult::err(
+                        format!(
+                            "component_materials[{idx}]: conflicting 'clear': false with 'material': null"
+                        ),
+                        json!({ "index": idx, "component_id": comp_id }),
+                    );
+                }
+                let clear_override =
+                    clear_flag.unwrap_or(false) || matches!(mat_val, Some(Value::Null));
                 if clear_override {
                     if !asm.clear_component_material_override(comp_id) {
                         return ToolResult::err(
@@ -9132,7 +9223,7 @@ impl AgentSession {
         };
 
         let exported_mass_report_path = if let Some(p) = validated_export_mass_report_path {
-            match Self::export_assembly_mass_report_checked(&asm.name, &build, &p) {
+            match Self::export_assembly_mass_report_checked(&asm, &build, &p) {
                 Ok(_written) => Some(p.to_string_lossy().to_string()),
                 Err(e) => {
                     let details = mass_export_err_details("export_mass_report_path", &p);
@@ -9164,8 +9255,8 @@ impl AgentSession {
             None
         };
 
-        let comps_json = Self::assembly_components_json(&build);
-        let leaves_json = Self::assembly_leaves_json(&build);
+        let comps_json = Self::assembly_components_json(&asm, &build);
+        let leaves_json = Self::assembly_leaves_json(&asm, &build);
 
         let pairwise_clearances: Vec<Value> = build
             .collisions
@@ -10446,7 +10537,19 @@ impl AgentSession {
             }
         }
 
-        if canonical_format == CanonicalExportFormat::Step {
+        if canonical_format == CanonicalExportFormat::Step
+            && self.last_assembly.is_some()
+            && self.last_assembly_build.is_some()
+        {
+            if let Some(ref asm) = self.last_assembly {
+                let needs_full_solve = self
+                    .last_assembly_build
+                    .as_ref()
+                    .is_some_and(|b| b.component_parts.is_empty() && !asm.components.is_empty());
+                if needs_full_solve {
+                    self.last_assembly_build = Some(asm.solve_and_build(self.deflection));
+                }
+            }
             if let (Some(ref asm_build), Some(ref asm)) =
                 (&self.last_assembly_build, &self.last_assembly)
             {
@@ -10481,7 +10584,18 @@ impl AgentSession {
 
         if canonical_format == CanonicalExportFormat::Stl
             && (self.active_target_is_assembly || self.last_build.solid.is_none())
+            && self.last_assembly.is_some()
+            && self.last_assembly_build.is_some()
         {
+            if let Some(ref asm) = self.last_assembly {
+                let needs_full_solve = self
+                    .last_assembly_build
+                    .as_ref()
+                    .is_some_and(|b| b.compound_solid.is_none() && !asm.components.is_empty());
+                if needs_full_solve {
+                    self.last_assembly_build = Some(asm.solve_and_build(self.deflection));
+                }
+            }
             if let (Some(ref asm_build), Some(ref asm)) =
                 (&self.last_assembly_build, &self.last_assembly)
             {
@@ -15748,7 +15862,7 @@ impl AgentSession {
                         "verified_mass_kg": build.verified_total_mass_grams.map(|g| g / 1000.0),
                         "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
                         "has_material_source_drift": build.has_any_material_source_drift(),
-                        "leaves": Self::assembly_leaves_json(&build),
+                        "leaves": Self::assembly_leaves_json(&asm, &build),
                         "total_mass_grams": build.verified_total_mass_grams,
                         "bom": build.bom,
                         "diagnostics": build.diagnostics,

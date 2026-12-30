@@ -1023,8 +1023,12 @@ struct ResolvedLeafMaterial {
 }
 
 fn compute_linked_sources_binding_digest(part: &PartDocument) -> Result<Option<String>, String> {
+    let limit = part
+        .rollback_count
+        .unwrap_or(part.features.len())
+        .min(part.features.len());
     let mut shas: Vec<String> = Vec::new();
-    for feat in &part.features {
+    for feat in &part.features[..limit] {
         if feat.suppressed {
             continue;
         }
@@ -1296,28 +1300,9 @@ fn resolve_embedded_component_material(
             }
         }
 
-        if !link_audit.drift_detected && !is_legacy {
-            return ResolvedLeafMaterial {
-                material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
-                verified_material: Some(override_mat),
-                material_name: override_mat.name().to_string(),
-                density_g_cm3: Some(override_mat.density_g_cm3()),
-                provenance_detail: format!(
-                    "Explicit user component material override ({}) on cryptographically bound linked part",
-                    override_mat.name()
-                ),
-                source_sha256,
-                sidecar_sha256,
-                source_drift_detected: false,
-                warning: None,
-                extra_diagnostic: None,
-            };
-        }
-
-        let detail = link_audit.drift_reason.unwrap_or_else(|| {
-            "Unbound or drifted linked external CAD source rejects explicit override fail-closed"
-                .to_string()
-        });
+        let detail = format!(
+            "Explicit material override ({override_mat:?}) on linked embedded CAD component '{display_name}' lacks cryptographic source SHA-256 binding; call assign_component_material_explicit() to bind to current linked file bytes"
+        );
         let warn = format!("{display_name}: {detail}");
         return ResolvedLeafMaterial {
             material_status: MaterialAssignmentStatus::UnassignedUnknown,
@@ -3626,9 +3611,14 @@ impl AssemblyDocument {
         id
     }
 
-    /// Explicitly assigns a user-chosen material override on component `comp_id`, cryptographically
-    /// binding external `StepFile` (or embedded linked CAD) components to the live file's SHA-256
-    /// bytes so any subsequent file modification invalidates the override fail-closed.
+    /// Explicitly assigns a user-chosen component-level material override on component `comp_id`,
+    /// cryptographically binding external `StepFile` (or embedded linked CAD) components to the
+    /// live file's SHA-256 bytes so any subsequent file modification invalidates the override
+    /// fail-closed.
+    ///
+    /// Keeps `ComponentSource::EmbeddedPart(part)` strictly read-only so the embedded
+    /// [`PartDocument`]'s original `material`, `material_status`, and `material_provenance` are
+    /// never overwritten and [`Self::clear_component_material_override`] cleanly reverts to them.
     ///
     /// Returns `Ok(Some(bound_sha256))` when bound to an external CAD source, `Ok(None)` for a pure
     /// native embedded part, or `Err` when the component is missing, is a `SubAssembly`, or its
@@ -3644,16 +3634,12 @@ impl AssemblyDocument {
                 self.name
             ));
         };
-        let bound_sha = match &mut self.components[idx].source {
+        let bound_sha = match &self.components[idx].source {
             ComponentSource::StepFile { path } => {
                 let sha = streaming_sha256_regular_file_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES)?;
                 Some(sha)
             }
-            ComponentSource::EmbeddedPart(part) => {
-                let sha_opt = compute_linked_sources_binding_digest(part)?;
-                part.assign_material_explicit(material);
-                sha_opt
-            }
+            ComponentSource::EmbeddedPart(part) => compute_linked_sources_binding_digest(part)?,
             ComponentSource::SubAssembly(_) => {
                 return Err(format!(
                     "Cannot assign a single material to SubAssembly component '{}' (ID {comp_id}); assign materials to individual leaf components",
@@ -3674,7 +3660,9 @@ impl AssemblyDocument {
         Ok(bound_sha)
     }
 
-    /// Clears any explicit component-level material override and its external source SHA-256 binding.
+    /// Clears any explicit component-level material override and its external source SHA-256 binding
+    /// without mutating the underlying embedded [`PartDocument`], cleanly reverting to the
+    /// component's original material provenance.
     pub fn clear_component_material_override(&mut self, comp_id: ComponentId) -> bool {
         if let Some(c) = self.components.iter_mut().find(|c| c.id == comp_id) {
             c.material = None;

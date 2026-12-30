@@ -3,7 +3,7 @@
 //!
 //! ZERO `std::env::set_var` / `remove_var` calls (100% pure path-based probe helpers).
 
-use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::assembly::{AssemblyDocument, ComponentSource};
 use hainbuch_core::document::export_step_with_semantic_material;
 use hainbuch_core::fem::{
     format_gmsh_meshing_failure_context_from_report, gmsh_version_provenance_note,
@@ -16,7 +16,9 @@ use hainbuch_core::fem::{
 };
 use hainbuch_core::fem_physics::ContactMode;
 use hainbuch_core::job::JobContext;
-use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
+use hainbuch_core::{
+    BasePlane, FeatureKind, MaterialAssignmentStatus, MaterialKind, PartDocument, PlaneRef,
+};
 use hainbuch_kernel::MeshProvenanceTrust;
 use hainbuch_sketch::Sketch2D;
 use std::collections::HashSet;
@@ -1045,4 +1047,291 @@ fn d_core_dn110_r1_20mm_tet10_strict_bernstein_positive_zero_inversion() {
     assert_eq!(jc.certified_inverted_elements, 0);
     assert_eq!(jc.inconclusive_elements, 0);
     assert!(jc.min_bernstein_lb > 0.0);
+}
+
+#[test]
+fn c19c4_embedded_override_clear_pair_and_all_body_assembly_fem() {
+    let tmp = TempDirGuard::new("c19c4_emb_fem");
+    let gmsh_runnable =
+        require_live_gmsh_or_skip("c19c4_embedded_override_clear_pair_and_all_body_assembly_fem");
+
+    // -------------------------------------------------------------------------
+    // Case A: Embedded Native Al6061 upper block stacked on native 42CrMo4 lower block
+    //   - Initial: [Steel, Alu] -> authoritative & pair snapshots have leaf 1 = Alu6061
+    //   - Override upper to 42CrMo4 -> stiff Steel response, embedded part.material stays Alu6061
+    //   - Clear override -> restores Alu6061 leaf material, EXACT provenance hash, softer Alu disp!
+    // -------------------------------------------------------------------------
+    let mut asm_a = make_stacked_y_assembly(
+        "C19C4_FemCaseA",
+        MaterialKind::AlloySteel42CrMo4,
+        MaterialKind::Aluminum6061,
+    );
+    let upper_cid_a = asm_a.components[1].id;
+
+    let out_a_init = asm_a.solve_and_build(0.5);
+    assert!(out_a_init.all_materials_verified);
+    let snap_a_init =
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseA", &out_a_init)
+            .expect("Case A init all-body snapshot");
+    let pair_a_init =
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseA_Pair", &out_a_init, 0, 1)
+            .expect("Case A init pair snapshot");
+    assert_eq!(
+        snap_a_init.body_bindings()[1].material,
+        MaterialKind::Aluminum6061
+    );
+    assert_eq!(
+        pair_a_init.body_bindings()[1].material,
+        MaterialKind::Aluminum6061
+    );
+    let init_leaf_prov_sha = snap_a_init.body_bindings()[1]
+        .material_provenance_sha256
+        .clone()
+        .expect("init leaf provenance sha");
+    let init_comp_mat_sha = snap_a_init.composite_material_sha256().to_string();
+    let init_pair_mat_sha = pair_a_init.composite_material_sha256().to_string();
+
+    // Override upper block -> 42CrMo4 (embedded PartDocument MUST remain Aluminum6061!)
+    asm_a
+        .assign_component_material_explicit(upper_cid_a, MaterialKind::AlloySteel42CrMo4)
+        .expect("override Case A upper to Steel");
+    match &asm_a.components[1].source {
+        ComponentSource::EmbeddedPart(p) => assert_eq!(
+            p.material,
+            MaterialKind::Aluminum6061,
+            "embedded upper PartDocument must remain Aluminum6061 during Steel override"
+        ),
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+    let out_a_steel = asm_a.solve_and_build(0.5);
+    assert!(out_a_steel.all_materials_verified);
+    let snap_a_steel =
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseA", &out_a_steel)
+            .expect("Case A Steel override all-body snapshot");
+    let pair_a_steel =
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseA_Pair", &out_a_steel, 0, 1)
+            .expect("Case A Steel override pair snapshot");
+    assert_eq!(
+        snap_a_steel.body_bindings()[1].material,
+        MaterialKind::AlloySteel42CrMo4
+    );
+    assert_eq!(
+        pair_a_steel.body_bindings()[1].material,
+        MaterialKind::AlloySteel42CrMo4
+    );
+    assert_ne!(
+        snap_a_steel.body_bindings()[1]
+            .material_provenance_sha256
+            .as_deref(),
+        Some(init_leaf_prov_sha.as_str())
+    );
+    assert_ne!(snap_a_steel.composite_material_sha256(), init_comp_mat_sha);
+    assert_ne!(pair_a_steel.composite_material_sha256(), init_pair_mat_sha);
+
+    // Clear override -> MUST restore Aluminum6061 leaf material AND exact original provenance hash!
+    assert!(asm_a.clear_component_material_override(upper_cid_a));
+    match &asm_a.components[1].source {
+        ComponentSource::EmbeddedPart(p) => assert_eq!(p.material, MaterialKind::Aluminum6061),
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+    let out_a_cleared = asm_a.solve_and_build(0.5);
+    assert!(out_a_cleared.all_materials_verified);
+    let snap_a_cleared =
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseA", &out_a_cleared)
+            .expect("Case A cleared all-body snapshot");
+    let pair_a_cleared =
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseA_Pair", &out_a_cleared, 0, 1)
+            .expect("Case A cleared pair snapshot");
+    assert_eq!(
+        snap_a_cleared.body_bindings()[1].material,
+        MaterialKind::Aluminum6061
+    );
+    assert_eq!(
+        pair_a_cleared.body_bindings()[1].material,
+        MaterialKind::Aluminum6061
+    );
+    assert_eq!(
+        snap_a_cleared.body_bindings()[1]
+            .material_provenance_sha256
+            .as_deref(),
+        Some(init_leaf_prov_sha.as_str()),
+        "cleared Case A leaf provenance hash must match original Al6061 provenance hash"
+    );
+    assert_eq!(
+        snap_a_cleared.composite_material_sha256(),
+        init_comp_mat_sha
+    );
+    assert_eq!(
+        pair_a_cleared.composite_material_sha256(),
+        init_pair_mat_sha
+    );
+
+    if gmsh_runnable {
+        let cfg = stacked_y_contact_config(MaterialKind::TitaniumTi6Al4V);
+        let ctx = JobContext::new();
+        let res_all_init =
+            run_nbody_contact_on_snapshot(&snap_a_init, &cfg, &ctx).expect("solve Case A init all");
+        let res_all_steel = run_nbody_contact_on_snapshot(&snap_a_steel, &cfg, &ctx)
+            .expect("solve Case A steel all");
+        let res_all_cleared = run_nbody_contact_on_snapshot(&snap_a_cleared, &cfg, &ctx)
+            .expect("solve Case A cleared all");
+        assert!(res_all_init.converged && res_all_steel.converged && res_all_cleared.converged);
+        assert!(
+            res_all_steel.max_displacement_mm > 0.0
+                && res_all_steel.max_displacement_mm < res_all_init.max_displacement_mm
+                && res_all_steel.max_displacement_mm < res_all_cleared.max_displacement_mm,
+            "All-body FEM must show stiff Steel < softer Alu after clear: steel={:.6e}, init={:.6e}, cleared={:.6e}",
+            res_all_steel.max_displacement_mm,
+            res_all_init.max_displacement_mm,
+            res_all_cleared.max_displacement_mm
+        );
+        let rel_diff_all = ((res_all_cleared.max_displacement_mm
+            - res_all_init.max_displacement_mm)
+            / res_all_init.max_displacement_mm.max(1e-12))
+        .abs();
+        assert!(
+            rel_diff_all < 0.02,
+            "cleared All-body Alu displacement ({:.6e}) must match initial Alu ({:.6e}), rel_diff={:.4}",
+            res_all_cleared.max_displacement_mm,
+            res_all_init.max_displacement_mm,
+            rel_diff_all
+        );
+
+        let res_pair_steel = run_multibody_contact_on_snapshot(&pair_a_steel, &cfg, &ctx)
+            .expect("solve Case A steel pair");
+        let res_pair_cleared = run_multibody_contact_on_snapshot(&pair_a_cleared, &cfg, &ctx)
+            .expect("solve Case A cleared pair");
+        assert!(res_pair_steel.converged && res_pair_cleared.converged);
+        assert!(
+            res_pair_steel.max_displacement_mm > 0.0
+                && res_pair_steel.max_displacement_mm < res_pair_cleared.max_displacement_mm,
+            "Pair FEM must restore softer Alu displacement after clear: steel={:.6e}, cleared={:.6e}",
+            res_pair_steel.max_displacement_mm,
+            res_pair_cleared.max_displacement_mm
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Case B: Embedded Plain STEP upper block (UnassignedUnknown) on native 42CrMo4 lower block
+    //   - Initial: all-body & pair snapshots MUST fail closed (`Err`)
+    //   - Override upper to 42CrMo4 -> valid bound `[Steel, Steel]` snapshot (embedded stays UnassignedUnknown)
+    //   - Clear override -> all-body & pair snapshots MUST fail closed (`Err`) again!
+    //   - External STEP modification during override -> MUST fail closed (`Err`)!
+    // -------------------------------------------------------------------------
+    let cube_src = make_10mm_cube_doc("PlainCubeSrc", MaterialKind::Aluminum6061);
+    let cube_out = cube_src.rebuild(0.5);
+    let plain_step = tmp.path().join("c19c4_plain_upper.step");
+    cube_out
+        .solid
+        .as_ref()
+        .expect("cube solid")
+        .export_step(&plain_step)
+        .expect("export plain cube STEP");
+    let (plain_emb_doc, _) =
+        PartDocument::import_from_cad_file(&plain_step, 0.5).expect("import plain cube STEP");
+    assert_eq!(
+        plain_emb_doc.material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    let mut asm_b = AssemblyDocument::empty("C19C4_FemCaseB");
+    asm_b.add_part_component(
+        "LowerSteel",
+        "P-1",
+        make_10mm_cube_doc("LowerSteel", MaterialKind::AlloySteel42CrMo4),
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.6, 0.6, 0.6],
+    );
+    let upper_cid_b = asm_b.add_part_component(
+        "UpperEmbeddedPlainStep",
+        "P-2",
+        plain_emb_doc,
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.8, 0.8, 0.8],
+    );
+
+    // 1. Initial UnassignedUnknown -> fail closed
+    let out_b_init = asm_b.solve_and_build(0.5);
+    assert!(!out_b_init.all_materials_verified);
+    assert!(
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseB", &out_b_init)
+            .is_err()
+    );
+    assert!(MultiBodyContactSnapshot::capture_pair_from_assembly(
+        "FemCaseB_Pair",
+        &out_b_init,
+        0,
+        1
+    )
+    .is_err());
+
+    // 2. Explicit bound override -> valid bound FEM snapshot (while embedded part stays UnassignedUnknown!)
+    let bound_sha_b = asm_b
+        .assign_component_material_explicit(upper_cid_b, MaterialKind::AlloySteel42CrMo4)
+        .expect("override Case B upper to Steel")
+        .expect("linked embedded STEP returns bound SHA-256");
+    assert_eq!(bound_sha_b.len(), 64);
+    match &asm_b.components[1].source {
+        ComponentSource::EmbeddedPart(p) => assert_eq!(
+            p.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        ),
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+    let out_b_ov = asm_b.solve_and_build(0.5);
+    assert!(out_b_ov.all_materials_verified);
+    let snap_b_ov =
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseB", &out_b_ov)
+            .expect("Case B bound Steel override all-body snapshot must succeed");
+    let pair_b_ov =
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseB_Pair", &out_b_ov, 0, 1)
+            .expect("Case B bound Steel override pair snapshot must succeed");
+    assert_eq!(
+        snap_b_ov.body_bindings()[1].material,
+        MaterialKind::AlloySteel42CrMo4
+    );
+    assert_eq!(
+        pair_b_ov.body_bindings()[1].material,
+        MaterialKind::AlloySteel42CrMo4
+    );
+
+    // 3. Clear override -> MUST fail closed (`Err`) on UnassignedUnknown leaf material!
+    assert!(asm_b.clear_component_material_override(upper_cid_b));
+    let out_b_cleared = asm_b.solve_and_build(0.5);
+    assert!(!out_b_cleared.all_materials_verified);
+    assert!(
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseB", &out_b_cleared)
+            .is_err(),
+        "Case B cleared all-body FEM snapshot MUST fail closed on UnassignedUnknown"
+    );
+    assert!(
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseB_Pair", &out_b_cleared, 0, 1)
+            .is_err(),
+        "Case B cleared pair FEM snapshot MUST fail closed on UnassignedUnknown"
+    );
+
+    // 4. Source-SHA drift while override is active -> MUST fail closed (`Err`)!
+    asm_b
+        .assign_component_material_explicit(upper_cid_b, MaterialKind::AlloySteel42CrMo4)
+        .expect("re-bind Case B upper");
+    let mut step_bytes = std::fs::read(&plain_step).expect("read plain step");
+    step_bytes.extend_from_slice(b"\n/* C19C4_DRIFT_MUTATION */\n");
+    std::fs::write(&plain_step, step_bytes).expect("mutate plain step on disk");
+    let out_b_drifted = asm_b.solve_and_build(0.5);
+    assert!(!out_b_drifted.all_materials_verified);
+    assert!(out_b_drifted.has_any_material_source_drift());
+    assert!(
+        MultiBodyContactSnapshot::capture_from_assembly_authoritative("FemCaseB", &out_b_drifted)
+            .is_err(),
+        "drifted embedded plain STEP override MUST fail closed in all-body FEM snapshot"
+    );
+    assert!(
+        MultiBodyContactSnapshot::capture_pair_from_assembly("FemCaseB_Pair", &out_b_drifted, 0, 1)
+            .is_err(),
+        "drifted embedded plain STEP override MUST fail closed in pair FEM snapshot"
+    );
 }

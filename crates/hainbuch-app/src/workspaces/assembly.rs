@@ -905,6 +905,7 @@ impl AssemblyWorkspaceState {
         self.push_undo_snapshot();
         let cleared = self.assembly.clear_component_material_override(comp_id);
         if cleared {
+            self.last_doc_snapshot = None;
             self.doc_generation = self.doc_generation.saturating_add(1);
             self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
             self.revision = self.revision.saturating_add(1);
@@ -2948,7 +2949,7 @@ pub fn ui_assembly(
                             });
                         if (current_override.is_some() || has_source_binding)
                             && ui
-                                .small_button("Override loeschen")
+                                .small_button("Override löschen")
                                 .on_hover_text(
                                     "Expliziten Komponenten-Werkstoff-Override & SHA-256-Bindung entfernen (mit Undo)",
                                 )
@@ -2985,7 +2986,22 @@ pub fn ui_assembly(
         }
         if let Some(cid) = clear_mat_req {
             if state.clear_component_material_override(cid) {
-                *status_toast = format!("Komponente #{cid}: Werkstoff-Override entfernt");
+                let reverted_suffix = state
+                    .assembly_out
+                    .as_ref()
+                    .and_then(|out| out.components.iter().find(|c| c.id == cid))
+                    .map(|rc| {
+                        if rc.material_status.is_verified() && !rc.source_drift_detected {
+                            rc.verified_material
+                                .map(|m| format!(" (zurück auf {})", m.name()))
+                                .unwrap_or_default()
+                        } else {
+                            " (Werkstoff: UNBEKANNT / N/A)".to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                *status_toast =
+                    format!("Komponente #{cid}: Werkstoff-Override entfernt{reverted_suffix}");
             }
         }
 

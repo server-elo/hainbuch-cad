@@ -1440,6 +1440,10 @@ impl HainbuchCadApp {
                 let name = assembly.name.clone();
                 let n_comp = assembly.components.len();
                 self.workspaces.assembly.load_assembly(assembly);
+                if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+                    self.workspaces.drawing.drawing_out = None;
+                    self.sync_drawing_freshness();
+                }
                 self.bump_motion_job_generation_and_cancel_if_active(
                     "Bewegungsstudie beim Öffnen der Baugruppe zurückgesetzt.",
                 );
@@ -5687,6 +5691,9 @@ impl HainbuchCadApp {
         self.workspaces.assembly.motion_preview_frame_idx = None;
         self.workspaces.assembly.motion_last_error = None;
         let _ = self.sync_motion_study_freshness();
+        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+            self.sync_drawing_freshness();
+        }
         let val_txt = match frame_kind {
             hainbuch_core::assembly::MotionKind::TranslateMm => {
                 crate::ui::i18n::active_unit_system().format_length(frame_val)
@@ -5702,6 +5709,9 @@ impl HainbuchCadApp {
 
     fn show_assembly_panel(&mut self, ctx: &egui::Context) {
         let _ = self.sync_motion_study_freshness();
+        let asm_rev_before = self.workspaces.assembly.revision;
+        let asm_doc_before = self.workspaces.assembly.doc_generation();
+        let asm_solved_before = self.workspaces.assembly.solved_generation();
         let mut asm_act = AssemblyUiAction::None;
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -5714,6 +5724,15 @@ impl HainbuchCadApp {
             });
         });
         let _ = self.sync_motion_study_freshness();
+        let asm_mutated = self.workspaces.assembly.revision != asm_rev_before
+            || self.workspaces.assembly.doc_generation() != asm_doc_before
+            || self.workspaces.assembly.solved_generation() != asm_solved_before;
+        if asm_mutated
+            && self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+            && !matches!(asm_act, AssemblyUiAction::OpenAssemblyDrawing)
+        {
+            self.sync_drawing_freshness();
+        }
         self.handle_assembly_action(asm_act);
     }
 
@@ -8407,6 +8426,11 @@ impl HainbuchCadApp {
                         let name = asm.name.clone();
                         let n_comp = asm.components.len();
                         self.workspaces.assembly.load_assembly(asm);
+                        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+                        {
+                            self.workspaces.drawing.drawing_out = None;
+                            self.sync_drawing_freshness();
+                        }
                         self.bump_motion_job_generation_and_cancel_if_active(
                             "Bewegungsstudie beim Öffnen der Baugruppe zurückgesetzt.",
                         );
@@ -9592,6 +9616,10 @@ impl HainbuchCadApp {
                             "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
                         );
                         let _ = self.workspaces.assembly.sync_motion_freshness();
+                        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+                        {
+                            self.sync_drawing_freshness();
+                        }
                         self.status_toast = "Baugruppe: Rueckgaengig (Ctrl+Z)".into();
                     }
                 } else {
@@ -9629,6 +9657,10 @@ impl HainbuchCadApp {
                             "Hintergrund-Bewegungsstudie durch Rueckgaengig abgebrochen.",
                         );
                         let _ = self.workspaces.assembly.sync_motion_freshness();
+                        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+                        {
+                            self.sync_drawing_freshness();
+                        }
                         self.status_toast =
                             format!("Baugruppe: {done} Schritt(e) rueckgaengig gemacht");
                     }
@@ -9660,6 +9692,10 @@ impl HainbuchCadApp {
                             "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
                         );
                         let _ = self.workspaces.assembly.sync_motion_freshness();
+                        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+                        {
+                            self.sync_drawing_freshness();
+                        }
                         self.status_toast = "Baugruppe: Wiederhergestellt (Ctrl+Y)".into();
                     }
                 } else {
@@ -13459,6 +13495,9 @@ impl HainbuchCadApp {
                         "Hintergrund-Bewegungsstudie durch Rückgängig abgebrochen.",
                     );
                     let _ = self.workspaces.assembly.sync_motion_freshness();
+                    if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+                        self.sync_drawing_freshness();
+                    }
                     self.set_status_info("Baugruppe: Rückgängig (Ctrl+Z)");
                 }
             } else {
@@ -13487,6 +13526,9 @@ impl HainbuchCadApp {
                         "Hintergrund-Bewegungsstudie durch Wiederherstellen abgebrochen.",
                     );
                     let _ = self.workspaces.assembly.sync_motion_freshness();
+                    if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+                        self.sync_drawing_freshness();
+                    }
                     self.set_status_info("Baugruppe: Wiederhergestellt (Ctrl+Y)");
                 }
             } else {
@@ -13531,6 +13573,10 @@ impl HainbuchCadApp {
             let asm_name = asm_doc.name.clone();
             let comp_count = asm_doc.components.len();
             self.workspaces.assembly.load_assembly(asm_doc);
+            if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+                self.workspaces.drawing.drawing_out = None;
+                self.sync_drawing_freshness();
+            }
             self.bump_motion_job_generation_and_cancel_if_active(
                 "Bewegungsstudie bei Live-Sync-Baugruppenwechsel zurueckgesetzt.",
             );
@@ -13932,6 +13978,10 @@ impl HainbuchCadApp {
                 match self.workspaces.assembly.insert_toolbox_component(&spec) {
                     Ok(cid) => {
                         let _ = self.sync_motion_study_freshness();
+                        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly
+                        {
+                            self.sync_drawing_freshness();
+                        }
                         self.center_mode = CenterMode::Assembly;
                         self.ribbon_tab = RibbonTab::Assembly;
                         self.status_toast = format!(
@@ -37382,6 +37432,1012 @@ So
 
         eprintln!(
             "[c19c3-t3] O_vs_CtrlO=OK | unsaved_modal(New/Sample/CtrlO/Close+Save/Discard/Cancel)=OK | second_instance=OK | chrome(1024/1280/1480)=OK | pass_baseline=OK | idle_occt=0"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C4 Desktop E2E Regression:
+    /// Verifies BOTH embedded material override/clear cases end-to-end through the real Desktop
+    /// `HainbuchCadApp` / `workspaces.assembly` / `workspaces.drawing` UI paths:
+    /// - **Case A (Embedded Native DN110 `Al6061` `559.089 g`)**:
+    ///   Initial green `Al6061` (`559.089 g`) -> explicit `42CrMo4` override (`1,625.500 g`,
+    ///   embedded `PartDocument.material` stays `Al6061`) -> Steel assembly drawing approval
+    ///   (`approval_valid == true`) -> UI Undo/Redo -> real UI `"Override löschen"` click ->
+    ///   restored `Al6061` (`559.089 g`), BOM/CoG restored, prior Steel drawing approval
+    ///   immediately invalidated (`approval_valid == false`), Pair & All-Body contact FEM
+    ///   restores softer `Al6061` response & distinct provenance hash, `.hcasm` save/reopen
+    ///   preserves `Al6061` (`559.089 g`).
+    /// - **Case B (Embedded Plain STEP `UnassignedUnknown`)**:
+    ///   Initial RED `UNBEKANNT / N/A` (`verified_mass == None`), checked BOM CSV & Pair/All-Body
+    ///   FEM fail closed (sentinel untouched) -> explicit `42CrMo4` override (`1,625.500 g`,
+    ///   SHA-256 bound, embedded `PartDocument` stays `UnassignedUnknown`) -> Steel drawing
+    ///   approval valid, checked BOM CSV & Pair/All-Body FEM succeed -> UI Undo/Redo -> real UI
+    ///   `"Override löschen"` click -> back to RED `UNBEKANNT / N/A`, Steel drawing approval
+    ///   invalidated (`approval_valid == false`, renders `"UNBEKANNT / N/A"`), checked BOM CSV &
+    ///   Pair/All-Body FEM fail closed (sentinel byte-identical, geometry remains editable),
+    ///   `.hcasm` save/reopen stays `UnassignedUnknown`, idle chrome frames acquire `0` OCCT locks.
+    #[test]
+    fn c19c4_desktop_embedded_material_override_clear_undo_drawing_fem_and_reopen() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::drawing::DrawingSourceMode;
+        use hainbuch_core::assembly::{AssemblyDocument, ComponentSource};
+        use hainbuch_core::drawing::{
+            DrawingApprovalChecklist, DrawingExportFormat, DrawingExportPolicy,
+        };
+        use hainbuch_core::fem::resolve_gmsh_solver_report;
+        use hainbuch_core::fem_physics::ContactMode;
+        use hainbuch_core::{MaterialAssignmentStatus, MaterialKind};
+
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").ok().as_deref() == Some("1");
+        let gmsh_host_rep = resolve_gmsh_solver_report();
+        let gmsh_runnable = gmsh_host_rep.is_runnable();
+        if !gmsh_runnable {
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 is set, but Gmsh is not runnable: {gmsh_host_rep:?}"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19c4_desktop_emb_ov_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19c4 desktop temp dir");
+
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let mut dn110_alu =
+            PartDocument::load_from_file(&dn110_path).expect("load examples/spannflansch_dn110");
+        dn110_alu.assign_material_explicit(MaterialKind::Aluminum6061);
+        let alu_out = dn110_alu.rebuild(0.25);
+        let alu_solid = alu_out.solid.as_ref().expect("dn110 alu solid");
+        let expected_alu_g =
+            (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+        let expected_steel_g = (alu_out.mass_props.volume_mm3 / 1000.0)
+            * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+        assert!(
+            (expected_alu_g - 559.089).abs() < 0.25,
+            "expected DN110 Alu ~559.089 g, got {expected_alu_g:.3}"
+        );
+        assert!(
+            (expected_steel_g - 1625.500).abs() < 0.5,
+            "expected DN110 Steel ~1625.500 g, got {expected_steel_g:.3}"
+        );
+
+        // Plain STEP (no sidecar) imported into an embedded PartDocument (Case B source)
+        let dn110_plain_step = tmp.join("c19c4_dn110_plain.step");
+        alu_solid
+            .export_step(&dn110_plain_step)
+            .expect("export plain DN110 STEP");
+        let (dn110_plain_embedded, _) = PartDocument::import_from_cad_file(&dn110_plain_step, 0.25)
+            .expect("import plain DN110 STEP");
+        assert_eq!(
+            dn110_plain_embedded.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+
+        // =========================================================================
+        // CASE A: Embedded Native DN110 Al6061 (559.089 g)
+        // =========================================================================
+        let ctx_a = egui::Context::default();
+        let mut app_a = HainbuchCadApp::new_headless_for_test(PartDocument::empty("ScratchA"));
+        app_a.center_mode = CenterMode::Assembly;
+
+        let mut asm_a = AssemblyDocument::empty("C19C4_CaseA_DN110");
+        let cid_a = asm_a.add_part_component(
+            "DN110_Alu",
+            "DN110-AL",
+            dn110_alu.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        assert_eq!(cid_a, 1);
+        app_a.workspaces.assembly.load_assembly(asm_a);
+        assert_eq!(app_a.workspaces.assembly.selected_comp, Some(1));
+
+        let out_a_init = c19c2_run_active_panel(&ctx_a, &mut app_a, c19c2_raw_input_xlarge());
+        let texts_a_init = c18_all_texts(&out_a_init);
+        let build_a_init = app_a
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A initial solved assembly");
+        assert!(build_a_init.all_materials_verified);
+        let init_mass_a = build_a_init
+            .verified_total_mass_grams
+            .expect("Case A init mass");
+        assert!(
+            (init_mass_a - expected_alu_g).abs() < 0.5,
+            "Case A init mass must be ~559.089 g, got {init_mass_a:.3}"
+        );
+        assert_eq!(
+            build_a_init.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+        let init_cog_a = build_a_init
+            .verified_center_of_gravity_mm
+            .expect("Case A init CoG");
+        assert!(
+            c19b4_has_text_with_color(&out_a_init, "Werkstoffe: VERIFIZIERT", CAD_GREEN),
+            "Case A initial UI must show GREEN verified badge: {texts_a_init:?}"
+        );
+        assert!(
+            c19b4_has_text_with_color(&out_a_init, "Aluminium 6061-T6", CAD_GREEN),
+            "Case A initial UI must show GREEN Aluminium 6061-T6 badge: {texts_a_init:?}"
+        );
+        assert!(
+            !texts_a_init.iter().any(|t| t.contains("Override löschen")),
+            "Case A initial UI must not show Override löschen before override"
+        );
+
+        // Apply explicit override -> AlloySteel42CrMo4 (1,625.500 g), embedded part stays Al6061!
+        let ov_sha_a = app_a
+            .workspaces
+            .assembly
+            .assign_component_material_explicit(1, MaterialKind::AlloySteel42CrMo4)
+            .expect("Case A explicit Steel override");
+        assert!(
+            ov_sha_a.is_none(),
+            "pure native embedded part has no external file SHA binding"
+        );
+        match &app_a.workspaces.assembly.assembly.components[0].source {
+            ComponentSource::EmbeddedPart(p) => assert_eq!(
+                p.material,
+                MaterialKind::Aluminum6061,
+                "embedded PartDocument.material must stay Aluminum6061 during Steel override"
+            ),
+            other => panic!("expected EmbeddedPart, got {other:?}"),
+        }
+        let out_a_steel = c19c2_run_active_panel(&ctx_a, &mut app_a, c19c2_raw_input_xlarge());
+        let texts_a_steel = c18_all_texts(&out_a_steel);
+        let build_a_steel = app_a
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A steel solved assembly");
+        assert!(build_a_steel.all_materials_verified);
+        let steel_mass_a = build_a_steel
+            .verified_total_mass_grams
+            .expect("Case A steel mass");
+        assert!(
+            (steel_mass_a - expected_steel_g).abs() < 1.0,
+            "Case A steel override mass must be ~1625.500 g, got {steel_mass_a:.3}"
+        );
+        assert_eq!(
+            build_a_steel.components[0].verified_material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+        assert!(
+            texts_a_steel.iter().any(|t| t.contains("Override löschen")),
+            "Case A override UI must show 'Override löschen' button: {texts_a_steel:?}"
+        );
+
+        // Generate & approve synthetic Steel assembly drawing via real UI buttons
+        let _ = c19c2_click_text(&ctx_a, &mut app_a, "2D-Baugruppenzeichnung", 0);
+        assert_eq!(app_a.center_mode, CenterMode::Drawing);
+        assert_eq!(
+            app_a.workspaces.drawing.source_mode,
+            DrawingSourceMode::ActiveAssembly
+        );
+        app_a.workspaces.drawing.drw_approver = "Dr. H. Pruefer".into();
+        app_a.workspaces.drawing.drw_date_iso = "2026-12-30".into();
+        app_a.workspaces.drawing.drw_note = "C19C4 Case A Steel Freigabe".into();
+        app_a.workspaces.drawing.drw_checklist = DrawingApprovalChecklist {
+            dimensions_verified: true,
+            tolerances_verified: true,
+            material_verified: true,
+        };
+        let out_a_drw_ok = c19c2_click_text(&ctx_a, &mut app_a, "Fertigungsfreigabe erteilen", 0);
+        let drw_a_steel = app_a
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("Case A steel drawing");
+        assert!(
+            drw_a_steel.approval_valid,
+            "Case A synthetic Steel drawing approval must be valid"
+        );
+        assert!(drw_a_steel.mass_verified);
+        assert!((drw_a_steel.mass_grams - expected_steel_g).abs() < 1.0);
+        let steel_drw_id_a = drw_a_steel
+            .source_identity
+            .clone()
+            .expect("Case A steel drawing identity");
+        assert!(
+            c19b4_has_text_with_color(&out_a_drw_ok, "FREIGEGEBEN", CAD_GREEN),
+            "Case A approved Steel drawing must show GREEN FREIGEGEBEN"
+        );
+
+        // Return to Assembly UI: Undo -> Al6061 (559.089 g); Redo -> 42CrMo4 (1,625.500 g)
+        app_a.center_mode = CenterMode::Assembly;
+        let _ = c19c2_click_text(&ctx_a, &mut app_a, "Rueckgaengig", 0);
+        let build_a_undo = app_a
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A undo build");
+        assert_eq!(
+            build_a_undo.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+        assert!(
+            (build_a_undo.verified_total_mass_grams.expect("undo mass") - expected_alu_g).abs()
+                < 0.5
+        );
+        assert_eq!(
+            app_a.workspaces.assembly.assembly.components[0].material,
+            None
+        );
+        let _ = c19c2_click_text(&ctx_a, &mut app_a, "Wiederholen", 0);
+        let build_a_redo = app_a
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A redo build");
+        assert_eq!(
+            build_a_redo.components[0].verified_material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+        assert!(
+            (build_a_redo.verified_total_mass_grams.expect("redo mass") - expected_steel_g).abs()
+                < 1.0
+        );
+        assert_eq!(
+            app_a.workspaces.assembly.assembly.components[0].material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+
+        // Click real UI button "Override löschen" -> restores Al6061 (559.089 g) & invalidates Steel drawing!
+        let out_a_cleared = c19c2_click_text(&ctx_a, &mut app_a, "Override löschen", 0);
+        let texts_a_cleared = c18_all_texts(&out_a_cleared);
+        assert!(
+            app_a
+                .status_toast
+                .contains("Komponente #1: Werkstoff-Override entfernt")
+                && app_a.status_toast.contains("6061"),
+            "Case A clear toast must accurately report override removal & Al6061 restoration, got: {}",
+            app_a.status_toast
+        );
+        assert_eq!(
+            app_a.workspaces.assembly.assembly.components[0].material, None,
+            "Case A component override must be None after clear"
+        );
+        match &app_a.workspaces.assembly.assembly.components[0].source {
+            ComponentSource::EmbeddedPart(p) => assert_eq!(p.material, MaterialKind::Aluminum6061),
+            other => panic!("expected EmbeddedPart, got {other:?}"),
+        }
+        let build_a_cleared = app_a
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A cleared build");
+        assert!(build_a_cleared.all_materials_verified);
+        let cleared_mass_a = build_a_cleared
+            .verified_total_mass_grams
+            .expect("Case A cleared mass");
+        assert!(
+            (cleared_mass_a - expected_alu_g).abs() < 0.5,
+            "Case A cleared mass must revert to ~559.089 g, got {cleared_mass_a:.3}"
+        );
+        assert_eq!(
+            build_a_cleared.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+        assert!(
+            build_a_cleared.bom[0].material.contains("6061")
+                && build_a_cleared.bom[0].is_mass_verified()
+                && (build_a_cleared.bom[0].total_mass_grams - expected_alu_g).abs() < 0.5,
+            "Case A BOM must reflect restored Al6061 mass"
+        );
+        let cleared_cog_a = build_a_cleared
+            .verified_center_of_gravity_mm
+            .expect("Case A cleared CoG");
+        for axis in 0..3 {
+            assert!(
+                (cleared_cog_a[axis] - init_cog_a[axis]).abs() < 1e-6,
+                "Case A CoG axis {axis} must match initial Al6061 CoG"
+            );
+        }
+        assert!(
+            c19b4_has_text_with_color(&out_a_cleared, "Werkstoffe: VERIFIZIERT", CAD_GREEN)
+                && texts_a_cleared.iter().any(|t| t.contains("559.09 g")
+                    || t.contains("559.1 g")
+                    || t.contains("0.559 kg")),
+            "Case A cleared UI must render GREEN verified Al6061 ~559.09 g: {texts_a_cleared:?}"
+        );
+        assert!(
+            !texts_a_cleared
+                .iter()
+                .any(|t| t.contains("Override löschen")),
+            "Case A cleared UI must hide 'Override löschen' once cleared"
+        );
+
+        // Freshness & approval invalidation MUST happen immediately on Assembly clear frame!
+        let fresh_a_after_clear = app_a
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .expect("Case A drawing freshness synced immediately on clear");
+        assert!(
+            !fresh_a_after_clear.is_current && !fresh_a_after_clear.is_exportable_regular,
+            "Stale Steel drawing must be immediately non-current/non-exportable after clear"
+        );
+        let live_id_a_cleared = app_a
+            .live_drawing_identity()
+            .expect("Case A live drawing identity after clear");
+        assert_ne!(
+            live_id_a_cleared.combined_identity_sha256, steel_drw_id_a.combined_identity_sha256,
+            "Case A drawing identity must change after clearing Steel override"
+        );
+        assert!(
+            !app_a
+                .workspaces
+                .drawing
+                .drawing_cfg
+                .is_approved_for_identity(&live_id_a_cleared),
+            "Prior Steel approval must be invalid for restored Al6061 identity"
+        );
+        let stale_block_svg_a = tmp.join("case_a_stale_blocked.svg");
+        assert!(
+            app_a
+                .export_drawing_to_path(
+                    DrawingExportFormat::Svg,
+                    DrawingExportPolicy::CurrentOnly,
+                    false,
+                    &stale_block_svg_a,
+                )
+                .is_err(),
+            "Regular export of stale cached Steel drawing must fail closed without auto-regen"
+        );
+        assert!(!stale_block_svg_a.exists());
+
+        // Switching to Drawing auto-regenerates against restored Al6061 -> approval_valid == false!
+        app_a.center_mode = CenterMode::Drawing;
+        let out_a_drw_cleared =
+            c19c2_run_active_panel(&ctx_a, &mut app_a, c19c2_raw_input_xlarge());
+        let drw_a_cleared = app_a
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("Case A regenerated Al6061 drawing");
+        assert!(
+            !drw_a_cleared.approval_valid,
+            "Prior Steel drawing approval must be INVALID after clear"
+        );
+        assert!(drw_a_cleared.approval_invalidation_reason.is_some());
+        assert_ne!(
+            drw_a_cleared.source_identity.as_ref(),
+            Some(&steel_drw_id_a),
+            "Drawing source_identity must change from Steel to Al6061"
+        );
+        assert!(drw_a_cleared.mass_verified);
+        assert!((drw_a_cleared.mass_grams - expected_alu_g).abs() < 0.5);
+        assert!(
+            drw_a_cleared.material_name.contains("6061"),
+            "Case A drawing material must revert to Al6061, got: {}",
+            drw_a_cleared.material_name
+        );
+        assert!(
+            (drw_a_cleared.svg.contains("559") || drw_a_cleared.svg.contains("0.559"))
+                && !drw_a_cleared.svg.contains("1625.5"),
+            "Case A regenerated drawing SVG must render Al6061 mass and never stale 1625.5 g"
+        );
+        assert!(
+            c19b4_has_text_with_color(&out_a_drw_cleared, "UNGUELTIG:", HAINBUCH_RED),
+            "Case A Drawing UI must render RED UNGUELTIG approval invalidation"
+        );
+
+        // Save .hcasm & Reopen via real Desktop open_part_or_project_path -> still Al6061 (559.089 g)!
+        let hcasm_a = tmp.join("c19c4_case_a_cleared.hcasm");
+        app_a
+            .workspaces
+            .assembly
+            .assembly
+            .save_to_file(&hcasm_a)
+            .expect("save Case A .hcasm");
+        let mut app_a_reopen =
+            HainbuchCadApp::new_headless_for_test(PartDocument::empty("ReopenA"));
+        app_a_reopen.open_part_or_project_path(&hcasm_a);
+        assert_eq!(app_a_reopen.center_mode, CenterMode::Assembly);
+        let _ = c19c2_run_active_panel(&ctx_a, &mut app_a_reopen, c19c2_raw_input_xlarge());
+        let build_a_reopen = app_a_reopen
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case A reopened build");
+        assert!(build_a_reopen.all_materials_verified);
+        assert_eq!(
+            build_a_reopen.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+        assert!(
+            (build_a_reopen
+                .verified_total_mass_grams
+                .expect("reopen Case A mass")
+                - expected_alu_g)
+                .abs()
+                < 0.5
+        );
+        assert_eq!(
+            app_a_reopen.workspaces.assembly.assembly.components[0].material,
+            None
+        );
+
+        // Case A Pair & All-Body Desktop Contact FEM: Steel override (stiff) -> UI Clear -> Alu (softer + distinct hash)
+        let mut fem_a_summary = String::from("gmsh_skipped");
+        let fem_asm_a = c19c2_make_stacked_y_assembly(
+            "C19C4_DesktopFemCaseA",
+            MaterialKind::AlloySteel42CrMo4,
+            MaterialKind::Aluminum6061,
+        );
+        app_a.center_mode = CenterMode::Assembly;
+        app_a.workspaces.assembly.load_assembly(fem_asm_a);
+        app_a.workspaces.assembly.mate_comp_a = 1;
+        app_a.workspaces.assembly.mate_comp_b = 2;
+        app_a.workspaces.assembly.selected_comp = Some(2);
+        app_a.workspaces.assembly.contact_mode = ContactMode::Bonded;
+        app_a.workspaces.assembly.contact_force_y_n = -5_000.0;
+        app_a.workspaces.assembly.contact_pretension_n = 0.0;
+        let _ = c19c2_run_active_panel(&ctx_a, &mut app_a, c19c2_raw_input_xlarge());
+        let _ = c19c2_click_text(&ctx_a, &mut app_a, "Top-Down In-Context Links", 0);
+
+        app_a
+            .workspaces
+            .assembly
+            .assign_component_material_explicit(2, MaterialKind::AlloySteel42CrMo4)
+            .expect("override FEM Case A upper to Steel");
+        match &app_a.workspaces.assembly.assembly.components[1].source {
+            ComponentSource::EmbeddedPart(p) => assert_eq!(p.material, MaterialKind::Aluminum6061),
+            other => panic!("expected EmbeddedPart, got {other:?}"),
+        }
+        if gmsh_runnable {
+            let _ = c19c2_click_text(&ctx_a, &mut app_a, "Kontakt-FEM berechnen", 0);
+            let pair_steel_a = app_a
+                .workspaces
+                .assembly
+                .contact_result
+                .as_ref()
+                .expect("Case A steel pair result")
+                .as_ref()
+                .expect("Case A steel pair ok")
+                .clone();
+            let pair_steel_sha_a = app_a
+                .workspaces
+                .assembly
+                .contact_composite_material_sha256
+                .clone()
+                .expect("Case A steel pair sha");
+            assert_eq!(
+                app_a.workspaces.assembly.contact_snapshot_bindings[1].material,
+                MaterialKind::AlloySteel42CrMo4
+            );
+
+            let _ = c19c2_click_text(&ctx_a, &mut app_a, "N-Koerper Kontakt-FEM (Alle)", 0);
+            let nbody_steel_a = app_a
+                .workspaces
+                .assembly
+                .nbody_contact_result
+                .as_ref()
+                .expect("Case A steel nbody result")
+                .as_ref()
+                .expect("Case A steel nbody ok")
+                .clone();
+            let nbody_steel_sha_a = app_a
+                .workspaces
+                .assembly
+                .nbody_composite_material_sha256
+                .clone()
+                .expect("Case A steel nbody sha");
+            assert_eq!(
+                app_a.workspaces.assembly.nbody_snapshot_bindings[1].material,
+                MaterialKind::AlloySteel42CrMo4
+            );
+
+            // Clear override via real UI button click -> invalidates cached Steel FEM & restores softer Al6061!
+            let _ = c19c2_click_text(&ctx_a, &mut app_a, "Override löschen", 0);
+            assert!(app_a.workspaces.assembly.contact_result.is_none());
+            assert!(app_a.workspaces.assembly.nbody_contact_result.is_none());
+
+            let _ = c19c2_click_text(&ctx_a, &mut app_a, "Kontakt-FEM berechnen", 0);
+            let pair_alu_a = app_a
+                .workspaces
+                .assembly
+                .contact_result
+                .as_ref()
+                .expect("Case A cleared pair result")
+                .as_ref()
+                .expect("Case A cleared pair ok")
+                .clone();
+            let pair_alu_sha_a = app_a
+                .workspaces
+                .assembly
+                .contact_composite_material_sha256
+                .clone()
+                .expect("Case A cleared pair sha");
+            assert_eq!(
+                app_a.workspaces.assembly.contact_snapshot_bindings[1].material,
+                MaterialKind::Aluminum6061
+            );
+
+            let _ = c19c2_click_text(&ctx_a, &mut app_a, "N-Koerper Kontakt-FEM (Alle)", 0);
+            let nbody_alu_a = app_a
+                .workspaces
+                .assembly
+                .nbody_contact_result
+                .as_ref()
+                .expect("Case A cleared nbody result")
+                .as_ref()
+                .expect("Case A cleared nbody ok")
+                .clone();
+            let nbody_alu_sha_a = app_a
+                .workspaces
+                .assembly
+                .nbody_composite_material_sha256
+                .clone()
+                .expect("Case A cleared nbody sha");
+            assert_eq!(
+                app_a.workspaces.assembly.nbody_snapshot_bindings[1].material,
+                MaterialKind::Aluminum6061
+            );
+
+            assert_ne!(pair_alu_sha_a, pair_steel_sha_a);
+            assert_ne!(nbody_alu_sha_a, nbody_steel_sha_a);
+            assert!(
+                pair_steel_a.max_displacement_mm < pair_alu_a.max_displacement_mm,
+                "Case A Pair FEM must restore softer Al6061 response after clear: steel={:.6e}, alu={:.6e}",
+                pair_steel_a.max_displacement_mm,
+                pair_alu_a.max_displacement_mm
+            );
+            assert!(
+                nbody_steel_a.max_displacement_mm < nbody_alu_a.max_displacement_mm,
+                "Case A All-Body FEM must restore softer Al6061 response after clear: steel={:.6e}, alu={:.6e}",
+                nbody_steel_a.max_displacement_mm,
+                nbody_alu_a.max_displacement_mm
+            );
+            fem_a_summary = format!(
+                "pair={:.5e}->{:.5e}mm,nbody={:.5e}->{:.5e}mm",
+                pair_steel_a.max_displacement_mm,
+                pair_alu_a.max_displacement_mm,
+                nbody_steel_a.max_displacement_mm,
+                nbody_alu_a.max_displacement_mm
+            );
+        }
+
+        // =========================================================================
+        // CASE B: Embedded Plain STEP (UnassignedUnknown, no sidecar)
+        // =========================================================================
+        let ctx_b = egui::Context::default();
+        let mut app_b = HainbuchCadApp::new_headless_for_test(PartDocument::empty("ScratchB"));
+        app_b.center_mode = CenterMode::Assembly;
+
+        let mut asm_b = AssemblyDocument::empty("C19C4_CaseB_PlainEmb");
+        let cid_b = asm_b.add_part_component(
+            "DN110_PlainEmb",
+            "DN110-PL",
+            dn110_plain_embedded.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        assert_eq!(cid_b, 1);
+        app_b.workspaces.assembly.load_assembly(asm_b);
+        assert_eq!(app_b.workspaces.assembly.selected_comp, Some(1));
+
+        let out_b_init = c19c2_run_active_panel(&ctx_b, &mut app_b, c19c2_raw_input_xlarge());
+        let build_b_init = app_b
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B initial build");
+        assert!(!build_b_init.all_materials_verified);
+        assert!(build_b_init.verified_total_mass_grams.is_none());
+        assert!(build_b_init.verified_center_of_gravity_mm.is_none());
+        assert_eq!(
+            build_b_init.components[0].material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(c19b4_has_text_with_color(
+            &out_b_init,
+            "Gesamtmasse: UNBEKANNT / N/A",
+            HAINBUCH_RED
+        ));
+        assert!(c19b4_has_text_with_color(
+            &out_b_init,
+            "[UNBEKANNT / N/A]",
+            HAINBUCH_RED
+        ));
+
+        // Checked BOM CSV export MUST fail closed leaving sentinel byte-identical
+        let sentinel_b = b"C19C4_CASE_B_SENTINEL_UNTOUCHED\n";
+        let bom_csv_b = tmp.join("case_b_bom_sentinel.csv");
+        std::fs::write(&bom_csv_b, sentinel_b).expect("write Case B sentinel");
+        assert!(app_b
+            .workspaces
+            .assembly
+            .export_bom_csv_to_path(&bom_csv_b)
+            .is_err());
+        assert_eq!(
+            std::fs::read(&bom_csv_b).expect("read sentinel"),
+            sentinel_b
+        );
+
+        // Apply explicit override -> AlloySteel42CrMo4 (1,625.500 g) with SHA-256 binding
+        let bound_sha_b = app_b
+            .workspaces
+            .assembly
+            .assign_component_material_explicit(1, MaterialKind::AlloySteel42CrMo4)
+            .expect("Case B explicit Steel override")
+            .expect("Case B embedded linked STEP must return SHA-256 binding");
+        assert_eq!(bound_sha_b.len(), 64);
+        assert_eq!(
+            app_b
+                .workspaces
+                .assembly
+                .assembly
+                .component_material_source_bindings
+                .get(&1)
+                .map(String::as_str),
+            Some(bound_sha_b.as_str())
+        );
+        match &app_b.workspaces.assembly.assembly.components[0].source {
+            ComponentSource::EmbeddedPart(p) => assert_eq!(
+                p.material_status,
+                MaterialAssignmentStatus::UnassignedUnknown,
+                "embedded plain STEP PartDocument must remain UnassignedUnknown during override"
+            ),
+            other => panic!("expected EmbeddedPart, got {other:?}"),
+        }
+        let _ = c19c2_run_active_panel(&ctx_b, &mut app_b, c19c2_raw_input_xlarge());
+        let build_b_steel = app_b
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B steel override build");
+        assert!(build_b_steel.all_materials_verified);
+        assert!(
+            (build_b_steel
+                .verified_total_mass_grams
+                .expect("Case B steel mass")
+                - expected_steel_g)
+                .abs()
+                < 1.0
+        );
+        let bom_csv_b_ok = tmp.join("case_b_bom_steel_ok.csv");
+        assert!(app_b
+            .workspaces
+            .assembly
+            .export_bom_csv_to_path(&bom_csv_b_ok)
+            .is_ok());
+
+        // Generate & approve synthetic Steel assembly drawing on Case B
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "2D-Baugruppenzeichnung", 0);
+        app_b.workspaces.drawing.drw_approver = "Dr. H. Pruefer".into();
+        app_b.workspaces.drawing.drw_date_iso = "2026-12-30".into();
+        app_b.workspaces.drawing.drw_note = "C19C4 Case B Steel Freigabe".into();
+        app_b.workspaces.drawing.drw_checklist = DrawingApprovalChecklist {
+            dimensions_verified: true,
+            tolerances_verified: true,
+            material_verified: true,
+        };
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "Fertigungsfreigabe erteilen", 0);
+        let drw_b_steel = app_b
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("Case B steel drawing");
+        assert!(drw_b_steel.approval_valid);
+        assert!(drw_b_steel.mass_verified);
+        assert!((drw_b_steel.mass_grams - expected_steel_g).abs() < 1.0);
+        let steel_drw_id_b = drw_b_steel
+            .source_identity
+            .clone()
+            .expect("Case B steel drawing identity");
+
+        // Return to Assembly UI: Undo -> UnassignedUnknown (None); Redo -> 42CrMo4 (1,625.500 g + SHA binding)
+        app_b.center_mode = CenterMode::Assembly;
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "Rueckgaengig", 0);
+        let build_b_undo = app_b
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B undo build");
+        assert!(!build_b_undo.all_materials_verified);
+        assert!(build_b_undo.verified_total_mass_grams.is_none());
+        assert!(!app_b
+            .workspaces
+            .assembly
+            .assembly
+            .component_material_source_bindings
+            .contains_key(&1));
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "Wiederholen", 0);
+        let build_b_redo = app_b
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B redo build");
+        assert!(build_b_redo.all_materials_verified);
+        assert!(
+            (build_b_redo
+                .verified_total_mass_grams
+                .expect("Case B redo mass")
+                - expected_steel_g)
+                .abs()
+                < 1.0
+        );
+        assert_eq!(
+            app_b
+                .workspaces
+                .assembly
+                .assembly
+                .component_material_source_bindings
+                .get(&1)
+                .map(String::as_str),
+            Some(bound_sha_b.as_str())
+        );
+
+        // Click real UI button "Override löschen" -> back to RED UNBEKANNT / N/A & fail-closed!
+        let out_b_cleared = c19c2_click_text(&ctx_b, &mut app_b, "Override löschen", 0);
+        assert!(
+            app_b
+                .status_toast
+                .contains("Komponente #1: Werkstoff-Override entfernt")
+                && app_b.status_toast.contains("UNBEKANNT / N/A"),
+            "Case B clear toast must report override removal & UNBEKANNT / N/A, got: {}",
+            app_b.status_toast
+        );
+        assert_eq!(
+            app_b.workspaces.assembly.assembly.components[0].material,
+            None
+        );
+        assert!(!app_b
+            .workspaces
+            .assembly
+            .assembly
+            .component_material_source_bindings
+            .contains_key(&1));
+        let build_b_cleared = app_b
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B cleared build");
+        assert!(!build_b_cleared.all_materials_verified);
+        assert!(build_b_cleared.verified_total_mass_grams.is_none());
+        assert_eq!(
+            build_b_cleared.components[0].material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert!(c19b4_has_text_with_color(
+            &out_b_cleared,
+            "Gesamtmasse: UNBEKANNT / N/A",
+            HAINBUCH_RED
+        ));
+        assert!(c19b4_has_text_with_color(
+            &out_b_cleared,
+            "[UNBEKANNT / N/A]",
+            HAINBUCH_RED
+        ));
+        // Checked BOM CSV export MUST fail closed again & leave sentinel byte-identical!
+        assert!(app_b
+            .workspaces
+            .assembly
+            .export_bom_csv_to_path(&bom_csv_b)
+            .is_err());
+        assert_eq!(
+            std::fs::read(&bom_csv_b).expect("read sentinel"),
+            sentinel_b
+        );
+        // Geometry remains editable while unverified!
+        assert!(app_b
+            .workspaces
+            .assembly
+            .set_component_pose(1, [5.0, 0.0, 0.0], [0.0; 3]));
+        assert!(app_b.workspaces.assembly.undo());
+
+        // Drawing freshness & approval invalidated immediately -> Drawing UI renders "UNBEKANNT / N/A"!
+        let fresh_b_after_clear = app_b
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .expect("Case B drawing freshness synced on clear");
+        assert!(!fresh_b_after_clear.is_current && !fresh_b_after_clear.is_exportable_regular);
+        let live_id_b_cleared = app_b
+            .live_drawing_identity()
+            .expect("Case B live drawing identity");
+        assert_ne!(
+            live_id_b_cleared.combined_identity_sha256,
+            steel_drw_id_b.combined_identity_sha256
+        );
+        assert!(!live_id_b_cleared.is_material_verified());
+        assert!(!app_b
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&live_id_b_cleared));
+        app_b.center_mode = CenterMode::Drawing;
+        let out_b_drw_cleared =
+            c19c2_run_active_panel(&ctx_b, &mut app_b, c19c2_raw_input_xlarge());
+        let drw_b_cleared = app_b
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("Case B regenerated draft drawing");
+        assert!(!drw_b_cleared.approval_valid);
+        assert!(!drw_b_cleared.mass_verified);
+        assert!(
+            drw_b_cleared.svg.contains("UNBEKANNT / N/A")
+                && !drw_b_cleared.svg.contains("1625.5")
+                && !drw_b_cleared.svg.contains("0.0 g"),
+            "Case B cleared drawing SVG must render UNBEKANNT / N/A without stale 1625.5 g or 0.0 g"
+        );
+        assert!(c19b4_has_text_with_color(
+            &out_b_drw_cleared,
+            "GEOMETRIE-ENTWURF — MASSE UNBEKANNT / N/A",
+            CAD_AMBER
+        ));
+        assert!(c19b4_has_text_with_color(
+            &out_b_drw_cleared,
+            "UNGUELTIG:",
+            HAINBUCH_RED
+        ));
+
+        // Save .hcasm & Reopen -> still UnassignedUnknown (None) + 0 idle chrome OCCT locks!
+        let hcasm_b = tmp.join("c19c4_case_b_cleared.hcasm");
+        app_b
+            .workspaces
+            .assembly
+            .assembly
+            .save_to_file(&hcasm_b)
+            .expect("save Case B .hcasm");
+        let mut app_b_reopen =
+            HainbuchCadApp::new_headless_for_test(PartDocument::empty("ReopenB"));
+        app_b_reopen.open_part_or_project_path(&hcasm_b);
+        assert_eq!(app_b_reopen.center_mode, CenterMode::Assembly);
+        let mut t = 1.0_f64;
+        for _ in 0..3 {
+            t += 0.5;
+            let _ = ctx_b.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app_b_reopen.update_egui_frame(ctx);
+            });
+        }
+        let build_b_reopen = app_b_reopen
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("Case B reopened build");
+        assert!(!build_b_reopen.all_materials_verified);
+        assert!(build_b_reopen.verified_total_mass_grams.is_none());
+        assert_eq!(
+            build_b_reopen.components[0].material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        assert_eq!(
+            app_b_reopen.workspaces.assembly.assembly.components[0].material,
+            None
+        );
+
+        // Idle chrome frames after reopen MUST acquire 0 thread-local OCCT mutex locks!
+        let occt_before_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        for _ in 0..3 {
+            t += 1.0;
+            let _ = ctx_b.run(c19c3_raw_input(1280.0, 720.0, t), |ctx| {
+                app_b_reopen.update_egui_frame(ctx);
+            });
+        }
+        let idle_occt_locks =
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - occt_before_idle;
+        assert_eq!(
+            idle_occt_locks, 0,
+            "Idle chrome frames after Case B clear & .hcasm reopen must acquire 0 OCCT mutex locks, got {idle_occt_locks}"
+        );
+
+        // Case B Pair & All-Body Desktop Contact FEM:
+        // Initial fail-closed -> Steel override passes -> UI "Override löschen" -> fail-closed again + geometry editable!
+        let plain_cube_step = tmp.join("c19c4_case_b_plain_cube.step");
+        c19c2_make_10mm_cube_doc("PlainCubeSrc", MaterialKind::Aluminum6061)
+            .rebuild(0.25)
+            .solid
+            .expect("plain cube solid")
+            .export_step(&plain_cube_step)
+            .expect("export plain cube STEP");
+        let (plain_cube_emb, _) = PartDocument::import_from_cad_file(&plain_cube_step, 0.25)
+            .expect("import plain cube STEP");
+        assert_eq!(
+            plain_cube_emb.material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+        let mut fem_asm_b = AssemblyDocument::empty("C19C4_DesktopFemCaseB");
+        fem_asm_b.add_part_component(
+            "LowerSteel",
+            "L-1",
+            c19c2_make_10mm_cube_doc("LowerSteel", MaterialKind::AlloySteel42CrMo4),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        fem_asm_b.add_part_component(
+            "UpperPlainEmb",
+            "U-PL",
+            plain_cube_emb,
+            [0.0, 10.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
+        app_b.center_mode = CenterMode::Assembly;
+        app_b.workspaces.assembly.load_assembly(fem_asm_b);
+        app_b.workspaces.assembly.mate_comp_a = 1;
+        app_b.workspaces.assembly.mate_comp_b = 2;
+        app_b.workspaces.assembly.selected_comp = Some(2);
+        app_b.workspaces.assembly.contact_mode = ContactMode::Bonded;
+        app_b.workspaces.assembly.contact_force_y_n = -5_000.0;
+        app_b.workspaces.assembly.contact_pretension_n = 0.0;
+        let _ = c19c2_run_active_panel(&ctx_b, &mut app_b, c19c2_raw_input_xlarge());
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "Top-Down In-Context Links", 0);
+
+        // Initial Case B FEM fails closed
+        assert!(app_b.workspaces.assembly.run_pair_contact_fem().is_err());
+        assert!(app_b.workspaces.assembly.run_nbody_contact_fem().is_err());
+        // Override comp 2 -> 42CrMo4 -> SHA-256 bound -> FEM succeeds!
+        let bound_fem_b = app_b
+            .workspaces
+            .assembly
+            .assign_component_material_explicit(2, MaterialKind::AlloySteel42CrMo4)
+            .expect("override FEM Case B upper to Steel");
+        assert!(bound_fem_b.is_some());
+        if gmsh_runnable {
+            let _ = c19c2_click_text(&ctx_b, &mut app_b, "Kontakt-FEM berechnen", 0);
+            assert!(app_b
+                .workspaces
+                .assembly
+                .contact_result
+                .as_ref()
+                .is_some_and(Result::is_ok));
+            let _ = c19c2_click_text(&ctx_b, &mut app_b, "N-Koerper Kontakt-FEM (Alle)", 0);
+            assert!(app_b
+                .workspaces
+                .assembly
+                .nbody_contact_result
+                .as_ref()
+                .is_some_and(Result::is_ok));
+        }
+        // Clear via real UI "Override löschen" -> Pair & All-Body FEM MUST fail closed again while geometry stays editable!
+        let _ = c19c2_click_text(&ctx_b, &mut app_b, "Override löschen", 0);
+        assert!(app_b.workspaces.assembly.contact_result.is_none());
+        assert!(app_b.workspaces.assembly.nbody_contact_result.is_none());
+        assert!(app_b.workspaces.assembly.run_pair_contact_fem().is_err());
+        assert!(app_b.workspaces.assembly.run_nbody_contact_fem().is_err());
+        let out_b_fem_err = c19c2_run_active_panel(&ctx_b, &mut app_b, c19c2_raw_input_xlarge());
+        assert!(c19b4_has_text_with_color(
+            &out_b_fem_err,
+            "Kontakt-FEM Fehler:",
+            HAINBUCH_RED
+        ));
+        assert!(c19b4_has_text_with_color(
+            &out_b_fem_err,
+            "N-Koerper Kontakt-FEM Fehler:",
+            HAINBUCH_RED
+        ));
+        assert!(
+            app_b
+                .workspaces
+                .assembly
+                .set_component_pose(2, [0.0, 11.0, 0.0], [0.0; 3]),
+            "Geometry must remain editable after Case B clear & FEM fail-closed"
+        );
+
+        eprintln!(
+            "[c19c4-desktop] CaseA=Alu({cleared_mass_a:.3}g)->Steel({steel_mass_a:.3}g)->Undo/Redo->UIClear({cleared_mass_a:.3}g,drw_invalid,hcasm_ok,{fem_a_summary}) | CaseB=UNBEKANNT->Steel(bound_sha)->Undo/Redo->UIClear(RED_UNBEKANNT,drw_invalid_NA,sentinel_untouched,fem_fail_closed+editable,hcasm_ok,idle_occt={idle_occt_locks})"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

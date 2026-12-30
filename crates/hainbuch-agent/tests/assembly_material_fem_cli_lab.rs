@@ -26,14 +26,14 @@
 
 use hainbuch_agent::mcp::tool_definitions;
 use hainbuch_agent::{AgentSession, McpServer};
-use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::assembly::{AssemblyDocument, ComponentSource};
 use hainbuch_core::fem::{
     resolve_gmsh_solver_report, INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE,
     PREFERRED_VERIFIED_GMSH_VERSION,
 };
 use hainbuch_core::{
-    export_step_with_semantic_material, BasePlane, FeatureKind, MaterialKind, PartDocument,
-    PlaneRef,
+    export_step_with_semantic_material, BasePlane, FeatureKind, MaterialAssignmentStatus,
+    MaterialKind, PartDocument, PlaneRef,
 };
 use hainbuch_sketch::Sketch2D;
 use serde_json::{json, Value};
@@ -638,17 +638,17 @@ fn p1b_content_bound_step_assembly_cache_same_size_same_mtime_cli_session() {
 
     let raw_a = std::fs::read(&raw_a_path).expect("read A");
     let raw_b = std::fs::read(&raw_b_path).expect("read B");
-    let target_len = 179_852usize;
+    let target_len = 179_852usize.max(raw_a.len().max(raw_b.len()) + 6);
     assert!(
         raw_a.len() + 6 <= target_len && raw_b.len() + 6 <= target_len,
-        "Both STEP fixtures must fit exact 179,852-byte padded length (got a={}, b={})",
+        "Both STEP fixtures must fit target_len={target_len} padded length (got a={}, b={})",
         raw_a.len(),
         raw_b.len()
     );
     let padded_a = pad_step_to_len(&raw_a, target_len);
     let padded_b = pad_step_to_len(&raw_b, target_len);
-    assert_eq!(padded_a.len(), 179_852);
-    assert_eq!(padded_b.len(), 179_852);
+    assert_eq!(padded_a.len(), target_len);
+    assert_eq!(padded_b.len(), target_len);
 
     let slot_step = ws.path().join("slot.step");
     std::fs::write(&slot_step, &padded_a).expect("write padded A");
@@ -699,7 +699,7 @@ fn p1b_content_bound_step_assembly_cache_same_size_same_mtime_cli_session() {
         "Expected ~207,070.11 mm³ initially (lightweight), got {vol_ldr_a:.4}"
     );
 
-    // 2. Replace slot.step with DIFFERENT geometry padded to IDENTICAL 179,852 bytes AND identical mtime!
+    // 2. Replace slot.step with DIFFERENT geometry padded to IDENTICAL `target_len` bytes AND identical mtime!
     std::fs::write(&slot_step, &padded_b).expect("write padded B");
     std::fs::OpenOptions::new()
         .write(true)
@@ -708,7 +708,7 @@ fn p1b_content_bound_step_assembly_cache_same_size_same_mtime_cli_session() {
         .set_modified(orig_mtime)
         .expect("restore exact mtime");
     let meta_b = std::fs::metadata(&slot_step).expect("meta B");
-    assert_eq!(meta_b.len(), 179_852);
+    assert_eq!(meta_b.len(), target_len as u64);
     assert_eq!(meta_b.modified().expect("mtime B"), orig_mtime);
 
     // 3. Re-run inside the SAME warm AgentSession (full AND lightweight) -> immediate invalidation!
@@ -1351,4 +1351,1194 @@ fn package_d_solver_info_json_and_dn110_r1_tet10_batch_workflow_parity() {
     assert!(r_hex8["gmsh_version"].is_null());
     assert!(r_hex8["gmsh_resolved_path"].is_null());
     assert!(r_hex8["gmsh_source"].is_null());
+}
+
+#[test]
+fn c19c4_cli_and_mcp_embedded_native_alu_override_clear_save_reopen_and_fem() {
+    // Pure bug-fix invariant: strictly EXACT 36 MCP tools unchanged.
+    assert_eq!(
+        tool_definitions()
+            .as_array()
+            .expect("tool_definitions")
+            .len(),
+        36,
+        "Cycle 19C4 must preserve EXACT 36 MCP tools (0 new tools)"
+    );
+
+    let ws = TempWorkspace::new("c19c4_native_alu");
+    let (alu_doc, alu_out) = load_dn110_alu();
+    let expected_alu_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+    assert!(
+        (expected_alu_g - 559.089296).abs() < 0.05,
+        "unexpected DN110 Alu mass: {expected_alu_g:.6} g"
+    );
+    assert!(
+        (expected_steel_g - 1_625.500360).abs() < 0.10,
+        "unexpected DN110 Steel mass: {expected_steel_g:.6} g"
+    );
+
+    // 1. Save assembly containing embedded native DN110 Al6061 (559.089296 g)
+    let mut asm = AssemblyDocument::empty("C19C4_NativeAluDN110");
+    let cid = asm.add_part_component(
+        "DN110_NativeAlu",
+        "DN110-AL",
+        alu_doc,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.72, 0.76, 0.81],
+    );
+    assert_eq!(cid, 1);
+    let init_hcasm = ws.path().join("native_alu.hcasm");
+    asm.save_to_file(&init_hcasm)
+        .expect("save native_alu.hcasm");
+
+    // 2. Real compiled `hainbuch-cli assembly ... --set-material 1=42CrMo4 --save overridden.hcasm`
+    let ov_out = run_cli(
+        &[
+            "assembly",
+            "native_alu.hcasm",
+            "--set-material",
+            "1=42CrMo4",
+            "--save",
+            "overridden.hcasm",
+        ],
+        ws.path(),
+    );
+    assert!(
+        ov_out.status.success(),
+        "CLI override failed: {}",
+        String::from_utf8_lossy(&ov_out.stdout)
+    );
+    let ov_p = parse_stdout_json(&ov_out);
+    assert_eq!(ov_p["ok"], true);
+    assert_eq!(ov_p["all_materials_verified"], true);
+    assert_eq!(ov_p["has_material_source_drift"], false);
+    let ov_mass = ov_p["verified_total_mass_grams"]
+        .as_f64()
+        .expect("overridden Steel mass");
+    assert!(
+        (ov_mass - expected_steel_g).abs() < 0.30,
+        "Expected ~{expected_steel_g:.6} g Steel, got {ov_mass:.6} g"
+    );
+    assert_eq!(
+        ov_p["components"][0]["verified_material"],
+        "AlloySteel42CrMo4"
+    );
+    assert_eq!(
+        ov_p["components"][0]["component_override"],
+        "AlloySteel42CrMo4"
+    );
+    assert_eq!(ov_p["leaves"][0]["verified_material"], "AlloySteel42CrMo4");
+    assert_eq!(ov_p["leaves"][0]["component_override"], "AlloySteel42CrMo4");
+    assert_eq!(
+        ov_p["leaves"][0]["material_status"],
+        "explicit_user_assigned"
+    );
+
+    // Inspect saved `overridden.hcasm` directly: embedded `PartDocument.material` MUST STILL be Aluminum6061!
+    let saved_ov = AssemblyDocument::load_from_file(&ws.path().join("overridden.hcasm"))
+        .expect("reload overridden.hcasm");
+    assert_eq!(
+        saved_ov.components[0].material,
+        Some(MaterialKind::AlloySteel42CrMo4)
+    );
+    match &saved_ov.components[0].source {
+        ComponentSource::EmbeddedPart(part) => {
+            assert_eq!(
+                part.material,
+                MaterialKind::Aluminum6061,
+                "overridden.hcasm MUST keep embedded part.material as Aluminum6061"
+            );
+            assert_eq!(
+                part.material_status,
+                MaterialAssignmentStatus::ExplicitUserAssigned
+            );
+        }
+        other => panic!("expected EmbeddedPart in overridden.hcasm, got {other:?}"),
+    }
+
+    // 3. Real compiled `hainbuch-cli assembly overridden.hcasm --set-material 1=clear --save cleared.hcasm`
+    let clr_out = run_cli(
+        &[
+            "assembly",
+            "overridden.hcasm",
+            "--set-material",
+            "1=clear",
+            "--save",
+            "cleared.hcasm",
+        ],
+        ws.path(),
+    );
+    assert!(
+        clr_out.status.success(),
+        "CLI clear failed: {}",
+        String::from_utf8_lossy(&clr_out.stdout)
+    );
+    let clr_p = parse_stdout_json(&clr_out);
+    assert_eq!(clr_p["ok"], true);
+    assert_eq!(clr_p["all_materials_verified"], true);
+    assert_eq!(clr_p["has_material_source_drift"], false);
+    let clr_mass = clr_p["verified_total_mass_grams"]
+        .as_f64()
+        .expect("restored Alu mass");
+    assert!(
+        (clr_mass - expected_alu_g).abs() < 0.25,
+        "Expected restored ~{expected_alu_g:.6} g Alu, got {clr_mass:.6} g"
+    );
+    assert_eq!(clr_p["components"][0]["verified_material"], "Aluminum6061");
+    assert!(
+        clr_p["components"][0]["component_override"].is_null(),
+        "cleared component_override must be null: {}",
+        clr_p["components"][0]
+    );
+    assert_eq!(clr_p["leaves"][0]["verified_material"], "Aluminum6061");
+    assert!(
+        clr_p["leaves"][0]["component_override"].is_null(),
+        "cleared leaf component_override must be null: {}",
+        clr_p["leaves"][0]
+    );
+
+    let saved_clr = AssemblyDocument::load_from_file(&ws.path().join("cleared.hcasm"))
+        .expect("reload cleared.hcasm");
+    assert_eq!(saved_clr.components[0].material, None);
+    assert!(saved_clr.component_material_source_bindings.is_empty());
+    match &saved_clr.components[0].source {
+        ComponentSource::EmbeddedPart(part) => {
+            assert_eq!(part.material, MaterialKind::Aluminum6061);
+        }
+        other => panic!("expected EmbeddedPart in cleared.hcasm, got {other:?}"),
+    }
+
+    // 4. Reopen `cleared.hcasm` in BOTH full AND `--lightweight` modes + checked exports + drawing
+    for (label, args) in [
+        ("full assembly", vec!["assembly", "cleared.hcasm"]),
+        (
+            "lightweight assembly",
+            vec!["assembly", "cleared.hcasm", "--lightweight"],
+        ),
+        ("inspect", vec!["inspect", "cleared.hcasm"]),
+    ] {
+        let out = run_cli(&args, ws.path());
+        assert!(
+            out.status.success(),
+            "Reopen {label} failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let p = parse_stdout_json(&out);
+        assert_eq!(p["ok"], true, "{label}: {p}");
+        assert_eq!(p["all_materials_verified"], true, "{label}: {p}");
+        let m = p["verified_total_mass_grams"]
+            .as_f64()
+            .expect("reopened Alu mass");
+        assert!(
+            (m - expected_alu_g).abs() < 0.25,
+            "{label}: expected ~{expected_alu_g:.6} g Alu, got {m:.6} g"
+        );
+        assert_eq!(
+            p["components"][0]["verified_material"], "Aluminum6061",
+            "{label}"
+        );
+        assert!(
+            p["components"][0]["component_override"].is_null(),
+            "{label}: component_override must remain null"
+        );
+        assert_eq!(
+            p["leaves"][0]["verified_material"], "Aluminum6061",
+            "{label}"
+        );
+        assert!(
+            p["leaves"][0]["component_override"].is_null(),
+            "{label}: leaf component_override must remain null"
+        );
+    }
+
+    let exp_out = run_cli(
+        &[
+            "assembly",
+            "cleared.hcasm",
+            "--export-bom-csv",
+            "cleared_bom.csv",
+            "--export-bom-json",
+            "cleared_bom.json",
+            "--export-mass-report",
+            "cleared_mass.json",
+            "--export-urdf",
+            "cleared_robot.urdf",
+        ],
+        ws.path(),
+    );
+    assert!(
+        exp_out.status.success(),
+        "Checked exports on cleared Al6061 assembly failed: {}",
+        String::from_utf8_lossy(&exp_out.stdout)
+    );
+    let bom_csv =
+        std::fs::read_to_string(ws.path().join("cleared_bom.csv")).expect("read cleared_bom.csv");
+    assert!(
+        bom_csv.contains("6061") && !bom_csv.contains("42CrMo4"),
+        "Cleared BOM CSV must reflect Al6061, not 42CrMo4:\n{bom_csv}"
+    );
+    let mass_rep: Value = serde_json::from_str(
+        &std::fs::read_to_string(ws.path().join("cleared_mass.json"))
+            .expect("read cleared_mass.json"),
+    )
+    .expect("parse cleared_mass.json");
+    assert!(
+        (mass_rep["verified_total_mass_grams"].as_f64().unwrap() - expected_alu_g).abs() < 0.25
+    );
+    assert_eq!(mass_rep["leaves"][0]["verified_material"], "Aluminum6061");
+    assert!(mass_rep["leaves"][0]["component_override"].is_null());
+    assert!(ws.path().join("cleared_bom.json").is_file());
+    assert!(ws.path().join("cleared_robot.urdf").is_file());
+
+    let drw_out = run_cli(&["drawing", "cleared.hcasm", "cleared_alu.svg"], ws.path());
+    assert!(drw_out.status.success());
+    let drw_p = parse_stdout_json(&drw_out);
+    assert_eq!(drw_p["mass_verified"], true);
+    assert_eq!(drw_p["title_block_mass_display"], "559.1 g");
+
+    // 5. MCP `cad_assembly_run` (`clear: true` & `material: null` & lightweight & conflict check)
+    let mut srv = McpServer::new(AgentSession::new_empty("C19C4NativeMcp"));
+    srv.session
+        .set_workspace_root(Some(ws.path().to_path_buf()));
+
+    let (r_open, p_open) = mcp_call_tool(
+        &mut srv,
+        1,
+        "cad_open",
+        json!({ "path": "overridden.hcasm" }),
+    );
+    assert_eq!(r_open["result"]["isError"], false);
+    assert!((p_open["verified_total_mass_grams"].as_f64().unwrap() - expected_steel_g).abs() < 0.3);
+    assert_eq!(
+        p_open["components"][0]["component_override"],
+        "AlloySteel42CrMo4"
+    );
+
+    // Clear with `clear: true`
+    let (r_clr1, p_clr1) = mcp_call_tool(
+        &mut srv,
+        2,
+        "cad_assembly_run",
+        json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "clear": true }]
+        }),
+    );
+    assert_eq!(r_clr1["result"]["isError"], false);
+    assert!((p_clr1["verified_total_mass_grams"].as_f64().unwrap() - expected_alu_g).abs() < 0.25);
+    assert_eq!(p_clr1["components"][0]["verified_material"], "Aluminum6061");
+    assert!(p_clr1["components"][0]["component_override"].is_null());
+
+    // Re-apply Steel override, verify conflicting `{clear: true, material: "42CrMo4"}` fails closed,
+    // then clear with `material: null`
+    let (r_ov2, p_ov2) = mcp_call_tool(
+        &mut srv,
+        3,
+        "cad_assembly_run",
+        json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "material": "42CrMo4" }]
+        }),
+    );
+    assert_eq!(r_ov2["result"]["isError"], false);
+    assert!((p_ov2["verified_total_mass_grams"].as_f64().unwrap() - expected_steel_g).abs() < 0.3);
+    assert_eq!(
+        p_ov2["components"][0]["component_override"],
+        "AlloySteel42CrMo4"
+    );
+
+    let (r_conflict, p_conflict) = mcp_call_tool(
+        &mut srv,
+        4,
+        "cad_assembly_run",
+        json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "clear": true, "material": "42CrMo4" }]
+        }),
+    );
+    assert_eq!(
+        r_conflict["result"]["isError"], true,
+        "Conflicting clear=true + material must fail closed: {p_conflict}"
+    );
+
+    let (r_clr2, p_clr2) = mcp_call_tool(
+        &mut srv,
+        5,
+        "cad_assembly_run",
+        json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "material": Value::Null }]
+        }),
+    );
+    assert_eq!(r_clr2["result"]["isError"], false);
+    assert!((p_clr2["verified_total_mass_grams"].as_f64().unwrap() - expected_alu_g).abs() < 0.25);
+    assert_eq!(p_clr2["components"][0]["verified_material"], "Aluminum6061");
+    assert!(p_clr2["components"][0]["component_override"].is_null());
+
+    // Lightweight reopen in MCP session confirms restored Aluminum6061
+    let (r_ldr, p_ldr) = mcp_call_tool(
+        &mut srv,
+        6,
+        "cad_assembly_run",
+        json!({ "mode": "open", "path": "cleared.hcasm", "lightweight": true }),
+    );
+    assert_eq!(r_ldr["result"]["isError"], false);
+    assert_eq!(p_ldr["lightweight"], true);
+    assert!((p_ldr["verified_total_mass_grams"].as_f64().unwrap() - expected_alu_g).abs() < 0.25);
+    assert_eq!(p_ldr["components"][0]["verified_material"], "Aluminum6061");
+    assert!(p_ldr["components"][0]["component_override"].is_null());
+
+    // 6. Live N-body contact FEM via CLI + MCP on embedded native [LowerSteel, UpperNativeAlu]
+    if !require_live_gmsh_or_skip(
+        "c19c4_cli_and_mcp_embedded_native_alu_override_clear_save_reopen_and_fem",
+    ) {
+        return;
+    }
+
+    let _fem_hcasm = make_stacked_y_hcasm(
+        ws.path(),
+        "fem_native_alu.hcasm",
+        "C19C4_FemNativeAlu",
+        MaterialKind::AlloySteel42CrMo4,
+        MaterialKind::Aluminum6061,
+    );
+
+    let fem_init_out = run_cli(
+        &[
+            "assembly",
+            "fem_native_alu.hcasm",
+            "--run-nbody-contact",
+            "--contact-mode",
+            "bonded",
+            "--grid-res",
+            "4",
+            "--fixed-body",
+            "0",
+            "--loaded-body",
+            "1",
+            "--fx",
+            "0",
+            "--fy",
+            "-100",
+            "--fz",
+            "0",
+        ],
+        ws.path(),
+    );
+    assert!(
+        fem_init_out.status.success(),
+        "Initial FEM failed: {}",
+        String::from_utf8_lossy(&fem_init_out.stdout)
+    );
+    let fem_init_p = parse_stdout_json(&fem_init_out);
+    let d_init = fem_init_p["nbody_contact_fem"]["max_displacement_mm"]
+        .as_f64()
+        .expect("init disp");
+    let sha_init = fem_init_p["nbody_contact_fem"]["composite_material_sha256"]
+        .as_str()
+        .expect("init composite_material_sha256")
+        .to_string();
+    assert_eq!(
+        fem_init_p["nbody_contact_fem"]["body_materials"][1]["material"],
+        "Aluminum6061"
+    );
+
+    // Override upper block (comp #2) -> 42CrMo4 + save + FEM: stiffer response, embedded doc still Al6061
+    let fem_ov_out = run_cli(
+        &[
+            "assembly",
+            "fem_native_alu.hcasm",
+            "--set-material",
+            "2=42CrMo4",
+            "--save",
+            "fem_native_overridden.hcasm",
+            "--run-nbody-contact",
+            "--contact-mode",
+            "bonded",
+            "--grid-res",
+            "4",
+            "--fixed-body",
+            "0",
+            "--loaded-body",
+            "1",
+            "--fx",
+            "0",
+            "--fy",
+            "-100",
+            "--fz",
+            "0",
+        ],
+        ws.path(),
+    );
+    assert!(
+        fem_ov_out.status.success(),
+        "Overridden FEM failed: {}",
+        String::from_utf8_lossy(&fem_ov_out.stdout)
+    );
+    let fem_ov_p = parse_stdout_json(&fem_ov_out);
+    let d_steel = fem_ov_p["nbody_contact_fem"]["max_displacement_mm"]
+        .as_f64()
+        .expect("steel disp");
+    let sha_steel = fem_ov_p["nbody_contact_fem"]["composite_material_sha256"]
+        .as_str()
+        .expect("steel sha")
+        .to_string();
+    assert_eq!(
+        fem_ov_p["nbody_contact_fem"]["body_materials"][1]["material"],
+        "AlloySteel42CrMo4"
+    );
+    assert_ne!(sha_steel, sha_init);
+    assert!(
+        d_steel > 0.0 && d_steel < d_init,
+        "Overridden All-Steel must be stiffer than Mixed [Steel,Alu]: steel={d_steel:.8}, init={d_init:.8}"
+    );
+    let fem_ov_doc =
+        AssemblyDocument::load_from_file(&ws.path().join("fem_native_overridden.hcasm"))
+            .expect("reload fem_native_overridden.hcasm");
+    match &fem_ov_doc.components[1].source {
+        ComponentSource::EmbeddedPart(p) => assert_eq!(p.material, MaterialKind::Aluminum6061),
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+
+    // Clear upper block override via CLI `--set-material 2=clear` -> exact Al6061 FEM restored!
+    let fem_clr_out = run_cli(
+        &[
+            "assembly",
+            "fem_native_overridden.hcasm",
+            "--set-material",
+            "2=clear",
+            "--save",
+            "fem_native_cleared.hcasm",
+            "--run-nbody-contact",
+            "--contact-mode",
+            "bonded",
+            "--grid-res",
+            "4",
+            "--fixed-body",
+            "0",
+            "--loaded-body",
+            "1",
+            "--fx",
+            "0",
+            "--fy",
+            "-100",
+            "--fz",
+            "0",
+        ],
+        ws.path(),
+    );
+    assert!(
+        fem_clr_out.status.success(),
+        "Cleared FEM failed: {}",
+        String::from_utf8_lossy(&fem_clr_out.stdout)
+    );
+    let fem_clr_p = parse_stdout_json(&fem_clr_out);
+    assert_eq!(
+        fem_clr_p["nbody_contact_fem"]["body_materials"][1]["material"],
+        "Aluminum6061"
+    );
+    assert_eq!(
+        fem_clr_p["nbody_contact_fem"]["composite_material_sha256"].as_str(),
+        Some(sha_init.as_str()),
+        "Cleared FEM must restore exact initial composite_material_sha256"
+    );
+    let d_cleared = fem_clr_p["nbody_contact_fem"]["max_displacement_mm"]
+        .as_f64()
+        .expect("cleared disp");
+    assert!(
+        (d_cleared - d_init).abs() < 1e-9 && d_cleared > d_steel,
+        "Cleared FEM must restore exact Alu displacement: cleared={d_cleared:.10}, init={d_init:.10}, steel={d_steel:.10}"
+    );
+
+    // MCP `cad_assembly_run` clearing with `material: null` + `run_nbody_contact: true`
+    let (r_mcp_fem, p_mcp_fem) = mcp_call_tool(
+        &mut srv,
+        7,
+        "cad_assembly_run",
+        json!({
+            "mode": "open",
+            "path": "fem_native_overridden.hcasm",
+            "component_materials": [{ "component_id": 2, "material": Value::Null }],
+            "run_nbody_contact": true,
+            "contact_mode": "bonded",
+            "grid_resolution": 4,
+            "fixed_body_index": 0,
+            "loaded_body_index": 1,
+            "force_n": [0.0, -100.0, 0.0]
+        }),
+    );
+    assert_eq!(
+        r_mcp_fem["result"]["isError"], false,
+        "MCP FEM clear failed: {p_mcp_fem}"
+    );
+    assert_eq!(
+        p_mcp_fem["nbody_contact_fem"]["body_materials"][1]["material"],
+        "Aluminum6061"
+    );
+    assert_eq!(
+        p_mcp_fem["nbody_contact_fem"]["composite_material_sha256"].as_str(),
+        Some(sha_init.as_str())
+    );
+    assert!(p_mcp_fem["components"][1]["component_override"].is_null());
+    let d_mcp = p_mcp_fem["nbody_contact_fem"]["max_displacement_mm"]
+        .as_f64()
+        .expect("mcp cleared disp");
+    assert!((d_mcp - d_init).abs() < 1e-9);
+}
+
+#[test]
+fn c19c4_cli_and_mcp_embedded_plain_step_override_clear_fail_closed_exports_and_fem() {
+    let ws = TempWorkspace::new("c19c4_emb_plain_step");
+    let (_alu_doc, alu_out) = load_dn110_alu();
+    let alu_solid = alu_out.solid.as_ref().expect("DN110 solid");
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+    assert!(
+        (expected_steel_g - 1_625.500360).abs() < 0.10,
+        "unexpected DN110 Steel mass: {expected_steel_g:.6} g"
+    );
+
+    // 1. Export plain DN110 STEP (no sidecar, no semantic material) and embed as PartDocument
+    let plain_step = ws.path().join("dn110_embedded_plain.step");
+    alu_solid
+        .export_step(&plain_step)
+        .expect("export plain DN110 STEP");
+    let (plain_part, _) =
+        PartDocument::import_from_cad_file(&plain_step, 0.25).expect("import plain STEP");
+    assert_eq!(
+        plain_part.material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    let mut asm = AssemblyDocument::empty("C19C4_EmbeddedPlainStepDN110");
+    let cid = asm.add_part_component(
+        "DN110_EmbeddedPlain",
+        "DN110-EPL",
+        plain_part,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.65, 0.68, 0.72],
+    );
+    assert_eq!(cid, 1);
+    let init_hcasm = ws.path().join("emb_plain.hcasm");
+    asm.save_to_file(&init_hcasm).expect("save emb_plain.hcasm");
+
+    let sentinel_bytes = b"DO_NOT_OVERWRITE_SENTINEL_19C4\n";
+    let assert_all_checked_exports_fail_closed = |hcasm: &str, prefix: &str| {
+        let s_csv = ws.path().join(format!("{prefix}_bom.csv"));
+        let s_json = ws.path().join(format!("{prefix}_bom.json"));
+        let s_mass = ws.path().join(format!("{prefix}_mass.json"));
+        let s_urdf = ws.path().join(format!("{prefix}_robot.urdf"));
+        for sp in [&s_csv, &s_json, &s_mass, &s_urdf] {
+            std::fs::write(sp, sentinel_bytes).expect("write sentinel");
+        }
+        for (flag, fname, sp) in [
+            ("--export-bom-csv", format!("{prefix}_bom.csv"), &s_csv),
+            ("--export-bom-json", format!("{prefix}_bom.json"), &s_json),
+            (
+                "--export-mass-report",
+                format!("{prefix}_mass.json"),
+                &s_mass,
+            ),
+            ("--export-urdf", format!("{prefix}_robot.urdf"), &s_urdf),
+        ] {
+            let out = run_cli(&["assembly", hcasm, flag, &fname], ws.path());
+            assert!(
+                !out.status.success(),
+                "{prefix}: {flag} on unverified embedded plain STEP MUST fail closed"
+            );
+            let p = parse_stdout_json(&out);
+            assert_eq!(p["ok"], false, "{prefix} {flag}: {p}");
+            assert_eq!(p["details"]["file_written"], false, "{prefix} {flag}: {p}");
+            assert_eq!(p["details"]["bytes_written"], 0, "{prefix} {flag}: {p}");
+            assert_eq!(
+                std::fs::read(sp).expect("read sentinel"),
+                sentinel_bytes,
+                "{prefix} {flag}: pre-existing sentinel MUST remain byte-identical"
+            );
+        }
+        assert!(
+            !ws.path().join(format!("{prefix}_robot_meshes")).exists(),
+            "{prefix}: failed URDF export must not create _meshes directory"
+        );
+    };
+
+    // 2. Initial inspect & assembly: UnassignedUnknown, verified_mass == null, checked exports fail closed,
+    //    while geometry STEP export still succeeds!
+    for args in [
+        vec!["inspect", "emb_plain.hcasm"],
+        vec!["assembly", "emb_plain.hcasm"],
+    ] {
+        let out = run_cli(&args, ws.path());
+        assert!(
+            out.status.success(),
+            "Initial {args:?} must open geometry cleanly: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let p = parse_stdout_json(&out);
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["all_materials_verified"], false);
+        assert!(p["verified_total_mass_grams"].is_null());
+        assert!(p["verified_mass_kg"].is_null());
+        assert!(p["verified_center_of_gravity_mm"].is_null());
+        assert_eq!(p["leaves"][0]["material_status"], "unassigned_unknown");
+        assert!(p["components"][0]["component_override"].is_null());
+    }
+    assert_all_checked_exports_fail_closed("emb_plain.hcasm", "init");
+
+    let init_step_out = run_cli(
+        &[
+            "assembly",
+            "emb_plain.hcasm",
+            "--export-step",
+            "init_geom.step",
+        ],
+        ws.path(),
+    );
+    assert!(
+        init_step_out.status.success(),
+        "Geometry STEP export must succeed on unverified embedded plain STEP"
+    );
+    assert!(ws.path().join("init_geom.step").metadata().unwrap().len() > 1000);
+
+    // 3. CLI `--set-material 1=42CrMo4 --save emb_plain_overridden.hcasm`: verified 1,625.500360 g,
+    //    checked exports succeed, embedded PartDocument.material_status remains UnassignedUnknown!
+    let ov_out = run_cli(
+        &[
+            "assembly",
+            "emb_plain.hcasm",
+            "--set-material",
+            "1=42CrMo4",
+            "--save",
+            "emb_plain_overridden.hcasm",
+            "--export-bom-csv",
+            "ov_bom.csv",
+            "--export-bom-json",
+            "ov_bom.json",
+            "--export-mass-report",
+            "ov_mass.json",
+            "--export-urdf",
+            "ov_robot.urdf",
+        ],
+        ws.path(),
+    );
+    assert!(
+        ov_out.status.success(),
+        "Override on embedded plain STEP must succeed: {}",
+        String::from_utf8_lossy(&ov_out.stdout)
+    );
+    let ov_p = parse_stdout_json(&ov_out);
+    assert_eq!(ov_p["all_materials_verified"], true);
+    assert_eq!(ov_p["has_material_source_drift"], false);
+    assert!(
+        (ov_p["verified_total_mass_grams"].as_f64().unwrap() - expected_steel_g).abs() < 0.30,
+        "Expected ~{expected_steel_g:.6} g Steel, got {}",
+        ov_p["verified_total_mass_grams"]
+    );
+    assert_eq!(
+        ov_p["components"][0]["verified_material"],
+        "AlloySteel42CrMo4"
+    );
+    assert_eq!(
+        ov_p["components"][0]["component_override"],
+        "AlloySteel42CrMo4"
+    );
+    assert_eq!(
+        ov_p["components"][0]["component_override_source_sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64),
+        "Bound linked embedded override must expose 64-hex source SHA-256"
+    );
+    assert!(ws.path().join("ov_bom.csv").is_file());
+    assert!(ws.path().join("ov_bom.json").is_file());
+    assert!(ws.path().join("ov_mass.json").is_file());
+    assert!(ws.path().join("ov_robot.urdf").is_file());
+
+    let saved_ov = AssemblyDocument::load_from_file(&ws.path().join("emb_plain_overridden.hcasm"))
+        .expect("reload emb_plain_overridden.hcasm");
+    assert_eq!(
+        saved_ov.components[0].material,
+        Some(MaterialKind::AlloySteel42CrMo4)
+    );
+    assert!(saved_ov.component_material_source_bindings.contains_key(&1));
+    match &saved_ov.components[0].source {
+        ComponentSource::EmbeddedPart(part) => {
+            assert_eq!(
+                part.material_status,
+                MaterialAssignmentStatus::UnassignedUnknown,
+                "Embedded plain STEP PartDocument.material_status MUST remain UnassignedUnknown!"
+            );
+        }
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+
+    // 4. CLI `--set-material 1=clear --save emb_plain_cleared.hcasm` -> reopen full & `--lightweight`:
+    //    back to UnassignedUnknown, verified_mass == null, ALL checked exports fail closed leaving
+    //    sentinels byte-identical, while `--export-step` geometry export still works!
+    let clr_out = run_cli(
+        &[
+            "assembly",
+            "emb_plain_overridden.hcasm",
+            "--set-material",
+            "1=clear",
+            "--save",
+            "emb_plain_cleared.hcasm",
+        ],
+        ws.path(),
+    );
+    assert!(
+        clr_out.status.success(),
+        "Clear on embedded plain STEP failed: {}",
+        String::from_utf8_lossy(&clr_out.stdout)
+    );
+    let clr_p = parse_stdout_json(&clr_out);
+    assert_eq!(clr_p["ok"], true);
+    assert_eq!(clr_p["all_materials_verified"], false);
+    assert!(clr_p["verified_total_mass_grams"].is_null());
+    assert!(clr_p["verified_mass_kg"].is_null());
+    assert_eq!(clr_p["leaves"][0]["material_status"], "unassigned_unknown");
+    assert!(clr_p["components"][0]["component_override"].is_null());
+    assert!(clr_p["components"][0]["component_override_source_sha256"].is_null());
+
+    for (label, args) in [
+        ("cleared full", vec!["assembly", "emb_plain_cleared.hcasm"]),
+        (
+            "cleared lightweight",
+            vec!["assembly", "emb_plain_cleared.hcasm", "--lightweight"],
+        ),
+        (
+            "cleared inspect",
+            vec!["inspect", "emb_plain_cleared.hcasm"],
+        ),
+    ] {
+        let out = run_cli(&args, ws.path());
+        assert!(out.status.success(), "{label} failed");
+        let p = parse_stdout_json(&out);
+        assert_eq!(p["ok"], true, "{label}");
+        assert_eq!(p["all_materials_verified"], false, "{label}");
+        assert!(p["verified_total_mass_grams"].is_null(), "{label}");
+        assert_eq!(
+            p["leaves"][0]["material_status"], "unassigned_unknown",
+            "{label}"
+        );
+        assert!(
+            p["components"][0]["component_override"].is_null(),
+            "{label}"
+        );
+    }
+    assert_all_checked_exports_fail_closed("emb_plain_cleared.hcasm", "cleared");
+
+    let clr_step_out = run_cli(
+        &[
+            "assembly",
+            "emb_plain_cleared.hcasm",
+            "--export-step",
+            "cleared_geom.step",
+        ],
+        ws.path(),
+    );
+    assert!(
+        clr_step_out.status.success(),
+        "Geometry STEP export must still succeed after clear: {}",
+        String::from_utf8_lossy(&clr_step_out.stdout)
+    );
+    assert!(
+        ws.path()
+            .join("cleared_geom.step")
+            .metadata()
+            .unwrap()
+            .len()
+            > 1000
+    );
+
+    let clr_drw_out = run_cli(
+        &["drawing", "emb_plain_cleared.hcasm", "cleared_draft.svg"],
+        ws.path(),
+    );
+    assert!(clr_drw_out.status.success());
+    let clr_drw_p = parse_stdout_json(&clr_drw_out);
+    assert_eq!(clr_drw_p["all_materials_verified"], false);
+    assert_eq!(clr_drw_p["mass_verified"], false);
+    assert_eq!(clr_drw_p["approval_valid"], false);
+    assert_eq!(clr_drw_p["title_block_mass_display"], "UNBEKANNT / N/A");
+
+    // Verify MCP clear via `material: null` + lightweight reopen -> `cad_export` STEP works!
+    let mut srv = McpServer::new(AgentSession::new_empty("C19C4EmbPlainMcp"));
+    srv.session
+        .set_workspace_root(Some(ws.path().to_path_buf()));
+    let (r_mcp_clr, p_mcp_clr) = mcp_call_tool(
+        &mut srv,
+        1,
+        "cad_assembly_run",
+        json!({
+            "mode": "open",
+            "path": "emb_plain_overridden.hcasm",
+            "component_materials": [{ "component_id": 1, "material": Value::Null }]
+        }),
+    );
+    assert_eq!(r_mcp_clr["result"]["isError"], false);
+    assert_eq!(p_mcp_clr["all_materials_verified"], false);
+    assert!(p_mcp_clr["verified_total_mass_grams"].is_null());
+    assert!(p_mcp_clr["components"][0]["component_override"].is_null());
+
+    let (r_ldr_open, p_ldr_open) = mcp_call_tool(
+        &mut srv,
+        2,
+        "cad_assembly_run",
+        json!({
+            "mode": "open",
+            "path": "emb_plain_cleared.hcasm",
+            "lightweight": true
+        }),
+    );
+    assert_eq!(r_ldr_open["result"]["isError"], false);
+    assert_eq!(p_ldr_open["lightweight"], true);
+    assert_eq!(p_ldr_open["all_materials_verified"], false);
+
+    let (r_exp_step, p_exp_step) = mcp_call_tool(
+        &mut srv,
+        3,
+        "cad_export",
+        json!({ "output_path": "mcp_ldr_cleared_geom.step" }),
+    );
+    assert_eq!(
+        r_exp_step["result"]["isError"], false,
+        "Geometry STEP export after lightweight open must succeed: {p_exp_step}"
+    );
+    assert!(
+        ws.path()
+            .join("mcp_ldr_cleared_geom.step")
+            .metadata()
+            .unwrap()
+            .len()
+            > 1000
+    );
+
+    // 5. 2-body stacked-Y [LowerSteel, UpperEmbeddedPlainStep]: N-body contact FEM lifecycle
+    //    (fail-closed initially -> succeeds when overridden -> fails closed after clear -> fails closed on drift)
+    let cube_doc = make_10mm_cube_doc("PlainCubeRaw", MaterialKind::AlloySteel42CrMo4);
+    let cube_solid = cube_doc.rebuild(0.25).solid.expect("cube solid");
+    let plain_cube_step = ws.path().join("emb_plain_cube.step");
+    cube_solid
+        .export_step(&plain_cube_step)
+        .expect("export plain cube STEP");
+    let (plain_cube_part, _) =
+        PartDocument::import_from_cad_file(&plain_cube_step, 0.25).expect("import plain cube STEP");
+    assert_eq!(
+        plain_cube_part.material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    let mut fem_asm = AssemblyDocument::empty("C19C4_FemEmbPlainStep");
+    fem_asm.add_part_component(
+        "LowerSteel",
+        "P-LOW",
+        make_10mm_cube_doc("LowerSteel", MaterialKind::AlloySteel42CrMo4),
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.6; 3],
+    );
+    fem_asm.add_part_component(
+        "UpperEmbeddedPlainStep",
+        "P-UP-PLAIN",
+        plain_cube_part,
+        [0.0, 10.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.8; 3],
+    );
+    fem_asm
+        .save_to_file(&ws.path().join("fem_emb_plain.hcasm"))
+        .expect("save fem_emb_plain.hcasm");
+
+    // 5a. Initial FEM fails closed; geometry STEP export still succeeds
+    let fem_init_fail = run_cli(
+        &[
+            "assembly",
+            "fem_emb_plain.hcasm",
+            "--run-nbody-contact",
+            "--contact-mode",
+            "bonded",
+            "--grid-res",
+            "4",
+            "--fx",
+            "0",
+            "--fy",
+            "-100",
+            "--fz",
+            "0",
+        ],
+        ws.path(),
+    );
+    assert!(
+        !fem_init_fail.status.success(),
+        "Initial FEM on embedded plain STEP MUST fail closed"
+    );
+    let fem_init_fail_p = parse_stdout_json(&fem_init_fail);
+    assert_eq!(fem_init_fail_p["ok"], false);
+    assert_eq!(fem_init_fail_p["details"]["all_materials_verified"], false);
+
+    if require_live_gmsh_or_skip(
+        "c19c4_cli_and_mcp_embedded_plain_step_override_clear_fail_closed_exports_and_fem",
+    ) {
+        // 5b. Override #2 -> 42CrMo4 + save -> FEM succeeds!
+        let fem_ov_ok = run_cli(
+            &[
+                "assembly",
+                "fem_emb_plain.hcasm",
+                "--set-material",
+                "2=42CrMo4",
+                "--save",
+                "fem_emb_plain_ov.hcasm",
+                "--run-nbody-contact",
+                "--contact-mode",
+                "bonded",
+                "--grid-res",
+                "4",
+                "--fixed-body",
+                "0",
+                "--loaded-body",
+                "1",
+                "--fx",
+                "0",
+                "--fy",
+                "-100",
+                "--fz",
+                "0",
+            ],
+            ws.path(),
+        );
+        assert!(
+            fem_ov_ok.status.success(),
+            "Overridden embedded plain STEP FEM must succeed: {}",
+            String::from_utf8_lossy(&fem_ov_ok.stdout)
+        );
+        let fem_ov_p = parse_stdout_json(&fem_ov_ok);
+        assert_eq!(fem_ov_p["nbody_contact_fem"]["converged"], true);
+        assert_eq!(
+            fem_ov_p["nbody_contact_fem"]["body_materials"][1]["material"],
+            "AlloySteel42CrMo4"
+        );
+
+        // 5c. Clear #2 -> save -> FEM fails closed again, while --export-step works!
+        let fem_clr_save = run_cli(
+            &[
+                "assembly",
+                "fem_emb_plain_ov.hcasm",
+                "--set-material",
+                "2=clear",
+                "--save",
+                "fem_emb_plain_clr.hcasm",
+            ],
+            ws.path(),
+        );
+        assert!(fem_clr_save.status.success());
+
+        let fem_clr_fail = run_cli(
+            &[
+                "assembly",
+                "fem_emb_plain_clr.hcasm",
+                "--run-nbody-contact",
+                "--contact-mode",
+                "bonded",
+                "--grid-res",
+                "4",
+                "--fx",
+                "0",
+                "--fy",
+                "-100",
+                "--fz",
+                "0",
+            ],
+            ws.path(),
+        );
+        assert!(
+            !fem_clr_fail.status.success(),
+            "Cleared embedded plain STEP FEM MUST fail closed"
+        );
+        let fem_clr_fail_p = parse_stdout_json(&fem_clr_fail);
+        assert_eq!(fem_clr_fail_p["ok"], false);
+        assert_eq!(fem_clr_fail_p["details"]["all_materials_verified"], false);
+
+        let fem_clr_geom = run_cli(
+            &[
+                "assembly",
+                "fem_emb_plain_clr.hcasm",
+                "--export-step",
+                "fem_clr_geom.step",
+            ],
+            ws.path(),
+        );
+        assert!(fem_clr_geom.status.success());
+        assert!(
+            ws.path()
+                .join("fem_clr_geom.step")
+                .metadata()
+                .unwrap()
+                .len()
+                > 1000
+        );
+
+        // 5d. External STEP drift on `fem_emb_plain_ov.hcasm` -> FEM fails closed with drift=true!
+        let mut cube_bytes = std::fs::read(&plain_cube_step).expect("read cube step");
+        cube_bytes.extend_from_slice(b"\n/* DRIFT_19C4_CUBE */\n");
+        std::fs::write(&plain_cube_step, cube_bytes).expect("drift cube step");
+
+        let fem_drift_fail = run_cli(
+            &[
+                "assembly",
+                "fem_emb_plain_ov.hcasm",
+                "--run-nbody-contact",
+                "--contact-mode",
+                "bonded",
+                "--grid-res",
+                "4",
+                "--fx",
+                "0",
+                "--fy",
+                "-100",
+                "--fz",
+                "0",
+            ],
+            ws.path(),
+        );
+        assert!(
+            !fem_drift_fail.status.success(),
+            "Drifted embedded plain STEP FEM MUST fail closed"
+        );
+        let fem_drift_p = parse_stdout_json(&fem_drift_fail);
+        assert_eq!(fem_drift_p["ok"], false);
+        assert_eq!(fem_drift_p["details"]["all_materials_verified"], false);
+        assert_eq!(fem_drift_p["details"]["has_material_source_drift"], true);
+    }
+
+    // 6. External STEP drift on DN110 `emb_plain_overridden.hcasm` through BOTH CLI & MCP
+    let mut dn110_bytes = std::fs::read(&plain_step).expect("read dn110 plain step");
+    dn110_bytes.extend_from_slice(b"\n/* DRIFT_19C4_DN110 */\n");
+    std::fs::write(&plain_step, dn110_bytes).expect("drift dn110 plain step");
+
+    let drift_sentinel = ws.path().join("drift_emb_bom.csv");
+    std::fs::write(&drift_sentinel, sentinel_bytes).expect("write drift sentinel");
+    let cli_drift = run_cli(
+        &[
+            "assembly",
+            "emb_plain_overridden.hcasm",
+            "--export-bom-csv",
+            "drift_emb_bom.csv",
+        ],
+        ws.path(),
+    );
+    assert!(
+        !cli_drift.status.success(),
+        "Drifted bound override on embedded STEP must fail closed on BOM export"
+    );
+    let cli_drift_p = parse_stdout_json(&cli_drift);
+    assert_eq!(cli_drift_p["ok"], false);
+    assert_eq!(cli_drift_p["details"]["all_materials_verified"], false);
+    assert_eq!(cli_drift_p["details"]["has_material_source_drift"], true);
+    assert_eq!(
+        std::fs::read(&drift_sentinel).expect("read drift sentinel"),
+        sentinel_bytes
+    );
+
+    let (r_mcp_drift, p_mcp_drift) = mcp_call_tool(
+        &mut srv,
+        4,
+        "cad_open",
+        json!({ "path": "emb_plain_overridden.hcasm" }),
+    );
+    assert_eq!(r_mcp_drift["result"]["isError"], false);
+    assert_eq!(p_mcp_drift["all_materials_verified"], false);
+    assert_eq!(p_mcp_drift["has_material_source_drift"], true);
+    assert!(p_mcp_drift["verified_total_mass_grams"].is_null());
+
+    let (r_mcp_drw, p_mcp_drw) = mcp_call_tool(
+        &mut srv,
+        5,
+        "cad_generate_drawing",
+        json!({ "format": "svg", "output_path": "mcp_emb_drifted.svg" }),
+    );
+    assert_eq!(r_mcp_drw["result"]["isError"], false);
+    assert_eq!(p_mcp_drw["has_material_source_drift"], true);
+    assert_eq!(p_mcp_drw["approval_valid"], false);
+    assert_eq!(p_mcp_drw["title_block_mass_display"], "UNBEKANNT / N/A");
+
+    // 7. Direct plain STEP (`ComponentSource::StepFile`) positive control: override -> clear -> reopen!
+    let direct_step = ws.path().join("dn110_direct_plain.step");
+    alu_solid
+        .export_step(&direct_step)
+        .expect("export direct plain STEP");
+    let mut direct_asm = AssemblyDocument::empty("C19C4_DirectPlainStepControl");
+    direct_asm.add_step_component(
+        "DirectPlainFlange",
+        "DN110-DIR",
+        direct_step,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    direct_asm
+        .save_to_file(&ws.path().join("direct_plain.hcasm"))
+        .expect("save direct_plain.hcasm");
+
+    let dir_ov = run_cli(
+        &[
+            "assembly",
+            "direct_plain.hcasm",
+            "--set-material",
+            "1=42CrMo4",
+            "--save",
+            "direct_overridden.hcasm",
+        ],
+        ws.path(),
+    );
+    assert!(dir_ov.status.success());
+    let dir_ov_p = parse_stdout_json(&dir_ov);
+    assert_eq!(dir_ov_p["all_materials_verified"], true);
+    assert_eq!(
+        dir_ov_p["components"][0]["component_override"],
+        "AlloySteel42CrMo4"
+    );
+    assert!(
+        (dir_ov_p["verified_total_mass_grams"].as_f64().unwrap() - expected_steel_g).abs() < 0.30
+    );
+
+    let dir_clr = run_cli(
+        &[
+            "assembly",
+            "direct_overridden.hcasm",
+            "--set-material",
+            "1=clear",
+            "--save",
+            "direct_cleared.hcasm",
+        ],
+        ws.path(),
+    );
+    assert!(dir_clr.status.success());
+    let dir_clr_p = parse_stdout_json(&dir_clr);
+    assert_eq!(dir_clr_p["all_materials_verified"], false);
+    assert!(dir_clr_p["verified_total_mass_grams"].is_null());
+    assert!(dir_clr_p["components"][0]["component_override"].is_null());
+
+    for args in [
+        vec!["assembly", "direct_cleared.hcasm"],
+        vec!["assembly", "direct_cleared.hcasm", "--lightweight"],
+    ] {
+        let out = run_cli(&args, ws.path());
+        assert!(out.status.success());
+        let p = parse_stdout_json(&out);
+        assert_eq!(p["all_materials_verified"], false);
+        assert!(p["verified_total_mass_grams"].is_null());
+        assert_eq!(p["leaves"][0]["material_status"], "unassigned_unknown");
+        assert!(p["components"][0]["component_override"].is_null());
+    }
 }

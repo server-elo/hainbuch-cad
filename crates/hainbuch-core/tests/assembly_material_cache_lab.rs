@@ -1,4 +1,6 @@
-use hainbuch_core::assembly::{assembly_solid_cache_stats, bom_to_csv, AssemblyDocument};
+use hainbuch_core::assembly::{
+    assembly_solid_cache_stats, bom_to_csv, AssemblyDocument, ComponentSource, PartInternPool,
+};
 use hainbuch_core::drawing::{
     export_drawing_dxf, export_drawing_pdf, generate_assembly_drawing, sha256_hex,
     DrawingApprovalChecklist,
@@ -1258,6 +1260,978 @@ fn p1b_content_bound_step_cache_same_size_same_mtime_concurrent_swap_and_warm_hi
     assert!(
         checked_ok >= 4,
         "expected >= 4 consistent concurrent builds, got {checked_ok}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c19c4_case_a_embedded_native_dn110_override_clear_and_drawing_invalidation() {
+    let dir = temp_lab_dir("c19c4_case_a");
+    let ldr_cache = dir.join("ldr_cache");
+    let (alu_doc, alu_out) = load_dn110_alu();
+    let expected_alu_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+    assert!(
+        (expected_alu_g - 559.089296).abs() < 0.05,
+        "expected Alu DN110 mass ~559.089296 g, got {expected_alu_g:.6}"
+    );
+    assert!(
+        (expected_steel_g - 1_625.500360).abs() < 0.10,
+        "expected Steel DN110 mass ~1625.500360 g, got {expected_steel_g:.6}"
+    );
+
+    let mut asm = AssemblyDocument::empty("C19C4_CaseA_EmbeddedNativeDN110");
+    let cid = asm.add_part_component(
+        "DN110_NativeAlu",
+        "DN110-AL",
+        alu_doc,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.72, 0.76, 0.81],
+    );
+
+    // 1. Initial state: Aluminum6061 (559.089296 g), ExplicitUserAssigned
+    let out_init = asm.solve_and_build(0.35);
+    assert!(out_init.all_materials_verified);
+    let init_mass = out_init
+        .verified_total_mass_grams
+        .expect("initial verified Alu mass");
+    assert!(
+        (init_mass - expected_alu_g).abs() < 0.2,
+        "initial Alu mass mismatch: got {init_mass:.6} g, expected {expected_alu_g:.6} g"
+    );
+    assert_eq!(
+        out_init.component_parts[0].verified_material,
+        Some(MaterialKind::Aluminum6061)
+    );
+    assert_eq!(
+        out_init.component_parts[0].material_status,
+        MaterialAssignmentStatus::ExplicitUserAssigned
+    );
+    let drw_init = generate_assembly_drawing(&asm.name, &out_init, None).expect("init asm drw");
+    let id_init = drw_init
+        .source_identity
+        .as_ref()
+        .expect("init drawing identity")
+        .combined_identity_sha256
+        .clone();
+
+    // 2. Explicit component override -> 42CrMo4 (1,625.500360 g) + valid Steel drawing approval
+    let bound_opt = asm
+        .assign_component_material_explicit(cid, MaterialKind::AlloySteel42CrMo4)
+        .expect("assign explicit Steel override on embedded native DN110");
+    assert!(
+        bound_opt.is_none(),
+        "pure native embedded part has no external linked CAD source SHA"
+    );
+
+    let out_steel = asm.solve_and_build(0.35);
+    assert!(out_steel.all_materials_verified);
+    let steel_mass = out_steel
+        .verified_total_mass_grams
+        .expect("overridden Steel verified mass");
+    assert!(
+        (steel_mass - expected_steel_g).abs() < 0.3,
+        "overridden Steel mass mismatch: got {steel_mass:.6} g, expected {expected_steel_g:.6} g"
+    );
+    assert_eq!(
+        out_steel.component_parts[0].verified_material,
+        Some(MaterialKind::AlloySteel42CrMo4)
+    );
+    let drw_steel_draft =
+        generate_assembly_drawing(&asm.name, &out_steel, None).expect("steel draft asm drw");
+    let steel_identity = drw_steel_draft
+        .source_identity
+        .as_ref()
+        .expect("steel drawing identity");
+    assert_ne!(
+        steel_identity.combined_identity_sha256, id_init,
+        "assembly drawing identity MUST change when material override is applied"
+    );
+
+    let checklist = DrawingApprovalChecklist {
+        dimensions_verified: true,
+        tolerances_verified: true,
+        material_verified: true,
+    };
+    let mut steel_signed_cfg = drw_steel_draft.config.clone();
+    steel_signed_cfg
+        .approve_for_manufacturing_with_identity(
+            "M. Pruefer",
+            "2026-12-30",
+            "Synthetic Steel override signoff",
+            checklist,
+            steel_identity,
+        )
+        .expect("Steel override assembly drawing approval must succeed");
+    let drw_steel_signed =
+        generate_assembly_drawing(&asm.name, &out_steel, Some(&steel_signed_cfg))
+            .expect("signed steel asm drw");
+    assert!(
+        drw_steel_signed.approval_valid,
+        "Steel override drawing approval must be valid while Steel override is active"
+    );
+
+    // 3. Clear component override -> MUST revert to Aluminum6061 (559.089296 g),
+    //    preserve untouched embedded part.material == Aluminum6061, and invalidate Steel approval!
+    assert!(asm.clear_component_material_override(cid));
+
+    let embedded_part_mat = match &asm.components[0].source {
+        ComponentSource::EmbeddedPart(p) => p.material,
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    };
+    let out_cleared = asm.solve_and_build(0.35);
+    let ldr_cold_cleared = asm.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let ldr_hot_cleared = asm.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let mf_cleared = asm.build_lightweight(0.35);
+    let drw_after_clear =
+        generate_assembly_drawing(&asm.name, &out_cleared, Some(&steel_signed_cfg))
+            .expect("post-clear asm drw");
+
+    let cleared_mass = out_cleared.verified_total_mass_grams.unwrap_or(-1.0);
+    assert!(
+        (cleared_mass - expected_alu_g).abs() < 0.2
+            && embedded_part_mat == MaterialKind::Aluminum6061
+            && !drw_after_clear.approval_valid,
+        "Case A clear_component_material_override FAILED: cleared_mass={cleared_mass:.6} g (expected {expected_alu_g:.6} g), verified_material={:?}, embedded_part.material={embedded_part_mat:?} (expected Aluminum6061), steel_drawing_approval_valid={} (expected false)",
+        out_cleared.component_parts[0].verified_material,
+        drw_after_clear.approval_valid
+    );
+    assert_eq!(
+        out_cleared.component_parts[0].verified_material,
+        Some(MaterialKind::Aluminum6061)
+    );
+    assert_eq!(
+        out_cleared.component_parts[0].material_status,
+        MaterialAssignmentStatus::ExplicitUserAssigned
+    );
+    assert!(out_cleared.verified_center_of_gravity_mm.is_some());
+    assert!(drw_after_clear.approval_invalidation_reason.is_some());
+    assert_ne!(
+        drw_after_clear
+            .source_identity
+            .as_ref()
+            .expect("post-clear identity")
+            .combined_identity_sha256,
+        steel_identity.combined_identity_sha256,
+        "drawing identity MUST change back on clear"
+    );
+
+    // LDR cold/hot & Manifest MUST all match restored Alu mass
+    for (label, out) in [
+        ("ldr_cold", &ldr_cold_cleared),
+        ("ldr_hot", &ldr_hot_cleared),
+    ] {
+        assert!(out.all_materials_verified, "[{label}] must verify Alu");
+        assert!(
+            (out.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2,
+            "[{label}] mass mismatch after clear: {:?}",
+            out.verified_total_mass_grams
+        );
+        assert_eq!(
+            out.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+    }
+    assert!(mf_cleared.all_materials_verified);
+    assert!((mf_cleared.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+    assert_eq!(
+        mf_cleared.instances[0].verified_material,
+        Some(MaterialKind::Aluminum6061)
+    );
+
+    // Checked mass exports succeed with Aluminum6061 after clear!
+    let bom_csv = dir.join("case_a_cleared_bom.csv");
+    let bom_json = dir.join("case_a_cleared_bom.json");
+    let urdf_path = dir.join("case_a_cleared.urdf");
+    assert!(out_cleared.export_bom_csv_checked(&bom_csv).is_ok());
+    assert!(out_cleared.export_bom_json_checked(&bom_json).is_ok());
+    assert!(out_cleared.export_urdf(&asm, &urdf_path).is_ok());
+    let csv_txt = std::fs::read_to_string(&bom_csv).expect("read case A csv");
+    assert!(
+        csv_txt.contains("Aluminum") || csv_txt.contains("6061") || csv_txt.contains("559.1"),
+        "Case A cleared BOM CSV must reflect Aluminum6061 (559.1 g): {csv_txt}"
+    );
+    assert!(
+        !csv_txt.contains("42CrMo4") && !csv_txt.contains("1625.5"),
+        "Case A cleared BOM CSV must not retain Steel: {csv_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c19c4_case_b_embedded_plain_step_override_clear_and_fail_closed_exports() {
+    let dir = temp_lab_dir("c19c4_case_b");
+    let ldr_cache = dir.join("ldr_cache");
+    let (_alu_doc, alu_out) = load_dn110_alu();
+    let alu_solid = alu_out.solid.as_ref().expect("DN110 solid");
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+    assert!(
+        (expected_steel_g - 1_625.500360).abs() < 0.10,
+        "expected Steel DN110 mass ~1625.500360 g, got {expected_steel_g:.6}"
+    );
+
+    // Export plain DN110 STEP (no semantic material, no sidecar)
+    let plain_step = dir.join("dn110_plain_embedded.step");
+    alu_solid
+        .export_step(&plain_step)
+        .expect("export plain DN110 STEP");
+    let (plain_part_doc, _) =
+        PartDocument::import_from_cad_file(&plain_step, 0.25).expect("import plain STEP part");
+    assert_eq!(
+        plain_part_doc.material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    let mut asm = AssemblyDocument::empty("C19C4_CaseB_EmbeddedPlainSTEP");
+    let cid = asm.add_part_component(
+        "DN110_EmbeddedPlain",
+        "DN110-EPL",
+        plain_part_doc,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.65, 0.68, 0.72],
+    );
+
+    // 1. Initial state: UnassignedUnknown, verified_mass == None
+    let out_init = asm.solve_and_build(0.35);
+    assert!(!out_init.all_materials_verified);
+    assert_eq!(out_init.verified_total_mass_grams, None);
+    assert_eq!(out_init.verified_center_of_gravity_mm, None);
+    assert_eq!(
+        out_init.component_parts[0].material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+    assert!(
+        !out_init.has_blocking_errors(),
+        "geometry must remain editable when material is UnassignedUnknown"
+    );
+
+    // 2. Explicit component override -> 42CrMo4 (1,625.500360 g), bound SHA-256 present, valid Steel approval
+    let bound_sha = asm
+        .assign_component_material_explicit(cid, MaterialKind::AlloySteel42CrMo4)
+        .expect("assign explicit Steel override on embedded plain STEP")
+        .expect("linked embedded STEP override must return bound SHA-256");
+    assert_eq!(bound_sha.len(), 64);
+    assert_eq!(
+        asm.component_material_source_bindings
+            .get(&cid)
+            .map(String::as_str),
+        Some(bound_sha.as_str())
+    );
+
+    let out_steel = asm.solve_and_build(0.35);
+    assert!(out_steel.all_materials_verified);
+    let steel_mass = out_steel
+        .verified_total_mass_grams
+        .expect("overridden Steel mass");
+    assert!(
+        (steel_mass - expected_steel_g).abs() < 0.3,
+        "overridden Steel mass mismatch: got {steel_mass:.6} g, expected {expected_steel_g:.6} g"
+    );
+    assert_eq!(
+        out_steel.component_parts[0].verified_material,
+        Some(MaterialKind::AlloySteel42CrMo4)
+    );
+    assert_eq!(
+        out_steel.component_parts[0].material_status,
+        MaterialAssignmentStatus::ExplicitUserAssigned
+    );
+
+    let drw_steel_draft =
+        generate_assembly_drawing(&asm.name, &out_steel, None).expect("steel draft asm drw");
+    let steel_identity = drw_steel_draft
+        .source_identity
+        .as_ref()
+        .expect("steel drawing identity");
+    let checklist = DrawingApprovalChecklist {
+        dimensions_verified: true,
+        tolerances_verified: true,
+        material_verified: true,
+    };
+    let mut steel_signed_cfg = drw_steel_draft.config.clone();
+    steel_signed_cfg
+        .approve_for_manufacturing_with_identity(
+            "M. Pruefer",
+            "2026-12-30",
+            "Synthetic Steel override signoff on embedded plain STEP",
+            checklist,
+            steel_identity,
+        )
+        .expect("Steel override drawing approval must succeed");
+    let drw_steel_signed =
+        generate_assembly_drawing(&asm.name, &out_steel, Some(&steel_signed_cfg))
+            .expect("signed steel asm drw");
+    assert!(drw_steel_signed.approval_valid);
+
+    // 3. Clear component override -> MUST revert to UnassignedUnknown, verified_mass == None,
+    //    all_materials_verified == false, embedded part.material_status == UnassignedUnknown,
+    //    drawing approval_valid == false, drawing shows "UNBEKANNT / N/A", checked exports fail-closed,
+    //    and geometry remains editable!
+    assert!(asm.clear_component_material_override(cid));
+    assert!(!asm.component_material_source_bindings.contains_key(&cid));
+
+    let embedded_part_status = match &asm.components[0].source {
+        ComponentSource::EmbeddedPart(p) => p.material_status,
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    };
+    let out_cleared = asm.solve_and_build(0.35);
+    let ldr_cold_cleared = asm.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let ldr_hot_cleared = asm.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let mf_cleared = asm.build_lightweight(0.35);
+    let drw_after_clear =
+        generate_assembly_drawing(&asm.name, &out_cleared, Some(&steel_signed_cfg))
+            .expect("post-clear asm drw");
+
+    assert!(
+        !out_cleared.all_materials_verified
+            && out_cleared.verified_total_mass_grams.is_none()
+            && out_cleared.component_parts[0].material_status
+                == MaterialAssignmentStatus::UnassignedUnknown
+            && embedded_part_status == MaterialAssignmentStatus::UnassignedUnknown
+            && !drw_after_clear.approval_valid,
+        "Case B clear_component_material_override FAILED: all_materials_verified={}, verified_total_mass_grams={:?} (expected None), leaf_status={:?} (expected UnassignedUnknown), embedded_part.material_status={embedded_part_status:?} (expected UnassignedUnknown), steel_drawing_approval_valid={} (expected false)",
+        out_cleared.all_materials_verified,
+        out_cleared.verified_total_mass_grams,
+        out_cleared.component_parts[0].material_status,
+        drw_after_clear.approval_valid
+    );
+    assert_eq!(out_cleared.verified_center_of_gravity_mm, None);
+    assert_eq!(out_cleared.total_mass_grams, 0.0);
+    assert!(!out_cleared.has_blocking_errors());
+    assert!(out_cleared.compound_solid.is_some());
+    assert!(drw_after_clear.approval_invalidation_reason.is_some());
+    assert!(!drw_after_clear.mass_verified);
+    assert_eq!(
+        drw_after_clear.material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    // SVG / PDF / DXF MUST show "UNBEKANNT / N/A" and NEVER "1625.5 g"
+    let pdf_after = String::from_utf8_lossy(&export_drawing_pdf(&drw_after_clear)).into_owned();
+    let dxf_after = export_drawing_dxf(&drw_after_clear);
+    for (fmt, text) in [
+        ("SVG", drw_after_clear.svg.as_str()),
+        ("PDF", pdf_after.as_str()),
+        ("DXF", dxf_after.as_str()),
+    ] {
+        assert!(
+            text.contains("UNBEKANNT / N/A"),
+            "[{fmt}] Case B post-clear drawing must show 'UNBEKANNT / N/A'"
+        );
+        assert!(
+            !text.contains("1625.5 g") && !text.contains("1626 g"),
+            "[{fmt}] Case B post-clear drawing must NEVER retain Steel '1625.5 g'"
+        );
+    }
+
+    // LDR cold/hot & Manifest MUST all fail closed after clear
+    for (label, out) in [
+        ("ldr_cold", &ldr_cold_cleared),
+        ("ldr_hot", &ldr_hot_cleared),
+    ] {
+        assert!(!out.all_materials_verified, "[{label}] must fail closed");
+        assert_eq!(out.verified_total_mass_grams, None);
+        assert_eq!(out.verified_center_of_gravity_mm, None);
+        assert_eq!(
+            out.components[0].material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+    }
+    assert!(!mf_cleared.all_materials_verified);
+    assert_eq!(mf_cleared.verified_total_mass_grams, None);
+    assert_eq!(
+        mf_cleared.instances[0].material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
+    );
+
+    // Checked mass exports MUST fail closed leaving pre-existing sentinel byte-identical,
+    // while geometry-only STEP/STL exports remain usable!
+    let sentinel = b"C19C4_CASE_B_SENTINEL_UNTOUCHED";
+    let bom_csv = dir.join("case_b_sentinel.csv");
+    let bom_json = dir.join("case_b_sentinel.json");
+    let urdf_path = dir.join("case_b_sentinel.urdf");
+    std::fs::write(&bom_csv, sentinel).expect("write csv sentinel");
+    std::fs::write(&bom_json, sentinel).expect("write json sentinel");
+    std::fs::write(&urdf_path, sentinel).expect("write urdf sentinel");
+
+    assert!(out_cleared.export_bom_csv_checked(&bom_csv).is_err());
+    assert!(out_cleared.export_bom_json_checked(&bom_json).is_err());
+    assert!(out_cleared.export_urdf(&asm, &urdf_path).is_err());
+    assert_eq!(std::fs::read(&bom_csv).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&bom_json).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&urdf_path).unwrap(), sentinel);
+
+    let geom_step = dir.join("case_b_geom_only.step");
+    let geom_stl = dir.join("case_b_geom_only.stl");
+    out_cleared
+        .export_assembly_step(&geom_step, &asm.name)
+        .expect("geometry-only STEP export must remain usable");
+    out_cleared
+        .compound_solid
+        .as_ref()
+        .expect("compound solid")
+        .export_stl(&geom_stl, 0.35)
+        .expect("geometry-only STL export must remain usable");
+    assert!(std::fs::metadata(&geom_step).unwrap().len() > 500);
+    assert!(std::fs::metadata(&geom_stl).unwrap().len() > 500);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c19c4_case_a_and_b_all_three_modes_hcasm_roundtrip_subassembly_reparent_and_compact_snapshot() {
+    let dir = temp_lab_dir("c19c4_downstream_matrix");
+    let ldr_cache = dir.join("ldr_cache");
+    let (alu_doc, alu_out) = load_dn110_alu();
+    let alu_solid = alu_out.solid.as_ref().expect("DN110 solid");
+    let expected_alu_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+
+    let plain_step = dir.join("matrix_dn110_plain.step");
+    alu_solid.export_step(&plain_step).expect("export plain");
+
+    // -------------------------------------------------------------------------
+    // 1. Case A: Full, LDR (cold & hot), Manifest BEFORE / DURING / AFTER clear
+    //    + `.hcasm` save/reload roundtrip (saved while overridden AND saved after clear)
+    //    + CompactAssemblySnapshot Undo/Redo with PartInternPool sharing!
+    // -------------------------------------------------------------------------
+    let mut asm_a = AssemblyDocument::empty("MatrixCaseA");
+    let cid_a = asm_a.add_part_component(
+        "DN110_Alu",
+        "DN110-AL",
+        alu_doc.clone(),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    let mut pool_a = PartInternPool::new();
+    let snap_a_before = asm_a.to_compact_snapshot(&mut pool_a);
+
+    // Before override across all 3 modes
+    let a_full_0 = asm_a.solve_and_build(0.35);
+    let a_ldr_cold_0 = asm_a.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let a_ldr_hot_0 = asm_a.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let a_mf_0 = asm_a.build_lightweight(0.35);
+    for (lbl, out) in [
+        ("A_full_0", &a_full_0),
+        ("A_ldr_cold_0", &a_ldr_cold_0),
+        ("A_ldr_hot_0", &a_ldr_hot_0),
+    ] {
+        assert!(out.all_materials_verified, "[{lbl}] must verify Alu");
+        assert!((out.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+        assert_eq!(
+            out.components[0].verified_material,
+            Some(MaterialKind::Aluminum6061)
+        );
+    }
+    assert!(a_mf_0.all_materials_verified);
+    assert!((a_mf_0.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+
+    // During Steel override across all 3 modes
+    assert!(asm_a
+        .assign_component_material_explicit(cid_a, MaterialKind::AlloySteel42CrMo4)
+        .expect("override Case A")
+        .is_none());
+    let snap_a_during = asm_a.to_compact_snapshot(&mut pool_a);
+    let a_full_1 = asm_a.solve_and_build(0.35);
+    let a_ldr_cold_1 = asm_a.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let a_ldr_hot_1 = asm_a.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let a_mf_1 = asm_a.build_lightweight(0.35);
+    for (lbl, out) in [
+        ("A_full_1", &a_full_1),
+        ("A_ldr_cold_1", &a_ldr_cold_1),
+        ("A_ldr_hot_1", &a_ldr_hot_1),
+    ] {
+        assert!(out.all_materials_verified, "[{lbl}] must verify Steel");
+        assert!((out.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+        assert_eq!(
+            out.components[0].verified_material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+    }
+    assert!(a_mf_1.all_materials_verified);
+    assert!((a_mf_1.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+
+    // Save `.hcasm` while override is active, reload, verify Steel & untouched embedded Alu, then clear!
+    let hcasm_a_ov = dir.join("case_a_overridden.hcasm");
+    asm_a.save_to_file(&hcasm_a_ov).expect("save Case A hcasm");
+    let mut reloaded_a =
+        AssemblyDocument::load_from_file(&hcasm_a_ov).expect("reload Case A hcasm");
+    assert_eq!(
+        reloaded_a.components[0].material,
+        Some(MaterialKind::AlloySteel42CrMo4)
+    );
+    match &reloaded_a.components[0].source {
+        ComponentSource::EmbeddedPart(p) => assert_eq!(
+            p.material,
+            MaterialKind::Aluminum6061,
+            "reloaded Case A embedded PartDocument must retain untouched Aluminum6061"
+        ),
+        other => panic!("expected EmbeddedPart, got {other:?}"),
+    }
+    let rel_a_ov = reloaded_a.solve_and_build(0.35);
+    assert!((rel_a_ov.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+    assert!(reloaded_a.clear_component_material_override(cid_a));
+    let rel_a_clr_full = reloaded_a.solve_and_build(0.35);
+    let rel_a_clr_ldr = reloaded_a.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let rel_a_clr_mf = reloaded_a.build_lightweight(0.35);
+    assert!((rel_a_clr_full.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+    assert!((rel_a_clr_ldr.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+    assert!((rel_a_clr_mf.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+
+    // Save cleared `.hcasm` and reload -> must stay reverted Alu
+    let hcasm_a_clr = dir.join("case_a_cleared.hcasm");
+    reloaded_a
+        .save_to_file(&hcasm_a_clr)
+        .expect("save Case A cleared hcasm");
+    let reloaded_a_clr =
+        AssemblyDocument::load_from_file(&hcasm_a_clr).expect("reload Case A cleared hcasm");
+    assert_eq!(reloaded_a_clr.components[0].material, None);
+    let rel_a_clr2 = reloaded_a_clr.solve_and_build(0.35);
+    assert!((rel_a_clr2.verified_total_mass_grams.unwrap() - expected_alu_g).abs() < 0.2);
+
+    // Clear original asm_a and verify CompactAssemblySnapshot structural sharing (`live_count == 1`)!
+    assert!(asm_a.clear_component_material_override(cid_a));
+    let snap_a_after = asm_a.to_compact_snapshot(&mut pool_a);
+    assert_eq!(
+        pool_a.live_count(),
+        1,
+        "PartInternPool must share 1 untouched Arc<PartDocument> across Before/During/After snapshots!"
+    );
+    assert!(
+        (snap_a_before
+            .to_document()
+            .solve_and_build(0.35)
+            .verified_total_mass_grams
+            .unwrap()
+            - expected_alu_g)
+            .abs()
+            < 0.2
+    );
+    assert!(
+        (snap_a_during
+            .to_document()
+            .solve_and_build(0.35)
+            .verified_total_mass_grams
+            .unwrap()
+            - expected_steel_g)
+            .abs()
+            < 0.3
+    );
+    assert!(
+        (snap_a_after
+            .to_document()
+            .solve_and_build(0.35)
+            .verified_total_mass_grams
+            .unwrap()
+            - expected_alu_g)
+            .abs()
+            < 0.2
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Case B (BOTH `import_from_cad_file` AND manual `FeatureKind::ImportedStep`
+    //    leaving `UnassignedUnknown`): All 3 modes BEFORE / DURING / AFTER clear
+    //    + `.hcasm` save/reload roundtrip + CompactAssemblySnapshot!
+    // -------------------------------------------------------------------------
+    let (plain_imported_doc, _) =
+        PartDocument::import_from_cad_file(&plain_step, 0.25).expect("import plain STEP");
+    let mut manual_plain_doc = PartDocument::empty("ManualPlainStep");
+    manual_plain_doc.material_status = MaterialAssignmentStatus::UnassignedUnknown;
+    manual_plain_doc.push_feature(
+        "ManualImportStep",
+        FeatureKind::ImportedStep {
+            path: plain_step.clone(),
+        },
+    );
+
+    for (variant, part_doc) in [
+        ("imported_plain", plain_imported_doc),
+        ("manual_imported_step", manual_plain_doc),
+    ] {
+        let mut asm_b = AssemblyDocument::empty(format!("MatrixCaseB_{variant}"));
+        let cid_b = asm_b.add_part_component(
+            "EmbPlain", "EPL-1", part_doc, [0.0; 3], [0.0; 3], true, [0.6; 3],
+        );
+        let mut pool_b = PartInternPool::new();
+        let snap_b_before = asm_b.to_compact_snapshot(&mut pool_b);
+
+        // Before override: UnassignedUnknown across all 3 modes
+        let b_full_0 = asm_b.solve_and_build(0.35);
+        let b_ldr_cold_0 = asm_b.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let b_ldr_hot_0 = asm_b.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let b_mf_0 = asm_b.build_lightweight(0.35);
+        assert!(!b_full_0.all_materials_verified && b_full_0.verified_total_mass_grams.is_none());
+        assert!(
+            !b_ldr_cold_0.all_materials_verified
+                && b_ldr_cold_0.verified_total_mass_grams.is_none()
+        );
+        assert!(
+            !b_ldr_hot_0.all_materials_verified && b_ldr_hot_0.verified_total_mass_grams.is_none()
+        );
+        assert!(!b_mf_0.all_materials_verified && b_mf_0.verified_total_mass_grams.is_none());
+
+        // During bound Steel override: verified 1,625.500360 g across all 3 modes
+        let bound_sha = asm_b
+            .assign_component_material_explicit(cid_b, MaterialKind::AlloySteel42CrMo4)
+            .expect("override Case B")
+            .expect("linked embedded STEP returns bound SHA-256");
+        assert_eq!(bound_sha.len(), 64);
+        let snap_b_during = asm_b.to_compact_snapshot(&mut pool_b);
+
+        let b_full_1 = asm_b.solve_and_build(0.35);
+        let b_ldr_cold_1 = asm_b.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let b_ldr_hot_1 = asm_b.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let b_mf_1 = asm_b.build_lightweight(0.35);
+        for (lbl, out) in [
+            ("B_full_1", &b_full_1),
+            ("B_ldr_cold_1", &b_ldr_cold_1),
+            ("B_ldr_hot_1", &b_ldr_hot_1),
+        ] {
+            assert!(out.all_materials_verified, "[{variant}/{lbl}] must verify");
+            assert!((out.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+        }
+        assert!(b_mf_1.all_materials_verified);
+        assert!((b_mf_1.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+
+        // Save `.hcasm` while overridden -> reload -> verify bindings preserved & embedded part untouched -> clear!
+        let hcasm_b_ov = dir.join(format!("case_b_{variant}_overridden.hcasm"));
+        asm_b.save_to_file(&hcasm_b_ov).expect("save Case B hcasm");
+        let mut rel_b = AssemblyDocument::load_from_file(&hcasm_b_ov).expect("reload Case B hcasm");
+        assert_eq!(
+            rel_b.components[0].material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+        assert_eq!(
+            rel_b
+                .component_material_source_bindings
+                .get(&cid_b)
+                .map(String::as_str),
+            Some(bound_sha.as_str())
+        );
+        match &rel_b.components[0].source {
+            ComponentSource::EmbeddedPart(p) => assert_eq!(
+                p.material_status,
+                MaterialAssignmentStatus::UnassignedUnknown,
+                "[{variant}] reloaded embedded PartDocument must stay UnassignedUnknown"
+            ),
+            other => panic!("expected EmbeddedPart, got {other:?}"),
+        }
+        let rel_b_ov = rel_b.solve_and_build(0.35);
+        assert!(rel_b_ov.all_materials_verified);
+        assert!((rel_b_ov.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+
+        // Clear on reloaded `.hcasm` -> reverts to UnassignedUnknown across all 3 modes!
+        assert!(rel_b.clear_component_material_override(cid_b));
+        assert!(!rel_b
+            .component_material_source_bindings
+            .contains_key(&cid_b));
+        let rel_b_clr_full = rel_b.solve_and_build(0.35);
+        let rel_b_clr_ldr = rel_b.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let rel_b_clr_mf = rel_b.build_lightweight(0.35);
+        assert!(
+            !rel_b_clr_full.all_materials_verified
+                && rel_b_clr_full.verified_total_mass_grams.is_none()
+        );
+        assert!(
+            !rel_b_clr_ldr.all_materials_verified
+                && rel_b_clr_ldr.verified_total_mass_grams.is_none()
+        );
+        assert!(
+            !rel_b_clr_mf.all_materials_verified
+                && rel_b_clr_mf.verified_total_mass_grams.is_none()
+        );
+
+        // CompactAssemblySnapshot check: 1 shared untouched Arc<PartDocument>, exact roundtrip!
+        assert!(asm_b.clear_component_material_override(cid_b));
+        let snap_b_after = asm_b.to_compact_snapshot(&mut pool_b);
+        assert_eq!(pool_b.live_count(), 1);
+        assert!(
+            !snap_b_before
+                .to_document()
+                .solve_and_build(0.35)
+                .all_materials_verified
+        );
+        let during_doc = snap_b_during.to_document();
+        assert!(during_doc
+            .component_material_source_bindings
+            .contains_key(&cid_b));
+        assert!(during_doc.solve_and_build(0.35).all_materials_verified);
+        assert!(
+            !snap_b_after
+                .to_document()
+                .solve_and_build(0.35)
+                .all_materials_verified
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Nested rigid & flexible SubAssembly + reparent_component_into/out_of_subassembly
+    // -------------------------------------------------------------------------
+    let (plain_for_reparent, _) =
+        PartDocument::import_from_cad_file(&plain_step, 0.25).expect("import plain for reparent");
+    let mut top = AssemblyDocument::empty("ReparentAndNestedSub");
+    let sub_empty = AssemblyDocument::empty("TargetSub");
+    let sub_id = top.add_flexible_subassembly_component(
+        "FlexSub", "SUB-F", sub_empty, [0.0; 3], [0.0; 3], true, [0.6; 3],
+    );
+    let top_plain_cid = top.add_part_component(
+        "MovablePlainEmb",
+        "MV-PL",
+        plain_for_reparent,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    let top_sha = top
+        .assign_component_material_explicit(top_plain_cid, MaterialKind::AlloySteel42CrMo4)
+        .expect("bind override before reparent")
+        .expect("bound SHA");
+    assert!(top.solve_and_build(0.35).all_materials_verified);
+
+    // Reparent INTO flexible subassembly -> binding & override move cleanly; embedded part untouched!
+    let child_cid = top
+        .reparent_component_into_subassembly(top_plain_cid, sub_id)
+        .expect("reparent into subassembly");
+    assert!(
+        !top.component_material_source_bindings
+            .contains_key(&top_plain_cid),
+        "old top-level binding must be removed on reparent"
+    );
+    for flexible_flag in [true, false] {
+        assert!(top.set_component_flexible(sub_id, flexible_flag));
+        let out_full = top.solve_and_build(0.35);
+        let out_ldr = top.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let out_mf = top.build_lightweight(0.35);
+        assert!(
+            out_full.all_materials_verified,
+            "nested SubAssembly (flexible={flexible_flag}) must keep bound Steel override"
+        );
+        assert!((out_full.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+        assert!(out_ldr.all_materials_verified);
+        assert!((out_ldr.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+        assert!(out_mf.all_materials_verified);
+        assert!((out_mf.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+    }
+
+    // Reparent OUT OF subassembly -> binding moves back to root; clearing reverts to UnassignedUnknown!
+    let restored_top_cid = top
+        .reparent_component_out_of_subassembly(sub_id, child_cid)
+        .expect("reparent out of subassembly");
+    assert_eq!(
+        top.component_material_source_bindings
+            .get(&restored_top_cid)
+            .map(String::as_str),
+        Some(top_sha.as_str())
+    );
+    assert!(top.solve_and_build(0.35).all_materials_verified);
+    assert!(top.clear_component_material_override(restored_top_cid));
+    let out_after_rep_clr = top.solve_and_build(0.35);
+    assert!(!out_after_rep_clr.all_materials_verified);
+    assert_eq!(out_after_rep_clr.verified_total_mass_grams, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c19c4_linked_embedded_unbound_override_hardening_source_drift_and_legacy_mutated_hcasm() {
+    let dir = temp_lab_dir("c19c4_hardening_drift_legacy");
+    let ldr_cache = dir.join("ldr_cache");
+    let (alu_doc, alu_out) = load_dn110_alu();
+    let alu_solid = alu_out.solid.as_ref().expect("DN110 solid");
+    let expected_steel_g =
+        (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+
+    let plain_step = dir.join("harden_plain.step");
+    alu_solid.export_step(&plain_step).expect("export plain");
+    let sem_step = dir.join("harden_sem_alu.step");
+    export_step_with_semantic_material(&alu_doc, alu_solid, &sem_step).expect("export sem");
+
+    // 1. Line 1299 hardening: raw UNBOUND `comp.material = Some(Steel)` (with NO entry in
+    //    `component_material_source_bindings`) on a linked embedded STEP MUST fail closed
+    //    for BOTH plain unassigned embedded STEP AND semantic-verified embedded STEP!
+    for (tag, step_path) in [
+        ("plain_linked_emb", &plain_step),
+        ("sem_linked_emb", &sem_step),
+    ] {
+        let (emb_doc, _) =
+            PartDocument::import_from_cad_file(step_path, 0.25).expect("import linked embedded");
+        let mut asm_unbound = AssemblyDocument::empty(format!("UnboundEmb_{tag}"));
+        asm_unbound.add_part_component(
+            "LinkedEmb",
+            "LE-1",
+            emb_doc,
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        // Directly forge component-level override WITHOUT cryptographic SHA-256 binding
+        asm_unbound.components[0].material = Some(MaterialKind::AlloySteel42CrMo4);
+        assert!(asm_unbound.component_material_source_bindings.is_empty());
+
+        let out_full = asm_unbound.solve_and_build(0.35);
+        let out_ldr = asm_unbound.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+        let out_mf = asm_unbound.build_lightweight(0.35);
+        for (mode, out) in [("full", &out_full), ("ldr", &out_ldr)] {
+            assert!(
+                !out.all_materials_verified,
+                "[{tag}/{mode}] unbound override on linked embedded part MUST fail closed"
+            );
+            assert_eq!(out.verified_total_mass_grams, None);
+            assert!(
+                out.has_any_material_source_drift(),
+                "[{tag}/{mode}] unbound override must flag source_drift_detected"
+            );
+            assert_eq!(
+                out.components[0].material_status,
+                MaterialAssignmentStatus::UnassignedUnknown
+            );
+        }
+        assert!(out_full.component_parts[0].source_drift_detected);
+        assert!(out_full.verified_per_leaf_materials().is_err());
+        assert!(!out_mf.all_materials_verified);
+        assert_eq!(out_mf.verified_total_mass_grams, None);
+        assert!(out_mf.instances[0].source_drift_detected);
+    }
+
+    // 2. Source-SHA Binding & Drift Rejection on Embedded Plain STEP Override:
+    //    assign explicit Steel -> verified -> modify external STEP bytes on disk -> invalidated fail-closed!
+    let drift_step = dir.join("emb_drift_plain.step");
+    alu_solid
+        .export_step(&drift_step)
+        .expect("export drift plain step");
+    let (drift_emb_doc, _) =
+        PartDocument::import_from_cad_file(&drift_step, 0.25).expect("import drift plain");
+    let mut asm_drift = AssemblyDocument::empty("EmbPlainDrift");
+    let drift_cid = asm_drift.add_part_component(
+        "EmbPlainDrift",
+        "EPD-1",
+        drift_emb_doc,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.6; 3],
+    );
+    let drift_bound_sha = asm_drift
+        .assign_component_material_explicit(drift_cid, MaterialKind::AlloySteel42CrMo4)
+        .expect("bind Steel override")
+        .expect("bound SHA");
+    assert_eq!(drift_bound_sha.len(), 64);
+
+    let ok_full = asm_drift.solve_and_build(0.35);
+    assert!(ok_full.all_materials_verified);
+    assert!((ok_full.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+
+    // Mutate external STEP file bytes on disk (overwrite with sample flange STEP)
+    let (_, flange_out) = build_sample_flange_steel();
+    flange_out
+        .solid
+        .as_ref()
+        .expect("flange solid")
+        .export_step(&drift_step)
+        .expect("overwrite drift_step bytes");
+
+    let drifted_full = asm_drift.solve_and_build(0.35);
+    let drifted_ldr = asm_drift.solve_and_build_lightweight(0.35, Some(&ldr_cache));
+    let drifted_mf = asm_drift.build_lightweight(0.35);
+    for (mode, out) in [("full", &drifted_full), ("ldr", &drifted_ldr)] {
+        assert!(
+            !out.all_materials_verified,
+            "[{mode}] modified external STEP bytes must invalidate embedded override fail-closed"
+        );
+        assert!(out.has_any_material_source_drift());
+        assert_eq!(out.verified_total_mass_grams, None);
+        assert_eq!(
+            out.components[0].material_status,
+            MaterialAssignmentStatus::UnassignedUnknown
+        );
+    }
+    assert!(drifted_full.component_parts[0].source_drift_detected);
+    assert!(drifted_full.verified_per_leaf_materials().is_err());
+    assert!(!drifted_mf.all_materials_verified);
+    assert!(drifted_mf.instances[0].source_drift_detected);
+    assert_eq!(drifted_mf.verified_total_mass_grams, None);
+
+    // 3. Already-Mutated Legacy Pre-19C4 `.hcasm` Honesty Test:
+    //    If an old pre-19C4 `.hcasm` was ALREADY persisted with a destructively mutated embedded
+    //    `part.material = AlloySteel42CrMo4, ExplicitUserAssigned` and `component.material = None`,
+    //    reopening & calling `clear_component_material_override` MUST NOT invent or fabricate a
+    //    fake historical material provenance — it honestly reports what is recorded in the file!
+    let mut legacy_mutated_part = alu_doc;
+    legacy_mutated_part.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+    let mut asm_legacy_mut = AssemblyDocument::empty("LegacyPre19C4MutatedHcasm");
+    let leg_cid = asm_legacy_mut.add_part_component(
+        "Pre19C4MutatedDN110",
+        "LEG-MUT",
+        legacy_mutated_part,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    assert_eq!(asm_legacy_mut.components[0].material, None);
+    assert!(asm_legacy_mut.component_material_source_bindings.is_empty());
+
+    let legacy_hcasm_path = dir.join("pre19c4_already_mutated.hcasm");
+    asm_legacy_mut
+        .save_to_file(&legacy_hcasm_path)
+        .expect("save legacy mutated hcasm");
+    let mut reopened_legacy =
+        AssemblyDocument::load_from_file(&legacy_hcasm_path).expect("reload legacy mutated hcasm");
+    assert!(reopened_legacy.clear_component_material_override(leg_cid));
+    let out_legacy_honest = reopened_legacy.solve_and_build(0.35);
+    assert!(out_legacy_honest.all_materials_verified);
+    assert_eq!(
+        out_legacy_honest.component_parts[0].verified_material,
+        Some(MaterialKind::AlloySteel42CrMo4),
+        "must honestly report persisted embedded Steel without fabricating fake historical Alu"
+    );
+    assert_eq!(
+        out_legacy_honest.component_parts[0].material_status,
+        MaterialAssignmentStatus::ExplicitUserAssigned
+    );
+    assert!((out_legacy_honest.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+
+    // 4. Direct Plain STEP Positive Control (override -> clear reverts cleanly to UnassignedUnknown)
+    let mut asm_direct_ctrl = AssemblyDocument::empty("DirectPlainStepControl");
+    let direct_cid = asm_direct_ctrl.add_step_component(
+        "DirectPlainDN110",
+        "DIR-PL",
+        plain_step,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    assert!(!asm_direct_ctrl.solve_and_build(0.35).all_materials_verified);
+    let direct_sha = asm_direct_ctrl
+        .assign_component_material_explicit(direct_cid, MaterialKind::AlloySteel42CrMo4)
+        .expect("bind direct plain STEP")
+        .expect("direct plain STEP returns bound SHA");
+    assert_eq!(direct_sha.len(), 64);
+    let direct_ov = asm_direct_ctrl.solve_and_build(0.35);
+    assert!(direct_ov.all_materials_verified);
+    assert!((direct_ov.verified_total_mass_grams.unwrap() - expected_steel_g).abs() < 0.3);
+    assert!(asm_direct_ctrl.clear_component_material_override(direct_cid));
+    let direct_clr = asm_direct_ctrl.solve_and_build(0.35);
+    assert!(!direct_clr.all_materials_verified);
+    assert_eq!(direct_clr.verified_total_mass_grams, None);
+    assert_eq!(
+        direct_clr.component_parts[0].material_status,
+        MaterialAssignmentStatus::UnassignedUnknown
     );
 
     let _ = std::fs::remove_dir_all(&dir);
