@@ -906,6 +906,11 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
             mass_grams: 10.0,
             volume_mm3: 800.0,
             interferes: false,
+            leaf_id: format!("root/comp_{}#0", i + 1),
+            material_status: hainbuch_core::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+            verified_material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+            verified_mass_grams: Some(10.0),
+            source_drift_detected: false,
             geometry_key: 0xDEAD_BEEF,
             local_mesh: Some(Arc::clone(&lm)),
             leaf_instances: vec![AssemblyLeafRenderData {
@@ -945,6 +950,10 @@ fn assembly_bvh_occluded_distractor_multi_component_ray_and_invalidation_matrix(
         diagnostics: Vec::new(),
         missing_components: Vec::new(),
         material_warnings: Vec::new(),
+        all_materials_verified: true,
+        unverified_material_components: Vec::new(),
+        verified_total_mass_grams: Some(1000.0),
+        verified_center_of_gravity_mm: Some([1250.0, 5.0, 0.0]),
         elapsed_ms: 0.0,
     };
     let mut dup_bvh = AssemblyBvh::new();
@@ -1247,6 +1256,12 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
                     mass_grams: 50.0,
                     volume_mm3: 6400.0,
                     interferes: false,
+                    leaf_id: format!("root/comp_{id}#0"),
+                    material_status:
+                        hainbuch_core::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+                    verified_material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+                    verified_mass_grams: Some(50.0),
+                    source_drift_detected: false,
                     geometry_key: g_key,
                     local_mesh: Some(Arc::clone(lm)),
                     leaf_instances: vec![AssemblyLeafRenderData {
@@ -1289,6 +1304,10 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
         diagnostics: Vec::new(),
         missing_components: Vec::new(),
         material_warnings: Vec::new(),
+        all_materials_verified: true,
+        unverified_material_components: Vec::new(),
+        verified_total_mass_grams: Some(100_000.0),
+        verified_center_of_gravity_mm: Some([760.0, 360.0, 360.0]),
         elapsed_ms: 0.0,
     };
 
@@ -1388,6 +1407,10 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
         diagnostics: Vec::new(),
         missing_components: Vec::new(),
         material_warnings: Vec::new(),
+        all_materials_verified: true,
+        unverified_material_components: Vec::new(),
+        verified_total_mass_grams: Some(out_ldr.total_mass_grams),
+        verified_center_of_gravity_mm: Some(out_ldr.center_of_gravity_mm),
         elapsed_ms: 0.0,
     };
     for c in out_moved.components.iter_mut().take(50) {
@@ -1446,6 +1469,10 @@ fn assembly_bvh_2000_rendered_instances_benchmark_baseline_vs_candidate() {
         diagnostics: Vec::new(),
         missing_components: Vec::new(),
         material_warnings: Vec::new(),
+        all_materials_verified: true,
+        unverified_material_components: Vec::new(),
+        verified_total_mass_grams: Some(out_ldr.total_mass_grams),
+        verified_center_of_gravity_mm: Some(out_ldr.center_of_gravity_mm),
         elapsed_ms: 0.0,
     };
     ensure_component_world_meshes(&mut out_world);
@@ -2059,6 +2086,11 @@ fn assembly_bvh_v19_12_immutable_snapshot_and_private_version_invariants() {
             mass_grams: 10.0,
             volume_mm3: 336.0,
             interferes: false,
+            leaf_id: format!("root/comp_{id}#0"),
+            material_status: hainbuch_core::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+            verified_material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+            verified_mass_grams: Some(10.0),
+            source_drift_detected: false,
             geometry_key: gkey,
             local_mesh: Some(Arc::clone(lm)),
             leaf_instances: vec![AssemblyLeafRenderData {
@@ -2100,6 +2132,10 @@ fn assembly_bvh_v19_12_immutable_snapshot_and_private_version_invariants() {
             diagnostics: Vec::new(),
             missing_components: Vec::new(),
             material_warnings: Vec::new(),
+            all_materials_verified: true,
+            unverified_material_components: Vec::new(),
+            verified_total_mass_grams: Some(670.0),
+            verified_center_of_gravity_mm: Some([0.0, 10.0, 0.0]),
             elapsed_ms: 1.0,
         }
     };

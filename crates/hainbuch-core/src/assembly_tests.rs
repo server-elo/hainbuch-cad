@@ -990,7 +990,7 @@ fn wave1_assembly_gimbal_lock_wrap_rad_suppressed_mates_and_step_cache_key() {
     let b10 = hainbuch_kernel::BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
     b10.export_step(&tmp_step2).unwrap();
     let mut mat_asm = AssemblyDocument::empty("StepMatAsm");
-    mat_asm.add_step_component(
+    let cfrp_id = mat_asm.add_step_component(
         "CfrpBlock",
         "CF-1",
         tmp_step2.clone(),
@@ -999,7 +999,9 @@ fn wave1_assembly_gimbal_lock_wrap_rad_suppressed_mates_and_step_cache_key() {
         true,
         [0.2; 3],
     );
-    mat_asm.components[0].material = Some(MaterialKind::CarbonFiberCFRP);
+    mat_asm
+        .assign_component_material_explicit(cfrp_id, MaterialKind::CarbonFiberCFRP)
+        .expect("bind explicit CFRP override to live STEP SHA-256");
     let mat_out = mat_asm.solve_and_build(0.4);
     let _ = std::fs::remove_file(&tmp_step2);
     // 1 cm3 * 1.58 g/cm3 = 1.58 g (NOT 7.85 g steel!)
@@ -5504,4 +5506,55 @@ fn assembly_v19_12_left_nullspace_block_rank_vs_leave_one_out_audit() {
     assert_eq!(r10.base_mismatches, 1);
     assert_eq!(r10.cand_mismatches, 0);
     assert_eq!(r10.cand_gains[2], 1);
+}
+
+#[test]
+fn streaming_sha256_matches_nist_fips_180_4_and_content_bound_step_key_invalidates_same_size_mtime()
+{
+    // NIST FIPS 180-4 empty, short, and multi-block vectors
+    let h_empty = StreamingSha256::new().finalize_hex();
+    assert_eq!(
+        h_empty,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let mut h_abc = StreamingSha256::new();
+    h_abc.update(b"a");
+    h_abc.update(b"bc");
+    assert_eq!(
+        h_abc.finalize_hex(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let multi = vec![b'z'; 131_077];
+    let mut h_multi = StreamingSha256::new();
+    for chunk in multi.chunks(997) {
+        h_multi.update(chunk);
+    }
+    assert_eq!(h_multi.finalize_hex(), crate::drawing::sha256_hex(&multi));
+
+    // Content-bound step_file_cache_key MUST change on same-size + same-mtime replacement!
+    let p = std::env::temp_dir().join(format!(
+        "hainbuch_streaming_sha_key_{}.step",
+        std::process::id()
+    ));
+    let buf_a = vec![b'A'; 4096];
+    let buf_b = vec![b'B'; 4096];
+    std::fs::write(&p, &buf_a).unwrap();
+    let orig_mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+    let k1 = step_file_cache_key(&p).expect("key 1");
+    let k1_again = step_file_cache_key(&p).expect("key 1 unchanged");
+    assert_eq!(k1, k1_again);
+
+    std::fs::write(&p, &buf_b).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    let k2 = step_file_cache_key(&p).expect("key 2");
+    let _ = std::fs::remove_file(&p);
+    assert_ne!(
+        k1, k2,
+        "content-bound step_file_cache_key must invalidate when bytes change with identical len & mtime"
+    );
 }

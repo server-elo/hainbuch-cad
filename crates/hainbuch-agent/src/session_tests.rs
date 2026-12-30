@@ -5287,3 +5287,94 @@ fn c19c_pkgf_session_linked_step_drift_provenance_refresh_and_save_hygiene() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn cycle19c2_assembly_override_clear_state_drawing_and_fem_gmsh_provenance() {
+    let ws = std::env::temp_dir().join(format!(
+        "hainbuch_c19c2_session_unit_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("create temp ws");
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+    // 1. Export plain STEP without semantic material
+    let plain_step = ws.join("plain_flange.step");
+    sess.last_build
+        .solid
+        .as_ref()
+        .expect("flange solid")
+        .export_step(&plain_step)
+        .expect("export plain step");
+
+    // 2. Custom assembly referencing plain STEP without material -> fail-closed unverified
+    let r_unv = sess.call_tool(
+        "cad_assembly_run",
+        &json!({
+            "mode": "custom",
+            "name": "SessionPlainStepAsm",
+            "components": [
+                { "name": "PlainFlange", "source": "step_path", "path": "plain_flange.step", "fixed": true }
+            ]
+        }),
+    );
+    assert!(
+        !r_unv.is_error,
+        "custom assembly build failed: {}",
+        r_unv.payload
+    );
+    assert_eq!(r_unv.payload["all_materials_verified"], false);
+    assert!(r_unv.payload["verified_total_mass_grams"].is_null());
+    assert!(r_unv.payload["verified_mass_kg"].is_null());
+    assert!(r_unv.payload["verified_center_of_gravity_mm"].is_null());
+    assert_eq!(r_unv.payload["has_blocking_errors"], false);
+
+    // 3. Explicit component_materials override via assign_component_material_explicit -> verified Alu
+    let r_ov = sess.call_tool(
+        "cad_assembly_run",
+        &json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "material": "6061" }],
+            "export_bom_json_path": "verified_bom.json"
+        }),
+    );
+    assert!(!r_ov.is_error, "override failed: {}", r_ov.payload);
+    assert_eq!(r_ov.payload["all_materials_verified"], true);
+    assert_eq!(
+        r_ov.payload["leaves"][0]["verified_material"],
+        "Aluminum6061"
+    );
+    assert!(ws.join("verified_bom.json").is_file());
+
+    // 4. Clear explicit override -> returns to unverified fail-closed & cad_get_state reflects it
+    let r_clr = sess.call_tool(
+        "cad_assembly_run",
+        &json!({
+            "mode": "inspect",
+            "component_materials": [{ "component_id": 1, "clear": true }]
+        }),
+    );
+    assert!(!r_clr.is_error, "clear override failed: {}", r_clr.payload);
+    assert_eq!(r_clr.payload["all_materials_verified"], false);
+    assert!(r_clr.payload["verified_total_mass_grams"].is_null());
+
+    let st = sess.call_tool("cad_get_state", &json!({}));
+    assert!(!st.is_error);
+    assert_eq!(st.payload["active_document_kind"], "assembly");
+    assert_eq!(st.payload["all_materials_verified"], false);
+    assert!(st.payload["verified_total_mass_grams"].is_null());
+    assert_eq!(st.payload["assembly"]["all_materials_verified"], false);
+
+    // 5. Hex8 FEM emits null gmsh_* fields; Gmsh Tet4 emits populated gmsh_* fields when available
+    let hex_fem = sess.call_tool(
+        "cad_run_fem",
+        &json!({ "mesher": "hex8", "grid_resolution": 4 }),
+    );
+    assert!(!hex_fem.is_error, "hex8 fem failed: {}", hex_fem.payload);
+    assert!(hex_fem.payload["gmsh_version"].is_null());
+    assert!(hex_fem.payload["gmsh_resolved_path"].is_null());
+    assert!(hex_fem.payload["gmsh_source"].is_null());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -2989,6 +2989,12 @@ mod tests {
                         mass_grams: 12.0,
                         volume_mm3: 1500.0,
                         interferes: false,
+                        leaf_id: format!("root/comp_{id}#0"),
+                        material_status:
+                            hainbuch_core::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+                        verified_material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+                        verified_mass_grams: Some(12.0),
+                        source_drift_detected: false,
                     });
                     id += 1;
                 }
@@ -3014,6 +3020,10 @@ mod tests {
             diagnostics: Vec::new(),
             missing_components: Vec::new(),
             material_warnings: Vec::new(),
+            all_materials_verified: true,
+            unverified_material_components: Vec::new(),
+            verified_total_mass_grams: Some(12_000.0),
+            verified_center_of_gravity_mm: Some([0.0, 0.0, 0.0]),
             elapsed_ms: 0.0,
         };
         let asm = AssemblyDocument::empty("Large1000Asm");
@@ -3077,6 +3087,11 @@ mod tests {
             mass_grams: 100.0,
             volume_mm3: 10_000.0,
             interferes: false,
+            leaf_id: "root/comp_1#0".into(),
+            material_status: hainbuch_core::MaterialAssignmentStatus::NativeDocumentAuthoritative,
+            verified_material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+            verified_mass_grams: Some(100.0),
+            source_drift_detected: false,
         };
         let out = AssemblyBuildOutput {
             components: vec![comp],
@@ -3098,6 +3113,10 @@ mod tests {
             diagnostics: Vec::new(),
             missing_components: Vec::new(),
             material_warnings: Vec::new(),
+            all_materials_verified: true,
+            unverified_material_components: Vec::new(),
+            verified_total_mass_grams: Some(100.0),
+            verified_center_of_gravity_mm: Some([0.0, 0.0, 0.0]),
             elapsed_ms: 0.0,
         };
         let asm = AssemblyDocument::empty("RotCullTest");

@@ -9,17 +9,20 @@ use crate::viewport::SelectionEngine;
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::evidence::{ContentHash, EngineeringEvidenceGraph, ReleaseDecision};
-#[cfg(test)]
-use hainbuch_core::fem::probe_gmsh_binary_at;
 use hainbuch_core::fem::{
     compute_fem_bc_provenance_fingerprint_v2, evaluate_combined_modal_campbell_verdict,
-    probe_gmsh_solver, refresh_gmsh_probe, validate_fem_grid_resolution, validate_modal_num_modes,
-    verify_gmsh_minimal_mesh, AdaptiveConvergenceReport, BoundaryReference, BoundarySide,
-    ConvergenceVerdict, FemConfig, FemMesherKind, FemModelBindingContext,
-    FemPhysicalValidityVerdict, FemResult, FemStatus, MeshConvergenceReport, ModalAnalysisResult,
-    ModalConvergenceStatus, ModalModelKind, SolverProbeReport, SolverProbeStatus,
-    FEM_GRID_RESOLUTION_MAX, FEM_GRID_RESOLUTION_MIN, MODAL_NUM_MODES_DEFAULT, MODAL_NUM_MODES_MAX,
-    MODAL_NUM_MODES_MIN,
+    probe_gmsh_solver, refresh_gmsh_probe, resolve_gmsh_solver_report,
+    validate_fem_grid_resolution, validate_modal_num_modes, verify_gmsh_minimal_mesh,
+    AdaptiveConvergenceReport, BoundaryReference, BoundarySide, ConvergenceVerdict, FemConfig,
+    FemMesherKind, FemModelBindingContext, FemPhysicalValidityVerdict, FemResult, FemStatus,
+    GmshResolutionReport, MeshConvergenceReport, ModalAnalysisResult, ModalConvergenceStatus,
+    ModalModelKind, SolverProbeReport, SolverProbeStatus, FEM_GRID_RESOLUTION_MAX,
+    FEM_GRID_RESOLUTION_MIN, MODAL_NUM_MODES_DEFAULT, MODAL_NUM_MODES_MAX, MODAL_NUM_MODES_MIN,
+};
+#[cfg(test)]
+use hainbuch_core::fem::{
+    gmsh_version_provenance_note, parse_gmsh_version_triplet, probe_gmsh_binary_at,
+    GmshCandidateCheck, GmshResolutionSource, PREFERRED_VERIFIED_GMSH_VERSION,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
@@ -276,6 +279,7 @@ struct AsyncGmshProbeSlot {
     in_flight: bool,
     verifying_minimal: bool,
     latest_report: Option<SolverProbeReport>,
+    latest_resolution: Option<GmshResolutionReport>,
     latest_env: Option<GmshEnvSnapshot>,
 }
 
@@ -376,6 +380,7 @@ pub struct FemWorkspaceState {
     pub cached_overlay_max: f32,
     pub overlay_revision: u64,
     gmsh_probe_report: Option<SolverProbeReport>,
+    gmsh_resolution_report: Option<GmshResolutionReport>,
     gmsh_probe_env: Option<GmshEnvSnapshot>,
     gmsh_probe_slot: Arc<(Mutex<AsyncGmshProbeSlot>, Condvar)>,
     #[cfg(test)]
@@ -417,6 +422,7 @@ impl Default for FemWorkspaceState {
             cached_overlay_max: 1.0,
             overlay_revision: 0,
             gmsh_probe_report: None,
+            gmsh_resolution_report: None,
             gmsh_probe_env: None,
             gmsh_probe_slot: Arc::new((Mutex::new(AsyncGmshProbeSlot::default()), Condvar::new())),
             #[cfg(test)]
@@ -436,6 +442,13 @@ impl FemWorkspaceState {
         lock_gmsh_slot(&self.gmsh_probe_slot.0).in_flight
     }
 
+    /// Read-only access to the latest typed Gmsh resolution report (resolved path, source,
+    /// version, preferred verified version, and non-monotonic provenance note).
+    #[cfg(test)]
+    pub fn gmsh_resolution_report(&self) -> Option<&GmshResolutionReport> {
+        self.gmsh_resolution_report.as_ref()
+    }
+
     #[cfg(test)]
     pub fn gmsh_probe_report(&self) -> Option<&SolverProbeReport> {
         self.gmsh_probe_report.as_ref()
@@ -447,10 +460,12 @@ impl FemWorkspaceState {
     pub fn set_test_gmsh_probe_override(&mut self, override_spec: Option<(PathBuf, Duration)>) {
         self.test_probe_override = override_spec;
         self.gmsh_probe_report = None;
+        self.gmsh_resolution_report = None;
         self.gmsh_probe_env = None;
         let mut slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
         slot.generation = slot.generation.wrapping_add(1).max(1);
         slot.latest_report = None;
+        slot.latest_resolution = None;
         slot.latest_env = None;
         slot.in_flight = false;
         slot.verifying_minimal = false;
@@ -479,6 +494,7 @@ impl FemWorkspaceState {
             let mut slot = lock_gmsh_slot(&self.gmsh_probe_slot.0);
             if let Some(rep) = slot.latest_report.take() {
                 self.gmsh_probe_report = Some(rep);
+                self.gmsh_resolution_report = slot.latest_resolution.take();
                 self.gmsh_probe_env = slot.latest_env.take();
             }
             if !slot.in_flight {
@@ -493,6 +509,7 @@ impl FemWorkspaceState {
                         capture_gmsh_env_snapshot(current_path, override_path.as_deref());
                     if self.gmsh_probe_env.as_ref() != Some(&live_env) {
                         self.gmsh_probe_report = None;
+                        self.gmsh_resolution_report = None;
                         self.gmsh_probe_env = None;
                         need_refresh_probe = true;
                     }
@@ -515,6 +532,7 @@ impl FemWorkspaceState {
     /// Explicitly clears cached Gmsh probe state and spawns a fresh bounded background probe.
     pub fn refresh_gmsh_probe_async(&mut self) {
         self.gmsh_probe_report = None;
+        self.gmsh_resolution_report = None;
         self.gmsh_probe_env = None;
         self.spawn_gmsh_probe(true);
     }
@@ -544,6 +562,7 @@ impl FemWorkspaceState {
             .as_ref()
             .map(|r| r.candidate_paths_checked.clone())
             .unwrap_or_else(|| vec![path.clone()]);
+        let prev_resolution = self.gmsh_resolution_report.clone();
         let _ = std::thread::Builder::new()
             .name("hainbuch-gmsh-verify".into())
             .spawn(move || {
@@ -558,6 +577,13 @@ impl FemWorkspaceState {
                     SolverProbeStatus::LocatedNotRunnable { reason, .. } => vec![reason.clone()],
                     SolverProbeStatus::NotFound => vec!["gmsh nicht gefunden".into()],
                 };
+                let updated_resolution = prev_resolution.map(|mut r| {
+                    r.status = status.clone();
+                    if let Some(d) = diag.first() {
+                        r.diagnostic = d.clone();
+                    }
+                    r
+                });
                 let report = SolverProbeReport {
                     solver_name: "gmsh".into(),
                     status,
@@ -567,6 +593,7 @@ impl FemWorkspaceState {
                 let mut slot = lock_gmsh_slot(&slot_arc.0);
                 if slot.generation == gen {
                     slot.latest_report = Some(report);
+                    slot.latest_resolution = updated_resolution;
                     slot.latest_env = Some(env_snap);
                     slot.in_flight = false;
                     slot.verifying_minimal = false;
@@ -590,53 +617,88 @@ impl FemWorkspaceState {
             .name("hainbuch-gmsh-probe".into())
             .spawn(move || {
                 #[cfg(test)]
-                let (report, env_snap) = if let Some((override_path, timeout)) = test_override {
-                    let status = probe_gmsh_binary_at(&override_path, timeout);
-                    let diag = match &status {
-                        SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
-                        | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
-                            vec![diagnostic.clone()]
-                        }
-                        SolverProbeStatus::LocatedNotRunnable { reason, .. } => {
-                            vec![reason.clone()]
-                        }
-                        SolverProbeStatus::NotFound => vec!["gmsh nicht gefunden".into()],
-                    };
-                    let env = capture_gmsh_env_snapshot(
-                        gmsh_status_path(&status),
-                        Some(override_path.as_path()),
-                    );
-                    (
-                        SolverProbeReport {
-                            solver_name: "gmsh".into(),
-                            status,
-                            candidate_paths_checked: vec![override_path],
-                            diagnostics: diag,
-                        },
-                        env,
-                    )
-                } else {
-                    let rep = if force_refresh {
-                        refresh_gmsh_probe()
+                let (report, resolution_report, env_snap) =
+                    if let Some((override_path, timeout)) = test_override {
+                        let status = probe_gmsh_binary_at(&override_path, timeout);
+                        let diag_str = match &status {
+                            SolverProbeStatus::VerifiedMinimalExecution { diagnostic, .. }
+                            | SolverProbeStatus::RunnableVersionCompatible { diagnostic, .. } => {
+                                diagnostic.clone()
+                            }
+                            SolverProbeStatus::LocatedNotRunnable { reason, .. } => reason.clone(),
+                            SolverProbeStatus::NotFound => "gmsh nicht gefunden".into(),
+                        };
+                        let ver_str = status.version_string().map(ToOwned::to_owned);
+                        let parsed = ver_str.as_deref().and_then(parse_gmsh_version_triplet);
+                        let (maj, min, patch) = match parsed {
+                            Some((a, b, c)) => (Some(a), Some(b), c),
+                            None => (None, None, None),
+                        };
+                        let prov_note =
+                            gmsh_version_provenance_note(ver_str.as_deref(), maj, min, patch);
+                        let runnable = status.is_runnable();
+                        let res_rep = GmshResolutionReport {
+                            resolved_path: if runnable {
+                                Some(override_path.clone())
+                            } else {
+                                None
+                            },
+                            source: Some(GmshResolutionSource::EnvOverride),
+                            version_string: ver_str,
+                            version_major: maj,
+                            version_minor: min,
+                            version_patch: patch,
+                            min_declared_version: "4.8".into(),
+                            preferred_verified_version: PREFERRED_VERIFIED_GMSH_VERSION.into(),
+                            version_provenance_note: prov_note,
+                            status: status.clone(),
+                            candidates_checked: vec![GmshCandidateCheck {
+                                path: override_path.clone(),
+                                source: GmshResolutionSource::EnvOverride,
+                                runnable,
+                                detail: diag_str.clone(),
+                            }],
+                            diagnostic: diag_str.clone(),
+                        };
+                        let env = capture_gmsh_env_snapshot(
+                            gmsh_status_path(&status),
+                            Some(override_path.as_path()),
+                        );
+                        (
+                            SolverProbeReport {
+                                solver_name: "gmsh".into(),
+                                status,
+                                candidate_paths_checked: vec![override_path],
+                                diagnostics: vec![diag_str],
+                            },
+                            res_rep,
+                            env,
+                        )
                     } else {
-                        probe_gmsh_solver()
+                        let rep = if force_refresh {
+                            refresh_gmsh_probe()
+                        } else {
+                            probe_gmsh_solver()
+                        };
+                        let res_rep = resolve_gmsh_solver_report();
+                        let env = capture_gmsh_env_snapshot(gmsh_status_path(&rep.status), None);
+                        (rep, res_rep, env)
                     };
-                    let env = capture_gmsh_env_snapshot(gmsh_status_path(&rep.status), None);
-                    (rep, env)
-                };
                 #[cfg(not(test))]
-                let (report, env_snap) = {
+                let (report, resolution_report, env_snap) = {
                     let rep = if force_refresh {
                         refresh_gmsh_probe()
                     } else {
                         probe_gmsh_solver()
                     };
+                    let res_rep = resolve_gmsh_solver_report();
                     let env = capture_gmsh_env_snapshot(gmsh_status_path(&rep.status), None);
-                    (rep, env)
+                    (rep, res_rep, env)
                 };
                 let mut slot = lock_gmsh_slot(&slot_arc.0);
                 if slot.generation == gen {
                     slot.latest_report = Some(report);
+                    slot.latest_resolution = Some(resolution_report);
                     slot.latest_env = Some(env_snap);
                     slot.in_flight = false;
                     slot.verifying_minimal = false;
@@ -1146,6 +1208,56 @@ pub fn ui_fem(
                     ui.colored_label(g_col, RichText::new(g_txt).strong().small());
                     if let Some(detail) = g_detail {
                         ui.label(RichText::new(detail).small().color(CAD_NAVY));
+                    }
+                    if let Some(ref res_rep) = state.gmsh_resolution_report {
+                        let src_str = res_rep.source.map(|s| s.as_str()).unwrap_or("None");
+                        let path_str = res_rep
+                            .resolved_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "nicht gefunden".to_string());
+                        let ver_str = res_rep.version_string.as_deref().unwrap_or("unbekannt");
+                        ui.label(
+                            RichText::new(format!(
+                                "Gmsh-Aufloesung: source={src_str} | Pfad={} | Version={} | bevorzugt verifiziert={}",
+                                sanitize_ui_text(&path_str),
+                                sanitize_ui_text(ver_str),
+                                sanitize_ui_text(&res_rep.preferred_verified_version),
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                        let prov_col = if res_rep.is_known_problematic_debian_4_13_1() {
+                            CAD_AMBER
+                        } else if !res_rep.is_runnable() {
+                            HAINBUCH_RED
+                        } else {
+                            CAD_MUTED
+                        };
+                        ui.colored_label(
+                            prov_col,
+                            RichText::new(format!(
+                                "Versions-Provenienz: {}",
+                                sanitize_ui_text(&res_rep.version_provenance_note)
+                            ))
+                            .small(),
+                        );
+                        let skipped_broken = res_rep
+                            .candidates_checked
+                            .iter()
+                            .filter(|c| !c.runnable)
+                            .count();
+                        if skipped_broken > 0 && !res_rep.diagnostic.trim().is_empty() {
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!(
+                                    "Kandidaten-Diagnose ({} uebersprungen/fehlerhaft): {}",
+                                    skipped_broken,
+                                    sanitize_ui_text(&res_rep.diagnostic)
+                                ))
+                                .small(),
+                            );
+                        }
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1798,15 +1910,58 @@ pub fn ui_fem(
     if let Some(ref r) = state.fem_out {
         let is_current = state.freshness.is_current_verified();
         if r.status != FemStatus::Valid {
-            ui.colored_label(
-                HAINBUCH_RED,
-                RichText::new(format!(
-                    "FEM-ABBRUCH ({:?}): {}",
-                    r.status,
-                    r.errors.join(" | ")
-                ))
-                .strong(),
-            );
+            Frame::NONE
+                .fill(Color32::from_rgb(254, 240, 240))
+                .stroke(Stroke::new(1.4_f32, HAINBUCH_RED))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(format!(
+                            "FEM-ABBRUCH ({:?}): {}",
+                            r.status,
+                            sanitize_ui_text(&r.errors.join(" | "))
+                        ))
+                        .strong(),
+                    );
+                    if r.status == FemStatus::MeshingFailed {
+                        if let Some(ref res_rep) = state.gmsh_resolution_report {
+                            let src_str = res_rep.source.map(|s| s.as_str()).unwrap_or("None");
+                            let path_str = res_rep
+                                .resolved_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "nicht gefunden".to_string());
+                            let ver_str = res_rep.version_string.as_deref().unwrap_or("unbekannt");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Gmsh-Diagnose: Pfad={} | Quelle={src_str} | Version={} | bevorzugt verifiziert={}",
+                                    sanitize_ui_text(&path_str),
+                                    sanitize_ui_text(ver_str),
+                                    sanitize_ui_text(&res_rep.preferred_verified_version),
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                            ui.colored_label(
+                                CAD_AMBER,
+                                RichText::new(format!(
+                                    "Hinweis: {}",
+                                    sanitize_ui_text(&res_rep.version_provenance_note)
+                                ))
+                                .small(),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Abhilfe: Offizielles Gmsh 4.15.2 buendeln oder ueber GMSH_BIN / PATH bereitstellen (Bernstein-Tet10-Positivitaetspruefung bleibt strikt aktiv).",
+                            )
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    }
+                });
         } else {
             let unit = active_unit_system();
             let displayed_cfg = state.solved_cfg.as_ref().unwrap_or(&state.fem_cfg);

@@ -41,7 +41,10 @@ use crate::viewport::{
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
-use crate::workspaces::drawing::{regenerate_drawing_for_state, DrawingUiAction};
+use crate::workspaces::drawing::{
+    assembly_drawing_solid, regenerate_assembly_drawing_for_state, regenerate_drawing_for_state,
+    DrawingSourceMode, DrawingUiAction,
+};
 use crate::workspaces::fem::{FemAction, FemWorkspaceIdentity};
 use crate::workspaces::metrology::MetrologyAction;
 use crate::workspaces::openfoam_lab::OpenFoamLabAction;
@@ -2740,11 +2743,27 @@ impl HainbuchCadApp {
     }
 
     /// Computes the authoritative live composite [`DrawingStateIdentity`] for the active Desktop
-    /// part document, B-Rep solid, mesh, mass properties, PMI, BOM, and drawing configuration.
+    /// part OR assembly document, B-Rep solid, mesh, mass properties, PMI, BOM, and drawing config.
     /// Returns `None` when no valid current 3D solid is available.
     pub(crate) fn live_drawing_identity(
         &self,
     ) -> Option<hainbuch_core::drawing::DrawingStateIdentity> {
+        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+            let asm = &self.workspaces.assembly.assembly;
+            let asm_out = self.workspaces.assembly.assembly_out()?;
+            let asm_solid = assembly_drawing_solid(asm_out, &self.workspaces.drawing.drawing_cfg)?;
+            let mut cfg = self.workspaces.drawing.drawing_cfg.clone();
+            cfg.title = asm.name.clone();
+            cfg.bom_items = asm_out.bom.clone();
+            return Some(
+                hainbuch_core::drawing::compute_assembly_drawing_state_identity(
+                    &asm.name,
+                    asm_out,
+                    Some(asm_solid),
+                    &cfg,
+                ),
+            );
+        }
         if self.ctrl.solid.is_none()
             || self.ctrl.geometry_stale
             || self.active_invalid_sketch_gate_reason().is_some()
@@ -2774,10 +2793,12 @@ impl HainbuchCadApp {
     /// and bumps `drawing_job_generation` + cancels any superseded in-flight async HLR job whenever
     /// any identity component (geometry, B-Rep, material, title/rev/sheet/config, PMI, BOM, approval) drifts.
     pub(crate) fn sync_drawing_freshness(&mut self) {
-        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
-            &self.ctrl.doc,
-            &mut self.workspaces.drawing,
-        );
+        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActivePart {
+            crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+                &self.ctrl.doc,
+                &mut self.workspaces.drawing,
+            );
+        }
         let live_id = self.live_drawing_identity();
         let live_sha = live_id
             .as_ref()
@@ -2974,31 +2995,41 @@ impl HainbuchCadApp {
             evaluate_drawing_freshness, export_drawing_file_atomic, DrawingExportPolicy,
         };
 
-        if self.ctrl.doc.has_external_linked_cad_sources() {
-            if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
-                if audit.drift_detected {
-                    self.sync_fem_and_evidence_freshness();
-                    self.sync_drawing_freshness();
+        let is_asm_drawing =
+            self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly;
+        if !is_asm_drawing {
+            if self.ctrl.doc.has_external_linked_cad_sources() {
+                if let Some(audit) = self.ctrl.reconcile_linked_sources_if_changed_on_disk() {
+                    if audit.drift_detected {
+                        self.sync_fem_and_evidence_freshness();
+                        self.sync_drawing_freshness();
+                    }
                 }
             }
-        }
 
-        if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
-            self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
-        }
-        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
-            &self.ctrl.doc,
-            &mut self.workspaces.drawing,
-        );
-
-        if let Some(reason) = self.active_invalid_sketch_gate_reason() {
-            let msg = format!(
-                "{}-Export blockiert (fehlerhafte Skizze — keine Datei geschrieben): {reason}",
-                format.label()
+            if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
+                self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
+            }
+            crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+                &self.ctrl.doc,
+                &mut self.workspaces.drawing,
             );
-            self.workspaces.drawing.last_export_error = Some(msg.clone());
-            self.status_toast = msg.clone();
-            return Err(msg);
+
+            if let Some(reason) = self.active_invalid_sketch_gate_reason() {
+                let msg = format!(
+                    "{}-Export blockiert (fehlerhafte Skizze — keine Datei geschrieben): {reason}",
+                    format.label()
+                );
+                self.workspaces.drawing.last_export_error = Some(msg.clone());
+                self.status_toast = msg.clone();
+                return Err(msg);
+            }
+        } else {
+            self.workspaces.drawing.drawing_cfg.title =
+                self.workspaces.assembly.assembly.name.clone();
+            if let Some(asm_out) = self.workspaces.assembly.assembly_out() {
+                self.workspaces.drawing.drawing_cfg.bom_items = asm_out.bom.clone();
+            }
         }
 
         let Some(mut live_id) = self.live_drawing_identity() else {
@@ -3019,16 +3050,33 @@ impl HainbuchCadApp {
                 .as_ref()
                 .is_some_and(|drw| evaluate_drawing_freshness(drw, &live_id).is_exportable_regular);
             if !currently_exportable && auto_regen_if_stale {
-                let rep = regenerate_drawing_for_state(
-                    &mut self.workspaces.drawing,
-                    &self.ctrl.doc,
-                    self.ctrl.solid.as_ref(),
-                    &self.ctrl.mesh,
-                    self.ctrl.mesh_revision,
-                    &self.ctrl.mass_props,
-                    self.ctrl.mass_grams,
-                    Some(&self.ctrl.tnp_registry),
-                )
+                let rep = if is_asm_drawing {
+                    let Some(asm_out_arc) = self.workspaces.assembly.assembly_out_arc() else {
+                        let msg = format!(
+                            "Aktualisieren vor {}-Export fehlgeschlagen: Baugruppe noch nicht geloest",
+                            format.label()
+                        );
+                        self.workspaces.drawing.last_export_error = Some(msg.clone());
+                        self.status_toast = msg.clone();
+                        return Err(msg);
+                    };
+                    regenerate_assembly_drawing_for_state(
+                        &mut self.workspaces.drawing,
+                        &self.workspaces.assembly.assembly,
+                        &asm_out_arc,
+                    )
+                } else {
+                    regenerate_drawing_for_state(
+                        &mut self.workspaces.drawing,
+                        &self.ctrl.doc,
+                        self.ctrl.solid.as_ref(),
+                        &self.ctrl.mesh,
+                        self.ctrl.mesh_revision,
+                        &self.ctrl.mass_props,
+                        self.ctrl.mass_grams,
+                        Some(&self.ctrl.tnp_registry),
+                    )
+                }
                 .map_err(|e| {
                     let msg = format!(
                         "Aktualisieren vor {}-Export fehlgeschlagen: {e}",
@@ -3188,10 +3236,12 @@ impl HainbuchCadApp {
 
     fn show_drawing_panel(&mut self, ctx: &egui::Context) {
         let pre_pmi_snap = self.ctrl.doc.clone();
-        crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
-            &self.ctrl.doc,
-            &mut self.workspaces.drawing,
-        );
+        if self.workspaces.drawing.source_mode == DrawingSourceMode::ActivePart {
+            crate::workspaces::drawing::sync_drawing_cfg_pmi_partitioned(
+                &self.ctrl.doc,
+                &mut self.workspaces.drawing,
+            );
+        }
         let mut outcome = crate::workspaces::drawing::DrawingUiOutcome::default();
         let effective_geom_stale =
             self.ctrl.geometry_stale || self.active_invalid_sketch_gate_reason().is_some();
@@ -3201,6 +3251,12 @@ impl HainbuchCadApp {
             .brep_report
             .as_ref()
             .or(self.dimxpert.metrology_report.as_ref());
+        let asm_out_arc = self.workspaces.assembly.assembly_out_arc();
+        let asm_ctx = if !self.workspaces.assembly.assembly.components.is_empty() {
+            Some((&self.workspaces.assembly.assembly, asm_out_arc.as_deref()))
+        } else {
+            None
+        };
         egui::CentralPanel::default().show(ctx, |ui| {
             outcome = crate::workspaces::drawing::ui_drawing(
                 &mut self.workspaces.drawing,
@@ -3214,12 +3270,15 @@ impl HainbuchCadApp {
                 self.ctrl.mass_grams,
                 Some(&self.ctrl.tnp_registry),
                 active_metrology,
+                asm_ctx,
                 self.worker.is_busy(),
                 self.worker.active_label(),
                 &mut self.status_toast,
             );
         });
-        if outcome.pmi_mutated {
+        if outcome.pmi_mutated
+            && self.workspaces.drawing.source_mode == DrawingSourceMode::ActivePart
+        {
             let (model_datums, model_gdts) =
                 crate::workspaces::drawing::extract_model_pmi_from_drawing_state(
                     &self.workspaces.drawing,
@@ -3265,12 +3324,14 @@ impl HainbuchCadApp {
                     } else {
                         ""
                     };
+                let base_name =
+                    if self.workspaces.drawing.source_mode == DrawingSourceMode::ActiveAssembly {
+                        self.workspaces.assembly.assembly.name.as_str()
+                    } else {
+                        self.ctrl.doc.name.as_str()
+                    };
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!(
-                        "{}{suffix}.{}",
-                        self.ctrl.doc.name,
-                        format.extension()
-                    ))
+                    .set_file_name(format!("{base_name}{suffix}.{}", format.extension()))
                     .add_filter(format.label(), &[format.extension()])
                     .save_file()
                 {
@@ -4940,6 +5001,35 @@ impl HainbuchCadApp {
                     "CalculiX & Toleranz-Lab geoeffnet (Parameter aus Baugruppe '{}' uebernommen)",
                     self.workspaces.assembly.assembly.name
                 );
+            }
+            AssemblyUiAction::OpenAssemblyDrawing => {
+                if !self.workspaces.assembly.has_solved_output() {
+                    let _ = self.workspaces.assembly.resolve_and_sync();
+                }
+                self.workspaces.drawing.source_mode = DrawingSourceMode::ActiveAssembly;
+                self.workspaces.drawing.drawing_out = None;
+                self.workspaces.drawing.drawing_cfg.title =
+                    self.workspaces.assembly.assembly.name.clone();
+                if let Some(asm_out_arc) = self.workspaces.assembly.assembly_out_arc() {
+                    match regenerate_assembly_drawing_for_state(
+                        &mut self.workspaces.drawing,
+                        &self.workspaces.assembly.assembly,
+                        &asm_out_arc,
+                    ) {
+                        Ok(_) => {
+                            self.status_toast = format!(
+                                "2D-Baugruppenzeichnung fuer '{}' erzeugt",
+                                self.workspaces.assembly.assembly.name
+                            );
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("2D-Baugruppenzeichnung Hinweis: {e}");
+                        }
+                    }
+                }
+                self.sync_drawing_freshness();
+                self.center_mode = CenterMode::Drawing;
+                self.ribbon_tab = RibbonTab::Drawing;
             }
             AssemblyUiAction::RunMotionStudy { config, identity } => {
                 let _ = self.submit_async_motion_study(config, identity);
@@ -33990,9 +34080,9 @@ So
             })
         };
         let _ = run_chrome(&mut app);
-        let occt_before_idle = hainbuch_kernel::occt_mutex_profile().acquisitions;
+        let occt_before_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
         let out_chrome = run_chrome(&mut app);
-        let occt_after_idle = hainbuch_kernel::occt_mutex_profile().acquisitions;
+        let occt_after_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
         assert_eq!(
             occt_after_idle - occt_before_idle,
             0,
@@ -34390,6 +34480,1073 @@ So
 
         eprintln!(
             "[c19c-t2] alu={alu_mass_kg:.4}kg(559.1g) | swap_steel=DRIFT(RED,0_idle_occt,reopened_clean,UNBEKANNT_NA,approval_blocked) | click_refresh={steel_mass_kg:.4}kg(1_undo/redo) | changed_geom=208317mm3 | plain_refresh=Err+explicit_bind | e3=FEM_PHYSICAL_VALIDITY_FAILED(RED)+MODAL_CONVERGENCE_UNVERIFIED(AMBER)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn c19c2_raw_input_xlarge() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1600.0, 2800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn c19c2_click_raw_input_xlarge(pos: egui::Pos2) -> egui::RawInput {
+        let mut raw = c19c2_raw_input_xlarge();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn c19c2_run_active_panel(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        raw: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run(raw, |ctx| match app.center_mode {
+            CenterMode::Assembly => app.show_assembly_panel(ctx),
+            CenterMode::Drawing => app.show_drawing_panel(ctx),
+            CenterMode::Fem => app.show_fem_panel(ctx),
+            _ => app.show_assembly_panel(ctx),
+        })
+    }
+
+    fn c19c2_click_text(
+        ctx: &egui::Context,
+        app: &mut HainbuchCadApp,
+        needle: &str,
+        occurrence: usize,
+    ) -> egui::FullOutput {
+        let out0 = c19c2_run_active_panel(ctx, app, c19c2_raw_input_xlarge());
+        let rect = c18_find_nth_text_rect_containing(&out0, needle, occurrence);
+        let _ = c19c2_run_active_panel(ctx, app, c19c2_click_raw_input_xlarge(rect.center()));
+        c19c2_run_active_panel(ctx, app, c19c2_raw_input_xlarge())
+    }
+
+    fn c19c2_pad_step_to_len(raw: &[u8], target_len: usize) -> Vec<u8> {
+        assert!(
+            raw.len() <= target_len,
+            "raw STEP len {} exceeds target {target_len}",
+            raw.len()
+        );
+        let mut out = raw.to_vec();
+        let pad = target_len - out.len();
+        if pad >= 6 {
+            out.extend_from_slice(b"\n/*");
+            out.resize(target_len - 2, b'P');
+            out.extend_from_slice(b"*/");
+        } else {
+            out.resize(target_len, b' ');
+        }
+        assert_eq!(out.len(), target_len);
+        out
+    }
+
+    fn c19c2_make_10mm_cube_doc(name: &str, mat: hainbuch_core::MaterialKind) -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        doc.assign_material_explicit(mat);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 10.0, 10.0, false);
+        let sk_id = doc.push_feature(
+            "CubeSketch",
+            FeatureKind::Sketch {
+                plane: hainbuch_core::PlaneRef::new(hainbuch_core::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "CubeExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    }
+
+    fn c19c2_make_stacked_y_assembly(
+        asm_name: &str,
+        lower_mat: hainbuch_core::MaterialKind,
+        upper_mat: hainbuch_core::MaterialKind,
+    ) -> hainbuch_core::assembly::AssemblyDocument {
+        let mut asm = hainbuch_core::assembly::AssemblyDocument::empty(asm_name);
+        asm.add_part_component(
+            "LowerBlock",
+            "P-LOWER",
+            c19c2_make_10mm_cube_doc("LowerBlock", lower_mat),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.6, 0.6, 0.65],
+        );
+        asm.add_part_component(
+            "UpperBlock",
+            "P-UPPER",
+            c19c2_make_10mm_cube_doc("UpperBlock", upper_mat),
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.8, 0.82, 0.86],
+        );
+        asm
+    }
+
+    /// Cycle 19C2 Task 5 Test 1 (P0 A + P1 B Desktop Parity):
+    /// Real multi-frame `egui` E2E test verifying:
+    /// 1. Direct semantic Alu STEP (`559.089 g`) -> verified mass/CoG/BOM/leaf status (`0` idle OCCT acqs).
+    /// 2. Direct plain STEP (`UnassignedUnknown`) -> RED `"UNBEKANNT / N/A"` (NEVER `1,625.5 g` or `0.0 g`),
+    ///    LDR honest status, non-blanket `has_blocking_errors() == false`.
+    /// 3. Pre-19B4 legacy `.hcad` & linked drifted `.hcad` -> fail-closed `"UNBEKANNT / N/A"` / `"DRIFT"`.
+    /// 4. Mass exports (`BOM CSV/JSON`, `URDF`, mass report) fail closed leaving sentinels 100% untouched
+    ///    (`0` bytes written, no `_meshes`), while geometry-only STEP/STL and draft Assembly Drawing
+    ///    (`"UNBEKANNT / N/A"`, `approval_valid == false`) succeed!
+    /// 5. Explicit manual component material override (`assign_component_material_explicit` -> `559.089 g`)
+    ///    with full Undo/Redo + `clear_component_material_override`.
+    /// 6. P1 B same-size `179,852` B + identical `mtime` STEP replacement invalidates warm Desktop cache!
+    #[test]
+    fn c19c2_desktop_assembly_material_identity_bom_drawing_override_and_cache_e2e() {
+        use crate::ui::theme::{CAD_AMBER, CAD_GREEN, HAINBUCH_RED};
+        use crate::workspaces::drawing::DrawingSourceMode;
+        use hainbuch_core::assembly::AssemblyDocument;
+        use hainbuch_core::drawing::{DrawingExportFormat, DrawingExportPolicy};
+        use hainbuch_core::{MaterialAssignmentStatus, MaterialKind};
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19c2_desktop_asm_mat_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19c2 asm mat temp dir");
+
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let mut dn110_alu =
+            PartDocument::load_from_file(&dn110_path).expect("load examples/spannflansch_dn110");
+        dn110_alu.assign_material_explicit(MaterialKind::Aluminum6061);
+        let alu_out = dn110_alu.rebuild(0.25);
+        let alu_solid = alu_out.solid.as_ref().expect("dn110 alu solid");
+        let expected_alu_g =
+            (alu_out.mass_props.volume_mm3 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+        assert!((expected_alu_g - 559.089).abs() < 0.25);
+
+        let sem_alu_step = tmp.join("dn110_sem_alu.step");
+        hainbuch_core::export_step_with_semantic_material(&dn110_alu, alu_solid, &sem_alu_step)
+            .expect("export sem alu step");
+        let plain_step = tmp.join("dn110_plain.step");
+        alu_solid.export_step(&plain_step).expect("export plain");
+
+        let mut dn110_steel = dn110_alu.clone();
+        dn110_steel.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+        let sem_steel_step = tmp.join("dn110_sem_steel.step");
+        hainbuch_core::export_step_with_semantic_material(&dn110_steel, alu_solid, &sem_steel_step)
+            .expect("export sem steel step");
+
+        let mut flange_steel = PartDocument::sample_hainbuch_flange();
+        flange_steel.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+        let flange_out = flange_steel.rebuild(0.25);
+        let flange_solid = flange_out.solid.as_ref().expect("flange solid");
+        let flange_step = tmp.join("flange_sem_steel.step");
+        hainbuch_core::export_step_with_semantic_material(
+            &flange_steel,
+            flange_solid,
+            &flange_step,
+        )
+        .expect("export flange steel step");
+
+        // 1. Direct semantic Alu STEP (`559.089 g`) -> verified UI + 0 idle OCCT acqs
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Scratch"));
+        app.center_mode = CenterMode::Assembly;
+        let mut asm_sem = AssemblyDocument::empty("SemAluDesktopAsm");
+        asm_sem.add_step_component(
+            "DN110_Alu",
+            "DN110-AL",
+            sem_alu_step.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_sem);
+        let out_sem = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let sem_texts = c18_all_texts(&out_sem);
+        let sem_build = app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("solved semantic alu assembly");
+        assert!(sem_build.all_materials_verified);
+        assert!(!sem_build.has_any_material_source_drift());
+        assert!(
+            (sem_build.verified_total_mass_grams.expect("verified alu g") - expected_alu_g).abs()
+                < 0.5
+        );
+        assert!(sem_build.verified_center_of_gravity_mm.is_some());
+        assert_eq!(sem_build.component_parts[0].leaf_id, "root/comp_1#0");
+        assert_eq!(
+            sem_build.component_parts[0].material_status,
+            MaterialAssignmentStatus::ImportedStepSemanticVerified
+        );
+        assert!(
+            sem_texts
+                .iter()
+                .any(|t| t.contains("559.09 g") || t.contains("559.1 g") || t.contains("0.559 kg")),
+            "Verified semantic Alu UI must render ~559.09 g, got: {sem_texts:?}"
+        );
+        assert!(
+            c19b4_has_text_with_color(&out_sem, "Werkstoffe: VERIFIZIERT", CAD_GREEN),
+            "Verified semantic Alu UI must show GREEN verification badge"
+        );
+        assert!(
+            !sem_texts
+                .iter()
+                .any(|t| t.contains("1625.5") || t.contains("UNBEKANNT / N/A")),
+            "Verified semantic Alu UI must NEVER show fake Steel 1625.5 g or UNBEKANNT: {sem_texts:?}"
+        );
+
+        // Idle-frame OCCT acquisition gate: 3 unchanged frames must perform 0 OCCT acquisitions!
+        let acq_before_idle = hainbuch_kernel::occt_thread_mutex_profile().acquisitions;
+        for _ in 0..3 {
+            let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        }
+        let idle_occt_acqs =
+            hainbuch_kernel::occt_thread_mutex_profile().acquisitions - acq_before_idle;
+        assert_eq!(
+            idle_occt_acqs, 0,
+            "Idle Assembly UI frames must perform 0 OCCT acquisitions, got {idle_occt_acqs}"
+        );
+
+        // 2. Direct plain STEP (`UnassignedUnknown`) -> RED "UNBEKANNT / N/A", LDR status,
+        //    fail-closed mass exports (sentinels untouched), geometry STEP/STL & draft drawing PASS!
+        let mut asm_plain = AssemblyDocument::empty("PlainStepDesktopAsm");
+        asm_plain.add_step_component(
+            "PlainFlange",
+            "DN110-PL",
+            plain_step.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_plain);
+        let out_plain = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let plain_texts = c18_all_texts(&out_plain);
+        let plain_build = app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("solved plain assembly");
+        assert!(!plain_build.all_materials_verified);
+        assert!(plain_build.verified_total_mass_grams.is_none());
+        assert!(plain_build.verified_center_of_gravity_mm.is_none());
+        assert!(
+            !plain_build.has_blocking_errors(),
+            "Material status must NEVER trigger a blanket has_blocking_errors() gate"
+        );
+        assert!(
+            c19b4_has_text_with_color(&out_plain, "Gesamtmasse: UNBEKANNT / N/A", HAINBUCH_RED),
+            "Plain STEP assembly must render RED 'Gesamtmasse: UNBEKANNT / N/A': {plain_texts:?}"
+        );
+        assert!(
+            c19b4_has_text_with_color(&out_plain, "Schwerpunkt: UNBEKANNT / N/A", HAINBUCH_RED),
+            "Plain STEP assembly must render RED 'Schwerpunkt: UNBEKANNT / N/A'"
+        );
+        assert!(
+            plain_texts.iter().any(|t| t.contains("PlainFlange")),
+            "Plain STEP UI must list the unverified component"
+        );
+        assert!(
+            !plain_texts
+                .iter()
+                .any(|t| t.contains("1625.5") || t.contains("0.0 g") || t.contains("0.000 kg")),
+            "Plain STEP UI must NEVER display fake Steel 1625.5 g or literal 0.0 g: {plain_texts:?}"
+        );
+
+        // LDR mode check on plain STEP: honest LDR material badge + UNBEKANNT / N/A
+        app.workspaces.assembly.lightweight_ldr_mode = true;
+        app.workspaces.assembly.clear_solved_output();
+        let out_ldr_plain = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let ldr_plain_texts = c18_all_texts(&out_ldr_plain);
+        assert!(
+            ldr_plain_texts
+                .iter()
+                .any(|t| t.contains("LDR-Material: UNBEKANNT / N/A")),
+            "LDR mode must surface honest unverified LDR material status: {ldr_plain_texts:?}"
+        );
+        app.workspaces.assembly.lightweight_ldr_mode = false;
+        app.workspaces.assembly.clear_solved_output();
+        let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+
+        // Clicking BOM CSV button in UI while unverified fails closed immediately (no dialog hang)
+        let out_bom_err = c19c2_click_text(&ctx, &mut app, "BOM CSV", 0);
+        assert!(app.workspaces.assembly.last_export_error.is_some());
+        assert!(
+            c19b4_has_text_with_color(&out_bom_err, "Export-Fehler:", HAINBUCH_RED),
+            "Clicking BOM CSV on unverified assembly must render RED Export-Fehler banner"
+        );
+
+        // All 4 mass-dependent Desktop exports fail closed & leave sentinels 100% untouched!
+        let sentinel = b"DESKTOP_SENTINEL_19C2_UNTOUCHED\n";
+        let s_csv = tmp.join("s_bom.csv");
+        let s_json = tmp.join("s_bom.json");
+        let s_mass = tmp.join("s_mass_report.json");
+        let s_urdf = tmp.join("s_bot.urdf");
+        for p in [&s_csv, &s_json, &s_mass, &s_urdf] {
+            std::fs::write(p, sentinel).expect("write sentinel");
+        }
+        assert!(app
+            .workspaces
+            .assembly
+            .export_bom_csv_to_path(&s_csv)
+            .is_err());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_bom_json_to_path(&s_json)
+            .is_err());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_mass_report_to_path(&s_mass)
+            .is_err());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_urdf_to_path(&s_urdf)
+            .is_err());
+        for p in [&s_csv, &s_json, &s_mass, &s_urdf] {
+            assert_eq!(
+                std::fs::read(p).expect("read sentinel"),
+                sentinel,
+                "Sentinel {} must remain 100% untouched on fail-closed mass export",
+                p.display()
+            );
+        }
+        assert!(!tmp.join("s_bot_meshes").exists());
+
+        // Geometry-only STEP & STL exports MUST succeed while unverified!
+        let g_step = tmp.join("plain_geom.step");
+        let g_stl = tmp.join("plain_geom.stl");
+        app.workspaces
+            .assembly
+            .export_assembly_step_to_path(&g_step)
+            .expect("geometry-only assembly STEP must pass");
+        app.workspaces
+            .assembly
+            .export_assembly_stl_to_path(&g_stl)
+            .expect("geometry-only assembly STL must pass");
+        assert!(std::fs::metadata(&g_step).unwrap().len() > 500);
+        assert!(std::fs::metadata(&g_stl).unwrap().len() > 500);
+
+        // Assembly Draft Drawing via UI button -> UNBEKANNT / N/A, approval_valid == false, SVG/PDF/DXF PASS!
+        let _ = c19c2_click_text(&ctx, &mut app, "2D-Baugruppenzeichnung", 0);
+        assert_eq!(app.center_mode, CenterMode::Drawing);
+        assert_eq!(
+            app.workspaces.drawing.source_mode,
+            DrawingSourceMode::ActiveAssembly
+        );
+        let out_drw = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let drw_texts = c18_all_texts(&out_drw);
+        let drw = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("assembly draft drawing generated");
+        assert!(!drw.mass_verified);
+        assert!(!drw.approval_valid);
+        assert!(
+            c19b4_has_text_with_color(
+                &out_drw,
+                "GEOMETRIE-ENTWURF — MASSE UNBEKANNT / N/A",
+                CAD_AMBER
+            ),
+            "Unverified assembly drawing must show AMBER geometry-draft pill: {drw_texts:?}"
+        );
+        assert!(
+            c19b4_has_text_with_color(
+                &out_drw,
+                "Freigabe gesperrt: Werkstoff/Masse UNBEKANNT / N/A",
+                HAINBUCH_RED
+            ),
+            "Unverified assembly drawing must show RED blocked-approval status"
+        );
+        let drw_svg = tmp.join("asm_draft.svg");
+        let drw_pdf = tmp.join("asm_draft.pdf");
+        let drw_dxf = tmp.join("asm_draft.dxf");
+        for (fmt, p) in [
+            (DrawingExportFormat::Svg, &drw_svg),
+            (DrawingExportFormat::Pdf, &drw_pdf),
+            (DrawingExportFormat::Dxf, &drw_dxf),
+        ] {
+            app.export_drawing_to_path(fmt, DrawingExportPolicy::CurrentOnly, true, p)
+                .expect("draft assembly drawing export must succeed");
+            let txt = String::from_utf8_lossy(&std::fs::read(p).expect("read draft")).into_owned();
+            assert!(
+                txt.contains("UNBEKANNT / N/A")
+                    && !txt.contains("0.0 g")
+                    && !txt.contains("1625.5 g"),
+                "Draft assembly {fmt:?} must print UNBEKANNT / N/A and zero 0.0 g / 1625.5 g"
+            );
+        }
+
+        // 3. Explicit manual component material override -> 559.089 g + Undo/Redo + Clear override!
+        app.center_mode = CenterMode::Assembly;
+        let bound_sha = app
+            .workspaces
+            .assembly
+            .assign_component_material_explicit(1, MaterialKind::Aluminum6061)
+            .expect("explicit Alu assignment on plain STEP");
+        assert!(
+            bound_sha.is_some(),
+            "STEP override must bind live file SHA-256"
+        );
+        let out_ov = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let ov_texts = c18_all_texts(&out_ov);
+        let ov_build = app.workspaces.assembly.assembly_out().expect("ov build");
+        assert!(ov_build.all_materials_verified);
+        assert!(
+            (ov_build.verified_total_mass_grams.expect("ov mass") - expected_alu_g).abs() < 0.5
+        );
+        assert!(ov_texts
+            .iter()
+            .any(|t| t.contains("559.09 g") || t.contains("559.1 g") || t.contains("0.559 kg")));
+        // Checked mass exports MUST now succeed!
+        let ok_csv = tmp.join("ok_bom.csv");
+        let ok_json = tmp.join("ok_bom.json");
+        let ok_mass = tmp.join("ok_mass.json");
+        let ok_urdf = tmp.join("ok_bot.urdf");
+        assert!(app
+            .workspaces
+            .assembly
+            .export_bom_csv_to_path(&ok_csv)
+            .is_ok());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_bom_json_to_path(&ok_json)
+            .is_ok());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_mass_report_to_path(&ok_mass)
+            .is_ok());
+        assert!(app
+            .workspaces
+            .assembly
+            .export_urdf_to_path(&ok_urdf)
+            .is_ok());
+
+        // Undo reverts immediately to UnassignedUnknown ("UNBEKANNT / N/A"); Redo restores 559.089 g!
+        assert!(app.workspaces.assembly.undo());
+        let out_undo = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        assert!(
+            !app.workspaces
+                .assembly
+                .assembly_out()
+                .expect("undo build")
+                .all_materials_verified
+        );
+        assert!(c19b4_has_text_with_color(
+            &out_undo,
+            "Gesamtmasse: UNBEKANNT / N/A",
+            HAINBUCH_RED
+        ));
+        assert!(app.workspaces.assembly.redo());
+        let redo_build = app.workspaces.assembly.assembly_out().expect("redo build");
+        assert!(redo_build.all_materials_verified);
+        assert!(
+            (redo_build.verified_total_mass_grams.expect("redo mass") - expected_alu_g).abs() < 0.5
+        );
+        // Clear override returns to unverified; Undo restores explicit Alu!
+        assert!(app.workspaces.assembly.clear_component_material_override(1));
+        assert!(
+            !app.workspaces
+                .assembly
+                .assembly_out()
+                .expect("cleared build")
+                .all_materials_verified
+        );
+        assert!(app.workspaces.assembly.undo());
+        assert!(
+            app.workspaces
+                .assembly
+                .assembly_out()
+                .expect("undo clear build")
+                .all_materials_verified
+        );
+
+        // 4. Pre-19B4 legacy `.hcad` in assembly -> UnassignedUnknown ("UNBEKANNT / N/A")!
+        let legacy_hcad_path = tmp.join("legacy_pre19b4.hcad");
+        let legacy_json = serde_json::json!({
+            "schema_version": 2,
+            "name": "LegacyPre19B4Part",
+            "material": "AlloySteel42CrMo4",
+            "features": [{
+                "id": 1,
+                "name": "ImportedStep1",
+                "suppressed": false,
+                "kind": { "ImportedStep": { "path": plain_step.to_string_lossy() } }
+            }],
+            "next_feature_id": 2
+        });
+        std::fs::write(
+            &legacy_hcad_path,
+            serde_json::to_string_pretty(&legacy_json).expect("legacy json"),
+        )
+        .expect("write legacy hcad");
+        let legacy_doc =
+            PartDocument::load_from_file(&legacy_hcad_path).expect("load pre-19B4 legacy hcad");
+        let mut asm_legacy = AssemblyDocument::empty("LegacyHcadDesktopAsm");
+        asm_legacy.add_part_component(
+            "LegacyImported",
+            "LEG-1",
+            legacy_doc,
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_legacy);
+        let out_leg = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        assert!(
+            !app.workspaces
+                .assembly
+                .assembly_out()
+                .expect("legacy build")
+                .all_materials_verified
+        );
+        assert!(c19b4_has_text_with_color(
+            &out_leg,
+            "Gesamtmasse: UNBEKANNT / N/A",
+            HAINBUCH_RED
+        ));
+
+        // 5. Linked drifted `.hcad` in assembly -> source_drift_detected == true, RED DRIFT banner!
+        let drift_step = tmp.join("linked_drift_target.step");
+        std::fs::copy(&sem_alu_step, &drift_step).expect("copy sem alu to drift_step");
+        let (linked_doc, _) =
+            PartDocument::import_from_cad_file(&drift_step, 0.25).expect("import linked alu");
+        let linked_hcad = tmp.join("linked_alu.hcad");
+        linked_doc
+            .save_to_file(&linked_hcad)
+            .expect("save linked_alu.hcad");
+        // Mutate STEP on disk to Steel BEFORE loading into assembly!
+        std::fs::copy(&sem_steel_step, &drift_step).expect("swap linked STEP to Steel");
+        let drifted_doc =
+            PartDocument::load_from_file(&linked_hcad).expect("load drifted linked_alu.hcad");
+        let mut asm_drift = AssemblyDocument::empty("LinkedDriftDesktopAsm");
+        asm_drift.add_part_component(
+            "DriftedPart",
+            "DRF-1",
+            drifted_doc,
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_drift);
+        let out_drift = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let drift_build = app.workspaces.assembly.assembly_out().expect("drift build");
+        assert!(!drift_build.all_materials_verified);
+        assert!(drift_build.has_any_material_source_drift());
+        assert!(c19b4_has_text_with_color(
+            &out_drift,
+            "DRIFT / NOT_VERIFIED:",
+            HAINBUCH_RED
+        ));
+
+        // 6. P1 B Same-Size (`179,852` B) + Identical `mtime` STEP replacement invalidates Desktop cache!
+        let raw_a = std::fs::read(&sem_alu_step).expect("read sem alu bytes");
+        let raw_b = std::fs::read(&flange_step).expect("read flange steel bytes");
+        let target_len = 179_852usize.max(raw_a.len().max(raw_b.len()));
+        let padded_a = c19c2_pad_step_to_len(&raw_a, target_len);
+        let padded_b = c19c2_pad_step_to_len(&raw_b, target_len);
+        assert_eq!(padded_a.len(), target_len);
+        assert_eq!(padded_b.len(), target_len);
+
+        let swap_step = tmp.join("same_size_same_mtime.step");
+        std::fs::write(&swap_step, &padded_a).expect("write padded A");
+        let orig_mtime = std::fs::metadata(&swap_step)
+            .expect("meta A")
+            .modified()
+            .expect("mtime A");
+
+        let mut asm_cache = AssemblyDocument::empty("SameSizeMtimeCacheDesktopAsm");
+        asm_cache.add_step_component(
+            "CachePart",
+            "CP-1",
+            swap_step.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_cache);
+        let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let vol_a = app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("cache build A")
+            .components[0]
+            .volume_mm3;
+        assert!(
+            (vol_a - 207_070.11).abs() < 2.0,
+            "Expected initial DN110 volume ~207,070.11 mm³, got {vol_a:.4}"
+        );
+
+        // Overwrite with padded B (EXACT same size & EXACT same mtime!)
+        std::fs::write(&swap_step, &padded_b).expect("write padded B");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&swap_step)
+            .expect("open for mtime")
+            .set_modified(orig_mtime)
+            .expect("restore identical mtime");
+        let meta_after = std::fs::metadata(&swap_step).expect("meta B");
+        assert_eq!(meta_after.len() as usize, target_len);
+        assert_eq!(meta_after.modified().expect("mtime B"), orig_mtime);
+
+        // Click "Neu loesen" in Desktop UI -> cache MUST invalidate immediately to ~208,317.35 mm³!
+        let _ = c19c2_click_text(&ctx, &mut app, "Neu loesen", 0);
+        let build_b = app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("cache build B");
+        let vol_b = build_b.components[0].volume_mm3;
+        assert!(
+            (vol_b - 208_317.35).abs() < 2.0,
+            "Same-size ({target_len} B) + same-mtime STEP swap MUST invalidate cache (got {vol_b:.4} mm³ instead of ~208,317.35 mm³)"
+        );
+        assert_eq!(
+            build_b.components[0].verified_material,
+            Some(MaterialKind::AlloySteel42CrMo4)
+        );
+
+        eprintln!(
+            "[c19c2-t1] sem_alu={expected_alu_g:.3}g (idle_occt={idle_occt_acqs}) | plain=UNBEKANNT_NA(RED,4_sentinels_untouched,geom_STEP_STL+draft_SVG_PDF_DXF_ok) | override_alu+undo/redo+clear=OK | legacy+drift=RED | cache_swap({target_len}B,same_mtime)={vol_a:.2}->{vol_b:.2}mm3"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cycle 19C2 Task 5 Test 2 (P0 C + Package D Desktop Parity):
+    /// Real multi-frame `egui` E2E test verifying:
+    /// 1. Package D Desktop FEM Gmsh Resolution Diagnostics (`resolved_path`, `source`,
+    ///    `version_string`, `preferred_verified_version == "4.15.2"`, non-monotonic
+    ///    `version_provenance_note`) & actionable `MeshingFailed` diagnostic box in `ui_fem`.
+    /// 2. BOTH manual Desktop pair (`"Kontakt-FEM berechnen"`) AND all-body
+    ///    (`"N-Koerper Kontakt-FEM (Alle)"`) UI paths on stacked-Y `[Steel, Steel]` (`15.70 g`),
+    ///    `[Steel, Alu]` (`10.55 g`), and `[Alu, Alu]` (`5.40 g`) -> 3 distinct
+    ///    `composite_material_sha256` & strict physical ordering `disp(All-Steel) < disp(Mixed) < disp(All-Alu)`,
+    ///    surfacing per-leaf `(leaf_id, material)`, `composite_material_sha256`, and
+    ///    `INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE`!
+    /// 3. Switching unrelated active `PartDocument` between Alu DN110 and Steel leaves BOTH Pair
+    ///    and All-Body assembly FEM hashes & displacements byte-identical!
+    /// 4. Plain STEP & drifted component assemblies fail closed with RED errors while keeping
+    ///    assembly geometry 100% editable (`set_component_pose`)!
+    #[test]
+    fn c19c2_desktop_assembly_fem_pair_and_allbody_per_leaf_material_independent_of_active_doc_e2e()
+    {
+        use crate::ui::theme::HAINBUCH_RED;
+        use hainbuch_core::assembly::AssemblyDocument;
+        use hainbuch_core::fem::{
+            resolve_gmsh_solver_report, run_fem_analysis_on_snapshot, BoundarySide, FemConfig,
+            FemMesherKind, FemStatus, INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE,
+            PREFERRED_VERIFIED_GMSH_VERSION,
+        };
+        use hainbuch_core::fem_physics::ContactMode;
+        use hainbuch_core::MaterialKind;
+        use std::time::Duration;
+
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").ok().as_deref() == Some("1");
+        let gmsh_host_rep = resolve_gmsh_solver_report();
+        if !gmsh_host_rep.is_runnable() {
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 is set, but Gmsh is not runnable: {gmsh_host_rep:?}"
+            );
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_c19c2_desktop_asm_fem_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create c19c2 asm fem temp dir");
+
+        let dn110_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/spannflansch_dn110.hcad");
+        let mut active_alu_doc =
+            PartDocument::load_from_file(&dn110_path).expect("load DN110 for active part");
+        active_alu_doc.assign_material_explicit(MaterialKind::Aluminum6061);
+        let mut active_steel_doc = active_alu_doc.clone();
+        active_steel_doc.assign_material_explicit(MaterialKind::AlloySteel42CrMo4);
+
+        let mut app = HainbuchCadApp::new_headless_for_test(active_alu_doc.clone());
+
+        // 1. Package D: Desktop FEM panel surfaces GmshResolutionReport + MeshingFailed box!
+        app.center_mode = CenterMode::Fem;
+        let _ = app
+            .workspaces
+            .fem
+            .wait_gmsh_probe_settled(Duration::from_secs(15));
+        let out_fem = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let fem_texts = c18_all_texts(&out_fem);
+        let res_rep = app
+            .workspaces
+            .fem
+            .gmsh_resolution_report()
+            .expect("FEM workspace must store GmshResolutionReport");
+        assert!(res_rep.is_runnable());
+        assert!(res_rep.resolved_path.is_some());
+        assert!(res_rep.source.is_some());
+        assert_eq!(
+            res_rep.preferred_verified_version,
+            PREFERRED_VERIFIED_GMSH_VERSION
+        );
+        assert!(
+            fem_texts.iter().any(|t| t.contains("Gmsh-Aufloesung:")
+                && t.contains("bevorzugt verifiziert=4.15.2")),
+            "FEM UI must display Gmsh resolution source/path/version/preferred=4.15.2: {fem_texts:?}"
+        );
+        assert!(
+            fem_texts.iter().any(|t| t.contains("Versions-Provenienz:")),
+            "FEM UI must display honest non-monotonic version provenance note"
+        );
+        // Synthetic MeshingFailed diagnostic visibility check (built on real FemResult)
+        let cube_snap = app.ctrl.capture_fem_snapshot().expect("fem snapshot");
+        let mut failed_fem = run_fem_analysis_on_snapshot(
+            &cube_snap,
+            &FemConfig {
+                grid_resolution: 4,
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n: [0.0, -500.0, 0.0],
+                material: app.ctrl.doc.material,
+                mesher: FemMesherKind::VoxelHex8,
+                ..Default::default()
+            },
+            &hainbuch_core::job::JobContext::new(),
+        )
+        .expect("base fem result");
+        failed_fem.status = FemStatus::MeshingFailed;
+        failed_fem.errors =
+            vec!["Gmsh Tet10 meshing failed [gmsh=4.13.1 | preferred_verified=4.15.2]".into()];
+        app.workspaces.fem.fem_out = Some(failed_fem);
+        let out_mfail = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        let mfail_texts = c18_all_texts(&out_mfail);
+        assert!(
+            c19b4_has_text_with_color(&out_mfail, "FEM-ABBRUCH (MeshingFailed):", HAINBUCH_RED),
+            "MeshingFailed must render RED diagnostic box: {mfail_texts:?}"
+        );
+        assert!(
+            mfail_texts
+                .iter()
+                .any(|t| t.contains("Gmsh-Diagnose:") && t.contains("4.15.2")),
+            "MeshingFailed box must include actionable Gmsh diagnostic: {mfail_texts:?}"
+        );
+        app.workspaces.fem.clear_results();
+
+        // 2. BOTH manual Desktop Pair AND All-Body Contact FEM on stacked-Y [Steel,Steel], [Steel,Alu], [Alu,Alu]
+        app.center_mode = CenterMode::Assembly;
+        let configs = [
+            (
+                "AllSteel",
+                MaterialKind::AlloySteel42CrMo4,
+                MaterialKind::AlloySteel42CrMo4,
+            ),
+            (
+                "MixedSteelAlu",
+                MaterialKind::AlloySteel42CrMo4,
+                MaterialKind::Aluminum6061,
+            ),
+            (
+                "AllAlu",
+                MaterialKind::Aluminum6061,
+                MaterialKind::Aluminum6061,
+            ),
+        ];
+
+        let mut pair_disps = Vec::new();
+        let mut pair_hashes = Vec::new();
+        let mut nbody_disps = Vec::new();
+        let mut nbody_hashes = Vec::new();
+        let mut collapsed_opened = false;
+
+        for (label, lower_mat, upper_mat) in configs {
+            let asm = c19c2_make_stacked_y_assembly(label, lower_mat, upper_mat);
+            app.workspaces.assembly.load_assembly(asm);
+            app.workspaces.assembly.mate_comp_a = 1;
+            app.workspaces.assembly.mate_comp_b = 2;
+            app.workspaces.assembly.contact_mode = ContactMode::Bonded;
+            app.workspaces.assembly.contact_force_y_n = -5_000.0;
+            app.workspaces.assembly.contact_pretension_n = 0.0;
+
+            let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+            if !collapsed_opened {
+                let _ = c19c2_click_text(&ctx, &mut app, "Top-Down In-Context Links", 0);
+                collapsed_opened = true;
+            }
+            let out_pair = c19c2_click_text(&ctx, &mut app, "Kontakt-FEM berechnen", 0);
+            let pair_res = app
+                .workspaces
+                .assembly
+                .contact_result
+                .as_ref()
+                .expect("pair contact result")
+                .as_ref()
+                .unwrap_or_else(|e| panic!("[{label}] pair contact failed: {e}"));
+            let pair_sha = app
+                .workspaces
+                .assembly
+                .contact_composite_material_sha256
+                .clone()
+                .expect("pair composite_material_sha256");
+            pair_disps.push(pair_res.max_displacement_mm);
+            pair_hashes.push(pair_sha.clone());
+
+            let out_nbody = c19c2_click_text(&ctx, &mut app, "N-Koerper Kontakt-FEM (Alle)", 0);
+            let nbody_res = app
+                .workspaces
+                .assembly
+                .nbody_contact_result
+                .as_ref()
+                .expect("nbody contact result")
+                .as_ref()
+                .unwrap_or_else(|e| panic!("[{label}] nbody contact failed: {e}"));
+            let nbody_sha = app
+                .workspaces
+                .assembly
+                .nbody_composite_material_sha256
+                .clone()
+                .expect("nbody composite_material_sha256");
+            nbody_disps.push(nbody_res.max_displacement_mm);
+            nbody_hashes.push(nbody_sha.clone());
+
+            if label == "MixedSteelAlu" {
+                let pair_texts = c18_all_texts(&out_pair);
+                let nbody_texts = c18_all_texts(&out_nbody);
+                assert!(
+                    pair_texts.iter().any(|t| t.contains("root/comp_1#0")
+                        && t.contains("root/comp_2#0")
+                        && t.contains("42CrMo4")
+                        && t.contains("6061")),
+                    "Pair UI must show per-leaf (leaf_id, material): {pair_texts:?}"
+                );
+                assert!(
+                    nbody_texts
+                        .iter()
+                        .any(|t| t.contains(&format!("composite_material_sha256={nbody_sha}"))),
+                    "All-body UI must show composite_material_sha256: {nbody_texts:?}"
+                );
+                assert!(
+                    nbody_texts
+                        .iter()
+                        .any(|t| t.contains(INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE)),
+                    "Assembly FEM UI must display INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE"
+                );
+            }
+        }
+
+        // Strict physical ordering: disp(All-Steel) < disp(Mixed [Steel, Alu]) < disp(All-Alu)
+        assert!(
+            pair_disps[0] < pair_disps[1] && pair_disps[1] < pair_disps[2],
+            "Pair Contact FEM must satisfy disp(Steel) < disp(Mixed) < disp(Alu), got {pair_disps:?}"
+        );
+        assert!(
+            nbody_disps[0] < nbody_disps[1] && nbody_disps[1] < nbody_disps[2],
+            "All-Body Contact FEM must satisfy disp(Steel) < disp(Mixed) < disp(Alu), got {nbody_disps:?}"
+        );
+        assert_ne!(pair_hashes[0], pair_hashes[1]);
+        assert_ne!(pair_hashes[1], pair_hashes[2]);
+        assert_ne!(pair_hashes[0], pair_hashes[2]);
+        assert_ne!(nbody_hashes[0], nbody_hashes[1]);
+        assert_ne!(nbody_hashes[1], nbody_hashes[2]);
+        assert_ne!(nbody_hashes[0], nbody_hashes[2]);
+
+        // 3. Unrelated active PartDocument (Alu DN110 vs Steel DN110) MUST NEVER affect Assembly FEM!
+        let mixed_asm = c19c2_make_stacked_y_assembly(
+            "MixedIndependenceAsm",
+            MaterialKind::AlloySteel42CrMo4,
+            MaterialKind::Aluminum6061,
+        );
+        app.workspaces.assembly.load_assembly(mixed_asm);
+        app.workspaces.assembly.mate_comp_a = 1;
+        app.workspaces.assembly.mate_comp_b = 2;
+        app.workspaces.assembly.contact_mode = ContactMode::Bonded;
+        app.workspaces.assembly.contact_force_y_n = -5_000.0;
+        app.workspaces.assembly.contact_pretension_n = 0.0;
+        let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+
+        // Active doc = Alu DN110
+        app.ctrl.doc = active_alu_doc;
+        let pair_with_alu = app
+            .workspaces
+            .assembly
+            .run_pair_contact_fem()
+            .expect("pair with alu active doc");
+        let pair_sha_alu = app
+            .workspaces
+            .assembly
+            .contact_composite_material_sha256
+            .clone()
+            .expect("pair sha alu");
+        let nbody_with_alu = app
+            .workspaces
+            .assembly
+            .run_nbody_contact_fem()
+            .expect("nbody with alu active doc");
+        let nbody_sha_alu = app
+            .workspaces
+            .assembly
+            .nbody_composite_material_sha256
+            .clone()
+            .expect("nbody sha alu");
+
+        // Switch active doc = Steel DN110 (unrelated!)
+        app.ctrl.doc = active_steel_doc;
+        let pair_with_steel = app
+            .workspaces
+            .assembly
+            .run_pair_contact_fem()
+            .expect("pair with steel active doc");
+        let pair_sha_steel = app
+            .workspaces
+            .assembly
+            .contact_composite_material_sha256
+            .clone()
+            .expect("pair sha steel");
+        let nbody_with_steel = app
+            .workspaces
+            .assembly
+            .run_nbody_contact_fem()
+            .expect("nbody with steel active doc");
+        let nbody_sha_steel = app
+            .workspaces
+            .assembly
+            .nbody_composite_material_sha256
+            .clone()
+            .expect("nbody sha steel");
+
+        assert_eq!(pair_sha_alu, pair_sha_steel);
+        assert_eq!(nbody_sha_alu, nbody_sha_steel);
+        assert!(
+            (pair_with_alu.max_displacement_mm - pair_with_steel.max_displacement_mm).abs() < 1e-12,
+            "Unrelated active PartDocument must NEVER alter Pair Contact FEM displacement"
+        );
+        assert!(
+            (nbody_with_alu.max_displacement_mm - nbody_with_steel.max_displacement_mm).abs()
+                < 1e-12,
+            "Unrelated active PartDocument must NEVER alter N-Body Contact FEM displacement"
+        );
+
+        // 4. Plain STEP & drifted component fail closed (RED errors) while geometry remains editable!
+        let upper_plain_solid = c19c2_make_10mm_cube_doc("PlainUpper", MaterialKind::Aluminum6061)
+            .rebuild(0.2)
+            .solid
+            .expect("plain upper cube solid");
+        let plain_upper_step = tmp.join("plain_upper_cube.step");
+        upper_plain_solid
+            .export_step(&plain_upper_step)
+            .expect("export plain upper cube");
+        let mut asm_unver = AssemblyDocument::empty("UnverFemDesktopAsm");
+        asm_unver.add_part_component(
+            "LowerSteel",
+            "L-1",
+            c19c2_make_10mm_cube_doc("LowerSteel", MaterialKind::AlloySteel42CrMo4),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        asm_unver.add_step_component(
+            "UpperPlainStep",
+            "U-PL",
+            plain_upper_step.clone(),
+            [0.0, 10.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
+        app.workspaces.assembly.load_assembly(asm_unver);
+        app.workspaces.assembly.mate_comp_a = 1;
+        app.workspaces.assembly.mate_comp_b = 2;
+        let _ = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        assert!(app.workspaces.assembly.run_pair_contact_fem().is_err());
+        assert!(app.workspaces.assembly.run_nbody_contact_fem().is_err());
+        let out_unver_err = c19c2_run_active_panel(&ctx, &mut app, c19c2_raw_input_xlarge());
+        assert!(c19b4_has_text_with_color(
+            &out_unver_err,
+            "Kontakt-FEM Fehler:",
+            HAINBUCH_RED
+        ));
+        assert!(c19b4_has_text_with_color(
+            &out_unver_err,
+            "N-Koerper Kontakt-FEM Fehler:",
+            HAINBUCH_RED
+        ));
+        // Geometry MUST stay editable even while FEM fails closed!
+        assert!(app
+            .workspaces
+            .assembly
+            .set_component_pose(2, [0.0, 10.0, 0.0], [0.0; 3]));
+
+        // Explicitly assign Alu -> bound to STEP SHA-256 -> BOTH Pair & All-Body PASS!
+        app.workspaces
+            .assembly
+            .assign_component_material_explicit(2, MaterialKind::Aluminum6061)
+            .expect("explicit assign Alu to UpperPlainStep");
+        assert!(app.workspaces.assembly.run_pair_contact_fem().is_ok());
+        assert!(app.workspaces.assembly.run_nbody_contact_fem().is_ok());
+
+        // Mutate STEP bytes on disk -> drift invalidates bound override -> BOTH Pair & All-Body FAIL CLOSED!
+        let mut drifted_bytes = std::fs::read(&plain_upper_step).expect("read plain upper");
+        drifted_bytes.extend_from_slice(b"\n/* DRIFT_19C2 */\n");
+        std::fs::write(&plain_upper_step, &drifted_bytes).expect("write drifted upper");
+        let _ = app.workspaces.assembly.resolve_and_sync();
+        assert!(app
+            .workspaces
+            .assembly
+            .assembly_out()
+            .expect("drifted fem build")
+            .has_any_material_source_drift());
+        assert!(app.workspaces.assembly.run_pair_contact_fem().is_err());
+        assert!(app.workspaces.assembly.run_nbody_contact_fem().is_err());
+        // Geometry still editable after drift!
+        assert!(app
+            .workspaces
+            .assembly
+            .set_component_pose(2, [0.0, 11.0, 0.0], [0.0; 3]));
+
+        eprintln!(
+            "[c19c2-t2] pair_disp(Steel/Mix/Alu)={:.6}/{:.6}/{:.6}mm | nbody_disp={:.6}/{:.6}/{:.6}mm | active_doc_indep=EXACT | plain+drift=FAIL_CLOSED+EDITABLE | gmsh_diag=4.15.2+MeshingFailed_RED",
+            pair_disps[0],
+            pair_disps[1],
+            pair_disps[2],
+            nbody_disps[0],
+            nbody_disps[1],
+            nbody_disps[2],
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

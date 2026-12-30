@@ -1232,9 +1232,26 @@ pub fn tool_definitions() -> Value {
                     "bolt_pretension_n": { "type": "number", "default": 0.0, "description": "Optional axial bolt preload in Newtons when run_nbody_contact=true" },
                     "grid_resolution": { "type": "integer", "default": 5, "minimum": 4, "maximum": 12, "description": "Mesh grid resolution per body when run_nbody_contact=true" },
                     "deflection": { "type": "number", "default": 0.28 },
+                    "component_materials": {
+                        "type": "array",
+                        "description": "Optional explicit per-component material overrides bound to current source SHA-256 via assign_component_material_explicit (or clear: true to clear override)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "component_id": { "type": "integer" },
+                                "name": { "type": "string" },
+                                "material": { "type": ["string", "null"] },
+                                "clear": { "type": "boolean" }
+                            }
+                        }
+                    },
                     "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },
-                    "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" },
-                    "export_urdf_path": { "type": "string", "description": "Optional path to export ROS/MuJoCo/Isaac URDF XML + companion STL link meshes (SI m/kg)" }
+                    "export_step_path": { "type": "string", "description": "Optional path to export compound STEP (geometry-only; allowed even when component materials are unverified)" },
+                    "export_stl_path": { "type": "string", "description": "Optional path to export compound STL (geometry-only; allowed even when component materials are unverified)" },
+                    "export_bom_csv_path": { "type": "string", "description": "Optional path to export fail-closed verified BOM CSV (fails closed with 0 bytes written when any component material is unverified or drifted)" },
+                    "export_bom_json_path": { "type": "string", "description": "Optional path to export fail-closed verified BOM + per-leaf mass provenance JSON" },
+                    "export_mass_report_path": { "type": "string", "description": "Optional path to export fail-closed offline assembly mass/CoG/BOM JSON report" },
+                    "export_urdf_path": { "type": "string", "description": "Optional path to export ROS/MuJoCo/Isaac URDF XML + companion STL link meshes (SI m/kg; fails closed when any component material is unverified or drifted)" }
                 }
             }
         }),
@@ -1428,6 +1445,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "format": { "type": "string", "enum": ["svg", "pdf", "dxf"], "default": "svg" },
                     "output_path": { "type": "string" },
+                    "target": { "type": "string", "enum": ["part", "assembly"], "description": "Optional explicit drawing target ('part' or 'assembly'); defaults to the active session target" },
+                    "exploded": { "type": "boolean", "default": false, "description": "Optional exploded view flag when generating an assembly drawing" },
                     "title": { "type": "string" },
                     "part_number": { "type": "string" },
                     "revision": { "type": "string" },

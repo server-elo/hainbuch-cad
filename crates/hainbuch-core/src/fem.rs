@@ -2020,16 +2020,32 @@ pub struct ContactBodyInput<'a> {
     pub explicit_provenance: Option<&'a hainbuch_kernel::TessellationProvenance>,
 }
 
+/// Explicit honesty boundary note carried by internal cryptographic sealing helpers:
+/// internal cryptographic digests verify CAD model, B-Rep, pose, mesh, and per-leaf material
+/// provenance integrity only — NEVER external physical/experimental validation.
+pub const INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE: &str = "Internal cryptographic sealing verifies CAD model, B-Rep, pose, mesh, and per-leaf material provenance integrity only; it does NOT constitute external physical/experimental validation.";
+
 /// Immutable cryptographic binding summary for one participating body in a
 /// [`MultiBodyContactSnapshot`].
+///
+/// Note: internal cryptographic sealing verifies model and material integrity only, NOT
+/// external physical validation ([`INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContactBodyBindingSummary {
     pub name: String,
+    /// Stable deterministic assembly leaf ID (`BuiltAssemblyPart::leaf_id`) when captured from
+    /// an [`crate::assembly::AssemblyBuildOutput`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id: Option<String>,
     pub world_transform_4x4: [[f64; 4]; 4],
     pub material: MaterialKind,
     pub brep_solid_sha256: String,
     pub geometry_mesh_sha256: String,
     pub material_sha256: String,
+    /// Canonical per-leaf material provenance digest (`BuiltAssemblyPart::material_provenance_sha256`)
+    /// binding material status, source SHA-256, sidecar SHA-256, and drift state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_provenance_sha256: Option<String>,
     pub provenance_trust: MeshProvenanceTrust,
 }
 
@@ -2105,12 +2121,36 @@ impl MultiBodyContactSnapshot {
             push_len_prefixed_bytes(&mut geom_buf, s.geometry_mesh_sha256.as_bytes());
             mat_buf.extend_from_slice(&(idx as u64).to_le_bytes());
             push_len_prefixed_bytes(&mut mat_buf, s.material_sha256.as_bytes());
+            if let Some(ref leaf_id) = s.leaf_id {
+                mat_buf.push(1);
+                push_len_prefixed_bytes(&mut mat_buf, leaf_id.as_bytes());
+            } else {
+                mat_buf.push(0);
+            }
+            if let Some(ref prov_sha) = s.material_provenance_sha256 {
+                mat_buf.push(1);
+                push_len_prefixed_bytes(&mut mat_buf, prov_sha.as_bytes());
+            } else {
+                mat_buf.push(0);
+            }
 
             model_buf.extend_from_slice(&(idx as u64).to_le_bytes());
             push_len_prefixed_bytes(&mut model_buf, s.name.as_bytes());
+            if let Some(ref leaf_id) = s.leaf_id {
+                model_buf.push(1);
+                push_len_prefixed_bytes(&mut model_buf, leaf_id.as_bytes());
+            } else {
+                model_buf.push(0);
+            }
             push_len_prefixed_bytes(&mut model_buf, s.brep_solid_sha256.as_bytes());
             push_len_prefixed_bytes(&mut model_buf, s.geometry_mesh_sha256.as_bytes());
             push_len_prefixed_bytes(&mut model_buf, s.material_sha256.as_bytes());
+            if let Some(ref prov_sha) = s.material_provenance_sha256 {
+                model_buf.push(1);
+                push_len_prefixed_bytes(&mut model_buf, prov_sha.as_bytes());
+            } else {
+                model_buf.push(0);
+            }
             for row in &s.world_transform_4x4 {
                 for &v in row {
                     push_f64_canonical(&mut model_buf, v, "contact.model.world_transform_4x4")?;
@@ -2151,6 +2191,14 @@ impl MultiBodyContactSnapshot {
 
     fn capture_single_body(
         input: &ContactBodyInput<'_>,
+    ) -> Result<ContactBodySnapshotEntry, String> {
+        Self::capture_single_body_with_leaf(input, None, None)
+    }
+
+    fn capture_single_body_with_leaf(
+        input: &ContactBodyInput<'_>,
+        leaf_id: Option<String>,
+        material_provenance_sha256: Option<String>,
     ) -> Result<ContactBodySnapshotEntry, String> {
         validate_transform_4x4(&input.world_transform_4x4, input.name)?;
         let (actual_mp, provenance_trust) = verify_solid_matches_mesh_and_mass_props_with_trust(
@@ -2194,11 +2242,13 @@ impl MultiBodyContactSnapshot {
             mass_props: *input.mass_props,
             summary: ContactBodyBindingSummary {
                 name: input.name.to_string(),
+                leaf_id,
                 world_transform_4x4: input.world_transform_4x4,
                 material: input.material,
                 brep_solid_sha256,
                 geometry_mesh_sha256,
                 material_sha256,
+                material_provenance_sha256,
                 provenance_trust,
             },
             tessellation_provenance,
@@ -2261,8 +2311,178 @@ impl MultiBodyContactSnapshot {
     }
 
     /// Captures an immutable multi-body contact snapshot directly from a solved
-    /// [`crate::assembly::AssemblyBuildOutput`], authoritatively tessellating every built world
-    /// solid so all valid assembly bodies receive `MeshProvenanceTrust::AuthoritativeCoupled`.
+    /// [`crate::assembly::AssemblyBuildOutput`], pulling ordered
+    /// `(leaf_id, verified_material, material_provenance_sha256)` directly from
+    /// [`crate::assembly::AssemblyBuildOutput::verified_per_leaf_materials`].
+    ///
+    /// Fails closed on ANY blocking assembly error, `< 2` built bodies, or ANY
+    /// unknown/unassigned/drifted/legacy-unbound component leaf — with ZERO external caller
+    /// material vector and ZERO unrelated active document influence.
+    ///
+    /// Note: internal cryptographic sealing verifies CAD model, B-Rep, pose, mesh, and per-leaf
+    /// material provenance integrity only; it does NOT constitute external physical validation
+    /// ([`INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE`]).
+    pub fn capture_from_assembly_authoritative(
+        assembly_name: impl Into<String>,
+        assembly_out: &crate::assembly::AssemblyBuildOutput,
+    ) -> Result<Self, String> {
+        if assembly_out.has_blocking_errors() {
+            return Err(
+                "AssemblyBuildOutput hat blockierende Fehler (missing_components oder Inconsistent) — kein Contact-Snapshot moeglich."
+                    .into(),
+            );
+        }
+        if assembly_out.component_parts.len() < 2 {
+            return Err(
+                "MultiBodyContactSnapshot::capture_from_assembly_authoritative erfordert mindestens 2 gebaute Baugruppen-Koerper."
+                    .into(),
+            );
+        }
+        if !assembly_out.material_warnings.is_empty() {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_from_assembly_authoritative abgelehnt (fail-closed): Baugruppe enthaelt Komponenten ohne verifizierten Werkstoff ({}).",
+                assembly_out.material_warnings.join(" | ")
+            ));
+        }
+        let per_leaf = assembly_out.verified_per_leaf_materials()?;
+        if per_leaf.len() != assembly_out.component_parts.len() {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_from_assembly_authoritative abgelehnt (fail-closed): Anzahl verifizierter Blatt-Werkstoffe ({}) stimmt nicht mit Anzahl Baugruppen-Koerper ({}) ueberein.",
+                per_leaf.len(),
+                assembly_out.component_parts.len()
+            ));
+        }
+        let mut entries = Vec::with_capacity(assembly_out.component_parts.len());
+        for (idx, (part, (leaf_id, mat, prov_sha))) in assembly_out
+            .component_parts
+            .iter()
+            .zip(per_leaf)
+            .enumerate()
+        {
+            let auth_mat = part.authoritative_material()?;
+            if auth_mat != mat {
+                return Err(format!(
+                    "MultiBodyContactSnapshot::capture_from_assembly_authoritative abgelehnt (fail-closed): Blatt '{}' (Index {idx}, leaf_id='{leaf_id}') Werkstoff-Inkonsistenz ({:?} vs {:?}).",
+                    part.name, auth_mat, mat
+                ));
+            }
+            if leaf_id.trim().is_empty() || prov_sha.trim().is_empty() {
+                return Err(format!(
+                    "MultiBodyContactSnapshot::capture_from_assembly_authoritative abgelehnt (fail-closed): Blatt '{}' (Index {idx}) hat unvollstaendige leaf_id/material_provenance_sha256.",
+                    part.name
+                ));
+            }
+            let mp = part.solid.mass_properties();
+            let auth = part
+                .solid
+                .tessellate_authoritative(0.5, 0.35)
+                .map_err(|e| {
+                    format!(
+                        "Autoritative Tessellierung fuer '{}' fehlgeschlagen: {e}",
+                        part.name
+                    )
+                })?;
+            entries.push(Self::capture_single_body_with_leaf(
+                &ContactBodyInput {
+                    name: &part.name,
+                    solid: &part.solid,
+                    mesh: auth.mesh(),
+                    mass_props: &mp,
+                    material: mat,
+                    world_transform_4x4: identity_transform_4x4(),
+                    explicit_provenance: Some(auth.provenance()),
+                },
+                Some(leaf_id),
+                Some(prov_sha),
+            )?);
+        }
+        Self::finalize(assembly_name, None, None, entries)
+    }
+
+    /// Captures an immutable authoritative 2-body contact pair directly from two distinct built
+    /// leaves (`body_a_idx`, `body_b_idx`) of a solved [`crate::assembly::AssemblyBuildOutput`],
+    /// binding each leaf strictly to its own [`crate::assembly::BuiltAssemblyPart::authoritative_material`]
+    /// and `material_provenance_sha256` (never a hardcoded steel or active-part fallback).
+    ///
+    /// Note: internal cryptographic sealing verifies CAD model, B-Rep, pose, mesh, and per-leaf
+    /// material provenance integrity only; it does NOT constitute external physical validation
+    /// ([`INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE`]).
+    pub fn capture_pair_from_assembly(
+        assembly_name: impl Into<String>,
+        assembly_out: &crate::assembly::AssemblyBuildOutput,
+        body_a_idx: usize,
+        body_b_idx: usize,
+    ) -> Result<Self, String> {
+        if assembly_out.has_blocking_errors() {
+            return Err(
+                "AssemblyBuildOutput hat blockierende Fehler (missing_components oder Inconsistent) — kein 2-Koerper-Contact-Snapshot moeglich."
+                    .into(),
+            );
+        }
+        if body_a_idx == body_b_idx {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_pair_from_assembly erfordert 2 verschiedene Koerper-Indizes (erhalten: {body_a_idx} == {body_b_idx})."
+            ));
+        }
+        let n_parts = assembly_out.component_parts.len();
+        let Some(part_a) = assembly_out.component_parts.get(body_a_idx) else {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_pair_from_assembly: body_a_idx={body_a_idx} ausserhalb [0, {n_parts})."
+            ));
+        };
+        let Some(part_b) = assembly_out.component_parts.get(body_b_idx) else {
+            return Err(format!(
+                "MultiBodyContactSnapshot::capture_pair_from_assembly: body_b_idx={body_b_idx} ausserhalb [0, {n_parts})."
+            ));
+        };
+
+        let mut entries = Vec::with_capacity(2);
+        for (slot_idx, part) in [(body_a_idx, part_a), (body_b_idx, part_b)] {
+            let mat = part.authoritative_material()?;
+            if part.leaf_id.trim().is_empty() || part.material_provenance_sha256.trim().is_empty() {
+                return Err(format!(
+                    "MultiBodyContactSnapshot::capture_pair_from_assembly abgelehnt (fail-closed): Komponente '{}' (Index {slot_idx}) hat unvollstaendige leaf_id/material_provenance_sha256.",
+                    part.name
+                ));
+            }
+            let mp = part.solid.mass_properties();
+            let auth = part
+                .solid
+                .tessellate_authoritative(0.5, 0.35)
+                .map_err(|e| {
+                    format!(
+                        "Autoritative Tessellierung fuer '{}' fehlgeschlagen: {e}",
+                        part.name
+                    )
+                })?;
+            entries.push(Self::capture_single_body_with_leaf(
+                &ContactBodyInput {
+                    name: &part.name,
+                    solid: &part.solid,
+                    mesh: auth.mesh(),
+                    mass_props: &mp,
+                    material: mat,
+                    world_transform_4x4: identity_transform_4x4(),
+                    explicit_provenance: Some(auth.provenance()),
+                },
+                Some(part.leaf_id.clone()),
+                Some(part.material_provenance_sha256.clone()),
+            )?);
+        }
+        Self::finalize(assembly_name, None, None, entries)
+    }
+
+    /// Captures an immutable multi-body contact snapshot directly from a solved
+    /// [`crate::assembly::AssemblyBuildOutput`], validating that `materials` matches every leaf's
+    /// authoritative material from [`crate::assembly::AssemblyBuildOutput::verified_per_leaf_materials`]
+    /// at every index (rejecting short vectors, swapped materials, unknown/unassigned, legacy-unbound,
+    /// and drifted external CAD sources fail-closed).
+    ///
+    /// Prefer [`Self::capture_from_assembly_authoritative`] for new callers so no redundant
+    /// external material vector is needed.
+    ///
+    /// Note: internal cryptographic sealing verifies model and material integrity only, NOT
+    /// external physical validation ([`INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE`]).
     pub fn capture_from_assembly(
         assembly_name: impl Into<String>,
         assembly_out: &crate::assembly::AssemblyBuildOutput,
@@ -2286,42 +2506,29 @@ impl MultiBodyContactSnapshot {
                 assembly_out.material_warnings.join(" | ")
             ));
         }
-        if materials.len() != assembly_out.component_parts.len() {
+        let expected = assembly_out.verified_per_leaf_materials()?;
+        if materials.len() != expected.len() {
             return Err(format!(
                 "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Anzahl uebergebener Werkstoffe ({}) stimmt nicht mit Anzahl Baugruppen-Koerper ({}) ueberein — kein stillschweigender Stahl-Fallback zulaessig.",
                 materials.len(),
-                assembly_out.component_parts.len()
+                expected.len()
             ));
         }
-        let mut entries = Vec::with_capacity(assembly_out.component_parts.len());
-        for (idx, part) in assembly_out.component_parts.iter().enumerate() {
-            let mp = part.solid.mass_properties();
-            let auth = part
-                .solid
-                .tessellate_authoritative(0.5, 0.35)
-                .map_err(|e| {
-                    format!(
-                        "Autoritative Tessellierung fuer '{}' fehlgeschlagen: {e}",
-                        part.name
-                    )
-                })?;
-            let Some(&mat) = materials.get(idx) else {
+        for (idx, ((part, (leaf_id, expected_mat, _)), &caller_mat)) in assembly_out
+            .component_parts
+            .iter()
+            .zip(expected.iter())
+            .zip(materials.iter())
+            .enumerate()
+        {
+            if caller_mat != *expected_mat {
                 return Err(format!(
-                    "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Werkstoff fuer Komponente '{}' (Index {idx}) fehlt.",
-                    part.name
+                    "MultiBodyContactSnapshot::capture_from_assembly abgelehnt (fail-closed): Werkstoff-Mismatch an Komponente '{}' (Index {idx}, leaf_id='{leaf_id}'): uebergeben={:?}, autoritativ={:?}.",
+                    part.name, caller_mat, expected_mat
                 ));
-            };
-            entries.push(Self::capture_single_body(&ContactBodyInput {
-                name: &part.name,
-                solid: &part.solid,
-                mesh: auth.mesh(),
-                mass_props: &mp,
-                material: mat,
-                world_transform_4x4: identity_transform_4x4(),
-                explicit_provenance: Some(auth.provenance()),
-            })?);
+            }
         }
-        Self::finalize(assembly_name, None, None, entries)
+        Self::capture_from_assembly_authoritative(assembly_name, assembly_out)
     }
 
     pub fn snapshot_name(&self) -> &str {
@@ -2362,6 +2569,12 @@ impl MultiBodyContactSnapshot {
 
     pub fn composite_tnp_sha256(&self) -> &str {
         &self.composite_tnp_sha256
+    }
+
+    /// Explicit honesty boundary note clarifying that internal cryptographic sealing verifies
+    /// model/material integrity only and NOT external physical validation.
+    pub fn integrity_boundary_note(&self) -> &'static str {
+        INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE
     }
 
     pub fn aggregate_provenance_trust(&self) -> MeshProvenanceTrust {
@@ -9059,8 +9272,128 @@ fn fail_fem(
     }
 }
 
-/// Minimum supported Gmsh version (`4.8`) required for Netgen-free OpenCASCADE healing & OptHom.
+/// Minimum declared Gmsh CLI/OCC syntax compatibility version (`4.8`).
+///
+/// **Non-Monotonic Version Provenance:** Curved `Tet10` meshing reliability is NOT monotonic
+/// across Gmsh versions. Official **`4.15.2`** is verified on Linux Debian 13 & macOS ARM64;
+/// Ubuntu Jammy `4.8.4` satisfies this CLI floor but is untested for curved `Tet10`; Debian
+/// `4.13.1` has a known failure on curved DN110 20 mm R1.0 under single-shot meshing.
 pub const MIN_SUPPORTED_GMSH_VERSION: (u32, u32) = (4, 8);
+
+/// Preferred Gmsh release verified on Linux Debian 13 & macOS ARM64 for curved `Tet10` meshing.
+pub const PREFERRED_VERIFIED_GMSH_VERSION: &str = "4.15.2";
+
+/// Provenance tier indicating where a Gmsh candidate binary was discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GmshResolutionSource {
+    /// Explicit environment override (`GMSH_BIN` or `HAINBUCH_GMSH_BIN`), strictly fail-closed.
+    EnvOverride,
+    /// Co-located / bundled beside the running executable (`<exe-dir>`, `<exe-dir>/bin`, `<exe-dir>/../bin`).
+    BundledExeDir,
+    /// Discovered via the process `PATH` environment variable.
+    SystemPath,
+    /// Checked via standard OS fallback paths (`/opt/homebrew/bin/gmsh`, `/usr/local/bin/gmsh`, `/usr/bin/gmsh`).
+    StandardFallback,
+}
+
+impl GmshResolutionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "EnvOverride",
+            Self::BundledExeDir => "BundledExeDir",
+            Self::SystemPath => "SystemPath",
+            Self::StandardFallback => "StandardFallback",
+        }
+    }
+}
+
+/// Per-candidate probe outcome recorded during [`resolve_gmsh_solver_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmshCandidateCheck {
+    pub path: PathBuf,
+    pub source: GmshResolutionSource,
+    pub runnable: bool,
+    pub detail: String,
+}
+
+/// Honest, provenance-carrying Gmsh solver resolution report.
+///
+/// Records exact resolved path, resolution source (`EnvOverride`, `BundledExeDir`, `SystemPath`,
+/// `StandardFallback`), parsed `(major, minor, patch)`, explicit non-monotonic version provenance
+/// (NEVER claiming a false monotonic `>= 4.8` curved-`Tet10` guarantee), and every candidate probe
+/// outcome including broken/non-runnable bundled binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmshResolutionReport {
+    pub resolved_path: Option<PathBuf>,
+    pub source: Option<GmshResolutionSource>,
+    pub version_string: Option<String>,
+    pub version_major: Option<u32>,
+    pub version_minor: Option<u32>,
+    pub version_patch: Option<u32>,
+    pub min_declared_version: String,
+    pub preferred_verified_version: String,
+    pub version_provenance_note: String,
+    pub status: SolverProbeStatus,
+    #[serde(default)]
+    pub candidates_checked: Vec<GmshCandidateCheck>,
+    pub diagnostic: String,
+}
+
+impl GmshResolutionReport {
+    /// Returns `true` ONLY when a genuinely runnable, version-compatible Gmsh binary was resolved.
+    pub fn is_runnable(&self) -> bool {
+        self.status.is_runnable()
+    }
+
+    /// Returns `true` when the resolved version matches the known problematic Debian `4.13.1` build
+    /// for curved DN110 20 mm R1.0 single-shot `Tet10` meshing.
+    pub fn is_known_problematic_debian_4_13_1(&self) -> bool {
+        matches!(
+            (self.version_major, self.version_minor, self.version_patch),
+            (Some(4), Some(13), Some(1))
+        )
+    }
+}
+
+/// Parses `(major, minor, optional_patch)` from a validated Gmsh version string
+/// (e.g. `"4.15.2-git"` -> `Some((4, 15, Some(2)))`, `"4.13.1"` -> `Some((4, 13, Some(1)))`).
+pub fn parse_gmsh_version_triplet(version_string: &str) -> Option<(u32, u32, Option<u32>)> {
+    let core = version_string.trim().split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: Option<u32> = parts.next().and_then(|p| p.parse().ok());
+    Some((major, minor, patch))
+}
+
+/// Returns an honest, non-monotonic version provenance note for a resolved Gmsh version.
+/// Never claims that `>= 4.8` monotonically guarantees curved `Tet10` reliability.
+pub fn gmsh_version_provenance_note(
+    version_string: Option<&str>,
+    major: Option<u32>,
+    minor: Option<u32>,
+    patch: Option<u32>,
+) -> String {
+    match (version_string, major, minor, patch) {
+        (Some(v), Some(4), Some(15), Some(2)) => format!(
+            "Gmsh {v}: preferred verified release ({PREFERRED_VERIFIED_GMSH_VERSION}, verified on Linux Debian 13 & macOS ARM64). Non-monotonic version provenance: 4.8.4 (Ubuntu Jammy) is untested for curved Tet10; 4.13.1 (Debian) has known single-shot failures on curved DN110 20 mm R1.0."
+        ),
+        (Some(v), Some(4), Some(13), Some(1)) => format!(
+            "WARNING: Gmsh {v} has a known Debian failure on curved DN110 20 mm R1.0 Tet10 under single-shot meshing. Official Gmsh {PREFERRED_VERIFIED_GMSH_VERSION} (verified on Linux Debian 13 & macOS ARM64) is strongly recommended. Non-monotonic version provenance: 4.8.4 (Ubuntu Jammy) is untested."
+        ),
+        (Some(v), Some(4), Some(8), _) => format!(
+            "NOTICE: Gmsh {v} satisfies the declared {}.{} CLI floor only and is UNTESTED for curved Tet10 (e.g. Ubuntu Jammy 4.8.4). Official Gmsh {PREFERRED_VERIFIED_GMSH_VERSION} (verified on Linux Debian 13 & macOS ARM64) is recommended; version reliability is non-monotonic (4.13.1 Debian has known curved DN110 20 mm R1.0 single-shot failures).",
+            MIN_SUPPORTED_GMSH_VERSION.0, MIN_SUPPORTED_GMSH_VERSION.1
+        ),
+        (Some(v), _, _, _) => format!(
+            "Gmsh {v} satisfies the declared {}.{} CLI floor; curved Tet10 reliability is non-monotonic across releases (preferred verified: {PREFERRED_VERIFIED_GMSH_VERSION} on Linux Debian 13 & macOS ARM64; 4.8.4 Jammy untested; 4.13.1 Debian known curved DN110 20 mm R1.0 single-shot failure).",
+            MIN_SUPPORTED_GMSH_VERSION.0, MIN_SUPPORTED_GMSH_VERSION.1
+        ),
+        (None, _, _, _) => format!(
+            "No runnable Gmsh binary resolved. Official Gmsh {PREFERRED_VERIFIED_GMSH_VERSION} is preferred and verified on Linux Debian 13 & macOS ARM64 (non-monotonic provenance: 4.8.4 Jammy untested; 4.13.1 Debian known curved DN110 20 mm R1.0 single-shot failure)."
+        ),
+    }
+}
 
 /// Default bounded subprocess timeout (seconds) for solver capability/version probes.
 pub const DEFAULT_SOLVER_PROBE_TIMEOUT_SECS: u64 = 5;
@@ -9520,6 +9853,7 @@ struct CachedGmshProbe {
     env_override: Option<String>,
     candidate_fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)>,
     report: SolverProbeReport,
+    resolution_report: GmshResolutionReport,
 }
 
 fn gmsh_probe_cache() -> &'static std::sync::Mutex<Option<CachedGmshProbe>> {
@@ -9528,19 +9862,29 @@ fn gmsh_probe_cache() -> &'static std::sync::Mutex<Option<CachedGmshProbe>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
-    if let Some(env_bin) = std::env::var_os("GMSH_BIN") {
-        let trimmed = env_bin.to_string_lossy().trim().to_string();
-        if !trimmed.is_empty() {
-            return (Some(trimmed.clone()), vec![PathBuf::from(trimmed)]);
+fn collect_gmsh_candidates_with_source() -> (Option<String>, Vec<(PathBuf, GmshResolutionSource)>) {
+    for env_key in ["GMSH_BIN", "HAINBUCH_GMSH_BIN"] {
+        if let Some(env_bin) = std::env::var_os(env_key) {
+            let trimmed = env_bin.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                return (
+                    Some(trimmed.clone()),
+                    vec![(PathBuf::from(trimmed), GmshResolutionSource::EnvOverride)],
+                );
+            }
         }
     }
 
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            out.push(p);
+    let mut out: Vec<(PathBuf, GmshResolutionSource)> = Vec::new();
+    let mut seen_raw: HashSet<PathBuf> = HashSet::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf, source: GmshResolutionSource| {
+        if p.as_os_str().is_empty() || !seen_raw.insert(p.clone()) {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_canon.insert(canon) {
+            out.push((p, source));
         }
     };
 
@@ -9550,7 +9894,18 @@ fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
     const NAMES: [&str; 2] = ["gmsh", "gmsh.exe"];
 
     if let Ok(exe) = std::env::current_exe() {
+        let mut exe_dirs: Vec<PathBuf> = Vec::new();
         if let Some(dir) = exe.parent() {
+            exe_dirs.push(dir.to_path_buf());
+        }
+        if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
+            if let Some(cdir) = canon_exe.parent() {
+                if !exe_dirs.iter().any(|d| d == cdir) {
+                    exe_dirs.push(cdir.to_path_buf());
+                }
+            }
+        }
+        for dir in exe_dirs {
             for rel in [
                 dir.to_path_buf(),
                 dir.join("bin"),
@@ -9558,8 +9913,8 @@ fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
             ] {
                 for name in NAMES {
                     let cand = rel.join(name);
-                    if cand.exists() {
-                        push_unique(cand);
+                    if cand.exists() || cand.symlink_metadata().is_ok() {
+                        push_unique(cand, GmshResolutionSource::BundledExeDir);
                     }
                 }
             }
@@ -9570,8 +9925,8 @@ fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
         for dir in std::env::split_paths(&path_var) {
             for name in NAMES {
                 let cand = dir.join(name);
-                if cand.exists() {
-                    push_unique(cand);
+                if cand.exists() || cand.symlink_metadata().is_ok() {
+                    push_unique(cand, GmshResolutionSource::SystemPath);
                 }
             }
         }
@@ -9583,89 +9938,285 @@ fn collect_gmsh_candidates() -> (Option<String>, Vec<PathBuf>) {
         "/usr/bin/gmsh",
     ] {
         let pb = PathBuf::from(std_path);
-        if pb.exists() {
-            push_unique(pb);
+        if pb.exists() || pb.symlink_metadata().is_ok() {
+            push_unique(pb, GmshResolutionSource::StandardFallback);
         }
     }
 
     (None, out)
 }
 
-fn probe_gmsh_solver_uncached() -> (CachedGmshProbe, SolverProbeReport) {
-    let (env_override, candidates) = collect_gmsh_candidates();
-    let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS);
-    let mut checked: Vec<PathBuf> = Vec::new();
-    let mut diagnostics: Vec<String> = Vec::new();
-    let mut fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = Vec::new();
-    let mut first_located_err: Option<(PathBuf, String)> = None;
+/// Pure, env-mutation-free Gmsh candidate resolution engine used by
+/// [`resolve_gmsh_solver_report_uncached`] and hermetic tests.
+///
+/// Never assumes an existing file (including a bundled `exe-dir/bin/gmsh`) is runnable without
+/// executing a bounded version probe; records every failed candidate honestly in
+/// `candidates_checked` and `diagnostic`.
+pub fn resolve_gmsh_from_candidates(
+    env_override: Option<String>,
+    candidates: &[(PathBuf, GmshResolutionSource)],
+    timeout: Duration,
+) -> GmshResolutionReport {
+    resolve_gmsh_from_candidates_internal(env_override, candidates, timeout).1
+}
 
-    for cand in &candidates {
-        checked.push(cand.clone());
+fn resolve_gmsh_from_candidates_internal(
+    env_override: Option<String>,
+    candidates: &[(PathBuf, GmshResolutionSource)],
+    timeout: Duration,
+) -> (
+    Vec<(PathBuf, Option<SolverBinaryFingerprint>)>,
+    GmshResolutionReport,
+    SolverProbeReport,
+) {
+    let min_declared_version = format!(
+        "{}.{}",
+        MIN_SUPPORTED_GMSH_VERSION.0, MIN_SUPPORTED_GMSH_VERSION.1
+    );
+    let preferred_verified_version = PREFERRED_VERIFIED_GMSH_VERSION.to_string();
+    let mut checked_paths: Vec<PathBuf> = Vec::new();
+    let mut checked_details: Vec<GmshCandidateCheck> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut rejected_notes: Vec<String> = Vec::new();
+    let mut fingerprints: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = Vec::new();
+    let mut first_located_err: Option<(PathBuf, GmshResolutionSource, String)> = None;
+
+    for (cand, source) in candidates {
+        checked_paths.push(cand.clone());
         let fp = compute_solver_binary_fingerprint(cand, env_override.clone());
         fingerprints.push((cand.clone(), fp));
         let status = probe_gmsh_binary_at_with_env(cand, timeout, env_override.clone());
         match status {
-            SolverProbeStatus::RunnableVersionCompatible { ref diagnostic, .. }
-            | SolverProbeStatus::VerifiedMinimalExecution { ref diagnostic, .. } => {
-                diagnostics.push(diagnostic.clone());
-                let report = SolverProbeReport {
+            SolverProbeStatus::RunnableVersionCompatible {
+                ref path,
+                ref version_string,
+                version_major,
+                version_minor,
+                ref diagnostic,
+                ..
+            } => {
+                let version_patch =
+                    parse_gmsh_version_triplet(version_string).and_then(|(_, _, p)| p);
+                checked_details.push(GmshCandidateCheck {
+                    path: path.clone(),
+                    source: *source,
+                    runnable: true,
+                    detail: diagnostic.clone(),
+                });
+                diagnostics.push(format!("[{}] {diagnostic}", source.as_str()));
+                let provenance_note = gmsh_version_provenance_note(
+                    Some(version_string.as_str()),
+                    Some(version_major),
+                    Some(version_minor),
+                    version_patch,
+                );
+                let summary_diag = if rejected_notes.is_empty() {
+                    format!(
+                        "Gmsh {version_string} resolved via {} at '{}'. {provenance_note}",
+                        source.as_str(),
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "Gmsh {version_string} resolved via {} at '{}' (higher-precedence candidates rejected: {}). {provenance_note}",
+                        source.as_str(),
+                        path.display(),
+                        rejected_notes.join(" | ")
+                    )
+                };
+                let probe_report = SolverProbeReport {
                     solver_name: "gmsh".into(),
-                    status,
-                    candidate_paths_checked: checked,
+                    status: status.clone(),
+                    candidate_paths_checked: checked_paths,
                     diagnostics,
                 };
-                let cache_entry = CachedGmshProbe {
-                    env_override,
-                    candidate_fingerprints: fingerprints,
-                    report: report.clone(),
+                let res_report = GmshResolutionReport {
+                    resolved_path: Some(path.clone()),
+                    source: Some(*source),
+                    version_string: Some(version_string.clone()),
+                    version_major: Some(version_major),
+                    version_minor: Some(version_minor),
+                    version_patch,
+                    min_declared_version,
+                    preferred_verified_version,
+                    version_provenance_note: provenance_note,
+                    status,
+                    candidates_checked: checked_details,
+                    diagnostic: summary_diag,
                 };
-                return (cache_entry, report);
+                return (fingerprints, res_report, probe_report);
+            }
+            SolverProbeStatus::VerifiedMinimalExecution {
+                ref path,
+                ref version_string,
+                ref diagnostic,
+                ..
+            } => {
+                let parsed = parse_gmsh_version_triplet(version_string);
+                let version_major = parsed.map(|(maj, _, _)| maj);
+                let version_minor = parsed.map(|(_, min, _)| min);
+                let version_patch = parsed.and_then(|(_, _, p)| p);
+                checked_details.push(GmshCandidateCheck {
+                    path: path.clone(),
+                    source: *source,
+                    runnable: true,
+                    detail: diagnostic.clone(),
+                });
+                diagnostics.push(format!("[{}] {diagnostic}", source.as_str()));
+                let provenance_note = gmsh_version_provenance_note(
+                    Some(version_string.as_str()),
+                    version_major,
+                    version_minor,
+                    version_patch,
+                );
+                let summary_diag = if rejected_notes.is_empty() {
+                    format!(
+                        "Gmsh {version_string} resolved via {} at '{}'. {provenance_note}",
+                        source.as_str(),
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "Gmsh {version_string} resolved via {} at '{}' (higher-precedence candidates rejected: {}). {provenance_note}",
+                        source.as_str(),
+                        path.display(),
+                        rejected_notes.join(" | ")
+                    )
+                };
+                let probe_report = SolverProbeReport {
+                    solver_name: "gmsh".into(),
+                    status: status.clone(),
+                    candidate_paths_checked: checked_paths,
+                    diagnostics,
+                };
+                let res_report = GmshResolutionReport {
+                    resolved_path: Some(path.clone()),
+                    source: Some(*source),
+                    version_string: Some(version_string.clone()),
+                    version_major,
+                    version_minor,
+                    version_patch,
+                    min_declared_version,
+                    preferred_verified_version,
+                    version_provenance_note: provenance_note,
+                    status,
+                    candidates_checked: checked_details,
+                    diagnostic: summary_diag,
+                };
+                return (fingerprints, res_report, probe_report);
             }
             SolverProbeStatus::LocatedNotRunnable { path, reason } => {
-                diagnostics.push(format!("{}: {reason}", path.display()));
+                let msg = format!("[{}] {}: {reason}", source.as_str(), path.display());
+                checked_details.push(GmshCandidateCheck {
+                    path: path.clone(),
+                    source: *source,
+                    runnable: false,
+                    detail: reason.clone(),
+                });
+                diagnostics.push(msg.clone());
+                rejected_notes.push(msg);
                 if first_located_err.is_none() {
-                    first_located_err = Some((path, reason));
+                    first_located_err = Some((path, *source, reason));
                 }
             }
             SolverProbeStatus::NotFound => {
-                diagnostics.push(format!("{}: Datei nicht gefunden", cand.display()));
+                let reason = if cand.symlink_metadata().is_ok() {
+                    "Defekter Symlink (Ziel existiert nicht)".to_string()
+                } else {
+                    "Datei nicht gefunden".to_string()
+                };
+                let msg = format!("[{}] {}: {reason}", source.as_str(), cand.display());
+                checked_details.push(GmshCandidateCheck {
+                    path: cand.clone(),
+                    source: *source,
+                    runnable: false,
+                    detail: reason.clone(),
+                });
+                diagnostics.push(msg.clone());
+                rejected_notes.push(msg);
+                if cand.symlink_metadata().is_ok() && first_located_err.is_none() {
+                    first_located_err = Some((cand.clone(), *source, reason));
+                }
             }
         }
     }
 
-    let status = match first_located_err {
-        Some((path, reason)) => SolverProbeStatus::LocatedNotRunnable { path, reason },
+    let provenance_note = gmsh_version_provenance_note(None, None, None, None);
+    let (status, summary_diag) = match first_located_err {
+        Some((path, src, reason)) => {
+            let summary = format!(
+                "Kein ausfuehrbares Gmsh gefunden; naechster Kandidat [{}] '{}' nicht ausfuehrbar/kompatibel ({reason}). Gepruefte Kandidaten: {}. {provenance_note}",
+                src.as_str(),
+                path.display(),
+                rejected_notes.join(" | ")
+            );
+            (
+                SolverProbeStatus::LocatedNotRunnable { path, reason },
+                summary,
+            )
+        }
         None => {
             if let Some(ref ov) = env_override {
-                diagnostics.push(format!(
+                let msg = format!(
                     "GMSH_BIN='{ov}' existiert nicht (Fail-Closed: kein stilles Ausweichen auf PATH)"
-                ));
+                );
+                diagnostics.push(msg.clone());
+                (
+                    SolverProbeStatus::NotFound,
+                    format!("{msg}. {provenance_note}"),
+                )
+            } else {
+                (
+                    SolverProbeStatus::NotFound,
+                    format!(
+                        "Kein Gmsh-Binary in BundledExeDir, PATH oder Standardpfaden gefunden. {provenance_note}"
+                    ),
+                )
             }
-            SolverProbeStatus::NotFound
         }
     };
-    let report = SolverProbeReport {
+    let probe_report = SolverProbeReport {
         solver_name: "gmsh".into(),
-        status,
-        candidate_paths_checked: checked,
+        status: status.clone(),
+        candidate_paths_checked: checked_paths,
         diagnostics,
     };
+    let res_report = GmshResolutionReport {
+        resolved_path: None,
+        source: None,
+        version_string: None,
+        version_major: None,
+        version_minor: None,
+        version_patch: None,
+        min_declared_version,
+        preferred_verified_version,
+        version_provenance_note: provenance_note,
+        status,
+        candidates_checked: checked_details,
+        diagnostic: summary_diag,
+    };
+    (fingerprints, res_report, probe_report)
+}
+
+fn probe_gmsh_solver_uncached() -> (CachedGmshProbe, SolverProbeReport, GmshResolutionReport) {
+    let (env_override, candidates) = collect_gmsh_candidates_with_source();
+    let timeout = Duration::from_secs(DEFAULT_SOLVER_PROBE_TIMEOUT_SECS);
+    let (fingerprints, resolution_report, report) =
+        resolve_gmsh_from_candidates_internal(env_override.clone(), &candidates, timeout);
     let cache_entry = CachedGmshProbe {
         env_override,
         candidate_fingerprints: fingerprints,
         report: report.clone(),
+        resolution_report: resolution_report.clone(),
     };
-    (cache_entry, report)
+    (cache_entry, report, resolution_report)
 }
 
-/// Probes the active Gmsh solver binary with automatic fingerprint-based cache invalidation
-/// (`GMSH_BIN`, canonical path, file length, mtime).
-/// Never treats a bare existing file (`is_file()`) as runnable without verifying execution & version.
-pub fn probe_gmsh_solver() -> SolverProbeReport {
-    let (env_override, candidates) = collect_gmsh_candidates();
+fn lookup_cached_or_probe_gmsh() -> (SolverProbeReport, GmshResolutionReport) {
+    let (env_override, candidates) = collect_gmsh_candidates_with_source();
     let live_fps: Vec<(PathBuf, Option<SolverBinaryFingerprint>)> = candidates
         .iter()
-        .map(|c| {
+        .map(|(c, _)| {
             (
                 c.clone(),
                 compute_solver_binary_fingerprint(c, env_override.clone()),
@@ -9685,17 +10236,37 @@ pub fn probe_gmsh_solver() -> SolverProbeReport {
                     && (cached.report.is_runnable()
                         || cached.candidate_fingerprints.len() == live_fps.len());
                 if prefix_matches {
-                    return cached.report.clone();
+                    return (cached.report.clone(), cached.resolution_report.clone());
                 }
             }
         }
     }
 
-    let (cache_entry, report) = probe_gmsh_solver_uncached();
+    let (cache_entry, report, resolution_report) = probe_gmsh_solver_uncached();
     if let Ok(mut guard) = gmsh_probe_cache().lock() {
         *guard = Some(cache_entry);
     }
-    report
+    (report, resolution_report)
+}
+
+/// Probes the active Gmsh solver binary with automatic fingerprint-based cache invalidation
+/// (`GMSH_BIN`/`HAINBUCH_GMSH_BIN`, canonical path, file length, mtime).
+/// Never treats a bare existing file (`is_file()`) as runnable without verifying execution & version.
+pub fn probe_gmsh_solver() -> SolverProbeReport {
+    lookup_cached_or_probe_gmsh().0
+}
+
+/// Returns the typed, provenance-carrying [`GmshResolutionReport`] with automatic fingerprint-based
+/// cache invalidation (`EnvOverride` -> `BundledExeDir` -> `SystemPath` -> `StandardFallback`).
+pub fn resolve_gmsh_solver_report() -> GmshResolutionReport {
+    lookup_cached_or_probe_gmsh().1
+}
+
+/// Bypasses the probe cache and performs a fresh bounded Gmsh resolution & version probe across all
+/// candidate sources (`EnvOverride` -> `BundledExeDir` -> `SystemPath` -> `StandardFallback`).
+pub fn resolve_gmsh_solver_report_uncached() -> GmshResolutionReport {
+    let (_cache_entry, _probe_report, resolution_report) = probe_gmsh_solver_uncached();
+    resolution_report
 }
 
 /// Explicitly clears the Gmsh probe cache and performs a fresh bounded subprocess probe.
@@ -9703,7 +10274,7 @@ pub fn refresh_gmsh_probe() -> SolverProbeReport {
     if let Ok(mut guard) = gmsh_probe_cache().lock() {
         *guard = None;
     }
-    let (cache_entry, report) = probe_gmsh_solver_uncached();
+    let (cache_entry, report, _resolution_report) = probe_gmsh_solver_uncached();
     if let Ok(mut guard) = gmsh_probe_cache().lock() {
         *guard = Some(cache_entry);
     }
@@ -9721,15 +10292,72 @@ pub fn find_gmsh_binary() -> Option<PathBuf> {
 }
 
 fn gmsh_unavailable_diagnostic(mesh_label: &str) -> String {
-    match probe_gmsh_solver().status {
+    let rep = resolve_gmsh_solver_report();
+    match rep.status {
         SolverProbeStatus::LocatedNotRunnable { path, reason } => format!(
-            "Gmsh gefunden unter '{}', aber nicht ausfuehrbar/kompatibel ({reason}) — {mesh_label} nicht verfuegbar.",
-            path.display()
+            "Gmsh gefunden unter '{}', aber nicht ausfuehrbar/kompatibel ({reason}) — {mesh_label} nicht verfuegbar. {}",
+            path.display(),
+            rep.diagnostic
         ),
         _ => format!(
-            "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar."
+            "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — {mesh_label} nicht verfuegbar. {}",
+            rep.diagnostic
         ),
     }
+}
+
+/// Formats explicit resolved Gmsh path, source, version, and actionable non-monotonic version
+/// guidance (specifically recommending official `4.15.2` when Debian `4.13.1` or `4.8.x` fails)
+/// for structured `MeshingFailed` diagnostics.
+pub fn format_gmsh_meshing_failure_context_from_report(
+    report: &GmshResolutionReport,
+    gmsh_bin: &Path,
+) -> String {
+    let (resolved_path, source_str, ver_str, maj, min, patch) =
+        if report.resolved_path.as_deref() == Some(gmsh_bin) {
+            (
+                gmsh_bin.display().to_string(),
+                report
+                    .source
+                    .map(GmshResolutionSource::as_str)
+                    .unwrap_or("Unknown"),
+                report
+                    .version_string
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+                report.version_major,
+                report.version_minor,
+                report.version_patch,
+            )
+        } else {
+            let ver = gmsh_version_tag_for_diag(gmsh_bin);
+            let parsed = parse_gmsh_version_triplet(&ver);
+            (
+                gmsh_bin.display().to_string(),
+                "DirectPath",
+                ver,
+                parsed.map(|(a, _, _)| a),
+                parsed.map(|(_, b, _)| b),
+                parsed.and_then(|(_, _, c)| c),
+            )
+        };
+    let version_hint = match (maj, min, patch) {
+        (Some(4), Some(13), Some(1)) => format!(
+            " | Hinweis: Gmsh 4.13.1 zeigt auf Debian bekannte Ausfaelle bei gekruemmten Tet10-Netzen (z.B. DN110 20 mm R1.0); offizielles Gmsh {PREFERRED_VERIFIED_GMSH_VERSION} (verifiziert auf Linux Debian 13 & macOS ARM64) empfohlen."
+        ),
+        (Some(4), Some(8), _) => format!(
+            " | Hinweis: Gmsh {ver_str} (4.8.x) ist fuer gekruemmtes Tet10 nicht verifiziert; offizielles Gmsh {PREFERRED_VERIFIED_GMSH_VERSION} (verifiziert auf Linux Debian 13 & macOS ARM64) empfohlen."
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "[gmsh_path='{resolved_path}' | source={source_str} | version={ver_str} | preferred_verified={PREFERRED_VERIFIED_GMSH_VERSION}{version_hint}]"
+    )
+}
+
+fn format_gmsh_meshing_failure_context(gmsh_bin: &Path) -> String {
+    let report = resolve_gmsh_solver_report();
+    format_gmsh_meshing_failure_context_from_report(&report, gmsh_bin)
 }
 
 /// Returns the configured Gmsh subprocess timeout (`HAINBUCH_GMSH_TIMEOUT_SECS`, default 120s).
@@ -10281,10 +10909,13 @@ fn build_gmsh_healing_geo_with_high_order(
 
 /// Extracts bounded diagnostic error/warning/Jacobian lines from BOTH `stdout` and `stderr`
 /// of a Gmsh subprocess (Gmsh 4.13/4.15 writes diagnostics across both streams depending on build).
+/// Prioritizes hard error/OptHom/Jacobian lines ahead of warnings so repeated OCC warnings can
+/// never crowd out the root failure reason.
 fn extract_gmsh_diagnostic_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout_s = String::from_utf8_lossy(stdout);
     let stderr_s = String::from_utf8_lossy(stderr);
-    let mut picked: Vec<String> = Vec::new();
+    let mut critical: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut fallback: Vec<String> = Vec::new();
 
     for line in stderr_s.lines().chain(stdout_s.lines()) {
@@ -10293,8 +10924,7 @@ fn extract_gmsh_diagnostic_snippet(stdout: &[u8], stderr: &[u8]) -> String {
             continue;
         }
         let low = t.to_ascii_lowercase();
-        let interesting = low.contains("error")
-            || low.contains("warning")
+        let is_critical = low.contains("error")
             || low.contains("failed")
             || low.contains("jacobian")
             || low.contains("scaledjac")
@@ -10302,15 +10932,26 @@ fn extract_gmsh_diagnostic_snippet(stdout: &[u8], stderr: &[u8]) -> String {
             || low.contains("opthom")
             || low.contains("critical value")
             || low.contains("cannot");
-        if interesting {
-            if !picked.iter().any(|p| p == t) && picked.len() < 12 {
-                picked.push(t.to_string());
+        if is_critical {
+            if !critical.iter().any(|p| p == t) && critical.len() < 12 {
+                critical.push(t.to_string());
+            }
+        } else if low.contains("warning") {
+            if !warnings.iter().any(|p| p == t) && warnings.len() < 6 {
+                warnings.push(t.to_string());
             }
         } else if !fallback.iter().any(|p| p == t) && fallback.len() < 4 {
             fallback.push(t.to_string());
         }
     }
 
+    let mut picked = critical;
+    for w in warnings {
+        if picked.len() >= 12 {
+            break;
+        }
+        picked.push(w);
+    }
     let joined = if !picked.is_empty() {
         picked.join(" | ")
     } else {
@@ -10324,6 +10965,17 @@ fn extract_gmsh_diagnostic_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     } else {
         joined
     }
+}
+
+fn gmsh_output_indicates_opthom_threshold_exit(stdout: &[u8], stderr: &[u8]) -> bool {
+    let check_stream = |bytes: &[u8]| -> bool {
+        let low = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        low.contains("failed to reach critical value")
+            || low.contains("some measures below critical value")
+            || low.contains("optimization failed")
+            || low.contains("opthom")
+    };
+    check_stream(stderr) || check_stream(stdout)
 }
 
 fn gmsh_version_tag_for_diag(gmsh_bin: &Path) -> String {
@@ -10423,17 +11075,17 @@ fn run_gmsh_single_stage(
         }
         Ok(out) => {
             let diag = extract_gmsh_diagnostic_snippet(&out.stdout, &out.stderr);
-            let low_diag = diag.to_ascii_lowercase();
             // Gmsh's HighOrderOptimize=2 (OptHom) exits with code 1 whenever an element remains
             // below Gmsh's heuristic ScaledJac target (e.g. 0.10/0.15 on tight fillets) even when
-            // it STILL writes a complete MSH2 mesh. Hand such an emitted mesh to our independent,
-            // 100%-strict Rust linear+Gauss+corner+Bernstein Jacobian gate — zero gate loosening!
+            // it STILL writes a complete MSH2 mesh. Check the UNTRUNCATED combined stdout+stderr
+            // so warning bursts never hide OptHom's threshold exit, then hand the emitted mesh to
+            // our independent, 100%-strict Rust linear+Gauss+corner+Bernstein Jacobian gate — zero
+            // gate loosening!
             let is_opthom_threshold_exit = order == 2
                 && ho_profile != GmshHighOrderProfile::None
                 && out.status.code() == Some(1)
                 && msh_path.exists()
-                && (low_diag.contains("failed to reach critical value")
-                    || low_diag.contains("some measures below critical value"));
+                && gmsh_output_indicates_opthom_threshold_exit(&out.stdout, &out.stderr);
             if is_opthom_threshold_exit {
                 if let Ok(msh_txt) = std::fs::read_to_string(&msh_path) {
                     let _ = std::fs::remove_file(&msh_path);
@@ -10645,8 +11297,9 @@ fn run_gmsh_with_retry(
         }
     }
 
+    let gmsh_ctx = format_gmsh_meshing_failure_context(gmsh_bin);
     Err(format!(
-        "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen (gmsh={gmsh_ver}): {}",
+        "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen {gmsh_ctx}: {}",
         stages.len(),
         stage_failures.join(" | ")
     ))
@@ -13603,6 +14256,46 @@ fn generate_validated_tet10_mesh(
                 });
             }
         }
+
+        // Before entering the ultra-expensive fine stages (Stage 3 / Stage 4, which can consume
+        // multiple 120 s timeouts on curved R1.0 fillets), try bounded local mid-edge relaxation
+        // on the best strictly linear-valid candidate already obtained from Stages 1–2 under the
+        // 100% unchanged strict Bernstein + Gauss + corner + volume gates!
+        if idx == 2 {
+            if let Some(ref cand) = best_linear_valid {
+                let mut trial_coords = cand.node_coords.clone();
+                if let Some((relaxed_edges, clean_audit)) = try_untangle_curved_tet10_midnodes(
+                    &mut trial_coords,
+                    &cand.tets,
+                    mass_props.volume_mm3,
+                ) {
+                    let vol_err_pct = if mass_props.volume_mm3 > 1e-9 {
+                        (clean_audit.volume_mm3 - mass_props.volume_mm3) / mass_props.volume_mm3
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    warnings.push(format!(
+                        "Kontrollierte lokale Tet10-Kantenmitten-Entwirrung erfolgreich auf {} nach Stage 1-2 ({relaxed_edges} Kantenmitten entspannt; {} -> 0/{} invertierte Elemente, certified_pos={}/{}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}, V_err={vol_err_pct:+.4}%).",
+                        cand.strategy.label(),
+                        cand.audit.total_invalid_elements,
+                        clean_audit.total_elements,
+                        clean_audit.certified_positive_elements,
+                        clean_audit.total_elements,
+                        clean_audit.min_linear_scaled_jacobian,
+                        clean_audit.min_quadratic_scaled_jacobian,
+                        clean_audit.min_bernstein_lb,
+                    ));
+                    return Ok(ValidatedTet10Mesh {
+                        node_coords: trial_coords,
+                        tets: cand.tets.clone(),
+                        strategy_used: cand.strategy,
+                        effective_clmax_mm: cand.eff_clmax,
+                        warnings,
+                    });
+                }
+            }
+        }
     }
 
     // Bounded local mid-edge relaxation ONLY on strictly valid linear tets with residual curved inversions
@@ -13640,9 +14333,10 @@ fn generate_validated_tet10_mesh(
         }
     }
 
+    let gmsh_ctx = format_gmsh_meshing_failure_context(gmsh_bin);
     let diag = match last_audit {
         Some(a) => format!(
-            "TET10_INVERTED_ELEMENTS_REJECTED: Kontrollierte Tet10-Vernetzung nach {} Versuchen abgebrochen — {}/{} ungueltige Tet10-Elemente (linear={}, gauss={}, corner={}, certified_pos={}, certified_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}); kein stilles Defeaturing erlaubt. Diagnose: {}",
+            "TET10_INVERTED_ELEMENTS_REJECTED: Kontrollierte Tet10-Vernetzung nach {} Versuchen abgebrochen {gmsh_ctx} — {}/{} ungueltige Tet10-Elemente (linear={}, gauss={}, corner={}, certified_pos={}, certified_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}); kein stilles Defeaturing erlaubt. Diagnose: {}",
             attempts.len(),
             a.total_invalid_elements,
             a.total_elements,
@@ -13658,7 +14352,7 @@ fn generate_validated_tet10_mesh(
             attempt_logs.join(" | ")
         ),
         None => format!(
-            "TET10_INVERTED_ELEMENTS_REJECTED: Alle {} kontrollierten Gmsh-Tet10-Versuche fehlgeschlagen: {}",
+            "TET10_INVERTED_ELEMENTS_REJECTED: Alle {} kontrollierten Gmsh-Tet10-Versuche fehlgeschlagen {gmsh_ctx}: {}",
             attempts.len(),
             attempt_logs.join(" | ")
         ),
@@ -15024,10 +15718,7 @@ pub fn build_discrete_tet10_problem(
 ) -> Result<DiscreteTet10Problem, String> {
     verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
-    let gmsh_bin = find_gmsh_binary().ok_or_else(|| {
-        "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — Tet10-Netz nicht verfuegbar."
-            .to_string()
-    })?;
+    let gmsh_bin = find_gmsh_binary().ok_or_else(|| gmsh_unavailable_diagnostic("Tet10-Netz"))?;
     let t0 = Instant::now();
     match build_discrete_tet10_problem_internal(
         &gmsh_bin,
@@ -22364,6 +23055,10 @@ fn run_nlgeom_analysis_internal_bound(
 /// Runs live automatic N-body assembly contact FEM across all built parts of an
 /// `AssemblyBuildOutput` (`N >= 2`), automatically discovering every mating contact interface
 /// and supporting `Bonded`, `FrictionlessCompressionOnly`, and Coulomb `FrictionalCompressionOnly`.
+///
+/// Strictly validates every leaf's authoritative material via
+/// [`crate::assembly::AssemblyBuildOutput::verified_per_leaf_materials`] and rejects short/missing
+/// or mismatched `materials` vectors fail-closed (ZERO silent `config.material` fallback).
 #[allow(clippy::too_many_arguments)]
 pub fn run_nbody_assembly_contact_analysis(
     assembly_out: &crate::assembly::AssemblyBuildOutput,
@@ -22375,12 +23070,46 @@ pub fn run_nbody_assembly_contact_analysis(
     contact_tolerance_mm: f64,
     bolt_pretension_n: f64,
 ) -> Result<crate::fem_physics::NBodyContactResult, String> {
+    if assembly_out.has_blocking_errors() {
+        return Err(
+            "N-body assembly contact FEM rejected (fail-closed): AssemblyBuildOutput has blocking errors"
+                .into(),
+        );
+    }
     let n_parts = assembly_out.component_parts.len();
     if n_parts < 2 {
         return Err("N-body assembly contact FEM requires at least 2 built assembly parts".into());
     }
     if fixed_body_index >= n_parts || loaded_body_index >= n_parts {
         return Err("fixed_body_index or loaded_body_index out of range".into());
+    }
+    if !assembly_out.material_warnings.is_empty() {
+        return Err(format!(
+            "N-body assembly contact FEM rejected (fail-closed): unverified component material warnings ({})",
+            assembly_out.material_warnings.join(" | ")
+        ));
+    }
+    let expected = assembly_out.verified_per_leaf_materials()?;
+    if materials.len() != expected.len() {
+        return Err(format!(
+            "N-body assembly contact FEM rejected (fail-closed): caller supplied {} materials for {} built assembly parts (silent config.material fallback is prohibited)",
+            materials.len(),
+            expected.len()
+        ));
+    }
+    for (idx, ((part, (leaf_id, expected_mat, _)), &caller_mat)) in assembly_out
+        .component_parts
+        .iter()
+        .zip(expected.iter())
+        .zip(materials.iter())
+        .enumerate()
+    {
+        if caller_mat != *expected_mat {
+            return Err(format!(
+                "N-body assembly contact FEM rejected (fail-closed): material mismatch on component '{}' (index {idx}, leaf_id='{leaf_id}'): caller={:?}, authoritative={:?}",
+                part.name, caller_mat, expected_mat
+            ));
+        }
     }
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("N-body contact force_n components must all be finite".into());
@@ -22402,7 +23131,12 @@ pub fn run_nbody_assembly_contact_analysis(
     let mut fixed_nodes = Vec::new();
     let mut load_nodes = Vec::new();
 
-    for (idx, part) in assembly_out.component_parts.iter().enumerate() {
+    for (idx, (part, (_, mat, _))) in assembly_out
+        .component_parts
+        .iter()
+        .zip(expected.iter())
+        .enumerate()
+    {
         let mp = part.solid.mass_properties();
         let (nodes, tets, clmax) =
             build_conformal_tet4_for_multiphysics(&part.solid, &mp, config.grid_resolution)?;
@@ -22425,7 +23159,6 @@ pub fn run_nbody_assembly_contact_analysis(
                 clmax,
             );
         }
-        let mat = materials.get(idx).copied().unwrap_or(config.material);
         bodies.push(crate::fem_physics::ContactBodyMesh {
             name: part.name.clone(),
             nodes_mm: nodes,
@@ -25897,6 +26630,38 @@ mod tests {
 
         eprintln!(
             "[Tet10 Cert Unit Benchmarks] counterexample={ce_cert:?} | subdiv_pos={sp_cert:?} | ns_aff={ns_aff_cert:?} | ns_curv={ns_curv_cert:?} | per-elem runtime: affine={us_aff:.3} us, curved_d0={us_cyl:.3} us, curved_subdiv={us_sub:.3} us, counterex_inv={us_ce:.3} us"
+        );
+    }
+
+    #[test]
+    fn d_core_gmsh_opthom_diagnostic_prioritizes_errors_over_warning_burst() {
+        let mut stdout = String::new();
+        for i in 0..20 {
+            stdout.push_str(&format!(
+                "Warning : OCC small edge #{i} healed during STEP import\n"
+            ));
+        }
+        stdout.push_str(
+            "Error   : Failed to reach critical value in pass 1 for measure(s): ScaledJac\n",
+        );
+        stdout.push_str("Error   : Optimization failed (some measures below critical value)\n");
+
+        let snippet = extract_gmsh_diagnostic_snippet(stdout.as_bytes(), b"");
+        assert!(
+            snippet.contains("Failed to reach critical value")
+                && snippet.contains("Optimization failed"),
+            "warning bursts must NEVER crowd out critical OptHom error lines: {snippet}"
+        );
+        assert!(
+            gmsh_output_indicates_opthom_threshold_exit(stdout.as_bytes(), b""),
+            "untruncated stdout/stderr check must detect OptHom threshold exit"
+        );
+        assert!(
+            !gmsh_output_indicates_opthom_threshold_exit(
+                b"Info : Done meshing 3D\n",
+                b"Error : Cannot open STEP file\n"
+            ),
+            "unrelated I/O errors must NOT be misclassified as OptHom threshold exit"
         );
     }
 }

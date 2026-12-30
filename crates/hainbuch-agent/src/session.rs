@@ -3,7 +3,8 @@
 
 use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};
 use hainbuch_core::assembly::{
-    run_motion_study, AssemblyDocument, ComponentSource, MateAnchor, MateAxis, MateKind, MotionKind,
+    run_motion_study, AssemblyBuildOutput, AssemblyDocument, ComponentSource, MateAnchor, MateAxis,
+    MateKind, MotionKind,
 };
 use hainbuch_core::cam::{
     compute_cam_build_identity, generate_cam_program_with_identity, validate_cam_export_safety,
@@ -12,17 +13,19 @@ use hainbuch_core::cam::{
 use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
 use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
-    export_drawing_pdf, generate_drawing, partition_model_vs_drawing_pmi, render_drawing_svg,
-    AuxiliaryViewSpec, DatumTag, DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol,
-    ManualDimension, ManualDimensionKind, SheetOrientation, SheetSize,
+    export_drawing_pdf, generate_assembly_drawing, generate_drawing,
+    partition_model_vs_drawing_pmi, render_drawing_svg, AuxiliaryViewSpec, DatumTag,
+    DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
+    SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features_with_provenance;
 use hainbuch_core::fem::{
-    evaluate_combined_modal_campbell_verdict, validate_opt_fem_grid_resolution,
-    validate_opt_modal_num_modes, BoundarySide, BucklingFemConfig, ElastoplasticFemConfig,
-    FemConfig, FemMesherKind, FemSolveSnapshot, FemStatus, ModalFemConfig,
-    MultiBodyContactFemConfig, MultiBodyContactSnapshot, MultiPhysicsReleaseClassification,
-    NlgeomFemConfig, ThermalFemConfig, ThermoMechanicalFemConfig,
+    evaluate_combined_modal_campbell_verdict, resolve_gmsh_solver_report,
+    validate_opt_fem_grid_resolution, validate_opt_modal_num_modes, BoundarySide,
+    BucklingFemConfig, ElastoplasticFemConfig, FemConfig, FemMesherKind, FemSolveSnapshot,
+    FemStatus, ModalFemConfig, MultiBodyContactFemConfig, MultiBodyContactSnapshot,
+    MultiPhysicsReleaseClassification, NlgeomFemConfig, ThermalFemConfig,
+    ThermoMechanicalFemConfig,
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
@@ -428,7 +431,10 @@ pub struct AgentSession {
     pub deflection: f64,
     pub last_drawing: Option<DrawingDocument>,
     pub last_assembly: Option<AssemblyDocument>,
-    pub last_assembly_build: Option<hainbuch_core::assembly::AssemblyBuildOutput>,
+    pub last_assembly_build: Option<AssemblyBuildOutput>,
+    /// Tracks whether the most recently opened/built active session target is an assembly (`.hcasm`
+    /// or `cad_assembly_run`) rather than a single part document.
+    active_target_is_assembly: bool,
     /// Persistent Engineering Evidence Graph (with bounded LRU structural FEM revision ledger)
     /// bound to the active document/session across FEM solves, edits, Undo/Redo, and Save/Open.
     pub evidence_graph: Option<hainbuch_core::evidence::EngineeringEvidenceGraph>,
@@ -483,6 +489,7 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            active_target_is_assembly: false,
             evidence_graph: None,
             last_fem_config: None,
             evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
@@ -513,6 +520,7 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            active_target_is_assembly: false,
             evidence_graph: None,
             last_fem_config: None,
             evidence_scenario: hainbuch_core::engineering::EngineeringScenario::default(),
@@ -1076,6 +1084,7 @@ impl AgentSession {
     pub fn clear_auxiliary_session_caches(&mut self) {
         self.last_assembly = None;
         self.last_assembly_build = None;
+        self.active_target_is_assembly = false;
         self.last_drawing = None;
         self.hcproj_temp_dir = None;
         self.evidence_graph = None;
@@ -1694,7 +1703,231 @@ impl AgentSession {
                 );
             }
         }
+        if let (Some(ref asm), Some(ref asm_build)) =
+            (&self.last_assembly, &self.last_assembly_build)
+        {
+            let asm_summary = Self::assembly_state_summary_json(asm, asm_build);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("assembly".into(), asm_summary);
+                if self.active_target_is_assembly {
+                    let has_drift = asm_build.has_any_material_source_drift();
+                    let verified_mass_kg = asm_build.verified_total_mass_grams.map(|g| g / 1000.0);
+                    obj.insert("active_document_kind".into(), json!("assembly"));
+                    obj.insert("ok".into(), json!(!asm_build.has_blocking_errors()));
+                    obj.insert("assembly_name".into(), json!(asm.name));
+                    obj.insert(
+                        "all_materials_verified".into(),
+                        json!(asm_build.all_materials_verified),
+                    );
+                    obj.insert(
+                        "unverified_material_components".into(),
+                        json!(asm_build.unverified_material_components),
+                    );
+                    obj.insert(
+                        "verified_total_mass_grams".into(),
+                        json!(asm_build.verified_total_mass_grams),
+                    );
+                    obj.insert("verified_mass_kg".into(), json!(verified_mass_kg));
+                    obj.insert(
+                        "verified_center_of_gravity_mm".into(),
+                        json!(asm_build.verified_center_of_gravity_mm),
+                    );
+                    obj.insert("has_material_source_drift".into(), json!(has_drift));
+                    obj.insert(
+                        "total_mass_grams".into(),
+                        json!(asm_build.verified_total_mass_grams),
+                    );
+                    obj.insert(
+                        "center_of_gravity_mm".into(),
+                        json!(asm_build.verified_center_of_gravity_mm),
+                    );
+                    obj.insert(
+                        "leaves".into(),
+                        json!(Self::assembly_leaves_json(asm_build)),
+                    );
+                    obj.insert(
+                        "components".into(),
+                        json!(Self::assembly_components_json(asm_build)),
+                    );
+                    obj.insert("bom".into(), json!(asm_build.bom));
+                    obj.insert(
+                        "material_warnings".into(),
+                        json!(asm_build.material_warnings),
+                    );
+                    obj.insert(
+                        "has_blocking_errors".into(),
+                        json!(asm_build.has_blocking_errors()),
+                    );
+                    if self.last_build.solid.is_none() {
+                        obj.insert("material".into(), Value::Null);
+                        let asm_mat_label = if asm_build.all_materials_verified && !has_drift {
+                            "Assembly (All Materials Verified)"
+                        } else {
+                            "Unassigned / Unknown (Assembly Material Unverified)"
+                        };
+                        obj.insert("material_label".into(), json!(asm_mat_label));
+                        obj.insert("material_display_name".into(), json!(asm_mat_label));
+                        obj.insert(
+                            "mass_properties".into(),
+                            json!({
+                                "mass_grams": asm_build.verified_total_mass_grams,
+                                "verified_total_mass_grams": asm_build.verified_total_mass_grams,
+                                "verified_mass_kg": verified_mass_kg,
+                                "center_of_gravity_mm": asm_build.verified_center_of_gravity_mm,
+                                "all_materials_verified": asm_build.all_materials_verified,
+                                "has_material_source_drift": has_drift,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         summary
+    }
+
+    fn assembly_leaves_json(build: &AssemblyBuildOutput) -> Vec<Value> {
+        if !build.component_parts.is_empty() {
+            build
+                .component_parts
+                .iter()
+                .map(|p| {
+                    json!({
+                        "leaf_id": p.leaf_id,
+                        "name": p.name,
+                        "part_number": p.part_number,
+                        "material_status": p.material_status,
+                        "verified_material": p.verified_material,
+                        "verified_mass_grams": p.verified_mass_grams,
+                        "material_provenance_detail": p.material_provenance_detail,
+                        "material_provenance_sha256": p.material_provenance_sha256,
+                        "source_sha256": p.source_sha256,
+                        "sidecar_sha256": p.sidecar_sha256,
+                        "source_drift_detected": p.source_drift_detected,
+                    })
+                })
+                .collect()
+        } else {
+            build
+                .components
+                .iter()
+                .map(|c| {
+                    json!({
+                        "leaf_id": c.leaf_id,
+                        "name": c.name,
+                        "part_number": c.part_number,
+                        "material_status": c.material_status,
+                        "verified_material": c.verified_material,
+                        "verified_mass_grams": c.verified_mass_grams,
+                        "source_drift_detected": c.source_drift_detected,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn assembly_components_json(build: &AssemblyBuildOutput) -> Vec<Value> {
+        build
+            .components
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "part_number": c.part_number,
+                    "leaf_id": c.leaf_id,
+                    "translation_mm": c.translation_mm,
+                    "rotation_deg": c.rotation_deg,
+                    "mass_grams": c.verified_mass_grams,
+                    "material_status": c.material_status,
+                    "verified_material": c.verified_material,
+                    "verified_mass_grams": c.verified_mass_grams,
+                    "source_drift_detected": c.source_drift_detected,
+                    "volume_mm3": c.volume_mm3,
+                    "interferes": c.interferes,
+                    "dof_status": build.dof_status.get(&c.id).map(|d| format!("{d:?}")),
+                })
+            })
+            .collect()
+    }
+
+    fn assembly_state_summary_json(asm: &AssemblyDocument, build: &AssemblyBuildOutput) -> Value {
+        let has_drift = build.has_any_material_source_drift();
+        let verified_mass_kg = build.verified_total_mass_grams.map(|g| g / 1000.0);
+        json!({
+            "assembly_name": asm.name,
+            "solve_status": format!("{:?}", build.solve_status),
+            "total_remaining_dof": build.total_remaining_dof,
+            "mate_residual_mm": build.mate_residual_mm,
+            "mate_angular_residual_deg": build.mate_angular_residual_deg,
+            "component_count": build.components.len(),
+            "components": Self::assembly_components_json(build),
+            "leaves": Self::assembly_leaves_json(build),
+            "all_materials_verified": build.all_materials_verified,
+            "unverified_material_components": build.unverified_material_components,
+            "verified_total_mass_grams": build.verified_total_mass_grams,
+            "verified_mass_kg": verified_mass_kg,
+            "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
+            "has_material_source_drift": has_drift,
+            "total_mass_grams": build.verified_total_mass_grams,
+            "center_of_gravity_mm": build.verified_center_of_gravity_mm,
+            "bom": build.bom,
+            "missing_components": build.missing_components,
+            "material_warnings": build.material_warnings,
+            "has_blocking_errors": build.has_blocking_errors(),
+            "has_compound_solid": build.compound_solid.is_some(),
+        })
+    }
+
+    fn export_assembly_mass_report_checked(
+        asm_name: &str,
+        build: &AssemblyBuildOutput,
+        path: &Path,
+    ) -> Result<usize, String> {
+        if !build.all_materials_verified
+            || build.has_any_material_source_drift()
+            || build.verified_total_mass_grams.is_none()
+            || build.verified_center_of_gravity_mm.is_none()
+            || build.bom.iter().any(|b| !b.is_mass_verified())
+        {
+            let detail = if !build.unverified_material_components.is_empty() {
+                build.unverified_material_components.join("; ")
+            } else if !build.material_warnings.is_empty() {
+                build.material_warnings.join("; ")
+            } else {
+                "assembly contains unverified or drifted component materials".to_string()
+            };
+            return Err(format!(
+                "Cannot execute offline mass-report export (fail-closed): unverified or drifted assembly material provenance — {detail}"
+            ));
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot export mass report: target path '{}' is a symlink",
+                path.display()
+            ));
+        }
+        let verified_mass_kg = build.verified_total_mass_grams.map(|g| g / 1000.0);
+        let report = json!({
+            "report_kind": "assembly_mass_report",
+            "assembly_name": asm_name,
+            "all_materials_verified": build.all_materials_verified,
+            "has_material_source_drift": false,
+            "unverified_material_components": build.unverified_material_components,
+            "verified_total_mass_grams": build.verified_total_mass_grams,
+            "verified_mass_kg": verified_mass_kg,
+            "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
+            "bom": build.bom,
+            "leaves": Self::assembly_leaves_json(build),
+        });
+        let serialized = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Failed to serialize offline assembly mass report: {e}"))?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create mass report parent directory: {e}"))?;
+        }
+        std::fs::write(path, serialized.as_bytes())
+            .map_err(|e| format!("Failed to write mass report '{}': {e}", path.display()))?;
+        Ok(serialized.len())
     }
 
     /// Helper: executes a transactional mutation on `self.doc` supporting both `dry_run`
@@ -2168,6 +2401,7 @@ impl AgentSession {
         self.last_drawing = loaded_drawing;
         self.last_assembly = loaded_assembly;
         self.last_assembly_build = None;
+        self.active_target_is_assembly = false;
         self.hcproj_temp_dir = next_hcproj_dir;
         self.evidence_graph = loaded_evidence;
         self.last_fem_config = self
@@ -5762,10 +5996,37 @@ impl AgentSession {
                     | hainbuch_core::fem::ConvergenceVerdict::StressSingularityDetected
             );
             let mut payload = serde_json::to_value(&report).unwrap_or_default();
+            let used_gmsh = report
+                .final_result
+                .as_ref()
+                .is_some_and(|r| r.mesher_used.contains("Gmsh"));
+            let gmsh_prov = if used_gmsh {
+                Some(resolve_gmsh_solver_report())
+            } else {
+                None
+            };
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("ok".into(), json!(converged));
                 obj.insert("converged".into(), json!(converged));
                 obj.insert("analysis_type".into(), json!("adaptive_convergence"));
+                obj.insert(
+                    "gmsh_version".into(),
+                    json!(gmsh_prov.as_ref().and_then(|r| r.version_string.clone())),
+                );
+                obj.insert(
+                    "gmsh_resolved_path".into(),
+                    json!(gmsh_prov
+                        .as_ref()
+                        .and_then(|r| r.resolved_path.as_ref())
+                        .map(|p| p.to_string_lossy().to_string())),
+                );
+                obj.insert(
+                    "gmsh_source".into(),
+                    json!(gmsh_prov
+                        .as_ref()
+                        .and_then(|r| r.source)
+                        .map(|s| s.as_str())),
+                );
             }
             return ToolResult::ok(payload);
         }
@@ -6395,6 +6656,21 @@ impl AgentSession {
             }
         }
 
+        let gmsh_prov = if res.mesher_used.contains("Gmsh") {
+            Some(resolve_gmsh_solver_report())
+        } else {
+            None
+        };
+        let gmsh_version = gmsh_prov.as_ref().and_then(|r| r.version_string.clone());
+        let gmsh_resolved_path = gmsh_prov
+            .as_ref()
+            .and_then(|r| r.resolved_path.as_ref())
+            .map(|p| p.to_string_lossy().to_string());
+        let gmsh_source = gmsh_prov
+            .as_ref()
+            .and_then(|r| r.source)
+            .map(|s| s.as_str());
+
         let fem_ok = res.converged
             && matches!(res.status, hainbuch_core::fem::FemStatus::Valid)
             && res.overall_verdict != OverallEngineeringVerdict::Fail;
@@ -6407,6 +6683,9 @@ impl AgentSession {
             "physical_validity": res.physical_validity,
             "validation_level": "NumericalSimulation",
             "mesher_used": res.mesher_used,
+            "gmsh_version": gmsh_version,
+            "gmsh_resolved_path": gmsh_resolved_path,
+            "gmsh_source": gmsh_source,
             "fixed_face_ids": cfg.fixed_face_ids,
             "load_face_ids": cfg.load_face_ids,
             "fixed_ref_count": cfg.fixed_refs.len(),
@@ -6458,14 +6737,6 @@ impl AgentSession {
     // Tool 14: cad_generate_drawing
     // -------------------------------------------------------------------------
     fn tool_generate_drawing(&mut self, args: &Value) -> ToolResult {
-        let linked_audit =
-            self.reconcile_linked_sources_live("cad_generate_drawing:linked_source_drift");
-        let Some(ref solid) = self.last_build.solid else {
-            return ToolResult::err(
-                "No valid 3D solid available for technical drawing",
-                json!({}),
-            );
-        };
         let format = args
             .get("format")
             .and_then(|v| v.as_str())
@@ -6481,6 +6752,202 @@ impl AgentSession {
         let p = match self.resolve_sandboxed_output_path(out_path) {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
+        };
+        let target_arg = match args.get("target") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                match v.as_str() {
+                    Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "assembly" | "asm" => Some("assembly"),
+                        "part" => Some("part"),
+                        other => {
+                            return ToolResult::err(
+                            format!("Unknown drawing target '{other}' (expected 'part' or 'assembly')"),
+                            json!({ "target": other }),
+                        );
+                        }
+                    },
+                    None => {
+                        return ToolResult::err(
+                            "'target' must be a string ('part' or 'assembly')",
+                            json!({}),
+                        );
+                    }
+                }
+            }
+        };
+        let use_assembly = match target_arg {
+            Some("assembly") => true,
+            Some("part") => false,
+            None => {
+                self.active_target_is_assembly
+                    || (self.last_build.solid.is_none() && self.last_assembly.is_some())
+            }
+            _ => false,
+        };
+
+        if use_assembly {
+            let Some(asm) = self.last_assembly.clone() else {
+                return ToolResult::err(
+                    "No active assembly available for assembly technical drawing",
+                    json!({ "target": "assembly" }),
+                );
+            };
+            // Re-solve freshly from live disk sources so any external STEP/sidecar change or
+            // drift is reflected immediately in title block, BOM, and approval gates.
+            let asm_build = asm.solve_and_build(self.deflection);
+            if asm_build.has_blocking_errors() || asm_build.compound_solid.is_none() {
+                let err_details = json!({
+                    "assembly_name": asm.name,
+                    "missing_components": asm_build.missing_components,
+                    "solve_status": format!("{:?}", asm_build.solve_status),
+                    "has_blocking_errors": asm_build.has_blocking_errors(),
+                });
+                self.last_assembly_build = Some(asm_build);
+                return ToolResult::err(
+                    "No valid 3D assembly compound solid available for assembly technical drawing",
+                    err_details,
+                );
+            }
+            let mut drw_cfg = self.last_drawing.clone().unwrap_or_default();
+            if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
+                drw_cfg.title = t.to_string();
+            } else {
+                drw_cfg.title = asm.name.clone();
+            }
+            if let Some(pn) = args.get("part_number").and_then(|v| v.as_str()) {
+                drw_cfg.part_number = pn.to_string();
+            }
+            if let Some(rev) = args.get("revision").and_then(|v| v.as_str()) {
+                drw_cfg.revision = rev.to_string();
+            }
+            if let Some(sz) = args.get("sheet_size").and_then(|v| v.as_str()) {
+                match parse_sheet_size(sz) {
+                    Ok(parsed) => drw_cfg.sheet_size = parsed,
+                    Err(e) => return ToolResult::err(e, json!({ "sheet_size": sz })),
+                }
+            }
+            if let Some(orient) = args.get("orientation").and_then(|v| v.as_str()) {
+                match parse_sheet_orientation(orient) {
+                    Ok(parsed) => drw_cfg.orientation = parsed,
+                    Err(e) => return ToolResult::err(e, json!({ "orientation": orient })),
+                }
+            }
+            if let Some(sec) = args.get("include_section_view").and_then(|v| v.as_bool()) {
+                drw_cfg.include_section_view = sec;
+            }
+            if let Some(hid) = args.get("show_hidden_lines").and_then(|v| v.as_bool()) {
+                drw_cfg.show_hidden_lines = hid;
+            }
+            if let Some(ht) = args.get("show_hole_table").and_then(|v| v.as_bool()) {
+                drw_cfg.show_hole_table = ht;
+            }
+            if let Some(exp) = args.get("exploded").and_then(|v| v.as_bool()) {
+                drw_cfg.exploded = exp;
+            }
+            if let Some(dv_arr) = args.get("detail_views").and_then(|v| v.as_array()) {
+                match parse_detail_views(dv_arr) {
+                    Ok(parsed) => drw_cfg.detail_views = parsed,
+                    Err(e) => return ToolResult::err(e, json!({})),
+                }
+            }
+            if let Some(av_arr) = args.get("auxiliary_views").and_then(|v| v.as_array()) {
+                match parse_auxiliary_views(av_arr) {
+                    Ok(parsed) => drw_cfg.auxiliary_views = parsed,
+                    Err(e) => return ToolResult::err(e, json!({})),
+                }
+            }
+            let title_for_asm = drw_cfg.title.clone();
+            let Some(drw_out) =
+                generate_assembly_drawing(&title_for_asm, &asm_build, Some(&drw_cfg))
+            else {
+                self.last_assembly_build = Some(asm_build);
+                return ToolResult::err(
+                    "Failed to generate assembly technical drawing",
+                    json!({ "assembly_name": asm.name }),
+                );
+            };
+            let rendered_bytes: Vec<u8> = match format.as_str() {
+                "svg" => render_drawing_svg(&drw_out).into_bytes(),
+                "pdf" => export_drawing_pdf(&drw_out),
+                "dxf" => export_drawing_dxf(&drw_out).into_bytes(),
+                other => {
+                    self.last_assembly_build = Some(asm_build);
+                    return ToolResult::err(
+                        format!("Unsupported drawing format '{other}' (svg|pdf|dxf)"),
+                        json!({}),
+                    );
+                }
+            };
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(&p, &rendered_bytes) {
+                self.last_assembly_build = Some(asm_build);
+                return ToolResult::err(
+                    format!("Failed to write {}: {e}", format.to_ascii_uppercase()),
+                    json!({}),
+                );
+            }
+            let bytes_written = rendered_bytes.len();
+            let title_block_mass_display = drw_out.title_block_mass_display();
+            let title_block_material_display = drw_out.title_block_material_display().to_string();
+            let sheet_size_code = drw_cfg.sheet_size.format_code();
+            let orientation_str = match drw_cfg.orientation {
+                SheetOrientation::Landscape => "landscape",
+                SheetOrientation::Portrait => "portrait",
+            };
+            let has_drift = asm_build.has_any_material_source_drift();
+            let verified_mass_kg = asm_build.verified_total_mass_grams.map(|g| g / 1000.0);
+            let leaves_json = Self::assembly_leaves_json(&asm_build);
+            let payload = json!({
+                "ok": true,
+                "drawing_kind": "assembly",
+                "assembly_name": asm.name,
+                "format": format,
+                "output_path": p.to_string_lossy(),
+                "bytes_written": bytes_written,
+                "sheet_size": sheet_size_code,
+                "orientation": orientation_str,
+                "exploded": drw_cfg.exploded,
+                "view_count": drw_out.views.len(),
+                "auto_dimensions_count": drw_out.dimensions.len(),
+                "bom_count": asm_build.bom.len(),
+                "bom": asm_build.bom,
+                "all_materials_verified": asm_build.all_materials_verified,
+                "unverified_material_components": asm_build.unverified_material_components,
+                "verified_total_mass_grams": asm_build.verified_total_mass_grams,
+                "verified_mass_kg": verified_mass_kg,
+                "verified_center_of_gravity_mm": asm_build.verified_center_of_gravity_mm,
+                "has_material_source_drift": has_drift,
+                "leaves": leaves_json,
+                "mass_verified": drw_out.mass_verified,
+                "title_block_mass_display": title_block_mass_display,
+                "title_block_material_display": title_block_material_display,
+                "material_status": drw_out.material_status,
+                "linked_source_drift_detected": drw_out.linked_source_drift_detected,
+                "linked_source_drift_reason": drw_out.linked_source_drift_reason,
+                "model_fingerprint_sha256": drw_out.model_fingerprint,
+                "drawing_fingerprint_sha256": drw_out.content_fingerprint,
+                "approval_valid": drw_out.approval_valid,
+                "is_approved": drw_out.approval_valid,
+                "is_draft_unapproved": !drw_out.approval_valid,
+                "approval_invalidation_reason": drw_out.approval_invalidation_reason,
+            });
+            self.last_drawing = Some(drw_cfg);
+            self.last_assembly_build = Some(asm_build);
+            return ToolResult::ok(payload);
+        }
+
+        let linked_audit =
+            self.reconcile_linked_sources_live("cad_generate_drawing:linked_source_drift");
+        let Some(ref solid) = self.last_build.solid else {
+            return ToolResult::err(
+                "No valid 3D solid available for technical drawing",
+                json!({}),
+            );
         };
 
         let mut drw_cfg = self
@@ -6612,6 +7079,7 @@ impl AgentSession {
             "linked_source_drift_reason": drw_out.linked_source_drift_reason,
             "model_fingerprint_sha256": model_fp,
             "drawing_fingerprint_sha256": drawing_fp,
+            "approval_valid": is_approved,
             "is_approved": is_approved,
             "is_draft_unapproved": !is_approved,
             "approval_invalidation_reason": approval_invalidation_reason,
@@ -8306,6 +8774,94 @@ impl AgentSession {
         if let Some(exp) = args.get("exploded_factor").and_then(|v| v.as_f64()) {
             asm.exploded_factor = exp.clamp(0.0, 3.0);
         }
+        if let Some(mat_overrides) = args.get("component_materials") {
+            let Some(arr) = mat_overrides.as_array() else {
+                return ToolResult::err(
+                    "'component_materials' must be an array of {component_id|name, material|clear} objects",
+                    json!({}),
+                );
+            };
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return ToolResult::err(
+                        format!("component_materials[{idx}] must be a JSON object"),
+                        json!({ "index": idx }),
+                    );
+                };
+                let comp_id = if let Some(cid_val) = obj.get("component_id") {
+                    match parse_strict_u32(cid_val, "component_materials.component_id") {
+                        Ok(id) => id,
+                        Err(e) => return ToolResult::err(e, json!({ "index": idx })),
+                    }
+                } else if let Some(cname) = obj.get("name").and_then(|v| v.as_str()) {
+                    let matches: Vec<u32> = asm
+                        .components
+                        .iter()
+                        .filter(|c| c.name == cname)
+                        .map(|c| c.id)
+                        .collect();
+                    match matches.as_slice() {
+                        [id] => *id,
+                        [] => {
+                            return ToolResult::err(
+                                format!(
+                                    "component_materials[{idx}]: component name '{cname}' not found in assembly"
+                                ),
+                                json!({ "index": idx, "name": cname }),
+                            );
+                        }
+                        _ => {
+                            return ToolResult::err(
+                                format!(
+                                    "component_materials[{idx}]: component name '{cname}' is ambiguous; specify integer 'component_id'"
+                                ),
+                                json!({ "index": idx, "name": cname }),
+                            );
+                        }
+                    }
+                } else {
+                    return ToolResult::err(
+                        format!(
+                            "component_materials[{idx}] requires integer 'component_id' or string 'name'"
+                        ),
+                        json!({ "index": idx }),
+                    );
+                };
+                let clear_override = obj.get("clear").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || matches!(obj.get("material"), Some(Value::Null));
+                if clear_override {
+                    if !asm.clear_component_material_override(comp_id) {
+                        return ToolResult::err(
+                            format!(
+                                "component_materials[{idx}]: component ID {comp_id} not found in assembly"
+                            ),
+                            json!({ "index": idx, "component_id": comp_id }),
+                        );
+                    }
+                } else {
+                    let Some(mat_str) = obj.get("material").and_then(|v| v.as_str()) else {
+                        return ToolResult::err(
+                            format!(
+                                "component_materials[{idx}] requires string 'material' (or 'clear': true)"
+                            ),
+                            json!({ "index": idx, "component_id": comp_id }),
+                        );
+                    };
+                    let Some(mat) = parse_material(mat_str) else {
+                        return ToolResult::err(
+                            format!("component_materials[{idx}]: unknown material '{mat_str}'"),
+                            json!({ "index": idx, "component_id": comp_id, "material": mat_str }),
+                        );
+                    };
+                    if let Err(e) = asm.assign_component_material_explicit(comp_id, mat) {
+                        return ToolResult::err(
+                            format!("component_materials[{idx}]: {e}"),
+                            json!({ "index": idx, "component_id": comp_id, "material": mat_str }),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(cfg_name) = args.get("save_configuration").and_then(|v| v.as_str()) {
             let desc = args
                 .get("configuration_description")
@@ -8334,6 +8890,10 @@ impl AgentSession {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             && args.get("export_step_path").is_none()
+            && args.get("export_stl_path").is_none()
+            && args.get("export_bom_csv_path").is_none()
+            && args.get("export_bom_json_path").is_none()
+            && args.get("export_mass_report_path").is_none()
             && args.get("export_urdf_path").is_none()
             && args.get("pick_mate_faces").is_none();
         let mut build = if use_lightweight {
@@ -8432,6 +8992,42 @@ impl AgentSession {
             } else {
                 None
             };
+        let validated_export_stl_path =
+            if let Some(sp) = args.get("export_stl_path").and_then(|v| v.as_str()) {
+                match self.resolve_sandboxed_output_path(sp) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_stl_path": sp })),
+                }
+            } else {
+                None
+            };
+        let validated_export_bom_csv_path =
+            if let Some(bp) = args.get("export_bom_csv_path").and_then(|v| v.as_str()) {
+                match self.resolve_sandboxed_output_path(bp) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_bom_csv_path": bp })),
+                }
+            } else {
+                None
+            };
+        let validated_export_bom_json_path =
+            if let Some(bp) = args.get("export_bom_json_path").and_then(|v| v.as_str()) {
+                match self.resolve_sandboxed_output_path(bp) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_bom_json_path": bp })),
+                }
+            } else {
+                None
+            };
+        let validated_export_mass_report_path =
+            if let Some(mp) = args.get("export_mass_report_path").and_then(|v| v.as_str()) {
+                match self.resolve_sandboxed_output_path(mp) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_mass_report_path": mp })),
+                }
+            } else {
+                None
+            };
         let validated_export_urdf_path =
             if let Some(up) = args.get("export_urdf_path").and_then(|v| v.as_str()) {
                 match self.validate_urdf_output_and_meshes_sandbox(up) {
@@ -8470,34 +9066,106 @@ impl AgentSession {
             None
         };
 
-        let urdf_export = if let Some(p) = validated_export_urdf_path {
-            match build.export_urdf(&asm, &p) {
-                Ok(rep) => Some(rep),
+        let exported_stl_path = if let Some(p) = validated_export_stl_path {
+            let Some(ref compound) = build.compound_solid else {
+                return ToolResult::err(
+                    "Failed to export assembly STL: assembly produced no compound geometry",
+                    json!({ "export_stl_path": p.to_string_lossy() }),
+                );
+            };
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = compound.export_stl(&p, defl.clamp(0.01, 2.0)) {
+                return ToolResult::err(format!("Failed to export assembly STL: {e}"), json!({}));
+            }
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let has_drift = build.has_any_material_source_drift();
+        let mass_export_err_details = |key: &str, p: &Path| {
+            json!({
+                key: p.to_string_lossy(),
+                "file_written": false,
+                "bytes_written": 0,
+                "all_materials_verified": build.all_materials_verified,
+                "unverified_material_components": build.unverified_material_components,
+                "verified_total_mass_grams": build.verified_total_mass_grams,
+                "verified_mass_kg": build.verified_total_mass_grams.map(|g| g / 1000.0),
+                "has_material_source_drift": has_drift,
+                "material_warnings": build.material_warnings,
+            })
+        };
+
+        let exported_bom_csv_path = if let Some(p) = validated_export_bom_csv_path {
+            match build.export_bom_csv_checked(&p) {
+                Ok(_written) => Some(p.to_string_lossy().to_string()),
                 Err(e) => {
-                    return ToolResult::err(format!("Failed to export URDF: {e}"), json!({}));
+                    let details = mass_export_err_details("export_bom_csv_path", &p);
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
+                    return ToolResult::err(format!("Failed to export BOM CSV: {e}"), details);
                 }
             }
         } else {
             None
         };
 
-        let comps_json: Vec<Value> = build
-            .components
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "name": c.name,
-                    "part_number": c.part_number,
-                    "translation_mm": c.translation_mm,
-                    "rotation_deg": c.rotation_deg,
-                    "mass_grams": c.mass_grams,
-                    "volume_mm3": c.volume_mm3,
-                    "interferes": c.interferes,
-                    "dof_status": build.dof_status.get(&c.id).map(|d| format!("{d:?}")),
-                })
-            })
-            .collect();
+        let exported_bom_json_path = if let Some(p) = validated_export_bom_json_path {
+            match build.export_bom_json_checked(&p) {
+                Ok(_written) => Some(p.to_string_lossy().to_string()),
+                Err(e) => {
+                    let details = mass_export_err_details("export_bom_json_path", &p);
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
+                    return ToolResult::err(format!("Failed to export BOM JSON: {e}"), details);
+                }
+            }
+        } else {
+            None
+        };
+
+        let exported_mass_report_path = if let Some(p) = validated_export_mass_report_path {
+            match Self::export_assembly_mass_report_checked(&asm.name, &build, &p) {
+                Ok(_written) => Some(p.to_string_lossy().to_string()),
+                Err(e) => {
+                    let details = mass_export_err_details("export_mass_report_path", &p);
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
+                    return ToolResult::err(
+                        format!("Failed to export offline mass report: {e}"),
+                        details,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let urdf_export = if let Some(p) = validated_export_urdf_path {
+            match build.export_urdf(&asm, &p) {
+                Ok(rep) => Some(rep),
+                Err(e) => {
+                    let details = mass_export_err_details("export_urdf_path", &p);
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
+                    return ToolResult::err(format!("Failed to export URDF: {e}"), details);
+                }
+            }
+        } else {
+            None
+        };
+
+        let comps_json = Self::assembly_components_json(&build);
+        let leaves_json = Self::assembly_leaves_json(&build);
 
         let pairwise_clearances: Vec<Value> = build
             .collisions
@@ -8593,6 +9261,8 @@ impl AgentSession {
             let load_i = load_i_u64 as usize;
             let force_n = parse_vec3_opt(args.get("force_n")).unwrap_or([0.0, -10_000.0, 0.0]);
             let pretension_n = parsed_pretension_n;
+            // Strictly independent of `self.doc.material` or any unrelated open part document:
+            // per-leaf materials come exclusively from `MultiBodyContactSnapshot::capture_from_assembly_authoritative`.
             let cfg = FemConfig {
                 grid_resolution: args
                     .get("grid_resolution")
@@ -8602,11 +9272,9 @@ impl AgentSession {
                 fixed_side: BoundarySide::BottomY,
                 load_side: BoundarySide::TopY,
                 force_n,
-                material: self.doc.material,
                 mesher: FemMesherKind::ConformalTet4Gmsh,
                 ..Default::default()
             };
-            let mats = vec![self.doc.material; build.component_parts.len()];
             let mut contact_cfg = MultiBodyContactFemConfig::from_fem_config(
                 cfg,
                 cmode,
@@ -8616,7 +9284,7 @@ impl AgentSession {
             );
             contact_cfg.fixed_body_index = fix_i;
             contact_cfg.loaded_body_index = load_i;
-            match MultiBodyContactSnapshot::capture_from_assembly(&asm.name, &build, &mats)
+            match MultiBodyContactSnapshot::capture_from_assembly_authoritative(&asm.name, &build)
                 .and_then(|snap| {
                     let job_ctx = hainbuch_core::job::JobContext::new();
                     let nr = hainbuch_core::fem::run_nbody_contact_on_snapshot(
@@ -8638,8 +9306,59 @@ impl AgentSession {
                         && model_binding_verified
                         && invariants_ok
                         && authoritative_provenance;
+                    let gmsh_rep = resolve_gmsh_solver_report();
+                    let body_materials_json: Vec<Value> = snap
+                        .body_bindings()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, b)| {
+                            json!({
+                                "index": idx,
+                                "name": b.name,
+                                "leaf_id": b.leaf_id,
+                                "material": b.material,
+                                "material_sha256": b.material_sha256,
+                                "material_provenance_sha256": b.material_provenance_sha256,
+                                "brep_solid_sha256": b.brep_solid_sha256,
+                                "provenance_trust": b.provenance_trust,
+                            })
+                        })
+                        .collect();
                     let mut val = serde_json::to_value(&nr).unwrap_or(Value::Null);
                     if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "composite_material_sha256".into(),
+                            json!(snap.composite_material_sha256()),
+                        );
+                        obj.insert(
+                            "composite_model_hash".into(),
+                            json!(snap.composite_model_hash()),
+                        );
+                        obj.insert(
+                            "composite_brep_sha256".into(),
+                            json!(snap.composite_brep_sha256()),
+                        );
+                        obj.insert(
+                            "composite_geometry_sha256".into(),
+                            json!(snap.composite_geometry_sha256()),
+                        );
+                        obj.insert("body_materials".into(), json!(body_materials_json));
+                        obj.insert(
+                            "internal_integrity_boundary_note".into(),
+                            json!(snap.integrity_boundary_note()),
+                        );
+                        obj.insert("gmsh_version".into(), json!(gmsh_rep.version_string));
+                        obj.insert(
+                            "gmsh_resolved_path".into(),
+                            json!(gmsh_rep
+                                .resolved_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().to_string())),
+                        );
+                        obj.insert(
+                            "gmsh_source".into(),
+                            json!(gmsh_rep.source.map(|s| s.as_str())),
+                        );
                         obj.insert(
                             "integrity_schema_version".into(),
                             json!(nr
@@ -8664,7 +9383,37 @@ impl AgentSession {
                     }
                     val
                 }
-                Err(e) => json!({ "error": e }),
+                Err(e) => {
+                    let asm_name = asm.name.clone();
+                    let verified_mass_kg = build.verified_total_mass_grams.map(|g| g / 1000.0);
+                    let err_details = json!({
+                        "assembly_name": asm_name,
+                        "solve_status": format!("{:?}", build.solve_status),
+                        "has_compound_solid": build.compound_solid.is_some(),
+                        "has_blocking_errors": build.has_blocking_errors(),
+                        "all_materials_verified": build.all_materials_verified,
+                        "unverified_material_components": build.unverified_material_components,
+                        "verified_total_mass_grams": build.verified_total_mass_grams,
+                        "verified_mass_kg": verified_mass_kg,
+                        "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
+                        "has_material_source_drift": has_drift,
+                        "leaves": leaves_json,
+                        "material_warnings": build.material_warnings,
+                        "nbody_contact_fem": {
+                            "ok": false,
+                            "error": e,
+                        },
+                    });
+                    // Keep solved assembly geometry loaded and usable in the session even when
+                    // multi-body FEM fails closed due to unverified/drifted component materials.
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
+                    return ToolResult::err(
+                        format!("Multi-body assembly FEM rejected (fail-closed): {e}"),
+                        err_details,
+                    );
+                }
             }
         } else {
             Value::Null
@@ -8674,7 +9423,9 @@ impl AgentSession {
         let active_configuration = asm.active_configuration.clone();
         let config_names: Vec<String> = asm.configurations.iter().map(|c| c.name.clone()).collect();
         self.last_assembly = Some(asm);
+        self.active_target_is_assembly = true;
 
+        let verified_mass_kg = build.verified_total_mass_grams.map(|g| g / 1000.0);
         let payload = json!({
             "ok": true,
             "assembly_name": asm_name,
@@ -8687,6 +9438,13 @@ impl AgentSession {
             "mate_angular_residual_deg": build.mate_angular_residual_deg,
             "component_count": comps_json.len(),
             "components": comps_json,
+            "leaves": leaves_json,
+            "all_materials_verified": build.all_materials_verified,
+            "unverified_material_components": build.unverified_material_components,
+            "verified_total_mass_grams": build.verified_total_mass_grams,
+            "verified_mass_kg": verified_mass_kg,
+            "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
+            "has_material_source_drift": has_drift,
             "nbody_contact_fem": nbody_contact_json,
             "instancing": {
                 "unique_meshes": unique_meshes,
@@ -8699,12 +9457,16 @@ impl AgentSession {
             "collisions": collisions_json,
             "pairwise_clearances": pairwise_clearances,
             "min_clearance_mm": build.min_clearance_mm,
-            "total_mass_grams": build.total_mass_grams,
-            "center_of_gravity_mm": build.center_of_gravity_mm,
+            "total_mass_grams": build.verified_total_mass_grams,
+            "center_of_gravity_mm": build.verified_center_of_gravity_mm,
             "bom": build.bom,
             "has_compound_solid": build.compound_solid.is_some(),
             "saved_hcasm_path": saved_hcasm_path,
             "exported_step_path": exported_step_path,
+            "exported_stl_path": exported_stl_path,
+            "exported_bom_csv_path": exported_bom_csv_path,
+            "exported_bom_json_path": exported_bom_json_path,
+            "exported_mass_report_path": exported_mass_report_path,
             "urdf_export": urdf_export,
             "missing_components": build.missing_components,
             "material_warnings": build.material_warnings,
@@ -9703,10 +10465,63 @@ impl AgentSession {
                             "bytes_written": size,
                             "assembly_name": asm.name,
                             "component_count": asm_build.component_parts.len(),
+                            "all_materials_verified": asm_build.all_materials_verified,
+                            "unverified_material_components": asm_build.unverified_material_components,
+                            "verified_total_mass_grams": asm_build.verified_total_mass_grams,
+                            "verified_mass_kg": asm_build.verified_total_mass_grams.map(|g| g / 1000.0),
+                            "has_material_source_drift": asm_build.has_any_material_source_drift(),
                         }))
                     }
                     Err(e) => {
                         ToolResult::err(format!("Assembly STEP export failed: {e}"), json!({}))
+                    }
+                };
+            }
+        }
+
+        if canonical_format == CanonicalExportFormat::Stl
+            && (self.active_target_is_assembly || self.last_build.solid.is_none())
+        {
+            if let (Some(ref asm_build), Some(ref asm)) =
+                (&self.last_assembly_build, &self.last_assembly)
+            {
+                let Some(ref compound) = asm_build.compound_solid else {
+                    return ToolResult::err(
+                        "Assembly STL export failed: assembly produced no compound geometry",
+                        json!({ "assembly_name": asm.name }),
+                    );
+                };
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let defl = args
+                    .get("deflection_mm")
+                    .or_else(|| args.get("deflection"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.1)
+                    .clamp(0.005, 5.0);
+                return match compound.export_stl(&p, defl) {
+                    Ok(()) => {
+                        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        ToolResult::ok(json!({
+                            "ok": true,
+                            "format": "stl",
+                            "output_path": p.to_string_lossy(),
+                            "bytes_written": size,
+                            "assembly_name": asm.name,
+                            "component_count": asm_build.component_parts.len(),
+                            "all_materials_verified": asm_build.all_materials_verified,
+                            "unverified_material_components": asm_build.unverified_material_components,
+                            "verified_total_mass_grams": asm_build.verified_total_mass_grams,
+                            "verified_mass_kg": asm_build.verified_total_mass_grams.map(|g| g / 1000.0),
+                            "has_material_source_drift": asm_build.has_any_material_source_drift(),
+                        }))
+                    }
+                    Err(e) => {
+                        ToolResult::err(format!("Assembly STL export failed: {e}"), json!({}))
                     }
                 };
             }
@@ -9991,29 +10806,46 @@ impl AgentSession {
                 .and_then(|v| v.as_str())
                 .unwrap_or("active_part");
 
-            match src.to_ascii_lowercase().as_str() {
-                "active_part" | "current" => {
-                    doc.add_part_component(
-                        cname,
-                        pn,
-                        self.doc.clone(),
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
+            let explicit_comp_material: Option<MaterialKind> = match c.get("material") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(ms) = v.as_str() else {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx}: 'material' must be a string"),
+                            json!({ "component_index": idx }),
+                        ));
+                    };
+                    match parse_material(ms) {
+                        Some(m) => Some(m),
+                        None => {
+                            return Err(ToolResult::err(
+                                format!("Component #{idx}: unknown material '{ms}'"),
+                                json!({ "component_index": idx, "material": ms }),
+                            ));
+                        }
+                    }
                 }
-                "sample_flange" | "flange" => {
-                    doc.add_part_component(
-                        cname,
-                        pn,
-                        PartDocument::sample_hainbuch_flange(),
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
-                }
+            };
+
+            let comp_id = match src.to_ascii_lowercase().as_str() {
+                "active_part" | "current" => doc.add_part_component(
+                    cname,
+                    pn,
+                    self.doc.clone(),
+                    translation,
+                    rotation,
+                    fixed,
+                    color,
+                ),
+                "sample_flange" | "flange" => doc.add_part_component(
+                    cname,
+                    pn,
+                    PartDocument::sample_hainbuch_flange(),
+                    translation,
+                    rotation,
+                    fixed,
+                    color,
+                ),
                 "box" => {
                     let sz = parse_vec3_opt(c.get("size_mm")).unwrap_or([40.0, 20.0, 40.0]);
                     if !sz.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 1.0e5) {
@@ -10023,11 +10855,6 @@ impl AgentSession {
                         ));
                     }
                     let mut part = PartDocument::empty(&cname);
-                    if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
-                        if let Some(m) = parse_material(ms) {
-                            part.assign_material_explicit(m);
-                        }
-                    }
                     let mut sk = Sketch2D::new();
                     sk.add_rectangle(0.0, 0.0, sz[0], sz[2], false);
                     let sid = part.push_feature(
@@ -10059,7 +10886,7 @@ impl AgentSession {
                                 expr: depth_param.to_string(),
                             });
                     }
-                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color)
                 }
                 "cylinder" => {
                     let dia = c
@@ -10080,11 +10907,6 @@ impl AgentSession {
                         ));
                     }
                     let mut part = PartDocument::empty(&cname);
-                    if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
-                        if let Some(m) = parse_material(ms) {
-                            part.assign_material_explicit(m);
-                        }
-                    }
                     let mut sk = Sketch2D::new();
                     sk.add_circle(0.0, 0.0, dia * 0.5, false);
                     let sid = part.push_feature(
@@ -10116,7 +10938,7 @@ impl AgentSession {
                                 expr: depth_param.to_string(),
                             });
                     }
-                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color)
                 }
                 "hcad_path" => {
                     let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
@@ -10149,7 +10971,7 @@ impl AgentSession {
                             json!({ "path": p }),
                         ));
                     }
-                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color)
                 }
                 "step_path" => {
                     let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
@@ -10167,20 +10989,20 @@ impl AgentSession {
                             ));
                         }
                     };
-                    doc.add_step_component(
-                        cname,
-                        pn,
-                        resolved,
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
+                    doc.add_step_component(cname, pn, resolved, translation, rotation, fixed, color)
                 }
                 other => {
                     return Err(ToolResult::err(
                         format!("Component #{idx}: unknown source '{other}'"),
                         json!({ "valid": ["active_part", "sample_flange", "box", "cylinder", "hcad_path", "step_path"] }),
+                    ));
+                }
+            };
+            if let Some(mat) = explicit_comp_material {
+                if let Err(e) = doc.assign_component_material_explicit(comp_id, mat) {
+                    return Err(ToolResult::err(
+                        format!("Component #{idx}: failed to bind explicit material: {e}"),
+                        json!({ "component_index": idx, "component_id": comp_id }),
                     ));
                 }
             }
@@ -14920,12 +15742,20 @@ impl AgentSession {
                         "component_name": comp_name,
                         "part_number": part_number,
                         "component_count": comp_count,
-                        "total_mass_grams": build.total_mass_grams,
+                        "all_materials_verified": build.all_materials_verified,
+                        "unverified_material_components": build.unverified_material_components,
+                        "verified_total_mass_grams": build.verified_total_mass_grams,
+                        "verified_mass_kg": build.verified_total_mass_grams.map(|g| g / 1000.0),
+                        "verified_center_of_gravity_mm": build.verified_center_of_gravity_mm,
+                        "has_material_source_drift": build.has_any_material_source_drift(),
+                        "leaves": Self::assembly_leaves_json(&build),
+                        "total_mass_grams": build.verified_total_mass_grams,
                         "bom": build.bom,
                         "diagnostics": build.diagnostics,
                     });
                     self.last_assembly = Some(asm);
                     self.last_assembly_build = Some(build);
+                    self.active_target_is_assembly = true;
                     ToolResult::ok(payload)
                 }
             }

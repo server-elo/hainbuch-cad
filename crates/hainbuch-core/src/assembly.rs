@@ -5,12 +5,20 @@ use hainbuch_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 const MAX_ASSEMBLY_SOLID_CACHE_ENTRIES: usize = 128;
+const MAX_ASSEMBLY_STEP_MATERIAL_CACHE_ENTRIES: usize = 256;
 const MAX_MESH_DEFLECTIONS_PER_ENTRY: usize = 4;
+const MAX_ASSEMBLY_CAD_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ASSEMBLY_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+const UNVERIFIED_MATERIAL_DISPLAY_LABEL: &str =
+    "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)";
 
 /// Two 3D AABBs separated by strictly more than this distance (mm) are provably
 /// disjoint and cannot overlap volumetrically.
@@ -21,17 +29,601 @@ const INTERFERENCE_AABB_EPS_MM: f64 = 1e-6;
 /// via branch-and-bound whenever a closer exact clearance is already known.
 const EXACT_CLEARANCE_RADIUS_MM: f64 = 50.0;
 
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher (O(1) RAM regardless of file size).
+struct StreamingSha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl StreamingSha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                self.compress(&blk);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress(chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            self.compress(&blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.buf;
+        self.compress(&blk);
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            for b in word.to_be_bytes() {
+                let _ = write!(out, "{b:02x}");
+            }
+        }
+        out
+    }
+}
+
+fn streaming_sha256_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' rejected: symlink is not allowed for CAD assembly cache/provenance",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' rejected: not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "'{}' exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total_read = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > max_bytes {
+            return Err(format!(
+                "'{}' exceeded maximum allowed size ({max_bytes} bytes) while hashing",
+                path.display()
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+#[derive(Debug, Clone)]
+struct ExternalSidecarProbe {
+    present: bool,
+    sha256: Option<String>,
+    read_error: Option<String>,
+}
+
+fn probe_step_sidecar_streaming(cad_path: &Path) -> ExternalSidecarProbe {
+    if !crate::document::is_step_cad_path(cad_path) {
+        return ExternalSidecarProbe {
+            present: false,
+            sha256: None,
+            read_error: None,
+        };
+    }
+    let sidecar_path = cad_path.with_extension("pmi.json");
+    match std::fs::symlink_metadata(&sidecar_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExternalSidecarProbe {
+            present: false,
+            sha256: None,
+            read_error: None,
+        },
+        Err(e) => ExternalSidecarProbe {
+            present: true,
+            sha256: None,
+            read_error: Some(format!("sidecar stat failed: {e}")),
+        },
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                ExternalSidecarProbe {
+                    present: true,
+                    sha256: None,
+                    read_error: Some("sidecar rejected: symlink or non-regular file".into()),
+                }
+            } else {
+                match streaming_sha256_regular_file_bounded(
+                    &sidecar_path,
+                    MAX_ASSEMBLY_SIDECAR_BYTES,
+                ) {
+                    Ok(sha) => ExternalSidecarProbe {
+                        present: true,
+                        sha256: Some(sha),
+                        read_error: None,
+                    },
+                    Err(e) => ExternalSidecarProbe {
+                        present: true,
+                        sha256: None,
+                        read_error: Some(e),
+                    },
+                }
+            }
+        }
+    }
+}
+
+struct SidecarBytesSnapshot {
+    present: bool,
+    bytes: Option<Vec<u8>>,
+    sha256: Option<String>,
+    read_error: Option<String>,
+}
+
+fn read_step_sidecar_snapshot(cad_path: &Path) -> SidecarBytesSnapshot {
+    if !crate::document::is_step_cad_path(cad_path) {
+        return SidecarBytesSnapshot {
+            present: false,
+            bytes: None,
+            sha256: None,
+            read_error: None,
+        };
+    }
+    let sidecar_path = cad_path.with_extension("pmi.json");
+    match std::fs::symlink_metadata(&sidecar_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SidecarBytesSnapshot {
+            present: false,
+            bytes: None,
+            sha256: None,
+            read_error: None,
+        },
+        Err(e) => SidecarBytesSnapshot {
+            present: true,
+            bytes: None,
+            sha256: None,
+            read_error: Some(format!("sidecar stat failed: {e}")),
+        },
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                SidecarBytesSnapshot {
+                    present: true,
+                    bytes: None,
+                    sha256: None,
+                    read_error: Some("sidecar rejected: symlink or non-regular file".into()),
+                }
+            } else {
+                match crate::document::read_regular_file_bytes_bounded(
+                    &sidecar_path,
+                    MAX_ASSEMBLY_SIDECAR_BYTES,
+                ) {
+                    Ok(bytes) => {
+                        let sha = crate::drawing::sha256_hex(&bytes);
+                        SidecarBytesSnapshot {
+                            present: true,
+                            bytes: Some(bytes),
+                            sha256: Some(sha),
+                            read_error: None,
+                        }
+                    }
+                    Err(e) => SidecarBytesSnapshot {
+                        present: true,
+                        bytes: None,
+                        sha256: None,
+                        read_error: Some(e),
+                    },
+                }
+            }
+        }
+    }
+}
+
+struct TempSnapshotFile {
+    path: PathBuf,
+}
+
+impl Drop for TempSnapshotFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn create_temp_snapshot_file(ext: &str, bytes: &[u8]) -> Result<TempSnapshotFile, String> {
+    static SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let clean_ext = if ext.is_empty()
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    {
+        "step"
+    } else {
+        ext
+    };
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = tmp_dir.join(format!("hainbuch_asm_snap_{pid}_{seq}.{clean_ext}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!(
+                        "failed to write immutable CAD snapshot '{}': {e}",
+                        candidate.display()
+                    ));
+                }
+                return Ok(TempSnapshotFile { path: candidate });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create immutable CAD snapshot '{}': {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("exhausted unique temporary snapshot filenames for CAD import".into())
+}
+
+#[derive(Debug, Clone)]
+struct StepFileMaterialInfo {
+    material_status: crate::document::MaterialAssignmentStatus,
+    verified_material: Option<MaterialKind>,
+    provenance_detail: String,
+    source_sha256: Option<String>,
+    sidecar_sha256: Option<String>,
+    sidecar_note: Option<String>,
+}
+
+fn resolve_step_file_material_from_snapshot(
+    orig_path: &Path,
+    raw_bytes: &[u8],
+    actual_sha256: &str,
+    sidecar: &SidecarBytesSnapshot,
+    volume_mm3: f64,
+    num_faces: u32,
+) -> StepFileMaterialInfo {
+    if !crate::document::is_step_cad_path(orig_path) {
+        let ext = orig_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("cad");
+        return StepFileMaterialInfo {
+            material_status: crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+            verified_material: None,
+            provenance_detail: format!(
+                "UnassignedUnknown: neutral CAD file '{}' (.{ext}) carries no verified material; explicit user assignment required",
+                orig_path.display()
+            ),
+            source_sha256: Some(actual_sha256.to_string()),
+            sidecar_sha256: None,
+            sidecar_note: None,
+        };
+    }
+
+    let step_txt = String::from_utf8_lossy(raw_bytes);
+    let sem = crate::step_validation::parse_step_semantic_material(&step_txt);
+
+    let sidecar_check = if !sidecar.present {
+        crate::step_validation::StepSidecarMaterialCheck::NotPresent
+    } else if let Some(ref err) = sidecar.read_error {
+        crate::step_validation::StepSidecarMaterialCheck::Rejected {
+            reason: err.clone(),
+        }
+    } else if let Some(ref sc_bytes) = sidecar.bytes {
+        match create_temp_snapshot_file("pmi.json", sc_bytes) {
+            Ok(snap_sc) => crate::step_validation::verify_step_material_sidecar(
+                &snap_sc.path,
+                actual_sha256,
+                volume_mm3,
+                num_faces,
+            ),
+            Err(e) => crate::step_validation::StepSidecarMaterialCheck::Rejected { reason: e },
+        }
+    } else {
+        crate::step_validation::StepSidecarMaterialCheck::Rejected {
+            reason: "sidecar bytes unavailable".into(),
+        }
+    };
+
+    if let Some(step_mat) = sem.resolved_material {
+        let sidecar_note = match sidecar_check {
+            crate::step_validation::StepSidecarMaterialCheck::NotPresent => None,
+            crate::step_validation::StepSidecarMaterialCheck::Verified {
+                material: sc_mat,
+                ..
+            } => {
+                if sc_mat == step_mat {
+                    None
+                } else {
+                    Some(format!(
+                        "Sidecar material ({sc_mat:?}) conflicts with verified ISO 10303 STEP semantic material ({step_mat:?}); STEP semantic material retained"
+                    ))
+                }
+            }
+            crate::step_validation::StepSidecarMaterialCheck::Rejected { reason } => Some(format!(
+                "Sidecar rejected ({reason}); verified ISO 10303 STEP semantic material ({step_mat:?}) retained"
+            )),
+        };
+        let detail = format!(
+            "Verified ISO 10303-214/AP242 semantic material '{}' (density: {} g/cm³)",
+            sem.primary_material_name
+                .as_deref()
+                .unwrap_or_else(|| step_mat.step_designation()),
+            sem.density_g_cm3
+                .map(|d| format!("{d:.4}"))
+                .unwrap_or_else(|| format!("{:.2} [from designation]", step_mat.density_g_cm3()))
+        );
+        return StepFileMaterialInfo {
+            material_status:
+                crate::document::MaterialAssignmentStatus::ImportedStepSemanticVerified,
+            verified_material: Some(step_mat),
+            provenance_detail: detail,
+            source_sha256: Some(actual_sha256.to_string()),
+            sidecar_sha256: sidecar.sha256.clone(),
+            sidecar_note,
+        };
+    }
+
+    match sidecar_check {
+        crate::step_validation::StepSidecarMaterialCheck::Verified {
+            material: sidecar_mat,
+            ..
+        } if !sem.found_semantic_entities => StepFileMaterialInfo {
+            material_status: crate::document::MaterialAssignmentStatus::ImportedSidecarVerified,
+            verified_material: Some(sidecar_mat),
+            provenance_detail: format!(
+                "Verified cryptographic (step_sha256) + geometric (volume/faces) .pmi.json sidecar material: {}",
+                sidecar_mat.name()
+            ),
+            source_sha256: Some(actual_sha256.to_string()),
+            sidecar_sha256: sidecar.sha256.clone(),
+            sidecar_note: None,
+        },
+        crate::step_validation::StepSidecarMaterialCheck::Verified {
+            material: sidecar_mat,
+            ..
+        } => {
+            let reason = format!(
+                "Sidecar material ({sidecar_mat:?}) rejected because STEP file itself contained unresolved/conflicting ISO 10303 material entities ({})",
+                sem.warnings
+                    .iter()
+                    .chain(sem.unit_errors.iter())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            StepFileMaterialInfo {
+                material_status: crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+                verified_material: None,
+                provenance_detail: format!(
+                    "UnassignedUnknown: STEP semantic material could not be verified ({reason})"
+                ),
+                source_sha256: Some(actual_sha256.to_string()),
+                sidecar_sha256: sidecar.sha256.clone(),
+                sidecar_note: Some(reason),
+            }
+        }
+        crate::step_validation::StepSidecarMaterialCheck::Rejected { reason } => {
+            StepFileMaterialInfo {
+                material_status: crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+                verified_material: None,
+                provenance_detail: format!(
+                    "UnassignedUnknown: no verified ISO 10303 STEP semantic material and sidecar rejected ({reason})"
+                ),
+                source_sha256: Some(actual_sha256.to_string()),
+                sidecar_sha256: sidecar.sha256.clone(),
+                sidecar_note: Some(reason),
+            }
+        }
+        crate::step_validation::StepSidecarMaterialCheck::NotPresent => {
+            let extra = sem
+                .warnings
+                .iter()
+                .chain(sem.unit_errors.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            let detail = if extra.is_empty() {
+                "UnassignedUnknown: imported STEP file contains no ISO 10303 semantic material entities and no verified sidecar; explicit user material assignment required".to_string()
+            } else {
+                format!("UnassignedUnknown: STEP semantic material not verified ({extra})")
+            };
+            StepFileMaterialInfo {
+                material_status: crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+                verified_material: None,
+                provenance_detail: detail,
+                source_sha256: Some(actual_sha256.to_string()),
+                sidecar_sha256: sidecar.sha256.clone(),
+                sidecar_note: None,
+            }
+        }
+    }
+}
+
+/// Concurrent-swap fail-safe CAD import:
+/// Reads the external CAD file bytes ONCE into memory (bounded regular-file read), computes the
+/// exact SHA-256 of those bytes, writes an immutable temporary snapshot file for OpenCASCADE, and
+/// parses ISO 10303 semantic material + verifies any companion `.pmi.json` sidecar against the
+/// EXACT SAME bytes and imported geometry (`volume_mm3`, `num_faces`).
+fn import_cad_snapshot_and_resolve_material(
+    path: &Path,
+) -> Result<
+    (
+        BrepSolid,
+        MassProperties,
+        SolidCacheKey,
+        StepFileMaterialInfo,
+    ),
+    String,
+> {
+    let raw_bytes =
+        crate::document::read_regular_file_bytes_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES)?;
+    let actual_sha256 = crate::drawing::sha256_hex(&raw_bytes);
+    let sidecar = read_step_sidecar_snapshot(path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("step")
+        .to_ascii_lowercase();
+    let snap = create_temp_snapshot_file(&ext, &raw_bytes)?;
+    let solid = crate::import_cad_file(&snap.path).map_err(|e| e.to_string())?;
+    let mp = solid.mass_properties();
+    let mat_info = resolve_step_file_material_from_snapshot(
+        path,
+        &raw_bytes,
+        &actual_sha256,
+        &sidecar,
+        mp.volume_mm3,
+        mp.num_faces,
+    );
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = SolidCacheKey::StepFile {
+        canonical_path,
+        file_sha256: actual_sha256,
+        sidecar_present: sidecar.present,
+        sidecar_sha256: sidecar.sha256,
+    };
+    Ok((solid, mp, key, mat_info))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SolidCacheKey {
     EmbeddedPart {
         sha256: String,
     },
     StepFile {
-        path: PathBuf,
-        file_len: u64,
-        mtime_secs: u64,
-        mtime_nanos: u32,
+        canonical_path: PathBuf,
+        file_sha256: String,
+        sidecar_present: bool,
+        sidecar_sha256: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StepMaterialCacheKey {
+    canonical_path: PathBuf,
+    file_sha256: String,
+    sidecar_present: bool,
+    sidecar_sha256: Option<String>,
+    volume_bits: u64,
+    num_faces: u32,
 }
 
 struct CachedLocalPart {
@@ -39,11 +631,13 @@ struct CachedLocalPart {
     mass_props: MassProperties,
     meshes: Vec<(u64, RenderMesh)>,
     diagnostics: Vec<String>,
+    step_material: Option<StepFileMaterialInfo>,
     last_used: u64,
 }
 
 struct AssemblySolidCache {
     entries: HashMap<SolidCacheKey, CachedLocalPart>,
+    step_materials: HashMap<StepMaterialCacheKey, (StepFileMaterialInfo, u64)>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -53,6 +647,7 @@ impl AssemblySolidCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            step_materials: HashMap::new(),
             tick: 0,
             hits: 0,
             misses: 0,
@@ -80,6 +675,23 @@ impl AssemblySolidCache {
         }
         self.entries.insert(key, entry);
     }
+
+    fn insert_step_material_lru(&mut self, key: StepMaterialCacheKey, info: StepFileMaterialInfo) {
+        let tick = self.next_tick();
+        if !self.step_materials.contains_key(&key)
+            && self.step_materials.len() >= MAX_ASSEMBLY_STEP_MATERIAL_CACHE_ENTRIES
+        {
+            if let Some(oldest_key) = self
+                .step_materials
+                .iter()
+                .min_by_key(|(_, (_, lu))| *lu)
+                .map(|(k, _)| k.clone())
+            {
+                self.step_materials.remove(&oldest_key);
+            }
+        }
+        self.step_materials.insert(key, (info, tick));
+    }
 }
 
 fn assembly_solid_cache() -> &'static Mutex<AssemblySolidCache> {
@@ -105,10 +717,31 @@ fn u64_from_sha256_hex(hex: &str) -> u64 {
     }
 }
 
+fn step_file_content_tag(path: &Path) -> String {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let file_part = match streaming_sha256_regular_file_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES) {
+        Ok(sha) => format!("SHA256:{sha}"),
+        Err(err) => format!("ERR:{err}"),
+    };
+    let sc = probe_step_sidecar_streaming(path);
+    let sc_part = if sc.present {
+        match sc.sha256 {
+            Some(s) => format!("SC_SHA256:{s}"),
+            None => format!(
+                "SC_ERR:{}",
+                sc.read_error.as_deref().unwrap_or("unreadable")
+            ),
+        }
+    } else {
+        "SC_NONE".to_string()
+    };
+    format!("STEP_CONTENT_V2|{}|{file_part}|{sc_part}", canon.display())
+}
+
 /// Computes a deterministic 256-bit SHA-256 content-addressed fingerprint over all
 /// geometry-determining fields of a `PartDocument` (features, global parameters,
 /// parameter bindings, rollback count, sorted `tnp_face_refs`, sorted `tnp_edge_refs`,
-/// and external `ImportedStep` file metadata).
+/// and content-bound SHA-256 digests of external `ImportedStep` files + sidecars).
 fn embedded_part_geometry_sha256(part: &PartDocument) -> String {
     let mut tnp_faces: Vec<(&crate::FeatureId, &Vec<crate::tnp::TnpFaceKey>)> =
         part.tnp_face_refs.iter().collect();
@@ -133,55 +766,22 @@ fn embedded_part_geometry_sha256(part: &PartDocument) -> String {
         )),
     }
     let mut bytes = canonical.into_bytes();
-    // Mix external file metadata for any unsuppressed ImportedStep features so modifying an
-    // external STEP file on disk immediately invalidates cached EmbeddedPart solids & meshes!
+    // Mix content-bound external CAD file SHA-256 + companion sidecar SHA-256 for any unsuppressed
+    // ImportedStep features so even same-size, same-mtime replacements invalidate cached solids!
     for feat in &part.features {
         if feat.suppressed {
             continue;
         }
         if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
-            let p = Path::new(path);
-            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            bytes.extend_from_slice(b"|STEP:");
-            bytes.extend_from_slice(canon.to_string_lossy().as_bytes());
-            if let Ok(meta) = std::fs::metadata(p) {
-                bytes.extend_from_slice(&meta.len().to_le_bytes());
-                let (secs, nanos) = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs(), d.subsec_nanos()))
-                    .unwrap_or((0, 0));
-                bytes.extend_from_slice(&secs.to_le_bytes());
-                bytes.extend_from_slice(&nanos.to_le_bytes());
-            } else {
-                bytes.extend_from_slice(b"|MISSING");
-            }
+            bytes.extend_from_slice(b"|STEP_CONTENT:");
+            bytes.extend_from_slice(step_file_content_tag(Path::new(path)).as_bytes());
         }
     }
     crate::drawing::sha256_hex(&bytes)
 }
 
 fn step_file_geometry_sha256(path: &Path) -> String {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut bytes = Vec::with_capacity(128);
-    bytes.extend_from_slice(b"STEP_FILE|");
-    bytes.extend_from_slice(canon.to_string_lossy().as_bytes());
-    if let Ok(meta) = std::fs::metadata(path) {
-        bytes.extend_from_slice(b"|META:");
-        bytes.extend_from_slice(&meta.len().to_le_bytes());
-        let (secs, nanos) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs(), d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        bytes.extend_from_slice(&secs.to_le_bytes());
-        bytes.extend_from_slice(&nanos.to_le_bytes());
-    } else {
-        bytes.extend_from_slice(b"|MISSING");
-    }
-    crate::drawing::sha256_hex(&bytes)
+    crate::drawing::sha256_hex(step_file_content_tag(path).as_bytes())
 }
 
 fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
@@ -191,27 +791,122 @@ fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
 }
 
 fn step_file_cache_key(path: &Path) -> Option<SolidCacheKey> {
-    let meta = std::fs::metadata(path).ok()?;
-    let file_len = meta.len();
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    let key_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let file_sha256 =
+        streaming_sha256_regular_file_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES).ok()?;
+    let sc = probe_step_sidecar_streaming(path);
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Some(SolidCacheKey::StepFile {
-        path: key_path,
-        file_len,
-        mtime_secs,
-        mtime_nanos,
+        canonical_path,
+        file_sha256,
+        sidecar_present: sc.present,
+        sidecar_sha256: sc.sha256,
     })
 }
 
-fn lookup_cached_part(
+fn lookup_cached_step_material(
     key: &SolidCacheKey,
-    deflection_bits: u64,
-) -> Option<(BrepSolid, MassProperties, Option<RenderMesh>, Vec<String>)> {
+    volume_mm3: f64,
+    num_faces: u32,
+) -> Option<StepFileMaterialInfo> {
+    let SolidCacheKey::StepFile {
+        canonical_path,
+        file_sha256,
+        sidecar_present,
+        sidecar_sha256,
+    } = key
+    else {
+        return None;
+    };
+    let mkey = StepMaterialCacheKey {
+        canonical_path: canonical_path.clone(),
+        file_sha256: file_sha256.clone(),
+        sidecar_present: *sidecar_present,
+        sidecar_sha256: sidecar_sha256.clone(),
+        volume_bits: volume_mm3.to_bits(),
+        num_faces,
+    };
+    let mut guard = assembly_solid_cache().lock().ok()?;
+    let tick = guard.next_tick();
+    let entry = guard.step_materials.get_mut(&mkey)?;
+    entry.1 = tick;
+    Some(entry.0.clone())
+}
+
+fn store_cached_step_material(
+    key: &SolidCacheKey,
+    volume_mm3: f64,
+    num_faces: u32,
+    info: StepFileMaterialInfo,
+) {
+    let SolidCacheKey::StepFile {
+        canonical_path,
+        file_sha256,
+        sidecar_present,
+        sidecar_sha256,
+    } = key
+    else {
+        return;
+    };
+    let mkey = StepMaterialCacheKey {
+        canonical_path: canonical_path.clone(),
+        file_sha256: file_sha256.clone(),
+        sidecar_present: *sidecar_present,
+        sidecar_sha256: sidecar_sha256.clone(),
+        volume_bits: volume_mm3.to_bits(),
+        num_faces,
+    };
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.insert_step_material_lru(mkey, info);
+    }
+}
+
+/// Resolves STEP material on a warm disk-LDR hit without re-importing OCCT B-Rep geometry.
+fn resolve_or_cache_step_material_for_ldr_hit(
+    path: &Path,
+    probed_key: &SolidCacheKey,
+    volume_mm3: f64,
+    num_faces: u32,
+) -> Option<StepFileMaterialInfo> {
+    if let Some(cached) = lookup_cached_step_material(probed_key, volume_mm3, num_faces) {
+        return Some(cached);
+    }
+    let SolidCacheKey::StepFile {
+        file_sha256: expected_sha,
+        ..
+    } = probed_key
+    else {
+        return None;
+    };
+    let raw_bytes =
+        crate::document::read_regular_file_bytes_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES).ok()?;
+    let actual_sha = crate::drawing::sha256_hex(&raw_bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        // Concurrent file replacement occurred between disk-cache key probe and material read:
+        // caller must fall back to full atomic snapshot import!
+        return None;
+    }
+    let sidecar = read_step_sidecar_snapshot(path);
+    let info = resolve_step_file_material_from_snapshot(
+        path,
+        &raw_bytes,
+        &actual_sha,
+        &sidecar,
+        volume_mm3,
+        num_faces,
+    );
+    store_cached_step_material(probed_key, volume_mm3, num_faces, info.clone());
+    Some(info)
+}
+
+type CachedPartHit = (
+    BrepSolid,
+    MassProperties,
+    Option<RenderMesh>,
+    Vec<String>,
+    Option<StepFileMaterialInfo>,
+);
+
+fn lookup_cached_part(key: &SolidCacheKey, deflection_bits: u64) -> Option<CachedPartHit> {
     let mut guard = assembly_solid_cache().lock().ok()?;
     let tick = guard.next_tick();
     let entry = guard.entries.get_mut(key)?;
@@ -224,8 +919,9 @@ fn lookup_cached_part(
         .find(|(bits, _)| *bits == deflection_bits)
         .map(|(_, m)| m.clone());
     let diags = entry.diagnostics.clone();
+    let step_mat = entry.step_material.clone();
     guard.hits = guard.hits.wrapping_add(1);
-    Some((solid, mp, mesh, diags))
+    Some((solid, mp, mesh, diags, step_mat))
 }
 
 fn record_cache_miss() {
@@ -240,6 +936,7 @@ fn insert_cached_part(
     mass_props: MassProperties,
     mesh: Option<(u64, RenderMesh)>,
     diagnostics: Vec<String>,
+    step_material: Option<StepFileMaterialInfo>,
 ) {
     let Ok(solid_copy) = solid.deep_copy() else {
         return;
@@ -247,6 +944,14 @@ fn insert_cached_part(
     let mut meshes = Vec::new();
     if let Some(m) = mesh {
         meshes.push(m);
+    }
+    if let Some(ref sm) = step_material {
+        store_cached_step_material(
+            &key,
+            mass_props.volume_mm3,
+            mass_props.num_faces,
+            sm.clone(),
+        );
     }
     if let Ok(mut guard) = assembly_solid_cache().lock() {
         guard.insert_lru(
@@ -256,6 +961,7 @@ fn insert_cached_part(
                 mass_props,
                 meshes,
                 diagnostics,
+                step_material,
                 last_used: 0,
             },
         );
@@ -272,6 +978,437 @@ fn store_cached_mesh(key: &SolidCacheKey, deflection_bits: u64, mesh: RenderMesh
                 entry.meshes.push((deflection_bits, mesh));
             }
         }
+    }
+}
+
+pub(crate) fn compute_leaf_material_provenance_sha256(
+    leaf_id: &str,
+    material_status: crate::document::MaterialAssignmentStatus,
+    verified_material: Option<MaterialKind>,
+    source_sha256: Option<&str>,
+    sidecar_sha256: Option<&str>,
+    source_drift_detected: bool,
+) -> String {
+    let mut canonical = String::with_capacity(256);
+    let tuple = (
+        leaf_id,
+        material_status.as_str(),
+        verified_material,
+        source_sha256,
+        sidecar_sha256,
+        source_drift_detected,
+    );
+    match crate::cache::canonical_serde::to_canonical_value(&tuple) {
+        Ok(val) => crate::cache::write_canonical_json(&val, &mut canonical),
+        Err(_) => canonical.push_str(&format!(
+            "{leaf_id}|{}|{verified_material:?}|{source_sha256:?}|{sidecar_sha256:?}|{source_drift_detected}",
+            material_status.as_str()
+        )),
+    }
+    crate::drawing::sha256_hex(canonical.as_bytes())
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedLeafMaterial {
+    material_status: crate::document::MaterialAssignmentStatus,
+    verified_material: Option<MaterialKind>,
+    material_name: String,
+    density_g_cm3: Option<f64>,
+    provenance_detail: String,
+    source_sha256: Option<String>,
+    sidecar_sha256: Option<String>,
+    source_drift_detected: bool,
+    warning: Option<String>,
+    extra_diagnostic: Option<String>,
+}
+
+fn compute_linked_sources_binding_digest(part: &PartDocument) -> Result<Option<String>, String> {
+    let mut shas: Vec<String> = Vec::new();
+    for feat in &part.features {
+        if feat.suppressed {
+            continue;
+        }
+        if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
+            let sha = streaming_sha256_regular_file_bounded(
+                Path::new(path),
+                MAX_ASSEMBLY_CAD_FILE_BYTES,
+            )?;
+            shas.push(sha);
+        }
+    }
+    match shas.len() {
+        0 => Ok(None),
+        1 => Ok(shas.into_iter().next()),
+        _ => {
+            let joined = format!("MULTI_LINKED|{}", shas.join("|"));
+            Ok(Some(crate::drawing::sha256_hex(joined.as_bytes())))
+        }
+    }
+}
+
+fn resolve_step_component_material(
+    display_name: &str,
+    path: &Path,
+    comp_material_override: Option<MaterialKind>,
+    override_bound_sha256: Option<&str>,
+    file_info: &StepFileMaterialInfo,
+) -> ResolvedLeafMaterial {
+    use crate::document::MaterialAssignmentStatus;
+
+    if let Some(override_mat) = comp_material_override {
+        match (override_bound_sha256, file_info.source_sha256.as_deref()) {
+            (Some(bound), Some(live)) if bound.eq_ignore_ascii_case(live) => {
+                return ResolvedLeafMaterial {
+                    material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                    verified_material: Some(override_mat),
+                    material_name: override_mat.name().to_string(),
+                    density_g_cm3: Some(override_mat.density_g_cm3()),
+                    provenance_detail: format!(
+                        "Explicit user component override ({}) bound to external source SHA-256 {}",
+                        override_mat.name(),
+                        live
+                    ),
+                    source_sha256: file_info.source_sha256.clone(),
+                    sidecar_sha256: file_info.sidecar_sha256.clone(),
+                    source_drift_detected: false,
+                    warning: None,
+                    extra_diagnostic: None,
+                };
+            }
+            (Some(bound), Some(live)) => {
+                let detail = format!(
+                    "Explicit material override ({override_mat:?}) invalidated: external CAD file '{}' content changed (bound SHA-256 {bound} != live SHA-256 {live}); explicit re-confirmation required",
+                    path.display()
+                );
+                let warn = format!("{display_name}: {detail}");
+                return ResolvedLeafMaterial {
+                    material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                    verified_material: None,
+                    material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                    density_g_cm3: None,
+                    provenance_detail: detail,
+                    source_sha256: file_info.source_sha256.clone(),
+                    sidecar_sha256: file_info.sidecar_sha256.clone(),
+                    source_drift_detected: true,
+                    warning: Some(warn),
+                    extra_diagnostic: None,
+                };
+            }
+            (Some(bound), None) => {
+                let detail = format!(
+                    "Explicit material override ({override_mat:?}) invalidated: external CAD file '{}' unreadable (bound SHA-256 {bound})",
+                    path.display()
+                );
+                let warn = format!("{display_name}: {detail}");
+                return ResolvedLeafMaterial {
+                    material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                    verified_material: None,
+                    material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                    density_g_cm3: None,
+                    provenance_detail: detail,
+                    source_sha256: None,
+                    sidecar_sha256: file_info.sidecar_sha256.clone(),
+                    source_drift_detected: true,
+                    warning: Some(warn),
+                    extra_diagnostic: None,
+                };
+            }
+            (None, _) => {
+                let detail = format!(
+                    "Explicit material override ({override_mat:?}) on external CAD file '{}' lacks cryptographic source SHA-256 binding; call assign_component_material_explicit() to bind to current file bytes",
+                    path.display()
+                );
+                let warn = format!("{display_name}: {detail}");
+                return ResolvedLeafMaterial {
+                    material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                    verified_material: None,
+                    material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                    density_g_cm3: None,
+                    provenance_detail: detail,
+                    source_sha256: file_info.source_sha256.clone(),
+                    sidecar_sha256: file_info.sidecar_sha256.clone(),
+                    source_drift_detected: true,
+                    warning: Some(warn),
+                    extra_diagnostic: None,
+                };
+            }
+        }
+    }
+
+    if file_info.material_status.is_verified() {
+        if let Some(mat) = file_info.verified_material {
+            return ResolvedLeafMaterial {
+                material_status: file_info.material_status,
+                verified_material: Some(mat),
+                material_name: mat.name().to_string(),
+                density_g_cm3: Some(mat.density_g_cm3()),
+                provenance_detail: file_info.provenance_detail.clone(),
+                source_sha256: file_info.source_sha256.clone(),
+                sidecar_sha256: file_info.sidecar_sha256.clone(),
+                source_drift_detected: false,
+                warning: None,
+                extra_diagnostic: file_info
+                    .sidecar_note
+                    .as_ref()
+                    .map(|n| format!("{display_name}: {n}")),
+            };
+        }
+    }
+
+    let warn = format!(
+        "{display_name}: kein verifizierter Werkstoff ({}) — kein stillschweigender Stahl-Fallback; explizite Werkstoffzuweisung erforderlich",
+        file_info.provenance_detail
+    );
+    ResolvedLeafMaterial {
+        material_status: MaterialAssignmentStatus::UnassignedUnknown,
+        verified_material: None,
+        material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+        density_g_cm3: None,
+        provenance_detail: file_info.provenance_detail.clone(),
+        source_sha256: file_info.source_sha256.clone(),
+        sidecar_sha256: file_info.sidecar_sha256.clone(),
+        source_drift_detected: false,
+        warning: Some(warn),
+        extra_diagnostic: None,
+    }
+}
+
+fn resolve_embedded_component_material(
+    display_name: &str,
+    part: &PartDocument,
+    comp_material_override: Option<MaterialKind>,
+    override_bound_sha256: Option<&str>,
+    rebuild_out_opt: Option<&crate::RebuildOutput>,
+    cached_mp_opt: Option<&MassProperties>,
+) -> ResolvedLeafMaterial {
+    use crate::document::MaterialAssignmentStatus;
+
+    let is_legacy = part.is_legacy_unbound_neutral_import();
+    let has_linked = part.has_external_linked_cad_sources();
+    let empty_reports: HashMap<
+        crate::FeatureId,
+        crate::step_validation::StepImportEvaluationReport,
+    > = HashMap::new();
+    let link_audit = if let Some(out) = rebuild_out_opt {
+        part.audit_linked_cad_sources(Some(out))
+    } else if let Some(mp) = cached_mp_opt {
+        part.audit_linked_cad_sources_from_parts(Some((true, *mp, &empty_reports)))
+    } else {
+        part.audit_linked_cad_sources(None)
+    };
+
+    let source_sha256 = link_audit
+        .entries
+        .first()
+        .and_then(|e| e.live_source_sha256.clone())
+        .or_else(|| {
+            part.material_provenance
+                .as_ref()
+                .and_then(|p| p.linked_source_sha256.clone())
+        });
+    let sidecar_sha256 = link_audit
+        .entries
+        .first()
+        .and_then(|e| e.live_sidecar_sha256.clone())
+        .or_else(|| {
+            part.material_provenance
+                .as_ref()
+                .and_then(|p| p.linked_sidecar_sha256.clone())
+        });
+
+    if let Some(override_mat) = comp_material_override {
+        if !has_linked {
+            return ResolvedLeafMaterial {
+                material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                verified_material: Some(override_mat),
+                material_name: override_mat.name().to_string(),
+                density_g_cm3: Some(override_mat.density_g_cm3()),
+                provenance_detail: format!(
+                    "Explicit user component material override on native part: {}",
+                    override_mat.name()
+                ),
+                source_sha256: None,
+                sidecar_sha256: None,
+                source_drift_detected: false,
+                warning: None,
+                extra_diagnostic: None,
+            };
+        }
+
+        if let Some(bound_sha) = override_bound_sha256 {
+            let live_digest = compute_linked_sources_binding_digest(part);
+            match live_digest {
+                Ok(Some(live)) if bound_sha.eq_ignore_ascii_case(&live) => {
+                    return ResolvedLeafMaterial {
+                        material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                        verified_material: Some(override_mat),
+                        material_name: override_mat.name().to_string(),
+                        density_g_cm3: Some(override_mat.density_g_cm3()),
+                        provenance_detail: format!(
+                            "Explicit user component override ({}) bound to linked external CAD SHA-256 {}",
+                            override_mat.name(),
+                            live
+                        ),
+                        source_sha256: Some(live),
+                        sidecar_sha256,
+                        source_drift_detected: false,
+                        warning: None,
+                        extra_diagnostic: None,
+                    };
+                }
+                Ok(live_opt) => {
+                    let detail = format!(
+                        "Explicit material override ({override_mat:?}) invalidated: linked external CAD source changed (bound SHA-256 {bound_sha} != live {})",
+                        live_opt.as_deref().unwrap_or("missing")
+                    );
+                    let warn = format!("{display_name}: {detail}");
+                    return ResolvedLeafMaterial {
+                        material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                        verified_material: None,
+                        material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                        density_g_cm3: None,
+                        provenance_detail: detail,
+                        source_sha256: live_opt.or(source_sha256),
+                        sidecar_sha256,
+                        source_drift_detected: true,
+                        warning: Some(warn),
+                        extra_diagnostic: None,
+                    };
+                }
+                Err(read_err) => {
+                    let detail = format!(
+                        "Explicit material override ({override_mat:?}) invalidated: linked external CAD source unreadable ({read_err})"
+                    );
+                    let warn = format!("{display_name}: {detail}");
+                    return ResolvedLeafMaterial {
+                        material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                        verified_material: None,
+                        material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                        density_g_cm3: None,
+                        provenance_detail: detail,
+                        source_sha256,
+                        sidecar_sha256,
+                        source_drift_detected: true,
+                        warning: Some(warn),
+                        extra_diagnostic: None,
+                    };
+                }
+            }
+        }
+
+        if !link_audit.drift_detected && !is_legacy {
+            return ResolvedLeafMaterial {
+                material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                verified_material: Some(override_mat),
+                material_name: override_mat.name().to_string(),
+                density_g_cm3: Some(override_mat.density_g_cm3()),
+                provenance_detail: format!(
+                    "Explicit user component material override ({}) on cryptographically bound linked part",
+                    override_mat.name()
+                ),
+                source_sha256,
+                sidecar_sha256,
+                source_drift_detected: false,
+                warning: None,
+                extra_diagnostic: None,
+            };
+        }
+
+        let detail = link_audit.drift_reason.unwrap_or_else(|| {
+            "Unbound or drifted linked external CAD source rejects explicit override fail-closed"
+                .to_string()
+        });
+        let warn = format!("{display_name}: {detail}");
+        return ResolvedLeafMaterial {
+            material_status: MaterialAssignmentStatus::UnassignedUnknown,
+            verified_material: None,
+            material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+            density_g_cm3: None,
+            provenance_detail: detail,
+            source_sha256,
+            sidecar_sha256,
+            source_drift_detected: true,
+            warning: Some(warn),
+            extra_diagnostic: None,
+        };
+    }
+
+    if is_legacy {
+        let eff = part.material_provenance_effective();
+        let detail = eff.source_detail;
+        let warn = format!(
+            "{display_name}: Legacy-Neutral-CAD-Import ohne verifizierten Werkstoffstatus ({detail}) — kein stillschweigender Stahl-Fallback"
+        );
+        return ResolvedLeafMaterial {
+            material_status: MaterialAssignmentStatus::UnassignedUnknown,
+            verified_material: None,
+            material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+            density_g_cm3: None,
+            provenance_detail: detail,
+            source_sha256,
+            sidecar_sha256,
+            source_drift_detected: true,
+            warning: Some(warn),
+            extra_diagnostic: None,
+        };
+    }
+
+    if link_audit.drift_detected {
+        let detail = link_audit.drift_reason.unwrap_or_else(|| {
+            "Linked external CAD source drift detected; explicit user re-confirmation required"
+                .to_string()
+        });
+        let warn = format!(
+            "{display_name}: verknuepfte externe CAD-Quelle abgewichen ({detail}) — Werkstoff auf UnassignedUnknown zurueckgesetzt"
+        );
+        return ResolvedLeafMaterial {
+            material_status: MaterialAssignmentStatus::UnassignedUnknown,
+            verified_material: None,
+            material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+            density_g_cm3: None,
+            provenance_detail: detail,
+            source_sha256,
+            sidecar_sha256,
+            source_drift_detected: true,
+            warning: Some(warn),
+            extra_diagnostic: None,
+        };
+    }
+
+    if part.has_verified_material() && link_audit.effective_material_verified {
+        if let Some(mat) = part.verified_material() {
+            let eff_prov = part.material_provenance_effective();
+            return ResolvedLeafMaterial {
+                material_status: link_audit.effective_material_status,
+                verified_material: Some(mat),
+                material_name: mat.name().to_string(),
+                density_g_cm3: Some(mat.density_g_cm3()),
+                provenance_detail: eff_prov.source_detail,
+                source_sha256,
+                sidecar_sha256,
+                source_drift_detected: false,
+                warning: None,
+                extra_diagnostic: None,
+            };
+        }
+    }
+
+    let eff_prov = part.material_provenance_effective();
+    let detail = eff_prov.source_detail;
+    let warn = format!(
+        "{display_name}: Bauteilwerkstoff nicht verifiziert (UnassignedUnknown: {detail}) — kein stillschweigender Stahl-Fallback; explizite Werkstoffzuweisung erforderlich"
+    );
+    ResolvedLeafMaterial {
+        material_status: MaterialAssignmentStatus::UnassignedUnknown,
+        verified_material: None,
+        material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+        density_g_cm3: None,
+        provenance_detail: detail,
+        source_sha256,
+        sidecar_sha256,
+        source_drift_detected: eff_prov.source_drift_detected,
+        warning: Some(warn),
+        extra_diagnostic: None,
     }
 }
 
@@ -1120,6 +2257,12 @@ pub struct AssemblyDocument {
     pub active_configuration: Option<String>,
     #[serde(default)]
     pub exploded_factor: f64,
+    /// Cryptographic SHA-256 bindings keyed by `ComponentId` recording the exact external CAD
+    /// source file SHA-256 observed when an explicit component material override (`comp.material`)
+    /// was assigned via [`Self::assign_component_material_explicit`]. Invalidated fail-closed if
+    /// the external file bytes change on disk.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub component_material_source_bindings: HashMap<ComponentId, String>,
     #[serde(default = "default_next_id")]
     next_comp_id: ComponentId,
     #[serde(default = "default_next_id")]
@@ -1225,6 +2368,7 @@ pub struct CompactAssemblySnapshot {
     configurations: Vec<AssemblyConfiguration>,
     active_configuration: Option<String>,
     exploded_factor: f64,
+    component_material_source_bindings: HashMap<ComponentId, String>,
     next_comp_id: ComponentId,
     next_mate_id: MateId,
     next_pattern_id: u32,
@@ -1276,6 +2420,7 @@ impl AssemblyDocument {
             configurations: self.configurations.clone(),
             active_configuration: self.active_configuration.clone(),
             exploded_factor: self.exploded_factor,
+            component_material_source_bindings: self.component_material_source_bindings.clone(),
             next_comp_id: self.next_comp_id,
             next_mate_id: self.next_mate_id,
             next_pattern_id: self.next_pattern_id,
@@ -1328,6 +2473,7 @@ impl CompactAssemblySnapshot {
             configurations: self.configurations.clone(),
             active_configuration: self.active_configuration.clone(),
             exploded_factor: self.exploded_factor,
+            component_material_source_bindings: self.component_material_source_bindings.clone(),
             next_comp_id: self.next_comp_id,
             next_mate_id: self.next_mate_id,
             next_pattern_id: self.next_pattern_id,
@@ -1355,6 +2501,52 @@ pub struct BomItem {
     pub unit_mass_grams: f64,
     pub total_mass_grams: f64,
     pub volume_cm3: f64,
+    #[serde(default)]
+    pub material_status: crate::document::MaterialAssignmentStatus,
+    #[serde(default)]
+    pub mass_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_mass_grams: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub source_drift_detected: bool,
+}
+
+impl BomItem {
+    /// Returns `true` iff this BOM line has verified material provenance with zero external CAD
+    /// source drift and a finite verified mass.
+    pub fn is_mass_verified(&self) -> bool {
+        self.mass_verified
+            && !self.source_drift_detected
+            && self.material_status.is_verified()
+            && self
+                .verified_mass_grams
+                .is_some_and(|m| m.is_finite() && m > 0.0)
+    }
+
+    /// Canonical BOM total mass display (`"{:.1} g"` when verified, `"UNBEKANNT / N/A"` when
+    /// unverified — NEVER silent Steel and NEVER literal `"0.0 g"`).
+    pub fn total_mass_display(&self) -> String {
+        if self.is_mass_verified() {
+            if let Some(m) = self.verified_mass_grams {
+                return format!("{m:.1} g");
+            }
+        }
+        "UNBEKANNT / N/A".to_string()
+    }
+
+    /// Canonical BOM unit mass display (`"{:.1} g"` when verified, `"UNBEKANNT / N/A"` when
+    /// unverified).
+    pub fn unit_mass_display(&self) -> String {
+        if self.is_mass_verified() && self.quantity > 0 {
+            if let Some(m) = self.verified_mass_grams {
+                let unit = m / (self.quantity as f64);
+                if unit.is_finite() && unit > 0.0 {
+                    return format!("{unit:.1} g");
+                }
+            }
+        }
+        "UNBEKANNT / N/A".to_string()
+    }
 }
 
 /// Lossless per-leaf local-frame render & picking instance inside a [`ComponentRenderData`].
@@ -1407,6 +2599,22 @@ pub struct ComponentRenderData {
     pub mass_grams: f64,
     pub volume_mm3: f64,
     pub interferes: bool,
+    /// Deterministic stable unique component/leaf path ID across nested subassemblies, patterns,
+    /// and mirrors (e.g. `"root/comp_1#0"`).
+    #[serde(default)]
+    pub leaf_id: String,
+    /// Effective authoritative material provenance status for this component/leaf.
+    #[serde(default)]
+    pub material_status: crate::document::MaterialAssignmentStatus,
+    /// Verified `MaterialKind` (`None` when unverified, drifted, or mixed-material rigid subassembly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_material: Option<MaterialKind>,
+    /// Verified component mass in grams (`None` when unverified or drifted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_mass_grams: Option<f64>,
+    /// `true` iff any linked/bound external CAD source drifted from its cryptographic binding.
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub source_drift_detected: bool,
     /// Content-addressed geometry batch key shared by identical parts and non-mirrored pattern
     /// instances for 1-draw-call GPU instancing in `hainbuch-app`.
     pub geometry_key: u64,
@@ -1420,13 +2628,60 @@ pub struct ComponentRenderData {
     pub mesh: RenderMesh,
 }
 
-/// Built, world-positioned component solid with its display name, part number, and RGB color
-/// for flat named + colored AP214 XDE assembly STEP export.
+/// Built, world-positioned component solid with its display name, part number, RGB color, and
+/// authoritative per-leaf material provenance for flat named + colored AP214 XDE assembly STEP
+/// export and per-leaf multi-body FEM binding.
 pub struct BuiltAssemblyPart {
     pub name: String,
     pub part_number: String,
     pub color: [f32; 3],
     pub solid: BrepSolid,
+    /// Deterministic stable unique component/leaf path ID across nested subassemblies, patterns,
+    /// and mirrors (e.g. `"root/comp_1#0"`).
+    pub leaf_id: String,
+    pub material_status: crate::document::MaterialAssignmentStatus,
+    pub verified_material: Option<MaterialKind>,
+    pub verified_mass_grams: Option<f64>,
+    pub material_provenance_detail: String,
+    /// Deterministic canonical SHA-256 of
+    /// `(leaf_id, material_status, verified_material, source_sha256, sidecar_sha256, source_drift_detected)`.
+    pub material_provenance_sha256: String,
+    pub source_sha256: Option<String>,
+    pub sidecar_sha256: Option<String>,
+    pub source_drift_detected: bool,
+}
+
+impl BuiltAssemblyPart {
+    /// Returns the authoritative verified material for this leaf solid, failing closed with an
+    /// explicit diagnostic naming the component/leaf and reason whenever material is unassigned,
+    /// unverified, drifted, or a heterogeneous compound.
+    pub fn authoritative_material(&self) -> Result<MaterialKind, String> {
+        if self.source_drift_detected {
+            return Err(format!(
+                "Assembly leaf '{}' ({}): external CAD source drift detected — {}",
+                self.leaf_id, self.name, self.material_provenance_detail
+            ));
+        }
+        if !self.material_status.is_verified() {
+            return Err(format!(
+                "Assembly leaf '{}' ({}): material is unverified ({}) — {}",
+                self.leaf_id,
+                self.name,
+                self.material_status.as_str(),
+                self.material_provenance_detail
+            ));
+        }
+        match self.verified_material {
+            Some(mat) => Ok(mat),
+            None => Err(format!(
+                "Assembly leaf '{}' ({}): verified_material is None (status={}) — {}",
+                self.leaf_id,
+                self.name,
+                self.material_status.as_str(),
+                self.material_provenance_detail
+            )),
+        }
+    }
 }
 
 pub struct AssemblyBuildOutput {
@@ -1453,18 +2708,151 @@ pub struct AssemblyBuildOutput {
     /// Active components that failed to build or whose external STEP/IGES/BREP files were missing
     /// or invalid (never silently dropped from mass/BOM/collision results).
     pub missing_components: Vec<String>,
-    /// Explicit material assumption warnings (e.g. external STEP component with unspecified
-    /// material falling back to default 42CrMo4 steel density).
+    /// Explicit material provenance warnings (e.g. plain STEP, unassigned embedded part, pre-19B4
+    /// legacy neutral import, tampered sidecar, or drifted external CAD source).
     pub material_warnings: Vec<String>,
+    /// `true` iff EVERY active/built component/leaf has verified material provenance with zero
+    /// external CAD source drift.
+    pub all_materials_verified: bool,
+    /// Identifiers/reasons of every active component/leaf lacking verified material provenance or
+    /// invalidated by external CAD source drift.
+    pub unverified_material_components: Vec<String>,
+    /// Authoritative total assembly mass in grams (`Some(...)` ONLY when `all_materials_verified`;
+    /// `None` whenever ANY active visible/built leaf lacks verified material or drifted).
+    pub verified_total_mass_grams: Option<f64>,
+    /// Authoritative assembly center of gravity in mm (`Some(...)` ONLY when `all_materials_verified`).
+    pub verified_center_of_gravity_mm: Option<[f64; 3]>,
     pub elapsed_ms: f64,
 }
 
 impl AssemblyBuildOutput {
     /// Returns `true` when any active component is missing/unbuildable or the mate solver is
     /// geometrically inconsistent — blocking silent release sign-off.
+    ///
+    /// NOTE: Intentionally does NOT gate on `all_materials_verified` so geometry remains editable
+    /// and geometry-only exports (STEP/STL/draft drawing) stay usable while mass/FEM/approval gates
+    /// fail closed on unverified materials.
     pub fn has_blocking_errors(&self) -> bool {
         !self.missing_components.is_empty()
             || self.solve_status == AssemblySolveStatus::Inconsistent
+    }
+
+    /// Returns `true` iff any built leaf or BOM item carries detected external CAD source drift.
+    pub fn has_any_material_source_drift(&self) -> bool {
+        self.component_parts.iter().any(|p| p.source_drift_detected)
+            || self.components.iter().any(|c| c.source_drift_detected)
+            || self.bom.iter().any(|b| b.source_drift_detected)
+    }
+
+    /// Returns ordered `(leaf_id, verified_material, material_provenance_sha256)` for EVERY
+    /// [`BuiltAssemblyPart`] in `self.component_parts`, failing closed on ANY unverified, unknown,
+    /// drifted, or heterogeneous leaf.
+    pub fn verified_per_leaf_materials(
+        &self,
+    ) -> Result<Vec<(String, MaterialKind, String)>, String> {
+        if !self.all_materials_verified {
+            let detail = if self.unverified_material_components.is_empty() {
+                "one or more assembly components lack verified material provenance".to_string()
+            } else {
+                self.unverified_material_components.join("; ")
+            };
+            return Err(format!(
+                "Assembly materials are not all verified (fail-closed): {detail}"
+            ));
+        }
+        let mut out = Vec::with_capacity(self.component_parts.len());
+        for part in &self.component_parts {
+            let mat = part.authoritative_material()?;
+            out.push((
+                part.leaf_id.clone(),
+                mat,
+                part.material_provenance_sha256.clone(),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn require_verified_materials_for_mass_export(&self, export_kind: &str) -> Result<(), String> {
+        if !self.all_materials_verified
+            || self.has_any_material_source_drift()
+            || self.verified_total_mass_grams.is_none()
+            || self.bom.iter().any(|b| !b.is_mass_verified())
+        {
+            let detail = if !self.unverified_material_components.is_empty() {
+                self.unverified_material_components.join("; ")
+            } else if !self.material_warnings.is_empty() {
+                self.material_warnings.join("; ")
+            } else {
+                "assembly contains unverified or drifted component materials".to_string()
+            };
+            return Err(format!(
+                "Cannot execute mass-dependent {export_kind} (fail-closed): unverified or drifted assembly material provenance — {detail}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Strict fail-closed BOM CSV mass export: rejects BEFORE touching the filesystem whenever
+    /// `!self.all_materials_verified` or any BOM item lacks verified mass (`0` bytes written,
+    /// pre-existing target file left completely untouched).
+    pub fn export_bom_csv_checked(&self, path: &Path) -> Result<usize, String> {
+        self.require_verified_materials_for_mass_export("BOM CSV export")?;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot export BOM CSV: target path '{}' is a symlink",
+                path.display()
+            ));
+        }
+        let csv = bom_to_csv(&self.bom);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create BOM CSV parent directory: {e}"))?;
+        }
+        std::fs::write(path, csv.as_bytes())
+            .map_err(|e| format!("Failed to write BOM CSV '{}': {e}", path.display()))?;
+        Ok(csv.len())
+    }
+
+    /// Strict fail-closed BOM + mass properties JSON export: rejects BEFORE touching the
+    /// filesystem whenever `!self.all_materials_verified` or any leaf/BOM item lacks verified
+    /// material (`0` bytes written, pre-existing target file left completely untouched).
+    pub fn export_bom_json_checked(&self, path: &Path) -> Result<usize, String> {
+        self.require_verified_materials_for_mass_export("BOM/mass JSON export")?;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot export BOM JSON: target path '{}' is a symlink",
+                path.display()
+            ));
+        }
+        let payload = serde_json::json!({
+            "all_materials_verified": self.all_materials_verified,
+            "verified_total_mass_grams": self.verified_total_mass_grams,
+            "verified_center_of_gravity_mm": self.verified_center_of_gravity_mm,
+            "bom": self.bom,
+            "leaves": self.component_parts.iter().map(|p| {
+                serde_json::json!({
+                    "leaf_id": p.leaf_id,
+                    "name": p.name,
+                    "part_number": p.part_number,
+                    "material_status": p.material_status,
+                    "verified_material": p.verified_material,
+                    "verified_mass_grams": p.verified_mass_grams,
+                    "material_provenance_sha256": p.material_provenance_sha256,
+                    "source_sha256": p.source_sha256,
+                    "sidecar_sha256": p.sidecar_sha256,
+                    "source_drift_detected": p.source_drift_detected,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("Failed to serialize BOM JSON: {e}"))?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create BOM JSON parent directory: {e}"))?;
+        }
+        std::fs::write(path, json.as_bytes())
+            .map_err(|e| format!("Failed to write BOM JSON '{}': {e}", path.display()))?;
+        Ok(json.len())
     }
 }
 
@@ -1573,6 +2961,7 @@ impl AssemblyBuildOutput {
         if eff_out.components.is_empty() || eff_out.component_parts.is_empty() {
             return Err("Cannot export URDF: assembly has no built components".into());
         }
+        eff_out.require_verified_materials_for_mass_export("URDF export")?;
         let parent_dir = urdf_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1975,6 +3364,7 @@ impl AssemblyDocument {
             configurations: Vec::new(),
             active_configuration: None,
             exploded_factor: 0.0,
+            component_material_source_bindings: HashMap::new(),
             next_comp_id: 1,
             next_mate_id: 1,
             next_pattern_id: 1,
@@ -2236,6 +3626,65 @@ impl AssemblyDocument {
         id
     }
 
+    /// Explicitly assigns a user-chosen material override on component `comp_id`, cryptographically
+    /// binding external `StepFile` (or embedded linked CAD) components to the live file's SHA-256
+    /// bytes so any subsequent file modification invalidates the override fail-closed.
+    ///
+    /// Returns `Ok(Some(bound_sha256))` when bound to an external CAD source, `Ok(None)` for a pure
+    /// native embedded part, or `Err` when the component is missing, is a `SubAssembly`, or its
+    /// external CAD file is unreadable/symlink.
+    pub fn assign_component_material_explicit(
+        &mut self,
+        comp_id: ComponentId,
+        material: MaterialKind,
+    ) -> Result<Option<String>, String> {
+        let Some(idx) = self.components.iter().position(|c| c.id == comp_id) else {
+            return Err(format!(
+                "Component ID {comp_id} not found in assembly '{}'",
+                self.name
+            ));
+        };
+        let bound_sha = match &mut self.components[idx].source {
+            ComponentSource::StepFile { path } => {
+                let sha = streaming_sha256_regular_file_bounded(path, MAX_ASSEMBLY_CAD_FILE_BYTES)?;
+                Some(sha)
+            }
+            ComponentSource::EmbeddedPart(part) => {
+                let sha_opt = compute_linked_sources_binding_digest(part)?;
+                part.assign_material_explicit(material);
+                sha_opt
+            }
+            ComponentSource::SubAssembly(_) => {
+                return Err(format!(
+                    "Cannot assign a single material to SubAssembly component '{}' (ID {comp_id}); assign materials to individual leaf components",
+                    self.components[idx].name
+                ));
+            }
+        };
+        self.components[idx].material = Some(material);
+        match bound_sha {
+            Some(ref sha) => {
+                self.component_material_source_bindings
+                    .insert(comp_id, sha.clone());
+            }
+            None => {
+                self.component_material_source_bindings.remove(&comp_id);
+            }
+        }
+        Ok(bound_sha)
+    }
+
+    /// Clears any explicit component-level material override and its external source SHA-256 binding.
+    pub fn clear_component_material_override(&mut self, comp_id: ComponentId) -> bool {
+        if let Some(c) = self.components.iter_mut().find(|c| c.id == comp_id) {
+            c.material = None;
+            self.component_material_source_bindings.remove(&comp_id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Toggles whether a sub-assembly component solves flexibly (propagating internal DOF).
     pub fn set_component_flexible(&mut self, comp_id: ComponentId, flexible: bool) -> bool {
         if let Some(c) = self.components.iter_mut().find(|c| c.id == comp_id) {
@@ -2267,6 +3716,7 @@ impl AssemblyDocument {
         }
         let src_pos = self.components.iter().position(|c| c.id == comp_id)?;
         let mut moved = self.components.remove(src_pos);
+        let moved_mat_binding = self.component_material_source_bindings.remove(&comp_id);
         self.mates
             .retain(|m| m.comp_a != comp_id && m.comp_b != comp_id);
         self.patterns.retain(|p| p.source_component_id() != comp_id);
@@ -2281,6 +3731,11 @@ impl AssemblyDocument {
         sub_doc.next_comp_id = sub_doc.next_comp_id.saturating_add(1);
         moved.id = new_child_id;
         sub_doc.components.push(moved);
+        if let Some(sha) = moved_mat_binding {
+            sub_doc
+                .component_material_source_bindings
+                .insert(new_child_id, sha);
+        }
         Some(new_child_id)
     }
 
@@ -2297,6 +3752,7 @@ impl AssemblyDocument {
         };
         let child_pos = sub_doc.components.iter().position(|c| c.id == child_id)?;
         let mut extracted = sub_doc.components.remove(child_pos);
+        let moved_mat_binding = sub_doc.component_material_source_bindings.remove(&child_id);
         sub_doc
             .mates
             .retain(|m| m.comp_a != child_id && m.comp_b != child_id);
@@ -2311,6 +3767,10 @@ impl AssemblyDocument {
         self.next_comp_id = self.next_comp_id.saturating_add(1);
         extracted.id = new_top_id;
         self.components.push(extracted);
+        if let Some(sha) = moved_mat_binding {
+            self.component_material_source_bindings
+                .insert(new_top_id, sha);
+        }
         Some(new_top_id)
     }
 
@@ -4356,11 +5816,20 @@ impl AssemblyDocument {
             root_comp_id: ComponentId,
             group_tags: Vec<ComponentId>,
             last_pattern_depth: Option<usize>,
+            leaf_id: String,
             name: String,
             bom_name: String,
             part_number: String,
             material_name: String,
-            density_g_cm3: f64,
+            density_g_cm3: Option<f64>,
+            material_status: crate::document::MaterialAssignmentStatus,
+            verified_material: Option<MaterialKind>,
+            verified_mass_grams: Option<f64>,
+            material_provenance_detail: String,
+            source_sha256: Option<String>,
+            sidecar_sha256: Option<String>,
+            source_drift_detected: bool,
+            sub_all_materials_verified: bool,
             color: [f32; 3],
             translation: [f64; 3],
             assembled_translation: [f64; 3],
@@ -4382,199 +5851,367 @@ impl AssemblyDocument {
         let mut built: Vec<BuiltComp> = Vec::new();
         let mut missing_components: Vec<String> = Vec::new();
         let mut material_warnings: Vec<String> = Vec::new();
+        let mut unverified_material_components: Vec<String> = Vec::new();
         let active_count = solved_comps.len();
         let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
         let deflection_bits = linear_deflection.to_bits();
 
+        struct SubBuildOverride {
+            total_mass_grams: f64,
+            verified_total_mass_grams: Option<f64>,
+            center_of_gravity_mm: [f64; 3],
+            volume_mm3: f64,
+            bom: Vec<BomItem>,
+            components: Vec<ComponentRenderData>,
+            child_offsets: Vec<(u32, u32)>,
+            all_materials_verified: bool,
+        }
+
         for (ord, comp) in solved_comps.iter().enumerate() {
-            let (local_solid_opt, local_mp_opt, local_mesh_opt, mat_kind, sub_override, cache_key) =
-                match comp.source {
-                    ComponentSource::EmbeddedPart(part) => {
-                        let eff_mat = comp.material.unwrap_or(part.material);
-                        let key_opt = embedded_part_cache_key(part);
-                        if let Some(ref key) = key_opt {
-                            if let Some((solid, mp, mesh, diags)) =
-                                lookup_cached_part(key, deflection_bits)
-                            {
-                                for d in diags {
-                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
-                                }
-                                (Some(solid), Some(mp), mesh, eff_mat, None, key_opt)
-                            } else {
-                                record_cache_miss();
-                                let out = part.rebuild(linear_deflection);
-                                let raw_diags: Vec<String> =
-                                    out.diagnostics.iter().map(|d| d.message.clone()).collect();
-                                for d in &raw_diags {
-                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
-                                }
-                                if let Some(ref solid) = out.solid {
-                                    insert_cached_part(
-                                        key.clone(),
-                                        solid,
-                                        out.mass_props,
-                                        Some((deflection_bits, out.mesh.clone())),
-                                        raw_diags,
-                                    );
-                                } else {
-                                    let msg = format!(
-                                        "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
-                                        comp.display_name, comp.id
-                                    );
-                                    diagnostics.push(msg.clone());
-                                    missing_components.push(msg);
-                                }
-                                (
-                                    out.solid,
-                                    Some(out.mass_props),
-                                    Some(out.mesh),
-                                    eff_mat,
-                                    None,
-                                    key_opt,
-                                )
+            let base_leaf_id = format!("{}#0", comp.leaf_path);
+            let (
+                local_solid_opt,
+                local_mp_opt,
+                local_mesh_opt,
+                resolved_mat,
+                sub_override,
+                cache_key,
+            ) = match comp.source {
+                ComponentSource::EmbeddedPart(part) => {
+                    let key_opt = embedded_part_cache_key(part);
+                    let (solid_opt, mp_opt, mesh_opt, rebuild_out_opt) = if let Some(ref key) =
+                        key_opt
+                    {
+                        if let Some((solid, mp, mesh, diags, _)) =
+                            lookup_cached_part(key, deflection_bits)
+                        {
+                            for d in diags {
+                                diagnostics.push(format!("{}: {}", comp.display_name, d));
                             }
+                            (Some(solid), Some(mp), mesh, None)
                         } else {
+                            record_cache_miss();
                             let out = part.rebuild(linear_deflection);
-                            for d in &out.diagnostics {
-                                diagnostics.push(format!("{}: {}", comp.display_name, d.message));
+                            let raw_diags: Vec<String> =
+                                out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                            for d in &raw_diags {
+                                diagnostics.push(format!("{}: {}", comp.display_name, d));
                             }
-                            if out.solid.is_none() {
-                                let msg = format!(
-                                    "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
-                                    comp.display_name, comp.id
+                            if let Some(ref solid) = out.solid {
+                                insert_cached_part(
+                                    key.clone(),
+                                    solid,
+                                    out.mass_props,
+                                    Some((deflection_bits, out.mesh.clone())),
+                                    raw_diags,
+                                    None,
                                 );
+                            } else {
+                                let msg = format!(
+                                            "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                                            comp.display_name, comp.id
+                                        );
                                 diagnostics.push(msg.clone());
                                 missing_components.push(msg);
                             }
-                            (
-                                out.solid,
-                                Some(out.mass_props),
-                                Some(out.mesh),
-                                eff_mat,
-                                None,
-                                None,
-                            )
+                            let solid = out.solid.as_ref().and_then(|s| s.deep_copy().ok());
+                            let mp = out.mass_props;
+                            let mesh = out.mesh.clone();
+                            (solid, Some(mp), Some(mesh), Some(out))
                         }
+                    } else {
+                        let out = part.rebuild(linear_deflection);
+                        for d in &out.diagnostics {
+                            diagnostics.push(format!("{}: {}", comp.display_name, d.message));
+                        }
+                        if out.solid.is_none() {
+                            let msg = format!(
+                                        "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                                        comp.display_name, comp.id
+                                    );
+                            diagnostics.push(msg.clone());
+                            missing_components.push(msg);
+                        }
+                        let solid = out.solid.as_ref().and_then(|s| s.deep_copy().ok());
+                        let mp = out.mass_props;
+                        let mesh = out.mesh.clone();
+                        (solid, Some(mp), Some(mesh), Some(out))
+                    };
+
+                    let resolved = resolve_embedded_component_material(
+                        &comp.display_name,
+                        part,
+                        comp.material,
+                        comp.material_override_source_sha256.as_deref(),
+                        rebuild_out_opt.as_ref(),
+                        mp_opt.as_ref(),
+                    );
+                    if let Some(ref warn) = resolved.warning {
+                        material_warnings.push(warn.clone());
+                        diagnostics.push(warn.clone());
+                        unverified_material_components
+                            .push(format!("{} ({base_leaf_id})", comp.display_name));
                     }
-                    ComponentSource::StepFile { path } => {
-                        let step_mat = match comp.material {
-                            Some(m) => m,
-                            None => {
-                                let warn = format!(
-                                    "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) fuer Masse/Schwerpunkt angenommen",
-                                    comp.display_name
+                    if let Some(ref note) = resolved.extra_diagnostic {
+                        diagnostics.push(note.clone());
+                    }
+                    (solid_opt, mp_opt, mesh_opt, resolved, None, key_opt)
+                }
+                ComponentSource::StepFile { path } => {
+                    let key_opt = step_file_cache_key(path);
+                    let cached_hit = key_opt
+                        .as_ref()
+                        .and_then(|key| lookup_cached_part(key, deflection_bits))
+                        .and_then(|(solid, mp, mesh, _, step_mat_opt)| {
+                            let step_info = step_mat_opt.or_else(|| {
+                                key_opt.as_ref().and_then(|k| {
+                                    resolve_or_cache_step_material_for_ldr_hit(
+                                        path,
+                                        k,
+                                        mp.volume_mm3,
+                                        mp.num_faces,
+                                    )
+                                })
+                            })?;
+                            Some((solid, mp, mesh, step_info))
+                        });
+
+                    if let Some((solid, mp, mesh, step_info)) = cached_hit {
+                        let resolved = resolve_step_component_material(
+                            &comp.display_name,
+                            path,
+                            comp.material,
+                            comp.material_override_source_sha256.as_deref(),
+                            &step_info,
+                        );
+                        if let Some(ref warn) = resolved.warning {
+                            material_warnings.push(warn.clone());
+                            diagnostics.push(warn.clone());
+                            unverified_material_components
+                                .push(format!("{} ({base_leaf_id})", comp.display_name));
+                        }
+                        if let Some(ref note) = resolved.extra_diagnostic {
+                            diagnostics.push(note.clone());
+                        }
+                        (Some(solid), Some(mp), mesh, resolved, None, key_opt)
+                    } else {
+                        if key_opt.is_some() {
+                            record_cache_miss();
+                        }
+                        match import_cad_snapshot_and_resolve_material(path) {
+                            Ok((s, mp, actual_key, step_info)) => {
+                                insert_cached_part(
+                                    actual_key.clone(),
+                                    &s,
+                                    mp,
+                                    None,
+                                    Vec::new(),
+                                    Some(step_info.clone()),
                                 );
-                                material_warnings.push(warn.clone());
-                                diagnostics.push(warn);
-                                MaterialKind::AlloySteel42CrMo4
-                            }
-                        };
-                        let key_opt = step_file_cache_key(path);
-                        if let Some(ref key) = key_opt {
-                            if let Some((solid, mp, mesh, _)) =
-                                lookup_cached_part(key, deflection_bits)
-                            {
-                                (Some(solid), Some(mp), mesh, step_mat, None, key_opt)
-                            } else {
-                                record_cache_miss();
-                                match crate::import_cad_file(path) {
-                                    Ok(s) => {
-                                        let mp = s.mass_properties();
-                                        insert_cached_part(key.clone(), &s, mp, None, Vec::new());
-                                        (Some(s), Some(mp), None, step_mat, None, key_opt)
-                                    }
-                                    Err(e) => {
-                                        let msg = format!(
-                                            "{}: STEP-Import fehlgeschlagen ('{}': {e})",
-                                            comp.display_name,
-                                            path.display()
-                                        );
-                                        diagnostics.push(msg.clone());
-                                        missing_components.push(msg);
-                                        (None, None, None, step_mat, None, None)
-                                    }
+                                let resolved = resolve_step_component_material(
+                                    &comp.display_name,
+                                    path,
+                                    comp.material,
+                                    comp.material_override_source_sha256.as_deref(),
+                                    &step_info,
+                                );
+                                if let Some(ref warn) = resolved.warning {
+                                    material_warnings.push(warn.clone());
+                                    diagnostics.push(warn.clone());
+                                    unverified_material_components
+                                        .push(format!("{} ({base_leaf_id})", comp.display_name));
                                 }
-                            }
-                        } else {
-                            match crate::import_cad_file(path) {
-                                Ok(s) => {
-                                    let mp = s.mass_properties();
-                                    (Some(s), Some(mp), None, step_mat, None, None)
+                                if let Some(ref note) = resolved.extra_diagnostic {
+                                    diagnostics.push(note.clone());
                                 }
-                                Err(e) => {
-                                    let msg = format!(
-                                        "{}: STEP-Import fehlgeschlagen ('{}': {e})",
+                                (Some(s), Some(mp), None, resolved, None, Some(actual_key))
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "{}: STEP-Import fehlgeschlagen ('{}': {e})",
+                                    comp.display_name,
+                                    path.display()
+                                );
+                                diagnostics.push(msg.clone());
+                                missing_components.push(msg);
+                                let warn = format!(
+                                        "{}: kein verifizierter Werkstoff — externe CAD-Datei '{}' nicht lesbar ({e})",
                                         comp.display_name,
                                         path.display()
                                     );
-                                    diagnostics.push(msg.clone());
-                                    missing_components.push(msg);
-                                    (None, None, None, step_mat, None, None)
-                                }
+                                material_warnings.push(warn.clone());
+                                diagnostics.push(warn);
+                                unverified_material_components
+                                    .push(format!("{} ({base_leaf_id})", comp.display_name));
+                                let fail_mat = ResolvedLeafMaterial {
+                                    material_status:
+                                        crate::document::MaterialAssignmentStatus::UnassignedUnknown,
+                                    verified_material: None,
+                                    material_name: UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string(),
+                                    density_g_cm3: None,
+                                    provenance_detail: format!("External CAD file unreadable: {e}"),
+                                    source_sha256: None,
+                                    sidecar_sha256: None,
+                                    source_drift_detected: comp.material.is_some(),
+                                    warning: None,
+                                    extra_diagnostic: None,
+                                };
+                                (None, None, None, fail_mat, None, None)
                             }
                         }
                     }
-                    ComponentSource::SubAssembly(sub) => {
-                        let sub_out = if sub.exploded_factor.abs() > 1e-4 {
-                            let mut sub_unexploded = (**sub).clone();
-                            sub_unexploded.exploded_factor = 0.0;
-                            sub_unexploded.solve_and_build(linear_deflection)
-                        } else {
-                            sub.solve_and_build(linear_deflection)
-                        };
-                        for d in sub_out.diagnostics {
-                            diagnostics.push(format!("{} > {}", comp.display_name, d));
-                        }
-                        for mc in sub_out.missing_components {
-                            missing_components.push(format!("{} > {}", comp.display_name, mc));
-                        }
-                        for mw in sub_out.material_warnings {
-                            material_warnings.push(format!("{} > {}", comp.display_name, mw));
-                        }
-                        if sub_out.compound_solid.is_none()
-                            && sub.components.iter().any(|c| !c.suppressed)
-                        {
-                            let msg = format!(
-                                "{}: Unterbaugruppe erzeugte keinen gueltigen Volumenkoerper",
-                                comp.display_name
-                            );
-                            if !missing_components
-                                .iter()
-                                .any(|m| m.starts_with(&comp.display_name))
-                            {
-                                missing_components.push(msg);
-                            }
-                        }
-                        let sub_vol_mm3: f64 = sub_out
-                            .bom
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    let sub_out = if sub.exploded_factor.abs() > 1e-4 {
+                        let mut sub_unexploded = (**sub).clone();
+                        sub_unexploded.exploded_factor = 0.0;
+                        sub_unexploded.solve_and_build(linear_deflection)
+                    } else {
+                        sub.solve_and_build(linear_deflection)
+                    };
+                    let sub_any_drifted = sub_out.has_any_material_source_drift();
+                    for d in sub_out.diagnostics {
+                        diagnostics.push(format!("{} > {}", comp.display_name, d));
+                    }
+                    for mc in sub_out.missing_components {
+                        missing_components.push(format!("{} > {}", comp.display_name, mc));
+                    }
+                    for mw in sub_out.material_warnings {
+                        material_warnings.push(format!("{} > {}", comp.display_name, mw));
+                    }
+                    for uv in &sub_out.unverified_material_components {
+                        unverified_material_components
+                            .push(format!("{} > {}", comp.display_name, uv));
+                    }
+                    if sub_out.compound_solid.is_none()
+                        && sub.components.iter().any(|c| !c.suppressed)
+                    {
+                        let msg = format!(
+                            "{}: Unterbaugruppe erzeugte keinen gueltigen Volumenkoerper",
+                            comp.display_name
+                        );
+                        if !missing_components
                             .iter()
-                            .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
-                            .sum();
-                        let (sub_merged_mesh, sub_child_offsets) = if !sub_out.components.is_empty()
+                            .any(|m| m.starts_with(&comp.display_name))
                         {
-                            let (m, offs) =
-                                merge_component_meshes_with_offsets(&sub_out.components);
-                            (Some(m), offs)
-                        } else {
-                            (None, Vec::new())
-                        };
-                        (
-                            sub_out.compound_solid,
-                            None,
-                            sub_merged_mesh,
-                            MaterialKind::AlloySteel42CrMo4,
-                            Some((
-                                sub_out.total_mass_grams,
-                                sub_out.center_of_gravity_mm,
-                                sub_vol_mm3,
-                                sub_out.bom,
-                                sub_out.components,
-                                sub_child_offsets,
-                            )),
-                            None,
-                        )
+                            missing_components.push(msg);
+                        }
                     }
-                };
+                    let sub_vol_mm3: f64 = sub_out
+                        .bom
+                        .iter()
+                        .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
+                        .sum();
+                    let (sub_merged_mesh, sub_child_offsets) = if !sub_out.components.is_empty() {
+                        let (m, offs) = merge_component_meshes_with_offsets(&sub_out.components);
+                        (Some(m), offs)
+                    } else {
+                        (None, Vec::new())
+                    };
+
+                    let sub_child_mats: Vec<Option<MaterialKind>> = sub_out
+                        .component_parts
+                        .iter()
+                        .map(|p| p.verified_material)
+                        .collect();
+                    let uniform_mat = if sub_out.all_materials_verified
+                        && !sub_child_mats.is_empty()
+                        && sub_child_mats
+                            .iter()
+                            .all(|m| m.is_some() && *m == sub_child_mats[0])
+                    {
+                        sub_child_mats[0]
+                    } else {
+                        None
+                    };
+                    let sub_status = if !sub_out.all_materials_verified || sub_any_drifted {
+                        crate::document::MaterialAssignmentStatus::UnassignedUnknown
+                    } else if let Some(first_p) = sub_out.component_parts.first() {
+                        if sub_out
+                            .component_parts
+                            .iter()
+                            .all(|p| p.material_status == first_p.material_status)
+                        {
+                            first_p.material_status
+                        } else {
+                            crate::document::MaterialAssignmentStatus::NativeDocumentAuthoritative
+                        }
+                    } else {
+                        crate::document::MaterialAssignmentStatus::NativeDocumentAuthoritative
+                    };
+                    let sub_prov_detail = if !sub_out.all_materials_verified {
+                        format!(
+                                "UnassignedUnknown: SubAssembly '{}' contains unverified child component(s): {}",
+                                comp.display_name,
+                                sub_out.unverified_material_components.join(", ")
+                            )
+                    } else if let Some(um) = uniform_mat {
+                        format!(
+                            "Verified uniform SubAssembly '{}' material ({}) across {} leaf(s)",
+                            comp.display_name,
+                            um.name(),
+                            sub_out.component_parts.len()
+                        )
+                    } else {
+                        format!(
+                                "Rigid SubAssembly '{}' contains heterogeneous verified child materials across {} leaf(s); mark flexible=true for single-material per-leaf FEM",
+                                comp.display_name,
+                                sub_out.component_parts.len()
+                            )
+                    };
+                    let sub_src_sha = if sub_out.component_parts.is_empty() {
+                        None
+                    } else {
+                        let joined: Vec<&str> = sub_out
+                            .component_parts
+                            .iter()
+                            .map(|p| p.material_provenance_sha256.as_str())
+                            .collect();
+                        Some(crate::drawing::sha256_hex(
+                            format!("SUBASM_LEAVES|{}", joined.join("|")).as_bytes(),
+                        ))
+                    };
+                    let sub_mat_name = if !sub_out.all_materials_verified {
+                        UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string()
+                    } else if let Some(um) = uniform_mat {
+                        um.name().to_string()
+                    } else {
+                        "Siehe Stueckliste".to_string()
+                    };
+                    let resolved_sub = ResolvedLeafMaterial {
+                        material_status: sub_status,
+                        verified_material: uniform_mat,
+                        material_name: sub_mat_name,
+                        density_g_cm3: uniform_mat.map(|m| m.density_g_cm3()),
+                        provenance_detail: sub_prov_detail,
+                        source_sha256: sub_src_sha,
+                        sidecar_sha256: None,
+                        source_drift_detected: sub_any_drifted,
+                        warning: None,
+                        extra_diagnostic: None,
+                    };
+                    let sub_ov = SubBuildOverride {
+                        total_mass_grams: sub_out.total_mass_grams,
+                        verified_total_mass_grams: sub_out.verified_total_mass_grams,
+                        center_of_gravity_mm: sub_out
+                            .verified_center_of_gravity_mm
+                            .unwrap_or(sub_out.center_of_gravity_mm),
+                        volume_mm3: sub_vol_mm3,
+                        bom: sub_out.bom,
+                        components: sub_out.components,
+                        child_offsets: sub_child_offsets,
+                        all_materials_verified: sub_out.all_materials_verified,
+                    };
+                    (
+                        sub_out.compound_solid,
+                        None,
+                        sub_merged_mesh,
+                        resolved_sub,
+                        Some(sub_ov),
+                        None,
+                    )
+                }
+            };
             let Some(local_solid) = local_solid_opt else {
                 continue;
             };
@@ -4652,31 +6289,33 @@ impl AssemblyDocument {
 
             let exploded_offset = v3_sub(display_p, p);
             let display_m = mat4_from_pose_f64(display_p, r);
-            let (mass_grams, volume_mm3, center_of_mass, sub_bom, leaf_instances) = if let Some((
-                sub_mass,
-                sub_cog_local,
-                sub_vol,
-                sbom,
-                sub_comps,
-                sub_child_offsets,
-            )) =
-                sub_override
-            {
-                let world_cog = if sub_mass > 1e-6 {
-                    v3_add(p, Quat::from_euler_xyz_deg(r).rot_vec(sub_cog_local))
+            let (
+                mass_grams,
+                verified_mass_grams,
+                sub_all_materials_verified,
+                volume_mm3,
+                center_of_mass,
+                sub_bom,
+                leaf_instances,
+            ) = if let Some(sub_ov) = sub_override {
+                let world_cog = if sub_ov.total_mass_grams > 1e-6 {
+                    v3_add(
+                        p,
+                        Quat::from_euler_xyz_deg(r).rot_vec(sub_ov.center_of_gravity_mm),
+                    )
                 } else {
                     mp.center_of_mass
                 };
-                let vol = if sub_vol > 0.0 {
-                    sub_vol
+                let vol = if sub_ov.volume_mm3 > 0.0 {
+                    sub_ov.volume_mm3
                 } else {
                     mp.volume_mm3
                 };
-                let leaves = if !sub_comps.is_empty() {
+                let leaves = if !sub_ov.components.is_empty() {
                     compose_subassembly_leaves(
                         comp.id,
-                        &sub_comps,
-                        &sub_child_offsets,
+                        &sub_ov.components,
+                        &sub_ov.child_offsets,
                         display_m,
                         exploded_offset,
                         false,
@@ -4698,9 +6337,27 @@ impl AssemblyDocument {
                 } else {
                     Vec::new()
                 };
-                (sub_mass, vol, world_cog, Some(sbom), leaves)
+                (
+                    sub_ov.verified_total_mass_grams.unwrap_or(0.0),
+                    sub_ov.verified_total_mass_grams,
+                    sub_ov.all_materials_verified,
+                    vol,
+                    world_cog,
+                    Some(sub_ov.bom),
+                    leaves,
+                )
             } else {
-                let mg = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
+                let vmg = if resolved_mat.material_status.is_verified()
+                    && !resolved_mat.source_drift_detected
+                {
+                    resolved_mat
+                        .density_g_cm3
+                        .map(|d| (mp.volume_mm3 / 1000.0) * d)
+                        .filter(|m| m.is_finite())
+                } else {
+                    None
+                };
+                let mg = vmg.unwrap_or(0.0);
                 let leaves = local_mesh_arc
                     .as_ref()
                     .map(|lm| {
@@ -4719,7 +6376,15 @@ impl AssemblyDocument {
                         )]
                     })
                     .unwrap_or_default();
-                (mg, mp.volume_mm3, mp.center_of_mass, None, leaves)
+                (
+                    mg,
+                    vmg,
+                    vmg.is_some(),
+                    mp.volume_mm3,
+                    mp.center_of_mass,
+                    None,
+                    leaves,
+                )
             };
 
             let _ = display_is_identity;
@@ -4729,11 +6394,20 @@ impl AssemblyDocument {
                 root_comp_id: comp.root_comp_id,
                 group_tags: comp.group_tags.clone(),
                 last_pattern_depth: None,
+                leaf_id: base_leaf_id,
                 name: comp.display_name.clone(),
                 bom_name: comp.bom_name.clone(),
                 part_number: comp.part_number.clone(),
-                material_name: mat_kind.name().to_string(),
-                density_g_cm3: mat_kind.density_g_cm3(),
+                material_name: resolved_mat.material_name,
+                density_g_cm3: resolved_mat.density_g_cm3,
+                material_status: resolved_mat.material_status,
+                verified_material: resolved_mat.verified_material,
+                verified_mass_grams,
+                material_provenance_detail: resolved_mat.provenance_detail,
+                source_sha256: resolved_mat.source_sha256,
+                sidecar_sha256: resolved_mat.sidecar_sha256,
+                source_drift_detected: resolved_mat.source_drift_detected,
+                sub_all_materials_verified,
                 color: comp.color,
                 translation: display_p,
                 assembled_translation: p,
@@ -4892,16 +6566,37 @@ impl AssemblyDocument {
                                     .world_mesh_override
                                     .as_ref()
                                     .map(|wm| transform_render_mesh_pose(wm, offset, [0.0; 3]));
+                                let inst_leaf_id =
+                                    format!("{}/linpat_{}#{}", src.leaf_id, pat.id(), inst_num - 1);
+                                let inst_name = format!("{} [{} #{}]", src.name, name, inst_num);
+                                if !src.sub_all_materials_verified
+                                    || src.verified_mass_grams.is_none()
+                                    || src.source_drift_detected
+                                {
+                                    unverified_material_components
+                                        .push(format!("{inst_name} ({inst_leaf_id})"));
+                                }
                                 appended.push(BuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
                                     group_tags: src.group_tags.clone(),
                                     last_pattern_depth: Some(*stage_depth),
-                                    name: format!("{} [{} #{}]", src.name, name, inst_num),
+                                    leaf_id: inst_leaf_id,
+                                    name: inst_name,
                                     bom_name: src.bom_name.clone(),
                                     part_number: src.part_number.clone(),
                                     material_name: src.material_name.clone(),
                                     density_g_cm3: src.density_g_cm3,
+                                    material_status: src.material_status,
+                                    verified_material: src.verified_material,
+                                    verified_mass_grams: src.verified_mass_grams,
+                                    material_provenance_detail: src
+                                        .material_provenance_detail
+                                        .clone(),
+                                    source_sha256: src.source_sha256.clone(),
+                                    sidecar_sha256: src.sidecar_sha256.clone(),
+                                    source_drift_detected: src.source_drift_detected,
+                                    sub_all_materials_verified: src.sub_all_materials_verified,
                                     color: src.color,
                                     translation: v3_add(src.translation, offset),
                                     assembled_translation: v3_add(
@@ -5006,16 +6701,35 @@ impl AssemblyDocument {
                                 .world_mesh_override
                                 .as_ref()
                                 .map(|wm| transform_render_mesh_pose(wm, delta_t, delta_euler));
+                            let inst_leaf_id =
+                                format!("{}/circpat_{}#{}", src.leaf_id, pat.id(), i);
+                            let inst_name = format!("{} [{} #{}]", src.name, name, i + 1);
+                            if !src.sub_all_materials_verified
+                                || src.verified_mass_grams.is_none()
+                                || src.source_drift_detected
+                            {
+                                unverified_material_components
+                                    .push(format!("{inst_name} ({inst_leaf_id})"));
+                            }
                             appended.push(BuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
                                 group_tags: src.group_tags.clone(),
                                 last_pattern_depth: Some(*stage_depth),
-                                name: format!("{} [{} #{}]", src.name, name, i + 1),
+                                leaf_id: inst_leaf_id,
+                                name: inst_name,
                                 bom_name: src.bom_name.clone(),
                                 part_number: src.part_number.clone(),
                                 material_name: src.material_name.clone(),
                                 density_g_cm3: src.density_g_cm3,
+                                material_status: src.material_status,
+                                verified_material: src.verified_material,
+                                verified_mass_grams: src.verified_mass_grams,
+                                material_provenance_detail: src.material_provenance_detail.clone(),
+                                source_sha256: src.source_sha256.clone(),
+                                sidecar_sha256: src.sidecar_sha256.clone(),
+                                source_drift_detected: src.source_drift_detected,
+                                sub_all_materials_verified: src.sub_all_materials_verified,
                                 color: src.color,
                                 translation: inst_display_t,
                                 assembled_translation: inst_assembled_t,
@@ -5099,16 +6813,34 @@ impl AssemblyDocument {
                         } else {
                             None
                         };
+                        let inst_leaf_id = format!("{}/mirror_{}#1", src.leaf_id, pat.id());
+                        let inst_name = format!("{} [{}]", src.name, name);
+                        if !src.sub_all_materials_verified
+                            || src.verified_mass_grams.is_none()
+                            || src.source_drift_detected
+                        {
+                            unverified_material_components
+                                .push(format!("{inst_name} ({inst_leaf_id})"));
+                        }
                         appended.push(BuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
                             group_tags: src.group_tags.clone(),
                             last_pattern_depth: Some(*stage_depth),
-                            name: format!("{} [{}]", src.name, name),
+                            leaf_id: inst_leaf_id,
+                            name: inst_name,
                             bom_name: src.bom_name.clone(),
                             part_number: src.part_number.clone(),
                             material_name: src.material_name.clone(),
                             density_g_cm3: src.density_g_cm3,
+                            material_status: src.material_status,
+                            verified_material: src.verified_material,
+                            verified_mass_grams: src.verified_mass_grams,
+                            material_provenance_detail: src.material_provenance_detail.clone(),
+                            source_sha256: src.source_sha256.clone(),
+                            sidecar_sha256: src.sidecar_sha256.clone(),
+                            source_drift_detected: src.source_drift_detected,
+                            sub_all_materials_verified: src.sub_all_materials_verified,
                             color: src.color,
                             translation: mir_display_t,
                             assembled_translation: mir_assembled_t,
@@ -5203,11 +6935,17 @@ impl AssemblyDocument {
                                 let new_mp = cut_solid.mass_properties();
                                 let old_vol = b.volume_mm3.max(1e-9);
                                 b.volume_mm3 = new_mp.volume_mm3;
-                                b.mass_grams = if b.sub_bom.is_some() {
-                                    b.mass_grams * (new_mp.volume_mm3 / old_vol)
+                                b.verified_mass_grams = if b.sub_bom.is_some() {
+                                    b.verified_mass_grams
+                                        .map(|m| m * (new_mp.volume_mm3 / old_vol))
+                                } else if b.verified_mass_grams.is_some() {
+                                    b.density_g_cm3
+                                        .map(|d| (new_mp.volume_mm3 / 1000.0) * d)
+                                        .filter(|m| m.is_finite())
                                 } else {
-                                    (new_mp.volume_mm3 / 1000.0) * b.density_g_cm3
+                                    None
                                 };
+                                b.mass_grams = b.verified_mass_grams.unwrap_or(0.0);
                                 b.center_of_mass = new_mp.center_of_mass;
                                 b.bbox_min = new_mp.bbox_min;
                                 b.bbox_max = new_mp.bbox_max;
@@ -5354,19 +7092,41 @@ impl AssemblyDocument {
 
         let collisions: Vec<AssemblyCollision> = collision_slots.into_iter().flatten().collect();
 
+        // Ensure mathematically unique deterministic leaf IDs even if corrupted input had dupes.
+        {
+            let mut seen_leaf_ids: HashMap<String, usize> = HashMap::with_capacity(built.len());
+            for b in &mut built {
+                let cnt = seen_leaf_ids.entry(b.leaf_id.clone()).or_insert(0);
+                if *cnt > 0 {
+                    b.leaf_id = format!("{}~{}", b.leaf_id, *cnt);
+                }
+                *cnt += 1;
+            }
+        }
+
         // 5. Build combined assembled STEP compound (non-exploded), exploded compound (when exploded),
         // assembly CoG, clearance & render meshes
         let mut compound_solid: Option<BrepSolid> = None;
         let mut exploded_compound_solid: Option<BrepSolid> = None;
         let any_exploded = exp_f > 1e-4;
         let mut render_components = Vec::with_capacity(built.len());
-        let mut total_mass_grams = 0.0;
+        let mut verified_mass_accum = 0.0_f64;
         let mut cog_accum = [0.0_f64; 3];
+        let mut all_built_verified = true;
         for b in &built {
-            total_mass_grams += b.mass_grams;
-            cog_accum[0] += b.center_of_mass[0] * b.mass_grams;
-            cog_accum[1] += b.center_of_mass[1] * b.mass_grams;
-            cog_accum[2] += b.center_of_mass[2] * b.mass_grams;
+            if b.sub_all_materials_verified
+                && !b.source_drift_detected
+                && b.verified_mass_grams.is_some()
+            {
+                if let Some(vm) = b.verified_mass_grams {
+                    verified_mass_accum += vm;
+                    cog_accum[0] += b.center_of_mass[0] * vm;
+                    cog_accum[1] += b.center_of_mass[1] * vm;
+                    cog_accum[2] += b.center_of_mass[2] * vm;
+                }
+            } else {
+                all_built_verified = false;
+            }
             compound_solid = match compound_solid {
                 None => b.solid.deep_copy().ok(),
                 Some(acc) => acc.combine_compound(&b.solid).ok().or(Some(acc)),
@@ -5419,58 +7179,109 @@ impl AssemblyDocument {
                 mass_grams: b.mass_grams,
                 volume_mm3: b.volume_mm3,
                 interferes: *interfering_ids.get(&b.id).unwrap_or(&false),
+                leaf_id: b.leaf_id.clone(),
+                material_status: b.material_status,
+                verified_material: b.verified_material,
+                verified_mass_grams: b.verified_mass_grams,
+                source_drift_detected: b.source_drift_detected,
                 geometry_key: b.geometry_key,
                 local_mesh: b.local_mesh.clone(),
                 leaf_instances,
                 mesh,
             });
         }
-        let center_of_gravity_mm = if total_mass_grams > 1e-6 {
-            [
-                cog_accum[0] / total_mass_grams,
-                cog_accum[1] / total_mass_grams,
-                cog_accum[2] / total_mass_grams,
-            ]
+        let all_materials_verified =
+            all_built_verified && unverified_material_components.is_empty();
+        let verified_total_mass_grams = if all_materials_verified {
+            Some(verified_mass_accum)
         } else {
-            [0.0; 3]
+            None
         };
+        let total_mass_grams = verified_total_mass_grams.unwrap_or(0.0);
+        let verified_center_of_gravity_mm = if all_materials_verified {
+            if verified_mass_accum > 1e-6 {
+                Some([
+                    cog_accum[0] / verified_mass_accum,
+                    cog_accum[1] / verified_mass_accum,
+                    cog_accum[2] / verified_mass_accum,
+                ])
+            } else {
+                Some([0.0; 3])
+            }
+        } else {
+            None
+        };
+        let center_of_gravity_mm = verified_center_of_gravity_mm.unwrap_or([0.0; 3]);
         let min_clearance_mm = collisions
             .iter()
             .filter(|c| !c.report.interferes)
             .map(|c| c.report.min_distance_mm)
             .reduce(f64::min);
 
-        // 6. Recursive Bill of Materials (BOM): expands SubAssembly children with true materials & masses
-        let mut bom_order: Vec<(String, String, String)> = Vec::new();
-        let mut bom_map: HashMap<(String, String, String), (usize, f64, f64)> = HashMap::new();
+        // 6. Recursive Bill of Materials (BOM): expands SubAssembly children with authoritative
+        //    material status and verified masses (never fabricating Steel or verified 0.0 g).
+        type BomGroupKey = (
+            String,
+            String,
+            String,
+            crate::document::MaterialAssignmentStatus,
+            bool,
+            bool,
+        );
+        let mut bom_order: Vec<BomGroupKey> = Vec::new();
+        let mut bom_map: HashMap<BomGroupKey, (usize, Option<f64>, f64)> = HashMap::new();
         for b in &built {
             if let Some(ref sub_items) = b.sub_bom {
                 for item in sub_items {
-                    let key = (
+                    let item_verified = item.is_mass_verified();
+                    let key: BomGroupKey = (
                         item.part_number.clone(),
                         item.name.clone(),
                         item.material.clone(),
+                        item.material_status,
+                        item_verified,
+                        item.source_drift_detected,
                     );
                     if !bom_map.contains_key(&key) {
                         bom_order.push(key.clone());
                     }
-                    let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
+                    let entry = bom_map.entry(key).or_insert((
+                        0,
+                        if item_verified { Some(0.0) } else { None },
+                        0.0,
+                    ));
                     entry.0 += item.quantity;
-                    entry.1 += item.total_mass_grams;
+                    entry.1 = match (entry.1, item.verified_mass_grams) {
+                        (Some(acc), Some(add)) if item_verified => Some(acc + add),
+                        _ => None,
+                    };
                     entry.2 += item.volume_cm3 * (item.quantity as f64);
                 }
             } else {
-                let key = (
+                let leaf_verified = b.verified_mass_grams.is_some()
+                    && b.material_status.is_verified()
+                    && !b.source_drift_detected;
+                let key: BomGroupKey = (
                     b.part_number.clone(),
                     b.bom_name.clone(),
                     b.material_name.clone(),
+                    b.material_status,
+                    leaf_verified,
+                    b.source_drift_detected,
                 );
                 if !bom_map.contains_key(&key) {
                     bom_order.push(key.clone());
                 }
-                let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
+                let entry = bom_map.entry(key).or_insert((
+                    0,
+                    if leaf_verified { Some(0.0) } else { None },
+                    0.0,
+                ));
                 entry.0 += 1;
-                entry.1 += b.mass_grams;
+                entry.1 = match (entry.1, b.verified_mass_grams) {
+                    (Some(acc), Some(add)) if leaf_verified => Some(acc + add),
+                    _ => None,
+                };
                 entry.2 += b.volume_mm3 / 1000.0;
             }
         }
@@ -5478,8 +7289,10 @@ impl AssemblyDocument {
             .into_iter()
             .enumerate()
             .map(|(i, key)| {
-                let (qty, sum_mass, sum_vol) = bom_map[&key];
+                let (qty, sum_verified_mass, sum_vol) = bom_map[&key];
                 let qf = (qty.max(1)) as f64;
+                let mass_verified = key.4 && sum_verified_mass.is_some();
+                let sum_mass = sum_verified_mass.unwrap_or(0.0);
                 BomItem {
                     item_no: i + 1,
                     part_number: key.0,
@@ -5489,17 +7302,44 @@ impl AssemblyDocument {
                     unit_mass_grams: sum_mass / qf,
                     total_mass_grams: sum_mass,
                     volume_cm3: sum_vol / qf,
+                    material_status: key.3,
+                    mass_verified,
+                    verified_mass_grams: if mass_verified {
+                        sum_verified_mass
+                    } else {
+                        None
+                    },
+                    source_drift_detected: key.5,
                 }
             })
             .collect();
 
         let component_parts: Vec<BuiltAssemblyPart> = built
             .into_iter()
-            .map(|b| BuiltAssemblyPart {
-                name: b.name,
-                part_number: b.part_number,
-                color: b.color,
-                solid: b.solid,
+            .map(|b| {
+                let material_provenance_sha256 = compute_leaf_material_provenance_sha256(
+                    &b.leaf_id,
+                    b.material_status,
+                    b.verified_material,
+                    b.source_sha256.as_deref(),
+                    b.sidecar_sha256.as_deref(),
+                    b.source_drift_detected,
+                );
+                BuiltAssemblyPart {
+                    name: b.name,
+                    part_number: b.part_number,
+                    color: b.color,
+                    solid: b.solid,
+                    leaf_id: b.leaf_id,
+                    material_status: b.material_status,
+                    verified_material: b.verified_material,
+                    verified_mass_grams: b.verified_mass_grams,
+                    material_provenance_detail: b.material_provenance_detail,
+                    material_provenance_sha256,
+                    source_sha256: b.source_sha256,
+                    sidecar_sha256: b.sidecar_sha256,
+                    source_drift_detected: b.source_drift_detected,
+                }
             })
             .collect();
 
@@ -5523,6 +7363,10 @@ impl AssemblyDocument {
             diagnostics,
             missing_components,
             material_warnings,
+            all_materials_verified,
+            unverified_material_components,
+            verified_total_mass_grams,
+            verified_center_of_gravity_mm,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
@@ -5608,10 +7452,16 @@ impl AssemblyDocument {
             root_comp_id: ComponentId,
             group_tags: Vec<ComponentId>,
             last_pattern_depth: Option<usize>,
+            leaf_id: String,
             name: String,
             bom_name: String,
             part_number: String,
             material_name: String,
+            material_status: crate::document::MaterialAssignmentStatus,
+            verified_material: Option<MaterialKind>,
+            verified_mass_grams: Option<f64>,
+            source_drift_detected: bool,
+            sub_all_materials_verified: bool,
             color: [f32; 3],
             display_translation: [f64; 3],
             assembled_translation: [f64; 3],
@@ -5633,10 +7483,12 @@ impl AssemblyDocument {
         let mut built: Vec<LwBuiltComp> = Vec::new();
         let mut missing_components: Vec<String> = Vec::new();
         let mut material_warnings: Vec<String> = Vec::new();
+        let mut unverified_material_components: Vec<String> = Vec::new();
         let active_count = solved_comps.len();
         let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
 
         for (ord, comp) in solved_comps.iter().enumerate() {
+            let base_leaf_id = format!("{}#0", comp.leaf_path);
             let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
             let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
             let is_exploded = exp_f > 1e-4 && !comp.fixed;
@@ -5661,18 +7513,15 @@ impl AssemblyDocument {
                     let sha = embedded_part_geometry_sha256(part);
                     let fp_str = format!("emb_sha256:{sha}");
                     let geom_key = u64_from_sha256_hex(&sha);
-                    let eff_mat = comp.material.unwrap_or(part.material);
-                    let density_g_cm3 = eff_mat.density_g_cm3();
-                    let mat_name = eff_mat.name().to_string();
 
-                    let (local_mesh, mp) = if let Some(hit) =
+                    let (local_mesh, mp, rebuild_out_opt) = if let Some(hit) =
                         crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
                     {
                         disk_hits += 1;
                         for msg in &hit.diagnostics {
                             diagnostics.push(format!("{}: {}", comp.display_name, msg));
                         }
-                        (std::sync::Arc::new(hit.mesh), hit.mass_props)
+                        (std::sync::Arc::new(hit.mesh), hit.mass_props, None)
                     } else {
                         disk_misses += 1;
                         let part_out = part.rebuild(linear_deflection);
@@ -5706,10 +7555,40 @@ impl AssemblyDocument {
                                 part_diags,
                             );
                         }
-                        (std::sync::Arc::new(part_out.mesh), part_out.mass_props)
+                        let mesh_arc = std::sync::Arc::new(part_out.mesh.clone());
+                        let mp_val = part_out.mass_props;
+                        (mesh_arc, mp_val, Some(part_out))
                     };
 
-                    let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
+                    let resolved = resolve_embedded_component_material(
+                        &comp.display_name,
+                        part,
+                        comp.material,
+                        comp.material_override_source_sha256.as_deref(),
+                        rebuild_out_opt.as_ref(),
+                        Some(&mp),
+                    );
+                    if let Some(ref warn) = resolved.warning {
+                        material_warnings.push(warn.clone());
+                        diagnostics.push(warn.clone());
+                        unverified_material_components
+                            .push(format!("{} ({base_leaf_id})", comp.display_name));
+                    }
+                    if let Some(ref note) = resolved.extra_diagnostic {
+                        diagnostics.push(note.clone());
+                    }
+
+                    let verified_mass_grams = if resolved.material_status.is_verified()
+                        && !resolved.source_drift_detected
+                    {
+                        resolved
+                            .density_g_cm3
+                            .map(|d| (mp.volume_mm3 / 1000.0) * d)
+                            .filter(|m| m.is_finite())
+                    } else {
+                        None
+                    };
+                    let mass_g = verified_mass_grams.unwrap_or(0.0);
                     let world_mesh = transform_render_mesh_pose(&local_mesh, display_t, solved_r);
                     let world_cog = v3_add(
                         solved_t,
@@ -5738,10 +7617,16 @@ impl AssemblyDocument {
                         root_comp_id: comp.root_comp_id,
                         group_tags: comp.group_tags.clone(),
                         last_pattern_depth: None,
+                        leaf_id: base_leaf_id,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
-                        material_name: mat_name,
+                        material_name: resolved.material_name,
+                        material_status: resolved.material_status,
+                        verified_material: resolved.verified_material,
+                        verified_mass_grams,
+                        source_drift_detected: resolved.source_drift_detected,
+                        sub_all_materials_verified: verified_mass_grams.is_some(),
                         color: comp.color,
                         display_translation: display_t,
                         assembled_translation: solved_t,
@@ -5759,34 +7644,45 @@ impl AssemblyDocument {
                     });
                 }
                 ComponentSource::StepFile { path } => {
-                    let mat = match comp.material {
-                        Some(m) => m,
-                        None => {
-                            let warn = format!(
-                                "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) fuer Masse/Schwerpunkt angenommen",
-                                comp.display_name
-                            );
-                            material_warnings.push(warn.clone());
-                            diagnostics.push(warn);
-                            MaterialKind::AlloySteel42CrMo4
-                        }
-                    };
-                    let sha = step_file_geometry_sha256(path);
-                    let fp_str = format!("step_sha256:{sha}");
-                    let geom_key = u64_from_sha256_hex(&sha);
-                    let density_g_cm3 = mat.density_g_cm3();
-                    let mat_name = mat.name().to_string();
+                    let probed_key_opt = step_file_cache_key(path);
+                    let disk_hit_opt = probed_key_opt.as_ref().and_then(|probed_key| {
+                        let key_hash = crate::drawing::sha256_hex(
+                            format!("LDR_STEP_V2|{probed_key:?}").as_bytes(),
+                        );
+                        let fp_str = format!("step_content_v2:{key_hash}");
+                        let hit = crate::disk_cache::load_cached_mesh_entry(
+                            dir,
+                            &fp_str,
+                            linear_deflection,
+                        )?;
+                        let step_info = resolve_or_cache_step_material_for_ldr_hit(
+                            path,
+                            probed_key,
+                            hit.mass_props.volume_mm3,
+                            hit.mass_props.num_faces,
+                        )?;
+                        let geom_key = hash_solid_cache_key(probed_key);
+                        Some((
+                            std::sync::Arc::new(hit.mesh),
+                            hit.mass_props,
+                            step_info,
+                            geom_key,
+                        ))
+                    });
 
-                    let (local_mesh, mp) = if let Some(hit) =
-                        crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
+                    let (local_mesh, mp, step_info, geom_key) = if let Some((
+                        mesh_arc,
+                        mp,
+                        step_info,
+                        geom_key,
+                    )) = disk_hit_opt
                     {
                         disk_hits += 1;
-                        (std::sync::Arc::new(hit.mesh), hit.mass_props)
+                        (mesh_arc, mp, step_info, geom_key)
                     } else {
                         disk_misses += 1;
-                        match crate::import_cad_file(path) {
-                            Ok(s) => {
-                                let mp = s.mass_properties();
+                        match import_cad_snapshot_and_resolve_material(path) {
+                            Ok((s, mp, actual_key, step_info)) => {
                                 let m = s.tessellate(linear_deflection, 0.25);
                                 if m.positions.is_empty() {
                                     let msg = format!(
@@ -5796,8 +7692,21 @@ impl AssemblyDocument {
                                     );
                                     diagnostics.push(msg.clone());
                                     missing_components.push(msg);
+                                    let warn = format!(
+                                            "{}: kein verifizierter Werkstoff — STEP-Datei '{}' erzeugte kein gueltiges Netz",
+                                            comp.display_name,
+                                            path.display()
+                                        );
+                                    material_warnings.push(warn.clone());
+                                    diagnostics.push(warn);
+                                    unverified_material_components
+                                        .push(format!("{} ({base_leaf_id})", comp.display_name));
                                     continue;
                                 }
+                                let key_hash = crate::drawing::sha256_hex(
+                                    format!("LDR_STEP_V2|{actual_key:?}").as_bytes(),
+                                );
+                                let fp_str = format!("step_content_v2:{key_hash}");
                                 let _ = crate::disk_cache::store_cached_mesh_entry(
                                     dir,
                                     &fp_str,
@@ -5805,7 +7714,14 @@ impl AssemblyDocument {
                                     mp,
                                     &m,
                                 );
-                                (std::sync::Arc::new(m), mp)
+                                store_cached_step_material(
+                                    &actual_key,
+                                    mp.volume_mm3,
+                                    mp.num_faces,
+                                    step_info.clone(),
+                                );
+                                let geom_key = hash_solid_cache_key(&actual_key);
+                                (std::sync::Arc::new(m), mp, step_info, geom_key)
                             }
                             Err(e) => {
                                 let msg = format!(
@@ -5815,12 +7731,48 @@ impl AssemblyDocument {
                                 );
                                 diagnostics.push(msg.clone());
                                 missing_components.push(msg);
+                                let warn = format!(
+                                        "{}: kein verifizierter Werkstoff — externe CAD-Datei '{}' nicht lesbar ({e})",
+                                        comp.display_name,
+                                        path.display()
+                                    );
+                                material_warnings.push(warn.clone());
+                                diagnostics.push(warn);
+                                unverified_material_components
+                                    .push(format!("{} ({base_leaf_id})", comp.display_name));
                                 continue;
                             }
                         }
                     };
 
-                    let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
+                    let resolved = resolve_step_component_material(
+                        &comp.display_name,
+                        path,
+                        comp.material,
+                        comp.material_override_source_sha256.as_deref(),
+                        &step_info,
+                    );
+                    if let Some(ref warn) = resolved.warning {
+                        material_warnings.push(warn.clone());
+                        diagnostics.push(warn.clone());
+                        unverified_material_components
+                            .push(format!("{} ({base_leaf_id})", comp.display_name));
+                    }
+                    if let Some(ref note) = resolved.extra_diagnostic {
+                        diagnostics.push(note.clone());
+                    }
+
+                    let verified_mass_grams = if resolved.material_status.is_verified()
+                        && !resolved.source_drift_detected
+                    {
+                        resolved
+                            .density_g_cm3
+                            .map(|d| (mp.volume_mm3 / 1000.0) * d)
+                            .filter(|m| m.is_finite())
+                    } else {
+                        None
+                    };
+                    let mass_g = verified_mass_grams.unwrap_or(0.0);
                     let world_mesh = transform_render_mesh_pose(&local_mesh, display_t, solved_r);
                     let world_cog = v3_add(
                         solved_t,
@@ -5849,10 +7801,16 @@ impl AssemblyDocument {
                         root_comp_id: comp.root_comp_id,
                         group_tags: comp.group_tags.clone(),
                         last_pattern_depth: None,
+                        leaf_id: base_leaf_id,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
-                        material_name: mat_name,
+                        material_name: resolved.material_name,
+                        material_status: resolved.material_status,
+                        verified_material: resolved.verified_material,
+                        verified_mass_grams,
+                        source_drift_detected: resolved.source_drift_detected,
+                        sub_all_materials_verified: verified_mass_grams.is_some(),
                         color: comp.color,
                         display_translation: display_t,
                         assembled_translation: solved_t,
@@ -5878,6 +7836,7 @@ impl AssemblyDocument {
                         sub.solve_and_build_lightweight_inner(linear_deflection, dir)
                     };
                     let sub_out = sub_res.output;
+                    let sub_any_drifted = sub_out.has_any_material_source_drift();
                     disk_hits += sub_res.disk_hits;
                     disk_misses += sub_res.disk_misses;
                     for d in sub_out.diagnostics {
@@ -5890,6 +7849,10 @@ impl AssemblyDocument {
                     }
                     for mw in sub_out.material_warnings {
                         material_warnings.push(format!("{} > {}", comp.display_name, mw));
+                    }
+                    for uv in &sub_out.unverified_material_components {
+                        unverified_material_components
+                            .push(format!("{} > {}", comp.display_name, uv));
                     }
                     if sub_out.components.is_empty() {
                         continue;
@@ -5927,8 +7890,11 @@ impl AssemblyDocument {
                     let world_cog = if sub_out.total_mass_grams > 1e-6 {
                         v3_add(
                             solved_t,
-                            Quat::from_euler_xyz_deg(solved_r)
-                                .rot_vec(sub_out.center_of_gravity_mm),
+                            Quat::from_euler_xyz_deg(solved_r).rot_vec(
+                                sub_out
+                                    .verified_center_of_gravity_mm
+                                    .unwrap_or(sub_out.center_of_gravity_mm),
+                            ),
                         )
                     } else {
                         solved_t
@@ -5948,20 +7914,64 @@ impl AssemblyDocument {
                         true,
                     );
 
+                    let child_mats: Vec<Option<MaterialKind>> = sub_out
+                        .components
+                        .iter()
+                        .map(|c| c.verified_material)
+                        .collect();
+                    let uniform_mat = if sub_out.all_materials_verified
+                        && !child_mats.is_empty()
+                        && child_mats
+                            .iter()
+                            .all(|m| m.is_some() && *m == child_mats[0])
+                    {
+                        child_mats[0]
+                    } else {
+                        None
+                    };
+                    let sub_status = if !sub_out.all_materials_verified || sub_any_drifted {
+                        crate::document::MaterialAssignmentStatus::UnassignedUnknown
+                    } else if let Some(first_c) = sub_out.components.first() {
+                        if sub_out
+                            .components
+                            .iter()
+                            .all(|c| c.material_status == first_c.material_status)
+                        {
+                            first_c.material_status
+                        } else {
+                            crate::document::MaterialAssignmentStatus::NativeDocumentAuthoritative
+                        }
+                    } else {
+                        crate::document::MaterialAssignmentStatus::NativeDocumentAuthoritative
+                    };
+                    let sub_mat_name = if !sub_out.all_materials_verified {
+                        UNVERIFIED_MATERIAL_DISPLAY_LABEL.to_string()
+                    } else if let Some(um) = uniform_mat {
+                        um.name().to_string()
+                    } else {
+                        "Siehe Stueckliste".to_string()
+                    };
+
                     built.push(LwBuiltComp {
                         id: comp.id,
                         root_comp_id: comp.root_comp_id,
                         group_tags: comp.group_tags.clone(),
                         last_pattern_depth: None,
+                        leaf_id: base_leaf_id,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
-                        material_name: MaterialKind::AlloySteel42CrMo4.name().to_string(),
+                        material_name: sub_mat_name,
+                        material_status: sub_status,
+                        verified_material: uniform_mat,
+                        verified_mass_grams: sub_out.verified_total_mass_grams,
+                        source_drift_detected: sub_any_drifted,
+                        sub_all_materials_verified: sub_out.all_materials_verified,
                         color: comp.color,
                         display_translation: display_t,
                         assembled_translation: solved_t,
                         rotation_deg: solved_r,
-                        mass_grams: sub_out.total_mass_grams,
+                        mass_grams: sub_out.verified_total_mass_grams.unwrap_or(0.0),
                         volume_mm3: sub_vol_mm3,
                         center_of_mass: world_cog,
                         bbox_min: w_min,
@@ -6102,15 +8112,31 @@ impl AssemblyDocument {
                                     delta_m,
                                     false,
                                 );
+                                let inst_leaf_id =
+                                    format!("{}/linpat_{}#{}", src.leaf_id, pat.id(), inst_num - 1);
+                                let inst_name = format!("{} [{} #{}]", src.name, name, inst_num);
+                                if !src.sub_all_materials_verified
+                                    || src.verified_mass_grams.is_none()
+                                    || src.source_drift_detected
+                                {
+                                    unverified_material_components
+                                        .push(format!("{inst_name} ({inst_leaf_id})"));
+                                }
                                 appended.push(LwBuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
                                     group_tags: src.group_tags.clone(),
                                     last_pattern_depth: Some(*stage_depth),
-                                    name: format!("{} [{} #{}]", src.name, name, inst_num),
+                                    leaf_id: inst_leaf_id,
+                                    name: inst_name,
                                     bom_name: src.bom_name.clone(),
                                     part_number: src.part_number.clone(),
                                     material_name: src.material_name.clone(),
+                                    material_status: src.material_status,
+                                    verified_material: src.verified_material,
+                                    verified_mass_grams: src.verified_mass_grams,
+                                    source_drift_detected: src.source_drift_detected,
+                                    sub_all_materials_verified: src.sub_all_materials_verified,
                                     color: src.color,
                                     display_translation: new_display_t,
                                     assembled_translation: new_assembled_t,
@@ -6196,15 +8222,31 @@ impl AssemblyDocument {
                             let delta_m = mat4_from_pose_f64(delta_t, delta_euler);
                             let inst_leaves =
                                 transform_leaves_by_mat4(&src.leaf_instances, id, delta_m, false);
+                            let inst_leaf_id =
+                                format!("{}/circpat_{}#{}", src.leaf_id, pat.id(), i);
+                            let inst_name = format!("{} [{} #{}]", src.name, name, i + 1);
+                            if !src.sub_all_materials_verified
+                                || src.verified_mass_grams.is_none()
+                                || src.source_drift_detected
+                            {
+                                unverified_material_components
+                                    .push(format!("{inst_name} ({inst_leaf_id})"));
+                            }
                             appended.push(LwBuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
                                 group_tags: src.group_tags.clone(),
                                 last_pattern_depth: Some(*stage_depth),
-                                name: format!("{} [{} #{}]", src.name, name, i + 1),
+                                leaf_id: inst_leaf_id,
+                                name: inst_name,
                                 bom_name: src.bom_name.clone(),
                                 part_number: src.part_number.clone(),
                                 material_name: src.material_name.clone(),
+                                material_status: src.material_status,
+                                verified_material: src.verified_material,
+                                verified_mass_grams: src.verified_mass_grams,
+                                source_drift_detected: src.source_drift_detected,
+                                sub_all_materials_verified: src.sub_all_materials_verified,
                                 color: src.color,
                                 display_translation: inst_display_t,
                                 assembled_translation: inst_assembled_t,
@@ -6256,15 +8298,30 @@ impl AssemblyDocument {
                         let ref_m = mat4_from_reflection_f64(*plane_origin, n);
                         let inst_leaves =
                             transform_leaves_by_mat4(&src.leaf_instances, id, ref_m, true);
+                        let inst_leaf_id = format!("{}/mirror_{}#1", src.leaf_id, pat.id());
+                        let inst_name = format!("{} [{}]", src.name, name);
+                        if !src.sub_all_materials_verified
+                            || src.verified_mass_grams.is_none()
+                            || src.source_drift_detected
+                        {
+                            unverified_material_components
+                                .push(format!("{inst_name} ({inst_leaf_id})"));
+                        }
                         appended.push(LwBuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
                             group_tags: src.group_tags.clone(),
                             last_pattern_depth: Some(*stage_depth),
-                            name: format!("{} [{}]", src.name, name),
+                            leaf_id: inst_leaf_id,
+                            name: inst_name,
                             bom_name: src.bom_name.clone(),
                             part_number: src.part_number.clone(),
                             material_name: src.material_name.clone(),
+                            material_status: src.material_status,
+                            verified_material: src.verified_material,
+                            verified_mass_grams: src.verified_mass_grams,
+                            source_drift_detected: src.source_drift_detected,
+                            sub_all_materials_verified: src.sub_all_materials_verified,
                             color: src.color,
                             display_translation: mir_display_t,
                             assembled_translation: mir_assembled_t,
@@ -6286,49 +8343,104 @@ impl AssemblyDocument {
             }
         }
 
-        let mut total_mass_grams = 0.0_f64;
+        {
+            let mut seen_leaf_ids: HashMap<String, usize> = HashMap::with_capacity(built.len());
+            for b in &mut built {
+                let cnt = seen_leaf_ids.entry(b.leaf_id.clone()).or_insert(0);
+                if *cnt > 0 {
+                    b.leaf_id = format!("{}~{}", b.leaf_id, *cnt);
+                }
+                *cnt += 1;
+            }
+        }
+
+        let mut verified_mass_accum = 0.0_f64;
         let mut weighted_cog = [0.0_f64; 3];
+        let mut all_built_verified = true;
         let mut asm_bbox_min = [f64::INFINITY; 3];
         let mut asm_bbox_max = [f64::NEG_INFINITY; 3];
-        let mut bom_order: Vec<(String, String, String)> = Vec::new();
-        let mut bom_map: HashMap<(String, String, String), (usize, f64, f64)> = HashMap::new();
+        type LwBomGroupKey = (
+            String,
+            String,
+            String,
+            crate::document::MaterialAssignmentStatus,
+            bool,
+            bool,
+        );
+        let mut bom_order: Vec<LwBomGroupKey> = Vec::new();
+        let mut bom_map: HashMap<LwBomGroupKey, (usize, Option<f64>, f64)> = HashMap::new();
         let mut render_components: Vec<ComponentRenderData> = Vec::with_capacity(built.len());
 
         for b in built {
-            total_mass_grams += b.mass_grams;
+            if b.sub_all_materials_verified
+                && !b.source_drift_detected
+                && b.verified_mass_grams.is_some()
+            {
+                if let Some(vm) = b.verified_mass_grams {
+                    verified_mass_accum += vm;
+                    for k in 0..3 {
+                        weighted_cog[k] += b.center_of_mass[k] * vm;
+                    }
+                }
+            } else {
+                all_built_verified = false;
+            }
             for k in 0..3 {
-                weighted_cog[k] += b.center_of_mass[k] * b.mass_grams;
                 asm_bbox_min[k] = asm_bbox_min[k].min(b.bbox_min[k]);
                 asm_bbox_max[k] = asm_bbox_max[k].max(b.bbox_max[k]);
             }
 
             if let Some(ref sub_items) = b.sub_bom {
                 for item in sub_items {
-                    let key = (
+                    let item_verified = item.is_mass_verified();
+                    let key: LwBomGroupKey = (
                         item.part_number.clone(),
                         item.name.clone(),
                         item.material.clone(),
+                        item.material_status,
+                        item_verified,
+                        item.source_drift_detected,
                     );
                     if !bom_map.contains_key(&key) {
                         bom_order.push(key.clone());
                     }
-                    let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
+                    let entry = bom_map.entry(key).or_insert((
+                        0,
+                        if item_verified { Some(0.0) } else { None },
+                        0.0,
+                    ));
                     entry.0 += item.quantity;
-                    entry.1 += item.total_mass_grams;
+                    entry.1 = match (entry.1, item.verified_mass_grams) {
+                        (Some(acc), Some(add)) if item_verified => Some(acc + add),
+                        _ => None,
+                    };
                     entry.2 += item.volume_cm3 * (item.quantity as f64);
                 }
             } else {
-                let key = (
+                let leaf_verified = b.verified_mass_grams.is_some()
+                    && b.material_status.is_verified()
+                    && !b.source_drift_detected;
+                let key: LwBomGroupKey = (
                     b.part_number.clone(),
                     b.bom_name.clone(),
                     b.material_name.clone(),
+                    b.material_status,
+                    leaf_verified,
+                    b.source_drift_detected,
                 );
                 if !bom_map.contains_key(&key) {
                     bom_order.push(key.clone());
                 }
-                let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
+                let entry = bom_map.entry(key).or_insert((
+                    0,
+                    if leaf_verified { Some(0.0) } else { None },
+                    0.0,
+                ));
                 entry.0 += 1;
-                entry.1 += b.mass_grams;
+                entry.1 = match (entry.1, b.verified_mass_grams) {
+                    (Some(acc), Some(add)) if leaf_verified => Some(acc + add),
+                    _ => None,
+                };
                 entry.2 += b.volume_mm3 / 1000.0;
             }
 
@@ -6346,6 +8458,11 @@ impl AssemblyDocument {
                 mass_grams: b.mass_grams,
                 volume_mm3: b.volume_mm3,
                 interferes: false,
+                leaf_id: b.leaf_id,
+                material_status: b.material_status,
+                verified_material: b.verified_material,
+                verified_mass_grams: b.verified_mass_grams,
+                source_drift_detected: b.source_drift_detected,
             });
         }
 
@@ -6354,21 +8471,36 @@ impl AssemblyDocument {
             asm_bbox_max = [0.0; 3];
         }
 
-        let center_of_gravity_mm = if total_mass_grams > 1e-6 {
-            [
-                weighted_cog[0] / total_mass_grams,
-                weighted_cog[1] / total_mass_grams,
-                weighted_cog[2] / total_mass_grams,
-            ]
+        let all_materials_verified =
+            all_built_verified && unverified_material_components.is_empty();
+        let verified_total_mass_grams = if all_materials_verified {
+            Some(verified_mass_accum)
         } else {
-            [0.0; 3]
+            None
         };
+        let total_mass_grams = verified_total_mass_grams.unwrap_or(0.0);
+        let verified_center_of_gravity_mm = if all_materials_verified {
+            if verified_mass_accum > 1e-6 {
+                Some([
+                    weighted_cog[0] / verified_mass_accum,
+                    weighted_cog[1] / verified_mass_accum,
+                    weighted_cog[2] / verified_mass_accum,
+                ])
+            } else {
+                Some([0.0; 3])
+            }
+        } else {
+            None
+        };
+        let center_of_gravity_mm = verified_center_of_gravity_mm.unwrap_or([0.0; 3]);
         let bom: Vec<BomItem> = bom_order
             .into_iter()
             .enumerate()
             .map(|(i, key)| {
-                let (qty, sum_mass, sum_vol) = bom_map[&key];
+                let (qty, sum_verified_mass, sum_vol) = bom_map[&key];
                 let qf = (qty.max(1)) as f64;
+                let mass_verified = key.4 && sum_verified_mass.is_some();
+                let sum_mass = sum_verified_mass.unwrap_or(0.0);
                 BomItem {
                     item_no: i + 1,
                     part_number: key.0,
@@ -6378,6 +8510,14 @@ impl AssemblyDocument {
                     unit_mass_grams: sum_mass / qf,
                     total_mass_grams: sum_mass,
                     volume_cm3: sum_vol / qf,
+                    material_status: key.3,
+                    mass_verified,
+                    verified_mass_grams: if mass_verified {
+                        sum_verified_mass
+                    } else {
+                        None
+                    },
+                    source_drift_detected: key.5,
                 }
             })
             .collect();
@@ -6414,6 +8554,10 @@ impl AssemblyDocument {
                 diagnostics,
                 missing_components,
                 material_warnings,
+                all_materials_verified,
+                unverified_material_components,
+                verified_total_mass_grams,
+                verified_center_of_gravity_mm,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             },
             disk_hits,
@@ -6436,14 +8580,15 @@ fn hash_solid_cache_key(key: &SolidCacheKey) -> u64 {
     match key {
         SolidCacheKey::EmbeddedPart { sha256 } => u64_from_sha256_hex(sha256),
         SolidCacheKey::StepFile {
-            path,
-            file_len,
-            mtime_secs,
-            mtime_nanos,
+            canonical_path,
+            file_sha256,
+            sidecar_present,
+            sidecar_sha256,
         } => {
             let tag = format!(
-                "STEP_KEY|{}|{file_len}|{mtime_secs}|{mtime_nanos}",
-                path.display()
+                "STEP_CONTENT_V2|{}|{file_sha256}|{sidecar_present}|{}",
+                canonical_path.display(),
+                sidecar_sha256.as_deref().unwrap_or("NONE")
             );
             u64_from_sha256_hex(&crate::drawing::sha256_hex(tag.as_bytes()))
         }
@@ -7531,7 +9676,7 @@ fn extract_in_context_source_value(
                 ComponentSource::EmbeddedPart(part) => {
                     let deflection_bits = linear_deflection.to_bits();
                     if let Some(key) = embedded_part_cache_key(part) {
-                        if let Some((_, mp, _, _)) = lookup_cached_part(&key, deflection_bits) {
+                        if let Some((_, mp, _, _, _)) = lookup_cached_part(&key, deflection_bits) {
                             mp
                         } else {
                             let out = part.rebuild(linear_deflection);
@@ -7549,6 +9694,7 @@ fn extract_in_context_source_value(
                                 out.mass_props,
                                 Some((deflection_bits, out.mesh.clone())),
                                 diags,
+                                None,
                             );
                             out.mass_props
                         }
@@ -7564,9 +9710,29 @@ fn extract_in_context_source_value(
                     }
                 }
                 ComponentSource::StepFile { path } => {
-                    let solid = crate::import_cad_file(path)
-                        .map_err(|e| format!("STEP-Import '{}': {e}", comp.name))?;
-                    solid.mass_properties()
+                    let deflection_bits = linear_deflection.to_bits();
+                    if let Some(key) = step_file_cache_key(path) {
+                        if let Some((_, mp, _, _, _)) = lookup_cached_part(&key, deflection_bits) {
+                            mp
+                        } else {
+                            let (solid, mp, actual_key, step_info) =
+                                import_cad_snapshot_and_resolve_material(path)
+                                    .map_err(|e| format!("STEP-Import '{}': {e}", comp.name))?;
+                            insert_cached_part(
+                                actual_key,
+                                &solid,
+                                mp,
+                                None,
+                                Vec::new(),
+                                Some(step_info),
+                            );
+                            mp
+                        }
+                    } else {
+                        let (_, mp, _, _) = import_cad_snapshot_and_resolve_material(path)
+                            .map_err(|e| format!("STEP-Import '{}': {e}", comp.name))?;
+                        mp
+                    }
                 }
                 ComponentSource::SubAssembly(sub) => {
                     let out = sub.solve_and_build(linear_deflection);
@@ -7578,18 +9744,18 @@ fn extract_in_context_source_value(
                         })?
                 }
             };
-            Ok(match source {
-                InContextSource::BboxSizeX => mp.bbox_max[0] - mp.bbox_min[0],
-                InContextSource::BboxSizeY => mp.bbox_max[1] - mp.bbox_min[1],
-                InContextSource::BboxSizeZ => mp.bbox_max[2] - mp.bbox_min[2],
-                InContextSource::BboxMinX => mp.bbox_min[0],
-                InContextSource::BboxMinY => mp.bbox_min[1],
-                InContextSource::BboxMinZ => mp.bbox_min[2],
-                InContextSource::BboxMaxX => mp.bbox_max[0],
-                InContextSource::BboxMaxY => mp.bbox_max[1],
-                InContextSource::BboxMaxZ => mp.bbox_max[2],
-                _ => unreachable!(),
-            })
+            match source {
+                InContextSource::BboxSizeX => Ok(mp.bbox_max[0] - mp.bbox_min[0]),
+                InContextSource::BboxSizeY => Ok(mp.bbox_max[1] - mp.bbox_min[1]),
+                InContextSource::BboxSizeZ => Ok(mp.bbox_max[2] - mp.bbox_min[2]),
+                InContextSource::BboxMinX => Ok(mp.bbox_min[0]),
+                InContextSource::BboxMinY => Ok(mp.bbox_min[1]),
+                InContextSource::BboxMinZ => Ok(mp.bbox_min[2]),
+                InContextSource::BboxMaxX => Ok(mp.bbox_max[0]),
+                InContextSource::BboxMaxY => Ok(mp.bbox_max[1]),
+                InContextSource::BboxMaxZ => Ok(mp.bbox_max[2]),
+                _ => Err("Ungueltige BBox-InContextSource".into()),
+            }
         }
     }
 }
@@ -10777,6 +12943,7 @@ struct SolvedCompSpec<'a> {
     id: ComponentId,
     root_comp_id: ComponentId,
     group_tags: Vec<ComponentId>,
+    leaf_path: String,
     display_name: String,
     bom_name: String,
     part_number: String,
@@ -10786,6 +12953,7 @@ struct SolvedCompSpec<'a> {
     fixed: bool,
     color: [f32; 3],
     material: Option<MaterialKind>,
+    material_override_source_sha256: Option<String>,
 }
 
 type PropagatedPatternSpec = (AssemblyPattern, Option<(ComponentId, Pose3D)>, usize);
@@ -10927,6 +13095,7 @@ fn flatten_flexible_sub<'a>(
     parent_pose: Pose3D,
     parent_fixed: bool,
     name_prefix: &str,
+    leaf_path_prefix: &str,
     root_comp_id: ComponentId,
     ancestor_tags: &[ComponentId],
     depth: usize,
@@ -10967,6 +13136,7 @@ fn flatten_flexible_sub<'a>(
         };
         let eff_fixed = parent_fixed && inner.fixed;
         let child_prefix = format!("{name_prefix} / {}", inner.name);
+        let child_leaf_path = format!("{leaf_path_prefix}/comp_{}", inner.id);
 
         if inner.flexible {
             if let ComponentSource::SubAssembly(nested_sub) = &inner.source {
@@ -10979,6 +13149,7 @@ fn flatten_flexible_sub<'a>(
                     world_pose,
                     eff_fixed,
                     &child_prefix,
+                    &child_leaf_path,
                     root_comp_id,
                     &child_tags,
                     depth + 1,
@@ -11010,6 +13181,7 @@ fn flatten_flexible_sub<'a>(
             id: flat_id,
             root_comp_id,
             group_tags: ancestor_tags.to_vec(),
+            leaf_path: child_leaf_path,
             display_name: child_prefix,
             bom_name: inner.name.clone(),
             part_number: inner.part_number.clone(),
@@ -11019,6 +13191,10 @@ fn flatten_flexible_sub<'a>(
             fixed: eff_fixed,
             color: inner.color,
             material: inner.material,
+            material_override_source_sha256: sub
+                .component_material_source_bindings
+                .get(&inner.id)
+                .cloned(),
         });
         collected_children.push(flat_id);
         local_map.insert(inner.id, (flat_id, inner_local, inner.fixed, flat_id, None));
@@ -11205,6 +13381,7 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
         if c.suppressed {
             continue;
         }
+        let comp_leaf_path = format!("root/comp_{}", c.id);
         if c.flexible {
             if let ComponentSource::SubAssembly(sub) = &c.source {
                 let parent_pose = Pose3D {
@@ -11217,6 +13394,7 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
                     parent_pose,
                     c.fixed,
                     &c.name,
+                    &comp_leaf_path,
                     c.id,
                     &[c.id],
                     0,
@@ -11233,6 +13411,7 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
             id: c.id,
             root_comp_id: c.id,
             group_tags: vec![c.id],
+            leaf_path: comp_leaf_path,
             display_name: c.name.clone(),
             bom_name: c.name.clone(),
             part_number: c.part_number.clone(),
@@ -11242,6 +13421,10 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
             fixed: c.fixed,
             color: c.color,
             material: c.material,
+            material_override_source_sha256: doc
+                .component_material_source_bindings
+                .get(&c.id)
+                .cloned(),
         });
     }
 
@@ -12869,15 +15052,22 @@ pub fn bom_to_csv(bom: &[BomItem]) -> String {
         "Pos;Artikelnummer;Benennung;Werkstoff;Menge;Einzelmasse_g;Gesamtmasse_g;Volumen_cm3\n",
     );
     for row in bom {
+        let (unit_str, total_str) = if row.is_mass_verified() {
+            let total = row.verified_mass_grams.unwrap_or(row.total_mass_grams);
+            let unit = total / (row.quantity.max(1) as f64);
+            (format!("{unit:.1}"), format!("{total:.1}"))
+        } else {
+            ("UNBEKANNT / N/A".to_string(), "UNBEKANNT / N/A".to_string())
+        };
         out.push_str(&format!(
-            "{};{};{};{};{};{:.1};{:.1};{:.2}\n",
+            "{};{};{};{};{};{};{};{:.2}\n",
             row.item_no,
             row.part_number,
             row.name,
             row.material,
             row.quantity,
-            row.unit_mass_grams,
-            row.total_mass_grams,
+            unit_str,
+            total_str,
             row.volume_cm3
         ));
     }
@@ -12895,6 +15085,16 @@ pub struct LightweightInstanceDesc {
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
     pub mass_grams: f64,
+    #[serde(default)]
+    pub leaf_id: String,
+    #[serde(default)]
+    pub material_status: crate::document::MaterialAssignmentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_material: Option<MaterialKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_mass_grams: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub source_drift_detected: bool,
 }
 
 /// Result of opening/building an assembly in Lightweight Mode (SHA-256 deduplicated meshes +
@@ -12909,6 +15109,12 @@ pub struct LightweightAssemblySummary {
     pub missing_components: Vec<String>,
     #[serde(default)]
     pub material_warnings: Vec<String>,
+    #[serde(default)]
+    pub all_materials_verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_material_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_total_mass_grams: Option<f64>,
     pub elapsed_ms: f64,
 }
 
@@ -12939,6 +15145,11 @@ impl AssemblyDocument {
                     bbox_min: bmin,
                     bbox_max: bmax,
                     mass_grams: c.mass_grams,
+                    leaf_id: c.leaf_id.clone(),
+                    material_status: c.material_status,
+                    verified_material: c.verified_material,
+                    verified_mass_grams: c.verified_mass_grams,
+                    source_drift_detected: c.source_drift_detected,
                 });
             }
             return LightweightAssemblySummary {
@@ -12948,6 +15159,9 @@ impl AssemblyDocument {
                 total_mass_grams: out.total_mass_grams,
                 missing_components: out.missing_components,
                 material_warnings: out.material_warnings,
+                all_materials_verified: out.all_materials_verified,
+                unverified_material_components: out.unverified_material_components,
+                verified_total_mass_grams: out.verified_total_mass_grams,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             };
         }
@@ -12973,31 +15187,94 @@ impl AssemblyDocument {
             desc: LightweightInstanceDesc,
         }
 
+        let deflection_bits = deflection_mm.to_bits();
         let mut seeds: Vec<LwInstSeed> = Vec::new();
         let mut missing_components: Vec<String> = Vec::new();
         let mut material_warnings: Vec<String> = Vec::new();
+        let mut unverified_material_components: Vec<String> = Vec::new();
         for comp in &flattened.components {
+            let base_leaf_id = format!("{}#0", comp.leaf_path);
             let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
             let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
             match comp.source {
                 ComponentSource::EmbeddedPart(doc) => {
-                    let eff_mat = comp.material.unwrap_or(doc.material);
-                    if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
-                        if art.has_errors {
-                            for fd in art.diagnostics.iter() {
-                                diagnostics.push(format!(
-                                    "Komponente '{}': Feature #{} ({:?}): {}",
-                                    comp.display_name, fd.feature_id, fd.severity, fd.message
-                                ));
+                    // Use content-bound assembly cache whenever the embedded part has external
+                    // linked CAD sources so same-size + same-mtime replacements invalidate cleanly!
+                    let emb_result: Option<(String, MassProperties, Option<crate::RebuildOutput>)> =
+                        if doc.has_external_linked_cad_sources() {
+                            let sha = embedded_part_geometry_sha256(doc);
+                            let key = SolidCacheKey::EmbeddedPart {
+                                sha256: sha.clone(),
+                            };
+                            let key_str = format!("emb_content_v2:{sha}:{:.6}", deflection_mm);
+                            if let Some((_, mp, _, _, _)) =
+                                lookup_cached_part(&key, deflection_bits)
+                            {
+                                Some((key_str, mp, None))
+                            } else {
+                                record_cache_miss();
+                                let out = doc.rebuild(deflection_mm);
+                                if let Some(ref s) = out.solid {
+                                    let raw_diags: Vec<String> =
+                                        out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                                    insert_cached_part(
+                                        key,
+                                        s,
+                                        out.mass_props,
+                                        Some((deflection_bits, out.mesh.clone())),
+                                        raw_diags,
+                                        None,
+                                    );
+                                    let mp = out.mass_props;
+                                    Some((key_str, mp, Some(out)))
+                                } else {
+                                    None
+                                }
                             }
-                        }
-                        let mass_g = art.mass_props.volume_mm3 * 1e-3 * eff_mat.density_g_cm3();
-                        let (w_min, w_max) = transform_aabb(
-                            art.mass_props.bbox_min,
-                            art.mass_props.bbox_max,
-                            solved_t,
-                            solved_r,
+                        } else {
+                            crate::cache::rebuild_cached(doc, deflection_mm).map(|art| {
+                                if art.has_errors {
+                                    for fd in art.diagnostics.iter() {
+                                        diagnostics.push(format!(
+                                            "Komponente '{}': Feature #{} ({:?}): {}",
+                                            comp.display_name,
+                                            fd.feature_id,
+                                            fd.severity,
+                                            fd.message
+                                        ));
+                                    }
+                                }
+                                (art.content_key, art.mass_props, None)
+                            })
+                        };
+
+                    if let Some((content_key, mp, rebuild_out_opt)) = emb_result {
+                        let resolved = resolve_embedded_component_material(
+                            &comp.display_name,
+                            doc,
+                            comp.material,
+                            comp.material_override_source_sha256.as_deref(),
+                            rebuild_out_opt.as_ref(),
+                            Some(&mp),
                         );
+                        if let Some(ref warn) = resolved.warning {
+                            material_warnings.push(warn.clone());
+                            unverified_material_components
+                                .push(format!("{} ({base_leaf_id})", comp.display_name));
+                        }
+                        let verified_mass_grams = if resolved.material_status.is_verified()
+                            && !resolved.source_drift_detected
+                        {
+                            resolved
+                                .density_g_cm3
+                                .map(|d| mp.volume_mm3 * 1e-3 * d)
+                                .filter(|m| m.is_finite())
+                        } else {
+                            None
+                        };
+                        let mass_g = verified_mass_grams.unwrap_or(0.0);
+                        let (w_min, w_max) =
+                            transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
                         seeds.push(LwInstSeed {
                             id: comp.id,
                             root_comp_id: comp.root_comp_id,
@@ -13006,12 +15283,17 @@ impl AssemblyDocument {
                             desc: LightweightInstanceDesc {
                                 component_id: comp.id,
                                 name: comp.display_name.clone(),
-                                content_key: art.content_key,
+                                content_key,
                                 translation_mm: solved_t,
                                 rotation_deg: solved_r,
                                 bbox_min: w_min,
                                 bbox_max: w_max,
                                 mass_grams: mass_g,
+                                leaf_id: base_leaf_id,
+                                material_status: resolved.material_status,
+                                verified_material: resolved.verified_material,
+                                verified_mass_grams,
+                                source_drift_detected: resolved.source_drift_detected,
                             },
                         });
                     } else {
@@ -13022,25 +15304,80 @@ impl AssemblyDocument {
                     }
                 }
                 ComponentSource::StepFile { path } => {
-                    let mat = match comp.material {
-                        Some(m) => m,
-                        None => {
-                            material_warnings.push(format!(
-                                "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) angenommen",
-                                comp.display_name
-                            ));
-                            MaterialKind::AlloySteel42CrMo4
-                        }
-                    };
-                    let key_str = step_file_cache_key(path)
-                        .map(|sk| format!("step:{sk:?}:{:.6}", deflection_mm))
-                        .unwrap_or_else(|| {
-                            format!("step_path:{}:{:.6}", path.display(), deflection_mm)
+                    let key_opt = step_file_cache_key(path);
+                    let cached_hit = key_opt
+                        .as_ref()
+                        .and_then(|key| lookup_cached_part(key, deflection_bits))
+                        .and_then(|(_, mp, _, _, step_mat_opt)| {
+                            let step_info = step_mat_opt.or_else(|| {
+                                key_opt.as_ref().and_then(|k| {
+                                    resolve_or_cache_step_material_for_ldr_hit(
+                                        path,
+                                        k,
+                                        mp.volume_mm3,
+                                        mp.num_faces,
+                                    )
+                                })
+                            })?;
+                            let key_str = format!(
+                                "step_content_v2:{:016x}:{:.6}",
+                                hash_solid_cache_key(key_opt.as_ref()?),
+                                deflection_mm
+                            );
+                            Some((mp, step_info, key_str))
                         });
-                    match crate::import_cad_file(path) {
-                        Ok(s) => {
-                            let mp = s.mass_properties();
-                            let mass_g = mp.volume_mm3 * 1e-3 * mat.density_g_cm3();
+
+                    let loaded = if let Some(hit) = cached_hit {
+                        Ok(hit)
+                    } else {
+                        if key_opt.is_some() {
+                            record_cache_miss();
+                        }
+                        import_cad_snapshot_and_resolve_material(path).map(
+                            |(s, mp, actual_key, step_info)| {
+                                insert_cached_part(
+                                    actual_key.clone(),
+                                    &s,
+                                    mp,
+                                    None,
+                                    Vec::new(),
+                                    Some(step_info.clone()),
+                                );
+                                let key_str = format!(
+                                    "step_content_v2:{:016x}:{:.6}",
+                                    hash_solid_cache_key(&actual_key),
+                                    deflection_mm
+                                );
+                                (mp, step_info, key_str)
+                            },
+                        )
+                    };
+
+                    match loaded {
+                        Ok((mp, step_info, key_str)) => {
+                            let resolved = resolve_step_component_material(
+                                &comp.display_name,
+                                path,
+                                comp.material,
+                                comp.material_override_source_sha256.as_deref(),
+                                &step_info,
+                            );
+                            if let Some(ref warn) = resolved.warning {
+                                material_warnings.push(warn.clone());
+                                unverified_material_components
+                                    .push(format!("{} ({base_leaf_id})", comp.display_name));
+                            }
+                            let verified_mass_grams = if resolved.material_status.is_verified()
+                                && !resolved.source_drift_detected
+                            {
+                                resolved
+                                    .density_g_cm3
+                                    .map(|d| mp.volume_mm3 * 1e-3 * d)
+                                    .filter(|m| m.is_finite())
+                            } else {
+                                None
+                            };
+                            let mass_g = verified_mass_grams.unwrap_or(0.0);
                             let (w_min, w_max) =
                                 transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
                             seeds.push(LwInstSeed {
@@ -13057,6 +15394,11 @@ impl AssemblyDocument {
                                     bbox_min: w_min,
                                     bbox_max: w_max,
                                     mass_grams: mass_g,
+                                    leaf_id: base_leaf_id,
+                                    material_status: resolved.material_status,
+                                    verified_material: resolved.verified_material,
+                                    verified_mass_grams,
+                                    source_drift_detected: resolved.source_drift_detected,
                                 },
                             });
                         }
@@ -13066,6 +15408,13 @@ impl AssemblyDocument {
                                 comp.display_name,
                                 path.display()
                             ));
+                            material_warnings.push(format!(
+                                "{}: kein verifizierter Werkstoff — externe CAD-Datei '{}' nicht lesbar ({e})",
+                                comp.display_name,
+                                path.display()
+                            ));
+                            unverified_material_components
+                                .push(format!("{} ({base_leaf_id})", comp.display_name));
                         }
                     }
                 }
@@ -13077,6 +15426,10 @@ impl AssemblyDocument {
                     for mw in sub_lw.material_warnings {
                         material_warnings.push(format!("{} > {}", comp.display_name, mw));
                     }
+                    for uv in sub_lw.unverified_material_components {
+                        unverified_material_components
+                            .push(format!("{} > {}", comp.display_name, uv));
+                    }
                     let q_parent = Quat::from_euler_xyz_deg(solved_r);
                     for inst in sub_lw.instances {
                         let child_t = v3_add(solved_t, q_parent.rot_vec(inst.translation_mm));
@@ -13086,6 +15439,7 @@ impl AssemblyDocument {
                             .to_euler_xyz_deg();
                         let (w_min, w_max) =
                             transform_aabb(inst.bbox_min, inst.bbox_max, solved_t, solved_r);
+                        let nested_leaf_id = format!("{}/{}", comp.leaf_path, inst.leaf_id);
                         seeds.push(LwInstSeed {
                             id: comp.id,
                             root_comp_id: comp.root_comp_id,
@@ -13100,6 +15454,11 @@ impl AssemblyDocument {
                                 bbox_min: w_min,
                                 bbox_max: w_max,
                                 mass_grams: inst.mass_grams,
+                                leaf_id: nested_leaf_id,
+                                material_status: inst.material_status,
+                                verified_material: inst.verified_material,
+                                verified_mass_grams: inst.verified_mass_grams,
+                                source_drift_detected: inst.source_drift_detected,
                             },
                         });
                     }
@@ -13203,6 +15562,21 @@ impl AssemblyDocument {
                                 let src = &seeds[si];
                                 let id = next_pattern_comp_id;
                                 next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                                let inst_leaf_id = format!(
+                                    "{}/linpat_{}#{}",
+                                    src.desc.leaf_id,
+                                    pat.id(),
+                                    inst_num - 1
+                                );
+                                let inst_name =
+                                    format!("{} [{} #{}]", src.desc.name, name, inst_num);
+                                if src.desc.verified_mass_grams.is_none()
+                                    || src.desc.source_drift_detected
+                                    || !src.desc.material_status.is_verified()
+                                {
+                                    unverified_material_components
+                                        .push(format!("{inst_name} ({inst_leaf_id})"));
+                                }
                                 appended.push(LwInstSeed {
                                     id,
                                     root_comp_id: src.root_comp_id,
@@ -13210,13 +15584,18 @@ impl AssemblyDocument {
                                     last_pattern_depth: Some(*stage_depth),
                                     desc: LightweightInstanceDesc {
                                         component_id: id,
-                                        name: format!("{} [{} #{}]", src.desc.name, name, inst_num),
+                                        name: inst_name,
                                         content_key: src.desc.content_key.clone(),
                                         translation_mm: v3_add(src.desc.translation_mm, offset),
                                         rotation_deg: src.desc.rotation_deg,
                                         bbox_min: v3_add(src.desc.bbox_min, offset),
                                         bbox_max: v3_add(src.desc.bbox_max, offset),
                                         mass_grams: src.desc.mass_grams,
+                                        leaf_id: inst_leaf_id,
+                                        material_status: src.desc.material_status,
+                                        verified_material: src.desc.verified_material,
+                                        verified_mass_grams: src.desc.verified_mass_grams,
+                                        source_drift_detected: src.desc.source_drift_detected,
                                     },
                                 });
                             }
@@ -13272,6 +15651,16 @@ impl AssemblyDocument {
                                 .mul(Quat::from_euler_xyz_deg(src.desc.rotation_deg))
                                 .normalized()
                                 .to_euler_xyz_deg();
+                            let inst_leaf_id =
+                                format!("{}/circpat_{}#{}", src.desc.leaf_id, pat.id(), i);
+                            let inst_name = format!("{} [{} #{}]", src.desc.name, name, i + 1);
+                            if src.desc.verified_mass_grams.is_none()
+                                || src.desc.source_drift_detected
+                                || !src.desc.material_status.is_verified()
+                            {
+                                unverified_material_components
+                                    .push(format!("{inst_name} ({inst_leaf_id})"));
+                            }
                             appended.push(LwInstSeed {
                                 id,
                                 root_comp_id: src.root_comp_id,
@@ -13279,7 +15668,7 @@ impl AssemblyDocument {
                                 last_pattern_depth: Some(*stage_depth),
                                 desc: LightweightInstanceDesc {
                                     component_id: id,
-                                    name: format!("{} [{} #{}]", src.desc.name, name, i + 1),
+                                    name: inst_name,
                                     content_key: src.desc.content_key.clone(),
                                     translation_mm: v3_add(
                                         delta_t,
@@ -13289,6 +15678,11 @@ impl AssemblyDocument {
                                     bbox_min: w_min,
                                     bbox_max: w_max,
                                     mass_grams: src.desc.mass_grams,
+                                    leaf_id: inst_leaf_id,
+                                    material_status: src.desc.material_status,
+                                    verified_material: src.desc.verified_material,
+                                    verified_mass_grams: src.desc.verified_mass_grams,
+                                    source_drift_detected: src.desc.source_drift_detected,
                                 },
                             });
                         }
@@ -13315,6 +15709,15 @@ impl AssemblyDocument {
                         next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
                         let (w_min, w_max) =
                             reflect_aabb(src.desc.bbox_min, src.desc.bbox_max, *plane_origin, n);
+                        let inst_leaf_id = format!("{}/mirror_{}#1", src.desc.leaf_id, pat.id());
+                        let inst_name = format!("{} [{}]", src.desc.name, name);
+                        if src.desc.verified_mass_grams.is_none()
+                            || src.desc.source_drift_detected
+                            || !src.desc.material_status.is_verified()
+                        {
+                            unverified_material_components
+                                .push(format!("{inst_name} ({inst_leaf_id})"));
+                        }
                         appended.push(LwInstSeed {
                             id,
                             root_comp_id: src.root_comp_id,
@@ -13322,7 +15725,7 @@ impl AssemblyDocument {
                             last_pattern_depth: Some(*stage_depth),
                             desc: LightweightInstanceDesc {
                                 component_id: id,
-                                name: format!("{} [{}]", src.desc.name, name),
+                                name: inst_name,
                                 content_key: format!("mirror:{}", src.desc.content_key),
                                 translation_mm: reflect_point(
                                     src.desc.translation_mm,
@@ -13333,6 +15736,11 @@ impl AssemblyDocument {
                                 bbox_min: w_min,
                                 bbox_max: w_max,
                                 mass_grams: src.desc.mass_grams,
+                                leaf_id: inst_leaf_id,
+                                material_status: src.desc.material_status,
+                                verified_material: src.desc.verified_material,
+                                verified_mass_grams: src.desc.verified_mass_grams,
+                                source_drift_detected: src.desc.source_drift_detected,
                             },
                         });
                     }
@@ -13343,12 +15751,29 @@ impl AssemblyDocument {
 
         let mut instances = Vec::with_capacity(seeds.len());
         let mut unique_keys = std::collections::HashSet::new();
-        let mut total_mass = 0.0;
+        let mut verified_mass_sum = 0.0_f64;
+        let mut all_inst_verified = true;
         for s in seeds {
-            total_mass += s.desc.mass_grams;
+            if s.desc.material_status.is_verified()
+                && !s.desc.source_drift_detected
+                && s.desc.verified_mass_grams.is_some()
+            {
+                if let Some(vm) = s.desc.verified_mass_grams {
+                    verified_mass_sum += vm;
+                }
+            } else {
+                all_inst_verified = false;
+            }
             unique_keys.insert(s.desc.content_key.clone());
             instances.push(s.desc);
         }
+        let all_materials_verified = all_inst_verified && unverified_material_components.is_empty();
+        let verified_total_mass_grams = if all_materials_verified {
+            Some(verified_mass_sum)
+        } else {
+            None
+        };
+        let total_mass = verified_total_mass_grams.unwrap_or(0.0);
         LightweightAssemblySummary {
             assembly_name: self.name.clone(),
             instances,
@@ -13356,6 +15781,9 @@ impl AssemblyDocument {
             total_mass_grams: total_mass,
             missing_components,
             material_warnings,
+            all_materials_verified,
+            unverified_material_components,
+            verified_total_mass_grams,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }

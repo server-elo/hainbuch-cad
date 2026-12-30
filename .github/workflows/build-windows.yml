@@ -911,11 +911,15 @@ jobs:
       OCCT_VERSION_TAG: V7_9_3
       OCCT_COMMIT_SHA: a016080bf6738d6aeae020badee4e888ad1540a5
       OCCT_VERSION_EXPECTED: "7.9.3"
+      GMSH_VERSION_EXPECTED: "4.15.2"
+      GMSH_ARCHIVE_URL: https://gmsh.info/bin/Linux/gmsh-4.15.2-Linux64.tgz
+      GMSH_ARCHIVE_SHA256: 6c62116e072db29fd1f701fdb9d3d34b46ed5373545063e177b965a008274745
+      GMSH_BIN_SHA256: 9dccade5dd1374b28c18af9085d7ce63216cf7ac39d3cefbc0adbfabafba2c7f
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Ubuntu 22.04 Build Tools, GTK3, oneTBB, Gmsh, CalculiX, patchelf & binutils
+      - name: Install Ubuntu 22.04 Build Tools, GTK3, oneTBB, X11/OpenGL runtime libs, CalculiX, patchelf & binutils
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -924,15 +928,87 @@ jobs:
             cmake \
             ninja-build \
             ca-certificates \
+            curl \
             libtbb-dev \
             libfreetype-dev \
             libfontconfig1-dev \
             libx11-dev \
             libgtk-3-dev \
-            gmsh \
+            libgl1 \
+            libegl1 \
+            libglu1-mesa \
+            libxft2 \
+            libxkbcommon0 \
+            libgomp1 \
             calculix-ccx \
             patchelf \
             binutils
+
+      - name: Cache verified official Linux Gmsh 4.15.2
+        id: cache-gmsh-linux
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/gmsh-4.15.2
+          key: gmsh-ubuntu-22.04-x86_64-${{ env.GMSH_VERSION_EXPECTED }}-${{ env.GMSH_BIN_SHA256 }}-v1
+
+      - name: Fetch & SHA-256 verify official Linux Gmsh 4.15.2 (fail-closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GMSH_PREFIX="$HOME/.local/gmsh-${GMSH_VERSION_EXPECTED}"
+          GMSH_BIN_CACHED="$GMSH_PREFIX/bin/gmsh"
+          if [[ ! -f "$GMSH_BIN_CACHED" ]]; then
+            echo "Downloading official Linux Gmsh ${GMSH_VERSION_EXPECTED} from ${GMSH_ARCHIVE_URL}..."
+            GMSH_TMP="${RUNNER_TEMP}/gmsh-${GMSH_VERSION_EXPECTED}"
+            ARCHIVE="$GMSH_TMP/gmsh-${GMSH_VERSION_EXPECTED}-Linux64.tgz"
+            rm -rf "$GMSH_TMP" "$GMSH_PREFIX"
+            mkdir -p "$GMSH_TMP" "$GMSH_PREFIX/bin"
+            curl -fsSL --retry 3 --retry-delay 2 -o "$ARCHIVE" "${GMSH_ARCHIVE_URL}"
+
+            ACTUAL_ARCHIVE_SHA256="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+            if [[ "$ACTUAL_ARCHIVE_SHA256" != "${GMSH_ARCHIVE_SHA256}" ]]; then
+              echo "::error::Gmsh ${GMSH_VERSION_EXPECTED} archive SHA-256 mismatch: expected ${GMSH_ARCHIVE_SHA256}, got ${ACTUAL_ARCHIVE_SHA256}"
+              rm -rf "$GMSH_TMP" "$GMSH_PREFIX"
+              exit 1
+            fi
+            echo "Verified Gmsh ${GMSH_VERSION_EXPECTED} archive SHA-256: ${ACTUAL_ARCHIVE_SHA256}"
+
+            tar -xzf "$ARCHIVE" -C "$GMSH_TMP" "gmsh-${GMSH_VERSION_EXPECTED}-Linux64/bin/gmsh"
+            EXTRACTED_BIN="$GMSH_TMP/gmsh-${GMSH_VERSION_EXPECTED}-Linux64/bin/gmsh"
+            if [[ ! -f "$EXTRACTED_BIN" || -L "$EXTRACTED_BIN" ]]; then
+              echo "::error::Extracted Gmsh binary missing or symlink at ${EXTRACTED_BIN}"
+              rm -rf "$GMSH_TMP" "$GMSH_PREFIX"
+              exit 1
+            fi
+            ACTUAL_EXTRACTED_SHA256="$(sha256sum "$EXTRACTED_BIN" | awk '{print $1}')"
+            if [[ "$ACTUAL_EXTRACTED_SHA256" != "${GMSH_BIN_SHA256}" ]]; then
+              echo "::error::Extracted Gmsh ${GMSH_VERSION_EXPECTED} binary SHA-256 mismatch: expected ${GMSH_BIN_SHA256}, got ${ACTUAL_EXTRACTED_SHA256}"
+              rm -rf "$GMSH_TMP" "$GMSH_PREFIX"
+              exit 1
+            fi
+            install -m 0755 "$EXTRACTED_BIN" "$GMSH_BIN_CACHED"
+            rm -rf "$GMSH_TMP"
+          else
+            echo "Restored cached official Linux Gmsh ${GMSH_VERSION_EXPECTED} from $GMSH_BIN_CACHED"
+          fi
+
+          # Strictly re-verify binary SHA-256 even on cache hit (fail-closed)
+          if [[ ! -f "$GMSH_BIN_CACHED" || -L "$GMSH_BIN_CACHED" ]]; then
+            echo "::error::Verified Gmsh binary missing or symlink at $GMSH_BIN_CACHED"
+            exit 1
+          fi
+          ACTUAL_BIN_SHA256="$(sha256sum "$GMSH_BIN_CACHED" | awk '{print $1}')"
+          if [[ "$ACTUAL_BIN_SHA256" != "${GMSH_BIN_SHA256}" ]]; then
+            echo "::error::Cached Gmsh ${GMSH_VERSION_EXPECTED} binary SHA-256 mismatch: expected ${GMSH_BIN_SHA256}, got ${ACTUAL_BIN_SHA256}"
+            exit 1
+          fi
+          GMSH_VER_OUT="$(env -u LD_LIBRARY_PATH "$GMSH_BIN_CACHED" --version 2>&1 | tr -d '\r')"
+          if ! grep -Fxq "${GMSH_VERSION_EXPECTED}" <<< "$GMSH_VER_OUT"; then
+            echo "::error::Unexpected Gmsh --version output: expected '${GMSH_VERSION_EXPECTED}', got '${GMSH_VER_OUT}'"
+            exit 1
+          fi
+          echo "Verified official Gmsh ${GMSH_VERSION_EXPECTED} binary SHA-256: ${ACTUAL_BIN_SHA256}"
+          echo "GMSH_BUNDLED_BIN=$GMSH_BIN_CACHED" >> "$GITHUB_ENV"
 
       - name: Cache native Ubuntu 22.04 OpenCASCADE 7.9.3 (GLIBC 2.35 ABI floor)
         id: cache-occt-linux
@@ -1019,7 +1095,7 @@ jobs:
       - name: Build Hainbuch CAD Linux binaries
         run: cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web
 
-      - name: Stage portable Linux archive (tar.gz with bundled OCCT/TBB/Gmsh libs)
+      - name: Stage portable Linux archive (tar.gz with bundled OCCT/TBB/Gmsh 4.15.2 libs)
         shell: bash
         run: |
           set -euo pipefail
@@ -1037,13 +1113,19 @@ jobs:
             "$STAGE/bin/hainbuch-cli" \
             "$STAGE/bin/hainbuch-web"
 
-          if GMSH_BIN="$(command -v gmsh)"; then
-            cp -L "$GMSH_BIN" "$STAGE/bin/gmsh"
-            chmod +x "$STAGE/bin/gmsh"
-            echo "Bundled Gmsh from $GMSH_BIN"
-          else
-            echo "::warning::gmsh not found in PATH"
+          # Strictly bundle SHA-256-verified official Linux Gmsh 4.15.2 (never Ubuntu 22.04 APT 4.8.4)
+          if [[ -z "${GMSH_BUNDLED_BIN:-}" || ! -f "${GMSH_BUNDLED_BIN}" || -L "${GMSH_BUNDLED_BIN}" ]]; then
+            echo "::error::Verified official Gmsh ${GMSH_VERSION_EXPECTED} binary missing at '${GMSH_BUNDLED_BIN:-}'"
+            exit 1
           fi
+          STAGED_GMSH_SHA256="$(sha256sum "${GMSH_BUNDLED_BIN}" | awk '{print $1}')"
+          if [[ "$STAGED_GMSH_SHA256" != "${GMSH_BIN_SHA256}" ]]; then
+            echo "::error::Gmsh ${GMSH_VERSION_EXPECTED} binary SHA-256 mismatch before staging: expected ${GMSH_BIN_SHA256}, got ${STAGED_GMSH_SHA256}"
+            exit 1
+          fi
+          cp "${GMSH_BUNDLED_BIN}" "$STAGE/bin/gmsh"
+          chmod 0755 "$STAGE/bin/gmsh"
+          echo "Bundled SHA-256-verified official Gmsh ${GMSH_VERSION_EXPECTED} from ${GMSH_BUNDLED_BIN} (sha256=${STAGED_GMSH_SHA256})"
 
           if CCX_BIN="$(command -v ccx)"; then
             cp -L "$CCX_BIN" "$STAGE/bin/ccx"
@@ -1427,11 +1509,26 @@ jobs:
           lib_dir = os.path.join(stage, "lib")
           deb_path = os.path.abspath("dist/Hainbuch-CAD-Linux-x86_64.deb")
 
-          required_bins = ["hainbuch-cad", "hainbuch-cli", "hainbuch-mcp", "hainbuch-web"]
+          required_bins = ["hainbuch-cad", "hainbuch-cli", "hainbuch-mcp", "hainbuch-web", "gmsh"]
           for name in required_bins:
               p = os.path.join(bin_dir, name)
               if not os.path.isfile(p):
                   raise SystemExit(f"ERROR: Required staged Linux binary missing: {p}")
+
+          # Verify staged gmsh still reports exact expected version after patchelf (no LD_LIBRARY_PATH)
+          expected_gmsh = os.environ["GMSH_VERSION_EXPECTED"]
+          gmsh_ver_out = subprocess.check_output(
+              [os.path.join(bin_dir, "gmsh"), "--version"],
+              text=True,
+              stderr=subprocess.STDOUT,
+              env={k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"},
+          )
+          gmsh_ver_lines = [ln.strip() for ln in gmsh_ver_out.splitlines() if ln.strip()]
+          if expected_gmsh not in gmsh_ver_lines:
+              raise SystemExit(
+                  f"ERROR: Staged gmsh --version mismatch after patchelf: expected '{expected_gmsh}', got {gmsh_ver_lines!r}"
+              )
+          print(f"Verified staged post-patchelf gmsh --version == {expected_gmsh}")
 
           elfs = [
               os.path.join(bin_dir, f)
@@ -1679,108 +1776,396 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm \
+          docker run --rm -i \
             -e EXPECTED_OCCT="${OCCT_VERSION_EXPECTED}" \
+            -e EXPECTED_GMSH="${GMSH_VERSION_EXPECTED}" \
             -v "${PWD}/dist:/artifacts:ro" \
             ubuntu:22.04 \
-            bash -euxo pipefail -c '
-              WEB_PID=""
-              cleanup() {
-                if [[ -n "$WEB_PID" ]]; then
-                  kill "$WEB_PID" 2>/dev/null || true
-                  wait "$WEB_PID" 2>/dev/null || true
+            bash -euxo pipefail -s <<'DOCKER_EOF'
+          WEB_PID=""
+          cleanup() {
+            if [[ -n "$WEB_PID" ]]; then
+              kill "$WEB_PID" 2>/dev/null || true
+              wait "$WEB_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          echo "Container GLIBC: $(ldd --version | head -n 1)"
+          export DEBIAN_FRONTEND=noninteractive
+
+          run_sanitized() {
+            env -u GMSH_BIN -u HAINBUCH_GMSH_BIN -u HAINBUCH_CCX_BIN -u LD_LIBRARY_PATH "$@"
+          }
+
+          verify_tree_ldd() {
+            local root="$1"
+            unset LD_LIBRARY_PATH || true
+            for elf in "$root"/bin/* "$root"/lib/*; do
+              [[ -f "$elf" ]] || continue
+              out="$(ldd "$elf" 2>&1)"
+              if grep -q "not found" <<< "$out"; then
+                echo "ERROR: Missing dynamic library for $elf:"
+                echo "$out"
+                exit 1
+              fi
+            done
+            ldd "$root/bin/hainbuch-cli" | grep -F "$root/lib/libTKernel.so.7.9"
+          }
+
+          smoke_web_health() {
+            local web_bin="$1"
+            local port="$2"
+            rm -f /tmp/hainbuch-web.log
+            run_sanitized HAINBUCH_PORT="$port" "$web_bin" >/tmp/hainbuch-web.log 2>&1 &
+            WEB_PID=$!
+            local resp=""
+            for _ in $(seq 1 60); do
+              if ! kill -0 "$WEB_PID" 2>/dev/null; then
+                echo "ERROR: hainbuch-web exited prematurely:"
+                cat /tmp/hainbuch-web.log
+                exit 1
+              fi
+              if exec 3<>/dev/tcp/127.0.0.1/"$port" 2>/dev/null; then
+                printf "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n" "$port" >&3
+                resp="$(cat <&3 || true)"
+                exec 3<&- 3>&-
+                if grep -q "HTTP/1.1 200 OK" <<< "$resp"; then
+                  break
                 fi
-              }
-              trap cleanup EXIT
+              fi
+              sleep 0.5
+            done
+            kill "$WEB_PID" 2>/dev/null || true
+            wait "$WEB_PID" 2>/dev/null || true
+            WEB_PID=""
+            echo "$resp"
+            grep -q "HTTP/1.1 200 OK" <<< "$resp"
+            grep -Eq "\"status\"[[:space:]]*:[[:space:]]*\"ok\"" <<< "$resp"
+            grep -Eq "\"occt_version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_OCCT}\"" <<< "$resp"
+            grep -Eq "\"engine\"[[:space:]]*:[[:space:]]*\"Hainbuch CAD \+ OpenCASCADE ${EXPECTED_OCCT}\"" <<< "$resp"
+          }
 
-              echo "Container GLIBC: $(ldd --version | head -n 1)"
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-              apt-get install -y --no-install-recommends \
-                -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-                /artifacts/Hainbuch-CAD-Linux-x86_64.deb
+          verify_solver_info() {
+            local label="$1"
+            local cli_bin="$2"
+            local expected_root="$3"
+            local out_file="/tmp/solver-info-${label}.json"
+            rm -f "$out_file"
+            run_sanitized "$cli_bin" solver-info --json > "$out_file"
+            cat "$out_file"
+            python3 - "$out_file" "$expected_root" "${EXPECTED_GMSH}" "$label" <<'PY'
+          import json, os, sys
 
-              test "$(dpkg-query -W -f="${Status}" hainbuch-cad)" = "install ok installed"
+          out_file, expected_root, expected_gmsh, label = sys.argv[1:5]
+          data = json.load(open(out_file, encoding="utf-8"))
+          if data.get("ok") is not True:
+              raise SystemExit(f"ERROR [{label}]: solver-info ok != True: {data}")
 
-              verify_tree_ldd() {
-                local root="$1"
-                unset LD_LIBRARY_PATH || true
-                for elf in "$root"/bin/* "$root"/lib/*; do
-                  [[ -f "$elf" ]] || continue
-                  out="$(ldd "$elf" 2>&1)"
-                  if grep -q "not found" <<< "$out"; then
-                    echo "ERROR: Missing dynamic library for $elf:"
-                    echo "$out"
+          gmsh = data.get("gmsh") or {}
+          if gmsh.get("runnable") is not True:
+              raise SystemExit(f"ERROR [{label}]: gmsh.runnable != True: {gmsh}")
+          resolved_gmsh = gmsh.get("resolved_path") or ""
+          expected_gmsh_path = os.path.realpath(os.path.join(expected_root, "bin", "gmsh"))
+          distro_gmsh_path = os.path.realpath("/usr/bin/gmsh")
+          if not resolved_gmsh or os.path.realpath(resolved_gmsh) != expected_gmsh_path:
+              raise SystemExit(
+                  f"ERROR [{label}]: gmsh.resolved_path mismatch: expected {expected_gmsh_path}, got {resolved_gmsh!r}"
+              )
+          if os.path.realpath(resolved_gmsh) == distro_gmsh_path:
+              raise SystemExit(
+                  f"ERROR [{label}]: gmsh resolved to distro /usr/bin/gmsh instead of bundled {expected_gmsh_path}!"
+              )
+          if gmsh.get("source") != "BundledExeDir":
+              raise SystemExit(
+                  f"ERROR [{label}]: gmsh.source mismatch: expected 'BundledExeDir', got {gmsh.get('source')!r}"
+              )
+          if gmsh.get("version") != expected_gmsh:
+              raise SystemExit(
+                  f"ERROR [{label}]: gmsh.version mismatch: expected {expected_gmsh!r}, got {gmsh.get('version')!r}"
+              )
+
+          ccx = data.get("ccx") or {}
+          if ccx.get("runnable") is not True:
+              raise SystemExit(f"ERROR [{label}]: ccx.runnable != True: {ccx}")
+          resolved_ccx = ccx.get("resolved_path") or ""
+          expected_ccx_path = os.path.realpath(os.path.join(expected_root, "bin", "ccx"))
+          if not resolved_ccx or os.path.realpath(resolved_ccx) != expected_ccx_path:
+              raise SystemExit(
+                  f"ERROR [{label}]: ccx.resolved_path mismatch: expected {expected_ccx_path}, got {resolved_ccx!r}"
+              )
+
+          print(
+              f"PASS [{label}] solver-info: gmsh={resolved_gmsh} "
+              f"(source={gmsh['source']}, version={gmsh['version']}), ccx={resolved_ccx}"
+          )
+          PY
+          }
+
+          verify_tet10_fem_capability() {
+            local label="$1"
+            local cli_bin="$2"
+            local expected_root="$3"
+            local ws="/tmp/ci-tet10-ws-${label}"
+            local batch_in="$ws/dn110_r1_18_to_20_tet10.json"
+            local batch_out="$ws/dn110_r1_18_to_20_tet10_out.json"
+            rm -rf "$ws"
+            mkdir -p "$ws"
+            cat > "$batch_in" <<'JSON'
+          [
+            { "tool": "cad_new_part", "args": { "template": "sample_flange", "name": "CI_DN110_R1_Tet10" } },
+            { "tool": "cad_run_fem", "args": { "mesher": "tet10", "grid_resolution": 6 } },
+            { "tool": "cad_set_parameter", "args": { "name": "Flansch_H", "expr": "20", "unit": "mm" } },
+            { "tool": "cad_run_fem", "args": { "mesher": "tet10", "grid_resolution": 6 } }
+          ]
+          JSON
+            run_sanitized HAINBUCH_REQUIRE_GMSH=1 "$cli_bin" --workspace-root "$ws" batch "$batch_in" > "$batch_out"
+            python3 - "$batch_out" "$expected_root" "${EXPECTED_GMSH}" "$label" <<'PY'
+          import json, math, os, sys
+
+          out_file, expected_root, expected_gmsh, label = sys.argv[1:5]
+          data = json.load(open(out_file, encoding="utf-8"))
+          if data.get("ok") is not True:
+              raise SystemExit(f"ERROR [{label}]: Tet10 batch ok != True: {json.dumps(data, indent=2)}")
+          results = data.get("results") or []
+          if len(results) != 4:
+              raise SystemExit(f"ERROR [{label}]: expected 4 batch results, got {len(results)}")
+          for idx, step in enumerate(results):
+              if step.get("is_error") or step.get("step_failed"):
+                  raise SystemExit(f"ERROR [{label}]: batch step #{idx} failed: {json.dumps(step, indent=2)}")
+
+          expected_gmsh_path = os.path.realpath(os.path.join(expected_root, "bin", "gmsh"))
+          fem_results = []
+          for step_idx, flansch_h in ((1, "18mm"), (3, "20mm")):
+              r = results[step_idx]["result"]
+              if r.get("ok") is not True or r.get("status") != "Valid" or r.get("converged") is not True:
+                  raise SystemExit(f"ERROR [{label}][{flansch_h}]: FEM not Valid/converged: {json.dumps(r, indent=2)}")
+              mesher_used = str(r.get("mesher_used") or "")
+              if "Tet10" not in mesher_used or "Gmsh" not in mesher_used:
+                  raise SystemExit(f"ERROR [{label}][{flansch_h}]: expected Conformal Tet10 Gmsh mesher, got {mesher_used!r}")
+              num_elements = int(r.get("num_elements") or 0)
+              if num_elements <= 1000:
+                  raise SystemExit(f"ERROR [{label}][{flansch_h}]: too few Tet10 elements: {num_elements}")
+              disp = float(r["max_displacement_mm"])
+              vm = float(r["max_von_mises_mpa"])
+              if not (math.isfinite(disp) and disp > 0.0 and math.isfinite(vm) and vm > 0.0):
+                  raise SystemExit(f"ERROR [{label}][{flansch_h}]: non-finite/non-positive FEM result disp={disp}, vm={vm}")
+              if r.get("gmsh_version") != expected_gmsh:
+                  raise SystemExit(
+                      f"ERROR [{label}][{flansch_h}]: cad_run_fem gmsh_version mismatch: "
+                      f"expected {expected_gmsh!r}, got {r.get('gmsh_version')!r}"
+                  )
+              if r.get("gmsh_source") != "BundledExeDir":
+                  raise SystemExit(
+                      f"ERROR [{label}][{flansch_h}]: cad_run_fem gmsh_source mismatch: "
+                      f"expected 'BundledExeDir', got {r.get('gmsh_source')!r}"
+                  )
+              gmsh_path = r.get("gmsh_resolved_path") or ""
+              if not gmsh_path or os.path.realpath(gmsh_path) != expected_gmsh_path:
+                  raise SystemExit(
+                      f"ERROR [{label}][{flansch_h}]: cad_run_fem gmsh_resolved_path mismatch: "
+                      f"expected {expected_gmsh_path}, got {gmsh_path!r}"
+                  )
+              cert = r.get("tet10_jacobian_cert")
+              if not isinstance(cert, dict):
+                  raise SystemExit(f"ERROR [{label}][{flansch_h}]: missing tet10_jacobian_cert")
+              total_el = int(cert.get("total_elements") or 0)
+              pos_el = int(cert.get("certified_positive_elements") or 0)
+              inv_el = int(cert.get("certified_inverted_elements", -1))
+              inc_el = int(cert.get("inconclusive_elements", -1))
+              min_lb = float(cert.get("min_bernstein_lb", 0.0))
+              if (
+                  total_el <= 1000
+                  or pos_el != total_el
+                  or inv_el != 0
+                  or inc_el != 0
+                  or cert.get("all_certified_positive") is not True
+                  or not (math.isfinite(min_lb) and min_lb > 0.0)
+              ):
+                  raise SystemExit(
+                      f"ERROR [{label}][{flansch_h}]: Tet10 Bernstein Jacobian gate failed: {json.dumps(cert, indent=2)}"
+                  )
+              print(
+                  f"PASS [{label}][{flansch_h}] real DN110 R1.0 Tet10: elems={num_elements}, "
+                  f"inv={inv_el}, inc={inc_el}, min_bernstein_lb={min_lb:.4e}, "
+                  f"u_max={disp:.6f} mm, vm_max={vm:.4f} MPa, gmsh={r['gmsh_version']} ({gmsh_path})"
+              )
+              fem_results.append(r)
+
+          r18, r20 = fem_results
+          if r18.get("brep_solid_sha256") == r20.get("brep_solid_sha256"):
+              raise SystemExit(f"ERROR [{label}]: Flansch_H 18->20 mm did not change brep_solid_sha256!")
+          if float(r20.get("mass_kg") or 0.0) <= float(r18.get("mass_kg") or 0.0):
+              raise SystemExit(
+                  f"ERROR [{label}]: expected mass_kg(20mm) > mass_kg(18mm), got {r18.get('mass_kg')} -> {r20.get('mass_kg')}"
+              )
+          PY
+          }
+
+          virtual_display_xvfb_gui_smoke() {
+            local label="$1"
+            local gui_bin="$2"
+            local log_file="/tmp/virtual_display_xvfb_gui_smoke_${label}.log"
+            rm -f "$log_file"
+            mkdir -p -m 0700 /tmp/xdg-runtime
+            echo "=== [virtual_display_xvfb_gui_smoke] ${label}: ${gui_bin} (virtual Xvfb display startup ONLY; NOT real GPU/native desktop clicks) ==="
+            local -a gui_env=(
+              env
+              -u GMSH_BIN
+              -u HAINBUCH_GMSH_BIN
+              -u HAINBUCH_CCX_BIN
+              -u LD_LIBRARY_PATH
+              -u WAYLAND_DISPLAY
+              "XDG_RUNTIME_DIR=/tmp/xdg-runtime"
+              "WINIT_UNIX_BACKEND=x11"
+              "LIBGL_ALWAYS_SOFTWARE=1"
+            )
+            if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+              gui_env+=("VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+            fi
+            xvfb-run -a -s "-screen 0 1600x1000x24" \
+              "${gui_env[@]}" \
+              bash -c '
+                set -euo pipefail
+                gui_bin="$1"
+                log_file="$2"
+                app_pid=""
+                stop_app() {
+                  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
+                    kill -KILL "$app_pid" 2>/dev/null || true
+                    wait "$app_pid" 2>/dev/null || true
+                  fi
+                }
+                trap stop_app EXIT
+                "$gui_bin" >"$log_file" 2>&1 &
+                app_pid=$!
+                for _ in $(seq 1 10); do
+                  if ! kill -0 "$app_pid" 2>/dev/null; then
+                    rc=0
+                    wait "$app_pid" || rc=$?
+                    app_pid=""
+                    echo "ERROR: [virtual_display_xvfb_gui_smoke] $gui_bin exited prematurely (rc=$rc):"
+                    cat "$log_file" || true
                     exit 1
                   fi
+                  sleep 0.25
                 done
-                ldd "$root/bin/hainbuch-cli" | grep -F "$root/lib/libTKernel.so.7.9"
-              }
-
-              smoke_web_health() {
-                local web_bin="$1"
-                local port="$2"
-                rm -f /tmp/hainbuch-web.log
-                HAINBUCH_PORT="$port" "$web_bin" >/tmp/hainbuch-web.log 2>&1 &
-                WEB_PID=$!
-                local resp=""
-                for _ in $(seq 1 60); do
-                  if ! kill -0 "$WEB_PID" 2>/dev/null; then
-                    echo "ERROR: hainbuch-web exited prematurely:"
-                    cat /tmp/hainbuch-web.log
-                    exit 1
+                kill -TERM "$app_pid" 2>/dev/null || true
+                for _ in $(seq 1 30); do
+                  if ! kill -0 "$app_pid" 2>/dev/null; then
+                    break
                   fi
-                  if exec 3<>/dev/tcp/127.0.0.1/"$port" 2>/dev/null; then
-                    printf "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n" "$port" >&3
-                    resp="$(cat <&3 || true)"
-                    exec 3<&- 3>&-
-                    if grep -q "HTTP/1.1 200 OK" <<< "$resp"; then
-                      break
-                    fi
-                  fi
-                  sleep 0.5
+                  sleep 0.1
                 done
-                kill "$WEB_PID" 2>/dev/null || true
-                wait "$WEB_PID" 2>/dev/null || true
-                WEB_PID=""
-                echo "$resp"
-                grep -q "HTTP/1.1 200 OK" <<< "$resp"
-                grep -Eq "\"status\"[[:space:]]*:[[:space:]]*\"ok\"" <<< "$resp"
-                grep -Eq "\"occt_version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_OCCT}\"" <<< "$resp"
-                grep -Eq "\"engine\"[[:space:]]*:[[:space:]]*\"Hainbuch CAD \+ OpenCASCADE ${EXPECTED_OCCT}\"" <<< "$resp"
-              }
+                if kill -0 "$app_pid" 2>/dev/null; then
+                  kill -KILL "$app_pid" 2>/dev/null || true
+                fi
+                rc=0
+                wait "$app_pid" || rc=$?
+                app_pid=""
+                if [[ "$rc" -ne 0 && "$rc" -ne 143 ]]; then
+                  echo "ERROR: [virtual_display_xvfb_gui_smoke] $gui_bin abnormal exit code after SIGTERM (rc=$rc):"
+                  cat "$log_file" || true
+                  exit 1
+                fi
+                if grep -Eqi "panicked at|SIGSEGV|Segmentation fault|core dumped" "$log_file"; then
+                  echo "ERROR: [virtual_display_xvfb_gui_smoke] crash/panic detected in $log_file:"
+                  cat "$log_file"
+                  exit 1
+                fi
+                echo "[virtual_display_xvfb_gui_smoke] PASS (${gui_bin}, rc=${rc}, virtual Xvfb startup only)"
+              ' _ "$gui_bin" "$log_file"
+          }
 
-              # 1. Verify installed .deb strictly without LD_LIBRARY_PATH
-              verify_tree_ldd /opt/hainbuch-cad
-              /usr/bin/hainbuch-cli --version
-              /usr/bin/hainbuch-cli --help >/dev/null
-              /usr/bin/hainbuch-mcp --version
-              /usr/bin/hainbuch-mcp --help >/dev/null
-              if [[ -x /opt/hainbuch-cad/bin/gmsh ]]; then
-                /opt/hainbuch-cad/bin/gmsh --version
-              fi
-              if [[ -x /opt/hainbuch-cad/bin/ccx ]]; then
-                ccx_out="$(/opt/hainbuch-cad/bin/ccx -v 2>&1 || true)"
-                echo "$ccx_out"
-                grep -qi "Version" <<< "$ccx_out"
-              fi
-              smoke_web_health /usr/bin/hainbuch-web 18095
+          # Phase 1: Install ONLY our .deb on bare ubuntu:22.04 and verify ldd BEFORE installing any test-harness packages
+          apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+            /artifacts/Hainbuch-CAD-Linux-x86_64.deb
 
-              # 2. Remove .deb and verify portable .tar.gz independently in a clean directory
-              dpkg -r hainbuch-cad
-              test ! -e /opt/hainbuch-cad
-              rm -rf /tmp/hainbuch-portable
-              mkdir -p /tmp/hainbuch-portable
-              tar -xzf /artifacts/Hainbuch-CAD-Linux-x86_64.tar.gz -C /tmp/hainbuch-portable
-              PORTABLE="/tmp/hainbuch-portable/hainbuch-cad-linux-x86_64"
-              verify_tree_ldd "$PORTABLE"
-              "$PORTABLE/hainbuch-cli" --version
-              "$PORTABLE/hainbuch-cli" --help >/dev/null
-              "$PORTABLE/hainbuch-mcp" --version
-              "$PORTABLE/hainbuch-mcp" --help >/dev/null
-              smoke_web_health "$PORTABLE/hainbuch-web" 18096
-              echo "Clean ubuntu:22.04 .deb + .tar.gz verification PASSED."
-            '
+          test "$(dpkg-query -W -f='${Status}' hainbuch-cad)" = "install ok installed"
+          verify_tree_ldd /opt/hainbuch-cad
+          test -x /opt/hainbuch-cad/bin/gmsh
+          test -x /opt/hainbuch-cad/bin/ccx
+          BUNDLED_GMSH_VER="$(run_sanitized /opt/hainbuch-cad/bin/gmsh --version 2>&1 | tr -d '\r')"
+          grep -Fxq "${EXPECTED_GMSH}" <<< "$BUNDLED_GMSH_VER"
+
+          # Phase 2: Install competing Ubuntu 22.04 distro gmsh (4.8.4+ds2-2build1) onto /usr/bin/gmsh
+          # plus test-harness packages (python3, xvfb, xauth, Mesa software rasterizers for virtual-display GUI smoke)
+          apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+            gmsh \
+            python3 \
+            xvfb \
+            xauth \
+            libgl1-mesa-dri \
+            libvulkan1 \
+            mesa-vulkan-drivers
+
+          test -x /usr/bin/gmsh
+          DISTRO_GMSH_PKG_VER="$(dpkg-query -W -f='${Version}' gmsh)"
+          DISTRO_GMSH_VER="$(run_sanitized /usr/bin/gmsh --version 2>&1 | tr -d '\r' | head -n 1)"
+          echo "Competing distro /usr/bin/gmsh installed: pkg=${DISTRO_GMSH_PKG_VER}, --version=${DISTRO_GMSH_VER}"
+          if [[ "$DISTRO_GMSH_VER" == "${EXPECTED_GMSH}" ]]; then
+            echo "ERROR: Expected competing older Ubuntu 22.04 distro gmsh on PATH, not ${EXPECTED_GMSH}"
+            exit 1
+          fi
+          grep -Eq "^4\.8\." <<< "$DISTRO_GMSH_VER"
+
+          # Phase 3: Verify installed .deb strictly with sanitized env (NO GMSH_BIN / HAINBUCH_GMSH_BIN / HAINBUCH_CCX_BIN)
+          run_sanitized /usr/bin/hainbuch-cli --version
+          run_sanitized /usr/bin/hainbuch-cli --help >/dev/null
+          run_sanitized /usr/bin/hainbuch-mcp --version
+          run_sanitized /usr/bin/hainbuch-mcp --help >/dev/null
+          ccx_out="$(run_sanitized /opt/hainbuch-cad/bin/ccx -v 2>&1 || true)"
+          echo "$ccx_out"
+          grep -qi "Version" <<< "$ccx_out"
+          smoke_web_health /usr/bin/hainbuch-web 18095
+
+          # 3a. Verify actual CAD-resolved solver path & version beats distro /usr/bin/gmsh (4.8.4) via wrapper AND direct bin
+          verify_solver_info deb_wrapper /usr/bin/hainbuch-cli /opt/hainbuch-cad
+          verify_solver_info deb_direct /opt/hainbuch-cad/bin/hainbuch-cli /opt/hainbuch-cad
+
+          # 3b. Real curved DN110 R1.0 (Flansch_H=18 -> 20 mm) Conformal Tet10 FEM capability check (.deb)
+          verify_tet10_fem_capability deb /usr/bin/hainbuch-cli /opt/hainbuch-cad
+
+          # 3c. Separate virtual-display GUI startup smoke (.deb; strictly separate from solver capability)
+          virtual_display_xvfb_gui_smoke deb /usr/bin/hainbuch-cad
+
+          # Phase 4: Remove .deb and verify portable .tar.gz independently while distro /usr/bin/gmsh (4.8.4) remains on PATH
+          dpkg -r hainbuch-cad
+          test ! -e /opt/hainbuch-cad
+          rm -rf /tmp/hainbuch-portable
+          mkdir -p /tmp/hainbuch-portable
+          tar -xzf /artifacts/Hainbuch-CAD-Linux-x86_64.tar.gz -C /tmp/hainbuch-portable
+          PORTABLE="/tmp/hainbuch-portable/hainbuch-cad-linux-x86_64"
+          verify_tree_ldd "$PORTABLE"
+          test -x "$PORTABLE/bin/gmsh"
+          test -x "$PORTABLE/bin/ccx"
+          PORTABLE_GMSH_VER="$(run_sanitized "$PORTABLE/bin/gmsh" --version 2>&1 | tr -d '\r')"
+          grep -Fxq "${EXPECTED_GMSH}" <<< "$PORTABLE_GMSH_VER"
+
+          run_sanitized "$PORTABLE/hainbuch-cli" --version
+          run_sanitized "$PORTABLE/hainbuch-cli" --help >/dev/null
+          run_sanitized "$PORTABLE/hainbuch-mcp" --version
+          run_sanitized "$PORTABLE/hainbuch-mcp" --help >/dev/null
+          ccx_out_p="$(run_sanitized "$PORTABLE/bin/ccx" -v 2>&1 || true)"
+          echo "$ccx_out_p"
+          grep -qi "Version" <<< "$ccx_out_p"
+          smoke_web_health "$PORTABLE/hainbuch-web" 18096
+
+          # 4a. Verify actual CAD-resolved solver path & version beats distro /usr/bin/gmsh (4.8.4) via wrapper AND direct bin
+          verify_solver_info portable_wrapper "$PORTABLE/hainbuch-cli" "$PORTABLE"
+          verify_solver_info portable_direct "$PORTABLE/bin/hainbuch-cli" "$PORTABLE"
+
+          # 4b. Real curved DN110 R1.0 (Flansch_H=18 -> 20 mm) Conformal Tet10 FEM capability check (.tar.gz)
+          verify_tet10_fem_capability portable "$PORTABLE/hainbuch-cli" "$PORTABLE"
+
+          # 4c. Separate virtual-display GUI startup smoke (.tar.gz; strictly separate from solver capability)
+          virtual_display_xvfb_gui_smoke portable "$PORTABLE/bin/hainbuch-cad"
+
+          echo "Clean ubuntu:22.04 .deb + .tar.gz solver-resolution, real Tet10 FEM, and virtual_display_xvfb_gui_smoke verification PASSED."
+          DOCKER_EOF
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7

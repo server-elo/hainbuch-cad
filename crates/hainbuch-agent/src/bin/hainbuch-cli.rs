@@ -6,10 +6,12 @@
 //!
 //! Commands:
 //!   hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material MAT]
-//!   hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]
+//!   hainbuch-cli inspect <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
-//!   hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]
+//!   hainbuch-cli export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]
+//!   hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0 --fy -10000 --fz 0] [--pretension 0]
+//!   hainbuch-cli solver-info [--json] [--refresh-probe]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]
 //!   hainbuch-cli verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
 //!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
@@ -19,7 +21,7 @@
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0 --fy -5000 --fz 0]
 //!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]
-//!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
+//!   hainbuch-cli drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3]
 //!   hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]
 //!   hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]
 //!   hainbuch-cli batch <script.json> [--continue-on-error]
@@ -31,12 +33,16 @@
 
 use hainbuch_agent::{AgentSession, RenderViewPreset, ToolResult};
 use hainbuch_core::fem::{
+    resolve_gmsh_solver_report, resolve_gmsh_solver_report_uncached,
     validate_opt_fem_grid_resolution, validate_opt_modal_num_modes, BoundarySide, FemMesherKind,
+};
+use hainbuch_core::tolerance_scan::{
+    detect_calculix_solver_verified, refresh_calculix_solver_verified,
 };
 use hainbuch_core::verify::OverallEngineeringVerdict;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,7 +419,7 @@ const SPEC_NEW: CommandSpec = CommandSpec {
 
 const SPEC_INSPECT: CommandSpec = CommandSpec {
     name: "inspect",
-    usage: "hainbuch-cli inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--confirm-linked-source-refresh] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
+    usage: "hainbuch-cli inspect <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> [--material MAT] [--confirm-linked-source-refresh] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]",
     min_positionals: 1,
     max_positionals: 1,
     flags: &[
@@ -456,7 +462,7 @@ const SPEC_RENDER: CommandSpec = CommandSpec {
 
 const SPEC_EXPORT: CommandSpec = CommandSpec {
     name: "export",
-    usage: "hainbuch-cli export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--confirm-linked-source-refresh] [--deflection MM]",
+    usage: "hainbuch-cli export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--confirm-linked-source-refresh] [--deflection MM]",
     min_positionals: 2,
     max_positionals: 2,
     flags: &[
@@ -660,10 +666,46 @@ const SPEC_MODAL: CommandSpec = CommandSpec {
 
 const SPEC_DRAWING: CommandSpec = CommandSpec {
     name: "drawing",
-    usage: "hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]",
+    usage: "hainbuch-cli drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3]",
     min_positionals: 2,
     max_positionals: 2,
     flags: &[FlagSpec::val("--sheet")],
+};
+
+const SPEC_ASSEMBLY: CommandSpec = CommandSpec {
+    name: "assembly",
+    usage: "hainbuch-cli assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]",
+    min_positionals: 1,
+    max_positionals: 1,
+    flags: &[
+        FlagSpec::repeatable_val("--set-material"),
+        FlagSpec::val("--export-step"),
+        FlagSpec::val("--export-stl"),
+        FlagSpec::val("--export-bom-csv"),
+        FlagSpec::val("--export-bom-json"),
+        FlagSpec::val("--export-mass-report"),
+        FlagSpec::val("--export-urdf"),
+        FlagSpec::val("--save"),
+        FlagSpec::bool("--lightweight"),
+        FlagSpec::bool("--run-nbody-contact"),
+        FlagSpec::val("--contact-mode"),
+        FlagSpec::num("--friction-mu"),
+        FlagSpec::num("--grid-res"),
+        FlagSpec::num("--fixed-body"),
+        FlagSpec::num("--loaded-body"),
+        FlagSpec::num("--fx"),
+        FlagSpec::num("--fy"),
+        FlagSpec::num("--fz"),
+        FlagSpec::num("--pretension"),
+    ],
+};
+
+const SPEC_SOLVER_INFO: CommandSpec = CommandSpec {
+    name: "solver-info",
+    usage: "hainbuch-cli solver-info [--json] [--refresh-probe]",
+    min_positionals: 0,
+    max_positionals: 0,
+    flags: &[FlagSpec::bool("--json"), FlagSpec::bool("--refresh-probe")],
 };
 
 const SPEC_HEAL: CommandSpec = CommandSpec {
@@ -715,6 +757,8 @@ const ALL_SPECS: &[&CommandSpec] = &[
     &SPEC_FEM,
     &SPEC_MODAL,
     &SPEC_DRAWING,
+    &SPEC_ASSEMBLY,
+    &SPEC_SOLVER_INFO,
     &SPEC_HEAL,
     &SPEC_DIRECT_EDIT,
     &SPEC_BATCH,
@@ -1437,6 +1481,12 @@ fn open_session_with_material_and_refresh(
     confirm_linked_source_refresh: bool,
     ws_root: Option<PathBuf>,
 ) -> Result<AgentSession, ToolResult> {
+    if path.to_ascii_lowercase().ends_with(".hcasm") && material_opt.is_some() {
+        return Err(ToolResult::err(
+            "Flag '--material' cannot assign a single part material to an assembly (.hcasm); use 'hainbuch-cli assembly <file.hcasm> --set-material <COMP_ID>=<MAT>' for per-component source-bound material assignment",
+            json!({ "path": path, "flag": "--material" }),
+        ));
+    }
     if let Some(raw) = material_opt {
         validate_material(raw)?;
     }
@@ -2823,6 +2873,256 @@ fn print_tolerance_scan_human(payload: &Value) {
     }
 }
 
+fn classify_ccx_resolution_source(resolved_path: Option<&Path>) -> Option<&'static str> {
+    let path = resolved_path?;
+    if std::env::var_os("HAINBUCH_CCX_BIN").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        return Some("EnvOverride");
+    }
+    let canon_parent = path
+        .parent()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .or_else(|| path.parent().map(Path::to_path_buf));
+    if let (Some(ref target_dir), Ok(exe)) = (&canon_parent, std::env::current_exe()) {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                exe_dir.to_path_buf(),
+                exe_dir.join("bin"),
+                exe_dir.join("..").join("bin"),
+            ] {
+                if let Ok(canon_rel) = std::fs::canonicalize(&rel) {
+                    if &canon_rel == target_dir {
+                        return Some("BundledExeDir");
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(ref target_dir), Some(path_var)) = (&canon_parent, std::env::var_os("PATH")) {
+        for dir in std::env::split_paths(&path_var) {
+            if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
+                if &canon_dir == target_dir {
+                    return Some("SystemPath");
+                }
+            }
+        }
+    }
+    Some("StandardFallback")
+}
+
+fn build_solver_info_payload(refresh_probe: bool) -> Value {
+    let gmsh_rep = if refresh_probe {
+        resolve_gmsh_solver_report_uncached()
+    } else {
+        resolve_gmsh_solver_report()
+    };
+    let ccx_rep = if refresh_probe {
+        refresh_calculix_solver_verified()
+    } else {
+        detect_calculix_solver_verified()
+    };
+
+    let gmsh_candidates: Vec<String> = gmsh_rep
+        .candidates_checked
+        .iter()
+        .map(|c| c.path.to_string_lossy().to_string())
+        .collect();
+    let ccx_resolved_path = ccx_rep
+        .executable_path()
+        .map(|p| p.to_string_lossy().to_string());
+    let ccx_source = classify_ccx_resolution_source(ccx_rep.executable_path());
+    let ccx_diagnostic = if ccx_rep.diagnostics.is_empty() {
+        format!("{:?}", ccx_rep.status)
+    } else {
+        ccx_rep.diagnostics.join(" | ")
+    };
+
+    json!({
+        "ok": true,
+        "gmsh": {
+            "runnable": gmsh_rep.is_runnable(),
+            "resolved_path": gmsh_rep.resolved_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "source": gmsh_rep.source.map(|s| s.as_str()),
+            "version": gmsh_rep.version_string,
+            "version_major": gmsh_rep.version_major,
+            "version_minor": gmsh_rep.version_minor,
+            "version_patch": gmsh_rep.version_patch,
+            "preferred_verified_version": gmsh_rep.preferred_verified_version,
+            "version_provenance_note": gmsh_rep.version_provenance_note,
+            "candidates_checked": gmsh_candidates,
+            "candidate_checks": gmsh_rep.candidates_checked,
+            "diagnostic": gmsh_rep.diagnostic,
+        },
+        "ccx": {
+            "runnable": ccx_rep.is_runnable(),
+            "resolved_path": ccx_resolved_path,
+            "source": ccx_source,
+            "version": ccx_rep.version_string,
+            "diagnostic": ccx_diagnostic,
+        },
+    })
+}
+
+fn print_solver_info_human(payload: &Value) {
+    let gmsh = &payload["gmsh"];
+    let ccx = &payload["ccx"];
+    println!(
+        "Gmsh           : runnable={} | path={} | source={} | version={} (preferred={})",
+        gmsh["runnable"].as_bool().unwrap_or(false),
+        gmsh["resolved_path"].as_str().unwrap_or("none"),
+        gmsh["source"].as_str().unwrap_or("none"),
+        gmsh["version"].as_str().unwrap_or("none"),
+        gmsh["preferred_verified_version"]
+            .as_str()
+            .unwrap_or("4.15.2"),
+    );
+    if let Some(diag) = gmsh["diagnostic"].as_str().filter(|s| !s.is_empty()) {
+        println!("Gmsh Detail    : {diag}");
+    }
+    println!(
+        "CalculiX (ccx) : runnable={} | path={} | source={} | version={}",
+        ccx["runnable"].as_bool().unwrap_or(false),
+        ccx["resolved_path"].as_str().unwrap_or("none"),
+        ccx["source"].as_str().unwrap_or("none"),
+        ccx["version"].as_str().unwrap_or("none"),
+    );
+    if let Some(diag) = ccx["diagnostic"].as_str().filter(|s| !s.is_empty()) {
+        println!("CCX Detail     : {diag}");
+    }
+}
+
+fn run_assembly_parsed(parsed: &ParsedArgs, ws_root: Option<PathBuf>) -> ToolResult {
+    let Some(path) = parsed.positionals.first().map(String::as_str) else {
+        return ToolResult::err(SPEC_ASSEMBLY.usage, json!({}));
+    };
+    let mut asm_args = json!({
+        "mode": "open",
+        "path": path,
+        "lightweight": parsed.has("--lightweight"),
+        "run_nbody_contact": parsed.has("--run-nbody-contact"),
+    });
+    let set_mats = parsed.vals("--set-material");
+    if !set_mats.is_empty() {
+        let mut overrides = Vec::with_capacity(set_mats.len());
+        for raw in set_mats {
+            let Some((lhs, rhs)) = raw.split_once('=') else {
+                return ToolResult::err(
+                    format!(
+                        "Invalid '--set-material' specification '{raw}' (expected COMP_ID=MAT or NAME=MAT)"
+                    ),
+                    json!({ "flag": "--set-material", "value": raw }),
+                );
+            };
+            let target = lhs.trim();
+            let mat_val = rhs.trim();
+            if target.is_empty() || mat_val.is_empty() {
+                return ToolResult::err(
+                    format!(
+                        "Invalid '--set-material' specification '{raw}': both component and material must be non-empty"
+                    ),
+                    json!({ "flag": "--set-material", "value": raw }),
+                );
+            }
+            let mut entry = if let Ok(cid) = target.parse::<u32>() {
+                json!({ "component_id": cid })
+            } else {
+                json!({ "name": target })
+            };
+            if matches!(mat_val.to_ascii_lowercase().as_str(), "clear" | "none") {
+                entry["clear"] = json!(true);
+            } else {
+                if let Err(e) = validate_material(mat_val) {
+                    return e;
+                }
+                entry["material"] = json!(mat_val);
+            }
+            overrides.push(entry);
+        }
+        asm_args["component_materials"] = json!(overrides);
+    }
+    if let Some(p) = parsed.val("--export-step") {
+        asm_args["export_step_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--export-stl") {
+        asm_args["export_stl_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--export-bom-csv") {
+        asm_args["export_bom_csv_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--export-bom-json") {
+        asm_args["export_bom_json_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--export-mass-report") {
+        asm_args["export_mass_report_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--export-urdf") {
+        asm_args["export_urdf_path"] = json!(p);
+    }
+    if let Some(p) = parsed.val("--save") {
+        asm_args["save_path"] = json!(p);
+    }
+    if let Some(cmode) = parsed.val("--contact-mode") {
+        match cmode.trim().to_ascii_lowercase().as_str() {
+            "bonded" | "frictionless" | "compression_only" | "frictional" | "coulomb" => {
+                asm_args["contact_mode"] = json!(cmode);
+            }
+            other => {
+                return ToolResult::err(
+                    format!(
+                        "Invalid value '{other}' for '--contact-mode' (expected bonded | frictionless | frictional)"
+                    ),
+                    json!({ "flag": "--contact-mode", "value": cmode }),
+                );
+            }
+        }
+    }
+    match parsed.f64_non_negative("--friction-mu") {
+        Ok(Some(mu)) => asm_args["friction_mu"] = json!(mu),
+        Ok(None) => {}
+        Err(e) => return e,
+    }
+    match parsed.u64("--grid-res") {
+        Ok(Some(r)) => asm_args["grid_resolution"] = json!(r),
+        Ok(None) => {}
+        Err(e) => return e,
+    }
+    match parsed.u64("--fixed-body") {
+        Ok(Some(i)) => asm_args["fixed_body_index"] = json!(i),
+        Ok(None) => {}
+        Err(e) => return e,
+    }
+    match parsed.u64("--loaded-body") {
+        Ok(Some(i)) => asm_args["loaded_body_index"] = json!(i),
+        Ok(None) => {}
+        Err(e) => return e,
+    }
+    let has_force_flag = parsed.val("--fx").is_some()
+        || parsed.val("--fy").is_some()
+        || parsed.val("--fz").is_some();
+    if has_force_flag {
+        let fx = match parsed.f64("--fx") {
+            Ok(v) => v.unwrap_or(0.0),
+            Err(e) => return e,
+        };
+        let fy = match parsed.f64("--fy") {
+            Ok(v) => v.unwrap_or(-10_000.0),
+            Err(e) => return e,
+        };
+        let fz = match parsed.f64("--fz") {
+            Ok(v) => v.unwrap_or(0.0),
+            Err(e) => return e,
+        };
+        asm_args["force_n"] = json!([fx, fy, fz]);
+    }
+    match parsed.f64_non_negative("--pretension") {
+        Ok(Some(p)) => asm_args["bolt_pretension_n"] = json!(p),
+        Ok(None) => {}
+        Err(e) => return e,
+    }
+    let mut sess = new_cli_session(ws_root);
+    sess.call_tool("cad_assembly_run", &asm_args)
+}
+
 fn print_usage() {
     println!(
         "hainbuch-cli {} — Headless JSON CAD Automation CLI\n\n\
@@ -2831,10 +3131,12 @@ fn print_usage() {
            --help | -h | --version | -V\n\n\
          COMMANDS:\n  \
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
-           inspect <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
+           inspect <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> [--material MAT] [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical] [--circular]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
-           export <file.hcad|.hcproj|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
+           export <file.hcad|.hcproj|.hcasm|.step|.iges|.stl|.brep> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--format FMT] [--ap242] [--material MAT] [--deflection MM]\n  \
+           assembly <file.hcasm> [--set-material COMP_ID=MAT]... [--export-step OUT.step] [--export-stl OUT.stl] [--export-bom-csv OUT.csv] [--export-bom-json OUT.json] [--export-mass-report OUT.json] [--export-urdf OUT.urdf] [--save OUT.hcasm] [--lightweight] [--run-nbody-contact] [--contact-mode bonded|frictionless|frictional] [--friction-mu 0.2] [--grid-res 5] [--fixed-body 0] [--loaded-body 1] [--fx 0] [--fy -10000] [--fz 0] [--pretension 0]\n  \
+           solver-info [--json] [--refresh-probe]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5] [--report-only]\n  \
            verify <file.hcad|.hcproj|.step|.iges|.stl|.brep> [--material MAT] [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
            tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--target-runout 10] [--samples 128] [--seed 0] [--calculix-out out.inp] [--run-ccx] [--single-body] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
@@ -2844,7 +3146,7 @@ fn print_usage() {
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
            modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]\n  \
-           drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
+           drawing <file.hcad|.hcproj|.hcasm> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
            heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
            direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
            batch <steps.json> [--continue-on-error]  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})",
@@ -3444,6 +3746,28 @@ fn main() -> ExitCode {
                 Ok(mut s) => print_solver_result(&s.call_tool("cad_run_fem", &fem_args)),
                 Err(e) => print_result(&e),
             }
+        }
+        "assembly" => {
+            let parsed = match parse_or_help(&SPEC_ASSEMBLY, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            print_result(&run_assembly_parsed(&parsed, ws_root))
+        }
+        "solver-info" => {
+            let parsed = match parse_or_help(&SPEC_SOLVER_INFO, sub_tokens) {
+                Ok(Some(p)) => p,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            };
+            let payload = build_solver_info_payload(parsed.has("--refresh-probe"));
+            if parsed.has("--json") {
+                print_json_payload(&payload);
+            } else {
+                print_solver_info_human(&payload);
+            }
+            ExitCode::SUCCESS
         }
         "drawing" => {
             let parsed = match parse_or_help(&SPEC_DRAWING, sub_tokens) {

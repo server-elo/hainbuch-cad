@@ -186,11 +186,27 @@ fn empty_assembly_output(
     parts: Vec<BuiltAssemblyPart>,
     warnings: Vec<String>,
 ) -> AssemblyBuildOutput {
+    let unverified_material_components: Vec<String> = parts
+        .iter()
+        .filter_map(|p| p.authoritative_material().err())
+        .collect();
+    let all_materials_verified = warnings.is_empty() && unverified_material_components.is_empty();
+    let verified_total_mass_grams = if all_materials_verified {
+        Some(
+            parts
+                .iter()
+                .filter_map(|p| p.verified_mass_grams)
+                .sum::<f64>(),
+        )
+    } else {
+        None
+    };
+    let verified_center_of_gravity_mm = all_materials_verified.then_some([0.0, 0.0, 0.0]);
     AssemblyBuildOutput {
         components: Vec::new(),
         collisions: Vec::new(),
         bom: Vec::new(),
-        total_mass_grams: 0.0,
+        total_mass_grams: verified_total_mass_grams.unwrap_or(0.0),
         center_of_gravity_mm: [0.0, 0.0, 0.0],
         min_clearance_mm: None,
         solve_status: AssemblySolveStatus::FullyConstrained,
@@ -206,6 +222,10 @@ fn empty_assembly_output(
         diagnostics: Vec::new(),
         missing_components: Vec::new(),
         material_warnings: warnings,
+        all_materials_verified,
+        unverified_material_components,
+        verified_total_mass_grams,
+        verified_center_of_gravity_mm,
         elapsed_ms: 0.0,
     }
 }
@@ -333,12 +353,30 @@ fn e1a_unassigned_unknown_rejected_across_all_fem_binding_snapshot_and_assembly_
                 part_number: "P-1".into(),
                 color: [0.5, 0.5, 0.5],
                 solid: part_a.deep_copy().expect("copy a"),
+                leaf_id: "root/lower_block#0".into(),
+                material_status: MaterialAssignmentStatus::NativeDocumentAuthoritative,
+                verified_material: Some(MaterialKind::AlloySteel42CrMo4),
+                verified_mass_grams: Some(31.4),
+                material_provenance_detail: "NativeDocumentAuthoritative:AlloySteel42CrMo4".into(),
+                material_provenance_sha256: hainbuch_core::drawing::sha256_hex(b"e1a-lower-steel"),
+                source_sha256: None,
+                sidecar_sha256: None,
+                source_drift_detected: false,
             },
             BuiltAssemblyPart {
                 name: "UpperBlock".into(),
                 part_number: "P-2".into(),
                 color: [0.6, 0.6, 0.6],
                 solid: part_b.deep_copy().expect("copy b"),
+                leaf_id: "root/upper_block#1".into(),
+                material_status: MaterialAssignmentStatus::ExplicitUserAssigned,
+                verified_material: Some(MaterialKind::Aluminum6061),
+                verified_mass_grams: Some(10.8),
+                material_provenance_detail: "ExplicitUserAssigned:Aluminum6061".into(),
+                material_provenance_sha256: hainbuch_core::drawing::sha256_hex(b"e1a-upper-alu"),
+                source_sha256: None,
+                sidecar_sha256: None,
+                source_drift_detected: false,
             },
         ],
         Vec::new(),
@@ -364,12 +402,32 @@ fn e1a_unassigned_unknown_rejected_across_all_fem_binding_snapshot_and_assembly_
                 part_number: "P-1".into(),
                 color: [0.5, 0.5, 0.5],
                 solid: part_a,
+                leaf_id: "root/step_no_mat#0".into(),
+                material_status: MaterialAssignmentStatus::UnassignedUnknown,
+                verified_material: None,
+                verified_mass_grams: None,
+                material_provenance_detail: "UnassignedUnknown: plain STEP".into(),
+                material_provenance_sha256: hainbuch_core::drawing::sha256_hex(
+                    b"e1a-step-unverified",
+                ),
+                source_sha256: None,
+                sidecar_sha256: None,
+                source_drift_detected: false,
             },
             BuiltAssemblyPart {
                 name: "UpperBlock".into(),
                 part_number: "P-2".into(),
                 color: [0.6, 0.6, 0.6],
                 solid: part_b,
+                leaf_id: "root/upper_block#1".into(),
+                material_status: MaterialAssignmentStatus::NativeDocumentAuthoritative,
+                verified_material: Some(MaterialKind::AlloySteel42CrMo4),
+                verified_mass_grams: Some(31.4),
+                material_provenance_detail: "NativeDocumentAuthoritative:AlloySteel42CrMo4".into(),
+                material_provenance_sha256: hainbuch_core::drawing::sha256_hex(b"e1a-upper-steel"),
+                source_sha256: None,
+                sidecar_sha256: None,
+                source_drift_detected: false,
             },
         ],
         vec!["StepNoMat: kein Material angegeben — Standarddichte 42CrMo4".into()],

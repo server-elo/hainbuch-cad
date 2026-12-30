@@ -14,26 +14,30 @@ use crate::viewport::{
     AssemblyBvhHitF64, AssemblyBvhStats, CadViewportCallback, DisplayMode, InstancedMeshBatch,
     InstancingStats, OrbitCamera, PickPrecision,
 };
+use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 #[cfg(test)]
 use glam::{Mat4, Vec3};
 use hainbuch_core::assembly::{
-    bom_to_csv, infer_mate_from_picked_faces, AssemblyBuildOutput, AssemblyComponent,
-    AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus, CompactAssemblySnapshot,
+    infer_mate_from_picked_faces, AssemblyBuildOutput, AssemblyComponent, AssemblyDocument,
+    AssemblyMate, AssemblyPattern, AssemblySolveStatus, CompactAssemblySnapshot,
     ComponentDofStatus, ComponentId, ComponentSource, InContextLink, InContextSource, MateAxis,
     MateKind, MateStatus, MotionCoverageMode, MotionKind, MotionStudyConfig, MotionStudyReport,
-    MotionStudyRequestIdentity, MotionStudyStatus, PartInternPool,
+    MotionStudyRequestIdentity, MotionStudyStatus, PartInternPool, UrdfExportReport,
 };
 use hainbuch_core::fem::{
-    run_multibody_contact_analysis, run_nbody_assembly_contact_analysis, BoundarySide, FemConfig,
-    FemMesherKind,
+    run_multibody_contact_on_snapshot, run_nbody_contact_on_snapshot, BoundarySide,
+    ContactBodyBindingSummary, FemConfig, FemMesherKind, MultiBodyContactFemConfig,
+    MultiBodyContactSnapshot, INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE,
 };
 use hainbuch_core::fem_physics::{
     ContactAssumptionCaveat, ContactMode, MultiBodyContactResult, NBodyContactResult,
 };
+use hainbuch_core::job::JobContext;
 use hainbuch_core::{generate_toolbox_part_document, MaterialKind, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -243,7 +247,14 @@ pub struct AssemblyWorkspaceState {
     pub contact_force_y_n: f64,
     pub contact_pretension_n: f64,
     pub contact_result: Option<Result<MultiBodyContactResult, String>>,
+    pub contact_snapshot_bindings: Vec<ContactBodyBindingSummary>,
+    pub contact_composite_material_sha256: Option<String>,
+    pub contact_composite_model_hash: Option<String>,
     pub nbody_contact_result: Option<Result<NBodyContactResult, String>>,
+    pub nbody_snapshot_bindings: Vec<ContactBodyBindingSummary>,
+    pub nbody_composite_material_sha256: Option<String>,
+    pub nbody_composite_model_hash: Option<String>,
+    pub last_export_error: Option<String>,
 }
 
 impl Default for AssemblyWorkspaceState {
@@ -324,7 +335,14 @@ impl Default for AssemblyWorkspaceState {
             contact_force_y_n: -25_000.0,
             contact_pretension_n: 10_000.0,
             contact_result: None,
+            contact_snapshot_bindings: Vec::new(),
+            contact_composite_material_sha256: None,
+            contact_composite_model_hash: None,
             nbody_contact_result: None,
+            nbody_snapshot_bindings: Vec::new(),
+            nbody_composite_material_sha256: None,
+            nbody_composite_model_hash: None,
+            last_export_error: None,
         }
     }
 }
@@ -423,7 +441,14 @@ impl AssemblyWorkspaceState {
         self.last_synced_motion_identity_sha = None;
         self.bump_motion_generation();
         self.contact_result = None;
+        self.contact_snapshot_bindings.clear();
+        self.contact_composite_material_sha256 = None;
+        self.contact_composite_model_hash = None;
         self.nbody_contact_result = None;
+        self.nbody_snapshot_bindings.clear();
+        self.nbody_composite_material_sha256 = None;
+        self.nbody_composite_model_hash = None;
+        self.last_export_error = None;
         self.fit_camera_on_next_solve = true;
     }
 
@@ -535,7 +560,14 @@ impl AssemblyWorkspaceState {
         self.motion_job_running = false;
         self.bump_motion_generation();
         self.contact_result = None;
+        self.contact_snapshot_bindings.clear();
+        self.contact_composite_material_sha256 = None;
+        self.contact_composite_model_hash = None;
         self.nbody_contact_result = None;
+        self.nbody_snapshot_bindings.clear();
+        self.nbody_composite_material_sha256 = None;
+        self.nbody_composite_model_hash = None;
+        self.last_export_error = None;
         self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
         self.hidden_version = self.hidden_version.saturating_add(1);
         self.revision = self.revision.saturating_add(1);
@@ -804,6 +836,459 @@ impl AssemblyWorkspaceState {
         self.clear_solved_output();
         let _ = self.sync_motion_freshness();
         Ok(id)
+    }
+
+    fn clear_contact_fem_state(&mut self) {
+        self.contact_result = None;
+        self.contact_snapshot_bindings.clear();
+        self.contact_composite_material_sha256 = None;
+        self.contact_composite_model_hash = None;
+        self.nbody_contact_result = None;
+        self.nbody_snapshot_bindings.clear();
+        self.nbody_composite_material_sha256 = None;
+        self.nbody_composite_model_hash = None;
+    }
+
+    /// Explicitly assigns a user-chosen material override on component `comp_id` with full
+    /// Undo/Redo support, binding external STEP / linked CAD files to their live SHA-256 bytes,
+    /// invalidating stale contact FEM results, and immediately re-solving when active.
+    pub fn assign_component_material_explicit(
+        &mut self,
+        comp_id: u32,
+        material: MaterialKind,
+    ) -> Result<Option<String>, String> {
+        let pre_snap = self.capture_workspace_snapshot(false);
+        let bound_sha = self
+            .assembly
+            .assign_component_material_explicit(comp_id, material)?;
+        const MAX_UNDO: usize = 64;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(pre_snap);
+        self.redo_stack.clear();
+        self.last_doc_snapshot = None;
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.bvh_dirty_comp_ids.clear();
+        self.bvh_dirty_all = true;
+        self.clear_contact_fem_state();
+        self.last_export_error = None;
+        if self.assembly_out.is_some() {
+            let out = solve_assembly_with_mode(self);
+            self.apply_solved_output(out);
+            self.rebuild_gpu_mesh();
+        }
+        let _ = self.sync_motion_freshness();
+        Ok(bound_sha)
+    }
+
+    /// Clears any explicit component-level material override and external SHA-256 source binding
+    /// on `comp_id` with full Undo/Redo support, immediately re-solving when active.
+    pub fn clear_component_material_override(&mut self, comp_id: u32) -> bool {
+        let has_override = self
+            .assembly
+            .components
+            .iter()
+            .find(|c| c.id == comp_id)
+            .is_some_and(|c| {
+                c.material.is_some()
+                    || self
+                        .assembly
+                        .component_material_source_bindings
+                        .contains_key(&comp_id)
+            });
+        if !has_override {
+            return false;
+        }
+        self.push_undo_snapshot();
+        let cleared = self.assembly.clear_component_material_override(comp_id);
+        if cleared {
+            self.doc_generation = self.doc_generation.saturating_add(1);
+            self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
+            self.revision = self.revision.saturating_add(1);
+            self.bvh_dirty_comp_ids.clear();
+            self.bvh_dirty_all = true;
+            self.clear_contact_fem_state();
+            self.last_export_error = None;
+            if self.assembly_out.is_some() {
+                let out = solve_assembly_with_mode(self);
+                self.apply_solved_output(out);
+                self.rebuild_gpu_mesh();
+            }
+            let _ = self.sync_motion_freshness();
+        }
+        cleared
+    }
+
+    /// Fail-closed BOM CSV export (`0` bytes written & pre-existing sentinel untouched when
+    /// `!all_materials_verified` or external CAD source drift is detected).
+    pub fn export_bom_csv_to_path(&mut self, path: &Path) -> Result<usize, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "BOM CSV Export blockiert: Baugruppe noch nicht geloest.".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        match out.export_bom_csv_checked(path) {
+            Ok(bytes) => {
+                self.last_export_error = None;
+                Ok(bytes)
+            }
+            Err(err) => {
+                self.last_export_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Fail-closed BOM + mass JSON export (`0` bytes written & pre-existing sentinel untouched
+    /// when `!all_materials_verified` or external CAD source drift is detected).
+    pub fn export_bom_json_to_path(&mut self, path: &Path) -> Result<usize, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "BOM JSON Export blockiert: Baugruppe noch nicht geloest.".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        match out.export_bom_json_checked(path) {
+            Ok(bytes) => {
+                self.last_export_error = None;
+                Ok(bytes)
+            }
+            Err(err) => {
+                self.last_export_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Fail-closed URDF export (`0` bytes written, no `_meshes` directory created, and pre-existing
+    /// sentinel untouched when `!all_materials_verified` or source drift is detected).
+    pub fn export_urdf_to_path(&mut self, path: &Path) -> Result<UrdfExportReport, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "URDF Export blockiert: Baugruppe noch nicht geloest.".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        match out.export_urdf(&self.assembly, path) {
+            Ok(rep) => {
+                self.last_export_error = None;
+                Ok(rep)
+            }
+            Err(err) => {
+                self.last_export_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Fail-closed assembly mass-report JSON export (`0` bytes written & pre-existing sentinel
+    /// untouched when `!all_materials_verified`, `verified_total_mass_grams.is_none()`,
+    /// `verified_center_of_gravity_mm.is_none()`, or external CAD source drift is detected).
+    pub fn export_mass_report_to_path(&mut self, path: &Path) -> Result<usize, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "Massebericht-Export blockiert: Baugruppe noch nicht geloest.".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        if !out.all_materials_verified
+            || out.has_any_material_source_drift()
+            || out.verified_total_mass_grams.is_none()
+            || out.verified_center_of_gravity_mm.is_none()
+            || out.bom.iter().any(|b| !b.is_mass_verified())
+        {
+            let detail = if !out.unverified_material_components.is_empty() {
+                out.unverified_material_components.join("; ")
+            } else if !out.material_warnings.is_empty() {
+                out.material_warnings.join("; ")
+            } else {
+                "Baugruppe enthaelt unbestaetigte oder abgewichene Werkstoffe".to_string()
+            };
+            let msg = format!(
+                "Massebericht-Export gesperrt (fail-closed): Werkstoff-Provenienz nicht verifiziert — {detail}"
+            );
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            let msg = format!(
+                "Massebericht-Export abgelehnt: Zielpfad '{}' ist ein Symlink",
+                path.display()
+            );
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let verified_mass_kg = out.verified_total_mass_grams.map(|g| g / 1000.0);
+        let leaves: Vec<serde_json::Value> = out
+            .component_parts
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "leaf_id": p.leaf_id,
+                    "name": p.name,
+                    "part_number": p.part_number,
+                    "material_status": p.material_status,
+                    "verified_material": p.verified_material,
+                    "verified_mass_grams": p.verified_mass_grams,
+                    "material_provenance_sha256": p.material_provenance_sha256,
+                    "source_sha256": p.source_sha256,
+                    "sidecar_sha256": p.sidecar_sha256,
+                    "source_drift_detected": p.source_drift_detected,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "report_kind": "assembly_mass_report",
+            "assembly_name": self.assembly.name,
+            "all_materials_verified": out.all_materials_verified,
+            "has_material_source_drift": false,
+            "unverified_material_components": out.unverified_material_components,
+            "verified_total_mass_grams": out.verified_total_mass_grams,
+            "verified_mass_kg": verified_mass_kg,
+            "verified_center_of_gravity_mm": out.verified_center_of_gravity_mm,
+            "bom": out.bom,
+            "leaves": leaves,
+        });
+        let serialized = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Massebericht JSON-Serialisierung fehlgeschlagen: {e}"))?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Massebericht Zielverzeichnis konnte nicht erstellt werden: {e}")
+            })?;
+        }
+        std::fs::write(path, serialized.as_bytes()).map_err(|e| {
+            format!(
+                "Massebericht konnte nicht nach '{}' geschrieben werden: {e}",
+                path.display()
+            )
+        })?;
+        self.last_export_error = None;
+        Ok(serialized.len())
+    }
+
+    /// Geometry-only assembly STEP export — intentionally remains usable even when
+    /// `!all_materials_verified` (never blocked by a blanket material gate).
+    pub fn export_assembly_step_to_path(&mut self, path: &Path) -> Result<(), String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "Assembly STEP Export fehlgeschlagen: Baugruppe noch nicht geloest.".into();
+            self.last_export_error = Some(msg);
+            return Err(
+                "Assembly STEP Export fehlgeschlagen: Baugruppe noch nicht geloest.".into(),
+            );
+        };
+        match out.export_assembly_step(path, &self.assembly.name) {
+            Ok(()) => {
+                self.last_export_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("Assembly STEP Export fehlgeschlagen: {e}");
+                self.last_export_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Geometry-only assembly STL export — intentionally remains usable even when
+    /// `!all_materials_verified` (never blocked by a blanket material gate).
+    pub fn export_assembly_stl_to_path(&mut self, path: &Path) -> Result<(), String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg =
+                "Assembly STL Export fehlgeschlagen: Baugruppe noch nicht geloest.".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let Some(ref compound) = out.compound_solid else {
+            let msg = "Assembly STL Export fehlgeschlagen: Kein 3D-Compound-Solid vorhanden (ggf. LDR-Modus deaktivieren).".to_string();
+            self.last_export_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let defl = self.solve_deflection_mm.clamp(0.01, 2.0);
+        match compound.export_stl(path, defl) {
+            Ok(()) => {
+                self.last_export_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("Assembly STL Export fehlgeschlagen: {e}");
+                self.last_export_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Runs authoritative 2-body pair contact FEM strictly bound to each leaf's verified material
+    /// via [`MultiBodyContactSnapshot::capture_pair_from_assembly`] +
+    /// [`run_multibody_contact_on_snapshot`]. Eliminates hardcoded Steel and active-part leakage,
+    /// failing closed on any unverified, unknown, or drifted leaf while keeping geometry editable.
+    pub fn run_pair_contact_fem(&mut self) -> Result<MultiBodyContactResult, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "Kontakt-FEM abgelehnt: Baugruppe noch nicht geloest.".to_string();
+            self.contact_snapshot_bindings.clear();
+            self.contact_composite_material_sha256 = None;
+            self.contact_composite_model_hash = None;
+            self.contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let Some(ia) = resolve_part_index_for_component(&out, self.mate_comp_a) else {
+            let msg =
+                "Kontakt-FEM: bitte 2 verschiedene aktive Komponenten (A & B) waehlen".to_string();
+            self.contact_snapshot_bindings.clear();
+            self.contact_composite_material_sha256 = None;
+            self.contact_composite_model_hash = None;
+            self.contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let Some(ib) = resolve_part_index_for_component(&out, self.mate_comp_b) else {
+            let msg =
+                "Kontakt-FEM: bitte 2 verschiedene aktive Komponenten (A & B) waehlen".to_string();
+            self.contact_snapshot_bindings.clear();
+            self.contact_composite_material_sha256 = None;
+            self.contact_composite_model_hash = None;
+            self.contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let snap = match MultiBodyContactSnapshot::capture_pair_from_assembly(
+            &self.assembly.name,
+            &out,
+            ia,
+            ib,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.contact_snapshot_bindings.clear();
+                self.contact_composite_material_sha256 = None;
+                self.contact_composite_model_hash = None;
+                self.contact_result = Some(Err(e.clone()));
+                return Err(e);
+            }
+        };
+        let bindings = snap.body_bindings();
+        let Some(first_binding) = bindings.first() else {
+            let msg = "Kontakt-FEM Snapshot enthaelt keine Koerper.".to_string();
+            self.contact_snapshot_bindings.clear();
+            self.contact_composite_material_sha256 = None;
+            self.contact_composite_model_hash = None;
+            self.contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let base_cfg = FemConfig {
+            grid_resolution: 5,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, self.contact_force_y_n, 0.0],
+            material: first_binding.material,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+            ..Default::default()
+        };
+        let cfg = MultiBodyContactFemConfig::from_fem_config(
+            base_cfg,
+            self.contact_mode,
+            [0.0, 1.0, 0.0],
+            2.0,
+            self.contact_pretension_n,
+        );
+        let res = run_multibody_contact_on_snapshot(&snap, &cfg, &JobContext::new());
+        match res {
+            Ok(cr) => {
+                self.contact_snapshot_bindings = bindings;
+                self.contact_composite_material_sha256 =
+                    Some(snap.composite_material_sha256().to_string());
+                self.contact_composite_model_hash = Some(snap.composite_model_hash().to_string());
+                self.contact_result = Some(Ok(cr.clone()));
+                Ok(cr)
+            }
+            Err(e) => {
+                self.contact_snapshot_bindings.clear();
+                self.contact_composite_material_sha256 = None;
+                self.contact_composite_model_hash = None;
+                self.contact_result = Some(Err(e.clone()));
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs authoritative all-body N-body assembly contact FEM strictly bound to every built leaf's
+    /// verified material via [`MultiBodyContactSnapshot::capture_from_assembly_authoritative`] +
+    /// [`run_nbody_contact_on_snapshot`]. Eliminates hardcoded Steel and active-part leakage,
+    /// failing closed on ANY unverified, unknown, or drifted leaf while keeping geometry editable.
+    pub fn run_nbody_contact_fem(&mut self) -> Result<NBodyContactResult, String> {
+        let Some(out) = self.assembly_out_arc() else {
+            let msg = "N-Koerper Kontakt-FEM abgelehnt: Baugruppe noch nicht geloest.".to_string();
+            self.nbody_snapshot_bindings.clear();
+            self.nbody_composite_material_sha256 = None;
+            self.nbody_composite_model_hash = None;
+            self.nbody_contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let snap = match MultiBodyContactSnapshot::capture_from_assembly_authoritative(
+            &self.assembly.name,
+            &out,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.nbody_snapshot_bindings.clear();
+                self.nbody_composite_material_sha256 = None;
+                self.nbody_composite_model_hash = None;
+                self.nbody_contact_result = Some(Err(e.clone()));
+                return Err(e);
+            }
+        };
+        let n = snap.body_count();
+        let fix_i = resolve_part_index_for_component(&out, self.mate_comp_a)
+            .filter(|&i| i < n)
+            .unwrap_or(0);
+        let mut load_i = resolve_part_index_for_component(&out, self.mate_comp_b)
+            .filter(|&i| i < n)
+            .unwrap_or_else(|| n.saturating_sub(1));
+        if load_i == fix_i && n >= 2 {
+            load_i = if fix_i == 0 { 1 } else { 0 };
+        }
+        let bindings = snap.body_bindings();
+        let Some(first_binding) = bindings.first() else {
+            let msg = "N-Koerper Kontakt-FEM Snapshot enthaelt keine Koerper.".to_string();
+            self.nbody_snapshot_bindings.clear();
+            self.nbody_composite_material_sha256 = None;
+            self.nbody_composite_model_hash = None;
+            self.nbody_contact_result = Some(Err(msg.clone()));
+            return Err(msg);
+        };
+        let base_cfg = FemConfig {
+            grid_resolution: 5,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, self.contact_force_y_n, 0.0],
+            material: first_binding.material,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+            ..Default::default()
+        };
+        let mut cfg = MultiBodyContactFemConfig::from_fem_config(
+            base_cfg,
+            self.contact_mode,
+            [0.0, 1.0, 0.0],
+            2.0,
+            self.contact_pretension_n,
+        );
+        cfg.fixed_body_index = fix_i;
+        cfg.loaded_body_index = load_i;
+        let res = run_nbody_contact_on_snapshot(&snap, &cfg, &JobContext::new());
+        match res {
+            Ok(nr) => {
+                self.nbody_snapshot_bindings = bindings;
+                self.nbody_composite_material_sha256 =
+                    Some(snap.composite_material_sha256().to_string());
+                self.nbody_composite_model_hash = Some(snap.composite_model_hash().to_string());
+                self.nbody_contact_result = Some(Ok(nr.clone()));
+                Ok(nr)
+            }
+            Err(e) => {
+                self.nbody_snapshot_bindings.clear();
+                self.nbody_composite_material_sha256 = None;
+                self.nbody_composite_model_hash = None;
+                self.nbody_contact_result = Some(Err(e.clone()));
+                Err(e)
+            }
+        }
     }
 
     /// Toggles viewport visibility for a resolved assembly component, updating GPU batches
@@ -1244,6 +1729,7 @@ impl AssemblyWorkspaceState {
 pub enum AssemblyUiAction {
     None,
     OpenCalculixLabFromAssembly,
+    OpenAssemblyDrawing,
     RunMotionStudy {
         config: MotionStudyConfig,
         identity: MotionStudyRequestIdentity,
@@ -1252,6 +1738,50 @@ pub enum AssemblyUiAction {
     ApplyMotionPreviewPose {
         frame_index: usize,
     },
+}
+
+fn resolve_part_index_for_component(out: &AssemblyBuildOutput, comp_id: u32) -> Option<usize> {
+    let exact_prefix = format!("root/comp_{comp_id}#");
+    let nested_prefix = format!("root/comp_{comp_id}/");
+    if let Some(pos) = out
+        .component_parts
+        .iter()
+        .position(|p| p.leaf_id.starts_with(&exact_prefix) || p.leaf_id.starts_with(&nested_prefix))
+    {
+        return Some(pos);
+    }
+    out.components
+        .iter()
+        .position(|c| c.id == comp_id)
+        .filter(|&i| i < out.component_parts.len())
+}
+
+fn format_per_leaf_contact_bindings(bindings: &[ContactBodyBindingSummary]) -> String {
+    bindings
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| {
+            let lid = b.leaf_id.as_deref().unwrap_or("-");
+            format!("[{idx}] {} ({lid}): {}", b.name, b.material.name())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn format_assembly_unverified_export_reason(
+    out: &AssemblyBuildOutput,
+    export_kind: &str,
+) -> String {
+    let detail = if !out.unverified_material_components.is_empty() {
+        out.unverified_material_components.join("; ")
+    } else if !out.material_warnings.is_empty() {
+        out.material_warnings.join("; ")
+    } else {
+        "Baugruppe enthaelt unbestaetigte oder abgewichene Werkstoffe".to_string()
+    };
+    format!(
+        "{export_kind} gesperrt (fail-closed): Werkstoff-Provenienz nicht verifiziert — {detail}"
+    )
 }
 
 /// Formats an explicit, honest contact history-model banner for Desktop readouts so a monotonic
@@ -1455,29 +1985,169 @@ pub fn ui_assembly(
             }
             user_mutated = true;
         }
-        if let Some(ref out) = state.assembly_out {
-            if ui.button("BOM CSV").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
+        if let Some(out) = state.assembly_out_arc() {
+            let mat_export_ok = out.all_materials_verified
+                && !out.has_any_material_source_drift()
+                && out.verified_total_mass_grams.is_some()
+                && out.bom.iter().all(|b| b.is_mass_verified());
+            if ui
+                .button("BOM CSV")
+                .on_hover_text(if mat_export_ok {
+                    "Verifizierte Stueckliste als CSV exportieren"
+                } else {
+                    "Gesperrt (fail-closed): Werkstoffe nicht vollstaendig verifiziert (UNBEKANNT / N/A)"
+                })
+                .clicked()
+            {
+                if !mat_export_ok {
+                    let msg = format_assembly_unverified_export_reason(&out, "BOM CSV Export");
+                    state.last_export_error = Some(msg.clone());
+                    *status_toast = msg;
+                } else if let Some(p) = rfd::FileDialog::new()
                     .set_file_name("hainbuch_bom.csv")
                     .add_filter("CSV", &["csv"])
                     .save_file()
                 {
-                    let _ = std::fs::write(&p, bom_to_csv(&out.bom));
-                    *status_toast = format!("BOM exportiert: {}", p.display());
+                    match state.export_bom_csv_to_path(&p) {
+                        Ok(bytes) => {
+                            *status_toast =
+                                format!("BOM CSV exportiert ({bytes} B): {}", p.display());
+                        }
+                        Err(e) => *status_toast = e,
+                    }
+                }
+            }
+            if ui
+                .button("BOM JSON")
+                .on_hover_text(if mat_export_ok {
+                    "Verifizierte Stueckliste & Blatt-Werkstoffe als JSON exportieren"
+                } else {
+                    "Gesperrt (fail-closed): Werkstoffe nicht vollstaendig verifiziert (UNBEKANNT / N/A)"
+                })
+                .clicked()
+            {
+                if !mat_export_ok {
+                    let msg = format_assembly_unverified_export_reason(&out, "BOM JSON Export");
+                    state.last_export_error = Some(msg.clone());
+                    *status_toast = msg;
+                } else if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("hainbuch_bom.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    match state.export_bom_json_to_path(&p) {
+                        Ok(bytes) => {
+                            *status_toast =
+                                format!("BOM JSON exportiert ({bytes} B): {}", p.display());
+                        }
+                        Err(e) => *status_toast = e,
+                    }
+                }
+            }
+            if ui
+                .button("Massebericht")
+                .on_hover_text(if mat_export_ok {
+                    "Verifizierten Baugruppen-Massebericht (JSON) exportieren"
+                } else {
+                    "Gesperrt (fail-closed): Werkstoffe nicht vollstaendig verifiziert (UNBEKANNT / N/A)"
+                })
+                .clicked()
+            {
+                if !mat_export_ok {
+                    let msg = format_assembly_unverified_export_reason(&out, "Massebericht-Export");
+                    state.last_export_error = Some(msg.clone());
+                    *status_toast = msg;
+                } else if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("hainbuch_mass_report.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    match state.export_mass_report_to_path(&p) {
+                        Ok(bytes) => {
+                            *status_toast =
+                                format!("Massebericht exportiert ({bytes} B): {}", p.display());
+                        }
+                        Err(e) => *status_toast = e,
+                    }
+                }
+            }
+            if !out.component_parts.is_empty()
+                && ui
+                    .button("Export URDF")
+                    .on_hover_text(if mat_export_ok {
+                        "Kinematisches URDF-Modell inkl. Traegheitstensoren & Meshes exportieren"
+                    } else {
+                        "Gesperrt (fail-closed): URDF-Massen/Traegheiten erfordern verifizierte Werkstoffe"
+                    })
+                    .clicked()
+            {
+                if !mat_export_ok {
+                    let msg = format_assembly_unverified_export_reason(&out, "URDF Export");
+                    state.last_export_error = Some(msg.clone());
+                    *status_toast = msg;
+                } else if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("hainbuch_assembly.urdf")
+                    .add_filter("URDF", &["urdf"])
+                    .save_file()
+                {
+                    match state.export_urdf_to_path(&p) {
+                        Ok(rep) => {
+                            *status_toast = format!(
+                                "URDF exportiert ({} Links, {} Joints): {}",
+                                rep.link_count,
+                                rep.joint_count,
+                                p.display()
+                            );
+                        }
+                        Err(e) => *status_toast = e,
+                    }
                 }
             }
             if (out.compound_solid.is_some() || !out.component_parts.is_empty())
-                && ui.button("Export .STEP").clicked()
+                && ui
+                    .button("Export .STEP")
+                    .on_hover_text("Geometrie-Export als STEP (auch bei unverifizierten Werkstoffen nutzbar)")
+                    .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name("hainbuch_assembly.step")
                     .add_filter("STEP", &["step", "stp"])
                     .save_file()
                 {
-                    if out.export_assembly_step(&p, &state.assembly.name).is_ok() {
-                        *status_toast = format!("Assembly STEP exportiert: {}", p.display());
+                    match state.export_assembly_step_to_path(&p) {
+                        Ok(()) => {
+                            *status_toast = format!("Assembly STEP exportiert: {}", p.display());
+                        }
+                        Err(e) => *status_toast = e,
                     }
                 }
+            }
+            if out.compound_solid.is_some()
+                && ui
+                    .button("Export .STL")
+                    .on_hover_text("Geometrie-Export als STL (auch bei unverifizierten Werkstoffen nutzbar)")
+                    .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("hainbuch_assembly.stl")
+                    .add_filter("STL", &["stl"])
+                    .save_file()
+                {
+                    match state.export_assembly_stl_to_path(&p) {
+                        Ok(()) => {
+                            *status_toast = format!("Assembly STL exportiert: {}", p.display());
+                        }
+                        Err(e) => *status_toast = e,
+                    }
+                }
+            }
+            if (out.compound_solid.is_some() || !out.component_parts.is_empty())
+                && ui
+                    .button("2D-Baugruppenzeichnung")
+                    .on_hover_text("2D-Zeichnung mit Stueckliste fuer die aktive Baugruppe oeffnen (bei unverifizierten Werkstoffen als Geometrie-Entwurf mit UNBEKANNT / N/A)")
+                    .clicked()
+            {
+                ui_action = AssemblyUiAction::OpenAssemblyDrawing;
             }
         }
         if ui
@@ -1493,6 +2163,31 @@ pub fn ui_assembly(
             }
         }
     });
+
+    if let Some(err_msg) = state.last_export_error.clone() {
+        let mut dismiss = false;
+        Frame::NONE
+            .fill(Color32::from_rgb(254, 240, 240))
+            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(format!("Export-Fehler: {}", sanitize_ui_text(&err_msg)))
+                            .small()
+                            .strong(),
+                    );
+                    if ui.small_button("OK").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if dismiss {
+            state.last_export_error = None;
+        }
+    }
 
     // Assembly Configurations bar (snapshot / switch / delete)
     ui.horizontal_wrapped(|ui| {
@@ -1582,24 +2277,75 @@ pub fn ui_assembly(
             .iter()
             .filter(|c| c.report.interferes)
             .count();
+        let any_drift = out.has_any_material_source_drift();
+        let all_mat_verified =
+            out.all_materials_verified && !any_drift && out.verified_total_mass_grams.is_some();
         ui.horizontal_wrapped(|ui| {
             let unit = active_unit_system();
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    t("Gesamtmasse", "Total Mass"),
-                    unit.format_mass_grams(out.total_mass_grams)
-                ))
-                .strong(),
-            );
+            if all_mat_verified {
+                if let Some(mass_g) = out.verified_total_mass_grams {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            t("Gesamtmasse", "Total Mass"),
+                            unit.format_mass_grams(mass_g)
+                        ))
+                        .strong(),
+                    );
+                }
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(format!(
+                        "{}: UNBEKANNT / N/A",
+                        t("Gesamtmasse", "Total Mass")
+                    ))
+                    .strong(),
+                );
+            }
             ui.separator();
-            ui.label(format!(
-                "{}: ({}, {}, {})",
-                t("Schwerpunkt", "CG"),
-                unit.format_length(out.center_of_gravity_mm[0]),
-                unit.format_length(out.center_of_gravity_mm[1]),
-                unit.format_length(out.center_of_gravity_mm[2])
-            ));
+            if let Some(cg) = out
+                .verified_center_of_gravity_mm
+                .filter(|_| all_mat_verified)
+            {
+                ui.label(format!(
+                    "{}: ({}, {}, {})",
+                    t("Schwerpunkt", "CG"),
+                    unit.format_length(cg[0]),
+                    unit.format_length(cg[1]),
+                    unit.format_length(cg[2])
+                ));
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(format!("{}: UNBEKANNT / N/A", t("Schwerpunkt", "CG"))).strong(),
+                );
+            }
+            ui.separator();
+            if all_mat_verified {
+                ui.colored_label(CAD_GREEN, "Werkstoffe: VERIFIZIERT");
+            } else if any_drift {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("Werkstoffe: DRIFT / UNBEKANNT / N/A").strong(),
+                );
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("Werkstoffe: UNBEKANNT / N/A (nicht verifiziert)").strong(),
+                );
+            }
+            if state.lightweight_ldr_mode {
+                ui.separator();
+                if all_mat_verified {
+                    ui.colored_label(CAD_GREEN, "LDR-Material: VERIFIZIERT");
+                } else {
+                    ui.colored_label(
+                        if any_drift { HAINBUCH_RED } else { CAD_AMBER },
+                        RichText::new("LDR-Material: UNBEKANNT / N/A").strong(),
+                    );
+                }
+            }
             ui.separator();
             ui.label(format!(
                 "Restfehler: {:.4} {} | {:.2}°",
@@ -1645,7 +2391,7 @@ pub fn ui_assembly(
             if !out.material_warnings.is_empty() {
                 ui.separator();
                 ui.colored_label(
-                    CAD_AMBER,
+                    if any_drift { HAINBUCH_RED } else { CAD_AMBER },
                     format!(
                         "[!] {} Material-Hinweis(e)",
                         out.material_warnings.len()
@@ -1727,6 +2473,46 @@ pub fn ui_assembly(
                 );
             }
         });
+        if !all_mat_verified {
+            let banner_col = if any_drift { HAINBUCH_RED } else { CAD_AMBER };
+            let banner_bg = if any_drift {
+                Color32::from_rgb(254, 240, 240)
+            } else {
+                Color32::from_rgb(255, 248, 232)
+            };
+            Frame::NONE
+                .fill(banner_bg)
+                .stroke(Stroke::new(1.3_f32, banner_col))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    let hdr = if any_drift {
+                        "DRIFT / NOT_VERIFIED: Externe CAD-Quelle geaendert — Masse & Schwerpunkt: UNBEKANNT / N/A (BOM-/URDF-/Masse-Exporte & Kontakt-FEM gesperrt; Geometrie-Exporte STEP/STL & Entwurfszeichnung verfuegbar)"
+                    } else {
+                        "NOT_VERIFIED: Unbestaetigte Werkstoffe — Masse & Schwerpunkt: UNBEKANNT / N/A (BOM-/URDF-/Masse-Exporte & Kontakt-FEM gesperrt; Geometrie-Exporte STEP/STL & Entwurfszeichnung verfuegbar)"
+                    };
+                    ui.colored_label(HAINBUCH_RED, RichText::new(hdr).small().strong());
+                    if !out.unverified_material_components.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Betroffene Komponenten: {}",
+                                sanitize_ui_text(&out.unverified_material_components.join(" | "))
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    } else if !out.material_warnings.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Material-Hinweise: {}",
+                                sanitize_ui_text(&out.material_warnings.join(" | "))
+                            ))
+                            .small()
+                            .color(CAD_NAVY),
+                        );
+                    }
+                });
+        }
     }
     if state.assembly_out.is_some() {
         let clicked_pick = draw_assembly_3d_preview(ui, state);
@@ -1853,11 +2639,37 @@ pub fn ui_assembly(
             .iter()
             .find(|c| matches!(c.source, ComponentSource::SubAssembly(_)))
             .map(|c| c.id);
+        struct SolvedComponentMaterialMeta {
+            id: u32,
+            leaf_id: String,
+            material_status: hainbuch_core::MaterialAssignmentStatus,
+            verified_material: Option<MaterialKind>,
+            verified_mass_grams: Option<f64>,
+            source_drift_detected: bool,
+        }
+        let solved_comp_meta: Vec<SolvedComponentMaterialMeta> = state
+            .assembly_out
+            .as_ref()
+            .map(|out| {
+                out.components
+                    .iter()
+                    .map(|rc| SolvedComponentMaterialMeta {
+                        id: rc.id,
+                        leaf_id: rc.leaf_id.clone(),
+                        material_status: rc.material_status,
+                        verified_material: rc.verified_material,
+                        verified_mass_grams: rc.verified_mass_grams,
+                        source_drift_detected: rc.source_drift_detected,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         for c in &mut state.assembly.components {
             let sel = state.selected_comp == Some(c.id);
             let swatch = component_color32(c.color);
             let mut is_visible = !state.hidden_components.contains(&c.id);
             let mut is_suppressed = c.suppressed;
+            let meta_opt = solved_comp_meta.iter().find(|m| m.id == c.id);
             cols[0].horizontal(|ui| {
                 let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().rect_filled(sw_rect, 2.0, swatch);
@@ -1874,6 +2686,24 @@ pub fn ui_assembly(
                     .clicked()
                 {
                     state.selected_comp = Some(c.id);
+                }
+                if let Some(meta) = meta_opt {
+                    if meta.source_drift_detected {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new("[DRIFT: UNBEKANNT / N/A]").small().strong(),
+                        );
+                    } else if !meta.material_status.is_verified() {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new("[UNBEKANNT / N/A]").small().strong(),
+                        );
+                    } else if let Some(mat) = meta.verified_material {
+                        ui.colored_label(
+                            CAD_GREEN,
+                            RichText::new(format!("[{}]", mat.name())).small(),
+                        );
+                    }
                 }
                 if ui.checkbox(&mut is_visible, "Sichtbar").changed() {
                     vis_toggle = Some((c.id, is_visible));
@@ -1971,13 +2801,19 @@ pub fn ui_assembly(
             {
                 state.picked_face_a = None;
             }
-            state.contact_result = None;
-            state.nbody_contact_result = None;
+            state.clear_contact_fem_state();
             comp_changed = true;
         }
 
         let mut pose_update: Option<(u32, [f64; 3], [f64; 3])> = None;
+        let mut assign_mat_req: Option<(u32, MaterialKind)> = None;
+        let mut clear_mat_req: Option<u32> = None;
         if let Some(sel_id) = state.selected_comp {
+            let has_source_binding = state
+                .assembly
+                .component_material_source_bindings
+                .contains_key(&sel_id);
+            let sel_meta = solved_comp_meta.iter().find(|m| m.id == sel_id);
             if let Some(comp) = state
                 .assembly
                 .components
@@ -2043,10 +2879,114 @@ pub fn ui_assembly(
                 if pose_dirty {
                     pose_update = Some((sel_id, tr, rot));
                 }
+
+                // Per-component authoritative material provenance & explicit manual override UI
+                let unit = active_unit_system();
+                cols[0].add_space(4.0);
+                cols[0].strong("Werkstoff & Provenienz (Komponente):");
+                if let Some(meta) = sel_meta {
+                    let verified_ok = meta.material_status.is_verified()
+                        && !meta.source_drift_detected
+                        && meta.verified_mass_grams.is_some();
+                    let mass_txt = if verified_ok {
+                        meta.verified_mass_grams
+                            .map(|m| unit.format_mass_grams(m))
+                            .unwrap_or_else(|| "UNBEKANNT / N/A".to_string())
+                    } else {
+                        "UNBEKANNT / N/A".to_string()
+                    };
+                    let mat_txt = if verified_ok {
+                        meta.verified_material
+                            .map(|m| m.name().to_string())
+                            .unwrap_or_else(|| "UNBEKANNT / N/A".to_string())
+                    } else {
+                        "UNBEKANNT / N/A".to_string()
+                    };
+                    cols[0].colored_label(
+                        if verified_ok { CAD_GREEN } else { HAINBUCH_RED },
+                        RichText::new(format!(
+                            "Leaf: {} | Status: {} | Werkstoff: {} | Masse: {}{}",
+                            if meta.leaf_id.is_empty() {
+                                "-"
+                            } else {
+                                meta.leaf_id.as_str()
+                            },
+                            meta.material_status.as_str(),
+                            mat_txt,
+                            mass_txt,
+                            if meta.source_drift_detected {
+                                " | DRIFT ERKANNT!"
+                            } else {
+                                ""
+                            },
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                }
+                if !matches!(comp.source, ComponentSource::SubAssembly(_)) {
+                    let current_override = comp.material;
+                    let selected_lbl = current_override
+                        .map(|m| format!("Override: {}", m.name()))
+                        .or_else(|| {
+                            sel_meta
+                                .and_then(|m| m.verified_material)
+                                .map(|m| format!("Quelle: {}", m.name()))
+                        })
+                        .unwrap_or_else(|| "Werkstoff waehlen (UNBEKANNT)...".to_string());
+                    cols[0].horizontal_wrapped(|ui| {
+                        ui.label("Expliziter Werkstoff:");
+                        egui::ComboBox::from_id_salt(("asm_comp_mat_override_cb", sel_id))
+                            .selected_text(selected_lbl)
+                            .show_ui(ui, |ui| {
+                                for mat in MaterialKind::ALL {
+                                    let checked = current_override == Some(mat);
+                                    if ui.selectable_label(checked, mat.name()).clicked() {
+                                        assign_mat_req = Some((sel_id, mat));
+                                    }
+                                }
+                            });
+                        if (current_override.is_some() || has_source_binding)
+                            && ui
+                                .small_button("Override loeschen")
+                                .on_hover_text(
+                                    "Expliziten Komponenten-Werkstoff-Override & SHA-256-Bindung entfernen (mit Undo)",
+                                )
+                                .clicked()
+                        {
+                            clear_mat_req = Some(sel_id);
+                        }
+                    });
+                }
             }
         }
         if let Some((cid, tr, rot)) = pose_update {
             state.set_component_pose(cid, tr, rot);
+        }
+        if let Some((cid, mat)) = assign_mat_req {
+            match state.assign_component_material_explicit(cid, mat) {
+                Ok(Some(sha)) => {
+                    let short = &sha[..sha.len().min(12)];
+                    *status_toast = format!(
+                        "Komponente #{cid}: Werkstoff explizit auf {} gesetzt (SHA-256:{short} gebunden)",
+                        mat.name()
+                    );
+                }
+                Ok(None) => {
+                    *status_toast = format!(
+                        "Komponente #{cid}: Werkstoff explizit auf {} gesetzt",
+                        mat.name()
+                    );
+                }
+                Err(e) => {
+                    *status_toast = format!("Werkstoffzuweisung fehlgeschlagen: {e}");
+                }
+            }
+        }
+        if let Some(cid) = clear_mat_req {
+            if state.clear_component_material_override(cid) {
+                *status_toast = format!("Komponente #{cid}: Werkstoff-Override entfernt");
+            }
         }
 
         // Komponenten-Muster (Linear / Kreis / Spiegeln)
@@ -2445,22 +3385,53 @@ pub fn ui_assembly(
                     ui.strong("Pos");
                     ui.strong("Art.-Nr.");
                     ui.strong("Benennung");
+                    ui.strong("Werkstoff");
+                    ui.strong("Status");
                     ui.strong("Menge");
                     ui.strong("Masse");
                     ui.end_row();
                     for row in &out.bom {
+                        let row_ok = row.is_mass_verified();
                         ui.label(format!("{}", row.item_no));
                         ui.label(&row.part_number);
                         ui.label(&row.name);
+                        if row_ok {
+                            ui.label(&row.material);
+                            ui.colored_label(CAD_GREEN, row.material_status.as_str());
+                        } else {
+                            ui.colored_label(HAINBUCH_RED, &row.material);
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                if row.source_drift_detected {
+                                    "DRIFT"
+                                } else {
+                                    row.material_status.as_str()
+                                },
+                            );
+                        }
                         ui.label(format!("{}x", row.quantity));
-                        ui.label(unit.format_mass_grams(row.total_mass_grams));
+                        if row_ok {
+                            if let Some(m) = row.verified_mass_grams {
+                                ui.label(unit.format_mass_grams(m));
+                            } else {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new("UNBEKANNT / N/A").strong(),
+                                );
+                            }
+                        } else {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new("UNBEKANNT / N/A").strong(),
+                            );
+                        }
                         ui.end_row();
                     }
                 });
 
-            // Per-component DOF table
+            // Per-component DOF & leaf material provenance table
             cols[0].add_space(8.0);
-            cols[0].strong("Freiheitsgrade (Jacobian-Rang)");
+            cols[0].strong("Freiheitsgrade (Jacobian-Rang) & Blatt-Status");
             for c in &out.components {
                 let st = match out.dof_status.get(&c.id) {
                     Some(ComponentDofStatus::Fixed) => "Fixiert (0 DOF)".to_string(),
@@ -2475,14 +3446,39 @@ pub fn ui_assembly(
                     }
                     None => "-".to_string(),
                 };
-                cols[0].label(
-                    RichText::new(format!(
-                        "- {} - {} - {st}",
-                        c.name,
-                        unit.format_mass_grams(c.mass_grams)
-                    ))
-                    .small(),
+                let comp_mass_ok = c.material_status.is_verified()
+                    && !c.source_drift_detected
+                    && c.verified_mass_grams.is_some();
+                let mass_txt = if comp_mass_ok {
+                    c.verified_mass_grams
+                        .map(|m| unit.format_mass_grams(m))
+                        .unwrap_or_else(|| "UNBEKANNT / N/A".to_string())
+                } else {
+                    "UNBEKANNT / N/A".to_string()
+                };
+                let leaf_tag = if c.leaf_id.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", c.leaf_id)
+                };
+                let drift_tag = if c.source_drift_detected {
+                    " [DRIFT]"
+                } else {
+                    ""
+                };
+                let line = format!(
+                    "- {}{} - {} ({}{}) - {st}",
+                    c.name,
+                    leaf_tag,
+                    mass_txt,
+                    c.material_status.as_str(),
+                    drift_tag
                 );
+                if comp_mass_ok {
+                    cols[0].label(RichText::new(line).small());
+                } else {
+                    cols[0].colored_label(HAINBUCH_RED, RichText::new(line).small().strong());
+                }
             }
         }
     });
@@ -2659,120 +3655,46 @@ pub fn ui_assembly(
                 if ui
                     .button("Kontakt-FEM berechnen")
                     .on_hover_text(
-                        "Einzelschritt-Kontakt-FEM (monoton/regularisiert, path_history_supported=false — keine mehrstufige Entlastungs- oder Wiederkontakthistorie)",
+                        "Autoritative 2-Koerper Kontakt-FEM mit blattgenauen verifizierten Werkstoffen (Einzelschritt monoton/regularisiert, path_history_supported=false)",
                     )
                     .clicked()
                 {
-                    if let Some(ref out) = state.assembly_out {
-                        let ia = out.components.iter().position(|c| c.id == state.mate_comp_a);
-                        let ib = out.components.iter().position(|c| c.id == state.mate_comp_b);
-                        if let (Some(ia), Some(ib)) = (ia, ib) {
-                            if let (Some(pa), Some(pb)) = (
-                                out.component_parts.get(ia),
-                                out.component_parts.get(ib),
-                            ) {
-                                let ca = &out.components[ia];
-                                let cb = &out.components[ib];
-                                let cfg = FemConfig {
-                                    grid_resolution: 5,
-                                    fixed_side: BoundarySide::BottomY,
-                                    load_side: BoundarySide::TopY,
-                                    force_n: [0.0, state.contact_force_y_n, 0.0],
-                                    material: MaterialKind::AlloySteel42CrMo4,
-                                    mesher: FemMesherKind::ConformalTet4Gmsh,
-                                    ..Default::default()
-                                };
-                                let mp_a = pa.solid.mass_properties();
-                                let mp_b = pb.solid.mass_properties();
-                                let res = run_multibody_contact_analysis(
-                                    &pa.solid,
-                                    &ca.mesh,
-                                    &mp_a,
-                                    MaterialKind::AlloySteel42CrMo4,
-                                    &pb.solid,
-                                    &cb.mesh,
-                                    &mp_b,
-                                    MaterialKind::AlloySteel42CrMo4,
-                                    &cfg,
-                                    state.contact_mode,
-                                    [0.0, 1.0, 0.0],
-                                    2.0,
-                                    state.contact_pretension_n,
-                                );
-                                let u = active_unit_system();
-                                *status_toast = match &res {
-                                    Ok(cr) => format!(
-                                        "Kontakt-FEM fertig: {}/{} Paare aktiv | Fn={} | p={}",
-                                        cr.active_contact_pairs,
-                                        cr.total_candidate_pairs,
-                                        u.format_force_n(cr.transmitted_normal_force_n),
-                                        u.format_stress_mpa(cr.mean_contact_pressure_mpa)
-                                    ),
-                                    Err(e) => format!("Kontakt-FEM Fehler: {e}"),
-                                };
-                                state.contact_result = Some(res);
-                            }
-                        } else {
-                            *status_toast =
-                                "Kontakt-FEM: bitte 2 verschiedene aktive Komponenten (A & B) waehlen"
-                                    .into();
-                        }
-                    }
+                    let res = state.run_pair_contact_fem();
+                    let u = active_unit_system();
+                    *status_toast = match &res {
+                        Ok(cr) => format!(
+                            "Kontakt-FEM fertig: {}/{} Paare aktiv | Fn={} | p={} | u_max={:.5} {}",
+                            cr.active_contact_pairs,
+                            cr.total_candidate_pairs,
+                            u.format_force_n(cr.transmitted_normal_force_n),
+                            u.format_stress_mpa(cr.mean_contact_pressure_mpa),
+                            u.display_from_mm(cr.max_displacement_mm),
+                            u.length_suffix(),
+                        ),
+                        Err(e) => format!("Kontakt-FEM Fehler: {e}"),
+                    };
                 }
                 if ui
                     .button("N-Koerper Kontakt-FEM (Alle)")
                     .on_hover_text(
-                        "Automatische Kontakterkennung ueber alle Baugruppen-Bauteile — Einzelschritt monoton/regularisiert (path_history_supported=false; keine mehrstufige Pfadhistorie)",
+                        "Autoritative N-Koerper Kontakt-FEM ueber alle Baugruppen-Blaetter mit blattgenauen verifizierten Werkstoffen (Einzelschritt monoton/regularisiert, path_history_supported=false)",
                     )
                     .clicked()
                 {
-                    if let Some(ref out) = state.assembly_out {
-                        let n = out.component_parts.len();
-                        if n >= 2 {
-                            let fix_i = out
-                                .components
-                                .iter()
-                                .position(|c| c.id == state.mate_comp_a)
-                                .unwrap_or(0);
-                            let load_i = out
-                                .components
-                                .iter()
-                                .position(|c| c.id == state.mate_comp_b)
-                                .unwrap_or(n - 1);
-                            let cfg = FemConfig {
-                                grid_resolution: 5,
-                                fixed_side: BoundarySide::BottomY,
-                                load_side: BoundarySide::TopY,
-                                force_n: [0.0, state.contact_force_y_n, 0.0],
-                                material: MaterialKind::AlloySteel42CrMo4,
-                                mesher: FemMesherKind::ConformalTet4Gmsh,
-                                ..Default::default()
-                            };
-                            let mats = vec![MaterialKind::AlloySteel42CrMo4; n];
-                            let res = run_nbody_assembly_contact_analysis(
-                                out,
-                                &mats,
-                                fix_i,
-                                load_i,
-                                &cfg,
-                                state.contact_mode,
-                                2.0,
-                                state.contact_pretension_n,
-                            );
-                            let unit = active_unit_system();
-                            *status_toast = match &res {
-                                Ok(nr) => format!(
-                                    "N-Koerper Kontakt-FEM: {} Koerper, {} Interfaces | Fn={} | Ft={}",
-                                    nr.body_count,
-                                    nr.interface_count,
-                                    unit.format_force_n(nr.total_transmitted_normal_force_n),
-                                    unit.format_force_n(nr.total_transmitted_tangential_force_n)
-                                ),
-                                Err(e) => format!("N-Koerper Kontakt-FEM Fehler: {e}"),
-                            };
-                            state.nbody_contact_result = Some(res);
-                        }
-                    }
+                    let res = state.run_nbody_contact_fem();
+                    let unit = active_unit_system();
+                    *status_toast = match &res {
+                        Ok(nr) => format!(
+                            "N-Koerper Kontakt-FEM: {} Koerper, {} Interfaces | Fn={} | Ft={} | u_max={:.5} {}",
+                            nr.body_count,
+                            nr.interface_count,
+                            unit.format_force_n(nr.total_transmitted_normal_force_n),
+                            unit.format_force_n(nr.total_transmitted_tangential_force_n),
+                            unit.display_from_mm(nr.max_displacement_mm),
+                            unit.length_suffix(),
+                        ),
+                        Err(e) => format!("N-Koerper Kontakt-FEM Fehler: {e}"),
+                    };
                 }
             });
             ui.label(
@@ -2803,6 +3725,35 @@ pub fn ui_assembly(
                                 unit.format_stress_mpa(cr.max_von_mises_mpa)
                             ),
                         );
+                        if !state.contact_snapshot_bindings.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Blatt-Werkstoffe (2-Koerper): {}",
+                                    format_per_leaf_contact_bindings(
+                                        &state.contact_snapshot_bindings
+                                    )
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                        }
+                        if let Some(ref mat_sha) = state.contact_composite_material_sha256 {
+                            let model_hash = state
+                                .contact_composite_model_hash
+                                .as_deref()
+                                .unwrap_or("-");
+                            ui.label(
+                                RichText::new(format!(
+                                    "composite_material_sha256={mat_sha} | composite_model_hash={model_hash}"
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        }
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE).small(),
+                        );
                         ui.label(
                             RichText::new(format_contact_history_badge(
                                 &cr.contact_history_model,
@@ -2827,7 +3778,11 @@ pub fn ui_assembly(
                         );
                     }
                     Err(e) => {
-                        ui.colored_label(HAINBUCH_RED, format!("Kontakt-FEM Fehler: {e}"));
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!("Kontakt-FEM Fehler: {}", sanitize_ui_text(e)))
+                                .strong(),
+                        );
                     }
                 }
             }
@@ -2838,7 +3793,7 @@ pub fn ui_assembly(
                         ui.colored_label(
                             CAD_BLUE,
                             format!(
-                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit., {} offen) | Fn={} | Ft={} | s_vM={}",
+                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit., {} offen) | Fn={} | Ft={} | u_max={:.5} {} | s_vM={}",
                                 nr.body_count,
                                 nr.interface_count,
                                 nr.dof_count,
@@ -2847,8 +3802,39 @@ pub fn ui_assembly(
                                 nr.total_open_pairs,
                                 unit.format_force_n(nr.total_transmitted_normal_force_n),
                                 unit.format_force_n(nr.total_transmitted_tangential_force_n),
+                                unit.display_from_mm(nr.max_displacement_mm),
+                                unit.length_suffix(),
                                 unit.format_stress_mpa(nr.max_von_mises_mpa)
                             ),
+                        );
+                        if !state.nbody_snapshot_bindings.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Blatt-Werkstoffe (N-Koerper): {}",
+                                    format_per_leaf_contact_bindings(
+                                        &state.nbody_snapshot_bindings
+                                    )
+                                ))
+                                .small()
+                                .color(CAD_NAVY),
+                            );
+                        }
+                        if let Some(ref mat_sha) = state.nbody_composite_material_sha256 {
+                            let model_hash = state
+                                .nbody_composite_model_hash
+                                .as_deref()
+                                .unwrap_or("-");
+                            ui.label(
+                                RichText::new(format!(
+                                    "composite_material_sha256={mat_sha} | composite_model_hash={model_hash}"
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        }
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(INTERNAL_INTEGRITY_SEAL_BOUNDARY_NOTE).small(),
                         );
                         ui.label(
                             RichText::new(format_contact_history_badge(
@@ -2874,7 +3860,14 @@ pub fn ui_assembly(
                         );
                     }
                     Err(e) => {
-                        ui.colored_label(HAINBUCH_RED, format!("N-Koerper Kontakt-FEM Fehler: {e}"));
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new(format!(
+                                "N-Koerper Kontakt-FEM Fehler: {}",
+                                sanitize_ui_text(e)
+                            ))
+                            .strong(),
+                        );
                     }
                 }
             }

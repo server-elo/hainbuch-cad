@@ -7,8 +7,10 @@
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::workspaces::sanitize_ui_text;
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
 use hainbuch_core::drawing::{
-    compute_drawing_state_identity, evaluate_drawing_freshness, generate_drawing_with_tnp,
+    compute_assembly_drawing_state_identity, compute_drawing_state_identity,
+    evaluate_drawing_freshness, generate_assembly_drawing, generate_drawing_with_tnp,
     partition_model_vs_drawing_pmi, AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec,
     DatumTag, DetailViewSpec, DrawingApprovalChecklist, DrawingDocument, DrawingExportFormat,
     DrawingExportPolicy, DrawingExportReceipt, DrawingFreshnessReport, DrawingOutput,
@@ -64,6 +66,13 @@ impl DrawingSheetTool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawingSourceMode {
+    #[default]
+    ActivePart,
+    ActiveAssembly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SheetDragTarget {
     View(String),
@@ -73,6 +82,7 @@ pub enum SheetDragTarget {
 }
 
 pub struct DrawingWorkspaceState {
+    pub source_mode: DrawingSourceMode,
     pub drawing_cfg: DrawingDocument,
     pub drawing_out: Option<DrawingOutput>,
     pub auto_update_3d: bool,
@@ -121,6 +131,7 @@ pub struct DrawingWorkspaceState {
 impl Default for DrawingWorkspaceState {
     fn default() -> Self {
         Self {
+            source_mode: DrawingSourceMode::ActivePart,
             drawing_cfg: DrawingDocument::default(),
             drawing_out: None,
             auto_update_3d: true,
@@ -281,6 +292,54 @@ pub fn regenerate_drawing_for_state(
     Ok(freshness)
 }
 
+/// Returns the active B-Rep solid used for assembly drawing identity calculations.
+pub fn assembly_drawing_solid<'a>(
+    asm_out: &'a AssemblyBuildOutput,
+    cfg: &DrawingDocument,
+) -> Option<&'a BrepSolid> {
+    if cfg.exploded {
+        asm_out
+            .exploded_compound_solid
+            .as_ref()
+            .or(asm_out.compound_solid.as_ref())
+    } else {
+        asm_out.compound_solid.as_ref()
+    }
+}
+
+/// Synchronously regenerates `state.drawing_out` for an [`AssemblyDocument`] + solved
+/// [`AssemblyBuildOutput`] using [`generate_assembly_drawing`], propagating per-leaf material
+/// verification, BOM mass display (`"UNBEKANNT / N/A"` when unverified), source drift, and
+/// fail-closed manufacturing approval (`approval_valid == false` whenever `!all_materials_verified`).
+pub fn regenerate_assembly_drawing_for_state(
+    state: &mut DrawingWorkspaceState,
+    asm: &AssemblyDocument,
+    asm_out: &AssemblyBuildOutput,
+) -> Result<DrawingFreshnessReport, String> {
+    state.drawing_cfg.title = asm.name.clone();
+    state.drawing_cfg.bom_items = asm_out.bom.clone();
+    let Some(out) = generate_assembly_drawing(&asm.name, asm_out, Some(&state.drawing_cfg)) else {
+        return Err(
+            "Kein gueltiger 3D-Baugruppen-Volumenkoerper fuer HLR-Zeichnungsableitung vorhanden (ggf. LDR-Modus deaktivieren)"
+                .into(),
+        );
+    };
+    let live_id = out.source_identity.clone().unwrap_or_else(|| {
+        compute_assembly_drawing_state_identity(
+            &asm.name,
+            asm_out,
+            assembly_drawing_solid(asm_out, &out.config),
+            &out.config,
+        )
+    });
+    let freshness = evaluate_drawing_freshness(&out, &live_id);
+    state.drawing_out = Some(out);
+    state.last_live_identity = Some(live_id);
+    state.last_freshness = Some(freshness.clone());
+    state.last_export_error = None;
+    Ok(freshness)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ui_drawing(
     state: &mut DrawingWorkspaceState,
@@ -294,45 +353,79 @@ pub fn ui_drawing(
     mass_grams: f64,
     tnp_registry: Option<&TnpRegistry>,
     metrology_report: Option<&BrepMetrologyReport>,
+    assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     worker_busy: bool,
     worker_label: Option<&str>,
     status_toast: &mut String,
 ) -> DrawingUiOutcome {
     let mut outcome = DrawingUiOutcome::default();
-    if state.drawing_cfg.title.trim().is_empty() {
+    let has_assembly = assembly_ctx.is_some_and(|(asm, _)| !asm.components.is_empty());
+    if !has_assembly && state.source_mode == DrawingSourceMode::ActiveAssembly {
+        state.source_mode = DrawingSourceMode::ActivePart;
+    }
+    let is_asm_mode = state.source_mode == DrawingSourceMode::ActiveAssembly && has_assembly;
+    let active_asm = if is_asm_mode { assembly_ctx } else { None };
+    let active_asm_solid = active_asm
+        .and_then(|(_, out_opt)| out_opt)
+        .and_then(|out| assembly_drawing_solid(out, &state.drawing_cfg));
+    let target_solid_ready = if is_asm_mode {
+        active_asm_solid.is_some()
+    } else {
+        solid.is_some() && !geometry_stale
+    };
+    if is_asm_mode {
+        if let Some((asm, out_opt)) = active_asm {
+            state.drawing_cfg.title = asm.name.clone();
+            if let Some(out) = out_opt {
+                state.drawing_cfg.bom_items = out.bom.clone();
+            }
+        }
+    } else if state.drawing_cfg.title.trim().is_empty() {
         state.drawing_cfg.title = doc.name.clone();
     }
 
+    let compute_active_identity =
+        |cfg: &DrawingDocument, drw_out: Option<&DrawingOutput>| -> DrawingStateIdentity {
+            if let Some((asm, Some(asm_out))) = active_asm {
+                let s = assembly_drawing_solid(asm_out, cfg);
+                if cfg.exploded && asm_out.exploded_compound_solid.is_none() {
+                    if let Some(existing_id) = drw_out.and_then(|d| d.source_identity.as_ref()) {
+                        return existing_id.clone();
+                    }
+                }
+                compute_assembly_drawing_state_identity(&asm.name, asm_out, s, cfg)
+            } else {
+                compute_drawing_state_identity(doc, solid, mesh, mass_props, mass_grams, cfg)
+            }
+        };
+
     // Step 1: Compute authoritative live identity & evaluate freshness BEFORE rendering toolbar
     // or export buttons so `Auto-Update 3D == true` NEVER leaks a frame-order stale export!
-    let mut live_identity = compute_drawing_state_identity(
-        doc,
-        solid,
-        mesh,
-        mass_props,
-        mass_grams,
-        &state.drawing_cfg,
-    );
+    let mut live_identity = compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
     let mut freshness = state
         .drawing_out
         .as_ref()
         .map(|drw| evaluate_drawing_freshness(drw, &live_identity));
 
-    let should_auto_regen_before_toolbar = solid.is_some()
-        && !geometry_stale
+    let should_auto_regen_before_toolbar = target_solid_ready
         && (state.drawing_out.is_none()
             || (state.auto_update_3d && freshness.as_ref().is_some_and(|f| !f.is_current)));
     if should_auto_regen_before_toolbar {
-        if let Ok(rep) = regenerate_drawing_for_state(
-            state,
-            doc,
-            solid,
-            mesh,
-            mesh_revision,
-            mass_props,
-            mass_grams,
-            tnp_registry,
-        ) {
+        let regen_res = if let Some((asm, Some(asm_out))) = active_asm {
+            regenerate_assembly_drawing_for_state(state, asm, asm_out)
+        } else {
+            regenerate_drawing_for_state(
+                state,
+                doc,
+                solid,
+                mesh,
+                mesh_revision,
+                mass_props,
+                mass_grams,
+                tnp_registry,
+            )
+        };
+        if let Ok(rep) = regen_res {
             outcome.regenerated = true;
             if let Some(id) = state.last_live_identity.clone() {
                 live_identity = id;
@@ -348,32 +441,86 @@ pub fn ui_drawing(
     let mut cfg_mutated = false;
 
     ui.heading(
-        RichText::new("Interaktive Technische 2D-Zeichnung (ISO HLR + Schnitt A-A + GD&T)")
-            .color(HAINBUCH_RED),
+        RichText::new(if is_asm_mode {
+            "Interaktive Technische 2D-Baugruppenzeichnung (ISO HLR + Stueckliste BOM + Freigabe)"
+        } else {
+            "Interaktive Technische 2D-Zeichnung (ISO HLR + Schnitt A-A + GD&T)"
+        })
+        .color(HAINBUCH_RED),
     );
+
+    if has_assembly {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Zeichnungsquelle:");
+            if ui
+                .selectable_label(
+                    state.source_mode == DrawingSourceMode::ActivePart,
+                    format!("Einzelteil ({})", doc.name),
+                )
+                .clicked()
+                && state.source_mode != DrawingSourceMode::ActivePart
+            {
+                state.source_mode = DrawingSourceMode::ActivePart;
+                state.drawing_cfg.title = doc.name.clone();
+                state.drawing_cfg.bom_items.clear();
+                state.drawing_out = None;
+                manual_regen_requested = true;
+                cfg_mutated = true;
+            }
+            if let Some((asm, _)) = assembly_ctx {
+                if ui
+                    .selectable_label(
+                        state.source_mode == DrawingSourceMode::ActiveAssembly,
+                        format!("Baugruppe ({})", asm.name),
+                    )
+                    .clicked()
+                    && state.source_mode != DrawingSourceMode::ActiveAssembly
+                {
+                    state.source_mode = DrawingSourceMode::ActiveAssembly;
+                    state.drawing_cfg.title = asm.name.clone();
+                    state.drawing_out = None;
+                    manual_regen_requested = true;
+                    cfg_mutated = true;
+                }
+            }
+        });
+    }
 
     // Top control bar: Async HLR worker & live freshness status pill
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                solid.is_some() && !geometry_stale && !worker_busy,
-                egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
-            )
-            .clicked()
-        {
-            outcome.action = DrawingUiAction::TriggerAsyncHlr;
-        }
-        if worker_busy {
-            ui.label(format!(
-                "Worker aktiv: {}...",
-                worker_label.unwrap_or("HLR")
-            ));
-            if ui.small_button("Abbrechen").clicked() {
-                outcome.action = DrawingUiAction::CancelAsyncWorker;
+        if is_asm_mode {
+            if ui
+                .add_enabled(
+                    target_solid_ready,
+                    egui::Button::new("Baugruppenzeichnung aktualisieren (HLR)"),
+                )
+                .clicked()
+            {
+                manual_regen_requested = true;
+                *status_toast = "2D-Baugruppenzeichnung ueber OpenCASCADE HLR aktualisiert".into();
+            }
+        } else {
+            if ui
+                .add_enabled(
+                    target_solid_ready && !worker_busy,
+                    egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
+                )
+                .clicked()
+            {
+                outcome.action = DrawingUiAction::TriggerAsyncHlr;
+            }
+            if worker_busy {
+                ui.label(format!(
+                    "Worker aktiv: {}...",
+                    worker_label.unwrap_or("HLR")
+                ));
+                if ui.small_button("Abbrechen").clicked() {
+                    outcome.action = DrawingUiAction::CancelAsyncWorker;
+                }
             }
         }
         ui.separator();
-        if solid.is_none() || geometry_stale {
+        if !target_solid_ready {
             ui.colored_label(
                 HAINBUCH_RED,
                 RichText::new("KEIN GUELTIGER 3D-KOERPER — EXPORT GESPERRT").strong(),
@@ -434,17 +581,18 @@ pub fn ui_drawing(
                             .color(CAD_NAVY),
                     );
                 }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
-                                .small()
-                                .strong()
-                                .color(Color32::WHITE),
+                if !is_asm_mode
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Verknüpfte Quelle bestätigen / aktualisieren")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(HAINBUCH_RED),
                         )
-                        .fill(HAINBUCH_RED),
-                    )
-                    .clicked()
+                        .clicked()
                 {
                     outcome.action = DrawingUiAction::ConfirmLinkedSourceRefresh;
                 }
@@ -457,6 +605,18 @@ pub fn ui_drawing(
                     .small()
                     .strong(),
                 );
+            }
+            if let Some((_, Some(asm_out))) = active_asm {
+                if !asm_out.unverified_material_components.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Unverifizierte Baugruppen-Komponenten: {}",
+                            sanitize_ui_text(&asm_out.unverified_material_components.join(" | "))
+                        ))
+                        .small()
+                        .color(CAD_NAVY),
+                    );
+                }
             }
         });
         ui.add_space(3.0);
@@ -494,7 +654,7 @@ pub fn ui_drawing(
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            solid.is_some() && !geometry_stale,
+                            target_solid_ready,
                             egui::Button::new(
                                 RichText::new("Jetzt aktualisieren (HLR)")
                                     .strong()
@@ -516,7 +676,7 @@ pub fn ui_drawing(
                     ] {
                         if ui
                             .add_enabled(
-                                solid.is_some() && !geometry_stale,
+                                target_solid_ready,
                                 egui::Button::new(format!("Aktualisieren & {}", fmt.label())),
                             )
                             .on_hover_text(
@@ -832,18 +992,14 @@ pub fn ui_drawing(
             .changed();
 
         if ui
-            .add_enabled(
-                solid.is_some() && !geometry_stale,
-                egui::Button::new("Ableiten (HLR)"),
-            )
+            .add_enabled(target_solid_ready, egui::Button::new("Ableiten (HLR)"))
             .clicked()
         {
             manual_regen_requested = true;
             *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
         }
         if state.drawing_out.is_some() {
-            let regular_export_ready = solid.is_some()
-                && !geometry_stale
+            let regular_export_ready = target_solid_ready
                 && !cfg_mutated
                 && freshness.as_ref().is_some_and(|f| f.is_exportable_regular);
             for fmt in [
@@ -1423,14 +1579,7 @@ pub fn ui_drawing(
 
     // Row 4: Controlled Auditable SHA-256 Manufacturing Approval Workflow (bound to live DrawingStateIdentity)
     if cfg_mutated {
-        live_identity = compute_drawing_state_identity(
-            doc,
-            solid,
-            mesh,
-            mass_props,
-            mass_grams,
-            &state.drawing_cfg,
-        );
+        live_identity = compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
     }
     let invalid_reason = state
         .drawing_cfg
@@ -1454,7 +1603,7 @@ pub fn ui_drawing(
         if !is_valid_now {
             if ui
                 .add_enabled(
-                    solid.is_some() && !geometry_stale && live_identity.is_material_verified(),
+                    target_solid_ready && live_identity.is_material_verified(),
                     egui::Button::new("Fertigungsfreigabe erteilen").small(),
                 )
                 .on_disabled_hover_text(
@@ -1462,17 +1611,11 @@ pub fn ui_drawing(
                 )
                 .clicked()
             {
-                if state.drawing_cfg.title.trim().is_empty() {
+                if !is_asm_mode && state.drawing_cfg.title.trim().is_empty() {
                     state.drawing_cfg.title = doc.name.clone();
                 }
-                let approval_live_id = compute_drawing_state_identity(
-                    doc,
-                    solid,
-                    mesh,
-                    mass_props,
-                    mass_grams,
-                    &state.drawing_cfg,
-                );
+                let approval_live_id =
+                    compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
                 match state.drawing_cfg.approve_for_manufacturing_with_identity(
                     &state.drw_approver,
                     &state.drw_date_iso,
@@ -1525,20 +1668,22 @@ pub fn ui_drawing(
     ui.separator();
 
     // Post-widget synchronous regeneration (manual trigger OR auto_update_3d config edit)
-    if (manual_regen_requested || (cfg_mutated && state.auto_update_3d))
-        && solid.is_some()
-        && !geometry_stale
-    {
-        if let Ok(rep) = regenerate_drawing_for_state(
-            state,
-            doc,
-            solid,
-            mesh,
-            mesh_revision,
-            mass_props,
-            mass_grams,
-            tnp_registry,
-        ) {
+    if (manual_regen_requested || (cfg_mutated && state.auto_update_3d)) && target_solid_ready {
+        let regen_res = if let Some((asm, Some(asm_out))) = active_asm {
+            regenerate_assembly_drawing_for_state(state, asm, asm_out)
+        } else {
+            regenerate_drawing_for_state(
+                state,
+                doc,
+                solid,
+                mesh,
+                mesh_revision,
+                mass_props,
+                mass_grams,
+                tnp_registry,
+            )
+        };
+        if let Ok(rep) = regen_res {
             outcome.regenerated = true;
             if let Some(id) = state.last_live_identity.clone() {
                 live_identity = id;
@@ -1546,14 +1691,7 @@ pub fn ui_drawing(
             freshness = Some(rep);
         }
     } else if cfg_mutated {
-        live_identity = compute_drawing_state_identity(
-            doc,
-            solid,
-            mesh,
-            mass_props,
-            mass_grams,
-            &state.drawing_cfg,
-        );
+        live_identity = compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
         freshness = state
             .drawing_out
             .as_ref()
@@ -2300,21 +2438,30 @@ pub fn ui_drawing(
                 painter.text(
                     mm_to_px(sw - 128.0, table_top + 3.0),
                     egui::Align2::LEFT_CENTER,
-                    "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF",
-                    FontId::proportional(8.2),
+                    "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF | MASSE",
+                    FontId::proportional(7.8),
                     HAINBUCH_RED,
                 );
                 for (bi, item) in drw.config.bom_items.iter().enumerate() {
                     let ry = table_top + (bi as f64 + 1.5) * bom_row_h;
+                    let row_col = if item.is_mass_verified() {
+                        CAD_NAVY
+                    } else {
+                        HAINBUCH_RED
+                    };
                     painter.text(
                         mm_to_px(sw - 128.0, ry),
                         egui::Align2::LEFT_CENTER,
                         format!(
-                            "{:>2}  | {} | {}x | {}",
-                            item.item_no, item.name, item.quantity, item.material
+                            "{:>2}  | {} | {}x | {} | {}",
+                            item.item_no,
+                            item.name,
+                            item.quantity,
+                            item.material,
+                            item.total_mass_display(),
                         ),
-                        FontId::proportional(8.0),
-                        CAD_NAVY,
+                        FontId::proportional(7.5),
+                        row_col,
                     );
                 }
             }
@@ -2412,30 +2559,27 @@ pub fn ui_drawing(
     if sheet_changed {
         cfg_mutated = true;
         let sheet_is_stale = freshness.as_ref().is_some_and(|f| !f.is_current);
-        if (state.auto_update_3d || !sheet_is_stale) && solid.is_some() && !geometry_stale {
-            if regenerate_drawing_for_state(
-                state,
-                doc,
-                solid,
-                mesh,
-                mesh_revision,
-                mass_props,
-                mass_grams,
-                tnp_registry,
-            )
-            .is_ok()
-            {
+        if (state.auto_update_3d || !sheet_is_stale) && target_solid_ready {
+            let regen_res = if let Some((asm, Some(asm_out))) = active_asm {
+                regenerate_assembly_drawing_for_state(state, asm, asm_out)
+            } else {
+                regenerate_drawing_for_state(
+                    state,
+                    doc,
+                    solid,
+                    mesh,
+                    mesh_revision,
+                    mass_props,
+                    mass_grams,
+                    tnp_registry,
+                )
+            };
+            if regen_res.is_ok() {
                 outcome.regenerated = true;
             }
         } else {
-            let updated_id = compute_drawing_state_identity(
-                doc,
-                solid,
-                mesh,
-                mass_props,
-                mass_grams,
-                &state.drawing_cfg,
-            );
+            let updated_id =
+                compute_active_identity(&state.drawing_cfg, state.drawing_out.as_ref());
             state.last_freshness = state
                 .drawing_out
                 .as_ref()

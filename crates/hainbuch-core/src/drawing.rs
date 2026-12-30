@@ -3109,10 +3109,14 @@ fn compute_assembly_model_fingerprint(
     volume_mm3: f64,
 ) -> String {
     let mut fp_payload = String::with_capacity(2048);
+    let total_mass_tag = match asm_out.verified_total_mass_grams {
+        Some(m) if asm_out.all_materials_verified && m.is_finite() => format!("{m:.4}"),
+        _ => "UNVERIFIED".to_string(),
+    };
     let _ = write!(
         fp_payload,
-        "ASM:{asm_name}|mass:{:.4}|vol:{:.4}",
-        asm_out.total_mass_grams, volume_mm3
+        "ASM:{asm_name}|mat_ver:{}|mass:{total_mass_tag}|vol:{:.4}",
+        asm_out.all_materials_verified, volume_mm3
     );
     if let Some(s) = solid {
         fp_payload.push_str("|BREP:");
@@ -3126,7 +3130,7 @@ fn compute_assembly_model_fingerprint(
     for c in &asm_out.components {
         let _ = write!(
             fp_payload,
-            "|COMP:{}:{}:{:.3},{:.3},{:.3}:{:.3},{:.3},{:.3}:{:.3}",
+            "|COMP:{}:{}:{:.3},{:.3},{:.3}:{:.3},{:.3},{:.3}:{}:{}:{:.3}",
             c.id,
             c.part_number,
             c.translation_mm[0],
@@ -3135,14 +3139,24 @@ fn compute_assembly_model_fingerprint(
             c.rotation_deg[0],
             c.rotation_deg[1],
             c.rotation_deg[2],
-            c.mass_grams
+            c.material_status.as_str(),
+            c.source_drift_detected,
+            c.verified_mass_grams.unwrap_or(-1.0)
         );
     }
     for b in &asm_out.bom {
         let _ = write!(
             fp_payload,
-            "|BOM:{}:{}:{}:{}:{}:{:.3}",
-            b.item_no, b.part_number, b.name, b.material, b.quantity, b.unit_mass_grams
+            "|BOM:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}",
+            b.item_no,
+            b.part_number,
+            b.name,
+            b.material,
+            b.quantity,
+            b.material_status.as_str(),
+            b.mass_verified,
+            b.source_drift_detected,
+            b.verified_mass_grams.unwrap_or(-1.0)
         );
     }
     sha256_hex(fp_payload.as_bytes())
@@ -3180,7 +3194,9 @@ pub fn compute_assembly_drawing_state_identity(
         part_number: &'a str,
         translation_mm: [f64; 3],
         rotation_deg: [f64; 3],
-        mass_grams: f64,
+        material_status: crate::MaterialAssignmentStatus,
+        verified_mass_grams: Option<f64>,
+        source_drift_detected: bool,
     }
     let comp_summary: Vec<AsmCompSummary<'_>> = asm_out
         .components
@@ -3190,27 +3206,84 @@ pub fn compute_assembly_drawing_state_identity(
             part_number: c.part_number.as_str(),
             translation_mm: c.translation_mm,
             rotation_deg: c.rotation_deg,
-            mass_grams: c.mass_grams,
+            material_status: c.material_status,
+            verified_mass_grams: c.verified_mass_grams,
+            source_drift_detected: c.source_drift_detected,
         })
         .collect();
+    let any_drift = asm_out.has_any_material_source_drift();
+    let material_verified = asm_out.all_materials_verified && !any_drift;
+    let material_status = if !material_verified {
+        crate::MaterialAssignmentStatus::UnassignedUnknown
+    } else if let Some(first_part) = asm_out.component_parts.first() {
+        if asm_out
+            .component_parts
+            .iter()
+            .all(|p| p.material_status == first_part.material_status)
+        {
+            first_part.material_status
+        } else {
+            crate::MaterialAssignmentStatus::NativeDocumentAuthoritative
+        }
+    } else if let Some(first_bom) = asm_out.bom.first() {
+        if asm_out
+            .bom
+            .iter()
+            .all(|b| b.material_status == first_bom.material_status)
+        {
+            first_bom.material_status
+        } else {
+            crate::MaterialAssignmentStatus::NativeDocumentAuthoritative
+        }
+    } else {
+        crate::MaterialAssignmentStatus::NativeDocumentAuthoritative
+    };
+    let drift_reason = if any_drift {
+        let mut details: Vec<String> = asm_out
+            .component_parts
+            .iter()
+            .filter(|p| p.source_drift_detected)
+            .map(|p| {
+                format!(
+                    "{} ({}): {}",
+                    p.name, p.leaf_id, p.material_provenance_detail
+                )
+            })
+            .collect();
+        if details.is_empty() {
+            details = asm_out.unverified_material_components.clone();
+        }
+        Some(if details.is_empty() {
+            "Verknuepfte externe CAD-Quelle in Baugruppe abgewichen".to_string()
+        } else {
+            details.join("; ")
+        })
+    } else {
+        None
+    };
+
+    let mass_str = match asm_out.verified_total_mass_grams {
+        Some(m) if material_verified && m.is_finite() => format!("{m:.6}"),
+        _ => "UNVERIFIED".to_string(),
+    };
     let model_revision_sha256 = canonical_json_sha256(&(
         asm_name,
         cfg_norm.exploded,
         &comp_summary,
         &asm_out.bom,
-        format!("{:.6}", asm_out.total_mass_grams),
+        material_verified,
+        material_status.as_str(),
+        &mass_str,
     ));
     let drawing_config_sha256 = canonical_json_sha256(&cfg_norm);
     let pmi_sha256 = canonical_json_sha256(&(&cfg_norm.datum_tags, &cfg_norm.gdt_callouts));
-    let mass_str = format!(
-        "{:.6}",
-        if asm_out.total_mass_grams.is_finite() {
-            asm_out.total_mass_grams
-        } else {
-            0.0
-        }
-    );
-    let bom_sha256 = canonical_json_sha256(&(&asm_out.bom, &mass_str, &cfg_norm.part_number));
+    let bom_sha256 = canonical_json_sha256(&(
+        &asm_out.bom,
+        &mass_str,
+        material_verified,
+        material_status.as_str(),
+        &cfg_norm.part_number,
+    ));
     let mut id = DrawingStateIdentity {
         doc_name: asm_name.to_string(),
         model_revision_sha256,
@@ -3220,10 +3293,10 @@ pub fn compute_assembly_drawing_state_identity(
         pmi_sha256,
         bom_sha256,
         combined_identity_sha256: String::new(),
-        material_status: crate::MaterialAssignmentStatus::NativeDocumentAuthoritative,
-        material_verified: true,
-        linked_source_drift_detected: false,
-        linked_source_drift_reason: None,
+        material_status,
+        material_verified,
+        linked_source_drift_detected: any_drift,
+        linked_source_drift_reason: drift_reason,
     };
     id.combined_identity_sha256 = id.recompute_combined_sha256();
     id
@@ -5687,14 +5760,12 @@ pub fn generate_assembly_drawing(
     let mp = solid.mass_properties();
     let mesh = solid.tessellate(0.3, 0.3);
     let dummy_part = PartDocument::empty(asm_name);
-    let mut out = generate_drawing(
-        &dummy_part,
-        solid,
-        &mesh,
-        &mp,
-        asm_out.total_mass_grams,
-        &cfg,
-    );
+    let initial_mass_g = if asm_out.all_materials_verified {
+        asm_out.verified_total_mass_grams.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let mut out = generate_drawing(&dummy_part, solid, &mesh, &mp, initial_mass_g, &cfg);
 
     if cfg.exploded {
         if let Some(iso_view) = out.views.iter_mut().find(|v| v.name == "iso") {
@@ -5703,23 +5774,39 @@ pub fn generate_assembly_drawing(
         }
     }
 
-    // Derive real assembly material description from BOM items
-    let mut unique_mats: Vec<String> = Vec::new();
-    for item in &asm_out.bom {
-        let m = item.material.trim();
-        if !m.is_empty() && !unique_mats.iter().any(|x| x == m) {
-            unique_mats.push(m.to_string());
-        }
-    }
-    out.material_name = match unique_mats.len() {
-        0 => "Siehe Stueckliste".to_string(),
-        1 => unique_mats[0].clone(),
-        _ => format!("Siehe Stueckliste ({})", unique_mats.join(", ")),
-    };
-
-    // Compute true assembly identity & fingerprint covering component poses, BOM materials/quantities & compound B-Rep
+    // Compute true assembly identity & fingerprint covering component poses, BOM materials/quantities,
+    // authoritative per-leaf material verification status, drift, and compound B-Rep.
     let asm_identity =
         compute_assembly_drawing_state_identity(asm_name, asm_out, Some(solid), &out.config);
+    out.mass_verified = asm_identity.is_material_verified();
+    out.material_status = asm_identity.material_status;
+    out.linked_source_drift_detected = asm_identity.linked_source_drift_detected;
+    out.linked_source_drift_reason = asm_identity.linked_source_drift_reason.clone();
+    out.mass_grams = if out.mass_verified {
+        asm_out.verified_total_mass_grams.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    // Derive honest assembly material description from verified BOM items (fail-closed when any
+    // component lacks verified material or has external source drift — NEVER silent Steel!).
+    if out.mass_verified {
+        let mut unique_mats: Vec<String> = Vec::new();
+        for item in &asm_out.bom {
+            let m = item.material.trim();
+            if !m.is_empty() && !unique_mats.iter().any(|x| x == m) {
+                unique_mats.push(m.to_string());
+            }
+        }
+        out.material_name = match unique_mats.len() {
+            0 => "Siehe Stueckliste".to_string(),
+            1 => unique_mats[0].clone(),
+            _ => format!("Siehe Stueckliste ({})", unique_mats.join(", ")),
+        };
+    } else {
+        out.material_name = "UNASSIGNED / UNBEKANNT (Werkstoff nicht verifiziert)".to_string();
+    }
+
     out.model_fingerprint = asm_identity.part_model_fingerprint.clone();
     out.content_fingerprint = compute_drawing_fingerprint(&out.config, &out.model_fingerprint);
     out.approval_invalidation_reason = out
@@ -7199,16 +7286,17 @@ fn render_drawing_svg_with_stale_banner(
                 r##"<line x1="{tb_x:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#9ca3af" stroke-width="0.2"/>"##,
                 tb_x + tb_w
             );
+            let bom_mass_disp = item.total_mass_display();
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" font-size="2.3" fill="#1f2937">{} | {} | {} | {}x | {:.0} g</text>"##,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.3" fill="#1f2937">{} | {} | {} | {}x | {}</text>"##,
                 tb_x + 2.0,
                 ry + 3.2,
                 item.item_no,
                 escape_xml(&item.part_number),
                 escape_xml(&item.name),
                 item.quantity,
-                item.total_mass_grams
+                escape_xml(&bom_mass_disp)
             );
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
                 let _ = writeln!(
@@ -7600,8 +7688,12 @@ fn build_continuation_pdf_page_stream(
                 break;
             }
             let txt = format!(
-                "Pos {} | {}x {} | {} | {:.1} g",
-                row.item_no, row.quantity, row.name, row.material, row.total_mass_grams
+                "Pos {} | {}x {} | {} | {}",
+                row.item_no,
+                row.quantity,
+                row.name,
+                row.material,
+                row.total_mass_display()
             );
             let _ = writeln!(
                 content,
@@ -8375,16 +8467,17 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Optio
                 x_pdf(tb_x + tb_w),
                 y_pdf(ry)
             );
+            let bom_mass_disp = item.total_mass_display();
             let _ = writeln!(
                 content,
-                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({} | {} | {} | {}x | {:.0} g) Tj ET",
+                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({} | {} | {} | {}x | {}) Tj ET",
                 x_pdf(tb_x + 2.0),
                 y_pdf(ry + 3.3),
                 item.item_no,
                 pdf_escape(&item.part_number),
                 pdf_escape(&item.name),
                 item.quantity,
-                item.total_mass_grams
+                pdf_escape(&bom_mass_disp)
             );
             // Balloon circle + leader line on primary view
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
@@ -9333,8 +9426,12 @@ fn export_drawing_dxf_with_stale_banner(
                 ry + 3.3,
                 2.1,
                 &format!(
-                    "{} | {} | {} | {}x | {:.0} g",
-                    item.item_no, item.part_number, item.name, item.quantity, item.total_mass_grams
+                    "{} | {} | {} | {}x | {}",
+                    item.item_no,
+                    item.part_number,
+                    item.name,
+                    item.quantity,
+                    item.total_mass_display()
                 ),
             );
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
